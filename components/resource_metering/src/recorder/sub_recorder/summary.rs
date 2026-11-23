@@ -115,7 +115,7 @@ impl SubRecorder for SummaryRecorder {
             for (k, v) in summary {
                 records
                     .records
-                    .entry(k.into_tag_infos())
+                    .entry(TagInfos::from_summary_key(k))
                     .or_default()
                     .merge_summary(&v);
             }
@@ -127,11 +127,12 @@ impl SubRecorder for SummaryRecorder {
                 if !t.extra_attachment().is_empty() {
                     let s = ls.summary_cur_record.take_and_reset();
                     if !s.is_empty() {
-                        records
-                            .records
-                            .entry(TagInfos::without_key_ranges(t))
-                            .or_default()
-                            .merge_summary(&s);
+                        let tag = if t.raw_key_ranges().is_empty() {
+                            t
+                        } else {
+                            TagInfos::from_summary_key(t.summary_key.clone())
+                        };
+                        records.records.entry(tag).or_default().merge_summary(&s);
                     }
                 }
             }
@@ -160,5 +161,67 @@ impl SubRecorder for SummaryRecorder {
 
     fn thread_created(&mut self, _id: Pid, store: &LocalStorage) {
         store.summary_enable.store(self.enabled, SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kvproto::kvrpcpb::Context;
+    use tikv_util::sys::thread;
+
+    use super::*;
+    use crate::{MAX_SUMMARY_RECORDS_LEN, ResourceTagFactory, ThreadPoolType};
+
+    #[test]
+    fn test_summary_recorder_keeps_one_entry_for_distinct_ranges() {
+        let factory = ResourceTagFactory::new_for_test();
+        let mut ctx = Context::default();
+        ctx.set_region_id(1);
+        ctx.set_resource_group_tag(b"resource-group".to_vec());
+        let storage = STORAGE.with(|s| s.borrow().clone());
+        let mut stores = std::iter::once((thread::thread_id(), storage.clone())).collect();
+        let mut recorder = SummaryRecorder::default();
+        let mut raw = RawRecords::default();
+        recorder.resume(&mut raw, &mut stores);
+
+        for index in 0..=MAX_SUMMARY_RECORDS_LEN {
+            let key = index.to_be_bytes().to_vec();
+            let tag = factory.new_tag_with_key_ranges(&ctx, vec![(key.clone(), key)]);
+            let _guard = tag.attach();
+            record_read_keys(1);
+        }
+        let inflight = factory.new_tag_with_key_ranges(&ctx, vec![(vec![0], vec![1])]);
+        let _guard = inflight.attach();
+        record_read_keys(2);
+        recorder.collect(&mut raw, &mut stores);
+
+        let key = Arc::new(TagInfos::from_rpc_context(&ctx));
+        let total_reads = MAX_SUMMARY_RECORDS_LEN as u32 + 3;
+        assert_eq!(raw.records.len(), 1);
+        assert_eq!(raw.records[&key].read_keys, total_reads);
+
+        for (range, cpu_ms) in [((vec![0], vec![1]), 30), ((vec![1], vec![2]), 12)] {
+            let cpu_tag = Arc::new(TagInfos::from_rpc_context_with_key_ranges(
+                &ctx,
+                vec![range],
+            ));
+            raw.records
+                .entry(cpu_tag)
+                .or_default()
+                .add_cpu_time(cpu_ms, ThreadPoolType::UnifiedRead);
+        }
+        let aggregated = raw.aggregate_by_extra_tag();
+        let group_total = &aggregated[&Arc::new(b"resource-group".to_vec())];
+        assert_eq!(group_total.read_keys, total_reads);
+        assert_eq!(group_total.cpu_time, 42);
+        assert_eq!(group_total.unified_read_cpu_time, 42);
+
+        let attached = storage.attached_tag.load_full().unwrap();
+        assert!(!attached.raw_key_ranges().is_empty());
+        raw.records.clear();
+        recorder.collect(&mut raw, &mut stores);
+        assert!(raw.records.is_empty());
     }
 }

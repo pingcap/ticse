@@ -61,7 +61,9 @@ use resource_control::CpuTokenHandle;
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
-use tikv_util::{deadline::Deadline, memory::HeapSize, time::Duration};
+use tikv_util::{
+    codec::bytes::encode_bytes_maybe_empty, deadline::Deadline, memory::HeapSize, time::Duration,
+};
 use tipb::ResourceGroupTag;
 use txn_types::TsSet;
 
@@ -406,15 +408,12 @@ impl ReqContextInner {
 /// Returns the ascending raw outer-key span `(min_start, max_end)` across
 /// `ranges`, where an empty `end` denotes an unbounded upper endpoint.
 fn raw_key_span(ranges: &[coppb::KeyRange]) -> Option<(&[u8], &[u8])> {
-    let first = ranges.first()?;
+    let (first, remaining) = ranges.split_first()?;
     let mut start = first.get_start();
     let mut end = first.get_end();
-    for range in &ranges[1..] {
-        let next_start = range.get_start();
+    for range in remaining {
+        start = start.min(range.get_start());
         let next_end = range.get_end();
-        if next_start < start {
-            start = next_start;
-        }
         // An empty end is unbounded and therefore greater than every finite end.
         if !end.is_empty() && (next_end.is_empty() || next_end > end) {
             end = next_end;
@@ -486,12 +485,24 @@ impl ReqContext {
         build_task_id(self.txn_start_ts.into_inner(), self.context.get_task_id())
     }
 
-    /// Returns the ascending raw outer-key span `(min_start, max_end)` across
-    /// all request ranges, or `None` when `ranges` is empty.
+    /// Returns the ascending raw outer-key span across the request's ranges.
     #[inline]
     pub(crate) fn raw_key_span(&self) -> Option<(&[u8], &[u8])> {
         (!self.ranges.is_empty())
             .then_some((self.lower_bound.as_slice(), self.upper_bound.as_slice()))
+    }
+
+    /// Returns the non-empty ascending data-encoded outer-key span across the
+    /// request's ranges, preserving an empty upper bound as unbounded.
+    #[inline]
+    pub(crate) fn encoded_key_span(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (start, end) = self.raw_key_span()?;
+        (end.is_empty() || start < end).then(|| {
+            (
+                encode_bytes_maybe_empty(start),
+                encode_bytes_maybe_empty(end),
+            )
+        })
     }
 }
 
@@ -635,43 +646,50 @@ mod tests {
         assert_eq!(ctx.0.as_ref().clone(), inner);
     }
 
+    pub(super) fn req_ctx(
+        context: kvrpcpb::Context,
+        ranges: &[(&[u8], &[u8])],
+        descending: bool,
+    ) -> ReqContext {
+        let ranges = ranges
+            .iter()
+            .map(|&(start, end)| coppb::KeyRange {
+                start: start.to_vec(),
+                end: end.to_vec(),
+                ..Default::default()
+            })
+            .collect();
+        ReqContext::new(
+            context,
+            ranges,
+            Duration::from_secs(1),
+            None,
+            Some(descending),
+            TimeStamp::max(),
+            None,
+            None,
+        )
+    }
+
     #[test]
     fn test_req_ctx_raw_key_span_handles_empty_unordered_and_unbounded() {
-        let make_range = |start: &[u8], end: &[u8]| coppb::KeyRange {
-            start: start.to_vec(),
-            end: end.to_vec(),
-            ..Default::default()
-        };
-
-        let empty_ctx = ReqContext::default_for_test();
-        assert_eq!(empty_ctx.raw_key_span(), None);
-
-        let unordered_ctx = ReqContext::new(
-            kvrpcpb::Context::default(),
-            vec![make_range(b"m", b"z"), make_range(b"a", b"d")],
-            Duration::from_secs(1),
-            None,
-            None,
-            TimeStamp::max(),
-            None,
-            None,
+        type Span<'a> = (&'a [u8], &'a [u8]);
+        let cases: &[(&[Span<'_>], Option<Span<'_>>)] = &[
+            (&[], None),
+            (&[(b"m", b"z"), (b"a", b"d")], Some((b"a", b"z"))),
+            (&[(b"a", b""), (b"m", b"z")], Some((b"a", b""))),
+        ];
+        for &(ranges, expected) in cases {
+            let ctx = req_ctx(Default::default(), ranges, false);
+            assert_eq!(ctx.raw_key_span(), expected);
+            assert_eq!(
+                ctx.encoded_key_span(),
+                expected.map(|(s, e)| (encode_bytes_maybe_empty(s), encode_bytes_maybe_empty(e)))
+            );
+        }
+        assert_eq!(
+            req_ctx(Default::default(), &[(b"k", b"k")], false).encoded_key_span(),
+            None
         );
-        assert_eq!(unordered_ctx.raw_key_span(), Some((&b"a"[..], &b"z"[..])));
-        assert_eq!(unordered_ctx.lower_bound, b"a");
-        assert_eq!(unordered_ctx.upper_bound, b"z");
-
-        let unbounded_ctx = ReqContext::new(
-            kvrpcpb::Context::default(),
-            vec![make_range(b"a", b""), make_range(b"m", b"z")],
-            Duration::from_secs(1),
-            None,
-            None,
-            TimeStamp::max(),
-            None,
-            None,
-        );
-        assert_eq!(unbounded_ctx.raw_key_span(), Some((&b"a"[..], &b""[..])));
-        assert_eq!(unbounded_ctx.lower_bound, b"a");
-        assert!(unbounded_ctx.upper_bound.is_empty());
     }
 }

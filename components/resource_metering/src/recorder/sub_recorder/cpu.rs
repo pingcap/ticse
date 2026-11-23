@@ -183,21 +183,14 @@ mod tests {
     fn test_cleanup_evicts_exited_threads() {
         let live_tid = thread::thread_id();
         let exited_tid = live_tid.wrapping_add(1_000_000);
-        let live_store = LocalStorage::default();
-        let exited_store = LocalStorage::default();
-
+        let store = LocalStorage::default();
         let mut recorder = CpuRecorder::default();
-        recorder.thread_created(live_tid, &live_store);
-        recorder.thread_created(exited_tid, &exited_store);
-        assert_eq!(recorder.thread_stats.len(), 2);
-
-        let mut thread_stores = HashMap::default();
-        thread_stores.insert(live_tid, live_store);
-        let mut records = RawRecords::default();
-        recorder.cleanup(&mut records, &mut thread_stores);
+        recorder.thread_created(live_tid, &store);
+        recorder.thread_created(exited_tid, &store);
+        let mut stores = std::iter::once((live_tid, store)).collect();
+        recorder.cleanup(&mut RawRecords::default(), &mut stores);
 
         assert_eq!(recorder.thread_stats.len(), 1);
         assert!(recorder.thread_stats.contains_key(&live_tid));
-        assert!(!recorder.thread_stats.contains_key(&exited_tid));
     }
 }

@@ -2703,36 +2703,9 @@ impl PdRunner {
         self.is_hb_receiver_scheduled = true;
     }
 
-    // Accept per-Region stats only while this store has a live local Region in
-    // `region_map` or an active kvengine shard (which covers newly added
-    // Follower replicas serving Stale/Replica Reads once snapshot apply creates
-    // their kvengine shard, before any leader Heartbeat reaches PdRunner).
+    // Follower shards can serve stale reads before their first heartbeat.
     fn has_live_local_region(&self, region_id: u64) -> bool {
         self.region_map.get(region_id).is_some() || self.kv.get_shard(region_id).is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_region_peer_stat(&self, region_id: u64) -> bool {
-        self.region_peers.contains_key(&region_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_region_bucket(&self, region_id: u64) -> bool {
-        self.region_buckets.contains_key(&region_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_region_cpu_record(&self, region_id: u64) -> bool {
-        self.region_cpu_records_since_region_heartbeat
-            .contains_key(&region_id)
-            || self
-                .region_cpu_records_since_store_heartbeat
-                .contains_key(&region_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn store_stat(&self) -> &StoreStat {
-        &self.store_stat
     }
 
     fn handle_read_stats(&mut self, mut read_stats: ReadStats) {
@@ -2753,8 +2726,9 @@ impl PdRunner {
                 .add_query_stats(&region_info.query_stats.0);
             true
         });
+        // add_flow records Region totals for every bucket observation.
         for (region_id, region_buckets) in mem::take(&mut read_stats.region_buckets) {
-            if self.has_live_local_region(region_id) {
+            if read_stats.region_infos.contains_key(&region_id) {
                 self.merge_buckets(region_buckets);
             }
         }
@@ -2783,14 +2757,9 @@ impl PdRunner {
     // which is the read load portion of the write path.
     // TODO: more accurate CPU consumption of a specified region.
     fn handle_region_cpu_records(&mut self, records: Arc<RawRecords>) {
-        let mut has_inactive = false;
         for (tag, record) in &records.records {
-            if tag.store_id() != self.store_id {
-                continue;
-            }
             let region_id = tag.region_id();
-            if !self.has_live_local_region(region_id) {
-                has_inactive = true;
+            if tag.store_id() != self.store_id || !self.has_live_local_region(region_id) {
                 continue;
             }
             self.region_cpu_records_since_region_heartbeat
@@ -2802,25 +2771,7 @@ impl PdRunner {
                 .or_default()
                 .merge_raw_record(record);
         }
-        if has_inactive {
-            let mut filtered = RawRecords {
-                begin_unix_time_secs: records.begin_unix_time_secs,
-                duration: records.duration,
-                records: HashMap::default(),
-            };
-            for (tag, record) in &records.records {
-                if tag.store_id() == self.store_id && !self.has_live_local_region(tag.region_id()) {
-                    continue;
-                }
-                filtered.records.insert(tag.clone(), *record);
-            }
-            if !filtered.records.is_empty() {
-                self.stats_monitor.maybe_send_cpu_stats(&Arc::new(filtered));
-            }
-        } else {
-            // Send Region CPU info to AutoSplitController inside the stats_monitor.
-            self.stats_monitor.maybe_send_cpu_stats(&records);
-        }
+        self.stats_monitor.maybe_send_cpu_stats(&records);
     }
 
     fn handle_destroy_peer(&mut self, region_id: u64, keyspace_id: Option<u32>) {
@@ -4159,7 +4110,6 @@ mod tests {
     use online_config::{ConfigChange, ConfigManager, ConfigValue};
     use pd_client::{Config as PdClientConfig, PdClient, keyspace::init_keyspace_manager};
     use protobuf::Message;
-    use resource_metering::{RawRecord, TagInfos, ThreadPoolType};
     use security::SecurityConfig;
     use test_pd_client::PdWrapper;
     use tikv_util::config::VersionTrack;
@@ -4360,86 +4310,56 @@ mod tests {
         );
     }
 
-    fn tag(store_id: u64, region_id: u64) -> Arc<TagInfos> {
-        Arc::new(TagInfos::new(
-            store_id,
-            region_id,
-            region_id + 10,
-            vec![],
-            Arc::default(),
-        ))
-    }
-
     #[test]
-    fn test_handle_region_cpu_records_tracks_pool_breakdown() {
-        let (engines, _temp_dir) = crate::store::tests::new_test_engines();
-        let config = RfStoreConfig::default();
-        let (peer_sender, _) = crate::raft_router_peer_channel(0);
-        let (store_sender, _) = tikv_util::mpsc::unbounded();
-        let pd_worker = tikv_util::worker::LazyWorker::new("test-cpu-records-pd");
-        let background_worker = tikv_util::worker::Worker::new("test-cpu-records-bg");
-        let pool = yatp::Builder::new("test-cpu-records-pool")
-            .max_thread_count(1)
-            .build_future_pool();
-        let config_tracker =
-            Arc::new(VersionTrack::new(config.clone())).tracker("test-cpu-records-cold".to_owned());
-        let mut runner = PdRunner::new(
-            &config,
-            config_tracker,
-            1,
-            Arc::new(test_pd_client::TestPdClient::new(1, false)),
-            RaftRouter::new(peer_sender, store_sender),
-            Arc::default(),
-            pd_worker.scheduler(),
-            AutoSplitController::new(raftstore::store::SplitConfigManager::default(), 1, 1, None),
-            CollectorRegHandle::new_for_test(),
-            ConcurrencyManager::new(1.into()),
-            pool.remote().clone(),
-            background_worker.remote(),
-            engines.kv.clone(),
-            CpuUtilCollector::new("test-cpu-records-".into()),
-            TransferLeaderLimiter::new(resource_control::Config::default()),
-            config.skip_storage_size_metrics_threshold.0,
-            false,
-            HealthController::new(),
-        );
+    fn test_region_stats_and_cpu_records_follow_shard_lifecycle() {
+        use crate::store::tests::test_pd_worker::{deliver_region_stats, with_test_pd_runner};
 
-        let mut record = RawRecord::default();
-        record.add_cpu_time(11, ThreadPoolType::UnifiedRead);
-        record.add_cpu_time(13, ThreadPoolType::Scheduler);
-        record.add_cpu_time(17, ThreadPoolType::Unknown);
+        with_test_pd_runner(|runner, engines| {
+            let check = |runner: &PdRunner, live: bool| {
+                assert_eq!(runner.region_peers.contains_key(&1), live);
+                if live {
+                    let stats = &runner.region_peers[&1];
+                    assert_eq!(stats.read_bytes, 128);
+                    assert_eq!(stats.query_stats.0.get_commit(), 1);
+                }
+                assert_eq!(runner.region_buckets.contains_key(&1), live);
+                for map in [
+                    &runner.region_cpu_records_since_region_heartbeat,
+                    &runner.region_cpu_records_since_store_heartbeat,
+                ] {
+                    assert_eq!(map.contains_key(&1), live);
+                    if live {
+                        let cpu = &map[&1];
+                        assert_eq!(cpu.cpu_time_ms, 41);
+                        assert_eq!(cpu.unified_read_cpu_time_ms, 11);
+                        assert_eq!(cpu.scheduler_cpu_time_ms, 13);
+                    }
+                }
+            };
 
-        let mut records = RawRecords::default();
-        // Region 1 has a live kvengine shard on store 1.
-        records.records.insert(tag(1, 1), record);
-        // Foreign-store and non-live local regions must be ignored.
-        records.records.insert(tag(2, 1), {
-            let mut record = RawRecord::default();
-            record.add_cpu_time(100, ThreadPoolType::UnifiedRead);
-            record
+            // A follower can serve stale reads as soon as its shard exists.
+            assert!(runner.region_map.get(1).is_none());
+            deliver_region_stats(runner, 1);
+            check(runner, true);
+
+            assert!(engines.kv.remove_shard(1));
+            runner.handle_destroy_peer(1, None);
+            check(runner, false);
+            deliver_region_stats(runner, 1);
+            check(runner, false);
+            let store = &runner.store_stat;
+            assert_eq!(store.engine_total_bytes_read, 256);
+            assert_eq!(store.engine_total_keys_read, 10);
+            assert_eq!(store.engine_total_query_num.0.get_get(), 2);
+            assert_eq!(store.engine_total_query_num.0.get_commit(), 2);
+
+            engines
+                .kv
+                .ingest(crate::store::initial_change_set(1, 2), true)
+                .unwrap();
+            deliver_region_stats(runner, 1);
+            check(runner, true);
         });
-        records.records.insert(tag(1, 99), {
-            let mut record = RawRecord::default();
-            record.add_cpu_time(50, ThreadPoolType::Scheduler);
-            record
-        });
-
-        runner.run(PdTask::RegionCpuRecords(Arc::new(records)));
-
-        for map in [
-            &runner.region_cpu_records_since_region_heartbeat,
-            &runner.region_cpu_records_since_store_heartbeat,
-        ] {
-            let region_record = map.get(&1).unwrap();
-            assert_eq!(region_record.cpu_time_ms, 41);
-            assert_eq!(region_record.unified_read_cpu_time_ms, 11);
-            assert_eq!(region_record.scheduler_cpu_time_ms, 13);
-            assert!(!map.contains_key(&2));
-            assert!(!map.contains_key(&99));
-        }
-
-        runner.shutdown();
-        background_worker.stop();
     }
 
     #[test]

@@ -10,7 +10,7 @@ use collections::HashMap;
 use crossbeam::atomic::AtomicCell;
 use tikv_util::sys::thread::Pid;
 
-use crate::{SummaryTagEntry, TagInfos, model::SummaryRecord};
+use crate::{SummaryTagKey, TagInfos, model::SummaryRecord};
 
 thread_local! {
     /// `STORAGE` is a thread-localized instance of [LocalStorage].
@@ -30,7 +30,7 @@ pub struct LocalStorage {
     pub attached_tag: SharedTagInfos,
     pub summary_enable: Arc<AtomicBool>,
     pub summary_cur_record: Arc<SummaryRecord>,
-    pub summary_records: Arc<Mutex<HashMap<SummaryTagEntry, SummaryRecord>>>,
+    pub(crate) summary_records: Arc<Mutex<HashMap<SummaryTagKey, SummaryRecord>>>,
 }
 
 /// This structure is transmitted as a event in [Scheduler] of [Recorder].

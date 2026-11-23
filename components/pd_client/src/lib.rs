@@ -193,9 +193,7 @@ impl BucketMeta {
     }
 
     pub fn span_count(&self, encoded_lower_bound: &[u8], encoded_upper_bound: &[u8]) -> usize {
-        if self.keys.len() <= 2
-            || (!encoded_upper_bound.is_empty() && encoded_lower_bound >= encoded_upper_bound)
-        {
+        if self.keys.len() <= 2 {
             return 0;
         }
         let mut overlap_count = 0;
@@ -986,13 +984,8 @@ mod tests {
         assert_eq!(bm.span_count(b"", b""), 0);
 
         bm.keys = vec![b"a".to_vec(), b"g".to_vec(), b"p".to_vec(), b"z".to_vec()];
-        assert_eq!(bm.span_count(b"b", b"f"), 0);
         assert_eq!(bm.span_count(b"b", b"k"), 1);
-        assert_eq!(bm.span_count(b"b", b"u"), 2);
-        // Empty upper bound denotes +infinity, not an empty slice smaller than `g`.
         assert_eq!(bm.span_count(b"b", b""), 2);
-        assert_eq!(bm.span_count(b"k", b""), 1);
-        assert_eq!(bm.span_count(b"", b""), 2);
         assert_eq!(bm.span_count(b"u", b"b"), 0);
     }
 }

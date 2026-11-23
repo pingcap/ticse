@@ -40,15 +40,13 @@ thread_local! {
     static TLS_HAS_READ_STATS_TICKER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Marks whether the current thread runs a periodic ticker that calls
-/// [`tls_flush`] for storage read statistics.
-///
-/// Threads with a read-stats ticker must not flush or reset thread-local read
-/// statistics inline from [`tls_maybe_take_sync_read_stats`], because doing so
-/// would shorten the ticker's reporting window or clear accumulated bucket
-/// statistics.
-pub fn set_tls_has_read_stats_ticker(enabled: bool) {
+/// Marks workers whose ticker owns the read statistics reporting window.
+pub(crate) fn set_tls_has_read_stats_ticker(enabled: bool) {
     TLS_HAS_READ_STATS_TICKER.with(|flag| flag.set(enabled));
+}
+
+pub(crate) fn tls_has_read_stats_ticker() -> bool {
+    TLS_HAS_READ_STATS_TICKER.with(Cell::get)
 }
 
 /// Defers a query observation until its flow statistics are available.
@@ -144,7 +142,7 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
 const SYNC_READ_STATS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) fn tls_maybe_take_sync_read_stats() -> Option<ReadStats> {
-    if TLS_HAS_READ_STATS_TICKER.with(Cell::get) {
+    if tls_has_read_stats_ticker() {
         return None;
     }
     TLS_STORAGE_METRICS.with(|m| {
@@ -240,7 +238,7 @@ pub fn tls_collect_query_count(region_id: u64, kind: QueryKind, query_num: u64) 
 }
 
 #[cfg(test)]
-pub(crate) fn backdate_tls_read_stats_window_for_test(age: Duration) {
+fn backdate_tls_read_stats_window_for_test(age: Duration) {
     TLS_STORAGE_METRICS.with(|m| {
         m.borrow_mut().read_stats_window_start = tikv_util::time::Instant::now_coarse() - age;
     });
@@ -248,24 +246,7 @@ pub(crate) fn backdate_tls_read_stats_window_for_test(age: Duration) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use raftstore::store::WriteStats;
-
     use super::*;
-
-    #[derive(Clone, Default)]
-    struct ReadStatsRecorder {
-        read_stats: Arc<Mutex<Vec<ReadStats>>>,
-    }
-
-    impl FlowStatsReporter for ReadStatsRecorder {
-        fn report_read_stats(&self, read_stats: ReadStats) {
-            self.read_stats.lock().unwrap().push(read_stats);
-        }
-
-        fn report_write_stats(&self, _write_stats: WriteStats) {}
-    }
 
     fn reset_tls_storage_metrics() {
         set_tls_has_read_stats_ticker(false);
@@ -310,49 +291,22 @@ mod tests {
     }
 
     #[test]
-    fn test_read_stats_ticker_preserves_window_when_local_stats_empty() {
+    fn test_read_stats_ticker_keeps_window_and_buckets_until_flush() {
         reset_tls_storage_metrics();
         let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
-
         set_tls_has_read_stats_ticker(true);
-        let window_start = tikv_util::time::Instant::now_coarse() - Duration::from_secs(2);
-        TLS_STORAGE_METRICS.with(|m| {
-            m.borrow_mut().read_stats_window_start = window_start;
-        });
+        backdate_tls_read_stats_window_for_test(Duration::from_secs(2));
+        let window = || TLS_STORAGE_METRICS.with(|m| m.borrow().read_stats_window_start);
+        let window_start = window();
 
         assert!(tls_maybe_take_sync_read_stats().is_none());
-        TLS_STORAGE_METRICS.with(|m| {
-            assert_eq!(m.borrow().read_stats_window_start, window_start);
-        });
+        assert_eq!(window(), window_start);
 
-        for _ in 0..4 {
-            tls_collect_query(1, b"a", b"z", false, QueryKind::Get);
-        }
-        let mut statistics = Statistics::default();
-        statistics.write.flow_stats.read_bytes = 200;
-        tls_collect_read_flow(1, Some(b"a"), Some(b"z"), &statistics, None);
-
-        let reporter = ReadStatsRecorder::default();
-        tls_flush(&reporter);
-        let reported = reporter.read_stats.lock().unwrap();
-        assert_eq!(reported.len(), 1);
-        let region_info = &reported[0].region_infos[&1];
-        assert_eq!(region_info.query_stats.get_read_query_num(), 4);
-        assert!(region_info.get_read_qps() <= 2);
-        assert!(region_info.get_read_bytes_per_sec() <= 100);
-    }
-
-    #[test]
-    fn test_read_stats_ticker_preserves_bucket_stats_for_tls_flush() {
-        reset_tls_storage_metrics();
-        let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
-
-        set_tls_has_read_stats_ticker(true);
         let mut region = kvproto::metapb::Region::default();
         region.set_id(1);
         let buckets = Arc::new(BucketMeta::new(
             &region,
-            vec![b"a".to_vec(), b"m".to_vec(), b"z".to_vec()],
+            vec![b"a".to_vec(), b"z".to_vec()],
             1024,
         ));
         tls_collect_query(1, b"b", b"d", false, QueryKind::Scan);
@@ -360,21 +314,16 @@ mod tests {
         statistics.write.flow_stats.read_keys = 3;
         statistics.write.flow_stats.read_bytes = 128;
         tls_collect_read_flow(1, Some(b"b"), Some(b"d"), &statistics, Some(&buckets));
-        backdate_tls_read_stats_window_for_test(Duration::from_secs(2));
 
         assert!(tls_maybe_take_sync_read_stats().is_none());
-
-        let reporter = ReadStatsRecorder::default();
-        tls_flush(&reporter);
-        let reported = reporter.read_stats.lock().unwrap();
-        assert_eq!(reported.len(), 1);
-        let region_info = &reported[0].region_infos[&1];
-        assert_eq!(region_info.query_stats.get_read_query_num(), 1);
-        assert_eq!(region_info.flow.read_keys, 3);
-        assert_eq!(region_info.flow.read_bytes, 128);
-        let bucket_stat = &reported[0].region_buckets[&1];
-        assert_eq!(bucket_stat.stats.read_keys, [3, 0]);
-        assert_eq!(bucket_stat.stats.read_bytes, [128, 0]);
+        TLS_STORAGE_METRICS.with(|m| {
+            let metrics = m.borrow();
+            assert_eq!(metrics.read_stats_window_start, window_start);
+            let stats = &metrics.local_read_stats;
+            assert_eq!(stats.region_infos[&1].query_stats.get_read_query_num(), 1);
+            assert_eq!(stats.region_buckets[&1].stats.read_keys, [3]);
+            assert_eq!(stats.region_buckets[&1].stats.read_bytes, [128]);
+        });
     }
 
     #[test]

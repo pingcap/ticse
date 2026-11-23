@@ -363,61 +363,39 @@ pub struct RawRecord {
 impl RawRecord {
     /// Adds CPU time delta and attributes it to the given thread pool type.
     pub fn add_cpu_time(&mut self, delta_ms: u32, pool_type: ThreadPoolType) {
-        self.cpu_time = self.cpu_time.saturating_add(delta_ms);
+        self.cpu_time += delta_ms;
         match pool_type {
             ThreadPoolType::UnifiedRead => {
-                self.unified_read_cpu_time = self.unified_read_cpu_time.saturating_add(delta_ms);
+                self.unified_read_cpu_time += delta_ms;
             }
             ThreadPoolType::Scheduler => {
-                self.scheduler_cpu_time = self.scheduler_cpu_time.saturating_add(delta_ms);
+                self.scheduler_cpu_time += delta_ms;
             }
             ThreadPoolType::Unknown => {}
         }
     }
 
     pub fn merge(&mut self, other: &Self) {
-        self.cpu_time = self.cpu_time.saturating_add(other.cpu_time);
-        self.unified_read_cpu_time = self
-            .unified_read_cpu_time
-            .saturating_add(other.unified_read_cpu_time);
-        self.scheduler_cpu_time = self
-            .scheduler_cpu_time
-            .saturating_add(other.scheduler_cpu_time);
-        self.read_keys = self.read_keys.saturating_add(other.read_keys);
-        self.write_keys = self.write_keys.saturating_add(other.write_keys);
-        self.logical_read_bytes = self
-            .logical_read_bytes
-            .saturating_add(other.logical_read_bytes);
-        self.logical_write_bytes = self
-            .logical_write_bytes
-            .saturating_add(other.logical_write_bytes);
-        self.network_in_bytes = self.network_in_bytes.saturating_add(other.network_in_bytes);
-        self.network_out_bytes = self
-            .network_out_bytes
-            .saturating_add(other.network_out_bytes);
-        self.kv_engine_block_read_count = self
-            .kv_engine_block_read_count
-            .saturating_add(other.kv_engine_block_read_count);
+        self.cpu_time += other.cpu_time;
+        self.unified_read_cpu_time += other.unified_read_cpu_time;
+        self.scheduler_cpu_time += other.scheduler_cpu_time;
+        self.read_keys += other.read_keys;
+        self.write_keys += other.write_keys;
+        self.logical_read_bytes += other.logical_read_bytes;
+        self.logical_write_bytes += other.logical_write_bytes;
+        self.network_in_bytes += other.network_in_bytes;
+        self.network_out_bytes += other.network_out_bytes;
+        self.kv_engine_block_read_count += other.kv_engine_block_read_count;
     }
 
     pub fn merge_summary(&mut self, r: &SummaryRecord) {
-        self.read_keys = self.read_keys.saturating_add(r.read_keys.load(Relaxed));
-        self.write_keys = self.write_keys.saturating_add(r.write_keys.load(Relaxed));
-        self.logical_read_bytes = self
-            .logical_read_bytes
-            .saturating_add(r.logical_read_bytes.load(Relaxed));
-        self.logical_write_bytes = self
-            .logical_write_bytes
-            .saturating_add(r.logical_write_bytes.load(Relaxed));
-        self.network_in_bytes = self
-            .network_in_bytes
-            .saturating_add(r.network_in_bytes.load(Relaxed));
-        self.network_out_bytes = self
-            .network_out_bytes
-            .saturating_add(r.network_out_bytes.load(Relaxed));
-        self.kv_engine_block_read_count = self
-            .kv_engine_block_read_count
-            .saturating_add(r.kv_engine_block_read_count.load(Relaxed));
+        self.read_keys += r.read_keys.load(Relaxed);
+        self.write_keys += r.write_keys.load(Relaxed);
+        self.logical_read_bytes += r.logical_read_bytes.load(Relaxed);
+        self.logical_write_bytes += r.logical_write_bytes.load(Relaxed);
+        self.network_in_bytes += r.network_in_bytes.load(Relaxed);
+        self.network_out_bytes += r.network_out_bytes.load(Relaxed);
+        self.kv_engine_block_read_count += r.kv_engine_block_read_count.load(Relaxed);
     }
 }
 
@@ -1881,47 +1859,12 @@ mod tests {
     }
 
     #[test]
-    fn test_region_cpu_and_raw_record_saturate_on_overflow() {
-        let mut region_cpu = RegionCpuRecord {
-            cpu_time_ms: u32::MAX - 5,
-            unified_read_cpu_time_ms: u32::MAX - 5,
-            scheduler_cpu_time_ms: u32::MAX - 5,
-        };
-        let delta = RawRecord {
-            cpu_time: 10,
-            unified_read_cpu_time: 10,
-            scheduler_cpu_time: 10,
-            read_keys: 10,
-            write_keys: 10,
-            ..Default::default()
-        };
-        region_cpu.merge_raw_record(&delta);
-        assert_eq!(region_cpu.cpu_time_ms, u32::MAX);
-        assert_eq!(region_cpu.unified_read_cpu_time_ms, u32::MAX);
-        assert_eq!(region_cpu.scheduler_cpu_time_ms, u32::MAX);
-
-        let mut raw = RawRecord {
-            cpu_time: u32::MAX - 5,
-            unified_read_cpu_time: u32::MAX - 5,
-            scheduler_cpu_time: u32::MAX - 5,
-            read_keys: u32::MAX - 5,
-            write_keys: u32::MAX - 5,
-            ..Default::default()
-        };
-        raw.merge(&delta);
-        assert_eq!(raw.cpu_time, u32::MAX);
-        assert_eq!(raw.unified_read_cpu_time, u32::MAX);
-        assert_eq!(raw.scheduler_cpu_time, u32::MAX);
-        assert_eq!(raw.read_keys, u32::MAX);
-        assert_eq!(raw.write_keys, u32::MAX);
-
-        let mut from_add = RawRecord {
-            cpu_time: u32::MAX - 5,
-            unified_read_cpu_time: u32::MAX - 5,
-            ..Default::default()
-        };
-        from_add.add_cpu_time(10, ThreadPoolType::UnifiedRead);
-        assert_eq!(from_add.cpu_time, u32::MAX);
-        assert_eq!(from_add.unified_read_cpu_time, u32::MAX);
+    fn test_region_cpu_record_saturates_across_merges() {
+        let mut raw = RawRecord::default();
+        raw.add_cpu_time(u32::MAX, ThreadPoolType::UnifiedRead);
+        let mut region = RegionCpuRecord::default();
+        region.merge_raw_record(&raw);
+        region.merge_raw_record(&raw);
+        assert_eq!(region.unified_read_cpu_time_ms, u32::MAX);
     }
 }

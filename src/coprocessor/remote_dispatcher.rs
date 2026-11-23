@@ -1303,13 +1303,12 @@ fn collect_remote_scan_statistics(exec_details: Option<&ExecDetailsV2>, dest: &m
             // but it should be enough here.
             dest.write.next = scan_detail_v2.total_versions as usize;
             dest.total_size = scan_detail_v2.total_versions_size as usize;
-            dest.write.flow_stats.read_keys = scan_detail_v2.total_versions as usize;
+            dest.write.flow_stats.read_keys = dest.write.next;
             // `tikv-worker` discounts `total_versions_size` by `SIZE_DISCOUNT_PERCENT`
             // for TiDB client RU billing (`ExecDetailsV2`), while PD and load-split
             // flow accounting require undiscounted physical bytes.
-            dest.write.flow_stats.read_bytes = (scan_detail_v2.total_versions_size as usize)
-                .saturating_mul(100)
-                / SIZE_DISCOUNT_PERCENT;
+            dest.write.flow_stats.read_bytes =
+                dest.total_size.saturating_mul(100) / SIZE_DISCOUNT_PERCENT;
         }
     }
 }
@@ -2755,10 +2754,6 @@ mod tests {
         assert_eq!(stats.write.processed_keys, 12);
         assert_eq!(stats.processed_size, 480);
         assert_eq!(stats.write.next, 25);
-        // `total_size` preserves the worker-discounted value for client
-        // `ExecDetailsV2`, while `flow_stats.read_bytes` scales
-        // `SIZE_DISCOUNT_PERCENT` back to physical bytes for PD and load-split
-        // accounting.
         assert_eq!(stats.total_size, 1024);
         assert_eq!(stats.write.flow_stats.read_keys, 25);
         assert_eq!(

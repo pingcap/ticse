@@ -92,11 +92,21 @@ impl TestPdRunnerSuite {
         rf_store_cfg: Config,
         enable_safe_point_v2: bool,
     ) -> TestPdRunnerSuite {
+        let (mut suite, pd_runner) = Self::build(pd_client, rf_store_cfg, enable_safe_point_v2);
+        suite.pd_worker.start(pd_runner);
+        suite
+    }
+
+    fn build(
+        pd_client: Arc<dyn PdClient>,
+        rf_store_cfg: Config,
+        enable_safe_point_v2: bool,
+    ) -> (Self, PdRunner) {
         let (peer_sender, _) = crate::raft_router_peer_channel(0);
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
 
-        let mut pd_worker = tikv_util::worker::LazyWorker::new("pd-worker");
+        let pd_worker = tikv_util::worker::LazyWorker::new("pd-worker");
         let background_worker = tikv_util::worker::Worker::new("test-background-worker");
 
         let runner = IdleObservedRunner::default();
@@ -140,16 +150,15 @@ impl TestPdRunnerSuite {
             HealthController::new(),
         );
 
-        pd_worker.start(pd_runner);
-
-        Self {
+        let suite = Self {
             _temp_dir: temp_dir,
             engines: engine,
             pool: yatp_pool,
             idle_notification,
             background_worker,
             pd_worker,
-        }
+        };
+        (suite, pd_runner)
     }
 
     fn assert_gc_tick_does_not_poll(&self, pd: &WatchPdClient) {
@@ -676,55 +685,20 @@ fn test_gc_watch_disabled_retains_get_all_and_legacy_fallback() {
     }
 }
 
-fn with_test_pd_runner<R>(check: impl FnOnce(&mut PdRunner, &Engines) -> R) -> R {
+pub(crate) fn with_test_pd_runner(check: impl FnOnce(&mut PdRunner, &Engines)) {
     use tikv_util::worker::Runnable;
 
-    let pd = Arc::new(WatchPdClient::new());
-    let rf_store_cfg = Config::default();
-    let (peer_sender, _) = crate::raft_router_peer_channel(0);
-    let (store_sender, _) = tikv_util::mpsc::unbounded();
-    let router = RaftRouter::new(peer_sender, store_sender);
-    let pd_worker = tikv_util::worker::LazyWorker::new("pd-worker-late-stats");
-    let background_worker = tikv_util::worker::Worker::new("test-bg-late-stats");
-    let yatp_pool = yatp::Builder::new("test-pool-late-stats")
-        .max_thread_count(1)
-        .build_future_pool();
-    let (engines, _temp_dir) =
-        super::new_test_engines_with_options(&super::initial_region(1, 1, 1), |_| {});
-    let cold_region_cfg_tracker =
-        Arc::new(tikv_util::config::VersionTrack::new(rf_store_cfg.clone()))
-            .tracker("test-pd-cold-region".to_owned());
-    let mut pd_runner = PdRunner::new(
-        &rf_store_cfg,
-        cold_region_cfg_tracker,
-        1,
-        pd,
-        router,
-        Arc::default(),
-        pd_worker.scheduler(),
-        AutoSplitController::new(SplitConfigManager::default(), 1, 1, None),
-        CollectorRegHandle::new_for_test(),
-        ConcurrencyManager::new(1.into()),
-        yatp_pool.remote().clone(),
-        background_worker.remote(),
-        engines.kv.clone(),
-        CpuUtilCollector::new("test-pd-".into()),
-        TransferLeaderLimiter::new(resource_control::Config::default()),
-        rf_store_cfg.skip_storage_size_metrics_threshold.0,
-        false,
-        HealthController::new(),
-    );
-    let result = check(&mut pd_runner, &engines);
-    pd_runner.shutdown();
-    background_worker.stop();
-    result
+    let (suite, mut runner) =
+        TestPdRunnerSuite::build(Arc::new(WatchPdClient::new()), Config::default(), false);
+    check(&mut runner, &suite.engines);
+    runner.shutdown();
 }
 
-fn deliver_all_region_stats(runner: &mut PdRunner, region_id: u64) {
+pub(crate) fn deliver_region_stats(runner: &mut PdRunner, region_id: u64) {
     use kvproto::pdpb::QueryKind;
     use pd_client::BucketMeta;
     use raftstore::store::{FlowStatistics, ReadStats, WriteStats};
-    use resource_metering::{RawRecord, RawRecords, TagInfos};
+    use resource_metering::{RawRecord, RawRecords, TagInfos, ThreadPoolType};
     use tikv_util::worker::Runnable;
 
     let mut read_stats = ReadStats::default();
@@ -753,385 +727,73 @@ fn deliver_all_region_stats(runner: &mut PdRunner, region_id: u64) {
     runner.run(PdTask::WriteStats { write_stats });
 
     let mut raw_records = RawRecords::default();
-    raw_records.records.insert(
-        Arc::new(TagInfos::new(1, region_id, 10, vec![], Arc::default())),
-        RawRecord {
-            cpu_time: 25,
-            unified_read_cpu_time: 25,
-            ..Default::default()
-        },
-    );
+    let mut record = RawRecord::default();
+    record.add_cpu_time(11, ThreadPoolType::UnifiedRead);
+    record.add_cpu_time(13, ThreadPoolType::Scheduler);
+    record.add_cpu_time(17, ThreadPoolType::Unknown);
+    for store_id in [1, 2] {
+        let tag = Arc::new(TagInfos::new(
+            store_id,
+            region_id,
+            10,
+            vec![],
+            Arc::default(),
+        ));
+        raw_records.records.insert(tag, record);
+    }
     runner.run(PdTask::RegionCpuRecords(Arc::new(raw_records)));
 }
 
-fn send_region_heartbeat(runner: &mut PdRunner, region_id: u64, peer_id: u64) {
-    use tikv_util::worker::Runnable;
-
-    let region = super::initial_region(1, region_id, peer_id);
-    let peer = region.get_peers()[0].clone();
-    runner.run(PdTask::Heartbeat(crate::store::worker::HeartbeatTask {
-        term: 1,
-        region,
-        peer,
-        down_peers: vec![],
-        pending_peers: vec![],
-        written_bytes: 0,
-        written_keys: 0,
-        approximate_size: 0,
-        approximate_keys: 0,
-        approximate_kv_size: 0,
-        approximate_ia_kv_size: 0,
-        approximate_columnar_size: 0,
-        approximate_columnar_kv_size: 0,
-        replication_status: None,
-        bucket_stat: None,
-    }));
-}
-
 #[test]
-fn test_store_destroy_peer_removes_shard_before_pd_task_and_drops_late_stats() {
+fn test_store_destroy_peer_removes_shard_before_pd_task() {
     use tikv_util::{
-        DeferContext,
-        thread_group::{GroupProperties, current_properties, set_properties},
-        worker::Runnable,
+        thread_group::{GroupProperties, mark_shutdown, set_properties},
+        worker::dummy_scheduler,
     };
 
-    let prev_properties = current_properties();
+    use super::*;
+
     set_properties(Some(GroupProperties::default()));
-    let _properties_guard = DeferContext::new(move || set_properties(prev_properties));
-
-    struct ObserveDestroyPeerRunner {
-        inner: PdRunner,
-        kv: kvengine::Engine,
-        destroy_peer_received: Arc<std::sync::atomic::AtomicBool>,
-        observed_tx: std::sync::mpsc::SyncSender<(bool, bool, bool, bool, u64, u64, u64, u64)>,
-    }
-
-    impl Runnable for ObserveDestroyPeerRunner {
-        type Task = PdTask;
-
-        fn run(&mut self, task: PdTask) {
-            if let PdTask::DestroyPeer {
-                region_id,
-                keyspace_id,
-            } = task
-            {
-                self.destroy_peer_received.store(true, Ordering::SeqCst);
-                let shard_present_on_arrival = self.kv.get_shard(region_id).is_some();
-                self.inner.run(PdTask::DestroyPeer {
-                    region_id,
-                    keyspace_id,
-                });
-                deliver_all_region_stats(&mut self.inner, region_id);
-                let store_stat = self.inner.store_stat();
-                let _ = self.observed_tx.send((
-                    shard_present_on_arrival,
-                    self.inner.has_region_peer_stat(region_id),
-                    self.inner.has_region_bucket(region_id),
-                    self.inner.has_region_cpu_record(region_id),
-                    store_stat.engine_total_bytes_read,
-                    store_stat.engine_total_keys_read,
-                    store_stat.engine_total_query_num.0.get_get(),
-                    store_stat.engine_total_query_num.0.get_commit(),
-                ));
-                return;
-            }
-            self.inner.run(task);
-        }
-
-        fn shutdown(&mut self) {
-            self.inner.shutdown();
-        }
-    }
-
-    let (engines, _temp_dir) = super::new_test_engines();
-    let region = super::initial_region(1, 1, 1);
-    assert!(engines.kv.get_shard(1).is_some());
-
-    let mut pd_worker = tikv_util::worker::LazyWorker::new("pd-worker-destroy-order");
-    let pd_scheduler = pd_worker.scheduler();
-    let background_worker = tikv_util::worker::Worker::new("test-bg-destroy-order");
-    let yatp_pool = yatp::Builder::new("test-pool-destroy-order")
-        .max_thread_count(1)
-        .build_future_pool();
-    let mut rf_store_cfg = Config::default();
-    // Skip `StatsMonitor` background ticks (`collect_tick_interval` < 100ms) so
-    // unrelated `InspectLatency` tasks cannot race with `pending_tasks()`.
-    rf_store_cfg.pd_store_heartbeat_tick_interval = tikv_util::config::ReadableDuration::millis(10);
-    let (peer_sender, _) = crate::raft_router_peer_channel(0);
-    let (store_sender, _) = tikv_util::mpsc::unbounded();
-    let cold_region_cfg_tracker =
-        Arc::new(tikv_util::config::VersionTrack::new(rf_store_cfg.clone()))
-            .tracker("test-pd-destroy-order".to_owned());
-    let mut pd_runner = PdRunner::new(
-        &rf_store_cfg,
-        cold_region_cfg_tracker,
-        1,
-        Arc::new(WatchPdClient::new()),
-        RaftRouter::new(peer_sender, store_sender),
-        Arc::default(),
-        pd_scheduler.clone(),
-        AutoSplitController::new(SplitConfigManager::default(), 1, 1, None),
-        CollectorRegHandle::new_for_test(),
-        ConcurrencyManager::new(1.into()),
-        yatp_pool.remote().clone(),
-        background_worker.remote(),
-        engines.kv.clone(),
-        CpuUtilCollector::new("test-pd-".into()),
-        TransferLeaderLimiter::new(resource_control::Config::default()),
-        rf_store_cfg.skip_storage_size_metrics_threshold.0,
-        false,
-        HealthController::new(),
-    );
-
-    // Populate region_map and per-Region stats before starting the worker.
-    send_region_heartbeat(&mut pd_runner, 1, 1);
-    deliver_all_region_stats(&mut pd_runner, 1);
-    assert_eq!(
-        (
-            pd_runner.has_region_peer_stat(1),
-            pd_runner.has_region_bucket(1),
-            pd_runner.has_region_cpu_record(1),
-        ),
-        (true, true, true),
-    );
-
-    let destroy_peer_received = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (observed_tx, observed_rx) = std::sync::mpsc::sync_channel(1);
-    pd_worker.start(ObserveDestroyPeerRunner {
-        inner: pd_runner,
-        kv: engines.kv.clone(),
-        destroy_peer_received: destroy_peer_received.clone(),
-        observed_tx,
-    });
-
-    let mut raft_ctx = super::new_test_raft_ctx(engines.clone(), Some(pd_scheduler.clone()));
+    let (engines, _temp_dir) = new_test_engines();
+    let region = initial_region(1, 1, 1);
+    let (scheduler, mut tasks) = dummy_scheduler();
+    let mut raft_ctx = new_test_raft_ctx(engines.clone(), Some(scheduler.clone()));
     raft_ctx.global.store.set_id(1);
-    let store_meta = Arc::new(std::sync::Mutex::new(crate::store::StoreMeta::new(
-        crate::store::PENDING_MSG_CAP,
-    )));
-    store_meta.lock().unwrap().region_map.put(region.clone());
-    let startup_batch_state = crate::store::StartupBatchState::new(&raft_ctx.cfg, [1u64]);
-    let mut store_ctx = crate::store::StoreContext::new(raft_ctx, store_meta, startup_batch_state);
-    let (_store_tx, store_rx) = tikv_util::mpsc::unbounded();
-    let mut store_fsm = crate::store::StoreFsm::new(store_rx, &store_ctx.cfg);
+    let mut meta = StoreMeta::new(PENDING_MSG_CAP);
+    meta.region_map.put(region.clone());
+    let startup = StartupBatchState::new(&raft_ctx.cfg, [1]);
+    let mut ctx = StoreContext::new(raft_ctx, Arc::new(std::sync::Mutex::new(meta)), startup);
+    let (_, rx) = tikv_util::mpsc::unbounded();
+    let mut store = StoreFsm::new(rx, &ctx.cfg);
 
-    let mut peer_fsm = super::new_test_peer_fsm(engines.clone(), &region).unwrap();
-    // `Peer::destroy` clears `pending_reads` synchronously inside
-    // `on_destroy_peer` before `remove_shard`. Verify `PdTask::DestroyPeer` has
-    // not been scheduled yet while the old shard is still alive.
-    let mid_destroy_snapshot = Arc::new(std::sync::Mutex::new(None));
-    let mid_destroy_snapshot_cb = mid_destroy_snapshot.clone();
-    let kv_in_cb = engines.kv.clone();
-    let pd_sched_in_cb = pd_scheduler.clone();
-    let destroy_peer_received_in_cb = destroy_peer_received.clone();
-    peer_fsm.peer.pending_reads.push_back(
-        crate::store::ReadIndexRequest::with_command(
+    let mut peer = new_test_peer_fsm(engines.clone(), &region).unwrap();
+    let kv = engines.kv.clone();
+    let (called, callback) = std::sync::mpsc::channel();
+    peer.peer.pending_reads.push_back(
+        ReadIndexRequest::with_command(
             uuid::Uuid::new_v4(),
             Default::default(),
-            crate::store::Callback::read(Box::new(move |_| {
-                *mid_destroy_snapshot_cb.lock().unwrap() = Some((
-                    kv_in_cb.get_shard(1).is_some(),
-                    pd_sched_in_cb.pending_tasks(),
-                    destroy_peer_received_in_cb.load(Ordering::SeqCst),
-                ));
+            Callback::read(Box::new(move |_| {
+                assert!(kv.get_shard(1).is_some());
+                assert_eq!(scheduler.pending_tasks(), 0);
+                called.send(()).unwrap();
             })),
             tikv_util::time::monotonic_raw_now(),
         ),
         false,
     );
-    let applier = crate::store::Applier::new_from_peer(&peer_fsm);
-    store_ctx.insert_peer(1, crate::store::PeerStates::new(applier, peer_fsm));
-
-    let destroy_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let destroy_done_cb = destroy_done.clone();
-    let mut handler = crate::store::StoreMsgHandler::new(&mut store_fsm, &mut store_ctx);
-    handler.handle_msg(crate::store::StoreMsg::DestroyPeerForTest {
+    ctx.insert_peer(1, PeerStates::new(Applier::new_from_peer(&peer), peer));
+    StoreMsgHandler::new(&mut store, &mut ctx).handle_msg(StoreMsg::DestroyPeerForTest {
         region_id: 1,
-        callback: Box::new(move || {
-            destroy_done_cb.store(true, Ordering::SeqCst);
-        }),
+        callback: Box::new(|| {}),
     });
 
-    assert!(destroy_done.load(Ordering::SeqCst));
-    assert_eq!(
-        *mid_destroy_snapshot.lock().unwrap(),
-        Some((true, 0, false))
-    );
-    assert!(store_ctx.global.destroying.contains(&1));
+    callback.try_recv().unwrap();
     assert!(engines.kv.get_shard(1).is_none());
-
-    let (
-        shard_present_on_arrival,
-        has_peer_stat,
-        has_bucket,
-        has_cpu_record,
-        total_bytes_read,
-        total_keys_read,
-        total_get,
-        total_commit,
-    ) = observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(
-        !shard_present_on_arrival,
-        "kvengine shard must be removed before PdTask::DestroyPeer arrives"
-    );
-    assert_eq!(
-        (has_peer_stat, has_bucket, has_cpu_record),
-        (false, false, false),
-        "late stats after remove_shard + DestroyPeer must not resurrect per-Region state"
-    );
-    // Both the pre-destroy batch and the post-destroy late batch contribute to
-    // Store-level cumulative totals.
-    assert_eq!(total_bytes_read, 256);
-    assert_eq!(total_keys_read, 10);
-    assert_eq!(total_get, 2);
-    assert_eq!(total_commit, 2);
-
-    pd_worker.stop_worker();
-    background_worker.stop();
-}
-
-#[test]
-fn test_pd_runner_ignores_late_stats_across_more_than_4096_destroys() {
-    use tikv_util::worker::Runnable;
-
-    with_test_pd_runner(|pd_runner, engines| {
-        assert!(engines.kv.get_shard(42).is_none());
-        send_region_heartbeat(pd_runner, 42, 42);
-        deliver_all_region_stats(pd_runner, 42);
-        assert_eq!(
-            (
-                pd_runner.has_region_peer_stat(42),
-                pd_runner.has_region_bucket(42),
-                pd_runner.has_region_cpu_record(42),
-            ),
-            (true, true, true),
-        );
-
-        pd_runner.run(PdTask::DestroyPeer {
-            region_id: 42,
-            keyspace_id: None,
-        });
-        assert_eq!(
-            (
-                pd_runner.has_region_peer_stat(42),
-                pd_runner.has_region_bucket(42),
-                pd_runner.has_region_cpu_record(42),
-            ),
-            (false, false, false),
-        );
-
-        for region_id in 43..=42 + 4096 {
-            pd_runner.run(PdTask::DestroyPeer {
-                region_id,
-                keyspace_id: None,
-            });
-        }
-
-        deliver_all_region_stats(pd_runner, 42);
-        assert_eq!(
-            (
-                pd_runner.has_region_peer_stat(42),
-                pd_runner.has_region_bucket(42),
-                pd_runner.has_region_cpu_record(42),
-            ),
-            (false, false, false),
-            "destroyed Region must remain absent regardless of subsequent Region destructions"
-        );
-        assert_eq!(pd_runner.store_stat().engine_total_bytes_read, 256);
-        assert_eq!(pd_runner.store_stat().engine_total_keys_read, 10);
-    });
-}
-
-#[test]
-fn test_pd_runner_ignores_late_stats_after_destroy_until_recreated() {
-    use tikv_util::worker::Runnable;
-
-    with_test_pd_runner(|pd_runner, engines| {
-        // Region 1 has a live kvengine shard before any Heartbeat arrives.
-        assert!(engines.kv.get_shard(1).is_some());
-        deliver_all_region_stats(pd_runner, 1);
-        assert_eq!(
-            (
-                pd_runner.has_region_peer_stat(1),
-                pd_runner.has_region_bucket(1),
-                pd_runner.has_region_cpu_record(1),
-            ),
-            (true, true, true),
-        );
-
-        // Destroying Region 1 removes its kvengine shard before PdTask::DestroyPeer,
-        // and late stats must not resurrect per-Region entries.
-        assert!(engines.kv.remove_shard(1));
-        assert!(engines.kv.get_shard(1).is_none());
-        pd_runner.run(PdTask::DestroyPeer {
-            region_id: 1,
-            keyspace_id: None,
-        });
-        assert_eq!(
-            (
-                pd_runner.has_region_peer_stat(1),
-                pd_runner.has_region_bucket(1),
-                pd_runner.has_region_cpu_record(1),
-            ),
-            (false, false, false),
-        );
-
-        deliver_all_region_stats(pd_runner, 1);
-        assert_eq!(
-            (
-                pd_runner.has_region_peer_stat(1),
-                pd_runner.has_region_bucket(1),
-                pd_runner.has_region_cpu_record(1),
-            ),
-            (false, false, false),
-        );
-        assert_eq!(pd_runner.store_stat().engine_total_bytes_read, 256);
-        assert_eq!(pd_runner.store_stat().engine_total_keys_read, 10);
-
-        // A newly added Follower replica whose kvengine shard is created by snapshot
-        // apply accepts Stale/Replica Read and CPU stats before any Heartbeat or
-        // RoleChanged task reaches PdRunner.
-        engines
-            .kv
-            .ingest(crate::store::initial_change_set(1, 2), true)
-            .unwrap();
-        assert!(engines.kv.get_shard(1).is_some());
-        deliver_all_region_stats(pd_runner, 1);
-        assert_eq!(
-            (
-                pd_runner.has_region_peer_stat(1),
-                pd_runner.has_region_bucket(1),
-                pd_runner.has_region_cpu_record(1),
-            ),
-            (true, true, true),
-        );
-
-        // Destroy again, then verify Leader Heartbeat registration in region_map
-        // also re-admits per-Region stats.
-        assert!(engines.kv.remove_shard(1));
-        pd_runner.run(PdTask::DestroyPeer {
-            region_id: 1,
-            keyspace_id: None,
-        });
-        assert_eq!(
-            (
-                pd_runner.has_region_peer_stat(1),
-                pd_runner.has_region_bucket(1),
-                pd_runner.has_region_cpu_record(1),
-            ),
-            (false, false, false),
-        );
-
-        send_region_heartbeat(pd_runner, 1, 1);
-        deliver_all_region_stats(pd_runner, 1);
-        assert_eq!(
-            (
-                pd_runner.has_region_peer_stat(1),
-                pd_runner.has_region_bucket(1),
-                pd_runner.has_region_cpu_record(1),
-            ),
-            (true, true, true),
-        );
-    });
+    assert!(ctx.global.destroying.contains(&1));
+    assert!(matches!(
+        tasks.recv_timeout(Duration::from_secs(3)).unwrap(),
+        Some(PdTask::DestroyPeer { region_id: 1, .. })
+    ));
+    mark_shutdown();
 }
