@@ -11150,7 +11150,6 @@ dependencies = [
  "api_version",
  "arc-swap 1.7.1",
  "async-channel",
- "async-stream 0.2.0",
  "async-trait",
  "backtrace",
  "bigdecimal 0.2.2",

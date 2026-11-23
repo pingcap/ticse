@@ -54,7 +54,7 @@ where
 
         let res = this.fut.poll(cx);
 
-        this.cop_tracker.on_finish_item(None);
+        this.cop_tracker.on_finish_item();
 
         res
     }
