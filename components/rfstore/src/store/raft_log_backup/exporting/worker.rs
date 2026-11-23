@@ -1186,7 +1186,7 @@ mod tests {
     fn test_flush_property_advances_txn_chunk_last_use_index() {
         let region = region_in_keyspace(301, 501, 17);
         let lock = txn_file_lock_ref(10, vec![839]);
-        let history = History::new(&region, 11, 7).txn_file(&lock);
+        let history = History::new(Arc::new(InMemFs::new()), &region, 11, 7).txn_file(&lock);
         let mut flush = flush(877);
         flush
             .mut_flush()
@@ -1232,7 +1232,7 @@ mod tests {
                 20,
                 vec![853],
             )]));
-        let (_, entries) = History::new(&region, 11, 7)
+        let (_, entries) = History::new(Arc::new(InMemFs::new()), &region, 11, 7)
             .change_set(&initial_flush)
             .into_entries();
 
