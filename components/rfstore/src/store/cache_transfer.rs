@@ -60,7 +60,10 @@ impl Peer {
             return;
         }
         if let Some(samples) = &ctx.global.engines.kv.cache_transfer.samples {
-            transfer.hints = samples.hints(self.raft_group.store().region());
+            transfer.hints = samples.hints(
+                self.raft_group.store().region(),
+                ctx.cfg.pd_store_heartbeat_tick_interval.0,
+            );
             transfer.last_hints = Some(Instant::now());
         }
     }

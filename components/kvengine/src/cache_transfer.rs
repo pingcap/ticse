@@ -17,6 +17,7 @@
 
 use std::{
     cell::Cell,
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -34,7 +35,10 @@ use crate::{Engine, IdVer, WRITE_CF, table::InnerKey};
 
 const MAGIC: &[u8] = b"CKH1";
 const KEYS_PER_REGION: usize = 4;
+const HOT_KEYS_PER_REGION: usize = 2 * KEYS_PER_REGION;
 const MAX_KEY_BYTES: usize = 256;
+// Older CKH1 receivers accept this envelope and consume its first four keys.
+const MAX_HINT_BYTES: usize = MAGIC.len() + KEYS_PER_REGION * (MAX_KEY_BYTES + 2);
 const SAMPLE_AGE: Duration = Duration::from_secs(10);
 /// Lifetime of speculative work and the interval for resending hints to the
 /// same peer.
@@ -45,9 +49,36 @@ type RecentKeys = Vec<(Instant, Vec<u8>)>;
 
 /// Store-local, bounded samples of successful point reads. Encoded keys are
 /// copied only on a sample and decoded off the foreground path.
-pub struct PointSamples(Mutex<LruCache<u64, RecentKeys>>);
+pub struct PointSamples(Mutex<PointSampleState>);
+
+struct PointSampleState {
+    regions: LruCache<u64, RecentKeys>,
+    hot_regions: HashSet<u64>,
+    last_hot_report: Instant,
+}
+
+impl PointSampleState {
+    fn key_limit(&self, region: u64, now: Instant, heartbeat_interval: Duration) -> usize {
+        if now.duration_since(self.last_hot_report) < heartbeat_interval.saturating_mul(2)
+            && self.hot_regions.contains(&region)
+        {
+            HOT_KEYS_PER_REGION
+        } else {
+            KEYS_PER_REGION
+        }
+    }
+}
 
 impl PointSamples {
+    /// Replace the read-hot set on each real Store heartbeat, including an
+    /// empty report.
+    pub fn update_reported_read_peers(&self, regions: impl Iterator<Item = u64>) {
+        let hot_regions = regions.collect();
+        let mut state = self.0.lock();
+        state.last_hot_report = Instant::now();
+        state.hot_regions = hot_regions;
+    }
+
     /// Decide before copying a key or moving a sampler handle to the read
     /// worker.
     pub fn should_sample(&self) -> bool {
@@ -70,40 +101,49 @@ impl PointSamples {
         if key.len() > MAX_KEY_BYTES {
             return;
         }
-        let Some(mut regions) = self.0.try_lock() else {
+        let Some(mut state) = self.0.try_lock() else {
             return;
         };
         let now = Instant::now();
-        if let Some(keys) = regions.get_mut(&region) {
+        if let Some(keys) = state.regions.get_mut(&region) {
             if let Some(i) = keys.iter().position(|(_, k)| k == key.as_encoded()) {
                 let (_, existing) = keys.remove(i);
                 keys.push((now, existing));
             } else {
-                if keys.len() == KEYS_PER_REGION {
+                // The next heartbeat may promote this Region before another Get.
+                if keys.len() == HOT_KEYS_PER_REGION {
                     keys.remove(0);
                 }
                 keys.push((now, key.as_encoded().clone()));
             }
         } else {
-            regions.insert(region, vec![(now, key.as_encoded().clone())]);
+            state
+                .regions
+                .insert(region, vec![(now, key.as_encoded().clone())]);
         }
     }
 
-    /// Encode fresh samples within the current Region bounds, newest first.
-    pub fn hints(&self, region: &Region) -> Vec<u8> {
-        let Some(regions) = self.0.try_lock() else {
+    /// Encode fresh, in-range samples, newest first. Use the current heartbeat
+    /// interval so online changes also apply to the most recent report.
+    pub fn hints(&self, region: &Region, heartbeat_interval: Duration) -> Vec<u8> {
+        let Some(state) = self.0.try_lock() else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        if let Some(keys) = regions.get_no_promote(&region.id) {
+        let now = Instant::now();
+        if let Some(keys) = state.regions.get_no_promote(&region.id) {
             for (_, key) in keys
                 .iter()
                 .rev()
-                .take_while(|(t, _)| t.elapsed() < SAMPLE_AGE)
+                .take_while(|(t, _)| now.duration_since(*t) < SAMPLE_AGE)
                 .filter(|(_, key)| check_key_in_region(key, region))
+                .take(state.key_limit(region.id, now, heartbeat_interval))
             {
                 if out.is_empty() {
                     out.extend_from_slice(MAGIC);
+                }
+                if out.len() + 2 + key.len() > MAX_HINT_BYTES {
+                    continue;
                 }
                 out.put_u16_le(key.len() as u16);
                 out.extend_from_slice(key);
@@ -132,8 +172,13 @@ struct IoWindow {
 impl CacheTransfer {
     pub(crate) fn new(concurrency: usize) -> Self {
         Self {
-            samples: (concurrency != 0)
-                .then(|| Arc::new(PointSamples(Mutex::new(LruCache::with_capacity(1024))))),
+            samples: (concurrency != 0).then(|| {
+                Arc::new(PointSamples(Mutex::new(PointSampleState {
+                    regions: LruCache::with_capacity(1024),
+                    hot_regions: HashSet::new(),
+                    last_hot_report: Instant::now(),
+                })))
+            }),
             concurrency,
             active: Arc::default(),
             io: Mutex::new(IoWindow {
@@ -191,9 +236,7 @@ impl CacheTransfer {
 impl Engine {
     /// Begin a bounded local prefetch without waiting for I/O in Raft.
     pub fn prefetch_handoff_keys(&self, region: IdVer, hints: Vec<u8>) {
-        if !hints.starts_with(MAGIC)
-            || hints.len() > MAGIC.len() + KEYS_PER_REGION * (MAX_KEY_BYTES + 2)
-        {
+        if !hints.starts_with(MAGIC) || hints.len() > MAX_HINT_BYTES {
             return;
         }
         let Some(permit) = self.cache_transfer.try_receive(region.id) else {
@@ -205,7 +248,7 @@ impl Engine {
             let _permit = permit;
             fail::fail_point!("leader_cache_before_prefetch");
             let mut rest = &hints[MAGIC.len()..];
-            for _ in 0..KEYS_PER_REGION {
+            for _ in 0..HOT_KEYS_PER_REGION {
                 if rest.len() < 2 || Instant::now() >= deadline {
                     break;
                 }
@@ -273,6 +316,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn handoff_hints_expand_only_for_current_read_hot_peers() {
+        let transfer = CacheTransfer::new(1);
+        let samples = transfer.samples.as_ref().unwrap();
+        let mut region = Region::default();
+        region.set_id(42);
+        let populate = |width| {
+            for i in 0..10 {
+                samples.record(region.id, &Key::from_raw(&vec![i; width]));
+            }
+        };
+        let check = |width, count, interval| {
+            let mut expected = MAGIC.to_vec();
+            for i in (0..10).rev().take(count) {
+                let key = Key::from_raw(&vec![i; width]);
+                expected.put_u16_le(key.len() as u16);
+                expected.extend_from_slice(key.as_encoded());
+            }
+            assert!(expected.len() <= MAX_HINT_BYTES);
+            assert_eq!(samples.hints(&region, interval), expected);
+        };
+        let interval = Duration::from_secs(2);
+        samples.update_reported_read_peers(std::iter::once(region.id + 1));
+        populate(1);
+        check(1, 4, interval);
+        samples.update_reported_read_peers(std::iter::once(region.id));
+        check(1, 8, interval);
+        // The same report is five seconds old, and only the live interval changes.
+        samples.0.lock().last_hot_report -= Duration::from_secs(5);
+        check(1, 4, interval);
+        check(1, 8, Duration::from_secs(12));
+        samples.update_reported_read_peers(std::iter::empty());
+        check(1, 4, Duration::from_secs(12));
+
+        // Four long encoded keys fill the envelope accepted by an older peer.
+        samples.update_reported_read_peers(std::iter::once(region.id));
+        populate(216);
+        check(216, 4, interval);
+    }
+
+    #[test]
     fn handoff_hints_skip_keys_outside_the_region_after_split() {
         let transfer = CacheTransfer::new(1);
         let samples = transfer.samples.as_ref().unwrap();
@@ -280,7 +363,8 @@ mod tests {
         region.set_id(42);
         let retained = Key::from_raw(b"m");
         samples.record(region.id, &retained);
-        let retained_hint = samples.hints(&region);
+        let interval = Duration::from_secs(10);
+        let retained_hint = samples.hints(&region, interval);
         assert!(!retained_hint.is_empty());
         for raw in [b"a", b"z"] {
             samples.record(region.id, &Key::from_raw(raw));
@@ -288,9 +372,9 @@ mod tests {
 
         region.set_start_key(retained.into_encoded());
         region.set_end_key(Key::from_raw(b"z").into_encoded());
-        assert_eq!(samples.hints(&region), retained_hint);
+        assert_eq!(samples.hints(&region, interval), retained_hint);
         region.set_start_key(Key::from_raw(b"n").into_encoded());
-        assert!(samples.hints(&region).is_empty());
+        assert!(samples.hints(&region, interval).is_empty());
     }
 
     #[test]

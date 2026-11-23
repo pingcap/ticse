@@ -1878,9 +1878,11 @@ Why:
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
 - [Voluntary leader prefetch](src/cache_transfer.rs) samples recent Get and
-  BatchGet keys. Each successor resolves the hints against its own live
-  WRITE_CF L1+ files. Speculative readers pin local backing and fill a private
-  buffer so foreground misses can proceed independently.
+  BatchGet keys. The source retains up to eight candidates and chooses how many
+  to send at transfer time, using the current Store heartbeat interval to check
+  the age of the read-hot list. The successor resolves the hints against its
+  own live WRITE_CF L1+ files. Speculative readers pin local backing and fill
+  a private buffer so foreground misses can proceed independently.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.

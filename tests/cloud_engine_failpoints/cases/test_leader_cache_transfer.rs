@@ -65,6 +65,12 @@ fn test_leader_and_lock_fence_progress_while_prefetch_is_paused() {
         .unwrap()
         .clone();
     let source_kv = cluster.get_kvengine(cluster.get_server_node_id(source.store_id).unwrap());
+    let heartbeat_interval = cluster
+        .get_any_node_config()
+        .unwrap()
+        .raft_store
+        .pd_store_heartbeat_tick_interval
+        .0;
     test_cloud_server::must_wait(
         || source_kv.get_shard_stat(region.id).is_major_compacted(),
         30,
@@ -80,7 +86,7 @@ fn test_leader_and_lock_fence_progress_while_prefetch_is_paused() {
     let encoded = txn_types::Key::from_raw(&key(17));
     let sampled = || {
         samples
-            .hints(&region)
+            .hints(&region, heartbeat_interval)
             .windows(encoded.len())
             .any(|k| k == encoded.as_encoded())
     };
@@ -262,6 +268,12 @@ fn race_first_get(background_readers: usize) {
         .cloned()
         .collect();
     let engine = |store| cluster.get_kvengine(cluster.get_server_node_id(store).unwrap());
+    let heartbeat_interval = cluster
+        .get_any_node_config()
+        .unwrap()
+        .raft_store
+        .pd_store_heartbeat_tick_interval
+        .0;
     for peer in &region_meta.peers {
         let kv = engine(peer.store_id);
         assert!(kv.cache_transfer.samples.is_some());
@@ -331,7 +343,7 @@ fn race_first_get(background_readers: usize) {
                     .samples
                     .as_ref()
                     .unwrap()
-                    .hints(&region_meta)
+                    .hints(&region_meta, heartbeat_interval)
                     .windows(encoded.len())
                     .any(|k| k == encoded.as_encoded())
                 {
