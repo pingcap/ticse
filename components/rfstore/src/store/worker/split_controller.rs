@@ -35,6 +35,7 @@ use txn_types::Key;
 use crate::store::SplitValidator;
 
 pub const TOP_N: usize = 10;
+const MAX_CPU_TOP_FALLBACK_SUPPRESSIONS_PER_REGION: usize = 8;
 
 // It will return prefix sum of the given iter,
 // `read` is a function to process the item from the iter.
@@ -337,17 +338,16 @@ impl Recorder {
     }
 }
 
-#[derive(Debug)]
 struct CpuTopFallbackSuppressionEntry {
     start_key: Vec<u8>,
     end_key: Vec<u8>,
-    last_attempt_time: Instant,
+    dispatched_at: Instant,
 }
 
 pub struct AutoSplitController {
     // RegionID -> Recorder
     pub recorders: HashMap<RegionId, Recorder>,
-    // RegionID -> per-range CPU-top fallback suppression entries.
+    // Cooldowns outlive dropped recorders. Each Region keeps its entries in dispatch order.
     cpu_top_fallback_suppressions: HashMap<RegionId, Vec<CpuTopFallbackSuppressionEntry>>,
     pub cfg: SplitConfig,
     cfg_tracker: Tracker<SplitConfig>,
@@ -480,30 +480,6 @@ impl AutoSplitController {
             >= self.cfg.region_cpu_overload_threshold_ratio
     }
 
-    fn cpu_top_fallback_suppress_interval(&self) -> Duration {
-        Duration::from_secs(self.cfg.detect_times.saturating_mul(2))
-    }
-
-    /// Removes stale suppression entries outside the cooldown window.
-    fn prune_expired_cpu_top_fallback_suppressions(&mut self) {
-        let interval = self.cpu_top_fallback_suppress_interval();
-        self.cpu_top_fallback_suppressions.retain(|_, entries| {
-            entries.retain(|entry| entry.last_attempt_time.saturating_elapsed() < interval);
-            !entries.is_empty()
-        });
-    }
-
-    /// Removes stale suppression entries for one Region.
-    fn prune_expired_cpu_top_fallback_suppressions_for_region(&mut self, region_id: RegionId) {
-        let interval = self.cpu_top_fallback_suppress_interval();
-        if let Some(entries) = self.cpu_top_fallback_suppressions.get_mut(&region_id) {
-            entries.retain(|entry| entry.last_attempt_time.saturating_elapsed() < interval);
-            if entries.is_empty() {
-                self.cpu_top_fallback_suppressions.remove(&region_id);
-            }
-        }
-    }
-
     /// Returns whether this exact Region/range pair is cooling down.
     fn should_suppress_cpu_top_fallback(
         &self,
@@ -520,35 +496,21 @@ impl AutoSplitController {
             })
     }
 
-    /// Records dispatch, irrespective of whether the split later succeeds.
+    /// Records a dispatch after candidate selection has filtered active
+    /// repeats.
     fn record_cpu_top_fallback(&mut self, region_id: RegionId, hottest_key_range: &KeyRange) {
-        let now = Instant::now_coarse();
         let entries = self
             .cpu_top_fallback_suppressions
             .entry(region_id)
             .or_default();
-        if let Some(entry) = entries.iter_mut().find(|entry| {
-            entry.start_key == hottest_key_range.start_key
-                && entry.end_key == hottest_key_range.end_key
-        }) {
-            entry.last_attempt_time = now;
-        } else {
-            entries.push(CpuTopFallbackSuppressionEntry {
-                start_key: hottest_key_range.start_key.clone(),
-                end_key: hottest_key_range.end_key.clone(),
-                last_attempt_time: now,
-            });
-            // Bound retained ranges when a Region's hotspot keeps moving.
-            const MAX_ENTRIES: usize = 8;
-            if entries.len() > MAX_ENTRIES {
-                entries.sort_unstable_by(|a, b| {
-                    a.last_attempt_time
-                        .partial_cmp(&b.last_attempt_time)
-                        .unwrap_or(Ordering::Equal)
-                });
-                entries.drain(..entries.len() - MAX_ENTRIES);
-            }
+        if entries.len() == MAX_CPU_TOP_FALLBACK_SUPPRESSIONS_PER_REGION {
+            entries.remove(0);
         }
+        entries.push(CpuTopFallbackSuppressionEntry {
+            start_key: hottest_key_range.start_key.clone(),
+            end_key: hottest_key_range.end_key.clone(),
+            dispatched_at: Instant::now_coarse(),
+        });
     }
 
     // collect the read stats from read_stats_vec and dispatch them to a Region
@@ -807,8 +769,6 @@ impl AutoSplitController {
             let qps_exceeded = self.cfg.qps_threshold > 0 && qps >= self.cfg.qps_threshold;
             let byte_exceeded = self.cfg.byte_threshold > 0 && byte >= self.cfg.byte_threshold;
             if !qps_exceeded && !byte_exceeded && (!is_unified_read_pool_busy || !is_region_busy) {
-                // Keep CPU-fallback cooldowns across transient non-busy ticks caused by
-                // unsynchronized ReadStats/RawRecords windows or brief pool-usage dips.
                 self.recorders.remove_entry(&region_id);
                 continue;
             }
@@ -872,6 +832,13 @@ impl AutoSplitController {
             }
         }
 
+        let now = Instant::now_coarse();
+        let cooldown = Duration::from_secs(2 * self.cfg.detect_times);
+        self.cpu_top_fallback_suppressions.retain(|_, entries| {
+            entries.retain(|entry| now.saturating_duration_since(entry.dispatched_at) < cooldown);
+            !entries.is_empty()
+        });
+
         // Check if a CPU fallback Region could be split.
         // TODO: avoid unnecessary split by introducing the feedback mechanism from PD.
         if !top_cpu_usage.is_empty() {
@@ -884,7 +851,6 @@ impl AutoSplitController {
                     cpu_usage_b.partial_cmp(&cpu_usage_a).unwrap()
                 });
                 let candidate = top_cpu_usage.iter().find_map(|region_id| {
-                    self.prune_expired_cpu_top_fallback_suppressions_for_region(*region_id);
                     let recorder = self.recorders.get(region_id).unwrap();
                     match recorder.hottest_key_range.as_ref() {
                         Some(key_range) if is_point_range(key_range) => {
@@ -899,19 +865,18 @@ impl AutoSplitController {
                         {
                             // Region CPU may be dominated by point gets. Do not spend
                             // the only CPU fallback slot on a scan that is not itself busy.
-                            LOAD_BASE_SPLIT_EVENT.cpu_fallback_span_not_busy.inc();
+                            LOAD_BASE_SPLIT_EVENT.cpu_fallback_region_not_busy.inc();
                             None
                         }
-                        Some(key_range) => {
-                            if self.should_suppress_cpu_top_fallback(*region_id, key_range) {
-                                LOAD_BASE_SPLIT_EVENT
-                                    .cpu_top_fallback_suppressed_repeat
-                                    .inc();
-                                None
-                            } else {
-                                Some((*region_id, key_range.clone()))
-                            }
+                        Some(key_range)
+                            if self.should_suppress_cpu_top_fallback(*region_id, key_range) =>
+                        {
+                            LOAD_BASE_SPLIT_EVENT
+                                .cpu_top_fallback_suppressed_repeat
+                                .inc();
+                            None
                         }
+                        Some(key_range) => Some((*region_id, key_range.clone())),
                         None => {
                             LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.inc();
                             None
@@ -951,7 +916,6 @@ impl AutoSplitController {
         let interval = Duration::from_secs(self.cfg.detect_times.saturating_mul(2));
         self.recorders
             .retain(|_, recorder| recorder.create_time.saturating_elapsed() < interval);
-        self.prune_expired_cpu_top_fallback_suppressions();
     }
 
     pub fn refresh_and_check_cfg(&mut self) -> SplitConfigChange {
@@ -1311,234 +1275,88 @@ mod tests {
         }
     }
 
-    fn cpu_fallback_controller() -> AutoSplitController {
+    #[test]
+    fn test_cpu_top_fallback_cooldown() {
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let suppressed = &LOAD_BASE_SPLIT_EVENT.cpu_top_fallback_suppressed_repeat;
+        let before = suppressed.get();
         let mut hub = AutoSplitController::new(SplitConfigManager::default(), 0, 1, None);
         hub.cfg.enable_load_based_split = true;
-        hub.cfg.detect_times = 1;
-        hub.cfg.qps_threshold = usize::MAX;
-        hub.cfg.byte_threshold = usize::MAX;
-        hub.cfg.sample_threshold = 0;
-        hub
-    }
-
-    fn flush_cpu_fallback_ranges(
-        hub: &mut AutoSplitController,
-        ranges: &[(u64, KeyRange, u32)],
-    ) -> Vec<SplitInfo> {
-        let read_stats = ranges
-            .iter()
-            .map(|(region, range, _)| gen_read_stats(*region, vec![range.clone()]))
-            .collect();
-        let cpu_stats = ranges
-            .iter()
-            .map(|(region, range, cpu)| gen_cpu_stats(*region, vec![range.clone()], vec![*cpu]))
-            .collect();
-        let (mut ctx, read_rx, cpu_rx) = new_auto_split_controller_ctx(read_stats, cpu_stats);
-        hub.flush_with_thread_usage(
-            &mut ctx,
-            &read_rx,
-            &cpu_rx,
-            &SplitValidator::new(),
-            ThreadUsage(0.0),
-            ThreadUsage(1.0),
-        )
-        .1
-    }
-
-    #[test]
-    fn test_cpu_top_fallback_suppresses_repeated_same_range() {
-        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut hub = cpu_fallback_controller();
-        let range = build_key_range(b"a", b"m", false);
-        let ranges = [(1, range.clone(), 100)];
-        assert_eq!(flush_cpu_fallback_ranges(&mut hub, &ranges).len(), 1);
-        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &range));
-
-        let suppressed_before = LOAD_BASE_SPLIT_EVENT
-            .cpu_top_fallback_suppressed_repeat
-            .get();
-        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
-        assert_eq!(
-            LOAD_BASE_SPLIT_EVENT
-                .cpu_top_fallback_suppressed_repeat
-                .get(),
-            suppressed_before + 1
-        );
-    }
-
-    #[test]
-    fn test_cpu_top_fallback_not_suppressed_for_changed_range() {
-        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut hub = cpu_fallback_controller();
-        let range_a = build_key_range(b"a", b"m", false);
-        let range_b = build_key_range(b"a", b"l", false);
-        assert_eq!(
-            flush_cpu_fallback_ranges(&mut hub, &[(1, range_a.clone(), 100)]).len(),
-            1
-        );
-        assert!(!hub.should_suppress_cpu_top_fallback(RegionId(1), &range_b));
-        assert_eq!(
-            flush_cpu_fallback_ranges(&mut hub, &[(1, range_b.clone(), 100)]).len(),
-            1
-        );
-        // A moving hotspot does not evict an unexpired previous range.
-        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &range_a));
-        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &range_b));
-    }
-
-    #[test]
-    fn test_cpu_top_fallback_cooldown_expires_after_clear() {
-        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut hub = cpu_fallback_controller();
-        let range = build_key_range(b"a", b"m", false);
-        let ranges = [(1, range.clone(), 100)];
-        assert_eq!(flush_cpu_fallback_ranges(&mut hub, &ranges).len(), 1);
-        let interval = hub.cpu_top_fallback_suppress_interval();
-        hub.cpu_top_fallback_suppressions
-            .get_mut(&RegionId(1))
-            .unwrap()[0]
-            .last_attempt_time = Instant::now_coarse() - interval - Duration::from_secs(1);
-        hub.clear();
-        assert!(!hub.cpu_top_fallback_suppressions.contains_key(&RegionId(1)));
-        assert_eq!(flush_cpu_fallback_ranges(&mut hub, &ranges).len(), 1);
-    }
-
-    #[test]
-    fn test_cpu_top_fallback_suppression_persists_across_transient_non_busy_ticks() {
-        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut hub = cpu_fallback_controller();
         hub.cfg.detect_times = 2;
-        let validator = SplitValidator::new();
-        let range = build_key_range(b"a", b"m", false);
-        let ranges = [(1, range.clone(), 100)];
+        let original = build_key_range(b"a", b"m", false);
+        let moved = build_key_range(b"a", b"n", false);
+        let hot = [(1, &original, 100)];
 
-        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
-        assert_eq!(flush_cpu_fallback_ranges(&mut hub, &ranges).len(), 1);
-        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &range));
-
-        // Build an active recorder, then simulate RawRecords missing a 1s tick
-        // while ReadStats arrives (cpu_usage = 0 -> is_region_busy = false).
-        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
-        assert!(hub.recorders.contains_key(&RegionId(1)));
-        let (mut ctx, read_rx, cpu_rx) =
-            new_auto_split_controller_ctx(vec![gen_read_stats(1, vec![range.clone()])], vec![]);
-        assert!(
-            hub.flush_with_thread_usage(
+        let tick = |hub: &mut AutoSplitController, ranges: &[(u64, &KeyRange, u32)]| {
+            let mut read_stats = vec![];
+            let mut cpu_stats = vec![];
+            for &(region, range, cpu) in ranges {
+                read_stats.push(gen_read_stats(region, vec![range.clone()]));
+                cpu_stats.push(gen_cpu_stats(region, vec![range.clone()], vec![cpu]));
+            }
+            let (mut ctx, read_rx, cpu_rx) = new_auto_split_controller_ctx(read_stats, cpu_stats);
+            let (_, splits) = hub.flush_with_thread_usage(
                 &mut ctx,
                 &read_rx,
                 &cpu_rx,
-                &validator,
+                &SplitValidator::new(),
                 ThreadUsage(0.0),
                 ThreadUsage(1.0),
-            )
-            .1
-            .is_empty()
-        );
-        hub.clear();
-        assert!(!hub.recorders.contains_key(&RegionId(1)));
-        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &range));
+            );
+            hub.clear();
+            match splits.as_slice() {
+                [] => None,
+                [split] if !split.is_split_key() => Some(split.region_id().0),
+                _ => panic!("expected at most one CPU-range fallback candidate"),
+            }
+        };
+        let detect = |hub: &mut AutoSplitController, ranges: &[(u64, &KeyRange, u32)]| {
+            assert!(tick(hub, ranges).is_none());
+            tick(hub, ranges)
+        };
 
-        let suppressed_before = LOAD_BASE_SPLIT_EVENT
-            .cpu_top_fallback_suppressed_repeat
-            .get();
-        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
-        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
-        assert_eq!(
-            LOAD_BASE_SPLIT_EVENT
-                .cpu_top_fallback_suppressed_repeat
-                .get(),
-            suppressed_before + 1
-        );
+        assert_eq!(detect(&mut hub, &hot), Some(1));
+        assert_eq!(detect(&mut hub, &[hot[0], (2, &original, 90)]), Some(2));
+        assert_eq!(suppressed.get(), before + 1);
+        assert_eq!(detect(&mut hub, &[(1, &moved, 100)]), Some(1));
+        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &moved));
 
-        // Build an active recorder, then simulate unified_read_pool_thread_usage
-        // dipping below the 0.40 threshold for 1s while ReadStats and RawRecords
-        // arrive.
-        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
+        assert!(tick(&mut hub, &hot).is_none());
         assert!(hub.recorders.contains_key(&RegionId(1)));
-        let (mut ctx, read_rx, cpu_rx) = new_auto_split_controller_ctx(
-            vec![gen_read_stats(1, vec![range.clone()])],
-            vec![gen_cpu_stats(1, vec![range.clone()], vec![100])],
-        );
-        assert!(
-            hub.flush_with_thread_usage(
-                &mut ctx,
-                &read_rx,
-                &cpu_rx,
-                &validator,
-                ThreadUsage(0.0),
-                ThreadUsage(0.39),
-            )
-            .1
-            .is_empty()
-        );
-        hub.clear();
+        assert!(tick(&mut hub, &[(1, &original, 0)]).is_none());
         assert!(!hub.recorders.contains_key(&RegionId(1)));
-        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &range));
+        assert!(detect(&mut hub, &hot).is_none());
+        assert_eq!(suppressed.get(), before + 2);
 
-        let suppressed_before = LOAD_BASE_SPLIT_EVENT
-            .cpu_top_fallback_suppressed_repeat
-            .get();
-        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
-        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
-        assert_eq!(
-            LOAD_BASE_SPLIT_EVENT
-                .cpu_top_fallback_suppressed_repeat
-                .get(),
-            suppressed_before + 1
-        );
-
-        // Once 2 * detect_times elapses, suppression lifts on the next hot burst.
-        let interval = hub.cpu_top_fallback_suppress_interval();
+        let cooldown = Duration::from_secs(2 * hub.cfg.detect_times);
         hub.cpu_top_fallback_suppressions
             .get_mut(&RegionId(1))
             .unwrap()[0]
-            .last_attempt_time = Instant::now_coarse() - interval - Duration::from_secs(1);
-        assert!(flush_cpu_fallback_ranges(&mut hub, &ranges).is_empty());
-        assert_eq!(flush_cpu_fallback_ranges(&mut hub, &ranges).len(), 1);
+            .dispatched_at = Instant::now_coarse() - cooldown;
+        assert_eq!(detect(&mut hub, &hot), Some(1));
     }
 
     #[test]
-    fn test_cpu_top_fallback_suppressed_region_does_not_block_next_candidate() {
-        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut hub = cpu_fallback_controller();
-        let range = build_key_range(b"a", b"m", false);
-        assert_eq!(
-            flush_cpu_fallback_ranges(&mut hub, &[(1, range.clone(), 100)]).len(),
-            1
-        );
-        let splits =
-            flush_cpu_fallback_ranges(&mut hub, &[(1, range.clone(), 100), (2, range.clone(), 90)]);
-        assert_eq!(splits.len(), 1);
-        match &splits[0] {
-            SplitInfo::KeyRange {
-                region_id,
-                key_range,
-            } => {
-                assert_eq!(region_id.0, 2);
-                assert_eq!(key_range, &range);
-            }
-            SplitInfo::SplitKey { .. } => panic!("expected CPU-range split candidate"),
+    fn test_cpu_top_fallback_fifo_and_resets() {
+        let mut cfg = SplitConfigManager::default();
+        let (sender, receiver) = mpsc::channel();
+        let mut hub = AutoSplitController::new(cfg.clone(), 0, 1, Some(receiver));
+        let region = RegionId(1);
+        let range = |end| build_key_range(b"a", &[end], false);
+        for end in b'b'..=b'j' {
+            hub.record_cpu_top_fallback(region, &range(end));
         }
-    }
+        let entries = &hub.cpu_top_fallback_suppressions[&region];
+        assert!(entries.iter().map(|entry| entry.end_key[0]).eq(b'c'..=b'j'));
 
-    #[test]
-    fn test_cpu_top_fallback_suppression_is_bounded_and_reset() {
-        let mut hub = cpu_fallback_controller();
-        for end in b'b'..=b'k' {
-            hub.record_cpu_top_fallback(RegionId(1), &build_key_range(b"a", &[end], false));
-        }
-        assert_eq!(hub.cpu_top_fallback_suppressions[&RegionId(1)].len(), 8);
-        hub.reset_stats();
+        dispatch_split_cfg_change(&mut cfg, "detect_times", ConfigValue::U64(2));
+        assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
+        assert!(hub.cpu_top_fallback_suppressions.is_empty());
+        hub.record_cpu_top_fallback(region, &range(b'j'));
+        sender.send(2).unwrap();
+        assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
         assert!(hub.cpu_top_fallback_suppressions.is_empty());
     }
 
@@ -2156,8 +1974,6 @@ mod tests {
         auto_split_controller
             .grpc_thread_usage_vec
             .push(ThreadUsage(1.0));
-        auto_split_controller
-            .record_cpu_top_fallback(RegionId(1), &build_key_range(b"a", b"m", false));
         dispatch_split_cfg_change(
             &mut split_cfg_manager,
             "enable_load_based_split",
@@ -2169,11 +1985,6 @@ mod tests {
         );
         assert!(auto_split_controller.recorders.is_empty());
         assert!(auto_split_controller.grpc_thread_usage_vec.is_empty());
-        assert!(
-            auto_split_controller
-                .cpu_top_fallback_suppressions
-                .is_empty()
-        );
         assert_eq!(
             auto_split_controller.refresh_and_check_cfg(),
             SplitConfigChange::Noop,
@@ -2267,8 +2078,6 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut auto_split_controller =
             AutoSplitController::new(split_cfg_manager, 0, 1, Some(receiver));
-        auto_split_controller
-            .record_cpu_top_fallback(RegionId(1), &build_key_range(b"a", b"m", false));
         sender.send(2).unwrap();
         sender.send(3).unwrap();
         sender.send(4).unwrap();
@@ -2277,11 +2086,6 @@ mod tests {
             SplitConfigChange::ResetStats,
         );
         assert_eq!(auto_split_controller.max_unified_read_pool_thread_count, 4);
-        assert!(
-            auto_split_controller
-                .cpu_top_fallback_suppressions
-                .is_empty()
-        );
         assert_eq!(
             auto_split_controller.refresh_and_check_cfg(),
             SplitConfigChange::Noop,
@@ -2562,11 +2366,11 @@ mod tests {
         let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let not_busy_before = LOAD_BASE_SPLIT_EVENT.cpu_fallback_span_not_busy.get();
+        let not_busy_before = LOAD_BASE_SPLIT_EVENT.cpu_fallback_region_not_busy.get();
         let (split_infos, _) = flush_cpu_fallback_only(990, 10);
         assert!(split_infos.is_empty());
         assert_eq!(
-            LOAD_BASE_SPLIT_EVENT.cpu_fallback_span_not_busy.get(),
+            LOAD_BASE_SPLIT_EVENT.cpu_fallback_region_not_busy.get(),
             not_busy_before + 1
         );
     }

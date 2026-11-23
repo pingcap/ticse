@@ -1294,15 +1294,7 @@ Flow stats reporting.
   10ms scan cannot consume the fallback slot when 990ms of point CPU made the
   Region look busy. Each detect round replaces or clears the stored scan span
   and its CPU together, so a vanished scan cannot be dispatched from a stale
-  recorder. Dispatch starts a cooldown of `2 * detect_times` seconds for the
-  exact Region/range pair, retaining at most eight ranges per Region. A
-  suppressed candidate does not consume the round's fallback slot. The
-  cooldown also covers failed PD lookups, busy split checks, and a surviving
-  child with the same Region ID and range after a split. Entries persist across
-  transient non-busy ticks until their `2 * detect_times` window expires, so
-  unsynchronized read/CPU reporting windows or brief pool-usage dips cannot end
-  cooldown early; disabling load split or changing configuration or read-pool
-  size clears all of them. The raw tuple cannot
+  recorder. The raw tuple cannot
   distinguish an API v1 empty-key point from a fully unbounded scan;
   `(empty, empty)` keeps the unbounded-scan meaning, so that point is outside
   this fallback guarantee. The peer rejects other point ranges again, then
@@ -1334,6 +1326,9 @@ Flow stats reporting.
   their resource-metering tags, and the load-split CPU collector ignores records
   without ranges. Dispatch failures before current-Peer split validation are
   counted separately from final Raft split failures.
+- CPU fallback dispatch starts a cooldown of `2 * detect_times` seconds for each `(Region ID, start, end)`.
+  A suppressed candidate yields to the next eligible Region. Cooldowns survive dropped recorders
+  and reset when load split is disabled, its configuration changes, or the Unified Read Pool is resized.
 - Unified Read Pool "busy" is `thread_count * unified_read_pool_thread_cpu_overload_threshold_ratio`
   (default 0.4). It does not use the effective global read CPU budget
   (`max_read_cpu_ratio`). A store whose reads are quota-capped can stay below
