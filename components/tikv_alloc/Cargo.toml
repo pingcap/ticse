@@ -6,6 +6,7 @@ authors = ["Brian Anderson <andersrb@gmail.com>"]
 publish = false
 
 [features]
+testexport = []
 jemalloc = ["tikv-jemallocator", "tikv-jemalloc-ctl", "tikv-jemalloc-sys"]
 
 # Build jemalloc's profiling features. Without this

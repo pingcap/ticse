@@ -1131,6 +1131,45 @@ impl Peer {
         );
     }
 
+    /// Releases idle capacity on a Cold sweep, preserving pending reads and
+    /// replication progress.
+    pub(crate) fn trim_for_cold(&mut self) {
+        self.raft_group.raft.maybe_free_inflight_buffers();
+        self.encryption_buf = Vec::new();
+        if self.proposals.queue.is_empty() {
+            self.proposals.queue.shrink_to_fit();
+        }
+        self.pending_reads.trim_for_cold();
+        if self.pending_apply_results.is_empty() {
+            self.pending_apply_results.shrink_to_fit();
+        }
+        if self.cmd_epoch_checker.proposed_admin_cmd.is_empty() {
+            self.cmd_epoch_checker.proposed_admin_cmd.shrink_to_fit();
+        }
+        if self.peers_start_pending_time.is_empty() {
+            self.peers_start_pending_time.shrink_to_fit();
+        }
+        if self.down_peer_ids.is_empty() {
+            self.down_peer_ids.shrink_to_fit();
+        }
+        if self.check_stale_peers.is_empty() {
+            self.check_stale_peers.shrink_to_fit();
+        }
+    }
+
+    /// Usable jemalloc bytes in the five Vecs targeted by the Cold sweep.
+    #[cfg(feature = "testexport")]
+    pub(crate) fn vec_allocated_bytes(&self) -> Option<usize> {
+        use tikv_alloc::vec_allocated_bytes;
+        Some(
+            vec_allocated_bytes(&self.encryption_buf)?
+                + vec_allocated_bytes(&self.pending_apply_results)?
+                + vec_allocated_bytes(&self.peers_start_pending_time)?
+                + vec_allocated_bytes(&self.down_peer_ids)?
+                + vec_allocated_bytes(&self.check_stale_peers)?,
+        )
+    }
+
     /// Stops tracking this peer as cold without recording a runtime state
     /// transition when the peer is removed or the worker shuts down.
     pub(crate) fn clear_cold_state_for_removal(&mut self) {
@@ -6133,6 +6172,31 @@ mod tests {
                 &malformed
             ));
         }
+    }
+
+    #[test]
+    fn test_cold_trim_releases_empty_peer_queues() {
+        use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm};
+
+        set_properties(Some(GroupProperties::default()));
+        let (engines, _dir) = new_test_engines();
+        let mut fsm = new_test_peer_fsm(engines, &initial_region(1, 1, 1)).unwrap();
+        let peer = &mut fsm.peer;
+        peer.proposals.queue.reserve(8);
+        peer.cmd_epoch_checker.proposed_admin_cmd.reserve(8);
+        peer.peers_start_pending_time.reserve(8);
+        peer.down_peer_ids.reserve(8);
+        peer.check_stale_peers.reserve(8);
+
+        peer.trim_for_cold();
+        assert_eq!(peer.proposals.queue.capacity(), 0);
+        assert_eq!(peer.cmd_epoch_checker.proposed_admin_cmd.capacity(), 0);
+        assert_eq!(peer.peers_start_pending_time.capacity(), 0);
+        assert_eq!(peer.down_peer_ids.capacity(), 0);
+        assert_eq!(peer.check_stale_peers.capacity(), 0);
+        mark_shutdown();
     }
 
     #[test]

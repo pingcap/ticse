@@ -1,0 +1,49 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: pd
+    static_configs:
+      - targets:
+          - pd:2379
+        labels:
+          k8s_cluster: local
+          tidb_cluster: compose
+
+  - job_name: tikv
+    enable_compression: false
+    static_configs:
+      - targets:
+          - tikv-1:20180
+          - tikv-2:20180
+          - tikv-3:20180
+        labels:
+          k8s_cluster: local
+          tidb_cluster: compose
+
+  - job_name: tikv-worker
+    static_configs:
+      - targets:
+          - tikv-worker:19000
+        labels:
+          k8s_cluster: local
+          tidb_cluster: compose
+
+  - job_name: coprocessor-worker
+    static_configs:
+      - targets:
+          - copr-worker:19000
+        labels:
+          k8s_cluster: local
+          tidb_cluster: compose
+
+  - job_name: tidb
+    static_configs:
+      - targets:
+          - tidb-system:10080
+          - tidb-normal:10080
+        labels:
+          k8s_cluster: local
+          tidb_cluster: compose

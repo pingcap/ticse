@@ -65,6 +65,20 @@ pub(crate) fn flush_engine_metrics(stats: &StoreUsageStats) {
     ENGINE_IA_SST_TABLES.set(stats.ia.num_tables as i64);
 }
 
+lazy_static! {
+    pub static ref FTS_PREPARED_DOC_CACHE_LIVE_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_fts_prepared_doc_cache_live_bytes",
+        "Accounted retained FTS documents, including evicted documents pinned by readers"
+    )
+    .unwrap();
+    pub static ref FTS_PREPARED_DOC_CACHE_EVENTS: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_fts_prepared_doc_cache_events_total",
+        "Prepared FTS document cache events, buffered per reader",
+        &["event"]
+    )
+    .unwrap();
+}
+
 make_static_metric! {
     pub label_enum WriteFlowType {
         keys,
@@ -658,6 +672,16 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction result",
         &["result"]
     ).unwrap();
+    pub static ref ENGINE_COLUMNAR_SYNC_BYTES_TOTAL: IntCounter = register_int_counter!(
+        "kv_engine_columnar_sync_bytes_total",
+        "Uncompressed SST KV bytes converted to columnar in successful compaction results accepted by TiKV",
+    ).unwrap();
+    pub static ref ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_columnar_sync_bytes_by_keyspace_total",
+            "Uncompressed SST KV bytes converted to columnar in successful compaction results accepted by TiKV, by keyspace",
+            &["keyspace_id"]
+        ).unwrap();
     pub static ref ENGINE_COMPACTION_PROCESS_BYTES_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "kv_engine_compaction_process_bytes_total",

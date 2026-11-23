@@ -57,7 +57,6 @@ make_auto_flush_static_metric! {
         remove_lock_observer,
         coprocessor,
         delegate_coprocessor,
-        coprocessor_stream,
         raw_coprocessor,
         mvcc_get_by_key,
         mvcc_get_by_start_ts,

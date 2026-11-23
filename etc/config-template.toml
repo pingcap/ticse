@@ -570,6 +570,9 @@
 ## Retired keyspaces must never receive writes or be used for restore.
 ## Already replicated cleanup logs still apply after disabling this option.
 # enable-whole-keyspace-cleanup = false
+## Export row-to-columnar sync bytes with a keyspace_id label. Enable only
+## when the number of keyspaces is small enough. Requires restart.
+# enable-columnar-sync-keyspace-metrics = false
 
 [raftstore]
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
