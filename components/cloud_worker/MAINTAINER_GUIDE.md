@@ -505,8 +505,7 @@ deferred.
 
 - Request timeout uses the coprocessor context max duration.
 - If max duration is zero, a default timeout is applied.
-- Unary DAGs with resumable scans can finish a page at the shared memory
-  limiter's capacity, at the in-memory IA RSS watermark, or at
+- Unary DAGs with resumable scans can finish a page after crossing
   `cop_max_resp_size`. Finishing a page flushes buffered partial aggregates
   before returning the continuation. The flush can exceed the size threshold.
 - TiKV normally applies `kvengine.remote_coprocessor_topn_max_pushdown_rows`

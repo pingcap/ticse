@@ -637,8 +637,8 @@ serialization observed data absent from that snapshot. The origin
 `Snapshot.base_version` and `Snapshot.data_sequence`; do not transport the write
 sequence by overloading either persisted snapshot metadata field.
 
-A unary coprocessor can request a page break on memory pressure or response
-size after a batch over ordered, disjoint ranges. The scan reports
+A unary coprocessor can request a page break when the response exceeds
+`cop_max_resp_size` after a batch over ordered, disjoint ranges. The scan reports
 `PagingDrain` at that checkpoint so a partial aggregation can flush before
 the runner returns the continuation. Store-batched DAGs finish locally because
 child responses cannot carry a range and a child retry can interrupt a top-task

@@ -1107,7 +1107,7 @@ impl<E: Engine> Endpoint<E> {
                             local_is_cache_enabled,
                             storage_runtime_config.clone(),
                         );
-                        let mut handler = dag::DagHandlerBuilder::new(
+                        dag::DagHandlerBuilder::new(
                             dag,
                             local_req_ctx.ranges.clone(),
                             store,
@@ -1125,11 +1125,7 @@ impl<E: Engine> Endpoint<E> {
                             read_reschedule_options.range_scan(),
                         )
                         .data_version(data_version)
-                        .build::<F>()?;
-                        if !allow_paging {
-                            handler.set_paging_pressure_check(Box::new(|| false));
-                        }
-                        Ok(handler)
+                        .build::<F>()
                     };
 
                     if let Some(handler) = remote_handler {
@@ -1882,27 +1878,6 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     max_resp_size: u64,
     snap: S,
 ) -> Result<RemoteCopResult> {
-    parse_request_and_handle_remote_cop_with_paging_pressure(
-        req,
-        peer,
-        max_handle_duration,
-        max_resp_size,
-        snap,
-        || false,
-    )
-    .await
-}
-
-/// Executes a remote request with the worker's own batch-boundary pressure
-/// check.
-pub async fn parse_request_and_handle_remote_cop_with_paging_pressure<S: 'static + Snapshot>(
-    req: coppb::Request,
-    peer: Option<String>,
-    max_handle_duration: Duration,
-    max_resp_size: u64,
-    snap: S,
-    paging_pressure_check: impl Fn() -> bool + Send + 'static,
-) -> Result<RemoteCopResult> {
     debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
     let api_version = req.get_context().get_api_version();
     dispatch_api_version!(
@@ -1915,7 +1890,6 @@ pub async fn parse_request_and_handle_remote_cop_with_paging_pressure<S: 'static
                 max_resp_size,
                 snap,
             )?;
-            handler.set_paging_pressure_check(Box::new(paging_pressure_check));
             handle_remote_cop_handler(handler.as_mut(), request_kind, max_handle_duration, false)
                 .await
                 .map(|output| RemoteCopResult {

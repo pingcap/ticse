@@ -207,10 +207,6 @@ impl RequestHandler for BatchDagHandler {
         true
     }
 
-    fn set_paging_pressure_check(&mut self, check: Box<dyn Fn() -> bool + Send>) {
-        self.runner.set_paging_pressure_check(check);
-    }
-
     fn collect_executor_inputs(&self, dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
         self.runner.collect_executor_inputs(dest);
     }
