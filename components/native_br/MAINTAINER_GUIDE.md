@@ -757,13 +757,11 @@ Restore materializes replay output before initializing the restore cluster
   skips covered payloads and merges the remaining entries with its sanitized
   metadata tail. This keeps phase boundaries local to a Region while preserving
   the source hard-limit/flush ordering described above.
-- Snapshot references and replay ranges share one segment metadata discovery
-  stream. Before all snapshots are ready, retain only selected block descriptors;
-  materialize snapshots to inline data for validation and loading, then resume
-  the same stream through Region mailboxes and actor-owned download admission.
-  This avoids reading snapshot-bearing metadata again for log selection. Complete snapshots
-  skip enumeration: inline inputs need no reads, references read only selected
-  segments. Log tails use DFS's ordered ID enumeration.
+- Restore expects the archive and its file dependencies in the restore worker's
+  DFS namespace. Any log tail uses the full segment metadata stream because
+  publication order can differ from Region Raft order. Snapshot resolution
+  shares that stream to avoid rereading metadata during log selection.
+  Snapshot-only restores read only explicitly referenced segments.
 - Replay validates source metadata through shared preprocessing while preserving
   flush inputs, ingested data and properties for restoration. It loads this target
   snapshot before passing entries above its data sequence to the normal applier.

@@ -71,7 +71,8 @@ impl SegmentMeta {
         Self::decode(id, &data)
     }
 
-    /// Returns inline snapshot data or resolves a reference into this segment.
+    /// Returns inline snapshot data or resolves a reference at its recorded
+    /// Raft index.
     pub fn resolve_snapshot<'a>(
         &'a self,
         snapshot: &'a InitialSnapshot,
@@ -87,17 +88,28 @@ impl SegmentMeta {
         let position = snapshot.get_in_segment();
         // Corrupt archive references can contain an overflowing or out-of-range
         // ordinal.
-        let selected = usize::try_from(position.index)
+        let Some(selected) = usize::try_from(position.index)
             .ok()
             .and_then(|index| self.metadata.initial_snapshots.get(index))
-            .filter(|selected| selected.has_snapshot_data());
-        selected.ok_or_else(|| {
-            box_err!(
+            .filter(|selected| selected.has_snapshot_data())
+        else {
+            return Err(box_err!(
                 "invalid snapshot reference {}:{}",
                 position.segment_meta_id,
                 position.index
-            )
-        })
+            ));
+        };
+        // A corrupt ordinal can select another snapshot of the same Region.
+        if selected.index != snapshot.index {
+            return Err(box_err!(
+                "snapshot reference {}:{} expects Raft index {}, found {}",
+                position.segment_meta_id,
+                position.index,
+                snapshot.index,
+                selected.index
+            ));
+        }
+        Ok(selected)
     }
 }
 

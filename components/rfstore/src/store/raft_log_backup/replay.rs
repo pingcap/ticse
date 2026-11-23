@@ -7,9 +7,10 @@ use kvengine::{
     Engine, FilePrepareType, PrepareOpts, ShardMeta,
     dfs::Options as DfsOptions,
     table::{
-        BoundedDataSet, ChecksumType, SnapVersion, add_property,
+        BoundedDataSet, ChecksumType, Error as TableError, SnapVersion, add_property,
         sstable::{
-            FOOTER_SIZE, Footer, MAGIC_NUMBER_SPLIT_L0, PROP_KEY_SNAP_VERSION, parse_prop_data,
+            FOOTER_SIZE, Footer, MAGIC_NUMBER, MAGIC_NUMBER_SPLIT_L0, PROP_KEY_SNAP_VERSION,
+            parse_prop_data, validate_checksum,
         },
     },
     util::new_l0_create_pb,
@@ -333,26 +334,39 @@ async fn rewrite_ingest_as_l0(
     opts: DfsOptions,
 ) -> kvengine::Result<kvenginepb::L0Create> {
     let original = engine.fs.read_file(table.id, opts).await?;
-    let version = snap_version.into_inner().to_le_bytes();
-    let mut data =
-        Vec::with_capacity(original.len() + 2 + PROP_KEY_SNAP_VERSION.len() + 4 + version.len());
-    data.extend_from_slice(&original);
-    drop(original);
-    let footer_start = data.len() - FOOTER_SIZE;
+    // A corrupt source SST can have a truncated footer or invalid offsets.
+    let footer_start = original
+        .len()
+        .checked_sub(FOOTER_SIZE)
+        .ok_or(TableError::InvalidFileSize)?;
     let mut footer = Footer::default();
-    footer.unmarshal(&data[footer_start..]);
+    footer.unmarshal(&original[footer_start..]);
+    if !matches!(footer.magic, MAGIC_NUMBER | MAGIC_NUMBER_SPLIT_L0) {
+        return Err(TableError::InvalidMagicNumber.into());
+    }
+    footer.validate_offsets(original.len())?;
     let properties_start = footer.properties_offset as usize;
-    let mut properties = &data[properties_start + 4..footer_start];
+    // Reject source corruption before the rewrite replaces the checksum.
+    validate_checksum(table.id, &original[properties_start..footer_start], &footer)?;
+    let version = snap_version.into_inner().to_le_bytes();
+    let mut properties = &original[properties_start + 4..footer_start];
     let mut version_offset = None;
     while !properties.is_empty() {
         let (key, value, remaining) = parse_prop_data(properties)?;
         if key == PROP_KEY_SNAP_VERSION {
+            // A malformed version can overrun its property during the rewrite.
+            if value.len() != version.len() {
+                return Err(TableError::InvalidFileSize.into());
+            }
             version_offset = Some(footer_start - remaining.len() - value.len());
             break;
         }
         properties = remaining;
     }
-    data.truncate(footer_start);
+    let mut data =
+        Vec::with_capacity(original.len() + 2 + PROP_KEY_SNAP_VERSION.len() + 4 + version.len());
+    data.extend_from_slice(&original[..footer_start]);
+    drop(original);
     if let Some(offset) = version_offset {
         data[offset..offset + version.len()].copy_from_slice(&version);
     } else {

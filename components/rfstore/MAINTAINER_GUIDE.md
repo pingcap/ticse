@@ -1244,9 +1244,9 @@ Recover handler overview.
   must be independent: source cleanup must leave target delete prefixes pending.
   Retained inputs can hide a source-accepted ingest. Replay rewrites conflicting
   SSTs as WRITE-only L0s under new IDs, preserving data/index bytes. Their
-  synthetic version follows the ingest index; ordering against delayed source
-  flushes remains unresolved, as documented at the rewrite call site. The
-  Region awaits each conflicting SST rewrite before advancing its target layout.
+  synthetic version follows the ingest index. Correctness against delayed
+  source flushes in the current cluster relies on external write exclusion
+  for overlapping ingest ranges.
   Region-owned preprocess and apply contexts remain valid across yields and
   worker migration. Blocking sections let snapshot preparation and apply
   fetch uncached transaction chunks through the synchronous engine APIs.

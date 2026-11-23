@@ -1552,7 +1552,8 @@ impl quick_cache::Weighter<BlockCacheKey, CacheItem> for BlockWeighter {
     }
 }
 
-pub(crate) fn validate_checksum(file_id: u64, data: &[u8], footer: &Footer) -> Result<()> {
+/// Validates an SST section's leading checksum against its payload.
+pub fn validate_checksum(file_id: u64, data: &[u8], footer: &Footer) -> Result<()> {
     if data.len() < 4 {
         return Err(table::Error::InvalidChecksum(String::from(
             "data is too short",
