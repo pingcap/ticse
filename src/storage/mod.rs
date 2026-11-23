@@ -91,7 +91,10 @@ use pd_client::FeatureGate;
 use protobuf::Message;
 use raftstore::{
     RegionInfoAccessor,
-    store::{ReadStats, TxnExt, WriteStats, is_load_based_split_enabled, util::build_key_range},
+    store::{
+        ReadStats, RegionPeerId, TxnExt, WriteStats, is_load_based_split_enabled,
+        util::build_key_range,
+    },
 };
 use rand::prelude::*;
 use resource_metering::{
@@ -674,6 +677,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 Duration::ZERO
             };
             let defer_read_query = load_based_split_enabled;
+            let peer = (&ctx).into();
             with_tls_tracker(|tracker| {
                 record_network_in_bytes(tracker.metrics.grpc_req_size);
             });
@@ -724,14 +728,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     if snapshot_ready_inline {
                         if defer_read_query {
                             tls_collect_query(
-                                ctx.get_region_id(),
+                                peer,
                                 key.as_encoded(),
                                 key.as_encoded(),
                                 false,
                                 QueryKind::Get,
                             );
                         } else {
-                            tls_collect_query_count(ctx.get_region_id(), QueryKind::Get, 1);
+                            tls_collect_query_count(peer, QueryKind::Get, 1);
                         }
                     }
                     return Err(err);
@@ -744,12 +748,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 // encoded point range while the read is in flight.
                 let query_guard = if defer_read_query {
                     Some(ReadQueryGuard::new_batch(
-                        ctx.get_region_id(),
+                        peer,
                         std::slice::from_ref(&key),
                         QueryKind::Get,
                     ))
                 } else {
-                    tls_collect_query_count(ctx.get_region_id(), QueryKind::Get, 1);
+                    tls_collect_query_count(peer, QueryKind::Get, 1);
                     None
                 };
                 let begin_instant = Instant::now();
@@ -780,7 +784,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     query_guard.record();
                 }
                 metrics::tls_collect_read_flow(
-                    ctx.get_region_id(),
+                    peer,
                     Some(key.as_encoded()),
                     Some(key.as_encoded()),
                     &statistics,
@@ -918,10 +922,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     fn batch_get_command_load_split_ranges(
         requests: &[GetRequest],
     ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-        let region_id = requests.first()?.get_context().get_region_id();
+        let peer = RegionPeerId::from(requests.first()?.get_context());
         if requests
             .iter()
-            .any(|req| req.get_context().get_region_id() != region_id)
+            .any(|req| RegionPeerId::from(req.get_context()) != peer)
         {
             return None;
         }
@@ -979,7 +983,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let tag_infos = new_read_resource_tag(
             requests[rand_index].get_context(),
             load_based_split_enabled,
-            // A batch queued before an online enable may still span Regions.
+            // A batch can contain requests for different Regions or peers.
             || Self::batch_get_command_load_split_ranges(&requests).unwrap_or_default(),
         );
         let resource_tag = self.resource_tag_factory.new_tag_from_infos(tag_infos);
@@ -1007,17 +1011,17 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let mut ctx = req.take_context();
                     lock_hint_policy.filter(&mut ctx);
                     let source = ctx.take_request_source();
-                    let region_id = ctx.get_region_id();
+                    let peer = (&ctx).into();
 
                     let key = Key::from_raw(req.get_key());
                     let query_guard = if defer_read_query {
                         Some(ReadQueryGuard::new(
-                            region_id,
+                            peer,
                             build_key_range(key.as_encoded(), key.as_encoded(), false),
                             QueryKind::Get,
                         ))
                     } else {
-                        tls_collect_query_count(region_id, QueryKind::Get, 1);
+                        tls_collect_query_count(peer, QueryKind::Get, 1);
                         None
                     };
                     record_network_in_bytes(req.get_key().len() as u64);
@@ -1029,7 +1033,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let fill_cache = !ctx.get_not_fill_cache();
                     let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
                     let access_locks = TsSet::vec_from_u64s(ctx.take_committed_locks());
-                    let region_id = ctx.get_region_id();
 
                     let snap_ctx = match prepare_snap_ctx(
                         &ctx,
@@ -1066,7 +1069,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         fill_cache,
                         bypass_locks,
                         access_locks,
-                        region_id,
+                        peer,
                         query_guard,
                         id,
                         source,
@@ -1083,7 +1086,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         fill_cache,
                         bypass_locks,
                         access_locks,
-                        region_id,
+                        peer,
                         query_guard,
                         id,
                         source,
@@ -1114,7 +1117,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     query_guard.record();
                                 }
                                 metrics::tls_collect_read_flow(
-                                    region_id,
+                                    peer,
                                     Some(key.as_encoded()),
                                     Some(key.as_encoded()),
                                     &stat,
@@ -1214,18 +1217,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let stage_scheduled_ts = Instant::now();
+                let peer = RegionPeerId::from(&ctx);
                 let query_guard = if load_based_split_enabled {
-                    Some(ReadQueryGuard::new_batch(
-                        ctx.get_region_id(),
-                        &keys,
-                        QueryKind::Get,
-                    ))
+                    Some(ReadQueryGuard::new_batch(peer, &keys, QueryKind::Get))
                 } else {
-                    tls_collect_query_count(
-                        ctx.get_region_id(),
-                        QueryKind::Get,
-                        keys.len() as u64,
-                    );
+                    tls_collect_query_count(peer, QueryKind::Get, keys.len() as u64);
                     None
                 };
                 with_tls_tracker(|tracker| {
@@ -1287,7 +1283,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                 .enumerate()
                                 .filter(|&(i, (ref v, ref key))| {
                                     metrics::tls_collect_read_flow(
-                                        ctx.get_region_id(),
+                                        peer,
                                         Some(key.as_encoded()),
                                         Some(key.as_encoded()),
                                         &statistics[i],
@@ -1445,17 +1441,18 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         let res = self.read_pool.spawn_handle_with_options(
             async move {
+                let peer = RegionPeerId::from(&ctx);
                 let query_end = end_key
                     .as_ref()
                     .map_or(&[][..], |key| key.as_encoded().as_slice());
                 let query_guard = if load_based_split_enabled {
                     Some(ReadQueryGuard::new(
-                        ctx.get_region_id(),
+                        peer,
                         build_key_range(start_key.as_encoded(), query_end, reverse_scan),
                         QueryKind::Scan,
                     ))
                 } else {
-                    tls_collect_query_count(ctx.get_region_id(), QueryKind::Scan, 1);
+                    tls_collect_query_count(peer, QueryKind::Scan, 1);
                     None
                 };
                 with_tls_tracker(|tracker| {
@@ -1579,7 +1576,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         query_guard.record();
                     }
                     metrics::tls_collect_read_flow(
-                        ctx.get_region_id(),
+                        peer,
                         Some(key_range.get_start_key()),
                         Some(key_range.get_end_key()),
                         &statistics,
@@ -1704,6 +1701,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let defer_read_query = load_based_split_enabled;
+                let peer = RegionPeerId::from(&ctx);
                 with_tls_tracker(|tracker| {
                     record_network_in_bytes(tracker.metrics.grpc_req_size);
                 });
@@ -1715,12 +1713,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         .as_ref()
                         .map_or(&[][..], |key| key.as_encoded().as_slice());
                     Some(ReadQueryGuard::new(
-                        ctx.get_region_id(),
+                        peer,
                         build_key_range(start, end, false),
                         QueryKind::Scan,
                     ))
                 } else {
-                    tls_collect_query_count(ctx.get_region_id(), QueryKind::Scan, 1);
+                    tls_collect_query_count(peer, QueryKind::Scan, 1);
                     None
                 };
 
@@ -1829,7 +1827,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         query_guard.record();
                     }
                     metrics::tls_collect_read_flow(
-                        ctx.get_region_id(),
+                        peer,
                         start_key.as_ref().map(|key| key.as_encoded().as_slice()),
                         end_key.as_ref().map(|key| key.as_encoded().as_slice()),
                         &statistics,
@@ -3041,10 +3039,14 @@ mod tests {
         } else {
             let query_count: u64 = read_stats
                 .iter()
-                .map(|stats| stats.region_infos[&42].query_stats.get_read_query_num())
+                .map(|stats| {
+                    stats.region_infos[&RegionPeerId::new(42, 0)]
+                        .query_stats
+                        .get_read_query_num()
+                })
                 .sum();
             assert_eq!(query_count, 1);
-            let region = &read_stats[0].region_infos[&42];
+            let region = &read_stats[0].region_infos[&RegionPeerId::new(42, 0)];
             assert!(region.flow.read_keys > 0);
             assert!(region.flow.read_bytes > 0);
             assert_eq!(!region.key_ranges.is_empty(), load_split);
@@ -3466,7 +3468,7 @@ mod tests {
         metrics::tls_flush(&reporter);
         let read_stats = reporter.read_stats.lock();
         assert_eq!(read_stats.len(), 1);
-        let region_info = &read_stats[0].region_infos[&42];
+        let region_info = &read_stats[0].region_infos[&RegionPeerId::new(42, 7)];
         assert_eq!(region_info.query_stats.get_read_query_num(), 1);
         assert!(region_info.key_ranges.is_empty());
         assert_eq!(region_info.key_ranges.capacity(), 0);
@@ -4546,11 +4548,13 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_get_command_load_split_ranges_require_one_region() {
+    fn test_batch_get_command_load_split_ranges_require_one_peer() {
         let mut first = create_get_request(b"first", 1);
         first.mut_context().set_region_id(11);
+        first.mut_context().mut_peer().set_id(12);
         let mut second = create_get_request(b"second", 1);
         second.mut_context().set_region_id(11);
+        second.mut_context().mut_peer().set_id(12);
 
         assert_eq!(
             StorageApiV1::<BTreeEngine, MockLockManager>::batch_get_command_load_split_ranges(&[
@@ -4563,7 +4567,7 @@ mod tests {
             ])
         );
 
-        second.mut_context().set_region_id(22);
+        second.mut_context().mut_peer().set_id(13);
         assert!(
             StorageApiV1::<BTreeEngine, MockLockManager>::batch_get_command_load_split_ranges(&[
                 first, second,
@@ -4641,7 +4645,7 @@ mod tests {
         ))
         .unwrap();
         let reported = reporter.read_stats.lock();
-        let info = &reported[0].region_infos[&1];
+        let info = &reported[0].region_infos[&RegionPeerId::new(1, 0)];
         assert_eq!(info.query_stats.0.get_scan(), 1);
         let expected = build_key_range(b"", end.as_encoded(), false);
         assert_eq!(info.key_ranges, [expected]);

@@ -76,7 +76,7 @@ use raftstore::store::{
 use rand::Rng;
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{
-    Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord,
+    Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord, TagInfos,
 };
 use slog::Level;
 use tikv_util::{
@@ -108,9 +108,11 @@ use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
         AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, ColdStoreLiveness,
-        Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap,
-        SplitSource, SplitValidator, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
-        encode_split_flag_encryption_metas, raw_end_key, raw_start_key,
+        Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RaftCommand, ReadDelegate,
+        RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
+        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas,
+        msg::RaftCommandKind,
+        raw_end_key, raw_start_key,
         worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
@@ -1167,9 +1169,9 @@ where
     }
 
     #[inline]
-    pub fn maybe_send_cpu_stats(&self, cpu_stats: &Arc<RawRecords>) {
+    pub fn maybe_send_cpu_stats(&self, cpu_stats: Arc<RawRecords>) {
         if let Some(sender) = &self.cpu_stats_sender {
-            if sender.try_send(cpu_stats.clone()).is_err() {
+            if sender.try_send(cpu_stats).is_err() {
                 debug!("send region cpu info failed, are we shutting down or channel is full?")
             }
         }
@@ -1198,6 +1200,7 @@ pub struct PdRunner {
     router: RaftRouter,
     cold_store_liveness: Arc<ColdStoreLiveness>,
     region_peers: HashMap<u64, PeerStat>,
+    readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
     region_storage_size_metrics: HashMap<u64, RegionStorageSizeMetric>,
     keyspace_storage_size_metrics: HashMap<u32, StorageSizeMetricValues>,
     region_map: RegionMap,
@@ -1493,6 +1496,7 @@ impl PdRunner {
         store_id: u64,
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
+        readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
         cold_store_liveness: Arc<ColdStoreLiveness>,
         scheduler: Scheduler<PdTask>,
         auto_split_controller: AutoSplitController,
@@ -1557,6 +1561,7 @@ impl PdRunner {
             cmek_auto_rotate_tasks: HashMap::default(),
             enable_cmek_auto_rotation: cfg.enable_cmek_auto_rotation,
             router,
+            readers,
             cold_store_liveness,
             store_heartbeat_interval,
             cold_region_cfg_tracker,
@@ -1861,7 +1866,11 @@ impl PdRunner {
                         };
                         header.set_flag_data(flag_data);
                     }
-                    if !router.send_command_checked(req, TraceContext::default(), callback) {
+                    let mut cmd = RaftCommand::new(req, TraceContext::default(), callback);
+                    if is_load_split {
+                        cmd.kind = RaftCommandKind::LoadSplit;
+                    }
+                    if !router.try_send(region_id, PeerMsg::RaftCommand(cmd)) {
                         Self::record_load_split_failed(is_load_split);
                     }
                 }
@@ -2703,22 +2712,24 @@ impl PdRunner {
         self.is_hb_receiver_scheduled = true;
     }
 
-    // Follower shards can serve stale reads before their first heartbeat.
-    fn has_live_local_region(&self, region_id: u64) -> bool {
-        self.region_map.get(region_id).is_some() || self.kv.get_shard(region_id).is_some()
-    }
-
     fn handle_read_stats(&mut self, mut read_stats: ReadStats) {
-        read_stats.region_infos.retain(|region_id, region_info| {
-            self.store_stat.engine_total_bytes_read += region_info.flow.read_bytes as u64;
-            self.store_stat.engine_total_keys_read += region_info.flow.read_keys as u64;
-            self.store_stat
+        // Read delegates include followers that have yet to report a heartbeat.
+        let readers = self.readers.pin();
+        let store_stat = &mut self.store_stat;
+        let region_peers = &mut self.region_peers;
+        read_stats.region_infos.retain(|peer, region_info| {
+            store_stat.engine_total_bytes_read += region_info.flow.read_bytes as u64;
+            store_stat.engine_total_keys_read += region_info.flow.read_keys as u64;
+            store_stat
                 .engine_total_query_num
                 .add_query_stats(&region_info.query_stats.0);
-            if !self.has_live_local_region(*region_id) {
+            let Some(reader) = readers.get(&peer.region_id) else {
+                return false;
+            };
+            if reader.peer_id != peer.peer_id {
                 return false;
             }
-            let peer_stat = self.region_peers.entry(*region_id).or_default();
+            let peer_stat = region_peers.entry(peer.region_id).or_default();
             peer_stat.read_bytes += region_info.flow.read_bytes as u64;
             peer_stat.read_keys += region_info.flow.read_keys as u64;
             peer_stat
@@ -2726,6 +2737,7 @@ impl PdRunner {
                 .add_query_stats(&region_info.query_stats.0);
             true
         });
+        drop(readers);
         // add_flow records Region totals for every bucket observation.
         for (region_id, region_buckets) in mem::take(&mut read_stats.region_buckets) {
             if read_stats.region_infos.contains_key(&region_id) {
@@ -2737,16 +2749,19 @@ impl PdRunner {
         }
     }
 
-    fn handle_write_stats(&mut self, mut write_stats: WriteStats) {
-        for (region_id, region_info) in write_stats.region_infos.iter_mut() {
+    fn handle_write_stats(&mut self, write_stats: WriteStats) {
+        let readers = self.readers.pin();
+        for (peer, region_info) in write_stats.region_infos {
             self.store_stat
                 .engine_total_query_num
                 .add_query_stats(&region_info.0);
-            if !self.has_live_local_region(*region_id) {
-                continue;
+            if readers
+                .get(&peer.region_id)
+                .is_some_and(|reader| reader.peer_id == peer.peer_id)
+            {
+                let peer_stat = self.region_peers.entry(peer.region_id).or_default();
+                peer_stat.query_stats.add_query_stats(&region_info.0);
             }
-            let peer_stat = self.region_peers.entry(*region_id).or_default();
-            peer_stat.query_stats.add_query_stats(&region_info.0);
         }
     }
 
@@ -2756,12 +2771,22 @@ impl PdRunner {
     // CPU time for the write path only takes into account the lock checking,
     // which is the read load portion of the write path.
     // TODO: more accurate CPU consumption of a specified region.
-    fn handle_region_cpu_records(&mut self, records: Arc<RawRecords>) {
+    fn handle_region_cpu_records(&mut self, mut records: Arc<RawRecords>) {
+        let readers = self.readers.pin();
+        let store_id = self.store_id;
+        let is_live_peer = |tag: &TagInfos| {
+            tag.store_id() == store_id
+                && readers
+                    .get(&tag.region_id())
+                    .is_some_and(|reader| reader.peer_id == tag.peer_id())
+        };
+        let mut has_stale_records = false;
         for (tag, record) in &records.records {
-            let region_id = tag.region_id();
-            if tag.store_id() != self.store_id || !self.has_live_local_region(region_id) {
+            if !is_live_peer(tag) {
+                has_stale_records = true;
                 continue;
             }
+            let region_id = tag.region_id();
             self.region_cpu_records_since_region_heartbeat
                 .entry(region_id)
                 .or_default()
@@ -2771,7 +2796,13 @@ impl PdRunner {
                 .or_default()
                 .merge_raw_record(record);
         }
-        self.stats_monitor.maybe_send_cpu_stats(&records);
+        if has_stale_records {
+            Arc::make_mut(&mut records)
+                .records
+                .retain(|tag, _| is_live_peer(tag));
+        }
+        // Keep the reporting window even if all its records were filtered.
+        self.stats_monitor.maybe_send_cpu_stats(records);
     }
 
     fn handle_destroy_peer(&mut self, region_id: u64, keyspace_id: Option<u32>) {
@@ -4110,6 +4141,7 @@ mod tests {
     use online_config::{ConfigChange, ConfigManager, ConfigValue};
     use pd_client::{Config as PdClientConfig, PdClient, keyspace::init_keyspace_manager};
     use protobuf::Message;
+    use raftstore::store::RegionPeerId;
     use security::SecurityConfig;
     use test_pd_client::PdWrapper;
     use tikv_util::config::VersionTrack;
@@ -4157,15 +4189,21 @@ mod tests {
     }
 
     fn hot_read_stats() -> ReadStats {
+        let peer = RegionPeerId::new(1, 1);
         let mut read_stats = ReadStats::with_sample_num(2);
         for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
             read_stats.add_query_num(
-                1,
+                peer,
                 util::build_key_range(start, end, false),
                 pdpb::QueryKind::Get,
             );
         }
-        read_stats.region_infos.get_mut(&1).unwrap().flow.read_bytes = 100;
+        read_stats
+            .region_infos
+            .get_mut(&peer)
+            .unwrap()
+            .flow
+            .read_bytes = 100;
         read_stats
     }
 
@@ -4261,6 +4299,119 @@ mod tests {
     }
 
     #[test]
+    fn test_import_mode_rejects_load_split_after_pd_response() {
+        use futures::channel::oneshot;
+        use pd_client::PdFuture;
+        use security::GetSecurityManager;
+        use tikv_util::{
+            codec::bytes::encode_bytes,
+            thread_group::{GroupProperties, mark_shutdown, set_properties},
+            worker::dummy_scheduler,
+        };
+
+        use crate::store::{
+            PeerMsgHandler, initial_region,
+            tests::{new_test_peer_fsm, new_test_raft_ctx, test_pd_worker::with_test_pd_runner},
+        };
+
+        struct SplitPdClient {
+            started: mpsc::SyncSender<SplitReason>,
+            response: Mutex<Option<oneshot::Receiver<pdpb::AskBatchSplitResponse>>>,
+        }
+
+        impl GetSecurityManager for SplitPdClient {}
+
+        #[async_trait::async_trait]
+        impl PdClient for SplitPdClient {
+            fn ask_batch_split(
+                &self,
+                _: Region,
+                _: usize,
+                reason: SplitReason,
+            ) -> PdFuture<pdpb::AskBatchSplitResponse> {
+                let response = self.response.lock().unwrap().take().unwrap();
+                let started = self.started.clone();
+                Box::pin(async move {
+                    started.send(reason).unwrap();
+                    Ok(response.await.unwrap())
+                })
+            }
+
+            fn handle_region_heartbeat_response(
+                &self,
+                _: u64,
+                _: Box<dyn Fn(pdpb::RegionHeartbeatResponse) + Send + 'static>,
+            ) -> PdFuture<()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let timeout = Duration::from_secs(3);
+        set_properties(Some(GroupProperties::default()));
+        with_test_pd_runner(|runner, engines| {
+            let (started, started_rx) = mpsc::sync_channel(1);
+            let (reply, response) = oneshot::channel();
+            runner.pd_client = Arc::new(SplitPdClient {
+                started,
+                response: Mutex::new(Some(response)),
+            });
+            let (peer_tx, peer_rx) = crate::raft_router_peer_channel(0);
+            let (store_tx, _store_rx) = tikv_util::mpsc::unbounded();
+            runner.router = RaftRouter::new(peer_tx, store_tx);
+
+            let (scheduler, mut tasks) = dummy_scheduler();
+            let mut ctx = new_test_raft_ctx(engines.clone(), Some(scheduler));
+            let region = initial_region(1, 1, 1);
+            let mut fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
+            fsm.peer.raft_group.raft.state = StateRole::Leader;
+            let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
+            let (callback_tx, callback_rx) = mpsc::channel();
+            let request = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                region_epoch: region.get_region_epoch().clone(),
+                split_keys: vec![encode_bytes(b"k1")],
+                callback: Callback::write(Box::new(move |resp| callback_tx.send(resp).unwrap())),
+                source: SplitSource::Load,
+            });
+
+            PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![Box::new(request)]);
+            runner.run(tasks.recv_timeout(timeout).unwrap().unwrap());
+            assert_eq!(started_rx.recv_timeout(timeout).unwrap(), SplitReason::Load);
+
+            // Switch mode while the PD future is still waiting for its reply.
+            ctx.global.importer.enter_import_mode().unwrap();
+            let mut new_ids = pdpb::SplitId::default();
+            new_ids.set_new_region_id(11);
+            new_ids.set_new_peer_ids(vec![12]);
+            let mut response = pdpb::AskBatchSplitResponse::default();
+            response.mut_ids().push(new_ids);
+            reply.send(response).unwrap();
+
+            let (region_id, command) = peer_rx.recv_timeout(timeout).unwrap();
+            assert_eq!(region_id, region.get_id());
+            let failures = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+            PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![command]);
+
+            let response = callback_rx.recv_timeout(timeout).unwrap();
+            assert!(
+                response
+                    .response
+                    .get_header()
+                    .get_error()
+                    .get_message()
+                    .contains("import mode"),
+                "{:?}",
+                response.response
+            );
+            assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), last_index);
+            assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failures + 1);
+        });
+        mark_shutdown();
+    }
+
+    #[test]
     fn test_auto_split_schedule_failure_records_candidate_stage() {
         let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
             .lock()
@@ -4315,20 +4466,40 @@ mod tests {
         use crate::store::tests::test_pd_worker::{deliver_region_stats, with_test_pd_runner};
 
         with_test_pd_runner(|runner, engines| {
-            let check = |runner: &PdRunner, live: bool| {
-                assert_eq!(runner.region_peers.contains_key(&1), live);
-                if live {
+            let original = RegionPeerId::new(1, 1);
+            let replacement = RegionPeerId::new(1, 10);
+            let (read_tx, read_rx) = mpsc::sync_channel(1);
+            let (cpu_tx, cpu_rx) = mpsc::sync_channel(1);
+            runner.stats_monitor.read_stats_sender = Some(read_tx);
+            runner.stats_monitor.cpu_stats_sender = Some(cpu_tx);
+            let check = |runner: &PdRunner, live: Option<RegionPeerId>| {
+                assert_eq!(runner.region_peers.contains_key(&1), live.is_some());
+                if let Some(peer) = live {
                     let stats = &runner.region_peers[&1];
                     assert_eq!(stats.read_bytes, 128);
+                    assert_eq!(stats.read_keys, 5);
+                    assert_eq!(stats.query_stats.0.get_get(), 1);
                     assert_eq!(stats.query_stats.0.get_commit(), 1);
+                    assert_eq!(
+                        runner.region_buckets[&1].current_stat.stats.read_bytes,
+                        [128]
+                    );
+                    let read_stats = read_rx.try_recv().unwrap();
+                    assert_eq!(read_stats.region_infos.len(), 1);
+                    assert!(read_stats.region_infos.contains_key(&peer));
+                } else {
+                    assert!(!runner.region_buckets.contains_key(&1));
+                    assert!(matches!(read_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
                 }
-                assert_eq!(runner.region_buckets.contains_key(&1), live);
+                let records = cpu_rx.try_recv().unwrap();
+                assert_eq!(records.duration, Duration::from_secs(1));
+                assert_eq!(records.records.len(), usize::from(live.is_some()));
                 for map in [
                     &runner.region_cpu_records_since_region_heartbeat,
                     &runner.region_cpu_records_since_store_heartbeat,
                 ] {
-                    assert_eq!(map.contains_key(&1), live);
-                    if live {
+                    assert_eq!(map.contains_key(&1), live.is_some());
+                    if live.is_some() {
                         let cpu = &map[&1];
                         assert_eq!(cpu.cpu_time_ms, 41);
                         assert_eq!(cpu.unified_read_cpu_time_ms, 11);
@@ -4337,28 +4508,43 @@ mod tests {
                 }
             };
 
-            // A follower can serve stale reads as soon as its shard exists.
+            // A follower can serve stale reads before it sends a heartbeat.
             assert!(runner.region_map.get(1).is_none());
-            deliver_region_stats(runner, 1);
-            check(runner, true);
+            runner
+                .readers
+                .pin()
+                .insert(1, Arc::new(ReadDelegate::mock(1)));
+            deliver_region_stats(runner, &[original]);
+            check(runner, Some(original));
 
+            runner.readers.pin().remove(&1);
             assert!(engines.kv.remove_shard(1));
-            runner.handle_destroy_peer(1, None);
-            check(runner, false);
-            deliver_region_stats(runner, 1);
-            check(runner, false);
-            let store = &runner.store_stat;
-            assert_eq!(store.engine_total_bytes_read, 256);
-            assert_eq!(store.engine_total_keys_read, 10);
-            assert_eq!(store.engine_total_query_num.0.get_get(), 2);
-            assert_eq!(store.engine_total_query_num.0.get_commit(), 2);
+            runner.run(PdTask::DestroyPeer {
+                region_id: 1,
+                keyspace_id: None,
+            });
+            deliver_region_stats(runner, &[original]);
+            check(runner, None);
 
             engines
                 .kv
                 .ingest(crate::store::initial_change_set(1, 2), true)
                 .unwrap();
-            deliver_region_stats(runner, 1);
-            check(runner, true);
+            let mut reader = ReadDelegate::mock(1);
+            reader.peer_id = replacement.peer_id;
+            runner.readers.pin().insert(1, Arc::new(reader));
+            deliver_region_stats(runner, &[original]);
+            check(runner, None);
+
+            // One reporting window can contain both incarnations and requests
+            // with no peer identity. Preserve all work in the store totals.
+            deliver_region_stats(runner, &[original, replacement, RegionPeerId::new(1, 0)]);
+            check(runner, Some(replacement));
+            let store = &runner.store_stat;
+            assert_eq!(store.engine_total_bytes_read, 6 * 128);
+            assert_eq!(store.engine_total_keys_read, 6 * 5);
+            assert_eq!(store.engine_total_query_num.0.get_get(), 6);
+            assert_eq!(store.engine_total_query_num.0.get_commit(), 6);
         });
     }
 

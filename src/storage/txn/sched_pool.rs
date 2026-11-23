@@ -21,7 +21,7 @@ use kvproto::{kvrpcpb::CommandPri, pdpb::QueryKind};
 use pd_client::{Feature, FeatureGate};
 use pin_project::pin_project;
 use prometheus::local::*;
-use raftstore::store::WriteStats;
+use raftstore::store::{RegionPeerId, WriteStats};
 use tikv_util::{
     sys::{SysQuota, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
@@ -412,10 +412,10 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
     });
 }
 
-pub fn tls_collect_query(region_id: u64, kind: QueryKind) {
+pub fn tls_collect_query(peer: RegionPeerId, kind: QueryKind) {
     TLS_SCHED_METRICS.with(|m| {
         let mut m = m.borrow_mut();
-        m.local_write_stats.add_query_num(region_id, kind);
+        m.local_write_stats.add_query_num(peer, kind);
     });
 }
 
@@ -1024,7 +1024,7 @@ mod tests {
                 let mut stats = Statistics::default();
                 stats.lock.get = 1;
                 tls_collect_scan_details(TEST_CMD, &stats);
-                tls_collect_query(1, QueryKind::Commit);
+                tls_collect_query(RegionPeerId::new(1, 2), QueryKind::Commit);
                 tx.send(()).unwrap();
             },
             CommandPri::Normal,

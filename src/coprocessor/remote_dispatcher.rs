@@ -29,7 +29,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use codec::number::NumberDecoder;
-use http::{StatusCode, header};
+use http::{HeaderMap, StatusCode, header};
 use kvengine::{KvEngineConfig, LOCK_CF, SnapAccess, dfs::DFS_REMOTE_CACHE_ADDR_HEADER};
 use kvproto::{
     coprocessor::{KeyRange, Request, Response},
@@ -38,6 +38,7 @@ use kvproto::{
     metapb,
 };
 use protobuf::Message;
+use raftstore::store::FlowStatistics;
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use resource_metering::{FutureExt, ResourceTagFactory};
 use security::{HttpClientOptions, SecurityManager};
@@ -59,8 +60,7 @@ use txn_types::{TimeStamp, TsSet};
 use crate::{
     coprocessor::{
         Error, HandlerOutput, MEMTRACE_ANALYZE, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
-        ReqContext, RequestHandler, Result, TracedResponse, decode_query_digest,
-        endpoint::SIZE_DISCOUNT_PERCENT, metrics::*,
+        ReqContext, RequestHandler, Result, TracedResponse, decode_query_digest, metrics::*,
     },
     storage::{Snapshot, mvcc::NewerTsCheckState, txn::check_locks},
 };
@@ -73,6 +73,11 @@ const REMOTE_COP_HEADER_LEN: usize = 4 * mem::size_of::<u32>();
 /// opaque V1 bodies. Each decoder rejects the other marker, so a V2 body can
 /// never be mistaken for a V1 request.
 pub const REMOTE_COP_FORMAT_V2: u32 = 2;
+
+/// Optional worker response headers for the combined write/default CF read
+/// flow.
+pub const COP_READ_KEYS_HEADER: &str = "x-tikv-cop-read-keys";
+pub const COP_READ_BYTES_HEADER: &str = "x-tikv-cop-read-bytes";
 
 const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
@@ -160,13 +165,35 @@ pub struct RemoteRequest {
     pub req_body: Bytes,
 }
 
-pub async fn remote_request(
+struct RemoteResponse {
+    body: Vec<u8>,
+    read_flow: FlowStatistics,
+}
+
+fn read_flow_from_headers(headers: &HeaderMap) -> Option<FlowStatistics> {
+    Some(FlowStatistics {
+        read_keys: headers
+            .get(COP_READ_KEYS_HEADER)?
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()?,
+        read_bytes: headers
+            .get(COP_READ_BYTES_HEADER)?
+            .to_str()
+            .ok()?
+            .parse()
+            .ok()?,
+    })
+}
+
+async fn remote_request(
     remote_ctx: &RemoteContext,
     remote_addr: &str,
     tag: &str,
     req_body: Bytes,
     deadline: Deadline,
-) -> Result<Vec<u8>> {
+) -> Result<RemoteResponse> {
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
         .uri(remote_addr)
@@ -186,6 +213,8 @@ pub async fn remote_request(
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
                 let is_pb_resp = response.headers().is_content_type_protobuf();
                 let status = response.status();
+                // Workers without these headers provide no read-flow sample.
+                let read_flow = read_flow_from_headers(response.headers()).unwrap_or_default();
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
@@ -198,7 +227,10 @@ pub async fn remote_request(
                     };
                     return Err(err);
                 }
-                Ok(body.to_vec())
+                Ok(RemoteResponse {
+                    body: body.to_vec(),
+                    read_flow,
+                })
             })
             .await
             .map_err(|_| Error::DeadlineExceeded)?
@@ -221,7 +253,9 @@ pub async fn remote_handle_request(
         .value()
         .remote_worker_addr
         .clone();
-    let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline).await?;
+    let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline)
+        .await?
+        .body;
     let mut resp = Response::default();
     resp.merge_from_bytes(&resp_body)
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
@@ -1109,6 +1143,7 @@ pub struct RemoteDagDispatcher {
     worker_addr: String,
     tag: String,
     exec_details: Option<ExecDetailsV2>,
+    read_flow: FlowStatistics,
     deadline: Deadline,
 }
 
@@ -1132,6 +1167,7 @@ impl RemoteDagDispatcher {
             worker_addr,
             tag,
             exec_details: None,
+            read_flow: FlowStatistics::default(),
             deadline,
         }
     }
@@ -1160,7 +1196,7 @@ impl RemoteDagDispatcher {
         Ok(met_uncacheable_lock == NewerTsCheckState::Met)
     }
 
-    async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
+    async fn dispatch(&self, deadline: Deadline) -> Result<(RemoteResponse, bool)> {
         let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
         let (_, req_body, met_newer_ts) = encode_remote_request_body(
             &cop_req,
@@ -1237,10 +1273,10 @@ impl RequestHandler for RemoteDagDispatcher {
         let met_uncacheable_lock = self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
         match ret {
-            Ok((data, met_newer_ts)) => {
-                let memory_size = data.capacity();
+            Ok((remote, met_newer_ts)) => {
+                let memory_size = remote.body.capacity();
                 let mut resp = kvproto::coprocessor::Response::default();
-                resp.merge_from_bytes(&data).unwrap();
+                resp.merge_from_bytes(&remote.body).unwrap();
                 // The worker snapshot message does not carry the origin
                 // shard's write sequence. Veto worker-side cache admission if
                 // the origin observed newer data omitted from the serialized
@@ -1256,6 +1292,7 @@ impl RequestHandler for RemoteDagDispatcher {
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
                 self.exec_details = Some(resp.get_exec_details_v2().clone());
+                self.read_flow = remote.read_flow;
                 Ok(HandlerOutput::ready_traced(
                     MEMTRACE_ROOT.trace_guard(resp, memory_size),
                 ))
@@ -1274,7 +1311,7 @@ impl RequestHandler for RemoteDagDispatcher {
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
-        collect_remote_scan_statistics(self.exec_details.as_ref(), dest);
+        collect_remote_scan_statistics(self.exec_details.as_ref(), &self.read_flow, dest);
     }
 
     fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
@@ -1294,7 +1331,11 @@ impl RequestHandler for RemoteDagDispatcher {
     }
 }
 
-fn collect_remote_scan_statistics(exec_details: Option<&ExecDetailsV2>, dest: &mut Statistics) {
+fn collect_remote_scan_statistics(
+    exec_details: Option<&ExecDetailsV2>,
+    read_flow: &FlowStatistics,
+    dest: &mut Statistics,
+) {
     if let Some(exec_details_v2) = exec_details {
         if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
             dest.processed_size = scan_detail_v2.processed_versions_size as usize;
@@ -1303,14 +1344,10 @@ fn collect_remote_scan_statistics(exec_details: Option<&ExecDetailsV2>, dest: &m
             // but it should be enough here.
             dest.write.next = scan_detail_v2.total_versions as usize;
             dest.total_size = scan_detail_v2.total_versions_size as usize;
-            dest.write.flow_stats.read_keys = dest.write.next;
-            // `tikv-worker` discounts `total_versions_size` by `SIZE_DISCOUNT_PERCENT`
-            // for TiDB client RU billing (`ExecDetailsV2`), while PD and load-split
-            // flow accounting require undiscounted physical bytes.
-            dest.write.flow_stats.read_bytes =
-                dest.total_size.saturating_mul(100) / SIZE_DISCOUNT_PERCENT;
         }
     }
+    // The worker sends a combined flow. The metrics collector sums write and data.
+    dest.write.flow_stats = read_flow.clone();
 }
 
 fn collect_remote_executor_inputs(
@@ -2740,7 +2777,7 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_remote_scan_statistics_populates_flow_stats() {
+    fn test_collect_remote_scan_statistics_uses_optional_read_flow() {
         let mut exec_details = ExecDetailsV2::default();
         let scan_detail = exec_details.mut_scan_detail_v2();
         scan_detail.set_processed_versions(12);
@@ -2748,18 +2785,22 @@ mod tests {
         scan_detail.set_total_versions(25);
         scan_detail.set_total_versions_size(1024);
 
-        let mut stats = Statistics::default();
-        collect_remote_scan_statistics(Some(&exec_details), &mut stats);
+        let mut headers = HeaderMap::new();
+        for (keys, bytes) in [(0, 0), (6, 223)] {
+            let flow = read_flow_from_headers(&headers).unwrap_or_default();
+            let mut stats = Statistics::default();
+            collect_remote_scan_statistics(Some(&exec_details), &flow, &mut stats);
 
-        assert_eq!(stats.write.processed_keys, 12);
-        assert_eq!(stats.processed_size, 480);
-        assert_eq!(stats.write.next, 25);
-        assert_eq!(stats.total_size, 1024);
-        assert_eq!(stats.write.flow_stats.read_keys, 25);
-        assert_eq!(
-            stats.write.flow_stats.read_bytes,
-            1024 * 100 / SIZE_DISCOUNT_PERCENT,
-        );
+            assert_eq!(stats.write.processed_keys, 12);
+            assert_eq!(stats.processed_size, 480);
+            assert_eq!(stats.write.next, 25);
+            assert_eq!(stats.total_size, 1024);
+            assert_eq!(stats.write.flow_stats.read_keys, keys);
+            assert_eq!(stats.write.flow_stats.read_bytes, bytes);
+
+            headers.insert(COP_READ_KEYS_HEADER, http::HeaderValue::from_static("6"));
+            headers.insert(COP_READ_BYTES_HEADER, http::HeaderValue::from_static("223"));
+        }
     }
 
     #[test]

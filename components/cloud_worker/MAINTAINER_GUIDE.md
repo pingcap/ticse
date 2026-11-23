@@ -573,6 +573,9 @@ Key metrics:
   even if a disconnect races the final execution poll. OFF records directly.
 - Completed scan work is recorded before RU discounting. HTTP request and stage
   duration histograms retain their success-path semantics.
+- Successful HTTP DAG responses carry write and default CF read flow in optional
+  headers for the originating store's flow accounting. Older workers omit the
+  headers, so the store has no read flow for those offloads.
 - Derive failure rate from `tikv_worker_remote_cop_requests_total` alone, as
   `outcome="failure"` over all outcomes. `tikv_worker_remote_cop_failed_requests_counter`
   attributes failed units of work and is not a subset of requests: a batch

@@ -1258,8 +1258,10 @@ Flow stats reporting.
   config on the hot path.
 - Resource metering CPU records are accumulated independently for region
   heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
-  it drains the same local-peer scoped counters as read bytes, read keys, and
-  query stats, so follower or stale reads served by this store can be included.
+  it drains the same local-peer scoped counters as read and query stats, so
+  follower or stale reads served by this store can be included. The PD worker
+  matches buffered samples to the current read delegate by Region and peer ID.
+  Store totals still include read flow and query counts without a live peer.
   Real store heartbeat consumes the store-side copy for hot read peer
   reporting. Fake store heartbeats must not drain these records because the
   next real heartbeat still needs a full interval.
@@ -1278,7 +1280,8 @@ Flow stats reporting.
 - Normal load-split candidates carry only the Region id and split key. The PD
   worker refreshes the Region epoch, then routes the request through the
   current local peer FSM; that peer revalidates leadership, epoch, key range,
-  and supplies its current peer identity before asking PD for split ids.
+  and supplies its current peer identity before asking PD for split IDs. The
+  peer checks import mode both before asking PD and before proposing the split.
 - Candidate dispatch is store local. A hotspot observed only through follower
   reads is rejected by the local leadership check; forwarding such candidates
   to the Region leader is not implemented. Region refreshes are also performed

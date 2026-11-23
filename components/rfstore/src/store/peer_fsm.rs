@@ -91,7 +91,7 @@ use crate::{
             INGEST_TRIGGER_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
             TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
         },
-        msg::Callback,
+        msg::{Callback, RaftCommandKind},
         notify_req_region_removed,
         peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
@@ -785,13 +785,12 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    let inline_mvcc = cmd.is_inline_mvcc();
                     self.propose_raft_command_impl(
                         cmd.request,
                         cmd.trace_ctx,
                         cmd.callback,
                         None,
-                        inline_mvcc,
+                        cmd.kind,
                     );
                 }
                 PeerMsg::Tick => self.on_tick(),
@@ -2248,7 +2247,7 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
-        self.propose_raft_command_impl(msg, trace_ctx, cb, store_meta, false);
+        self.propose_raft_command_impl(msg, trace_ctx, cb, store_meta, RaftCommandKind::Default);
     }
 
     fn propose_raft_command_impl(
@@ -2257,7 +2256,7 @@ impl<'a> PeerMsgHandler<'a> {
         trace_ctx: TraceContext,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
-        inline_mvcc: bool,
+        kind: RaftCommandKind,
     ) {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
@@ -2341,12 +2340,25 @@ impl<'a> PeerMsgHandler<'a> {
         // not. If it's not a leader, the proposing command log entry can't be
         // committed.
 
+        // Import mode can change while PD allocates the split IDs.
+        if kind == RaftCommandKind::LoadSplit
+            && self.ctx.global.importer.get_mode() == SwitchMode::Import
+        {
+            cb.invoke_with_response(message_error("skip load-based split during import mode"));
+            return;
+        }
+
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm
-            .peer
-            .propose(self.ctx, trace_ctx, cb, msg, resp, inline_mvcc);
+        self.fsm.peer.propose(
+            self.ctx,
+            trace_ctx,
+            cb,
+            msg,
+            resp,
+            kind == RaftCommandKind::InlineMvcc,
+        );
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.

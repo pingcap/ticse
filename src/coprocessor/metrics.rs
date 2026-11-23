@@ -9,7 +9,7 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, util::build_key_range};
+use raftstore::store::{ReadStats, RegionPeerId, util::build_key_range};
 use tikv_util::memory::MemoryQuota;
 
 use crate::{
@@ -356,7 +356,7 @@ pub fn tls_collect_scan_details(cmd: ReqTag, stats: &Statistics) {
 }
 
 pub fn tls_collect_read_flow(
-    region_id: u64,
+    peer: RegionPeerId,
     start: Option<&[u8]>,
     end: Option<&[u8]>,
     statistics: &Statistics,
@@ -365,7 +365,7 @@ pub fn tls_collect_read_flow(
     TLS_COP_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         m.local_read_stats.add_flow(
-            region_id,
+            peer,
             buckets,
             start,
             end,
@@ -380,7 +380,7 @@ pub fn tls_collect_read_flow(
 /// meaning unbounded) is sampled for load-based split; otherwise only the
 /// per-Region query counter is incremented.
 pub fn tls_collect_query(
-    region_id: u64,
+    peer: RegionPeerId,
     start_key: &[u8],
     end_key: &[u8],
     load_based_split_enabled: bool,
@@ -390,10 +390,10 @@ pub fn tls_collect_query(
         if load_based_split_enabled {
             let key_range = build_key_range(start_key, end_key, false);
             m.local_read_stats
-                .add_query_num(region_id, key_range, QueryKind::Coprocessor);
+                .add_query_num(peer, key_range, QueryKind::Coprocessor);
         } else {
             m.local_read_stats
-                .add_query_count(region_id, QueryKind::Coprocessor, 1);
+                .add_query_count(peer, QueryKind::Coprocessor, 1);
         }
     });
 }

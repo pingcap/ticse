@@ -480,9 +480,9 @@ impl AutoSplitController {
         // RegionID -> Vec<RegionInfo>, collect the RegionInfo from different threads.
         let mut region_infos_map = HashMap::default();
         for read_stats in read_stats_vec.drain(..) {
-            for (region_id, region_info) in read_stats.region_infos {
+            for (peer, region_info) in read_stats.region_infos {
                 let region_infos = region_infos_map
-                    .entry(RegionId(region_id))
+                    .entry(RegionId(peer.region_id))
                     .or_insert_with(|| Vec::with_capacity(1));
                 region_infos.push(region_info);
             }
@@ -1012,8 +1012,8 @@ mod tests {
     use kvproto::pdpb::QueryKind;
     use online_config::{ConfigChange, ConfigManager, ConfigValue};
     use raftstore::store::{
-        REGION_CPU_OVERLOAD_THRESHOLD_RATIO, ReadStats, SplitConfig, SplitConfigChange,
-        SplitConfigManager, util::build_key_range,
+        REGION_CPU_OVERLOAD_THRESHOLD_RATIO, ReadStats, RegionPeerId, SplitConfig,
+        SplitConfigChange, SplitConfigManager, util::build_key_range,
     };
     use rand::Rng;
     use resource_metering::{RawRecord, RawRecords, TagInfos};
@@ -1063,7 +1063,11 @@ mod tests {
     fn gen_read_stats(region_id: u64, key_ranges: Vec<KeyRange>) -> ReadStats {
         let mut qps_stats = ReadStats::default();
         for key_range in &key_ranges {
-            qps_stats.add_query_num(region_id, key_range.clone(), QueryKind::Get);
+            qps_stats.add_query_num(
+                RegionPeerId::new(region_id, region_id),
+                key_range.clone(),
+                QueryKind::Get,
+            );
         }
         qps_stats
     }
@@ -1505,12 +1509,20 @@ mod tests {
             let mut qps_stats_vec = vec![];
 
             let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
-            qps_stats.add_query_num(1, build_key_range(b"a", b"b", false), QueryKind::Get);
+            qps_stats.add_query_num(
+                RegionPeerId::new(1, 1),
+                build_key_range(b"a", b"b", false),
+                QueryKind::Get,
+            );
             qps_stats_vec.push(qps_stats);
 
             let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
             for _ in 0..2000 {
-                qps_stats.add_query_num(1, build_key_range(b"b", b"c", false), QueryKind::Get);
+                qps_stats.add_query_num(
+                    RegionPeerId::new(1, 1),
+                    build_key_range(b"b", b"c", false),
+                    QueryKind::Get,
+                );
             }
             qps_stats_vec.push(qps_stats);
 
@@ -1528,11 +1540,11 @@ mod tests {
         // Test the empty key ranges.
         let mut qps_stats_vec = vec![];
         let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
-        qps_stats.add_query_num(1, KeyRange::default(), QueryKind::Get);
+        qps_stats.add_query_num(RegionPeerId::new(1, 1), KeyRange::default(), QueryKind::Get);
         qps_stats_vec.push(qps_stats);
         let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
         for _ in 0..2000 {
-            qps_stats.add_query_num(1, KeyRange::default(), QueryKind::Get);
+            qps_stats.add_query_num(RegionPeerId::new(1, 1), KeyRange::default(), QueryKind::Get);
         }
         qps_stats_vec.push(qps_stats);
 
@@ -1802,13 +1814,13 @@ mod tests {
 
     #[test]
     fn test_add_query() {
-        let region_id = 1;
+        let peer = RegionPeerId::new(1, 1);
         let mut r = ReadStats::default();
         let key_ranges = build_key_ranges(b"a", b"a", r.sample_num);
-        r.add_query_num_batch(region_id, key_ranges, QueryKind::Get);
+        r.add_query_num_batch(peer, key_ranges, QueryKind::Get);
         let key_ranges = build_key_ranges(b"b", b"b", r.sample_num * 1000);
-        r.add_query_num_batch(region_id, key_ranges, QueryKind::Get);
-        let samples = &r.region_infos.get(&region_id).unwrap().key_ranges;
+        r.add_query_num_batch(peer, key_ranges, QueryKind::Get);
+        let samples = &r.region_infos.get(&peer).unwrap().key_ranges;
         let num = samples
             .iter()
             .filter(|key_range| key_range.start_key == b"b")

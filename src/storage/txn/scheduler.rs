@@ -1700,20 +1700,21 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             let timer = Instant::now();
 
             let region_id = task.cmd.ctx().get_region_id();
+            let peer = task.cmd.ctx().into();
             let ts = task.cmd.ts();
             let mut statistics = Statistics::default();
             match &task.cmd {
                 Command::Prewrite(_) | Command::PrewritePessimistic(_) => {
-                    tls_collect_query(region_id, QueryKind::Prewrite);
+                    tls_collect_query(peer, QueryKind::Prewrite);
                 }
                 Command::AcquirePessimisticLock(_) => {
-                    tls_collect_query(region_id, QueryKind::AcquirePessimisticLock);
+                    tls_collect_query(peer, QueryKind::AcquirePessimisticLock);
                 }
                 Command::Commit(_) => {
-                    tls_collect_query(region_id, QueryKind::Commit);
+                    tls_collect_query(peer, QueryKind::Commit);
                 }
                 Command::Rollback(_) | Command::PessimisticRollback(_) => {
-                    tls_collect_query(region_id, QueryKind::Rollback);
+                    tls_collect_query(peer, QueryKind::Rollback);
                 }
                 _ => {}
             }

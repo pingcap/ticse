@@ -363,19 +363,19 @@ impl<E: Engine> Tracker<E> {
         // must not feed PD flow accounting or load-based split sampling.
         // Ported from tikv#15406.
         if is_user_read_req(self.req_tag) {
-            let region_id = self.req_ctx.context.get_region_id();
+            let peer = (&self.req_ctx.context).into();
             if let Some((start, end)) = self.req_ctx.encoded_key_span() {
-                tls_collect_query(region_id, &start, &end, self.load_based_split_enabled);
+                tls_collect_query(peer, &start, &end, self.load_based_split_enabled);
                 tls_collect_read_flow(
-                    region_id,
+                    peer,
                     Some(&start),
                     Some(&end),
                     &total_storage_stats,
                     self.buckets.as_ref(),
                 );
             } else {
-                tls_collect_query(region_id, &[], &[], false);
-                tls_collect_read_flow(region_id, None, None, &total_storage_stats, None);
+                tls_collect_query(peer, &[], &[], false);
+                tls_collect_read_flow(peer, None, None, &total_storage_stats, None);
             }
         }
         self.current_stage = TrackerState::Tracked;
@@ -423,7 +423,7 @@ impl<E: Engine> HeapSize for Tracker<E> {
 #[cfg(test)]
 mod tests {
     use pd_client::BucketMeta;
-    use raftstore::store::util::build_key_range;
+    use raftstore::store::{RegionPeerId, util::build_key_range};
     use tikv_kv::BTreeEngine;
     use tikv_util::codec::bytes::encode_bytes_maybe_empty;
 
@@ -458,6 +458,7 @@ mod tests {
             let region_id = index as u64 + 1;
             let mut context = kvrpcpb::Context::default();
             context.set_region_id(region_id);
+            context.mut_peer().set_id(11);
             let req = req_ctx(context, ranges, true);
             let mut tracker = Tracker::<BTreeEngine>::new(req, ReqTag::select, Duration::ZERO);
             tracker.load_based_split_enabled = enabled;
@@ -474,7 +475,8 @@ mod tests {
             TLS_COP_METRICS.with(|m| {
                 let metrics = m.borrow();
                 let stats = metrics.local_read_stats();
-                let region = &stats.region_infos[&region_id];
+                let peer = RegionPeerId::new(region_id, 11);
+                let region = &stats.region_infos[&peer];
                 assert_eq!(region.query_stats.get_read_query_num(), 1);
                 assert_eq!((region.flow.read_keys, region.flow.read_bytes), (7, 64));
                 let expected = expected_span.map(|(start, end)| {
@@ -485,9 +487,7 @@ mod tests {
                 assert_eq!(region.key_ranges.first(), expected.as_ref());
                 assert_eq!(region.key_ranges.len(), usize::from(expected.is_some()));
                 let buckets = &stats.region_buckets;
-                let bytes = buckets
-                    .get(&region_id)
-                    .map(|b| b.stats.read_bytes.as_slice());
+                let bytes = buckets.get(&peer).map(|b| b.stats.read_bytes.as_slice());
                 assert_eq!(bytes, expected_bytes.as_ref().map(|bytes| bytes.as_slice()));
             });
         }
@@ -503,6 +503,7 @@ mod tests {
         ] {
             let mut context = kvrpcpb::Context::default();
             context.set_region_id(region_id);
+            context.mut_peer().set_id(11);
             let req = req_ctx(context, &[(b"a", b"z")], false);
             let mut tracker = Tracker::<BTreeEngine>::new(req, tag, Duration::ZERO);
             tracker.load_based_split_enabled = true;
@@ -521,9 +522,13 @@ mod tests {
                     .contains_key(&ReqTag::analyze_table)
             );
             let stats = metrics.local_read_stats();
+            let peer = RegionPeerId::new(3, 11);
             assert_eq!(stats.region_infos.len(), 1);
-            assert_eq!(stats.region_infos[&3].query_stats.get_read_query_num(), 1);
-            assert_eq!(stats.region_infos[&3].flow.read_keys, 5);
+            assert_eq!(
+                stats.region_infos[&peer].query_stats.get_read_query_num(),
+                1
+            );
+            assert_eq!(stats.region_infos[&peer].flow.read_keys, 5);
         });
     }
 }

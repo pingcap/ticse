@@ -136,6 +136,7 @@ impl TestPdRunnerSuite {
             pd_client,
             router,
             Arc::default(),
+            Arc::default(),
             pd_worker.scheduler(),
             auto_split_controller,
             collector_reg_handle,
@@ -694,7 +695,10 @@ pub(crate) fn with_test_pd_runner(check: impl FnOnce(&mut PdRunner, &Engines)) {
     runner.shutdown();
 }
 
-pub(crate) fn deliver_region_stats(runner: &mut PdRunner, region_id: u64) {
+pub(crate) fn deliver_region_stats(
+    runner: &mut PdRunner,
+    peers: &[raftstore::store::RegionPeerId],
+) {
     use kvproto::pdpb::QueryKind;
     use pd_client::BucketMeta;
     use raftstore::store::{FlowStatistics, ReadStats, WriteStats};
@@ -702,45 +706,49 @@ pub(crate) fn deliver_region_stats(runner: &mut PdRunner, region_id: u64) {
     use tikv_util::worker::Runnable;
 
     let mut read_stats = ReadStats::default();
-    let mut bucket = BucketMeta::default();
-    bucket.region_id = region_id;
-    bucket.version = 1;
-    bucket.keys = vec![vec![], vec![]];
-    let bucket = Arc::new(bucket);
+    let mut write_stats = WriteStats::default();
+    let mut raw_records = RawRecords {
+        duration: Duration::from_secs(1),
+        ..Default::default()
+    };
     let flow = FlowStatistics {
         read_keys: 5,
         read_bytes: 128,
     };
-    read_stats.add_flow(
-        region_id,
-        Some(&bucket),
-        Some(b""),
-        Some(b""),
-        &flow,
-        &FlowStatistics::default(),
-    );
-    read_stats.add_query_count(region_id, QueryKind::Get, 1);
-    runner.run(PdTask::ReadStats { read_stats });
-
-    let mut write_stats = WriteStats::default();
-    write_stats.add_query_num(region_id, QueryKind::Commit);
-    runner.run(PdTask::WriteStats { write_stats });
-
-    let mut raw_records = RawRecords::default();
     let mut record = RawRecord::default();
     record.add_cpu_time(11, ThreadPoolType::UnifiedRead);
     record.add_cpu_time(13, ThreadPoolType::Scheduler);
     record.add_cpu_time(17, ThreadPoolType::Unknown);
-    for store_id in [1, 2] {
-        let tag = Arc::new(TagInfos::new(
-            store_id,
-            region_id,
-            10,
-            vec![],
-            Arc::default(),
-        ));
-        raw_records.records.insert(tag, record);
+    for &peer in peers {
+        let bucket = Arc::new(BucketMeta {
+            region_id: peer.region_id,
+            version: 1,
+            keys: vec![vec![], vec![]],
+            ..Default::default()
+        });
+        read_stats.add_flow(
+            peer,
+            Some(&bucket),
+            Some(b""),
+            Some(b""),
+            &flow,
+            &FlowStatistics::default(),
+        );
+        read_stats.add_query_count(peer, QueryKind::Get, 1);
+        write_stats.add_query_num(peer, QueryKind::Commit);
+        for store_id in [1, 2] {
+            let tag = Arc::new(TagInfos::new(
+                store_id,
+                peer.region_id,
+                peer.peer_id,
+                vec![(b"a".to_vec(), b"z".to_vec())],
+                Arc::default(),
+            ));
+            raw_records.records.insert(tag, record);
+        }
     }
+    runner.run(PdTask::ReadStats { read_stats });
+    runner.run(PdTask::WriteStats { write_stats });
     runner.run(PdTask::RegionCpuRecords(Arc::new(raw_records)));
 }
 

@@ -348,6 +348,7 @@ impl RaftBatchSystem {
             store_id,
             pd_client,
             self.router.clone(),
+            ctx.readers.clone(),
             ctx.cold_store_liveness.clone(),
             workers.pd_worker.scheduler(),
             auto_split_controller,
@@ -3372,9 +3373,7 @@ impl<'a> StoreMsgHandler<'a> {
         self.ctx.remove_peer(region_id);
         self.ctx.global.engines.kv.remove_shard(region_id);
         self.ctx.global.destroying.insert(region_id);
-        // Notify PD runner only after removing the KV shard and recording
-        // `destroying` so late stats arriving after `DestroyPeer` cannot mistake
-        // the old shard for a recreated replica.
+        // Clear PD counters after the local peer and shard have been detached.
         let task = PdTask::DestroyPeer {
             region_id,
             keyspace_id,
