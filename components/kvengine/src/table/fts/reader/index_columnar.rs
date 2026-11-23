@@ -204,75 +204,48 @@ impl FtsIndexColumnarReader {
             self.delta_sources.append(&mut built);
         }
 
-        let mut hits = if self.output_schema.is_common_handle() {
-            FtsIndexReader::<CommonPk>::new_with_layout(
-                self.fts_levels.clone(),
-                self.table_id,
-                self.read_ts,
-                self.start_handle.clone(),
-                self.end_handle.clone(),
-                self.query.clone(),
-                self.tracked_index_layout.index_layout.clone(),
-            )
-            .search(&self.delta_sources)
-            .await
-            .map_err(|e| Error::Other(e.to_string()))?
+        if self.output_schema.is_common_handle() {
+            self.load_hits::<CommonPk>().await?;
         } else {
-            FtsIndexReader::<IntPk>::new_with_layout(
-                self.fts_levels.clone(),
-                self.table_id,
-                self.read_ts,
-                self.start_handle.clone(),
-                self.end_handle.clone(),
-                self.query.clone(),
-                self.tracked_index_layout.index_layout.clone(),
-            )
-            .search(&self.delta_sources)
-            .await
-            .map_err(|e| Error::Other(e.to_string()))?
-        };
-
-        self.block.reset();
-
-        if !hits.is_empty() {
-            let score_column_idx = self.output_schema.columns.len() - 1;
-            // Both common and int handles are encoded in memory-comparable order
-            hits.sort_unstable_by(|a, b| a.pk.as_ref().cmp(b.pk.as_ref()));
-
-            // Indexed hits must use the same block layout as unindexed fallback
-            // rows so `ColumnarMergeReader` and `ColumnarMvccReader` can merge
-            // them. Source columns get placeholders only: `push_null` writes a
-            // zero/empty value and, when the column is nullable, a null bit.
-            // Placeholders are never evaluated because the non-NULL score marks
-            // an indexed row. `FtsBruteForceCondReader` consumes these columns;
-            // final projection is loaded by `FtsJoinReader`.
-            if self.output_schema.is_common_handle() {
-                for hit in hits.iter() {
-                    self.block.handles.push_value(&hit.pk);
-                    self.block.versions.push_version(hit.version, false);
-                    for column in &mut self.block.columns[..score_column_idx] {
-                        column.push_null();
-                    }
-                    let score_bytes = (hit.score as f64).to_le_bytes();
-                    self.block.columns[score_column_idx].push_value(&score_bytes);
-                }
-            } else {
-                for hit in hits.iter() {
-                    let pk_int: i64 =
-                        IntPk::decode(&hit.pk).map_err(|e| Error::Other(e.to_string()))?;
-                    self.block.handles.push_value(&pk_int.to_le_bytes());
-                    self.block.versions.push_version(hit.version, false);
-                    for column in &mut self.block.columns[..score_column_idx] {
-                        column.push_null();
-                    }
-                    let score_bytes = (hit.score as f64).to_le_bytes();
-                    self.block.columns[score_column_idx].push_value(&score_bytes);
-                }
-            }
+            self.load_hits::<IntPk>().await?;
         }
-
         self.idx = 0;
         self.loaded = true;
+        Ok(())
+    }
+
+    async fn load_hits<Pk: PkType>(&mut self) -> Result<()> {
+        let mut hits = FtsIndexReader::<Pk>::new_with_layout(
+            self.fts_levels.clone(),
+            self.table_id,
+            self.read_ts,
+            self.start_handle.clone(),
+            self.end_handle.clone(),
+            self.query.clone(),
+            self.tracked_index_layout.index_layout.clone(),
+        )
+        .search_batch(&self.delta_sources)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?;
+        self.block.reset();
+        let score_column_idx = self.output_schema.columns.len() - 1;
+        // The hit batch keeps L2 mappings alive while we copy keys into the
+        // column buffer. The block then owns the handle data.
+        for (pk, version, score) in hits.iter_by_pk() {
+            if Pk::IS_INT {
+                let pk = IntPk::decode(pk).map_err(|e| Error::Other(e.to_string()))?;
+                self.block.handles.push_value(&pk.to_le_bytes());
+            } else {
+                self.block.handles.push_value(pk);
+            }
+            self.block.versions.push_version(version, false);
+            // Keep the unindexed reader's layout for the columnar merge.
+            // The non-NULL score marks the source column values as placeholders.
+            for column in &mut self.block.columns[..score_column_idx] {
+                column.push_null();
+            }
+            self.block.columns[score_column_idx].push_value(&(score as f64).to_le_bytes());
+        }
         Ok(())
     }
 }
@@ -335,11 +308,14 @@ mod tests {
     use crate::table::{
         columnar::{Block, ColumnarReader},
         fts::{
-            FtsDeltaCache, IntPk,
+            CommonPk, FtsDeltaCache, IntPk,
             level::FtsLevels,
             new_tracked_index_meta,
             reader::FtsIndexReader,
-            test_util::{SchemaBuilder, make_exact_match_expr_query, new_block, new_packed},
+            test_util::{
+                SchemaBuilder, doc, doc_common, make_exact_match_expr_query, new_block, new_ded,
+                new_packed,
+            },
             tracked_index_layout_from_tracked_meta,
         },
         schema_file::Schema,
@@ -444,6 +420,89 @@ mod tests {
         });
         assert!(block.eq(&expected));
     }
+
+    #[tokio::test]
+    async fn index_columnar_sorts_packed_and_dedicated_handles_together() {
+        let int_file = |id, pk, version| {
+            new_ded(id)
+                .lp_with_docs(TABLE_ID, INDEX_ID, vec![doc(pk, version, false, "alpha")])
+                .finish_as_file()
+        };
+        let common_file = |id, pk, version| {
+            new_ded(id)
+                .lp_with_docs(
+                    TABLE_ID,
+                    INDEX_ID,
+                    vec![doc_common(pk, version, false, "alpha")],
+                )
+                .finish_as_file()
+        };
+        let cases: [(Schema, _, _, [(&[u8], u64); 3]); 2] = [
+            (
+                SchemaBuilder::<IntPk>::new(TABLE_ID)
+                    .column_not_null(TEXT_COL_ID, FieldTypeTp::String)
+                    .fts_score_column(true)
+                    .schema(),
+                new_packed(3, 20)
+                    .lp(TABLE_ID, INDEX_ID, |d| d(5, 13, false, "alpha"))
+                    .finish_as_file(),
+                [int_file(2, 12, 15), int_file(1, -4, 11)],
+                [
+                    (&(-4i64).to_le_bytes(), 11),
+                    (&5i64.to_le_bytes(), 13),
+                    (&12i64.to_le_bytes(), 15),
+                ],
+            ),
+            (
+                SchemaBuilder::<CommonPk>::new(TABLE_ID)
+                    .column_not_null(TEXT_COL_ID, FieldTypeTp::String)
+                    .fts_score_column(true)
+                    .schema(),
+                new_packed(3, 20)
+                    .lp_common(TABLE_ID, INDEX_ID, |d| d("middle", 13, false, "alpha"))
+                    .finish_as_file(),
+                [common_file(2, b"zulu-long", 15), common_file(1, b"aa", 11)],
+                [(b"aa", 11), (b"middle", 13), (b"zulu-long", 15)],
+            ),
+        ];
+        for (schema, l0, l2_files, expected) in cases {
+            let mut levels = FtsLevels::default();
+            levels.track_index(TABLE_ID, INDEX_ID);
+            levels.mut_l0(|files| files.push(l0));
+            levels.insert_l2_files(l2_files);
+            let query = make_scored_query(&PlainFtsQueryInfo {
+                query: "alpha".into(),
+                column_id: TEXT_COL_ID,
+                index_id: INDEX_ID,
+                top_k: 0,
+                ..Default::default()
+            });
+            let mut reader = FtsIndexColumnarReader::new(
+                schema.clone(),
+                query,
+                TABLE_ID,
+                20,
+                Arc::new(levels),
+                vec![],
+                vec![],
+                FtsDeltaCache::disabled(),
+                Arc::new(crate::table::blobtable::BlobTables::default()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut block = Block::new(&schema);
+            assert_eq!(reader.read(&mut block, 8).await.unwrap(), expected.len());
+            drop(reader);
+            for (row, (pk, version)) in expected.iter().copied().enumerate() {
+                assert_eq!(block.handles.get_not_null_value(row), pk);
+                assert_eq!(block.versions.get_version(row), version);
+                assert!(!block.columns[1].is_null(row));
+            }
+        }
+    }
+
     #[test]
     fn accepts_exact_i64_source_column_and_uses_resolved_layout() {
         let output_schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
