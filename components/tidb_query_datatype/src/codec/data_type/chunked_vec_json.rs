@@ -23,6 +23,18 @@ pub struct ChunkedVecJson {
 }
 
 impl ChunkedVecJson {
+    /// Estimates the allocated bytes for data, offsets, and the null bitmap.
+    pub fn estimated_heap_size(&self) -> usize {
+        self.data
+            .capacity()
+            .saturating_add(
+                self.var_offset
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(self.bitmap.allocated_bytes())
+    }
+
     #[inline]
     pub fn get(&self, idx: usize) -> Option<JsonRef<'_>> {
         assert!(idx < self.len());
@@ -133,6 +145,22 @@ impl UnsafeRefInto<&'static ChunkedVecJson> for &ChunkedVecJson {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::data_type::VectorValue;
+
+    #[test]
+    fn test_estimated_heap_size_counts_json_buffers() {
+        let mut column = ChunkedVecJson::with_capacity(0);
+        column.push_data(Json::from_str_val("json payload").unwrap());
+        column.push_null();
+        let expected = column.data.capacity()
+            + column.var_offset.capacity() * std::mem::size_of::<usize>()
+            + column.bitmap.allocated_bytes();
+
+        let mut column = VectorValue::from(column);
+        assert_eq!(column.estimated_heap_size(), Some(expected));
+        column.truncate(0);
+        assert_eq!(column.estimated_heap_size(), Some(expected));
+    }
 
     #[test]
     fn test_slice_vec() {

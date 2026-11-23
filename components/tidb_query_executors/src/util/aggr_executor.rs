@@ -419,8 +419,18 @@ impl<Src: BatchExecutor, I: AggregationExecutorImpl<Src>> BatchExecutor
             }
             Ok((data, src_is_drained)) => {
                 self.is_ended = src_is_drained.stop();
-                let logical_columns = data.unwrap_or_else(LazyBatchColumnVec::empty);
-                let logical_rows = (0..logical_columns.rows_len()).collect();
+                let has_output = data.is_some();
+                let mut logical_columns = data.unwrap_or_else(LazyBatchColumnVec::empty);
+                let logical_rows: Vec<usize> = (0..logical_columns.rows_len()).collect();
+                if has_output {
+                    // Materialized results own new column buffers, independently
+                    // of the aggregate states and their operator charge.
+                    logical_columns.track_memory_for_request(
+                        tidb_query_datatype::codec::batch::COPR_SCAN_BATCH_MEMORY.clone(),
+                        self.request_memory_tracker.clone(),
+                        logical_rows.capacity(),
+                    );
+                }
                 BatchExecuteResult {
                     physical_columns: logical_columns,
                     logical_rows,

@@ -353,9 +353,15 @@ impl<Src: BatchExecutor> BatchExecutor for BatchTopNExecutor<Src> {
                     is_drained: Err(e),
                 }
             }
-            Ok(Some(logical_columns)) => {
+            Ok(Some(mut logical_columns)) => {
                 self.is_ended = true;
-                let logical_rows = (0..logical_columns.rows_len()).collect();
+                let logical_rows: Vec<usize> = (0..logical_columns.rows_len()).collect();
+                // The heap materializes selected rows into new column buffers.
+                logical_columns.track_memory_for_request(
+                    tidb_query_datatype::codec::batch::COPR_SCAN_BATCH_MEMORY.clone(),
+                    self.request_memory_tracker.clone(),
+                    logical_rows.capacity(),
+                );
                 BatchExecuteResult {
                     physical_columns: logical_columns,
                     logical_rows,
@@ -471,12 +477,18 @@ mod tests {
         let result = block_on(exec.next_batch(1));
         assert!(result.is_drained.as_ref().unwrap().stop());
         assert!(request_tracker.peak_bytes_by_category(CopRequestMemoryCategory::TopN) > 0);
+        let output_bytes =
+            request_tracker.current_bytes_by_category(CopRequestMemoryCategory::ScanBatch);
+        assert!(output_bytes > 0);
+        assert_eq!(result.physical_columns.rows_len(), 2);
         drop(exec);
         assert_eq!(
             request_tracker.current_bytes_by_category(CopRequestMemoryCategory::TopN),
             0
         );
+        assert_eq!(request_tracker.current_bytes(), output_bytes);
         drop(result);
+        assert_eq!(request_tracker.current_bytes(), 0);
     }
 
     #[test]

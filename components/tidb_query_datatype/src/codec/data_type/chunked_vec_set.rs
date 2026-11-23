@@ -31,6 +31,18 @@ pub struct ChunkedVecSet {
 }
 
 impl ChunkedVecSet {
+    /// Estimates the allocated bytes for set masks and the null bitmap.
+    ///
+    /// Excludes the dictionary allocation, which can be shared with cloned
+    /// columns and `Set` values returned by `to_vec`. Column construction
+    /// currently leaves the dictionary empty; inserts only store the masks.
+    pub fn estimated_heap_size(&self) -> usize {
+        self.value
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>())
+            .saturating_add(self.bitmap.allocated_bytes())
+    }
+
     #[inline]
     pub fn get(&self, idx: usize) -> Option<SetRef<'_>> {
         assert!(idx < self.len());
@@ -152,6 +164,7 @@ impl UnsafeRefInto<&'static ChunkedVecSet> for &ChunkedVecSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::data_type::VectorValue;
 
     fn setup() -> ChunkedVecSet {
         let mut x: ChunkedVecSet = ChunkedVecSet::with_capacity(0);
@@ -164,6 +177,23 @@ mod tests {
         x.data = Arc::new(buf);
 
         x
+    }
+
+    #[test]
+    fn test_estimated_heap_size_excludes_set_dictionary() {
+        let mut column = setup();
+        column.push_data(Set::new(column.data.clone(), 0b101));
+        column.push_null();
+        let expected =
+            column.value.capacity() * std::mem::size_of::<u64>() + column.bitmap.allocated_bytes();
+
+        let rows = column.to_vec();
+        let mut column = VectorValue::from(column);
+        assert_eq!(column.estimated_heap_size(), Some(expected));
+        drop(rows);
+        assert_eq!(column.estimated_heap_size(), Some(expected));
+        column.truncate(0);
+        assert_eq!(column.estimated_heap_size(), Some(expected));
     }
 
     #[test]

@@ -1,13 +1,13 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{env, sync::Arc, thread, time::Duration};
+use std::{env, sync::Arc};
 
 use api_version::ApiV2;
 use cloud_server::mock_kv_engine::TestKvEngine;
 use criterion::{BatchSize, black_box, measurement::Measurement};
 use futures::executor::block_on;
-use kvengine::{Engine as KvEngine, WRITE_CF, test_engine::KEYSPACE_ID};
+use kvengine::test_engine::KEYSPACE_ID;
 use kvproto::{coprocessor::KeyRange, kvrpcpb};
 use rfstore::store::RegionSnapshot;
 use test_coprocessor::{ColumnBuilder, TYPE_LONG, TYPE_VAR_CHAR, Table, TableBuilder};
@@ -26,15 +26,14 @@ use tikv::{
         txn::{CloudStore, commands},
     },
 };
+use tikv_alloc::CopRequestMemoryTracker;
 use tikv_util::wait_op;
 use txn_types::{Key, Mutation, TimeStamp, TsSet};
 
-const HEAVY_SEEK_ROWS: usize = 1024 * 1024;
-const HEAVY_SEEK_LOAD_BATCH_ROWS: usize = 1024;
-const HEAVY_SEEK_PAYLOAD_BYTES: usize = 95;
-const HEAVY_SEEK_SCAN_ROWS: usize = 7;
-const HEAVY_SEEK_STRIDE_ROWS: usize = 8;
-const HEAVY_SEEK_BATCH_SIZE: usize = 1024;
+const REQUEST_ROW_COUNTS: [usize; 6] = [100, 200, 500, 1000, 5000, 10000];
+const REQUEST_LOAD_BATCH_ROWS: usize = 1024;
+const REQUEST_PAYLOAD_BYTES: usize = 95;
+const REQUEST_BATCH_SIZE: usize = 1024;
 
 type KvengineBenchStore = CloudStore<RegionSnapshot>;
 type KvengineBenchWriteStore = Storage<TestKvEngine, MockLockManager, ApiV2>;
@@ -47,37 +46,68 @@ pub fn bench<M>(c: &mut criterion::Criterion<M>)
 where
     M: Measurement,
 {
-    let mut group = c.benchmark_group("table_scan_kvengine_heavy_seek_primary_key");
-    group.bench_function("KvEngine/batch/next=1024", |b| {
-        let rows = parse_env("TIKV_BENCH_KVENGINE_TABLE_SCAN_ROWS", HEAVY_SEEK_ROWS);
+    let mut group = c.benchmark_group("table_scan_kvengine_request_memory_tracking");
+    for rows in REQUEST_ROW_COUNTS {
+        for request_memory_tracking_enabled in [false, true] {
+            group.bench_function(
+                format!(
+                    "KvEngine/rows={rows}/request_memory_tracking={request_memory_tracking_enabled}"
+                ),
+                |b| bench_kvengine_request(b, rows, request_memory_tracking_enabled),
+            );
+        }
+    }
+    group.finish();
+}
+
+fn bench_kvengine_request<M: Measurement>(
+    b: &mut criterion::Bencher<'_, M>,
+    rows: usize,
+    request_memory_tracking_enabled: bool,
+) {
+    let previous_tracking_enabled =
+        tidb_query_datatype::codec::batch::copr_memory_tracking_enabled();
+    tidb_query_datatype::codec::batch::set_copr_memory_tracking_enabled(
+        request_memory_tracking_enabled,
+    );
+    {
         let payload_bytes = parse_env(
             "TIKV_BENCH_KVENGINE_TABLE_SCAN_PAYLOAD_BYTES",
-            HEAVY_SEEK_PAYLOAD_BYTES,
+            REQUEST_PAYLOAD_BYTES,
         );
         let table = table_with_payload();
         let fixture = build_kvengine_fixture(&table, rows, payload_bytes);
         let columns = vec![table["id"].as_column_info()];
-        let ranges = build_heavy_seek_ranges(&table, rows);
-        let total_scan_rows = heavy_seek_scan_row_count(rows);
-        assert!(
-            total_scan_rows > 1,
-            "kvengine heavy-seek bench needs at least two scan rows, got {}",
-            total_scan_rows
-        );
-        let expected_batch_rows = (total_scan_rows - 1).min(HEAVY_SEEK_BATCH_SIZE);
+        let ranges = build_scan_ranges(&table, rows);
 
         b.iter_batched_ref(
-            || build_kvengine_executor(&fixture, &columns, &ranges),
+            || {
+                build_kvengine_executor(
+                    &fixture,
+                    &columns,
+                    &ranges,
+                    request_memory_tracking_enabled,
+                )
+            },
             |executor| {
-                let batch = black_box(block_on(executor.next_batch(HEAVY_SEEK_BATCH_SIZE)));
-                assert_kvengine_bench_batch(&batch, expected_batch_rows, "kvengine heavy-seek");
-                black_box(batch.logical_rows.len());
-                let _ = black_box(batch.is_drained);
+                let mut scanned_rows = 0;
+                loop {
+                    let batch = black_box(block_on(executor.next_batch(REQUEST_BATCH_SIZE)));
+                    scanned_rows += batch.logical_rows.len();
+                    black_box(scanned_rows);
+                    if assert_kvengine_bench_batch(&batch, "kvengine request") {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    scanned_rows, rows,
+                    "kvengine request returned unexpected rows"
+                );
             },
             BatchSize::SmallInput,
         );
-    });
-    group.finish();
+    }
+    tidb_query_datatype::codec::batch::set_copr_memory_tracking_enabled(previous_tracking_enabled);
 }
 
 fn table_with_payload() -> Table {
@@ -94,23 +124,15 @@ fn table_with_payload() -> Table {
         .build()
 }
 
-fn build_heavy_seek_ranges(table: &Table, rows: usize) -> Vec<KeyRange> {
-    let mut ranges = Vec::with_capacity(rows.div_ceil(HEAVY_SEEK_STRIDE_ROWS));
-    for start in (0..rows).step_by(HEAVY_SEEK_STRIDE_ROWS) {
-        let end = rows.min(start + HEAVY_SEEK_SCAN_ROWS);
-        let mut range = table.get_record_range(start as i64, end as i64 - 1);
-        range.set_start(api_v2_table_key(range.get_start().to_vec()));
-        range.set_end(api_v2_table_key(range.get_end().to_vec()));
-        ranges.push(range);
-    }
-    ranges
-}
-
-fn heavy_seek_scan_row_count(rows: usize) -> usize {
-    (0..rows)
-        .step_by(HEAVY_SEEK_STRIDE_ROWS)
-        .map(|start| rows.min(start + HEAVY_SEEK_SCAN_ROWS) - start)
-        .sum()
+fn build_scan_ranges(table: &Table, rows: usize) -> Vec<KeyRange> {
+    assert!(
+        rows > 0,
+        "kvengine request benchmark needs at least one row"
+    );
+    let mut range = table.get_record_range(0, rows as i64 - 1);
+    range.set_start(api_v2_table_key(range.get_start().to_vec()));
+    range.set_end(api_v2_table_key(range.get_end().to_vec()));
+    vec![range]
 }
 
 fn build_kvengine_fixture(
@@ -125,8 +147,8 @@ fn build_kvengine_fixture(
             .unwrap();
     let store = storage;
     let mut ts = 2;
-    for batch_start in (0..rows).step_by(HEAVY_SEEK_LOAD_BATCH_ROWS) {
-        let batch_end = rows.min(batch_start + HEAVY_SEEK_LOAD_BATCH_ROWS);
+    for batch_start in (0..rows).step_by(REQUEST_LOAD_BATCH_ROWS) {
+        let batch_end = rows.min(batch_start + REQUEST_LOAD_BATCH_ROWS);
         let kvs: Vec<_> = (batch_start..batch_end)
             .map(|row| {
                 (
@@ -147,8 +169,6 @@ fn build_kvengine_fixture(
         sync_commit(&store, api_v2_context(), keys, start_ts, commit_ts).unwrap();
         ts += 2;
     }
-    let engine = store.get_engine();
-    wait_for_kvengine_write_table(&engine.engine);
     KvengineTableScanFixture { store }
 }
 
@@ -193,42 +213,11 @@ fn api_v2_table_key(key: Vec<u8>) -> Vec<u8> {
     prefixed_key
 }
 
-fn wait_for_kvengine_write_table(engine: &KvEngine) {
-    let has_write_table = || {
-        let stats = engine.get_shard_stat(1);
-        stats.l0_cf_table_size[WRITE_CF] > 0
-            || stats.cfs[WRITE_CF]
-                .levels
-                .iter()
-                .any(|level| level.num_tables > 0)
-    };
-    for _ in 0..300 {
-        if has_write_table() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    let stats = engine.get_shard_stat(1);
-    let levels: Vec<_> = stats.cfs[WRITE_CF]
-        .levels
-        .iter()
-        .map(|level| (level.level, level.num_tables, level.data_size))
-        .collect();
-    panic!(
-        "kvengine WRITE CF table is not ready: flushed={}, mem_table_count={}, mem_table_size={}, l0_table_count={}, write_l0_size={}, levels={:?}",
-        stats.flushed,
-        stats.mem_table_count,
-        stats.mem_table_size,
-        stats.l0_table_count,
-        stats.l0_cf_table_size[WRITE_CF],
-        levels,
-    );
-}
-
 fn build_kvengine_executor(
     fixture: &KvengineTableScanFixture,
     columns: &[tipb::ColumnInfo],
     ranges: &[KeyRange],
+    request_memory_tracking_enabled: bool,
 ) -> Box<dyn BatchExecutor<StorageStats = Statistics>> {
     let mut table_scan = tipb::TableScan::default();
     table_scan.set_columns(columns.to_vec().into());
@@ -248,9 +237,14 @@ fn build_kvengine_executor(
         false,
         StorageRuntimeConfig::default(),
     );
-    let mut executor = BatchTableScanExecutor::<_, ApiV2>::new(
+    let mut eval_config = EvalConfig::default();
+    if request_memory_tracking_enabled {
+        eval_config.cop_request_memory_tracker =
+            Some(Arc::new(CopRequestMemoryTracker::new(KEYSPACE_ID)));
+    }
+    let executor = BatchTableScanExecutor::<_, ApiV2>::new(
         black_box(TikvStorage::new(store, false)),
-        black_box(Arc::new(EvalConfig::default())),
+        black_box(Arc::new(eval_config)),
         black_box(table_scan),
         black_box(ranges.to_vec()),
         Some(kvengine_snap),
@@ -258,21 +252,14 @@ fn build_kvengine_executor(
         ScanRescheduleOptions::default(),
     )
     .unwrap();
-    let warmup_batch = block_on(executor.next_batch(1));
-    assert_kvengine_bench_batch(&warmup_batch, 1, "kvengine heavy-seek warmup");
     Box::new(executor)
 }
 
-fn assert_kvengine_bench_batch(batch: &BatchExecuteResult, expected_rows: usize, context: &str) {
+fn assert_kvengine_bench_batch(batch: &BatchExecuteResult, context: &str) -> bool {
     if let Err(err) = &batch.is_drained {
         panic!("{} failed: {:?}", context, err);
     }
-    assert_eq!(
-        batch.logical_rows.len(),
-        expected_rows,
-        "{} returned unexpected row count",
-        context
-    );
+    !batch.is_drained.as_ref().unwrap().is_remain()
 }
 
 fn encoded_row_value(table: &Table, row: usize, payload_bytes: usize) -> Vec<u8> {

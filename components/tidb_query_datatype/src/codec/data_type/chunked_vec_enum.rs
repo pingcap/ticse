@@ -31,6 +31,14 @@ pub struct ChunkedVecEnum {
 }
 
 impl ChunkedVecEnum {
+    /// Estimates the allocated bytes for values and names, including both
+    /// bitmaps.
+    pub fn estimated_heap_size(&self) -> usize {
+        self.values
+            .estimated_heap_size()
+            .saturating_add(self.names.estimated_heap_size())
+    }
+
     #[inline]
     pub fn get(&self, idx: usize) -> Option<EnumRef<'_>> {
         assert!(idx < self.len());
@@ -160,9 +168,23 @@ impl UnsafeRefInto<&'static ChunkedVecEnum> for &ChunkedVecEnum {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::data_type::VectorValue;
 
     fn setup() -> ChunkedVecEnum {
         ChunkedVecEnum::with_capacity(0)
+    }
+
+    #[test]
+    fn test_estimated_heap_size_counts_both_enum_children() {
+        let mut column = setup();
+        column.push_data(Enum::new(b"enum name".to_vec(), 1));
+        column.push_null();
+        let expected = column.values.estimated_heap_size() + column.names.estimated_heap_size();
+
+        let mut column = VectorValue::from(column);
+        assert_eq!(column.estimated_heap_size(), Some(expected));
+        column.truncate(0);
+        assert_eq!(column.estimated_heap_size(), Some(expected));
     }
 
     #[test]

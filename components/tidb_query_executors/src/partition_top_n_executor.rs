@@ -408,8 +408,15 @@ impl<Src: BatchExecutor> BatchExecutor for BatchPartitionTopNExecutor<Src> {
                 warnings: self.context.take_warnings(),
                 is_drained: Err(e),
             },
-            Ok((logical_columns, is_drained)) => {
-                let logical_rows = (0..logical_columns.rows_len()).collect();
+            Ok((mut logical_columns, is_drained)) => {
+                let logical_rows: Vec<usize> = (0..logical_columns.rows_len()).collect();
+                if !logical_rows.is_empty() {
+                    logical_columns.track_memory_for_request(
+                        tidb_query_datatype::codec::batch::COPR_SCAN_BATCH_MEMORY.clone(),
+                        self.request_memory_tracker.clone(),
+                        logical_rows.capacity(),
+                    );
+                }
                 BatchExecuteResult {
                     physical_columns: logical_columns,
                     logical_rows,
@@ -462,6 +469,51 @@ mod tests {
 
     use super::*;
     use crate::{impl_arithmetic::arithmetic_fn_meta, util::mock_executor::MockExecutor};
+
+    #[test]
+    fn test_partition_top_n_tracks_result_until_result_drop() {
+        let src = MockExecutor::new(
+            vec![FieldTypeTp::LongLong.into()],
+            vec![BatchExecuteResult {
+                physical_columns: LazyBatchColumnVec::from(vec![VectorValue::Int(
+                    vec![Some(3), Some(1), Some(2)].into(),
+                )]),
+                logical_rows: vec![0, 1, 2],
+                warnings: EvalWarnings::default(),
+                is_drained: Ok(BatchExecIsDrain::Drain),
+            }],
+        );
+        let request_tracker = Arc::new(CopRequestMemoryTracker::default());
+        let mut config = EvalConfig::default();
+        config.cop_request_memory_tracker = Some(request_tracker.clone());
+        let mut exec = BatchPartitionTopNExecutor::new_for_test_with_config(
+            Arc::new(config),
+            src,
+            vec![
+                RpnExpressionBuilder::new_for_test()
+                    .push_column_ref_for_test(0)
+                    .build_for_test(),
+            ],
+            vec![false],
+            vec![
+                RpnExpressionBuilder::new_for_test()
+                    .push_constant_for_test(1)
+                    .build_for_test(),
+            ],
+            2,
+        );
+
+        let result = block_on(exec.next_batch(1024));
+        assert!(result.is_drained.as_ref().unwrap().stop());
+        assert_eq!(result.physical_columns.rows_len(), 2);
+        let output_bytes =
+            request_tracker.current_bytes_by_category(CopRequestMemoryCategory::ScanBatch);
+        assert!(output_bytes > 0);
+        drop(exec);
+        assert_eq!(request_tracker.current_bytes(), output_bytes);
+        drop(result);
+        assert_eq!(request_tracker.current_bytes(), 0);
+    }
 
     #[test]
     fn test_top_0() {

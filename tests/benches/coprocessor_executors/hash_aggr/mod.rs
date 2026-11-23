@@ -216,6 +216,7 @@ pub fn bench<M>(c: &mut criterion::Criterion<M>)
 where
     M: Measurement + 'static,
 {
+    util::bench_fast_hash_aggr_string_groups(c);
     let mut inputs = vec![];
 
     let mut rows_options = vec![5000];
