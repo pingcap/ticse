@@ -1709,7 +1709,7 @@ impl Engine {
     /// as more than `max_keyspaces` non-NULL scopes are observed. Zero values
     /// count. Watch may refill during this read, after the caller's count
     /// check.
-    pub fn gc_safe_points_if_at_most(&self, max_keyspaces: usize) -> Option<Vec<(u32, u64)>> {
+    pub fn try_collect_gc_safe_points(&self, max_keyspaces: usize) -> Option<Vec<(u32, u64)>> {
         let mut remaining = max_keyspaces;
         let mut take_point = |id, point: TimeStamp| {
             if id != txn_types::NULL_KEYSPACE_ID {

@@ -395,7 +395,7 @@ fn update_watched_gc_safe_point_metrics(
     last_reported_labels: &Mutex<HashSet<String>>,
 ) {
     let all_safe_points = if engine.gc_keyspace_count() <= keyspace_count_threshold {
-        engine.gc_safe_points_if_at_most(keyspace_count_threshold)
+        engine.try_collect_gc_safe_points(keyspace_count_threshold)
     } else {
         None
     };

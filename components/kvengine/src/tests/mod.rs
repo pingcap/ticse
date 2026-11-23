@@ -363,13 +363,13 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
         }
     };
     assert_eq!(engine.gc_keyspace_count(), 0);
-    assert_eq!(engine.gc_safe_points_if_at_most(0), Some(vec![]));
+    assert_eq!(engine.try_collect_gc_safe_points(0), Some(vec![]));
 
     publish(vec![gc_state(NULL_KEYSPACE_ID, false, 0)]);
     assert_eq!(engine.gc_keyspace_count(), 0);
     assert_eq!(engine.gc_states_cache_len(), 1);
     assert_eq!(
-        engine.gc_safe_points_if_at_most(0),
+        engine.try_collect_gc_safe_points(0),
         Some(vec![(NULL_KEYSPACE_ID, 0)])
     );
 
@@ -383,10 +383,10 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
         gc_state(5, true, 50),
     ];
     publish(states.clone());
-    assert_eq!(engine.gc_safe_points_if_at_most(threshold), None);
+    assert_eq!(engine.try_collect_gc_safe_points(threshold), None);
     assert_eq!(engine.gc_keyspace_count(), 3);
     assert_eq!(engine.gc_states_cache_len(), 3);
-    let mut points = engine.gc_safe_points_if_at_most(3).unwrap();
+    let mut points = engine.try_collect_gc_safe_points(3).unwrap();
     points.sort_unstable();
     assert_eq!(points, vec![(0, 0), (5, 50), (0xFFFFFE, 42)]);
 
@@ -399,7 +399,7 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         99
     );
-    let mut points = engine.gc_safe_points_if_at_most(3).unwrap();
+    let mut points = engine.try_collect_gc_safe_points(3).unwrap();
     points.sort_unstable();
     assert_eq!(
         points,
@@ -413,7 +413,7 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
     publish(vec![]);
     assert_eq!(engine.gc_keyspace_count(), 0);
     assert_eq!(engine.gc_states_cache_len(), 0);
-    assert_eq!(engine.gc_safe_points_if_at_most(0), Some(vec![]));
+    assert_eq!(engine.try_collect_gc_safe_points(0), Some(vec![]));
 }
 
 #[test]
