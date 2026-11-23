@@ -1922,6 +1922,34 @@ impl<'a> StoreMsgHandler<'a> {
                 }
                 callback(snapshot);
             }
+            #[cfg(feature = "testexport")]
+            StoreMsg::QueryPeerMemory {
+                region_id,
+                callback,
+            } => {
+                let snapshot = self.ctx.try_get_peer(region_id).map(|states| {
+                    let fsm = states.peer_fsm.lock().unwrap();
+                    let applier = states.applier.lock().unwrap();
+                    let tasks = states.apply_task_state.lock().unwrap();
+                    let (decryption_capacity, apply_bytes) = applier.cold_memory_sample();
+                    PeerMemorySnapshot {
+                        peer_id: fsm.peer_id(),
+                        cold: fsm.peer.is_cold(),
+                        apply_idle: !tasks.is_running && tasks.pending_msgs.is_empty(),
+                        vec_allocated_bytes: fsm
+                            .peer
+                            .vec_allocated_bytes()
+                            .zip(apply_bytes)
+                            .map(|(peer, apply)| peer + apply),
+                        encryption_capacity: fsm.peer.encryption_buf.capacity(),
+                        decryption_capacity,
+                        queues_released: fsm.peer.raft_group.raft.inflight_buffers_size() == 0
+                            && tasks.pending_msgs.capacity() == 0
+                            && applier.lock_cache.capacity() == 0,
+                    }
+                });
+                callback(snapshot);
+            }
             #[cfg(any(test, feature = "testexport"))]
             StoreMsg::PdStoreHeartbeatTick => {
                 self.on_pd_heartbeat_tick();

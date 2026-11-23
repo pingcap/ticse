@@ -2477,6 +2477,40 @@ impl Applier {
         self.maybe_resume_encryption_apply(ctx);
     }
 
+    /// Runs between apply messages, so scratch can be dropped even if the peer
+    /// has already woken up. Shrink the lock cache around its live entries
+    /// and release queue storage only when the queue is empty.
+    fn trim_for_cold(&mut self) {
+        self.decryption_buf = Vec::new();
+        self.lock_cache.shrink_to_fit();
+        if self.pending_cmds.normals.is_empty() {
+            self.pending_cmds.normals.shrink_to_fit();
+        }
+        if self.scheduled_change_sets.is_empty() {
+            self.scheduled_change_sets.shrink_to_fit();
+        }
+        if self.paused_apply_queue.queue.is_empty() {
+            self.paused_apply_queue.queue.shrink_to_fit();
+        }
+        if self.paused_apply_queue.paused_sequences.is_empty() {
+            self.paused_apply_queue.paused_sequences.shrink_to_fit();
+        }
+        if self.prepared_txn_files.entries.is_empty() {
+            self.prepared_txn_files.entries.shrink_to_fit();
+        }
+    }
+
+    /// Scratch capacity and jemalloc bytes for the two Vecs trimmed by Apply.
+    #[cfg(feature = "testexport")]
+    pub(crate) fn cold_memory_sample(&self) -> (usize, Option<usize>) {
+        let allocated = tikv_alloc::vec_allocated_bytes(&self.decryption_buf)
+            .zip(tikv_alloc::vec_allocated_bytes(
+                &self.paused_apply_queue.paused_sequences,
+            ))
+            .map(|(scratch, pauses)| scratch + pauses);
+        (self.decryption_buf.capacity(), allocated)
+    }
+
     fn maybe_resume_encryption_apply(&mut self, ctx: &mut ApplyContext) {
         let Some(pause) = self.encryption_pause else {
             return;
@@ -2881,6 +2915,7 @@ impl Applier {
             ApplyMsg::Maintenance { region_id } => {
                 self.handle_maintenance(ctx, region_id);
             }
+            ApplyMsg::TrimForCold => self.trim_for_cold(),
             ApplyMsg::PrepareMerge => {
                 self.maybe_pause_for_merge();
             }
@@ -4597,6 +4632,38 @@ mod tests {
             None
         );
         assert_eq!(prefix_applied.new_role, Some(StateRole::Leader));
+    }
+
+    #[test]
+    fn test_cold_trim_preserves_locks_and_paused_work() {
+        let mut applier = Applier::new_for_test();
+        applier.decryption_buf = vec![1; 4096];
+        applier.lock_cache.reserve(32);
+        applier.lock_cache.insert(b"key".to_vec(), b"lock".to_vec());
+        let lock_capacity = applier.lock_cache.capacity();
+        applier.paused_apply_queue.pause(12, "test");
+        applier.prepared_txn_files.insert(15, new_test_txn_file(15));
+        applier.paused_apply_queue.queue.reserve(32);
+        applier.pending_cmds.normals.reserve(32);
+        applier.scheduled_change_sets.reserve(32);
+
+        applier.trim_for_cold();
+        assert_eq!(applier.decryption_buf.capacity(), 0);
+        assert!(applier.lock_cache.capacity() < lock_capacity);
+        assert_eq!(applier.lock_cache.get(b"key".as_slice()).unwrap(), b"lock");
+        assert_eq!(applier.paused_apply_queue.paused_sequence(), Some(12));
+        assert_eq!(applier.prepared_txn_files.entries.front().unwrap().0, 15);
+        assert_eq!(applier.paused_apply_queue.queue.capacity(), 0);
+        assert_eq!(applier.pending_cmds.normals.capacity(), 0);
+        assert_eq!(applier.scheduled_change_sets.capacity(), 0);
+
+        applier.lock_cache.clear();
+        applier.paused_apply_queue.unpause("test");
+        applier.prepared_txn_files.clear();
+        applier.trim_for_cold();
+        assert_eq!(applier.lock_cache.capacity(), 0);
+        assert_eq!(applier.paused_apply_queue.paused_sequences.capacity(), 0);
+        assert_eq!(applier.prepared_txn_files.entries.capacity(), 0);
     }
 
     #[test]
