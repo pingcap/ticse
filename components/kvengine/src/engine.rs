@@ -2085,7 +2085,7 @@ mod tests {
     #[rstest::rstest]
     #[case::arena(false)]
     #[case::crossbeam(true)]
-    fn test_retired_memory_token_follows_snapshot_handoff(#[case] crossbeam: bool) {
+    fn test_retired_memory_token_follows_snapshot_lifetime(#[case] crossbeam: bool) {
         let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
             false,
             crate::test_engine::DEF_BLOCK_SIZE,
@@ -2098,84 +2098,37 @@ mod tests {
         batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
         table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
         let bytes = table.memory_usage();
+        let usage = || engine.collect_store_usage_stats().mem_tables_memory_usage;
         assert!(bytes > 0);
-        assert_eq!(
-            engine.collect_store_usage_stats().mem_tables_memory_usage,
-            bytes
-        );
+        assert_eq!(usage(), bytes);
 
-        // Removal transfers the charge from the live scan to the queued token.
+        // Removal transfers the live charge; repeated removal adds nothing.
         assert!(engine.remove_shard(1));
         assert!(!engine.remove_shard(1));
         assert_eq!(engine.collect_store_usage_stats().num_shards, 0);
-        assert_eq!(
-            engine.collect_store_usage_stats().mem_tables_memory_usage,
-            bytes
-        );
-        let mut retired = engine.take_retired_file_ids();
-        assert!(engine.retired_files.lock().unwrap().shards.is_empty());
-        assert_eq!(
-            engine.collect_store_usage_stats().mem_tables_memory_usage,
-            bytes
-        );
-
-        // IDs can outlive the snapshot without retaining its memory charge.
-        let ids = retired.next().unwrap();
-        assert_eq!(
-            engine.collect_store_usage_stats().mem_tables_memory_usage,
-            0
-        );
-        assert!(retired.next().is_none());
-        // The token accounts only for GC's ownership, even if readers remain.
-        assert_eq!(table.memory_usage(), bytes);
-        drop(ids);
-    }
-
-    #[test]
-    fn test_retired_memory_token_releases_unconsumed_snapshots() {
-        let (engine, _) = crate::test_engine::new_test_engine();
-        let shard = engine.get_shard(1).unwrap();
-        let table = shard.get_writable_mem_table();
-        let mut batch = crate::table::memtable::WriteBatch::new();
-        batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
-        table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
-        let bytes = table.memory_usage();
-        assert!(bytes > 0);
-        assert!(engine.remove_shard(1));
+        assert_eq!(usage(), bytes);
         engine.insert_shard(shard.clone());
         assert!(engine.remove_shard(1));
-        assert_eq!(
-            engine.collect_store_usage_stats().mem_tables_memory_usage,
-            bytes * 2
-        );
-        let mut retired = engine.take_retired_file_ids();
-        assert_eq!(
-            engine.collect_store_usage_stats().mem_tables_memory_usage,
-            bytes * 2
-        );
-        retired.next().unwrap();
-        assert_eq!(
-            engine.collect_store_usage_stats().mem_tables_memory_usage,
-            bytes
-        );
+        assert_eq!(usage(), bytes * 2);
 
-        // New arrivals and a worker-owned batch share the same counter.
+        // Shared snapshots keep separate charges across handoff and enumeration.
+        let mut retired = engine.take_retired_file_ids();
+        assert!(engine.retired_files.lock().unwrap().shards.is_empty());
+        assert_eq!(usage(), bytes * 2);
+        let ids = retired.next().unwrap();
+        assert_eq!(usage(), bytes);
+
+        // New arrivals and the worker-owned batch use the same counter.
         engine.insert_shard(shard);
         assert!(engine.remove_shard(1));
-        assert_eq!(
-            engine.collect_store_usage_stats().mem_tables_memory_usage,
-            bytes * 2
-        );
+        assert_eq!(usage(), bytes * 2);
         drop(retired);
-        assert_eq!(
-            engine.collect_store_usage_stats().mem_tables_memory_usage,
-            bytes
-        );
+        assert_eq!(usage(), bytes);
         drop(engine.take_retired_file_ids());
-        assert_eq!(
-            engine.collect_store_usage_stats().mem_tables_memory_usage,
-            0
-        );
+        assert_eq!(usage(), 0);
+        // Readers and enumerated IDs can outlive GC's memory charge.
+        assert_eq!(table.memory_usage(), bytes);
+        drop(ids);
     }
 
     #[test]

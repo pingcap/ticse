@@ -830,35 +830,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_retired_file_gc_uses_latest_retirement_and_expires() {
-        let (engine, _) = kvengine::test_engine::new_test_engine();
-        kvengine::test_engine::install_lock_cf_test_table(&engine, 9001, &[(1, b"value".to_vec())]);
-        let shard = engine.get_shard(1).unwrap();
-        let path = kvengine::table::get_local_dir(&engine.opts.local_dirs, 9001)
-            .join(kvengine::new_sst_filename(9001));
-        fs::write(&path, b"file").unwrap();
-        fs::File::open(&path)
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
-            .unwrap();
-        let grace = Duration::from_secs(1800);
-        let mut gc = GcRunner::new(engine.engine.clone(), None, grace);
-        engine.remove_shard(1);
-        gc.run(GcTask::CollectRetiredFiles);
-        gc.retired_files.front_mut().unwrap().0 -= grace;
-        engine.insert_shard(shard);
-        engine.remove_shard(1);
-        gc.run(GcTask::Gc);
-        assert!(path.exists());
-        assert_eq!(gc.retired_files.len(), 1);
-        // Expire the surviving retirement, with no sleep or mtime modification.
-        gc.retired_files.front_mut().unwrap().0 -= grace;
-        gc.run(GcTask::Gc);
-        assert!(!path.exists());
-        assert!(gc.retired_files.is_empty());
-    }
-
-    #[test]
     fn test_retired_file_gc_expires_batches_when_directory_scan_fails() {
         let (engine, _) = kvengine::test_engine::new_test_engine();
         kvengine::test_engine::install_lock_cf_test_table(&engine, 9001, &[(1, b"value".to_vec())]);
@@ -897,7 +868,12 @@ mod tests {
             gc.run(GcTask::CollectRetiredFiles);
         }
         fs::rename(hidden, &dir).unwrap();
+        // Full GC must also replace an expired occurrence with a new retirement.
+        gc.retired_files.front_mut().unwrap().0 -= grace;
+        engine.insert_shard(shard);
+        engine.remove_shard(1);
         gc.run(GcTask::Gc);
+        assert_eq!(gc.retired_files.len(), 1);
         assert!(
             path.exists(),
             "the latest retirement still protects the file"

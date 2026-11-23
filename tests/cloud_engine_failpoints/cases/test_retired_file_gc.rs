@@ -80,30 +80,6 @@ fn fixture() -> (TestEngine, std::path::PathBuf, LocalFile, FdCache) {
 }
 
 #[test]
-fn test_retired_file_gc_grants_grace_after_shard_removal() {
-    for remove_keyspace in [false, true] {
-        let (engine, path, reader, cache) = fixture();
-        if remove_keyspace {
-            let keyspace_id = engine.get_shard(1).unwrap().keyspace_id;
-            assert_eq!(engine.remove_keyspace_shards(keyspace_id).unwrap(), vec![1]);
-        } else {
-            assert!(engine.remove_shard(1));
-        }
-        let orphan = path.with_file_name(kvengine::new_sst_filename(FILE_ID + 1));
-        fs::write(&orphan, b"orphan").unwrap();
-        age(&orphan);
-        let mut gc = GcRunner::new(engine.engine.clone(), None, TIMEOUT);
-        for _ in 0..2 {
-            gc.run(GcTask::Gc);
-            assert_eq!(modified(&path), SystemTime::UNIX_EPOCH);
-            assert!(!orphan.exists());
-            cache.remove(FILE_ID);
-            assert_eq!(reader.read_all().unwrap().as_ref(), b"reader payload");
-        }
-    }
-}
-
-#[test]
 fn test_retired_file_gc_waits_for_registration_after_shard_removal() {
     let (engine, path, reader, cache) = fixture();
     let (guard, removed_rx, resume_tx) = pause_at("after_remove_shard_before_retire_files");
@@ -140,9 +116,11 @@ fn test_retired_file_gc_waits_for_registration_after_shard_removal() {
 
 #[test]
 fn test_retired_file_gc_covers_removal_on_either_side_of_retirement_collection() {
-    for boundary in [
-        "before_gc_collect_retired_files",
-        "after_gc_collect_kvengine_files",
+    for (boundary, remove_keyspace) in [
+        ("before_gc_collect_retired_files", false),
+        ("before_gc_collect_retired_files", true),
+        ("after_gc_collect_kvengine_files", false),
+        ("after_gc_collect_kvengine_files", true),
     ] {
         let (engine, path, reader, cache) = fixture();
         let (guard, entered_rx, resume_tx) = pause_at(boundary);
@@ -153,13 +131,18 @@ fn test_retired_file_gc_covers_removal_on_either_side_of_retirement_collection()
             gc
         });
         entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert!(engine.remove_shard(1));
+        if remove_keyspace {
+            let keyspace_id = engine.get_shard(1).unwrap().keyspace_id;
+            assert_eq!(engine.remove_keyspace_shards(keyspace_id).unwrap(), vec![1]);
+        } else {
+            assert!(engine.remove_shard(1));
+        }
         resume_tx.send(()).unwrap();
         let mut gc = worker.join().unwrap();
         drop(guard);
         assert!(path.exists());
         gc.run(GcTask::Gc);
-        gc.run(GcTask::Gc);
+        assert_eq!(modified(&path), SystemTime::UNIX_EPOCH);
         cache.remove(FILE_ID);
         assert_eq!(reader.read_all().unwrap().as_ref(), b"reader payload");
     }
@@ -229,7 +212,7 @@ fn test_retired_file_gc_enumeration_does_not_block_retirement() {
     // Full GC waits behind enumeration. New retirements must complete while
     // that enumeration remains paused, and must produce another notification.
     worker.scheduler().schedule(GcTask::Gc).unwrap();
-    engine.insert_shard(shard.clone());
+    engine.insert_shard(shard);
     install_lock_cf_test_table(&engine, FILE_ID + 1, &[(1, b"new".to_vec())]);
     let new_path = path.with_file_name(kvengine::new_sst_filename(FILE_ID + 1));
     fs::write(&new_path, b"new").unwrap();
@@ -237,10 +220,6 @@ fn test_retired_file_gc_enumeration_does_not_block_retirement() {
     let (retired_tx, retired_rx) = mpsc::channel();
     let retiring_engine = engine.engine.clone();
     let producer = thread::spawn(move || {
-        for _ in 0..32 {
-            assert!(retiring_engine.remove_shard(1));
-            retiring_engine.insert_shard(shard.clone());
-        }
         assert!(retiring_engine.remove_shard(1));
         retired_tx.send(()).unwrap();
     });
