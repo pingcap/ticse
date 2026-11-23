@@ -3,10 +3,11 @@
 
 //! Raft-log backup eligibility and intervals derived from keyspace config.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use pd_client::keyspace_config::KeyspaceConfigProvider;
 use tikv_util::config::ReadableDuration;
+use tokio::sync::watch;
 
 /// A positive duration enables export and schedules automatic backup.
 /// Missing, invalid, or zero disables both.
@@ -25,27 +26,45 @@ impl BackupPolicy {
         Self { config }
     }
 
-    /// Returns whether the synced config enables export for this keyspace.
-    pub fn export_enabled(&self, id: u32) -> bool {
-        self.config.is_synced()
-            && self
-                .config
-                .get_with(id, RAFT_LOG_BACKUP_INTERVAL, backup_interval)
-                .flatten()
-                .is_some()
+    /// Subscribes to PD keyspace config changes. Read the current policy
+    /// after a notification, since updates can coalesce.
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        self.config.subscribe()
     }
 
-    /// Returns the current intervals of all enabled keyspaces.
-    pub fn intervals(&self) -> HashMap<u32, Duration> {
+    /// Returns whether the synced config enables export for this keyspace.
+    pub fn export_enabled(&self, keyspace_id: u32) -> bool {
+        self.backup_interval(keyspace_id).is_some()
+    }
+
+    /// Returns the backup interval when the synced policy enables this
+    /// keyspace.
+    pub fn backup_interval(&self, keyspace_id: u32) -> Option<Duration> {
         if !self.config.is_synced() {
-            return HashMap::new();
+            return None;
         }
         self.config
-            .collect_values(RAFT_LOG_BACKUP_INTERVAL, backup_interval)
+            .get(keyspace_id, RAFT_LOG_BACKUP_INTERVAL)
+            .as_deref()
+            .and_then(parse_backup_interval)
+    }
+
+    /// Returns the keyspaces currently enabled for Raft-log backup.
+    pub fn enabled_keyspaces(&self) -> HashSet<u32> {
+        if !self.config.is_synced() {
+            return HashSet::new();
+        }
+        self.config
+            .get_map()
+            .into_iter()
+            .filter_map(|(keyspace_id, config)| {
+                parse_backup_interval(config.get(RAFT_LOG_BACKUP_INTERVAL)?).map(|_| keyspace_id)
+            })
+            .collect()
     }
 }
 
-fn backup_interval(value: &str) -> Option<Duration> {
+fn parse_backup_interval(value: &str) -> Option<Duration> {
     let interval = value.parse::<ReadableDuration>().ok()?.0;
     (!interval.is_zero()).then_some(interval)
 }
@@ -115,7 +134,7 @@ mod tests {
         let config = Arc::new(KeyspaceConfigProvider::default());
         let policy = BackupPolicy::new(config.clone());
         assert!(!policy.export_enabled(1));
-        assert!(policy.intervals().is_empty());
+        assert!(policy.enabled_keyspaces().is_empty());
         let mut watch = tokio::task::JoinSet::new();
         watch.spawn(config.run(source));
         wait(&policy, 1, true).await;
@@ -140,12 +159,10 @@ mod tests {
         let source = Arc::new(Source(Mutex::new(Some(stream.boxed()))));
         let config = Arc::new(KeyspaceConfigProvider::default());
         let policy = BackupPolicy::new(config.clone());
-        let mut changes_applied = config.subscribe();
+        let mut changes_applied = policy.subscribe();
         let mut watch = tokio::task::JoinSet::new();
         watch.spawn(config.run(source));
         changes_applied.changed().await.unwrap();
-        wait(&policy, 1, true).await;
-        let intervals = policy.intervals();
         let mut unrelated = meta(1, Some("5m"));
         unrelated
             .config
@@ -157,6 +174,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(policy.intervals(), intervals);
+        assert_eq!(policy.enabled_keyspaces(), HashSet::from([1]));
+        assert_eq!(policy.backup_interval(1), Some(Duration::from_secs(300)));
     }
 }

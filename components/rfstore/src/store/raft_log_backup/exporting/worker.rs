@@ -340,7 +340,7 @@ impl RunnableWithTimer for Runner {
     fn on_timeout(&mut self) {
         let mut regions = Vec::new();
         let mut pending_size = 0_u64;
-        for keyspace_id in self.backup_policy.intervals().into_keys() {
+        for keyspace_id in self.backup_policy.enabled_keyspaces() {
             let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
             let start = encode_bytes_maybe_empty(&start);
             let end = encode_bytes_maybe_empty(&end);
@@ -397,7 +397,7 @@ impl Runner {
         {
             return 0;
         }
-        // With no published baseline, the first snapshot covers data_sequence.
+        // With no published initial snapshot, coverage starts at data_sequence.
         let exported_index = meta
             .raft_log_backup_region_state
             .as_ref()
@@ -534,7 +534,8 @@ impl Runner {
         })
     }
 
-    /// Reads one Region's missing logs and builds a baseline when needed.
+    /// Reads one Region's missing logs and builds an initial snapshot when
+    /// needed.
     fn prepare_region(
         &self,
         requested: RegionIdVer,
@@ -552,7 +553,7 @@ impl Runner {
             None => (None, Some("initial")),
             Some(state) if state.epoch_version != meta.ver => (None, Some("state_reset")),
             Some(state) => {
-                // Refreshing an existing baseline requires advancing its index.
+                // Refreshing an existing initial snapshot requires advancing its index.
                 let reason = if state.get_initial_snapshot().index >= meta.data_sequence {
                     None
                 } else if state.exported_index < truncated_index {
@@ -838,8 +839,8 @@ mod tests {
             ])
         );
 
-        // Exporting an existing inline baseline's tail does not archive that snapshot
-        // again.
+        // Exporting an existing inline initial snapshot's tail does not archive that
+        // snapshot again.
         let metadata = dfs.get_runtime().block_on(read_object(
             dfs.as_ref(),
             segment_meta_id,

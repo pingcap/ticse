@@ -22,7 +22,8 @@ use crate::store::{
 };
 
 /// Captures an initial-flushed Region snapshot for raft-log backup replay.
-/// The archive carries publication state separately from the baseline metadata.
+/// The archive carries publication state separately from the initial snapshot
+/// metadata.
 pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapshot {
     let mut snapshot = InitialSnapshot::new();
     snapshot.index = meta.data_sequence;
@@ -108,7 +109,7 @@ impl PreprocessRef<'_> {
     }
 }
 
-/// Raft-log backup progress and replay baseline for one Region range version.
+/// Raft-log backup progress and initial snapshot for one Region range version.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RaftLogBackupRegionState(rfenginepb::RaftLogBackupRegionState);
 
@@ -151,9 +152,9 @@ impl RaftLogBackupRegionState {
         }
     }
 
-    /// Extends a complete baseline with publication progress in the same range
-    /// version, retaining the newer snapshot and its subsequent file
-    /// references.
+    /// Extends a complete initial snapshot with publication progress in the
+    /// same range version, retaining the newer snapshot and its subsequent
+    /// file references.
     pub fn join(&mut self, other: Self) {
         let state = &mut self.0;
         let mut other = other.0;

@@ -565,7 +565,8 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   leader list, and rfengine's in-memory log sample also estimates offloaded
   entries without reading log files.
 - Policy changes preserve published progress. A newer initial snapshot can
-  bridge a gap left by log GC. A Region version change requires a new baseline.
+  bridge a gap left by log GC. A Region version change requires a new initial
+  snapshot.
   The provider retains its last synced config until it receives a fresh full
   list from PD.
 - Export prepares each Region from one rfengine peer read view. A split can
@@ -592,9 +593,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   GC reaching the exported index preserves the next replay entry, so ordinary
   flushes retain the initial snapshot while Region identity stays stable.
   Snapshot telemetry counts actual export constructions with one exclusive cause;
-  required baselines take precedence over requested refresh. Version changes
-  invalidate the previous baseline; metadata recovery and snapshot replacement
-  retain the coverage carried by their metadata image.
+  required initial snapshots take precedence over requested refresh. Version
+  changes invalidate the previous initial snapshot; metadata recovery and
+  snapshot replacement retain the coverage carried by their metadata image.
 - Entry blocks evolve independently of publication metadata and writer
   provenance. Published archives share the two-class layout of independently
   compressed blocks. Replay uses the byte range and Raft index range in each
@@ -614,7 +615,8 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   through ordinary metadata snapshots and diffs. Progress joins within one
   `epoch.version` because overlapping publications may have been built from
   older state. Delayed commands from another version are no-ops. Backup
-  baselines omit publication state because the archive carries it separately.
+  initial snapshots omit publication state because the archive carries it
+  separately.
   Initial-flushed snapshots establish the new replay base, allowing historical
   topology commands to become no-ops. Metadata sequence only deduplicates metadata
   changes; advancing it beyond persisted data must not skip ordinary replay writes.
