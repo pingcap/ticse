@@ -2686,11 +2686,7 @@ impl Shard {
     /// upgrade). Blob bytes, which file-level GC never reclaims, are also
     /// freed by any major, but their trigger lives in
     /// `refresh_compaction_priority`, not here.
-    pub fn try_set_gc_compaction_priority(
-        &self,
-        gc_safe_point: u64,
-        file_gc_enabled: bool,
-    ) -> bool {
+    pub fn check_need_gc_compaction(&self, gc_safe_point: u64, file_gc_enabled: bool) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
             || self.pending_ops.read().unwrap().manual_major_compaction
@@ -2776,19 +2772,23 @@ impl Shard {
         gc_safe_point: u64,
         file_gc_enabled: bool,
     ) -> Option<(u64, u64, f64)> {
-        let qualifying_counts = |tombs: u64, entries: u64| {
-            if entries == 0 || tombs < self.opt.compaction_tombs_count {
+        let qualifying_counts = |tombs: u64, write_entries: u64| {
+            if write_entries == 0 || tombs < self.opt.compaction_tombs_count {
                 return None;
             }
-            let ratio = tombs as f64 / entries as f64;
-            (ratio >= self.opt.compaction_tombs_ratio).then_some((tombs, entries, ratio))
+            let tombs_ratio = tombs as f64 / write_entries as f64;
+            (tombs_ratio >= self.opt.compaction_tombs_ratio).then_some((
+                tombs,
+                write_entries,
+                tombs_ratio,
+            ))
         };
         let tombs = self.lv2plus_tombs.load(Ordering::Relaxed);
-        let mut entries = self.lv2plus_entries_write_cf.load(Ordering::Relaxed);
-        if tombs > entries {
+        let mut write_entries = self.lv2plus_entries_write_cf.load(Ordering::Relaxed);
+        if tombs > write_entries {
             return None;
         }
-        if let Some(counts) = qualifying_counts(tombs, entries) {
+        if let Some(counts) = qualifying_counts(tombs, write_entries) {
             return Some(counts);
         }
 
@@ -2804,7 +2804,7 @@ impl Shard {
         for (i, tbl) in l1.tables.iter().enumerate() {
             // Match the L2+ estimate for a shared file after a shard split.
             let shared = data.is_over_bound_table(l1, i, tbl);
-            entries += u64::from(tbl.entries) / if shared { 2 } else { 1 };
+            write_entries += u64::from(tbl.entries) / if shared { 2 } else { 1 };
             if tbl.max_ts >= gc_safe_point {
                 continue;
             }
@@ -2821,7 +2821,7 @@ impl Shard {
         if l1_tombs == 0 {
             return None;
         }
-        qualifying_counts(tombs + l1_tombs, entries)
+        qualifying_counts(tombs + l1_tombs, write_entries)
     }
 
     /// Lower bound on latest-version deletions owned by this shard. A shared

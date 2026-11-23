@@ -482,28 +482,28 @@ fn test_major_counts_only_mature_l1_tombstones_left_by_file_gc() {
         vec![],
         vec![(1, vec![fresh.clone()]), (3, vec![second.clone()])],
     );
-    assert!(!deep.try_set_gc_compaction_priority(49, true));
-    assert!(deep.try_set_gc_compaction_priority(50, true));
+    assert!(!deep.check_need_gc_compaction(49, true));
+    assert!(deep.check_need_gc_compaction(50, true));
 
     let levels = vec![(1, vec![first, second, fresh]), (2, vec![lower])];
     let eligible = new_narrow_range_shard(&engine, 0, 100);
     install_shard_layout(&eligible, vec![], levels.clone());
     engine.opts.set_file_gc_compaction_max_overlap_ratio(100.0);
     // File GC can take both mature files, so major leaves them to the local tick.
-    assert!(!eligible.try_set_gc_compaction_priority(51, true));
+    assert!(!eligible.check_need_gc_compaction(51, true));
     // With the tick off, the fresh file still counts in the denominator.
     // Advancing the safe point from 50 to 51 raises the ratio from 65/200 to
     // 70/200.
-    assert!(!eligible.try_set_gc_compaction_priority(50, false));
-    assert!(eligible.try_set_gc_compaction_priority(51, false));
+    assert!(!eligible.check_need_gc_compaction(50, false));
+    assert!(eligible.check_need_gc_compaction(51, false));
 
     let shard = install_layout(&engine, vec![], levels);
     // Keeping the local tick enabled but ruling out both files by overlap
     // must schedule the same automatic major.
     engine.opts.set_file_gc_compaction_max_overlap_ratio(1.0);
     engine.opts.set_file_gc_l1_input_tombstone_ratio(1.0);
-    assert!(!shard.try_set_gc_compaction_priority(50, true));
-    assert!(shard.try_set_gc_compaction_priority(51, true));
+    assert!(!shard.check_need_gc_compaction(50, true));
+    assert!(shard.check_need_gc_compaction(51, true));
     set_gc_safe_point(&engine, 51);
     let cs = run_compact(&engine, &shard).unwrap().unwrap();
     assert!(cs.has_major_compaction());
@@ -646,16 +646,19 @@ fn test_tombstone_candidate_level_prefers_deepest_level() {
 }
 
 #[test]
-fn test_l1_file_gc_checks_the_full_input_and_compacts_only_that_input() {
+fn test_tombstone_candidate_level_finds_l1_candidate() {
     let engine = new_engine_with_major_thresholds(60, 0.1);
     let opts = &engine.opts;
-    let deletes = build_sst_with_tombs(&engine, 144, 0, 120, 50, 1);
+    let tombstone_candidate_l1 = build_sst_with_tombs(&engine, 144, 0, 120, 50, 1);
     let neighbor = build_sst_with_tombs(&engine, 146, 120, 130, 50, 0);
-    let lower = build_sst_with_tombs(&engine, 145, 0, 280, 40, 0);
-    let bytes = lower.size() as f64;
+    let lower_l2 = build_sst_with_tombs(&engine, 145, 0, 280, 40, 0);
+    let bytes = lower_l2.size() as f64;
     let target = opts.table_builder_options.max_table_size as f64;
-    let byte_ratio = bytes / deletes.size() as f64;
-    let levels = vec![(1, vec![deletes.clone(), neighbor]), (2, vec![lower])];
+    let byte_ratio = bytes / tombstone_candidate_l1.size() as f64;
+    let levels = vec![
+        (1, vec![tombstone_candidate_l1.clone(), neighbor]),
+        (2, vec![lower_l2]),
+    ];
     let child = new_narrow_range_shard(&engine, 119, 120);
     install_shard_layout(&child, vec![], levels.clone());
     let shard = install_layout(&engine, vec![], levels);
@@ -684,18 +687,18 @@ fn test_l1_file_gc_checks_the_full_input_and_compacts_only_that_input() {
     opts.set_file_gc_compaction_max_overlap_ratio(history.size() as f64 / target);
     assert!(
         shard
-            .pick_file_gc_candidate(&[deletes], 1, &[history], 100)
+            .pick_file_gc_candidate(&[tombstone_candidate_l1], 1, &[history], 100)
             .is_none()
     );
     opts.set_file_gc_compaction_max_overlap_ratio(bytes / target);
 
     // Full-file credit for the child's one deletion would trigger both pickers.
     assert!(child.find_file_gc_candidate_level(100).is_none());
-    assert!(!child.try_set_gc_compaction_priority(100, false));
-    let (level, ratio) = shard.find_file_gc_candidate_level(100).unwrap();
-    assert_eq!((level, ratio), (1, 1.0));
+    assert!(!child.check_need_gc_compaction(100, false));
+    let (level, tombs_ratio) = shard.find_file_gc_candidate_level(100).unwrap();
+    assert_eq!((level, tombs_ratio), (1, 1.0));
     set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, ratio));
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, tombs_ratio));
     let cs = run_compact(&engine, &shard).unwrap().unwrap();
     // Neighbor 146 overlaps L2 but was outside the budgeted input.
     assert_eq!(cs.get_compaction().get_top_deletes(), &[144]);
@@ -2315,7 +2318,7 @@ fn test_sparse_l1_deletes_do_not_override_the_byte_limit() {
     opts.set_file_gc_l1_input_tombstone_ratio(0.1);
     let shard = install_layout(&engine, vec![], vec![(1, vec![mixed]), (2, vec![large])]);
     assert!(shard.find_file_gc_candidate_level(100).is_none());
-    assert!(!shard.try_set_gc_compaction_priority(100, false));
+    assert!(!shard.check_need_gc_compaction(100, false));
 }
 
 #[test]
