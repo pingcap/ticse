@@ -30,7 +30,7 @@ use slog_global::info;
 use tikv_util::{
     HandyRwLock, box_err,
     config::{AbsoluteOrPercentSize, ReadableSize},
-    memory::MemoryLimiterGuard,
+    memory::{MemoryLimiter, MemoryLimiterGuard},
     mpsc,
     rolling_retriever::RollingRetriever,
     spawn_anonymous_thread_with,
@@ -503,12 +503,30 @@ impl Engine {
 type KeyspaceShardIds = RwLock<HashSet<u64 /* shard_id */>>;
 
 /// Snapshots awaiting enumeration by the local GC worker.
-#[derive(Default)]
 pub(crate) struct RetiredShards {
     // Linked nodes avoid copying a growing backlog while a Raft worker holds
-    // the lock. Only snapshot references and timestamps are enqueued here.
-    shards: LinkedList<(Instant, ShardData)>,
+    // the lock. Tokens remain charged after the worker takes this queue.
+    shards: LinkedList<RetiredShard>,
+    pub(crate) memory_usage: MemoryLimiter,
     notify: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+struct RetiredShard {
+    at: Instant,
+    // Field order releases the snapshot before its accounting token.
+    data: ShardData,
+    _memory: MemoryLimiterGuard,
+}
+
+impl Default for RetiredShards {
+    fn default() -> Self {
+        Self {
+            shards: LinkedList::new(),
+            // Accounting only: retirement must never wait for admission.
+            memory_usage: MemoryLimiter::new(u64::MAX, None),
+            notify: None,
+        }
+    }
 }
 
 impl RetiredShards {
@@ -910,9 +928,15 @@ impl EngineCore {
         let was_empty = retired.shards.is_empty();
         // ShardData is an Arc clone; file enumeration and object destruction
         // happen on the GC worker after it releases this lock.
-        retired
-            .shards
-            .push_back((Instant::now_coarse(), shard.get_data()));
+        let data = shard.get_data();
+        // Each memtable reads local counters and cached txn sizes; no file walk.
+        let bytes = data.mem_tbls.iter().map(|table| table.memory_usage()).sum();
+        let memory = retired.memory_usage.charge(bytes);
+        retired.shards.push_back(RetiredShard {
+            at: Instant::now_coarse(),
+            data,
+            _memory: memory,
+        });
         if was_empty {
             retired.notify();
         }
@@ -935,14 +959,17 @@ impl EngineCore {
     /// removal. Each snapshot is released as its IDs are enumerated.
     pub fn take_retired_file_ids(&self) -> impl Iterator<Item = (Instant, Box<[u64]>)> {
         let shards = std::mem::take(&mut self.retired_files.lock().unwrap().shards);
-        shards.into_iter().map(|(at, data)| {
+        shards.into_iter().map(|retired| {
             fail_point!("before_enumerate_retired_shard");
-            let ids = data
+            let ids = retired
+                .data
                 .get_all_files_with_type()
                 .into_iter()
                 .map(|(_, id)| id)
                 .collect();
-            (at, ids)
+            // Drop the snapshot and token together after enumeration, or when
+            // an unconsumed iterator is dropped.
+            (retired.at, ids)
         })
     }
 
@@ -2054,6 +2081,102 @@ impl GcStatesCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::arena(false)]
+    #[case::crossbeam(true)]
+    fn test_retired_memory_token_follows_snapshot_handoff(#[case] crossbeam: bool) {
+        let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
+            false,
+            crate::test_engine::DEF_BLOCK_SIZE,
+            "",
+            |opts| opts.enable_crossbeam_memtable = crossbeam,
+        );
+        let shard = engine.get_shard(1).unwrap();
+        let table = shard.get_writable_mem_table();
+        let mut batch = crate::table::memtable::WriteBatch::new();
+        batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
+        table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
+        let bytes = table.memory_usage();
+        assert!(bytes > 0);
+        assert_eq!(
+            engine.collect_store_usage_stats().mem_tables_memory_usage,
+            bytes
+        );
+
+        // Removal transfers the charge from the live scan to the queued token.
+        assert!(engine.remove_shard(1));
+        assert!(!engine.remove_shard(1));
+        assert_eq!(engine.collect_store_usage_stats().num_shards, 0);
+        assert_eq!(
+            engine.collect_store_usage_stats().mem_tables_memory_usage,
+            bytes
+        );
+        let mut retired = engine.take_retired_file_ids();
+        assert!(engine.retired_files.lock().unwrap().shards.is_empty());
+        assert_eq!(
+            engine.collect_store_usage_stats().mem_tables_memory_usage,
+            bytes
+        );
+
+        // IDs can outlive the snapshot without retaining its memory charge.
+        let ids = retired.next().unwrap();
+        assert_eq!(
+            engine.collect_store_usage_stats().mem_tables_memory_usage,
+            0
+        );
+        assert!(retired.next().is_none());
+        // The token accounts only for GC's ownership, even if readers remain.
+        assert_eq!(table.memory_usage(), bytes);
+        drop(ids);
+    }
+
+    #[test]
+    fn test_retired_memory_token_releases_unconsumed_snapshots() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let table = shard.get_writable_mem_table();
+        let mut batch = crate::table::memtable::WriteBatch::new();
+        batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
+        table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
+        let bytes = table.memory_usage();
+        assert!(bytes > 0);
+        assert!(engine.remove_shard(1));
+        engine.insert_shard(shard.clone());
+        assert!(engine.remove_shard(1));
+        assert_eq!(
+            engine.collect_store_usage_stats().mem_tables_memory_usage,
+            bytes * 2
+        );
+        let mut retired = engine.take_retired_file_ids();
+        assert_eq!(
+            engine.collect_store_usage_stats().mem_tables_memory_usage,
+            bytes * 2
+        );
+        retired.next().unwrap();
+        assert_eq!(
+            engine.collect_store_usage_stats().mem_tables_memory_usage,
+            bytes
+        );
+
+        // New arrivals and a worker-owned batch share the same counter.
+        engine.insert_shard(shard);
+        assert!(engine.remove_shard(1));
+        assert_eq!(
+            engine.collect_store_usage_stats().mem_tables_memory_usage,
+            bytes * 2
+        );
+        drop(retired);
+        assert_eq!(
+            engine.collect_store_usage_stats().mem_tables_memory_usage,
+            bytes
+        );
+        drop(engine.take_retired_file_ids());
+        assert_eq!(
+            engine.collect_store_usage_stats().mem_tables_memory_usage,
+            0
+        );
+    }
 
     #[test]
     fn test_retired_file_ids_capture_snapshot_and_release_after_enumeration() {

@@ -1849,7 +1849,12 @@ Shard removal captures an Arc-backed `ShardData` snapshot and retirement time
 under the same mutex as registry removal. A linked queue avoids reallocating a
 backlog on the Raft worker. Empty-to-nonempty notification wakes the existing GC
 worker. It takes the queue with `mem::take`, then enumerates files and drops each
-snapshot outside the mutex. This may temporarily pin memtables while GC is busy.
+snapshot outside the mutex. Each queued snapshot owns a `MemoryLimiterGuard`
+charged with its enqueue-time memtable estimate. Store usage adds these charges
+until enumeration or iterator cancellation releases the snapshot and token.
+Txn file size sums are cached when attached, keeping retirement proportional to
+memtable generations, without walking files. Shared memtables can be counted
+conservatively more than once; this tracks GC retention, not all reader lifetimes.
 The worker retains only boxed ID batches after enumeration; expiry and skip-set
 construction also happen outside the mutex. Full GC collects live references
 before draining retirements, protecting concurrent removals through either path.
