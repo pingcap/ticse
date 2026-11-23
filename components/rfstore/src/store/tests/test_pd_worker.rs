@@ -38,6 +38,7 @@ use tokio::sync::Mutex;
 use txn_types::{ClusterGcStates, DEFAULT_KEYSPACE_ID, GcState, NULL_KEYSPACE_ID};
 use yatp::task::future;
 
+use super::GC_SAFE_POINT_METRICS_TEST_LOCK;
 use crate::{
     RaftRouter,
     store::{Config, CpuUtilCollector, Engines, PdRunner, PdTask, worker::AutoSplitController},
@@ -216,6 +217,7 @@ fn test_update_gc_safe_point_avoiding_concurrent_running() {
             })
         }
     }
+    let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
     let (tx, rx) = tokio::sync::mpsc::channel(10);
     let pd = Arc::new(MockPdClient {
         result_rx: Arc::new(Mutex::new(rx)),
@@ -430,6 +432,7 @@ fn test_gc_watch_streams_without_polling() {
 
 #[test]
 fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
+    let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
     let pd = Arc::new(WatchPdClient::new());
     let first = pd.stream();
     let next = pd.stream();
@@ -619,6 +622,7 @@ fn test_gc_watch_failures_retry_without_polling() {
 
 #[test]
 fn test_gc_watch_disabled_retains_get_all_and_legacy_fallback() {
+    let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
     for enable_safe_point_v2 in [false, true] {
         let pd = Arc::new(WatchPdClient::new());
         let suite = TestPdRunnerSuite::with_config_and_legacy(

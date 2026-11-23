@@ -4149,6 +4149,7 @@ mod tests {
     use tikv_util::config::VersionTrack;
 
     use super::*;
+    use crate::store::tests::GC_SAFE_POINT_METRICS_TEST_LOCK;
 
     #[derive(Clone, Default)]
     struct TestStatsReporter {
@@ -4918,9 +4919,6 @@ mod tests {
             clear_keyspace_gc_safe_point_metrics(&reported_labels);
         }
     }
-
-    // These gauges are shared process-wide, including the fixed SYSTEM label.
-    static GC_SAFE_POINT_METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn metric_gc_states(points: &[(u32, u64)]) -> txn_types::ClusterGcStates {
         txn_types::ClusterGcStates::new(
