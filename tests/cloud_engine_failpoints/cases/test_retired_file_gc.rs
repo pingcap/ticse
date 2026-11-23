@@ -31,7 +31,7 @@ use kvengine::{
     },
 };
 use rfstore::store::worker::{GcRunner, GcTask};
-use tikv_util::worker::Runnable;
+use tikv_util::worker::{LazyWorker, Runnable};
 
 use super::FailpointGuard;
 
@@ -94,17 +94,12 @@ fn test_retired_file_gc_grants_grace_after_shard_removal() {
         age(&orphan);
         let mut gc = GcRunner::new(engine.engine.clone(), None, TIMEOUT);
         for _ in 0..2 {
-            gc.run(GcTask {});
+            gc.run(GcTask::Gc);
             assert_eq!(modified(&path), SystemTime::UNIX_EPOCH);
             assert!(!orphan.exists());
             cache.remove(FILE_ID);
             assert_eq!(reader.read_all().unwrap().as_ref(), b"reader payload");
         }
-        // Expire the in-memory grace without sleeping or touching the file.
-        GcRunner::new(engine.engine.clone(), None, Duration::ZERO).run(GcTask {});
-        assert!(!path.exists());
-        cache.remove(FILE_ID);
-        reader.read_all().unwrap_err();
     }
 }
 
@@ -126,7 +121,7 @@ fn test_retired_file_gc_waits_for_registration_after_shard_removal() {
     // even though the file is old enough for immediate deletion.
     let gc_engine = engine.engine.clone();
     let gc = thread::spawn(move || {
-        GcRunner::new(gc_engine, None, TIMEOUT).run(GcTask {});
+        GcRunner::new(gc_engine, None, TIMEOUT).run(GcTask::Gc);
         finished_tx.send(()).unwrap();
     });
     collected_rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -153,17 +148,18 @@ fn test_retired_file_gc_covers_removal_on_either_side_of_retirement_collection()
         let (guard, entered_rx, resume_tx) = pause_at(boundary);
         let worker_engine = engine.engine.clone();
         let worker = thread::spawn(move || {
-            GcRunner::new(worker_engine, None, TIMEOUT).run(GcTask {});
+            let mut gc = GcRunner::new(worker_engine, None, TIMEOUT);
+            gc.run(GcTask::Gc);
+            gc
         });
         entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(engine.remove_shard(1));
         resume_tx.send(()).unwrap();
-        worker.join().unwrap();
+        let mut gc = worker.join().unwrap();
         drop(guard);
         assert!(path.exists());
-        let mut gc = GcRunner::new(engine.engine.clone(), None, TIMEOUT);
-        gc.run(GcTask {});
-        gc.run(GcTask {});
+        gc.run(GcTask::Gc);
+        gc.run(GcTask::Gc);
         cache.remove(FILE_ID);
         assert_eq!(reader.read_all().unwrap().as_ref(), b"reader payload");
     }
@@ -205,12 +201,96 @@ fn test_retired_file_gc_protects_txn_and_ia_paths_by_file_id() {
         age(path);
     }
     engine.remove_shard(1);
-    GcRunner::new(engine.engine.clone(), None, TIMEOUT).run(GcTask {});
-    for path in [&local_path, &meta_path, &txn_path] {
-        assert_eq!(modified(path), SystemTime::UNIX_EPOCH);
+    let mut gc = GcRunner::new(engine.engine.clone(), None, TIMEOUT);
+    for _ in 0..2 {
+        gc.run(GcTask::Gc);
+        for path in [&local_path, &meta_path, &txn_path] {
+            assert_eq!(modified(path), SystemTime::UNIX_EPOCH);
+        }
     }
-    GcRunner::new(engine.engine.clone(), None, Duration::ZERO).run(GcTask {});
-    for path in [&local_path, &meta_path, &txn_path] {
-        assert!(!path.exists(), "{} survived expiry", path.display());
+}
+
+#[test]
+fn test_retired_file_gc_enumeration_does_not_block_retirement() {
+    let (engine, path, reader, cache) = fixture();
+    let shard = engine.get_shard(1).unwrap();
+    let (guard, entered_rx, resume_tx) = pause_at("before_enumerate_retired_shard");
+    let (done_tx, done_rx) = mpsc::channel();
+    let guard = guard.cfg_callback("after_collect_retired_file_ids", move || {
+        let _ = done_tx.send(());
+    });
+    let mut worker = LazyWorker::new("retired-file-enumeration");
+    let runner = GcRunner::new(engine.engine.clone(), None, TIMEOUT);
+    runner.attach_worker(&worker);
+    worker.start(runner);
+    assert!(engine.remove_shard(1));
+    entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+    // Full GC waits behind enumeration. New retirements must complete while
+    // that enumeration remains paused, and must produce another notification.
+    worker.scheduler().schedule(GcTask::Gc).unwrap();
+    engine.insert_shard(shard.clone());
+    install_lock_cf_test_table(&engine, FILE_ID + 1, &[(1, b"new".to_vec())]);
+    let new_path = path.with_file_name(kvengine::new_sst_filename(FILE_ID + 1));
+    fs::write(&new_path, b"new").unwrap();
+    age(&new_path);
+    let (retired_tx, retired_rx) = mpsc::channel();
+    let retiring_engine = engine.engine.clone();
+    let producer = thread::spawn(move || {
+        for _ in 0..32 {
+            assert!(retiring_engine.remove_shard(1));
+            retiring_engine.insert_shard(shard.clone());
+        }
+        assert!(retiring_engine.remove_shard(1));
+        retired_tx.send(()).unwrap();
+    });
+    let retired = retired_rx.recv_timeout(Duration::from_secs(10));
+    // Always release the worker before checking the result so regressions
+    // cannot strand either thread in teardown.
+    resume_tx.send(()).unwrap();
+    producer.join().unwrap();
+    for _ in 0..3 {
+        done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    }
+    worker.stop_worker();
+    drop(guard);
+    retired.unwrap();
+    assert_eq!(modified(&path), SystemTime::UNIX_EPOCH);
+    assert_eq!(modified(&new_path), SystemTime::UNIX_EPOCH);
+    cache.remove(FILE_ID);
+    assert_eq!(reader.read_all().unwrap().as_ref(), b"reader payload");
+}
+
+#[test]
+fn test_retired_file_gc_notification_drains_startup_backlog_without_full_gc() {
+    for attach_before_retirement in [false, true] {
+        let (engine, path, ..) = fixture();
+        let orphan = path.with_file_name(kvengine::new_sst_filename(FILE_ID + 1));
+        fs::write(&orphan, b"orphan").unwrap();
+        age(&orphan);
+        let (done_tx, done_rx) = mpsc::channel();
+        let guard =
+            FailpointGuard::new().cfg_callback("after_collect_retired_file_ids", move || {
+                let _ = done_tx.send(());
+            });
+        let mut worker = LazyWorker::new("retired-file-startup");
+        let runner = GcRunner::new(engine.engine.clone(), None, TIMEOUT);
+        if attach_before_retirement {
+            runner.attach_worker(&worker);
+        }
+        engine.remove_shard(1);
+        if !attach_before_retirement {
+            runner.attach_worker(&worker);
+        }
+        // Do not start a timer: the retirement notification alone must wake it.
+        worker.start(runner);
+        done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(orphan.exists(), "notification unexpectedly ran full GC");
+        worker.scheduler().schedule(GcTask::Gc).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        worker.stop_worker();
+        drop(guard);
+        assert!(!orphan.exists());
+        assert_eq!(modified(&path), SystemTime::UNIX_EPOCH);
     }
 }

@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, LinkedList},
     env, fmt,
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
@@ -502,6 +502,25 @@ impl Engine {
 /// the shards, which can be thousands for a large keyspace.
 type KeyspaceShardIds = RwLock<HashSet<u64 /* shard_id */>>;
 
+/// Snapshots awaiting enumeration by the local GC worker.
+#[derive(Default)]
+pub(crate) struct RetiredShards {
+    // Linked nodes avoid copying a growing backlog while a Raft worker holds
+    // the lock. Only snapshot references and timestamps are enqueued here.
+    shards: LinkedList<(Instant, ShardData)>,
+    notify: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl RetiredShards {
+    fn notify(&self) {
+        if !self.shards.is_empty() {
+            if let Some(notify) = &self.notify {
+                notify();
+            }
+        }
+    }
+}
+
 pub struct EngineCore {
     pub(crate) engine_id: AtomicU64,
     pub(crate) shards: papaya::HashMap<u64, Arc<Shard>>,
@@ -523,8 +542,7 @@ pub struct EngineCore {
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
-    // Retain IDs only, without pinning removed shards or their memtables.
-    pub(crate) retired_files: Mutex<VecDeque<(Instant, Box<[u64]>)>>,
+    pub(crate) retired_files: Mutex<RetiredShards>,
     pub(crate) shutting_down: AtomicBool,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
@@ -884,41 +902,48 @@ impl EngineCore {
         Some(shard_ids)
     }
 
-    // Removal and registration share a lock with GC's retired-file collection.
-    // Keep the timestamp ordered with insertion, including concurrent removals.
+    // Publish removal and its snapshot atomically relative to the GC drain.
     fn retire_shard(&self, shard_id: u64) -> Option<Arc<Shard>> {
         let mut retired = self.retired_files.lock().unwrap();
         let shard = self.shards.pin().remove(&shard_id).cloned()?;
         fail_point!("after_remove_shard_before_retire_files");
-        let ids: Box<[u64]> = shard
-            .get_data()
-            .get_all_files_with_type()
-            .into_iter()
-            .map(|(_, id)| id)
-            .collect();
-        if !ids.is_empty() {
-            retired.push_back((Instant::now_coarse(), ids));
+        let was_empty = retired.shards.is_empty();
+        // ShardData is an Arc clone; file enumeration and object destruction
+        // happen on the GC worker after it releases this lock.
+        retired
+            .shards
+            .push_back((Instant::now_coarse(), shard.get_data()));
+        if was_empty {
+            retired.notify();
         }
         Some(shard)
     }
 
-    /// Returns retired file IDs still within the reader grace period.
-    /// GC must collect live files BEFORE calling this: concurrent removal is
-    /// covered by either inventory. Repeated retirements retain protection
-    /// until the latest one expires. Restart discards this state along with
-    /// old readers.
-    pub fn retired_file_ids(&self, grace: Duration) -> Vec<u64> {
+    /// Installs the single GC worker's nonblocking notification callback.
+    /// Called under the retirement mutex; the callback must not call the
+    /// engine. Also wakes the worker for snapshots retired before worker
+    /// startup.
+    pub fn set_retired_file_notifier(&self, notify: impl Fn() + Send + Sync + 'static) {
         let mut retired = self.retired_files.lock().unwrap();
-        while retired
-            .front()
-            .is_some_and(|(at, _)| at.saturating_elapsed() >= grace)
-        {
-            retired.pop_front();
-        }
-        retired
-            .iter()
-            .flat_map(|(_, ids)| ids.iter().copied())
-            .collect()
+        retired.notify = Some(Box::new(notify));
+        retired.notify();
+    }
+
+    /// Takes the pending snapshots, enumerating IDs lazily outside the mutex.
+    /// The single GC worker must retain the returned IDs for the grace period.
+    /// Full GC must collect live files before calling this to cover concurrent
+    /// removal. Each snapshot is released as its IDs are enumerated.
+    pub fn take_retired_file_ids(&self) -> impl Iterator<Item = (Instant, Box<[u64]>)> {
+        let shards = std::mem::take(&mut self.retired_files.lock().unwrap().shards);
+        shards.into_iter().map(|(at, data)| {
+            fail_point!("before_enumerate_retired_shard");
+            let ids = data
+                .get_all_files_with_type()
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect();
+            (at, ids)
+        })
     }
 
     pub fn insert_shard(&self, shard: Arc<Shard>) -> Option<Arc<Shard>> {
@@ -2031,23 +2056,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_retired_file_ids_keep_latest_retirement_and_expire() {
+    fn test_retired_file_ids_capture_snapshot_and_release_after_enumeration() {
         let (engine, _) = crate::test_engine::new_test_engine();
         crate::test_engine::install_lock_cf_test_table(&engine, 9001, &[(1, b"value".to_vec())]);
         let shard = engine.get_shard(1).unwrap();
-        let grace = Duration::from_secs(1800);
+        let old_data = Arc::downgrade(&shard.get_data().core);
+        let old_memtable = Arc::downgrade(&shard.get_data().get_writable_mem_table().core);
         assert!(engine.remove_shard(1));
-        // Make the first retirement old without sleeping or changing file mtimes.
-        engine.retired_files.lock().unwrap().front_mut().unwrap().0 -= grace;
         engine.insert_shard(shard);
-        assert!(engine.remove_shard(1));
-        assert_eq!(engine.retired_file_ids(grace), vec![9001]);
-        assert_eq!(engine.retired_files.lock().unwrap().len(), 1);
-        assert!(!engine.remove_shard(1));
-        assert_eq!(engine.retired_file_ids(grace), vec![9001]);
-        // A shorter grace expires the remaining batch and releases its ID vector.
-        assert!(engine.retired_file_ids(Duration::ZERO).is_empty());
-        assert!(engine.retired_files.lock().unwrap().is_empty());
+        crate::test_engine::install_lock_cf_test_table(&engine, 9002, &[(1, b"new".to_vec())]);
+        let shard = engine.get_shard(1).unwrap();
+        let mut builder = crate::shard::ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![CfTable::new()]);
+        shard.set_data(builder.build());
+        assert!(old_data.upgrade().is_some());
+        assert!(old_memtable.upgrade().is_some());
+        let mut retired = engine.take_retired_file_ids();
+        // Draining moves the snapshot out of the shared lock without releasing it.
+        assert!(old_data.upgrade().is_some());
+        let (_, ids) = retired.next().unwrap();
+        assert_eq!(&*ids, &[9001]);
+        assert!(old_data.upgrade().is_none());
+        assert!(old_memtable.upgrade().is_none());
+        assert!(retired.next().is_none());
+        assert!(engine.take_retired_file_ids().next().is_none());
     }
 
     #[test]

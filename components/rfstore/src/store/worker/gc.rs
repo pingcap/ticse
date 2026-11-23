@@ -2,6 +2,7 @@
 // Modifications Copyright 2023 PingCAP, Inc.
 
 use std::{
+    collections::VecDeque,
     ffi::OsStr,
     fmt::{Display, Formatter, Write},
     fs,
@@ -24,16 +25,22 @@ use kvproto::import_sstpb::SwitchMode;
 use sst_importer::SstImporter;
 use tikv_util::{
     config::{ReadableDuration, Tracker},
-    error, info, warn,
-    worker::{Runnable, RunnableWithTimer},
+    error, info,
+    time::Instant,
+    warn,
+    worker::{LazyWorker, Runnable, RunnableWithTimer},
 };
 
 use crate::store::{Config, worker::metrics::*};
-pub struct GcTask {}
+#[derive(Debug)]
+pub enum GcTask {
+    Gc,
+    CollectRetiredFiles,
+}
 
 impl Display for GcTask {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "GcTask")
+        write!(f, "{self:?}")
     }
 }
 
@@ -105,12 +112,17 @@ pub struct GcRunner {
     importer: Option<Arc<SstImporter>>,
     timeout: Duration,
     cfg_tracker: Option<Tracker<Config>>,
+    retired_files: VecDeque<(Instant, Box<[u64]>)>,
 }
 
 impl Runnable for GcRunner {
     type Task = GcTask;
 
-    fn run(&mut self, _: GcTask) {
+    fn run(&mut self, task: GcTask) {
+        if matches!(task, GcTask::CollectRetiredFiles) {
+            self.collect_retired_files();
+            return;
+        }
         if let Some(cfg_tracker) = self.cfg_tracker.as_mut() {
             if let Some(c) = cfg_tracker.any_new() {
                 self.timeout = c.local_file_gc_timeout.0;
@@ -137,7 +149,7 @@ impl Runnable for GcRunner {
 
 impl RunnableWithTimer for GcRunner {
     fn on_timeout(&mut self) {
-        self.run(GcTask {});
+        self.run(GcTask::Gc);
     }
 
     fn get_interval(&self) -> Duration {
@@ -185,7 +197,27 @@ impl GcRunner {
             importer,
             timeout,
             cfg_tracker,
+            retired_files: VecDeque::new(),
         }
+    }
+
+    /// Wakes the existing serial worker to release retired snapshots promptly.
+    pub fn attach_worker(&self, worker: &LazyWorker<GcTask>) {
+        let scheduler = worker.scheduler();
+        self.kv.set_retired_file_notifier(move || {
+            if let Err(err) = scheduler.schedule_force(GcTask::CollectRetiredFiles) {
+                warn!("failed to schedule retired file collection"; "err" => ?err);
+            }
+        });
+    }
+
+    fn collect_retired_files(&mut self) {
+        self.retired_files.extend(
+            self.kv
+                .take_retired_file_ids()
+                .filter(|(_, ids)| !ids.is_empty()),
+        );
+        fail_point!("after_collect_retired_file_ids");
     }
 
     fn gc_kv_files(&mut self) -> kvengine::Result<()> {
@@ -198,9 +230,21 @@ impl GcRunner {
         // Collect live references before retirement records to cover concurrent
         // removal.
         fail_point!("before_gc_collect_retired_files");
-        collect_file_ids
-            .skip_gc_file_ids
-            .extend(self.kv.retired_file_ids(self.timeout));
+        self.collect_retired_files();
+        // Expire and copy IDs on this worker, outside the retirement mutex.
+        // Preserve batch order so shared IDs survive until their latest retirement.
+        while self
+            .retired_files
+            .front()
+            .is_some_and(|(at, _)| at.saturating_elapsed() >= self.timeout)
+        {
+            self.retired_files.pop_front();
+        }
+        collect_file_ids.skip_gc_file_ids.extend(
+            self.retired_files
+                .iter()
+                .flat_map(|(_, ids)| ids.iter().copied()),
+        );
         LOCAL_ALIVE_FILES
             .with_label_values(&[LocalFileType::Sst.label()])
             .set(collect_file_ids.sst_file_ids.len() as i64);
@@ -778,6 +822,35 @@ mod tests {
     use std::{io, time::Duration};
 
     use super::*;
+
+    #[test]
+    fn test_retired_file_gc_uses_latest_retirement_and_expires() {
+        let (engine, _) = kvengine::test_engine::new_test_engine();
+        kvengine::test_engine::install_lock_cf_test_table(&engine, 9001, &[(1, b"value".to_vec())]);
+        let shard = engine.get_shard(1).unwrap();
+        let path = kvengine::table::get_local_dir(&engine.opts.local_dirs, 9001)
+            .join(kvengine::new_sst_filename(9001));
+        fs::write(&path, b"file").unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap();
+        let grace = Duration::from_secs(1800);
+        let mut gc = GcRunner::new(engine.engine.clone(), None, grace);
+        engine.remove_shard(1);
+        gc.run(GcTask::CollectRetiredFiles);
+        gc.retired_files.front_mut().unwrap().0 -= grace;
+        engine.insert_shard(shard);
+        engine.remove_shard(1);
+        gc.run(GcTask::Gc);
+        assert!(path.exists());
+        assert_eq!(gc.retired_files.len(), 1);
+        // Expire the surviving retirement, with no sleep or mtime modification.
+        gc.retired_files.front_mut().unwrap().0 -= grace;
+        gc.run(GcTask::Gc);
+        assert!(!path.exists());
+        assert!(gc.retired_files.is_empty());
+    }
 
     #[test]
     fn ia_gc_config_uses_local_file_gc_timeout_for_meta_lifetime() {

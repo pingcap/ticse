@@ -1845,18 +1845,21 @@ Why:
 - Per-dir progress avoids letting writes on one mounted disk mask a hang on a
   different kvengine-mounted disk.
 
-Shard removal records its current immutable file IDs and a monotonic retirement
-time under the same mutex as registry removal. Local GC collects live references
-before reading retirement records, then includes unexpired IDs in its existing
-skip set for normal files, transaction chunks and IA cleanup. Repeated retirements
-protect shared IDs until the latest retirement expires. Only IDs are retained;
-no shards, file I/O, notifications or retry timers are involved. Enumeration and
-ID copying run under the retirement mutex. Expired batches are released by GC;
-retained memory follows retirement volume and GC progress, not total live files.
-Readers must finish within `local_file_gc_timeout` after retirement. Restart
-discards the records along with old readers. Temporary writers and independent
-IA segment-cache eviction require separate protection. See
-[`retired_file_ids`](src/engine.rs).
+Shard removal captures an Arc-backed `ShardData` snapshot and retirement time
+under the same mutex as registry removal. A linked queue avoids reallocating a
+backlog on the Raft worker. Empty-to-nonempty notification wakes the existing GC
+worker. It takes the queue with `mem::take`, then enumerates files and drops each
+snapshot outside the mutex. This may temporarily pin memtables while GC is busy.
+The worker retains only boxed ID batches after enumeration; expiry and skip-set
+construction also happen outside the mutex. Full GC collects live references
+before draining retirements, protecting concurrent removals through either path.
+Repeated IDs stay protected until their latest retirement expires. Full GC cadence
+is unchanged; notifications enumerate and release snapshots, with no mtime updates
+or retries.
+Readers must finish within `local_file_gc_timeout` after retirement. A blocked
+worker can accumulate snapshots and IDs; there is no hard backlog memory cap.
+Temporary writers and independent IA eviction need separate protection. See
+[`take_retired_file_ids`](src/engine.rs).
 
 ### 24.3 File Caches
 
