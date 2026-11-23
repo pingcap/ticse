@@ -28,7 +28,6 @@ use security::SecurityConfig;
 use tempdir::TempDir;
 use tikv_util::{box_err, box_try, config::ReadableSize, info, warn};
 use tokio::runtime::RuntimeFlavor;
-use txn_types::TimeStamp;
 use uuid::Uuid;
 
 use self::offline_pd::OfflinePd;
@@ -39,11 +38,10 @@ use crate::{
     common::{PACKED_META_NAME_FORMAT, create_pd_client},
     error::Error,
     limiter::{ByteLimiter, TABLE_SIZE_MULTIPLIER},
-    lock::LockResolver,
     restore::RestoreConfig,
     restore_keyspace::{
-        self, BackupCluster, BackupClusterOptions, ReportRestoreStepTrait, RestoredKeyspace,
-        load_norm_backup_meta,
+        self, BackupCluster, BackupClusterOptions, OnlinePackSnapshotShard, ReportRestoreStepTrait,
+        RestoreDeadline, RestoredKeyspace, load_norm_backup_meta,
     },
 };
 
@@ -145,6 +143,7 @@ pub struct PackedBackupMeta {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum PackBackupStep {
+    CaptureOnlineSnapshot,
     CreateAdHocKvEngine,
     ResolveLock,
     FlushShard,
@@ -158,6 +157,76 @@ pub trait ReportPackBackupStepTrait: Send + Sync + 'static {
 }
 
 impl ReportPackBackupStepTrait for NoopReporter {}
+
+/// Builds one packed manifest from captured leader state. The caller must
+/// protect source files until manifest publication. All files
+/// use the live cluster namespace and IDs allocated by its online PD. This
+/// function does not publish metadata.
+pub(crate) fn materialize_online_pack(
+    snapshots: Vec<OnlinePackSnapshotShard>,
+    keyspace: &kvproto::keyspacepb::KeyspaceMeta,
+    backup_ts: u64,
+    config: &RestoreConfig,
+    pd_client: Arc<dyn PdClient>,
+    dfs: Arc<dyn Dfs>,
+    work_path: PathBuf,
+    master_key: Option<MasterKey>,
+    runtime: &tokio::runtime::Runtime,
+    reporter: &dyn ReportPackBackupStepTrait,
+    deadline: RestoreDeadline,
+) -> Result<PackedBackup> {
+    reporter.report_step(PackBackupStep::CreateAdHocKvEngine);
+    let cluster_id = pd_client.get_cluster_id()?;
+    let mut cluster = BackupCluster::of_online_pack_snapshots(
+        keyspace.get_id(),
+        snapshots,
+        work_path,
+        pd_client,
+        None,
+        dfs.clone(),
+        config.clone(),
+        keyspace.get_id(),
+        backup_ts,
+        master_key,
+        deadline,
+    )?;
+    let resolved_ts = runtime.block_on(cluster.prepare_pack(
+        Some(deadline),
+        config.timeout_wait_flush.0,
+        reporter,
+    ))?;
+    let mut packed = PackedBackup::new();
+    packed.set_cluster_id(cluster_id);
+    packed.set_backup_ts(backup_ts);
+    // Online exports promise one point in time, not historical PiTR coverage.
+    packed.set_safe_ts(backup_ts);
+    packed.set_resolved_ts(resolved_ts.into_inner());
+    packed.set_keyspace_id(keyspace.get_id());
+    packed.set_keyspace_name(keyspace.name.clone());
+    packed.set_keyspace_meta(box_try!(keyspace.write_to_bytes()));
+    packed.set_engine_size(cluster.get_kvengine().size());
+    packed.set_keyspace_size(packed.engine_size);
+    packed.set_content_bucket(dfs.get_storage_name());
+    for shard in cluster.shards.values() {
+        packed.mut_shards().push(shard.meta.to_change_set());
+    }
+    let mut seen = HashSet::new();
+    packed.set_content_file_refs(
+        cluster
+            .get_all_shard_files(None, None)
+            .into_iter()
+            .filter(|file| seen.insert((file.ftype, file.id)))
+            .map(|file| FileRef {
+                file_type: file.ftype as u32,
+                file_id: file.id,
+                file_abs_path: dfs.file_key(file.id, file.ftype),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    );
+    Ok(packed)
+}
 
 pub fn pack_backup_with_cfg(
     reporter: Arc<dyn ReportPackBackupStepTrait>,
@@ -349,20 +418,10 @@ impl PackContext {
     }
 
     async fn create_pack(&mut self) -> Result<PackedBackup> {
-        self.reporter.report_step(PackBackupStep::ResolveLock);
-        let lock_resolver = LockResolver::new(
-            self.cluster.tag(),
-            self.cluster.get_kvengine(),
-            self.cluster_backup.backup_ts,
-            1024,
-            self.cluster.get_shard_meta_getter(),
-        );
-        let resolved_locks = lock_resolver.resolve_locks().await?;
-        self.cluster
-            .add_shards_need_flush(&resolved_locks.resolved_shards);
-
-        self.reporter.report_step(PackBackupStep::FlushShard);
-        self.cluster.flush_shards(Duration::MAX)?;
+        let resolved_ts = self
+            .cluster
+            .prepare_pack(None, Duration::MAX, self.reporter.as_ref())
+            .await?;
 
         self.reporter.report_step(PackBackupStep::CreateMeta);
         let vers = self.cluster.get_kvengine().get_all_shard_id_vers();
@@ -387,12 +446,7 @@ impl PackContext {
         // Note: we need to get the actual size from the backup meta after they were
         // added. This size is probably not accurate.
         packed.set_engine_size(self.cluster.get_kvengine().size());
-        packed.set_resolved_ts(
-            resolved_locks
-                .resolved_ts
-                .map(TimeStamp::into_inner)
-                .unwrap_or(self.cluster_backup.backup_ts),
-        );
+        packed.set_resolved_ts(resolved_ts.into_inner());
         for ver in vers {
             let shard = self.cluster.get_shard(ver.id).unwrap();
             packed.mut_shards().push(shard.meta.to_change_set());
@@ -470,6 +524,19 @@ pub struct MigratePackEnv {
 impl MigratePackEnv {
     pub fn get_packed_backup(&self) -> &PackedBackup {
         &self.packed
+    }
+
+    /// Checks direct-restore eligibility once and moves the manifest into a
+    /// validated input. Ineligible backups retain their migration environment.
+    pub fn prepare_restore(self, cluster_id: u64) -> PackedRestoreSource {
+        if can_restore_without_unpack(&self.packed, cluster_id, self.dfs.as_ref()) {
+            PackedRestoreSource::Direct(DirectRestoreBackup {
+                packed: self.packed,
+                dfs: self.dfs,
+            })
+        } else {
+            PackedRestoreSource::Unpack(self)
+        }
     }
 
     pub fn bucket(&self) -> String {
@@ -585,6 +652,142 @@ impl MigratePackEnv {
     }
 }
 
+/// Returns whether the manifest can reuse every file directly in this physical
+/// cluster. Copied backups and offline overlays must go through unpacking.
+pub fn can_restore_without_unpack(packed: &PackedBackup, cluster_id: u64, dfs: &dyn Dfs) -> bool {
+    fail::fail_point!("packed_backup_direct_restore_check");
+    if !dfs.copy_source_is_local()
+        || packed.get_shards().is_empty()
+        || packed.cluster_id != cluster_id
+        || packed.content_bucket != dfs.get_storage_name()
+    {
+        return false;
+    }
+    // Deduplicate shared files without constructing per-shard metadata or
+    // sorting txn chunks. Each declared file removes its required reference.
+    let mut required = HashSet::with_capacity(packed.get_content_file_refs().len());
+    for cs in packed.get_shards() {
+        if cs.has_parent()
+            || !cs.has_snapshot()
+            || UnpackRun::verify_changeset_recoverable(cs).is_err()
+            || !collect_snapshot_file_refs(cs.get_snapshot(), &mut required)
+        {
+            return false;
+        }
+    }
+    for file in packed.get_content_file_refs() {
+        let Some(ftype) = u8::try_from(file.file_type)
+            .ok()
+            .and_then(FileType::from_u8)
+        else {
+            return false;
+        };
+        if file.file_abs_path != dfs.file_key(file.file_id, ftype) {
+            return false;
+        }
+        required.remove(&(ftype, file.file_id));
+    }
+    required.is_empty()
+}
+
+// Keep file-type coverage aligned with BackupCluster::get_shard_files while
+// borrowing snapshot metadata and avoiding per-shard file lists.
+fn collect_snapshot_file_refs(
+    snapshot: &kvenginepb::Snapshot,
+    required: &mut HashSet<(FileType, u64)>,
+) -> bool {
+    required.extend(
+        snapshot
+            .get_l0_creates()
+            .iter()
+            .map(|file| (FileType::Sst, file.id))
+            .chain(
+                snapshot
+                    .get_table_creates()
+                    .iter()
+                    .map(|file| (FileType::Sst, file.id)),
+            ),
+    );
+    required.extend(
+        snapshot
+            .get_blob_creates()
+            .iter()
+            .map(|file| (FileType::Blob, file.id)),
+    );
+    required.extend(
+        snapshot
+            .get_columnar_creates()
+            .iter()
+            .map(|file| (FileType::Columnar, file.id)),
+    );
+    required.extend(snapshot.get_vector_indexes().iter().flat_map(|index| {
+        index
+            .get_files()
+            .iter()
+            .map(|file| (FileType::VectorIndex, file.id))
+    }));
+    required.extend(
+        snapshot
+            .get_fts_l0_files()
+            .iter()
+            .chain(snapshot.get_fts_l1_files())
+            .map(|file| (FileType::FtsPackedFile, file.id)),
+    );
+    required.extend(
+        snapshot
+            .get_fts_l2_files()
+            .iter()
+            .map(|file| (FileType::FtsDedicatedFile, file.id)),
+    );
+    let schema_id = snapshot.get_schema_meta().get_file_id();
+    if schema_id > 0 {
+        required.insert((FileType::Schema, schema_id));
+    }
+
+    let properties = snapshot.get_properties();
+    if properties.get_keys().len() != properties.get_values().len() {
+        return false;
+    }
+    // Properties::apply_pb keeps the last value of a repeated key. Borrow that
+    // value directly instead of copying all shard properties into a map.
+    if let Some(index) = properties
+        .get_keys()
+        .iter()
+        .rposition(|key| key == TXN_FILE_REF)
+    {
+        let mut txn_refs = kvenginepb::TxnFileRefs::new();
+        if txn_refs
+            .merge_from_bytes(&properties.get_values()[index])
+            .is_err()
+        {
+            return false;
+        }
+        required.extend(txn_refs.get_txn_file_refs().iter().flat_map(|txn| {
+            txn.get_chunk_ids()
+                .iter()
+                .map(|&id| (FileType::TxnChunk, id))
+        }));
+    }
+    true
+}
+
+/// Selects direct restoration or unpacking while retaining ownership of all
+/// manifest metadata. Only `MigratePackEnv::prepare_restore` creates direct
+/// inputs.
+pub enum PackedRestoreSource {
+    /// A manifest validated for direct reuse in the destination cluster.
+    Direct(DirectRestoreBackup),
+    /// The unchanged migration input, still requiring unpacking.
+    Unpack(MigratePackEnv),
+}
+
+/// An immutable manifest validated for direct restoration in one DFS instance.
+/// Private fields prevent mutation after the eligibility check.
+pub struct DirectRestoreBackup {
+    packed: PackedBackup,
+    dfs: Arc<dyn Dfs>,
+}
+
 pub struct RestorePackEnv<'a> {
     pub dfs: Arc<dyn Dfs>,
     pub pd_client: Arc<dyn PdClient>,
@@ -600,11 +803,44 @@ pub struct RestorePackEnv<'a> {
 
 impl RestorePackEnv<'_> {
     pub fn execute(&mut self, packed: PackedBackup) -> Result<RestoredKeyspace> {
-        if !packed.unpacked {
+        if !packed.unpacked
+            && !can_restore_without_unpack(
+                &packed,
+                self.pd_client.get_cluster_id()?,
+                self.dfs.as_ref(),
+            )
+        {
             return Err(Error::Incompatible(
                 "the specified packed backup isn't ready, please `unpack` it first before restore"
                     .to_owned(),
             ));
+        }
+        self.execute_ready(packed)
+    }
+
+    /// Restores an already-validated manifest without rescanning file
+    /// references. The physical cluster and exact DFS instance must match
+    /// its validation.
+    pub fn execute_direct(&mut self, backup: DirectRestoreBackup) -> Result<RestoredKeyspace> {
+        if backup.packed.cluster_id != self.pd_client.get_cluster_id()?
+            || !Arc::ptr_eq(&backup.dfs, &self.dfs)
+        {
+            return Err(Error::Incompatible(
+                "direct restore input belongs to a different physical cluster or DFS instance"
+                    .to_owned(),
+            ));
+        }
+        self.execute_ready(backup.packed)
+    }
+
+    fn execute_ready(&mut self, packed: PackedBackup) -> Result<RestoredKeyspace> {
+        let truncate_ts = self.truncate_ts.unwrap_or(packed.backup_ts);
+        restore_keyspace::check_packed_backup_meta_ts(&packed, truncate_ts)?;
+        if packed.keyspace_id != self.target_keyspace
+            && (api_version::ApiV2::is_default_keyspace(packed.keyspace_id)
+                || api_version::ApiV2::is_default_keyspace(self.target_keyspace))
+        {
+            return Err(Error::RestoreWithDefaultKeyspace);
         }
         info!("Restore Started.");
         let mut cluster = BackupCluster::of_packed(
@@ -615,7 +851,7 @@ impl RestorePackEnv<'_> {
             self.dfs.clone(),
             self.restore_config.clone(),
             self.target_keyspace,
-            self.truncate_ts.unwrap_or(packed.backup_ts),
+            truncate_ts,
             self.master_key.clone(),
         )?;
 
@@ -1210,7 +1446,437 @@ pub mod offline_pd {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+
     use super::*;
+
+    struct AccountDfs {
+        source_account: &'static str,
+        objects: Mutex<HashMap<(&'static str, String), Bytes>>,
+        runtime: tokio::runtime::Runtime,
+    }
+
+    #[async_trait]
+    impl Dfs for AccountDfs {
+        async fn exists(
+            &self,
+            id: u64,
+            opts: kvengine::dfs::Options,
+        ) -> kvengine::dfs::Result<bool> {
+            Ok(self
+                .objects
+                .lock()
+                .unwrap()
+                .contains_key(&("origin", self.file_key(id, opts.file_type))))
+        }
+
+        async fn size(&self, id: u64, opts: kvengine::dfs::Options) -> kvengine::dfs::Result<u64> {
+            Ok(self.read_file(id, opts).await?.len() as u64)
+        }
+
+        async fn read_file(
+            &self,
+            id: u64,
+            opts: kvengine::dfs::Options,
+        ) -> kvengine::dfs::Result<Bytes> {
+            let key = self.file_key(id, opts.file_type);
+            self.get_object(key.clone(), key, Default::default()).await
+        }
+
+        async fn create(
+            &self,
+            id: u64,
+            data: Bytes,
+            opts: kvengine::dfs::Options,
+        ) -> kvengine::dfs::Result<()> {
+            self.put_object(self.file_key(id, opts.file_type), data, String::new())
+                .await
+        }
+
+        async fn remove(&self, id: u64, _: Option<u64>, opts: kvengine::dfs::Options) {
+            self.permanently_remove(id, opts).await.unwrap();
+        }
+
+        async fn permanently_remove(
+            &self,
+            id: u64,
+            opts: kvengine::dfs::Options,
+        ) -> kvengine::dfs::Result<()> {
+            self.delete_object(self.file_key(id, opts.file_type), String::new())
+                .await
+        }
+
+        fn get_runtime(&self) -> &tokio::runtime::Runtime {
+            &self.runtime
+        }
+
+        fn get_prefix(&self) -> String {
+            "cse".into()
+        }
+
+        fn get_storage_name(&self) -> String {
+            "shared-container".into()
+        }
+
+        fn copy_source_is_local(&self) -> bool {
+            self.source_account == "origin"
+        }
+
+        async fn get_object(
+            &self,
+            key: String,
+            _: String,
+            _: engine_traits::GetObjectOptions,
+        ) -> kvengine::dfs::Result<Bytes> {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(&("origin", key.clone()))
+                .cloned()
+                .ok_or(kvengine::dfs::Error::NoSuchKey(key))
+        }
+
+        async fn put_object(
+            &self,
+            key: String,
+            data: Bytes,
+            _: String,
+        ) -> kvengine::dfs::Result<()> {
+            self.objects.lock().unwrap().insert(("origin", key), data);
+            Ok(())
+        }
+
+        async fn delete_object(&self, key: String, _: String) -> kvengine::dfs::Result<()> {
+            self.objects.lock().unwrap().remove(&("origin", key));
+            Ok(())
+        }
+
+        async fn raw_copy_object(
+            &self,
+            source: &str,
+            target: &str,
+            _: Option<&kvengine::dfs::Tagging>,
+            _: Option<&str>,
+        ) -> kvengine::dfs::Result<()> {
+            let source = source.strip_prefix("shared-container/").unwrap();
+            let mut objects = self.objects.lock().unwrap();
+            let data = objects
+                .get(&(self.source_account, source.to_owned()))
+                .cloned()
+                .ok_or_else(|| kvengine::dfs::Error::NoSuchKey(source.to_owned()))?;
+            objects.insert(("origin", target.to_owned()), data);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_direct_restore_same_container_requires_same_account() {
+        for source_account in ["origin", "mirror"] {
+            let dfs = Arc::new(AccountDfs {
+                source_account,
+                objects: Mutex::new(HashMap::new()),
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            });
+            let data = Bytes::from_static(b"mirrored SST contents");
+            let key = dfs.file_key(123, FileType::Sst);
+            let mut packed = PackedBackup::new();
+            packed.set_cluster_id(42);
+            packed.set_content_bucket(dfs.get_storage_name());
+            let mut cs = ChangeSet::new();
+            cs.set_shard_id(1);
+            cs.mut_snapshot()
+                .mut_l0_creates()
+                .push(kvenginepb::L0Create {
+                    id: 123,
+                    ..Default::default()
+                });
+            packed.mut_shards().push(cs);
+            packed.mut_content_file_refs().push(FileRef {
+                file_id: 123,
+                file_type: FileType::Sst as u32,
+                file_abs_path: key.clone(),
+                ..Default::default()
+            });
+            // Both accounts have identical container names, object keys and
+            // manifests. Only the mirror still has its SST after origin GC.
+            for account in ["origin", "mirror"] {
+                let mut objects = dfs.objects.lock().unwrap();
+                objects.insert(
+                    (account, "backup.meta".into()),
+                    packed.write_to_bytes().unwrap().into(),
+                );
+                objects.insert((account, key.clone()), data.clone());
+            }
+            if source_account == "mirror" {
+                dfs.objects.lock().unwrap().remove(&("origin", key.clone()));
+            }
+            futures::executor::block_on(async {
+                let env = MigratePackEnv::load_exotic(dfs.clone(), "shared-container/backup.meta")
+                    .await
+                    .unwrap();
+                match env.prepare_restore(42) {
+                    PackedRestoreSource::Direct(_) => assert_eq!(source_account, "origin"),
+                    PackedRestoreSource::Unpack(env) => {
+                        assert_eq!(source_account, "mirror");
+                        dfs.get_object(key.clone(), key.clone(), Default::default())
+                            .await
+                            .expect_err("the origin SST must already have been collected");
+                        let pd = Arc::new(OfflinePd::new(42, HashMap::new()).await.unwrap());
+                        let mut run = UnpackRun::new(env, pd, Arc::new(NoopReporter));
+                        run.move_files().await.unwrap();
+                        let copied = dfs.file_key(run.id_remap[&123], FileType::Sst);
+                        assert_eq!(
+                            dfs.get_object(copied.clone(), copied, Default::default())
+                                .await
+                                .unwrap(),
+                            data
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn test_direct_restore_requires_complete_cluster_file_references() {
+        let dfs = kvengine::dfs::InMemFs::new();
+        let mut packed = PackedBackup::default();
+        packed.set_cluster_id(42);
+        packed.set_content_bucket(dfs.get_storage_name());
+        let mut cs = ChangeSet::default();
+        cs.set_shard_id(1);
+        cs.mut_snapshot()
+            .mut_l0_creates()
+            .push(kvenginepb::L0Create {
+                id: 123,
+                ..Default::default()
+            });
+        packed.mut_shards().push(cs);
+        let file = FileRef {
+            file_id: 123,
+            file_type: FileType::Sst as u32,
+            file_abs_path: dfs.file_key(123, FileType::Sst),
+            ..Default::default()
+        };
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        packed.mut_content_file_refs().push(file.clone());
+        assert!(can_restore_without_unpack(&packed, 42, &dfs));
+        assert!(!can_restore_without_unpack(&packed, 43, &dfs));
+        packed.mut_content_file_refs()[0].file_abs_path = "backup/new_tables/123.sst".into();
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        packed.mut_content_file_refs()[0] = file;
+        packed.mut_content_file_refs()[0].file_type += 256;
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        packed.mut_content_file_refs()[0].file_type = FileType::Sst as u32;
+        packed.set_content_bucket("other-bucket".into());
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+    }
+
+    #[test]
+    fn test_direct_restore_covers_all_file_types_and_shared_references() {
+        let dfs = kvengine::dfs::InMemFs::new();
+        let mut cs = ChangeSet::new();
+        cs.set_shard_id(1);
+        let snapshot = cs.mut_snapshot();
+        snapshot.mut_l0_creates().push(kvenginepb::L0Create {
+            id: 1,
+            ..Default::default()
+        });
+        snapshot.mut_table_creates().push(kvenginepb::TableCreate {
+            id: 2,
+            ..Default::default()
+        });
+        snapshot.mut_blob_creates().push(kvenginepb::BlobCreate {
+            id: 3,
+            ..Default::default()
+        });
+        snapshot
+            .mut_columnar_creates()
+            .push(kvenginepb::ColumnarCreate {
+                id: 4,
+                ..Default::default()
+            });
+        snapshot.mut_schema_meta().set_file_id(5);
+        let mut vector = kvenginepb::VectorIndex::new();
+        vector.mut_files().push(kvenginepb::VectorIndexFile {
+            id: 6,
+            ..Default::default()
+        });
+        snapshot.mut_vector_indexes().push(vector);
+        snapshot
+            .mut_fts_l0_files()
+            .push(kvenginepb::FtsPackedFileInfo {
+                id: 7,
+                ..Default::default()
+            });
+        snapshot
+            .mut_fts_l1_files()
+            .push(kvenginepb::FtsPackedFileInfo {
+                id: 8,
+                ..Default::default()
+            });
+        snapshot
+            .mut_fts_l2_files()
+            .push(kvenginepb::FtsDedFileInfo {
+                id: 9,
+                ..Default::default()
+            });
+        let mut txn_refs = kvenginepb::TxnFileRefs::new();
+        let mut txn_ref = kvenginepb::TxnFileRef::new();
+        txn_ref.set_chunk_ids(vec![11, 10, 11]);
+        txn_refs.mut_txn_file_refs().push(txn_ref);
+        snapshot
+            .mut_properties()
+            .mut_keys()
+            .push(TXN_FILE_REF.to_owned());
+        snapshot
+            .mut_properties()
+            .mut_values()
+            .push(txn_refs.write_to_bytes().unwrap());
+
+        let files = [
+            (FileType::Sst, 1),
+            (FileType::Sst, 2),
+            (FileType::Blob, 3),
+            (FileType::Columnar, 4),
+            (FileType::Schema, 5),
+            (FileType::VectorIndex, 6),
+            (FileType::FtsPackedFile, 7),
+            (FileType::FtsPackedFile, 8),
+            (FileType::FtsDedicatedFile, 9),
+            (FileType::TxnChunk, 10),
+            (FileType::TxnChunk, 11),
+        ];
+        let mut packed = PackedBackup::new();
+        packed.set_cluster_id(42);
+        packed.set_content_bucket(dfs.get_storage_name());
+        packed.mut_shards().push(cs.clone());
+        cs.set_shard_id(2);
+        packed.mut_shards().push(cs);
+        for (file_type, file_id) in files {
+            packed.mut_content_file_refs().push(FileRef {
+                file_type: file_type as u32,
+                file_id,
+                file_abs_path: dfs.file_key(file_id, file_type),
+                ..Default::default()
+            });
+        }
+        assert!(can_restore_without_unpack(&packed, 42, &dfs));
+        for (index, expected) in files.iter().enumerate() {
+            let file = packed.mut_content_file_refs().remove(index);
+            assert!(
+                !can_restore_without_unpack(&packed, 42, &dfs),
+                "missing {:?}",
+                expected
+            );
+            packed.mut_content_file_refs().insert(index, file);
+        }
+        // A canonical reference with the wrong type must not cover the same ID.
+        packed.mut_content_file_refs()[0].file_type = FileType::Blob as u32;
+        packed.mut_content_file_refs()[0].file_abs_path = dfs.file_key(1, FileType::Blob);
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+    }
+
+    #[test]
+    fn test_direct_restore_rejects_invalid_snapshots_and_txn_properties() {
+        let dfs = kvengine::dfs::InMemFs::new();
+        let mut packed = PackedBackup::new();
+        packed.set_cluster_id(42);
+        packed.set_content_bucket(dfs.get_storage_name());
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        packed.mut_shards().push(ChangeSet::new());
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        packed.mut_shards()[0].mut_snapshot();
+        assert!(can_restore_without_unpack(&packed, 42, &dfs));
+        packed.mut_shards()[0].set_parent(ChangeSet::new());
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        packed.mut_shards()[0].clear_parent();
+        packed.mut_shards()[0].mut_flush();
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        packed.mut_shards()[0].clear_flush();
+        packed.mut_shards()[0]
+            .mut_snapshot()
+            .mut_blob_id_map()
+            .insert(1, 99);
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        packed.mut_shards()[0]
+            .mut_snapshot()
+            .mut_blob_id_map()
+            .clear();
+        let properties = packed.mut_shards()[0].mut_snapshot().mut_properties();
+        properties.mut_keys().push(TXN_FILE_REF.to_owned());
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        packed.mut_shards()[0]
+            .mut_snapshot()
+            .mut_properties()
+            .mut_values()
+            .push(vec![0xff]);
+        assert!(!can_restore_without_unpack(&packed, 42, &dfs));
+        // Duplicate properties use the last value, as shard loading does.
+        let properties = packed.mut_shards()[0].mut_snapshot().mut_properties();
+        properties.mut_keys().push(TXN_FILE_REF.to_owned());
+        properties.mut_values().push(vec![]);
+        assert!(can_restore_without_unpack(&packed, 42, &dfs));
+    }
+
+    #[test]
+    fn test_validated_direct_restore_rejects_other_cluster_or_dfs() {
+        struct Reporter;
+        impl ReportRestoreStepTrait for Reporter {
+            fn report_step(&self, _: crate::restore_keyspace::RestoreStep) {}
+        }
+        let dfs: Arc<dyn Dfs> = Arc::new(kvengine::dfs::InMemFs::new());
+        for (cluster_id, same_dfs) in [(43, true), (42, false)] {
+            let mut packed = PackedBackup::new();
+            packed.set_cluster_id(42);
+            packed.set_content_bucket(dfs.get_storage_name());
+            packed.mut_shards().push(ChangeSet::new());
+            packed.mut_shards()[0].mut_snapshot();
+            let source = MigratePackEnv {
+                dfs: dfs.clone(),
+                packed,
+                exotic_path: String::new(),
+                limiter: None,
+                file_sizes: HashMap::new(),
+            };
+            let PackedRestoreSource::Direct(backup) = source.prepare_restore(42) else {
+                panic!("valid direct backup rejected");
+            };
+            let mut env = RestorePackEnv {
+                dfs: if same_dfs {
+                    dfs.clone()
+                } else {
+                    Arc::new(kvengine::dfs::InMemFs::new())
+                },
+                pd_client: Arc::new(
+                    futures::executor::block_on(OfflinePd::new(cluster_id, HashMap::new()))
+                        .unwrap(),
+                ),
+                pd_control: None,
+                target_keyspace: 1,
+                reporter: Arc::new(Reporter),
+                restore_config: RestoreConfig::default(),
+                data_dir: Path::new("unused"),
+                truncate_ts: None,
+                master_key: None,
+            };
+            let err = env.execute_direct(backup).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("different physical cluster or DFS"),
+                "{err:?}"
+            );
+            // Independent callers still cannot restore an unchecked manifest.
+            let err = env.execute(PackedBackup::new()).unwrap_err();
+            assert!(err.to_string().contains("isn't ready"), "{err:?}");
+        }
+    }
 
     #[test]
     fn test_unpack_composes_blob_mappings_across_migrations() {
