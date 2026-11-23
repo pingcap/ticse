@@ -25,6 +25,7 @@ use grpcio::{
 use grpcio_health::create_health;
 use health_controller::HealthController;
 use hyper::Error as HttpError;
+use kvproto::tikvpb::*;
 use openssl::error::ErrorStack as OpenSslError;
 use pd_client::Error as PdError;
 use protobuf::ProtobufError;
@@ -34,13 +35,9 @@ use thiserror::Error;
 use tikv::{
     coprocessor::Endpoint,
     read_pool::ReadPool,
-    rpc_worker::RpcWorkerPoolHandle,
     server::{
-        Config, Proxy,
-        config::{GrpcCompressionType, RpcWorkerRuntimeConfig},
-        load_statistics::*,
-        metrics::SERVER_INFO_GAUGE_VEC,
-        resolve::StoreAddrResolver,
+        Config, Proxy, config::GrpcCompressionType, load_statistics::*,
+        metrics::SERVER_INFO_GAUGE_VEC, resolve::StoreAddrResolver,
     },
     storage::{
         Error as StorageError, Storage, kv::Error as EngineError, lock_manager::LockManager,
@@ -164,7 +161,6 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     debug_thread_pool: Arc<Runtime>,
     scheduler_runtime: Option<ScalableTokioRuntime>,
     health_controller: HealthController,
-    rpc_worker_runtime_config: RpcWorkerRuntimeConfig,
     timer: Handle,
 }
 
@@ -208,12 +204,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             Some(cfg.value().health_feedback_interval.0)
         };
         let proxy = Proxy::new(security_mgr.clone(), &env, Arc::new(cfg.value().clone()));
-        let rpc_read_pool = read_pool.handle();
-        let rpc_worker_runtime_config = RpcWorkerRuntimeConfig::new(
-            &cfg.value().rpc_worker,
-            rpc_read_pool.get_normal_pool_size(),
-        );
-        let rpc_worker_pool = RpcWorkerPoolHandle::new(rpc_read_pool, &rpc_worker_runtime_config);
         let kv_service = KvService::new(
             store_id,
             storage,
@@ -225,8 +215,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             check_leader_scheduler,
             health_controller.clone(),
             health_feedback_interval,
-            rpc_worker_pool,
-            rpc_worker_runtime_config.clone(),
         );
 
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
@@ -265,9 +253,9 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         }
         let channel_args = channel_builder.build_args();
         let builder = {
-            let mut sb = ServerBuilder::new(Arc::clone(&env)).channel_args(channel_args);
-            sb = kv_service
-                .register_services(sb)
+            let mut sb = ServerBuilder::new(Arc::clone(&env))
+                .channel_args(channel_args)
+                .register_service(create_tikv(kv_service))
                 .register_service(create_health(health_controller.get_grpc_health_service()));
             sb = security_mgr.bind(sb, &ip, addr.port());
             Either::Left(sb)
@@ -297,7 +285,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             debug_thread_pool,
             scheduler_runtime,
             health_controller,
-            rpc_worker_runtime_config,
             timer: GLOBAL_TIMER_HANDLE.clone(),
         };
 
@@ -318,12 +305,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
     pub fn get_grpc_mem_quota(&self) -> &ResourceQuota {
         &self.grpc_mem_quota
-    }
-
-    /// Returns the shared RPC worker settings updated by online configuration
-    /// changes.
-    pub fn rpc_worker_runtime_config(&self) -> RpcWorkerRuntimeConfig {
-        self.rpc_worker_runtime_config.clone()
     }
 
     /// Register a gRPC service.

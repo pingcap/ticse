@@ -14,12 +14,11 @@ use futures::{
     compat::Future01CompatExt,
     future::{self, Future, FutureExt, TryFutureExt},
     sink::SinkExt,
-    stream::{Stream, StreamExt, TryStreamExt},
+    stream::{StreamExt, TryStreamExt},
 };
 use grpcio::{
-    ClientStreamingSink, DuplexSink, Error as GrpcError, GrpcSlice, Marshaller, MessageReader,
-    Method, MethodType, RequestStream, Result as GrpcResult, RpcContext, RpcStatus, RpcStatusCode,
-    ServerBuilder, ServerStreamingSink, ServiceBuilder, UnarySink, WriteFlags,
+    ClientStreamingSink, DuplexSink, Error as GrpcError, RequestStream, Result as GrpcResult,
+    RpcContext, RpcStatus, RpcStatusCode, ServerStreamingSink, UnarySink, WriteFlags,
 };
 use health_controller::HealthController;
 use kvproto::{
@@ -34,7 +33,6 @@ use kvproto::{
     tikvpb::*,
 };
 use log_wrappers::hex_encode;
-use prometheus::IntGauge;
 use protobuf::Message;
 use rfstore::{
     Error as RaftStoreError,
@@ -44,11 +42,7 @@ use rfstore::{
 use tikv::{
     coprocessor::Endpoint,
     forward_duplex, forward_unary,
-    rpc_worker::{CodecMethod, RpcTaskType, RpcWorkerError, RpcWorkerPoolHandle},
-    server::{
-        KEYSPACE_ID_METADATA_KEY, Proxy, config::RpcWorkerRuntimeConfig,
-        load_statistics::ThreadLoadPool, metrics::*,
-    },
+    server::{Proxy, load_statistics::ThreadLoadPool, metrics::*},
     storage::{
         SecondaryLocksStatus, Storage, TxnStatus,
         errors::{
@@ -77,52 +71,8 @@ use super::batch::{BatcherBuilder, ReqBatcher};
 use crate::server::{Error, Result as ServerResult};
 
 const GRPC_MSG_MAX_BATCH_SIZE: usize = 128;
-const GRPC_MSG_MAX_BATCH_BYTES: usize = 1024 * 1024; // 1MiB
 const GRPC_MSG_NOTIFY_SIZE: usize = 8;
 const UNIMPLEMENTED_MSG: &str = "not implemented";
-/// Keeps one active-stream gauge incremented for the lifetime of an RPC task.
-///
-/// The guard is dropped when the task completes, fails, or is cancelled, which
-/// decrements the gauge exactly once.
-struct RpcGauge {
-    gauge: IntGauge,
-}
-
-impl RpcGauge {
-    fn new_with_recv_stream(pool: RpcStreamPool) -> Self {
-        Self::new("recv", pool)
-    }
-
-    fn new_with_send_stream(pool: RpcStreamPool) -> Self {
-        Self::new("send", pool)
-    }
-
-    fn new(direction: &'static str, pool: RpcStreamPool) -> Self {
-        let gauge = GRPC_BATCH_COMMANDS_STREAM_TASKS_GAUGE_VEC
-            .with_label_values(&[direction, pool.label()]);
-        gauge.inc();
-        Self { gauge }
-    }
-}
-
-impl Drop for RpcGauge {
-    fn drop(&mut self) {
-        self.gauge.dec();
-    }
-}
-
-/// Reads the decimal keyspace ID from RPC metadata, returning `None` if absent
-/// or invalid. Keyspace ID zero is valid.
-fn extract_keyspace_id_from_metadata(metadata: &grpcio::Metadata) -> Option<u32> {
-    let (_, value) = metadata
-        .iter()
-        .find(|(key, _)| *key == KEYSPACE_ID_METADATA_KEY)?;
-    std::str::from_utf8(value).ok()?.parse().ok()
-}
-
-fn extract_keyspace_id_from_rpc(ctx: &RpcContext<'_>) -> Option<u32> {
-    extract_keyspace_id_from_metadata(ctx.request_headers())
-}
 
 macro_rules! has_data_in_prefix {
     ($snap:expr, $prefix:expr) => {{
@@ -148,10 +98,6 @@ pub struct Service<T: RaftStoreRouter, L: LockManager, F: KvFormat> {
 
     grpc_thread_load: Arc<ThreadLoadPool>,
 
-    // Read-pool-backed handle for RPC processing.
-    rpc_worker_pool: RpcWorkerPoolHandle,
-    rpc_worker_runtime_config: RpcWorkerRuntimeConfig,
-
     proxy: Proxy,
 
     // For handling `CheckLeader` request.
@@ -174,8 +120,6 @@ impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat +
             ch: self.ch.clone(),
             enable_req_batch: self.enable_req_batch,
             grpc_thread_load: self.grpc_thread_load.clone(),
-            rpc_worker_pool: self.rpc_worker_pool.clone(),
-            rpc_worker_runtime_config: self.rpc_worker_runtime_config.clone(),
             proxy: self.proxy.clone(),
             check_leader_scheduler: self.check_leader_scheduler.clone(),
             health_controller: self.health_controller.clone(),
@@ -198,8 +142,6 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         check_leader_scheduler: Option<Scheduler<CheckLeaderTask>>,
         health_controller: HealthController,
         health_feedback_interval: Option<Duration>,
-        rpc_worker_pool: RpcWorkerPoolHandle,
-        rpc_worker_runtime_config: RpcWorkerRuntimeConfig,
     ) -> Self {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -212,445 +154,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             ch,
             enable_req_batch,
             grpc_thread_load,
-            rpc_worker_pool,
-            rpc_worker_runtime_config,
             proxy,
             check_leader_scheduler,
             health_controller,
             health_feedback_interval,
             health_feedback_seq: Arc::new(AtomicU64::new(now_unix)),
         }
-    }
-
-    /// Registers TiKV RPCs with explicit protobuf encoding and decoding for
-    /// BatchCommands. The RPC path and wire format remain unchanged.
-    pub fn register_services(self, builder: ServerBuilder) -> ServerBuilder
-    where
-        Self: Clone,
-    {
-        let service = self.clone();
-        builder
-            .register_service(create_tikv(service))
-            // Must be registered after the generated service: grpcio replaces
-            // handlers with the same RPC path, so the manual-codec
-            // BatchCommands handler takes precedence.
-            .register_service(Self::create_tikv_with_manual_codec(self))
-    }
-
-    /// Creates RPC handlers that perform protobuf encoding and decoding in
-    /// TiKV tasks instead of the generated gRPC marshallers.
-    fn create_tikv_with_manual_codec(mut service: Self) -> grpcio::Service {
-        ServiceBuilder::new()
-            .add_duplex_streaming_handler(
-                &Method::<MessageReader, GrpcSlice> {
-                    ty: MethodType::Duplex,
-                    name: "/tikvpb.Tikv/BatchCommands",
-                    req_mar: Marshaller {
-                        ser: |_, _| unreachable!("server-only request marshaller"),
-                        de: Ok,
-                    },
-                    resp_mar: Marshaller {
-                        ser: |bytes, output| {
-                            // Non-inline GrpcSlice clones share the underlying
-                            // grpc_slice storage and only adjust its refcount;
-                            // they do not copy the response body. Inline slices
-                            // copy only their small inline storage. The resulting
-                            // cost is negligible compared with protobuf encoding.
-                            *output = bytes.clone();
-                            Ok(())
-                        },
-                        de: |_| unreachable!("server-only response marshaller"),
-                    },
-                },
-                move |ctx, stream, sink| {
-                    service.manual_codec_batch_commands(ctx, stream, sink);
-                },
-            )
-            .build()
-    }
-
-    /// Adapts raw BatchCommands bodies to the shared protobuf RPC handler.
-    fn manual_codec_batch_commands(
-        &mut self,
-        ctx: RpcContext<'_>,
-        stream: RequestStream<MessageReader>,
-        sink: DuplexSink<GrpcSlice>,
-    ) {
-        let config = self.rpc_worker_runtime_config.clone();
-        self.handle_batch_commands(
-            ctx,
-            stream,
-            BatchCommandsDecoder(config.clone()),
-            sink,
-            BatchCommandsEncoder(config),
-        );
-    }
-
-    /// Decodes request bodies inline or on RPC workers and preserves gRPC
-    /// errors. The returned stream owns its codec state and does not borrow
-    /// the service.
-    fn codec_batch_commands_recv_stream<Q, QC>(
-        &self,
-        keyspace_id: Option<u32>,
-        stream: RequestStream<Q>,
-        codec: QC,
-    ) -> impl Stream<Item = GrpcResult<BatchCommandsRequest>> + Send + 'static
-    where
-        Q: Send + 'static,
-        QC: CodecMethod<GrpcResult<Q>, GrpcResult<BatchCommandsRequest>> + Send + 'static,
-    {
-        self.rpc_worker_pool
-            .codec_handle()
-            .codec_stream(keyspace_id, RpcTaskType::ServerDecode, stream, codec)
-            .map(|result| {
-                result
-                    .map_err(GrpcError::from)
-                    .and_then(|(result, _)| result)
-            })
-    }
-
-    /// Encodes response bodies inline or on RPC workers and preserves write
-    /// flags and gRPC errors. The returned stream does not borrow the
-    /// service.
-    fn codec_batch_commands_send_stream<R, RC>(
-        &self,
-        keyspace_id: Option<u32>,
-        stream: impl Stream<Item = GrpcResult<(MeasuredBatchResponse, WriteFlags)>> + Send + 'static,
-        codec: RC,
-    ) -> impl Stream<Item = GrpcResult<(R, WriteFlags)>> + Send + 'static
-    where
-        R: Send + 'static,
-        RC: CodecMethod<
-                GrpcResult<(MeasuredBatchResponse, WriteFlags)>,
-                GrpcResult<(R, WriteFlags)>,
-            > + Send
-            + 'static,
-    {
-        self.rpc_worker_pool
-            .codec_handle()
-            .codec_stream(keyspace_id, RpcTaskType::ServerEncode, stream, codec)
-            .map(|result| {
-                result
-                    .map_err(GrpcError::from)
-                    .and_then(|(result, _)| result)
-            })
-    }
-
-    /// Dispatches request and response codecs through the shared RPC pool.
-    /// Local and forwarded responses use the same codec and preserve write
-    /// flags.
-    fn handle_batch_commands<Q, R, QC, RC>(
-        &mut self,
-        ctx: RpcContext<'_>,
-        stream: RequestStream<Q>,
-        request_codec: QC,
-        mut sink: DuplexSink<R>,
-        sink_codec: RC,
-    ) where
-        Q: Send + 'static,
-        R: Send + 'static,
-        QC: CodecMethod<GrpcResult<Q>, GrpcResult<BatchCommandsRequest>> + Send + 'static,
-        RC: CodecMethod<
-                GrpcResult<(MeasuredBatchResponse, WriteFlags)>,
-                GrpcResult<(R, WriteFlags)>,
-            > + Send
-            + 'static,
-    {
-        let keyspace_id = extract_keyspace_id_from_rpc(&ctx);
-        let stream = self.codec_batch_commands_recv_stream(keyspace_id, stream, request_codec);
-        let service = self.clone();
-        forward_duplex!(
-            self.proxy,
-            batch_commands,
-            ctx,
-            stream,
-            sink,
-            responses => {
-                service.codec_batch_commands_send_stream(keyspace_id, responses, sink_codec)
-            }
-        );
-        let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
-
-        let ctx = Arc::new(ctx);
-        let peer = ctx.peer();
-        let storage = self.storage.clone();
-        let copr = self.copr.clone();
-        let pool_size = storage.get_normal_pool_size();
-        let batch_builder = BatcherBuilder::new(self.enable_req_batch, pool_size);
-        let mut health_feedback_attacher = HealthFeedbackAttacher::new(
-            self.store_id,
-            self.health_controller.clone(),
-            self.health_feedback_seq.clone(),
-            self.health_feedback_interval,
-        );
-        let request_handler = stream
-            .try_for_each(move |mut req| {
-                let request_ids = req.take_request_ids();
-                let requests: Vec<_> = req.take_requests().into();
-                let queue = storage.get_readpool_queue_per_worker();
-                let mut batcher = batch_builder.build(queue, request_ids.len());
-                GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
-                for (id, req) in request_ids.into_iter().zip(requests) {
-                    handle_batch_commands_request(
-                        &mut batcher,
-                        &storage,
-                        &copr,
-                        peer.as_str(),
-                        id,
-                        req,
-                        &tx,
-                    );
-                    if let Some(batch) = batcher.as_mut() {
-                        batch.maybe_commit(&storage, &tx);
-                    }
-                }
-                if let Some(batch) = batcher {
-                    batch.commit(&storage, &tx);
-                }
-                future::ok(())
-            })
-            .inspect_err(|e| error!("batch_commands error"; "err" => %e));
-
-        let (start_recv_tx, start_recv_rx) = futures::channel::oneshot::channel::<()>();
-        let (recv_done_tx, recv_done_rx) = futures::channel::oneshot::channel();
-        let recv_task = async move {
-            if start_recv_rx.await.is_err() {
-                return;
-            }
-            let _ = recv_done_tx.send(request_handler.await);
-        };
-
-        // Submit the receive task first, but withhold the request handler so a
-        // failed send admission cannot leave requests dispatched without a
-        // response task.
-        if let Err(err) = self.spawn_rpc_stream(
-            &ctx,
-            keyspace_id,
-            RpcTaskType::StreamRecv,
-            CommandPri::Normal,
-            recv_task,
-        ) {
-            error!("spawn batch_commands recv task failed"; "err" => ?err, "keyspace_id" => ?keyspace_id);
-            return;
-        }
-
-        let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
-        let response_retriever = BatchReceiver::new(
-            rx,
-            GRPC_MSG_MAX_BATCH_SIZE,
-            |resp| MeasuredBatchResponse::new(resp, GRPC_MSG_MAX_BATCH_BYTES),
-            MeasuredBatchResponse::collect,
-        );
-
-        let response_retriever = response_retriever.map(move |mut item| {
-            handle_measures_for_batch_commands(&mut item);
-            let r = &mut item.batch_resp;
-            GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
-            r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
-            health_feedback_attacher.attach_if_needed(r);
-            GrpcResult::<(MeasuredBatchResponse, WriteFlags)>::Ok((
-                item,
-                WriteFlags::default().buffer_hint(false),
-            ))
-        });
-
-        let responses =
-            self.codec_batch_commands_send_stream(keyspace_id, response_retriever, sink_codec);
-        let send_task = async move {
-            let recv_done = async {
-                match recv_done_rx.await {
-                    Ok(result) => result.map_err(batch_commands_recv_error_status),
-                    Err(_) => Err(RpcStatus::new(RpcStatusCode::CANCELLED)),
-                }
-            }
-            .map_err(future::Either::Left);
-            // An offloaded decode can fail after request EOF while earlier
-            // requests still hold response senders. Stop sending on receive
-            // failure, and drain the same response stream on normal EOF.
-            let completion = {
-                futures::pin_mut!(responses);
-                let send_all = sink.send_all(&mut responses).map_err(future::Either::Right);
-                future::try_join(recv_done, send_all).await
-            };
-            let result = match completion {
-                Ok(((), ())) => sink.close().await,
-                Err(future::Either::Left(status)) => {
-                    let _ = sink.fail(status).await;
-                    return;
-                }
-                Err(future::Either::Right(e)) => Err(e),
-            };
-            if let Err(e) = result {
-                debug!("kv rpc failed";
-                    "request" => "batch_commands",
-                    "err" => ?e
-                );
-            }
-        };
-
-        if let Err(err) = self.spawn_rpc_stream(
-            &ctx,
-            keyspace_id,
-            RpcTaskType::StreamSend,
-            CommandPri::Normal,
-            send_task,
-        ) {
-            error!("spawn batch_commands send task failed"; "err" => ?err, "keyspace_id" => ?keyspace_id);
-            return;
-        }
-
-        // Both tasks are admitted. Let the receive task start dispatching
-        // requests now that the send task owns the sink.
-        let _ = start_recv_tx.send(());
-    }
-
-    /// Spawns an RPC task on the read pool when the stream carries a keyspace
-    /// ID and the direction switch is enabled. Streams without a keyspace ID
-    /// stay on the gRPC executor because fair accounting needs an owner.
-    fn spawn_rpc_stream<Fut>(
-        &self,
-        ctx: &RpcContext<'_>,
-        keyspace_id: Option<u32>,
-        task_type: RpcTaskType,
-        priority: CommandPri,
-        task: Fut,
-    ) -> Result<(), RpcWorkerError>
-    where
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        if let Some(keyspace_id) = keyspace_id {
-            let cfg = &self.rpc_worker_runtime_config;
-            let rpc_worker_guard = match task_type {
-                RpcTaskType::StreamRecv => {
-                    cfg.stream_recv_enabled()
-                        .then(|| RpcGauge::new_with_recv_stream(RpcStreamPool::RpcWorker))
-                },
-                RpcTaskType::StreamSend => {
-                    cfg.stream_send_enabled()
-                        .then(|| RpcGauge::new_with_send_stream(RpcStreamPool::RpcWorker))
-                },
-                _ => return Err(RpcWorkerError::Internal(
-                    "spawn_rpc_stream only supports StreamRecv and StreamSend, but got: {task_type:?}"
-                        .to_string(),
-                ))
-            };
-            if rpc_worker_guard.is_some() {
-                return self.rpc_worker_pool.spawn(
-                    keyspace_id,
-                    task_type,
-                    priority,
-                    None,
-                    async move {
-                        let _guard = rpc_worker_guard;
-                        task.await;
-                    },
-                );
-            }
-        }
-        let guard = match task_type {
-            RpcTaskType::StreamRecv => RpcGauge::new_with_recv_stream(RpcStreamPool::Cq),
-            RpcTaskType::StreamSend => RpcGauge::new_with_send_stream(RpcStreamPool::Cq),
-            _ => {
-                return Err(RpcWorkerError::Internal(format!(
-                    "spawn_rpc_stream only supports StreamRecv and StreamSend, but got: {task_type:?}"
-                )));
-            }
-        };
-        ctx.spawn(async move {
-            let _guard = guard;
-            task.await;
-        });
-        Ok(())
-    }
-}
-
-fn batch_commands_recv_error_status(error: GrpcError) -> RpcStatus {
-    match error {
-        GrpcError::RpcFailure(status) => status,
-        // Match grpcio's cancellation when decoding fails before request EOF.
-        GrpcError::Codec(_) => RpcStatus::with_message(
-            RpcStatusCode::CANCELLED,
-            "failed to decode BatchCommands request".to_owned(),
-        ),
-        _ => RpcStatus::new(RpcStatusCode::CANCELLED),
-    }
-}
-
-#[derive(Debug, Clone)]
-struct NoopCodec;
-
-impl<T> CodecMethod<T, T> for NoopCodec {
-    fn codec(item: T) -> (T, usize) {
-        (item, 0)
-    }
-
-    fn estimate_offload(&self, _: &T) -> bool {
-        false
-    }
-}
-
-// Serialization is performed by the generated gRPC response marshaller.
-impl
-    CodecMethod<
-        GrpcResult<(MeasuredBatchResponse, WriteFlags)>,
-        GrpcResult<(BatchCommandsResponse, WriteFlags)>,
-    > for NoopCodec
-{
-    fn codec(
-        item: GrpcResult<(MeasuredBatchResponse, WriteFlags)>,
-    ) -> (GrpcResult<(BatchCommandsResponse, WriteFlags)>, usize) {
-        (
-            item.map(|(response, flags)| (response.batch_resp, flags)),
-            0,
-        )
-    }
-
-    fn estimate_offload(&self, _: &GrpcResult<(MeasuredBatchResponse, WriteFlags)>) -> bool {
-        false
-    }
-}
-
-#[derive(Debug, Clone)]
-struct BatchCommandsDecoder(RpcWorkerRuntimeConfig);
-
-impl CodecMethod<GrpcResult<MessageReader>, GrpcResult<BatchCommandsRequest>>
-    for BatchCommandsDecoder
-{
-    fn codec(item: GrpcResult<MessageReader>) -> (GrpcResult<BatchCommandsRequest>, usize) {
-        let size = item.as_ref().map_or(0, |m| m.len());
-        (item.and_then(grpcio::pb_de), size)
-    }
-
-    fn estimate_offload(&self, item: &GrpcResult<MessageReader>) -> bool {
-        self.0
-            .should_offload_codec(item.as_ref().map_or(0, |m| m.len()))
-    }
-}
-
-#[derive(Debug, Clone)]
-struct BatchCommandsEncoder(RpcWorkerRuntimeConfig);
-
-impl
-    CodecMethod<
-        GrpcResult<(MeasuredBatchResponse, WriteFlags)>,
-        GrpcResult<(GrpcSlice, WriteFlags)>,
-    > for BatchCommandsEncoder
-{
-    fn codec(
-        item: GrpcResult<(MeasuredBatchResponse, WriteFlags)>,
-    ) -> (GrpcResult<(GrpcSlice, WriteFlags)>, usize) {
-        let result = item.and_then(|(response, flags)| {
-            let mut bytes = GrpcSlice::default();
-            grpcio::pb_ser(&response.batch_resp, &mut bytes)?;
-            Ok((bytes, flags))
-        });
-        let processed_bytes = result.as_ref().map_or(0, |(bytes, _)| bytes.len());
-        (result, processed_bytes)
-    }
-
-    fn estimate_offload(&self, item: &GrpcResult<(MeasuredBatchResponse, WriteFlags)>) -> bool {
-        self.0
-            .should_offload_codec(item.as_ref().map_or(0, |r| r.0.estimated_bytes))
     }
 }
 
@@ -1369,9 +878,76 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         &mut self,
         ctx: RpcContext<'_>,
         stream: RequestStream<BatchCommandsRequest>,
-        sink: DuplexSink<BatchCommandsResponse>,
+        mut sink: DuplexSink<BatchCommandsResponse>,
     ) {
-        self.handle_batch_commands(ctx, stream, NoopCodec, sink, NoopCodec);
+        forward_duplex!(self.proxy, batch_commands, ctx, stream, sink);
+        let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
+
+        let ctx = Arc::new(ctx);
+        let peer = ctx.peer();
+        let storage = self.storage.clone();
+        let copr = self.copr.clone();
+        let pool_size = storage.get_normal_pool_size();
+        let batch_builder = BatcherBuilder::new(self.enable_req_batch, pool_size);
+        let mut health_feedback_attacher = HealthFeedbackAttacher::new(
+            self.store_id,
+            self.health_controller.clone(),
+            self.health_feedback_seq.clone(),
+            self.health_feedback_interval,
+        );
+        let request_handler = stream.try_for_each(move |mut req| {
+            let request_ids = req.take_request_ids();
+            let requests: Vec<_> = req.take_requests().into();
+            let queue = storage.get_readpool_queue_per_worker();
+            let mut batcher = batch_builder.build(queue, request_ids.len());
+            GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
+            for (id, req) in request_ids.into_iter().zip(requests) {
+                handle_batch_commands_request(&mut batcher, &storage, &copr, &peer, id, req, &tx);
+                if let Some(batch) = batcher.as_mut() {
+                    batch.maybe_commit(&storage, &tx);
+                }
+            }
+            if let Some(batch) = batcher {
+                batch.commit(&storage, &tx);
+            }
+            future::ok(())
+        });
+        ctx.spawn(request_handler.unwrap_or_else(|e| error!("batch_commands error"; "err" => %e)));
+
+        let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
+        let response_retriever = BatchReceiver::new(
+            rx,
+            GRPC_MSG_MAX_BATCH_SIZE,
+            MeasuredBatchResponse::default,
+            collect_batch_resp,
+        );
+
+        let mut response_retriever = response_retriever.map(move |mut item| {
+            handle_measures_for_batch_commands(&mut item);
+            let mut r = item.batch_resp;
+            GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
+            r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
+            health_feedback_attacher.attach_if_needed(&mut r);
+            GrpcResult::<(BatchCommandsResponse, WriteFlags)>::Ok((
+                r,
+                WriteFlags::default().buffer_hint(false),
+            ))
+        });
+
+        let send_task = async move {
+            sink.send_all(&mut response_retriever).await?;
+            sink.close().await?;
+            Ok(())
+        }
+        .map_err(|e: grpcio::Error| {
+            debug!("kv rpc failed";
+                "request" => "batch_commands",
+                "err" => ?e
+            );
+        })
+        .map(|_| ());
+
+        ctx.spawn(send_task);
     }
 
     fn batch_coprocessor(
@@ -2848,6 +2424,12 @@ use tikv_util::timer::GLOBAL_TIMER_HANDLE;
 
 use crate::RaftKv;
 
+fn collect_batch_resp(v: &mut MeasuredBatchResponse, mut e: MeasuredSingleResponse) {
+    v.batch_resp.mut_request_ids().push(e.id);
+    v.batch_resp.mut_responses().push(e.resp.consume());
+    v.measures.push(e.measure);
+}
+
 struct HealthFeedbackAttacher {
     store_id: u64,
     health_controller: HealthController,
@@ -2933,209 +2515,12 @@ impl HealthFeedbackAttacher {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{Arc, mpsc},
-        thread,
-        time::Duration,
-    };
+    use std::thread;
 
     use futures::{channel::oneshot, executor::block_on};
-    use grpcio::MetadataBuilder;
-    use protobuf::Message;
-    use security::SecurityManager;
-    use tikv::server::config::{RpcWorkerConfig, RpcWorkerTasks};
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
-
-    fn message_reader(bytes: Vec<u8>) -> MessageReader {
-        MessageReader::new((&GrpcSlice::from(bytes)).into())
-    }
-
-    #[test]
-    fn test_batch_commands_recv_status_preserves_worker_cancellation() {
-        let error = RpcWorkerError::Cancelled("codec task dropped".to_owned());
-        let status = batch_commands_recv_error_status(error.into());
-        assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
-        assert_eq!(
-            status.message(),
-            "RPC worker task cancelled: codec task dropped"
-        );
-    }
-
-    fn codec_test_response(value_size: usize) -> BatchCommandsResponse {
-        let mut response = BatchCommandsResponse::default();
-        response.mut_request_ids().push(19);
-        let mut item = kvproto::tikvpb::BatchCommandsResponseResponse::default();
-        item.mut_get().set_value(vec![b'v'; value_size]);
-        response.mut_responses().push(item);
-        response.set_transport_layer_load(23);
-        response
-    }
-
-    #[test]
-    fn test_noop_codec_preserves_items_errors_and_write_flags() {
-        let mut request = BatchCommandsRequest::default();
-        request.set_request_ids(vec![7]);
-        let input: GrpcResult<_> = Ok(request.clone());
-        assert!(!NoopCodec.estimate_offload(&input));
-        let (actual, bytes) = NoopCodec::codec(input);
-        assert_eq!(actual.unwrap(), request);
-        assert_eq!(bytes, 0);
-        let input: GrpcResult<BatchCommandsRequest> = Err(GrpcError::RemoteStopped);
-        let (actual, bytes) = NoopCodec::codec(input);
-        assert!(matches!(actual, Err(GrpcError::RemoteStopped)));
-        assert_eq!(bytes, 0);
-
-        for buffer_hint in [false, true] {
-            let expected = codec_test_response(1024);
-            let input = Ok((
-                MeasuredBatchResponse::from(expected.clone()),
-                WriteFlags::default()
-                    .buffer_hint(buffer_hint)
-                    .force_no_compress(true),
-            ));
-            assert!(!<NoopCodec as CodecMethod<
-                _,
-                GrpcResult<(BatchCommandsResponse, WriteFlags)>,
-            >>::estimate_offload(&NoopCodec, &input));
-            let (actual, bytes): (GrpcResult<(BatchCommandsResponse, WriteFlags)>, _) =
-                NoopCodec::codec(input);
-            let (actual, flags) = actual.unwrap();
-            assert_eq!(actual, expected);
-            assert_eq!(flags.get_buffer_hint(), buffer_hint);
-            assert!(flags.get_force_no_compress());
-            assert_eq!(bytes, 0);
-        }
-
-        let input: GrpcResult<(MeasuredBatchResponse, WriteFlags)> = Err(GrpcError::RemoteStopped);
-        let (actual, bytes): (GrpcResult<(BatchCommandsResponse, WriteFlags)>, _) =
-            NoopCodec::codec(input);
-        assert!(matches!(actual, Err(GrpcError::RemoteStopped)));
-        assert_eq!(bytes, 0);
-    }
-
-    #[test]
-    fn test_batch_commands_decoder_preserves_protobuf_and_counts_input_bytes() {
-        let mut expected = BatchCommandsRequest::default();
-        expected.set_request_ids(vec![7]);
-        let mut command = BatchCommandsRequestRequest::default();
-        command.mut_get().set_key(vec![b'k'; 2048]);
-        command.mut_get().set_version(23);
-        expected.mut_requests().push(command);
-        let wire = expected.write_to_bytes().unwrap();
-        let size = wire.len();
-        let (actual, bytes) = BatchCommandsDecoder::codec(Ok(message_reader(wire)));
-        assert_eq!(actual.unwrap(), expected);
-        assert_eq!(bytes, size);
-        let (actual, bytes) = BatchCommandsDecoder::codec(Ok(message_reader(Vec::new())));
-        assert_eq!(actual.unwrap(), BatchCommandsRequest::default());
-        assert_eq!(bytes, 0);
-
-        // Invalid protobuf still consumes its raw body; a transport error has
-        // no body to charge and must retain its original error variant.
-        let (actual, bytes) = BatchCommandsDecoder::codec(Ok(message_reader(vec![0xff; 4])));
-        assert!(matches!(actual, Err(GrpcError::Codec(_))));
-        assert_eq!(bytes, 4);
-        let (actual, bytes) = BatchCommandsDecoder::codec(Err(GrpcError::RemoteStopped));
-        assert!(matches!(actual, Err(GrpcError::RemoteStopped)));
-        assert_eq!(bytes, 0);
-    }
-
-    #[test]
-    fn test_batch_commands_encoder_preserves_protobuf_flags_and_counts_wire_bytes() {
-        for buffer_hint in [false, true] {
-            let expected = codec_test_response(4096);
-            let expected_wire = expected.write_to_bytes().unwrap();
-            let input = Ok((
-                MeasuredBatchResponse::from(expected),
-                WriteFlags::default()
-                    .buffer_hint(buffer_hint)
-                    .force_no_compress(true),
-            ));
-            let (actual, bytes) = BatchCommandsEncoder::codec(input);
-            let (wire, flags) = actual.unwrap();
-            assert_eq!(wire.as_slice(), expected_wire);
-            assert_eq!(bytes, expected_wire.len());
-            assert_eq!(flags.get_buffer_hint(), buffer_hint);
-            assert!(flags.get_force_no_compress());
-        }
-        let (actual, bytes) = BatchCommandsEncoder::codec(Err(GrpcError::RemoteStopped));
-        assert!(matches!(actual, Err(GrpcError::RemoteStopped)));
-        assert_eq!(bytes, 0);
-    }
-
-    #[test]
-    fn test_prewrite_and_batch_get_lock_errors_trigger_encoder_offload() {
-        let encoder = BatchCommandsEncoder(RpcWorkerRuntimeConfig::new(
-            &RpcWorkerConfig {
-                tasks: RpcWorkerTasks::HEAVY_CODEC,
-                heavy_codec_threshold: tikv_util::config::ReadableSize::kb(1),
-                ..Default::default()
-            },
-            2,
-        ));
-        let mut prewrite = BatchCommandsResponseResponse::default();
-        let mut batch_get = BatchCommandsResponseResponse::default();
-        for _ in 0..2 {
-            let mut error = KeyError::default();
-            error.mut_locked().set_primary_lock(vec![0; 512]);
-            prewrite.mut_prewrite().mut_errors().push(error.clone());
-            batch_get
-                .mut_batch_get()
-                .mut_pairs()
-                .push_default()
-                .set_error(error);
-        }
-        for response in [prewrite, batch_get] {
-            let mut batch = BatchCommandsResponse::default();
-            batch.mut_request_ids().push(19);
-            batch.mut_responses().push(response);
-            let input = Ok((MeasuredBatchResponse::from(batch), WriteFlags::default()));
-            assert!(encoder.estimate_offload(&input));
-        }
-    }
-
-    #[test]
-    fn test_batch_commands_codec_estimators_follow_shared_online_config() {
-        let threshold = 1024;
-        let config = RpcWorkerRuntimeConfig::new(
-            &RpcWorkerConfig {
-                tasks: RpcWorkerTasks::HEAVY_CODEC,
-                heavy_codec_threshold: tikv_util::config::ReadableSize(threshold),
-                ..Default::default()
-            },
-            2,
-        );
-        let decoder = BatchCommandsDecoder(config.clone());
-        let encoder = BatchCommandsEncoder(config.clone());
-        let estimate = |size| {
-            let request = Ok(message_reader(vec![0; size]));
-            // Deliberately separate payload estimates from protobuf wire size:
-            // encoding admission must reuse the estimate already in the batch.
-            let mut response = MeasuredBatchResponse::from(codec_test_response(4096));
-            response.estimated_bytes = size;
-            let response = Ok((response, WriteFlags::default()));
-            (
-                decoder.estimate_offload(&request),
-                encoder.estimate_offload(&response),
-            )
-        };
-
-        assert_eq!(estimate(0), (false, false));
-        assert_eq!(estimate(1023), (false, false));
-        assert_eq!(estimate(1024), (true, true));
-        assert_eq!(estimate(1025), (true, true));
-        config.heavy_codec_threshold.store(2048, Ordering::Relaxed);
-        assert_eq!(estimate(1024), (false, false));
-        assert_eq!(estimate(2048), (true, true));
-        config.set_tasks(RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::STREAM_SEND);
-        assert_eq!(estimate(2048), (false, false));
-        config.set_tasks(RpcWorkerTasks::HEAVY_CODEC);
-        assert_eq!(estimate(2048), (true, true));
-        assert!(!decoder.estimate_offload(&Err(GrpcError::RemoteStopped)));
-        assert!(!encoder.estimate_offload(&Err(GrpcError::RemoteStopped)));
-    }
 
     #[test]
     fn test_poll_future_notify_with_slow_source() {
@@ -3290,253 +2675,5 @@ mod tests {
                 i
             );
         }
-    }
-
-    #[test]
-    fn test_extract_keyspace_id_from_metadata() {
-        let metadata = |entries: &[(&str, &str)]| {
-            let mut builder = MetadataBuilder::with_capacity(entries.len());
-            for (key, value) in entries {
-                builder.add_str(key, value).unwrap();
-            }
-            builder.build()
-        };
-
-        assert_eq!(extract_keyspace_id_from_metadata(&metadata(&[])), None);
-        assert_eq!(
-            extract_keyspace_id_from_metadata(&metadata(&[(KEYSPACE_ID_METADATA_KEY, "0")])),
-            Some(0)
-        );
-        assert_eq!(
-            extract_keyspace_id_from_metadata(&metadata(&[(KEYSPACE_ID_METADATA_KEY, "42")])),
-            Some(42)
-        );
-        assert_eq!(
-            extract_keyspace_id_from_metadata(&metadata(&[(KEYSPACE_ID_METADATA_KEY, "abc")])),
-            None
-        );
-        assert_eq!(
-            extract_keyspace_id_from_metadata(&metadata(&[(KEYSPACE_ID_METADATA_KEY, "")])),
-            None
-        );
-        let overflowing_keyspace_id = u64::from(u32::MAX).saturating_add(1).to_string();
-        assert_eq!(
-            extract_keyspace_id_from_metadata(&metadata(&[(
-                KEYSPACE_ID_METADATA_KEY,
-                &overflowing_keyspace_id,
-            )])),
-            None
-        );
-        assert_eq!(
-            extract_keyspace_id_from_metadata(&metadata(&[
-                ("unrelated", "42"),
-                (KEYSPACE_ID_METADATA_KEY, "7"),
-            ])),
-            Some(7)
-        );
-    }
-
-    #[test]
-    fn test_rpc_stream_pool_switch_matrix() {
-        for (request_enabled, response_enabled) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
-            let mut tasks = RpcWorkerTasks::empty();
-            tasks.set(RpcWorkerTasks::STREAM_RECV, request_enabled);
-            tasks.set(RpcWorkerTasks::STREAM_SEND, response_enabled);
-            let runtime_config = RpcWorkerRuntimeConfig::new(
-                &RpcWorkerConfig {
-                    tasks,
-                    ..Default::default()
-                },
-                4,
-            );
-            assert_eq!(
-                runtime_config.stream_recv_enabled(),
-                request_enabled,
-                "request_enabled={request_enabled}, response_enabled={response_enabled}"
-            );
-            assert_eq!(
-                runtime_config.stream_send_enabled(),
-                response_enabled,
-                "request_enabled={request_enabled}, response_enabled={response_enabled}"
-            );
-        }
-
-        let runtime_config = RpcWorkerRuntimeConfig::new(
-            &RpcWorkerConfig {
-                tasks: RpcWorkerTasks::ALL,
-                ..Default::default()
-            },
-            4,
-        );
-        assert!(runtime_config.stream_recv_enabled());
-        assert!(runtime_config.stream_send_enabled());
-    }
-
-    #[test]
-    fn test_rpc_gauge_tracks_task_lifetime() {
-        assert_eq!(RpcStreamPool::Cq.label(), "grpc_cq");
-        assert_eq!(RpcStreamPool::RpcWorker.label(), "rpc_worker");
-
-        let value = |direction: &str, pool: RpcStreamPool| {
-            GRPC_BATCH_COMMANDS_STREAM_TASKS_GAUGE_VEC
-                .with_label_values(&[direction, pool.label()])
-                .get()
-        };
-
-        for (task_type, direction) in [
-            (RpcTaskType::StreamRecv, "recv"),
-            (RpcTaskType::StreamSend, "send"),
-        ] {
-            for pool in [RpcStreamPool::Cq, RpcStreamPool::RpcWorker] {
-                let baseline = value(direction, pool);
-                let guard = match task_type {
-                    RpcTaskType::StreamRecv => RpcGauge::new_with_recv_stream(pool),
-                    RpcTaskType::StreamSend => RpcGauge::new_with_send_stream(pool),
-                    RpcTaskType::ServerDecode | RpcTaskType::ServerEncode => {
-                        unreachable!("codec tasks do not have a stream gauge")
-                    }
-                };
-                assert_eq!(value(direction, pool), baseline + 1);
-                drop(guard);
-                assert_eq!(value(direction, pool), baseline);
-            }
-        }
-
-        // A task dropped before it runs releases the gauge as well.
-        let baseline = value("recv", RpcStreamPool::Cq);
-        let guard = RpcGauge::new_with_recv_stream(RpcStreamPool::Cq);
-        let task = async move {
-            let _guard = guard;
-            futures::future::pending::<()>().await;
-        };
-        assert_eq!(value("recv", RpcStreamPool::Cq), baseline + 1);
-        drop(task);
-        assert_eq!(value("recv", RpcStreamPool::Cq), baseline);
-    }
-
-    #[derive(Clone)]
-    struct BatchCommandsTarget {
-        keyspace_tx: mpsc::Sender<Option<String>>,
-    }
-
-    impl Tikv for BatchCommandsTarget {
-        fn batch_commands(
-            &mut self,
-            ctx: RpcContext<'_>,
-            stream: RequestStream<BatchCommandsRequest>,
-            sink: DuplexSink<BatchCommandsResponse>,
-        ) {
-            let keyspace_id = ctx
-                .request_headers()
-                .iter()
-                .find(|(key, _)| *key == KEYSPACE_ID_METADATA_KEY)
-                .and_then(|(_, value)| std::str::from_utf8(value).ok().map(str::to_owned));
-            self.keyspace_tx.send(keyspace_id).unwrap();
-            ctx.spawn(async move {
-                futures::pin_mut!(stream);
-                futures::pin_mut!(sink);
-                while let Some(request) = stream.next().await {
-                    request.expect("failed to receive forwarded BatchCommands request");
-                }
-                sink.close()
-                    .await
-                    .expect("failed to close BatchCommands response stream");
-            });
-        }
-    }
-
-    #[derive(Clone)]
-    struct BatchCommandsForwarder {
-        proxy: Proxy,
-    }
-
-    impl Tikv for BatchCommandsForwarder {
-        fn batch_commands(
-            &mut self,
-            ctx: RpcContext<'_>,
-            stream: RequestStream<BatchCommandsRequest>,
-            mut sink: DuplexSink<BatchCommandsResponse>,
-        ) {
-            tikv::forward_duplex!(
-                self.proxy,
-                batch_commands,
-                ctx,
-                stream,
-                sink,
-                responses => { responses }
-            );
-            ctx.spawn(async move {
-                let status = RpcStatus::with_message(
-                    RpcStatusCode::UNIMPLEMENTED,
-                    "forward target is missing".to_owned(),
-                );
-                let _ = sink.fail(status).await;
-            });
-        }
-    }
-
-    fn start_batch_commands_server<S>(
-        env: &Arc<grpcio::Environment>,
-        service: S,
-    ) -> (grpcio::Server, String)
-    where
-        S: Tikv + Send + Clone + 'static,
-    {
-        let mut server = ServerBuilder::new(env.clone())
-            .register_service(create_tikv(service))
-            .bind("127.0.0.1", 0)
-            .build()
-            .unwrap();
-        server.start();
-        let port = server.bind_addrs().next().unwrap().1;
-        (server, format!("127.0.0.1:{port}"))
-    }
-
-    #[test]
-    fn test_forward_duplex_propagates_keyspace_id() {
-        let env = Arc::new(grpcio::EnvBuilder::new().build());
-        let (keyspace_tx, keyspace_rx) = mpsc::channel();
-        let (mut target_server, target_addr) =
-            start_batch_commands_server(&env, BatchCommandsTarget { keyspace_tx });
-        let proxy = Proxy::new(
-            Arc::new(SecurityManager::default()),
-            &env,
-            Arc::new(tikv::server::Config::default()),
-        );
-        let (mut proxy_server, proxy_addr) =
-            start_batch_commands_server(&env, BatchCommandsForwarder { proxy });
-
-        let channel = grpcio::ChannelBuilder::new(env.clone()).connect(&proxy_addr);
-        let client = TikvClient::new(channel);
-        let mut metadata = MetadataBuilder::with_capacity(2);
-        metadata
-            .add_str("tikv-forwarded-host", &target_addr)
-            .unwrap();
-        metadata.add_str(KEYSPACE_ID_METADATA_KEY, "42").unwrap();
-        let (mut sender, mut receiver) = client
-            .batch_commands_opt(
-                grpcio::CallOption::default()
-                    .headers(metadata.build())
-                    .timeout(Duration::from_secs(5)),
-            )
-            .unwrap();
-        block_on(sender.send((BatchCommandsRequest::default(), WriteFlags::default()))).unwrap();
-        block_on(sender.close()).unwrap();
-
-        assert_eq!(
-            keyspace_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("forwarded BatchCommands stream did not reach the target"),
-            Some("42".to_owned())
-        );
-
-        assert!(
-            block_on(receiver.next()).is_none(),
-            "expected clean response EOF"
-        );
-        proxy_server.shutdown();
-        target_server.shutdown();
     }
 }

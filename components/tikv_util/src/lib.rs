@@ -66,7 +66,6 @@ pub mod mpsc;
 pub mod quota_limiter;
 pub mod retry;
 pub mod rolling_retriever;
-pub mod semaphore;
 pub mod store;
 pub mod stream;
 pub mod sys;
@@ -91,7 +90,7 @@ pub async fn cooperative_checkpoint() {
     if yatp_pool::yield_if_fair_cpu_exhausted(&mut now).await {
         return;
     }
-    task_reschedule::reschedule_if_time_slice_exhausted_with_now(&mut now).await;
+    task_reschedule::reschedule_if_time_slice_exhausted(&mut now).await;
 }
 
 /// Returns whether the current task can reach cooperative storage safe points.

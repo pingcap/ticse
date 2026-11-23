@@ -129,17 +129,13 @@ pub struct Config {
     pub read_enabled: bool,
     /// Maximum CPU ratio for read operations.
     ///
-    /// TiKV resolves an omitted value from its RPC stream placement before
-    /// initializing resource control: 0.8 with stream-recv or stream-send on
-    /// the read pool, and 0.6 otherwise. Explicit values take precedence.
-    ///
     /// The legacy read limiter can update this ratio online while keyspace
     /// fairness is disabled, matching the pre-fairness behavior. With
     /// keyspace fairness enabled, the ratio sizes the startup global token
     /// bucket and online changes are deferred until restart. The keyspace-fair
     /// read pool has a separate online override at
     /// `readpool.unified.keyspace-fairness.max-read-cpu-ratio`.
-    pub max_read_cpu_ratio: Option<f64>,
+    pub max_read_cpu_ratio: f64,
     pub max_read_bytes_factor: f64,
     pub max_read_bytes_per_core_per_second: ReadableSize,
     /// Online maximum wait for the legacy scan limiter. Startup intentionally
@@ -178,7 +174,7 @@ impl Default for Config {
             whitelist_keyspace_ids: "[]".to_string(),
             ignore_keyspace_ids: "[]".to_string(),
             read_enabled: false,
-            max_read_cpu_ratio: None,
+            max_read_cpu_ratio: 0.6,
             max_read_bytes_factor: 1.0,
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
             max_read_wait_time: ReadableDuration::millis(MAX_WAIT_TIME.as_millis() as u64),
@@ -191,19 +187,13 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Returns the configured read CPU ratio, defaulting to 0.6. TiKV
-    /// resolves its RPC-dependent default before initializing resource control.
-    pub fn max_read_cpu_ratio(&self) -> f64 {
-        self.max_read_cpu_ratio.unwrap_or(0.6)
-    }
-
     /// Startup global CPU budget in microseconds per refill interval.
     ///
     /// This is the token-space budget the global bucket is built from. It is
     /// intentionally derived from `max_read_cpu_ratio` only: the keyspace-fair
     /// read-pool override never resizes the bucket, it scales each charge.
     pub fn global_cpu_us_per_interval(&self, refill_interval_ms: u64) -> u64 {
-        Self::global_cpu_us_per_interval_for(self.max_read_cpu_ratio(), refill_interval_ms)
+        Self::global_cpu_us_per_interval_for(self.max_read_cpu_ratio, refill_interval_ms)
     }
 
     /// Shared formula used by both startup and online paths so they cannot
@@ -264,8 +254,7 @@ impl Config {
         {
             return Err("severity-threshold-exhausted must be a float in the range (severity-threshold-critical, 1.0).".into());
         }
-        let max_read_cpu_ratio = self.max_read_cpu_ratio();
-        if max_read_cpu_ratio <= 0.0 || max_read_cpu_ratio >= 1.0 {
+        if self.max_read_cpu_ratio <= 0.0 || self.max_read_cpu_ratio >= 1.0 {
             return Err("max-read-cpu-ratio must be a float in the range (0.0, 1.0).".into());
         }
         if self.max_read_bytes_per_core_per_second.0 == 0 {
@@ -512,8 +501,8 @@ impl online_config::ConfigManager for ConfigManager {
         {
             warn!(
                 "resource-control.max-read-cpu-ratio is not applied online while keyspace fairness is enabled; restart is required";
-                "current" => self.current_config.max_read_cpu_ratio(),
-                "requested" => new_config.max_read_cpu_ratio(),
+                "current" => self.current_config.max_read_cpu_ratio,
+                "requested" => new_config.max_read_cpu_ratio,
             );
             new_config.max_read_cpu_ratio = self.current_config.max_read_cpu_ratio;
         }
@@ -537,32 +526,16 @@ mod tests {
     }
 
     #[test]
-    fn test_read_cpu_ratio_preserves_standalone_default_and_explicit_values() {
-        let mut config = Config::default();
-        assert_eq!(config.max_read_cpu_ratio(), 0.6);
-        config.validate().unwrap();
-
-        config.max_read_cpu_ratio = Some(0.8);
-        assert_eq!(config.max_read_cpu_ratio(), 0.8);
-        config.validate().unwrap();
-
-        for ratio in [0.0, -0.1, 1.0] {
-            config.max_read_cpu_ratio = Some(ratio);
-            assert!(config.validate().is_err(), "{ratio}");
-        }
-    }
-
-    #[test]
     fn test_max_read_cpu_ratio_online_config_metadata() {
         let config = Config::default();
         let mut changed = config.clone();
-        changed.max_read_cpu_ratio = Some(0.9);
+        changed.max_read_cpu_ratio = 0.9;
 
         let diff = config.diff(&changed);
         assert_eq!(diff.get("max_read_cpu_ratio"), Some(&ConfigValue::F64(0.9)));
         assert_eq!(
             config.typed().get("max_read_cpu_ratio"),
-            Some(&ConfigValue::F64(0.0))
+            Some(&ConfigValue::F64(config.max_read_cpu_ratio))
         );
     }
 
@@ -578,12 +551,12 @@ mod tests {
             ..Config::default()
         };
         let mut changed = current.clone();
-        changed.max_read_cpu_ratio = Some(0.9);
+        changed.max_read_cpu_ratio = 0.9;
         let change = current.diff(&changed);
         let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current);
 
         manager.dispatch(change).unwrap();
-        assert_eq!(manager.current_config.max_read_cpu_ratio(), 0.9);
+        assert_eq!(manager.current_config.max_read_cpu_ratio, 0.9);
     }
 
     #[test]
@@ -597,14 +570,14 @@ mod tests {
             ..Config::default()
         };
         let mut changed = current.clone();
-        changed.max_read_cpu_ratio = Some(0.9);
+        changed.max_read_cpu_ratio = 0.9;
         changed.dry_run = true;
         let change = current.diff(&changed);
         let mut manager =
             ConfigManager::new_with_legacy_read_limiter(Arc::new(NoopPublisher), current, false);
 
         manager.dispatch(change).unwrap();
-        assert_eq!(manager.current_config.max_read_cpu_ratio(), 0.6);
+        assert_eq!(manager.current_config.max_read_cpu_ratio, 0.6);
         assert!(manager.current_config.dry_run);
     }
 
@@ -615,14 +588,14 @@ mod tests {
             ..Config::default()
         };
         let mut changed = current.clone();
-        changed.max_read_cpu_ratio = Some(0.9);
+        changed.max_read_cpu_ratio = 0.9;
         changed.cpu_throttle.enabled = true;
         let change = current.diff(&changed);
         let mut manager =
             ConfigManager::new_with_legacy_read_limiter(Arc::new(NoopPublisher), current, false);
 
         manager.dispatch(change).unwrap();
-        assert_eq!(manager.current_config.max_read_cpu_ratio(), 0.6);
+        assert_eq!(manager.current_config.max_read_cpu_ratio, 0.6);
         assert!(manager.current_config.cpu_throttle.enabled);
     }
 

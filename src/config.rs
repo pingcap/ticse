@@ -52,7 +52,7 @@ use tikv_util::{
 use crate::{
     import::Config as ImportConfig,
     server::{
-        CONFIG_ROCKSDB_GAUGE, Config as ServerConfig, config::RpcWorkerTasks, gc_worker::GcConfig,
+        CONFIG_ROCKSDB_GAUGE, Config as ServerConfig, gc_worker::GcConfig,
         lock_manager::Config as PessimisticTxnConfig,
     },
     storage::config::{Config as StorageConfig, DEFAULT_DATA_DIR},
@@ -3288,16 +3288,6 @@ impl TikvConfig {
         }
 
         self.readpool.adjust_use_unified_pool();
-
-        // RPC streams on the read pool share its CPU budget with reads.
-        let rpc_streams_on_read_pool = self
-            .server
-            .rpc_worker
-            .tasks
-            .intersects(RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::STREAM_SEND);
-        self.resource_control
-            .max_read_cpu_ratio
-            .get_or_insert(if rpc_streams_on_read_pool { 0.8 } else { 0.6 });
     }
 
     pub fn check_critical_cfg_with(&self, last_cfg: &Self) -> Result<(), String> {
@@ -3942,13 +3932,7 @@ impl ConfigController {
     pub fn update_from_toml_file(&self) -> CfgResult<()> {
         let current = self.get_current();
         match TikvConfig::from_file(Path::new(&current.cfg_path), None) {
-            Ok(mut incoming) => {
-                // The omitted ratio was resolved at startup. Reloading RPC
-                // task settings must not implicitly change the current ratio.
-                incoming.resource_control.max_read_cpu_ratio = incoming
-                    .resource_control
-                    .max_read_cpu_ratio
-                    .or(current.resource_control.max_read_cpu_ratio);
+            Ok(incoming) => {
                 let diff = current.diff(&incoming);
                 self.update_impl(diff, None)
             }
@@ -4033,11 +4017,7 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        convert::TryInto,
-        sync::{Arc, atomic::Ordering},
-        time::Duration,
-    };
+    use std::{convert::TryInto, sync::Arc, time::Duration};
 
     use case_macros::*;
     use futures::executor::block_on;
@@ -4053,7 +4033,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::server::config::{RpcWorkerRuntimeConfig, RpcWorkerTasks, ServerConfigManager};
+    use crate::server::config::ServerConfigManager;
 
     #[test]
     fn test_case_macro() {
@@ -4932,16 +4912,11 @@ mod tests {
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
-        let rpc_worker_runtime_config = RpcWorkerRuntimeConfig::new(
-            &cfg.server.rpc_worker,
-            cfg.readpool.unified.max_thread_count,
-        );
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
-                rpc_worker_runtime_config.clone(),
                 Box::new(DummyCfgMgr),
             )),
         );
@@ -4970,289 +4945,10 @@ mod tests {
         cfg.server.dfs_file_read_concurrency = 23;
         check_cfg(&cfg);
 
-        for (value, tasks) in [
-            ("stream-recv", RpcWorkerTasks::STREAM_RECV),
-            ("stream-send", RpcWorkerTasks::STREAM_SEND),
-            ("heavy-codec", RpcWorkerTasks::HEAVY_CODEC),
-            (
-                "stream-recv,heavy-codec",
-                RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::HEAVY_CODEC,
-            ),
-            ("all,heavy-codec", RpcWorkerTasks::ALL),
-            ("", RpcWorkerTasks::empty()),
-        ] {
-            cfg_controller
-                .update_config("server.rpc-worker.tasks", value)
-                .unwrap();
-            cfg.server.rpc_worker.tasks = tasks;
-            assert_eq!(rpc_worker_runtime_config.tasks(), tasks);
-            check_cfg(&cfg);
-            let persisted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
-            assert_eq!(persisted.server.rpc_worker.tasks, tasks);
-        }
-        for value in ["unknown", "all,unknown", "true", "stream-recv,", "[]"] {
-            cfg_controller
-                .update_config("server.rpc-worker.tasks", value)
-                .unwrap_err();
-            assert_eq!(rpc_worker_runtime_config.tasks(), RpcWorkerTasks::empty());
-            check_cfg(&cfg);
-        }
-
         cfg_controller
             .update_config("server.dfs-file-read-concurrency", "0")
             .unwrap_err();
         check_cfg(&cfg);
-    }
-
-    #[test]
-    fn test_resource_control_read_cpu_ratio_default_follows_rpc_stream_tasks() {
-        for (tasks, expected) in [
-            ("", 0.6),
-            ("heavy-codec", 0.6),
-            ("stream-recv", 0.8),
-            ("stream-send", 0.8),
-            ("stream-recv,stream-send", 0.8),
-            ("stream-recv,heavy-codec", 0.8),
-            ("stream-send,heavy-codec", 0.8),
-            ("all", 0.8),
-        ] {
-            let mut cfg: TikvConfig =
-                toml::from_str(&format!("[server.rpc-worker]\ntasks = {tasks:?}\n")).unwrap();
-            assert_eq!(cfg.resource_control.max_read_cpu_ratio, None);
-            cfg.compatible_adjust();
-            cfg.validate().unwrap();
-            assert_eq!(
-                cfg.resource_control.max_read_cpu_ratio,
-                Some(expected),
-                "{tasks}"
-            );
-            assert_eq!(
-                cfg.resource_control.global_cpu_us_per_interval(10),
-                ResourceControlConfig::global_cpu_us_per_interval_for(expected, 10),
-                "{tasks}"
-            );
-
-            let persisted = toml::to_string(&cfg).unwrap();
-            let restored: TikvConfig = toml::from_str(&persisted).unwrap();
-            assert_eq!(restored.resource_control.max_read_cpu_ratio, Some(expected));
-        }
-    }
-
-    #[test]
-    fn test_resource_control_explicit_read_cpu_ratio_overrides_rpc_default() {
-        for tasks in ["", "stream-recv", "stream-send", "all", "heavy-codec"] {
-            for ratio in [0.4, 0.6, 0.8, 0.9] {
-                let mut cfg: TikvConfig = toml::from_str(&format!(
-                    "[server.rpc-worker]\ntasks = {tasks:?}\n\
-                     [resource-control]\nmax-read-cpu-ratio = {ratio}\n"
-                ))
-                .unwrap();
-                cfg.compatible_adjust();
-                cfg.validate().unwrap();
-                assert_eq!(
-                    cfg.resource_control.max_read_cpu_ratio,
-                    Some(ratio),
-                    "tasks={tasks}, ratio={ratio}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_rpc_worker_reload_preserves_omitted_read_cpu_ratio() {
-        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
-        cfg.server.rpc_worker.tasks = RpcWorkerTasks::STREAM_RECV;
-        cfg.compatible_adjust();
-        cfg.adjust_cpu_limited_worker_counts();
-        cfg.validate().unwrap();
-        let controller = ConfigController::new(cfg.clone());
-
-        cfg.server.rpc_worker.tasks = RpcWorkerTasks::empty();
-        cfg.resource_control.max_read_cpu_ratio = None;
-        write_config(&cfg.cfg_path, toml::to_string(&cfg).unwrap().as_bytes()).unwrap();
-        controller.update_from_toml_file().unwrap();
-        let current = controller.get_current();
-        assert_eq!(current.server.rpc_worker.tasks, RpcWorkerTasks::empty());
-        assert_eq!(current.resource_control.max_read_cpu_ratio, Some(0.8));
-    }
-
-    #[test]
-    fn test_rpc_worker_codec_concurrency_uses_default_and_configured_readpool_workers() {
-        let default_workers =
-            (SysQuota::cpu_cores_quota() as usize).max(UNIFIED_READPOOL_MIN_CONCURRENCY);
-        for (configured_workers, expected_workers) in [
-            (None, default_workers),
-            (Some(1), 1),
-            (Some(2), 2),
-            (Some(3), 3),
-            (Some(4), 4),
-        ] {
-            for configured_codec_concurrency in [None, Some(1), Some(7)] {
-                let readpool_settings = configured_workers
-                    .map(|workers| format!("[readpool.unified]\nmax-thread-count = {workers}\n"))
-                    .unwrap_or_default();
-                let codec_settings = configured_codec_concurrency
-                    .map(|limit| {
-                        format!("[server.rpc-worker]\nheavy-codec-max-concurrency = {limit}\n")
-                    })
-                    .unwrap_or_default();
-                let mut cfg: TikvConfig =
-                    toml::from_str(&format!("{readpool_settings}\n{codec_settings}")).unwrap();
-                cfg.compatible_adjust();
-                cfg.adjust_cpu_limited_worker_counts();
-                cfg.validate().unwrap();
-
-                assert_eq!(
-                    cfg.readpool.unified.max_thread_count, expected_workers,
-                    "configured_workers={configured_workers:?}"
-                );
-                assert_eq!(
-                    cfg.server.rpc_worker.heavy_codec_max_concurrency,
-                    configured_codec_concurrency
-                );
-                let runtime = RpcWorkerRuntimeConfig::new(
-                    &cfg.server.rpc_worker,
-                    cfg.readpool.unified.max_thread_count,
-                );
-                let expected_concurrency =
-                    configured_codec_concurrency.unwrap_or((expected_workers / 2).max(1));
-                assert_eq!(
-                    runtime.heavy_codec_max_concurrency.load(Ordering::Relaxed),
-                    expected_concurrency,
-                    "configured_workers={configured_workers:?}, configured_codec_concurrency={configured_codec_concurrency:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_rpc_worker_codec_online_updates_persist_and_reject_invalid_values() {
-        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
-        cfg.readpool.unified.max_thread_count = 4;
-        cfg.compatible_adjust();
-        cfg.validate().unwrap();
-        let default_concurrency = (cfg.readpool.unified.max_thread_count / 2).max(1);
-        write_config(&cfg.cfg_path, toml::to_string(&cfg).unwrap().as_bytes()).unwrap();
-        let controller = ConfigController::new(cfg.clone());
-        let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
-        let runtime = RpcWorkerRuntimeConfig::new(
-            &cfg.server.rpc_worker,
-            cfg.readpool.unified.max_thread_count,
-        );
-        let shared = runtime.clone();
-        controller.register(
-            Module::Server,
-            Box::new(ServerConfigManager::new(
-                version_tracker.clone(),
-                ResourceQuota::new(None),
-                runtime,
-                Box::new(DummyCfgMgr),
-            )),
-        );
-
-        let check_config = |cfg: &TikvConfig| {
-            assert_eq!(controller.get_current(), *cfg);
-            assert_eq!(*version_tracker.value(), cfg.server);
-            let expected = &cfg.server.rpc_worker;
-            assert_eq!(shared.tasks(), expected.tasks);
-            assert_eq!(
-                shared.heavy_codec_threshold.load(Ordering::Relaxed),
-                expected.heavy_codec_threshold.0
-            );
-            assert_eq!(
-                shared.heavy_codec_max_concurrency.load(Ordering::Relaxed),
-                expected
-                    .heavy_codec_max_concurrency
-                    .unwrap_or(default_concurrency)
-            );
-            assert_eq!(
-                shared
-                    .heavy_codec_backlog_limit_per_keyspace
-                    .load(Ordering::Relaxed),
-                expected.heavy_codec_backlog_limit_per_keyspace
-            );
-            let persisted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
-            assert_eq!(persisted.server.rpc_worker, *expected);
-        };
-
-        // Online stream placement changes must not change the startup CPU budget.
-        for tasks in [RpcWorkerTasks::ALL, RpcWorkerTasks::empty()] {
-            controller
-                .update_config("server.rpc-worker.tasks", &String::from(tasks))
-                .unwrap();
-            cfg.server.rpc_worker.tasks = tasks;
-            assert_eq!(
-                controller.get_current().resource_control.max_read_cpu_ratio,
-                Some(0.6)
-            );
-            check_config(&cfg);
-        }
-
-        // Update all codec settings together, including increases and decreases.
-        for (threshold, concurrency, backlog_limit) in [
-            (ReadableSize::kb(1), 1, 1),
-            (ReadableSize::mb(16), 65_535, 65_535),
-            (ReadableSize::mb(8), 3, 64),
-        ] {
-            controller
-                .update(HashMap::from([
-                    (
-                        "server.rpc-worker.heavy-codec-threshold".to_owned(),
-                        format!("{}B", threshold.0),
-                    ),
-                    (
-                        "server.rpc-worker.heavy-codec-max-concurrency".to_owned(),
-                        concurrency.to_string(),
-                    ),
-                    (
-                        "server.rpc-worker.heavy-codec-backlog-limit-per-keyspace".to_owned(),
-                        backlog_limit.to_string(),
-                    ),
-                ]))
-                .unwrap();
-            cfg.server.rpc_worker.heavy_codec_threshold = threshold;
-            cfg.server.rpc_worker.heavy_codec_max_concurrency = Some(concurrency);
-            cfg.server.rpc_worker.heavy_codec_backlog_limit_per_keyspace = backlog_limit;
-            check_config(&cfg);
-        }
-
-        // An invalid field must reject valid changes in the same request before
-        // updating runtime state, tracked configuration or the persisted file.
-        let persisted = fs::read(&cfg.cfg_path).unwrap();
-        for (name, value) in [
-            ("heavy-codec-threshold", "1023B".to_owned()),
-            ("heavy-codec-max-concurrency", "0".to_owned()),
-            ("heavy-codec-max-concurrency", "65536".to_owned()),
-            ("heavy-codec-backlog-limit-per-keyspace", "0".to_owned()),
-            ("heavy-codec-backlog-limit-per-keyspace", "65536".to_owned()),
-        ] {
-            let mut changes = HashMap::from([
-                ("server.rpc-worker.tasks".to_owned(), "all".to_owned()),
-                (
-                    "server.rpc-worker.heavy-codec-threshold".to_owned(),
-                    "2MiB".to_owned(),
-                ),
-                (
-                    "server.rpc-worker.heavy-codec-max-concurrency".to_owned(),
-                    "2".to_owned(),
-                ),
-                (
-                    "server.rpc-worker.heavy-codec-backlog-limit-per-keyspace".to_owned(),
-                    "2".to_owned(),
-                ),
-            ]);
-            changes.insert(format!("server.rpc-worker.{name}"), value);
-            let err = controller.update(changes).unwrap_err().to_string();
-            assert!(err.contains(name), "{}", err);
-            check_config(&cfg);
-            assert_eq!(fs::read(&cfg.cfg_path).unwrap(), persisted);
-        }
-
-        // Removing the file override restores the concurrency derived at startup.
-        cfg.server.rpc_worker.heavy_codec_max_concurrency = None;
-        write_config(&cfg.cfg_path, toml::to_string(&cfg).unwrap().as_bytes()).unwrap();
-        controller.update_from_toml_file().unwrap();
-        check_config(&cfg);
     }
 
     #[test]
@@ -5271,10 +4967,6 @@ mod tests {
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
-        let rpc_worker_runtime_config = RpcWorkerRuntimeConfig::new(
-            &cfg.server.rpc_worker,
-            cfg.readpool.unified.max_thread_count,
-        );
 
         let (cop_tx, cop_rx) = channel::unbounded();
         let cop_manager = TestConfigManager(cop_tx);
@@ -5283,7 +4975,6 @@ mod tests {
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
-                rpc_worker_runtime_config,
                 Box::new(cop_manager),
             )),
         );

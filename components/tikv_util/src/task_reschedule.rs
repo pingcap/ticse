@@ -96,21 +96,11 @@ pub fn is_reschedule_context_active() -> bool {
 /// This function is a no-op outside a poll with an active reschedule context.
 /// Callers own the cadence at which they invoke this check.
 ///
-/// Returns whether rescheduling was requested.
-#[inline]
-pub async fn reschedule_if_time_slice_exhausted() -> bool {
-    reschedule_if_time_slice_exhausted_with_now(&mut LazyInstant::default()).await
-}
-
-/// Checks the wall-time slice using a lazily sampled instant shared with other
-/// scheduling checks. Like [`reschedule_if_time_slice_exhausted`], this is a
-/// no-op without an active reschedule context.
-///
 /// Returns whether rescheduling was requested. Callers must not reuse `now`
 /// after this function returns `true`, because the await may resume in a new
 /// poll.
 #[inline]
-pub async fn reschedule_if_time_slice_exhausted_with_now(now: &mut LazyInstant) -> bool {
+pub async fn reschedule_if_time_slice_exhausted(now: &mut LazyInstant) -> bool {
     if is_time_slice_exhausted_with_now(|| now.now()) {
         yatp::task::future::reschedule().await;
         true
