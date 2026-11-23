@@ -1184,8 +1184,10 @@ impl PeerData {
         }
         let truncated_index = batch.truncated_idx;
         if self.truncated_idx < truncated_index {
+            let start = Instant::now();
             self.truncated_idx = truncated_index;
             truncated_blocks.extend(self.raft_logs.truncate(truncated_index));
+            ENGINE_TRUNCATE_DURATION_HISTOGRAM.observe(start.saturating_elapsed_secs());
         }
         if self.truncated_idx == TRUNCATE_ALL_INDEX
             && truncated_index > 0

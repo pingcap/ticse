@@ -67,10 +67,8 @@ pub struct Tracker<E: Engine> {
     //
     // In a cooperative environment, a copr task may suspend itself at finishing an item,
     // and be resumed by the runtime later. That will raise a considerable suspend time.
-    item_suspend_time: Duration,
     total_suspend_time: Duration,
 
-    item_process_time: Duration,
     total_process_time: Duration,
     total_storage_stats: Statistics,
     slow_log_threshold: Duration,
@@ -101,8 +99,6 @@ impl<E: Engine> Tracker<E> {
             handler_build_time: Duration::default(),
             slow_down_time: Duration::default(),
             req_lifetime: Duration::default(),
-            item_process_time: Duration::default(),
-            item_suspend_time: Duration::default(),
             total_suspend_time: Duration::default(),
             total_process_time: Duration::default(),
             total_storage_stats: Statistics::default(),
@@ -162,8 +158,7 @@ impl<E: Engine> Tracker<E> {
         match self.current_stage {
             TrackerState::AllItemsBegan => {}
             TrackerState::ItemFinished(at) => {
-                self.item_suspend_time = now - at;
-                self.total_suspend_time += self.item_suspend_time;
+                self.total_suspend_time += now - at;
             }
             _ => unreachable!(),
         }
@@ -171,14 +166,10 @@ impl<E: Engine> Tracker<E> {
         self.current_stage = TrackerState::ItemBegan(now);
     }
 
-    pub fn on_finish_item(&mut self, some_storage_stats: Option<Statistics>) {
+    pub fn on_finish_item(&mut self) {
         if let TrackerState::ItemBegan(at) = self.current_stage {
             let now = Instant::now();
-            self.item_process_time = now - at;
-            self.total_process_time += self.item_process_time;
-            if let Some(storage_stats) = some_storage_stats {
-                self.total_storage_stats.add(&storage_stats);
-            }
+            self.total_process_time += now - at;
             self.current_stage = TrackerState::ItemFinished(now);
         } else {
             unreachable!()
@@ -191,17 +182,6 @@ impl<E: Engine> Tracker<E> {
 
     pub fn collect_scan_process_time(&mut self, exec_summary: ExecSummary) {
         self.scan_process_time_ns = exec_summary.time_processed_ns as u64;
-    }
-
-    /// Get current item's ExecDetail according to previous collected metrics.
-    /// TiDB asks for ExecDetail to be printed in its log.
-    /// WARN: TRY BEST NOT TO USE THIS FUNCTION.
-    pub fn get_item_exec_details(&self) -> (kvrpcpb::ExecDetails, kvrpcpb::ExecDetailsV2) {
-        if let TrackerState::ItemFinished(_) = self.current_stage {
-            self.exec_details(self.item_process_time, self.item_suspend_time)
-        } else {
-            unreachable!()
-        }
     }
 
     /// Get ExecDetail according to previous collected metrics.
@@ -414,7 +394,7 @@ impl<E: Engine> Drop for Tracker<E> {
             self.on_begin_all_items();
         }
         if let TrackerState::ItemBegan(_) = self.current_stage {
-            self.on_finish_item(None);
+            self.on_finish_item();
         }
         if self.current_stage == TrackerState::AllItemsBegan {
             self.on_finish_all_items();

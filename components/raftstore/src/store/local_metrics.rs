@@ -76,7 +76,6 @@ pub struct RaftMetrics {
     pub message_dropped: RaftDroppedMessageCounterVec,
     pub propose: RaftProposalCounterVec,
     pub invalid_proposal: RaftInvalidProposalCounterVec,
-    pub raft_log_gc_skipped: RaftLogGcSkippedCounterVec,
 
     // local histogram
     pub store_time: LocalHistogram,
@@ -85,7 +84,6 @@ pub struct RaftMetrics {
     pub event_time: RaftEventDurationVec,
     pub peer_msg_len: LocalHistogram,
     pub commit_log: LocalHistogram,
-    pub write_block_wait: LocalHistogram,
     pub propose_log_size: LocalHistogram,
 
     // waterfall metrics
@@ -114,7 +112,6 @@ impl RaftMetrics {
             invalid_proposal: RaftInvalidProposalCounterVec::from(
                 &RAFT_INVALID_PROPOSAL_COUNTER_VEC,
             ),
-            raft_log_gc_skipped: RaftLogGcSkippedCounterVec::from(&RAFT_LOG_GC_SKIPPED_VEC),
             store_time: STORE_TIME_HISTOGRAM.local(),
             propose_wait_time: REQUEST_WAIT_TIME_HISTOGRAM.local(),
             process_ready: PEER_RAFT_PROCESS_DURATION
@@ -123,7 +120,6 @@ impl RaftMetrics {
             event_time: RaftEventDurationVec::from(&RAFT_EVENT_DURATION_VEC),
             peer_msg_len: PEER_MSG_LEN.local(),
             commit_log: PEER_COMMIT_LOG_HISTOGRAM.local(),
-            write_block_wait: STORE_WRITE_MSG_BLOCK_WAIT_DURATION_HISTOGRAM.local(),
             propose_log_size: PEER_PROPOSE_LOG_SIZE_HISTOGRAM.local(),
             waterfall_metrics,
             wf_batch_wait: STORE_WF_BATCH_WAIT_DURATION_HISTOGRAM.local(),
@@ -150,7 +146,6 @@ impl RaftMetrics {
         self.message_dropped.flush();
         self.propose.flush();
         self.invalid_proposal.flush();
-        self.raft_log_gc_skipped.flush();
 
         self.store_time.flush();
         self.propose_wait_time.flush();
@@ -158,7 +153,6 @@ impl RaftMetrics {
         self.event_time.flush();
         self.peer_msg_len.flush();
         self.commit_log.flush();
-        self.write_block_wait.flush();
         self.propose_log_size.flush();
 
         if self.waterfall_metrics {
@@ -180,7 +174,6 @@ pub struct StoreWriteMetrics {
     pub task_wait: LocalHistogram,
     pub waterfall_metrics: bool,
     pub wf_before_write: LocalHistogram,
-    pub wf_kvdb_end: LocalHistogram,
     pub wf_write_end: LocalHistogram,
 }
 
@@ -190,7 +183,6 @@ impl StoreWriteMetrics {
             task_wait: STORE_WRITE_TASK_WAIT_DURATION_HISTOGRAM.local(),
             waterfall_metrics,
             wf_before_write: STORE_WF_BEFORE_WRITE_DURATION_HISTOGRAM.local(),
-            wf_kvdb_end: STORE_WF_WRITE_KVDB_END_DURATION_HISTOGRAM.local(),
             wf_write_end: STORE_WF_WRITE_END_DURATION_HISTOGRAM.local(),
         }
     }
@@ -199,7 +191,6 @@ impl StoreWriteMetrics {
         self.task_wait.flush();
         if self.waterfall_metrics {
             self.wf_before_write.flush();
-            self.wf_kvdb_end.flush();
             self.wf_write_end.flush();
         }
     }

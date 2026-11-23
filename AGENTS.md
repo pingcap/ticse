@@ -26,6 +26,8 @@
 - Keep `MAINTAINER_GUIDE.md` concise and limited to durable, non-obvious architecture, design rationale, invariants, and critical flows. Exclude change history, temporary or debugging details, exhaustive inventories, and information clear from the code.
 - Update it only when existing guidance becomes inaccurate or a lasting architectural concept is introduced. Consolidate or replace content instead of appending history, prefer source links over duplication, and keep its size flat unless architectural complexity genuinely grows.
 - When creating issues or pull requests, prefer the templates under `.github/` (for example, `.github/ISSUE_TEMPLATE/` and `.github/pull_request_template.md`).
+- A PR may be opened as ready for review only if the `deep-review` skill reviewed the proposed changes before PR creation and its report concluded `approved`. Paste the full report into the PR description under `### Deep Review`. Without an approved report, open the PR as a draft.
+- Once the `deep-review` skill returns an `approved` verdict for a draft PR, you may mark the PR as ready for review after pasting the full report under `### Deep Review` in the PR description.
 - When creating git commits, always use `--signoff` (or `-s`).
 - For newly written CSE source files, use the full PingCAP and Apache-2.0 header below. Replace `2026` with the file's creation year.
   ```rust

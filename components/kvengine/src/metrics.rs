@@ -620,17 +620,6 @@ lazy_static! {
         linear_buckets(50.0, 2.0, 25).unwrap()
     )
     .unwrap();
-    pub static ref COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM: Histogram = register_histogram!(
-        "kv_engine_columnar_fetch_snapshot_duration_seconds",
-        "Bucketed histogram of columnar fetch snapshot duration",
-        exponential_buckets(0.1, 2.0, 20).unwrap()
-    )
-    .unwrap();
-    pub static ref COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER: Counter = register_counter!(
-        "kv_engine_columnar_fetch_snapshot_retry_count",
-        "Count of columnar fetch snapshot retry",
-    )
-    .unwrap();
 
     pub static ref ENGINE_INGEST_LEVEL_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_ingest_level",
@@ -638,15 +627,7 @@ lazy_static! {
         vec![0.0, 1.0, 2.0, 3.0]
     ).unwrap();
 
-    pub static ref ENGINE_PREPARE_LOAD_REMOTE_FILE: IntCounter = register_int_counter!(
-        "kv_engine_prepare_load_remote_file",
-        "Total number of remote files loaded during preparing changeset"
-    ).unwrap();
 
-    pub static ref ENGINE_PREPARE_USE_LOCAL_FILE: IntCounter = register_int_counter!(
-        "kv_engine_prepare_use_local_file",
-        "Total number local file hit during preparing changeset"
-    ).unwrap();
 
     pub static ref ENGINE_SST_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(
         "kv_engine_sst_crypt_duration_seconds",
@@ -693,6 +674,16 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction result",
         &["result"]
     ).unwrap();
+    pub static ref ENGINE_COLUMNAR_SYNC_BYTES_TOTAL: IntCounter = register_int_counter!(
+        "kv_engine_columnar_sync_bytes_total",
+        "Uncompressed SST KV bytes converted to columnar in successful compaction results accepted by TiKV",
+    ).unwrap();
+    pub static ref ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_columnar_sync_bytes_by_keyspace_total",
+            "Uncompressed SST KV bytes converted to columnar in successful compaction results accepted by TiKV, by keyspace",
+            &["keyspace_id"]
+        ).unwrap();
     pub static ref ENGINE_COMPACTION_PROCESS_BYTES_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "kv_engine_compaction_process_bytes_total",

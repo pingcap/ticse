@@ -284,7 +284,7 @@ extern "C" fn write_cb(printer: *mut c_void, msg: *const c_char) {
         // what type the pointer is.
         let buf = &mut *(printer as *mut Vec<u8>);
         let len = libc::strlen(msg);
-        let bytes = slice::from_raw_parts(msg as *const u8, len);
+        let bytes = slice::from_raw_parts(msg.cast::<u8>(), len);
         buf.extend_from_slice(bytes);
     }
 }
