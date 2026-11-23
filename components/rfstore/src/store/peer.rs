@@ -2759,15 +2759,7 @@ impl PreprocessRef<'_> {
         // A commit-only Ready can observe different dependencies from the append.
         // A duplicate skips its writes, but must still keep any ordering veto.
         if *self.preprocessed_index > 0 && entry.index <= *self.preprocessed_index {
-            if let Some(reason) = barrier_reason {
-                if !self.maintenance_can_reorder(ctx, entry)
-                    || !protobuf::parse_from_bytes::<RaftCmdRequest>(&entry.data).is_ok_and(|cmd| {
-                        ordinary_maintenance_request(&cmd, self.shard_meta(), self.region)
-                    })
-                {
-                    ctx.writes.require_barrier(reason);
-                }
-            }
+            self.record_committed_maintenance_ordering(ctx, entry, barrier_reason, None);
             return PreprocessResult::Rejected {
                 reason: RejectedReason::Duplicated,
                 report_err: None,
@@ -2780,14 +2772,12 @@ impl PreprocessRef<'_> {
         }) {
             let log = rlog::CustomRaftLog::new_from_data(cmd.get_custom_request().get_data());
             let mut cs = log.get_change_set().unwrap();
-            let independent = self.maintenance_can_reorder(ctx, entry)
-                && ordinary_maintenance_envelope(cmd, self.region)
-                && ordinary_maintenance_change_set(&mut cs, self.shard_meta());
-            if !independent {
-                if let Some(reason) = barrier_reason {
-                    ctx.writes.require_barrier(reason);
-                }
-            }
+            let independent = self.record_committed_maintenance_ordering(
+                ctx,
+                entry,
+                barrier_reason,
+                Some((cmd, &mut cs)),
+            );
             return self.preprocess_change_set(ctx, entry, cs, independent);
         }
         if let Some(reason) = barrier_reason {
@@ -2843,6 +2833,47 @@ impl PreprocessRef<'_> {
         PreprocessResult::Ok
     }
 
+    /// Recheck the same local and request constraints for both normal
+    /// preprocessing and duplicate commits. The normal path already decoded
+    /// the request and ChangeSet for preprocessing.
+    fn record_committed_maintenance_ordering(
+        &self,
+        ctx: &mut PreprocessContext<'_>,
+        entry: &Entry,
+        barrier_reason: Option<BarrierReason>,
+        mut decoded: Option<(&RaftCmdRequest, &mut kvenginepb::ChangeSet)>,
+    ) -> bool {
+        let Some(reason) = barrier_reason else {
+            return false;
+        };
+        if self.maintenance_can_reorder(ctx, entry) {
+            let meta = self.shard_meta();
+            let independent = if let Some((cmd, cs)) = decoded.as_mut() {
+                ordinary_maintenance_request(cmd, meta, self.region, Some(cs))
+            } else {
+                protobuf::parse_from_bytes::<RaftCmdRequest>(&entry.data)
+                    .is_ok_and(|cmd| ordinary_maintenance_request(&cmd, meta, self.region, None))
+            };
+            if independent {
+                return true;
+            }
+        }
+        let reason = match decoded {
+            Some((_, cs)) if cs.has_initial_flush() || cs.has_flush() => BarrierReason::Flush,
+            Some((_, cs))
+                if cs.has_compaction()
+                    || cs.has_major_compaction()
+                    || cs.has_columnar_compaction() =>
+            {
+                BarrierReason::Compaction
+            }
+            Some(_) => BarrierReason::EngineMeta,
+            None => reason,
+        };
+        ctx.writes.require_barrier(reason);
+        false
+    }
+
     fn maintenance_can_reorder(&self, ctx: &PreprocessContext<'_>, entry: &Entry) -> bool {
         eligible_maintenance_meta(
             entry,
@@ -2864,22 +2895,6 @@ impl PreprocessRef<'_> {
         mut cs: kvenginepb::ChangeSet,
         independent: bool,
     ) -> PreprocessResult {
-        if !independent
-            && ctx.cfg.io_worker_keyspace_fairness
-            && BarrierReason::for_entry(entry).is_some()
-        {
-            let reason = if cs.has_initial_flush() || cs.has_flush() {
-                BarrierReason::Flush
-            } else if cs.has_compaction()
-                || cs.has_major_compaction()
-                || cs.has_columnar_compaction()
-            {
-                BarrierReason::Compaction
-            } else {
-                BarrierReason::EngineMeta
-            };
-            ctx.writes.require_barrier(reason);
-        }
         cs.set_sequence(entry.get_index());
         let peer_id = self.peer_id();
         let region_id = self.region_id();
@@ -4861,11 +4876,9 @@ impl Peer {
                 && raft_ctx.cfg.io_worker_keyspace_fairness
                 && source != ProposalSource::IneligibleChangeSet
                 && rlog::is_engine_meta_log(data)
-                && self
-                    .get_store()
-                    .shard_meta
-                    .as_ref()
-                    .is_some_and(|meta| ordinary_maintenance_request(req, meta, self.region()))
+                && self.get_store().shard_meta.as_ref().is_some_and(|meta| {
+                    ordinary_maintenance_request(req, meta, self.region(), None)
+                })
             {
                 ctx.insert(ProposalContext::MAINTENANCE_CANDIDATE);
             } else if is_plain_memtable_switch(req) {
@@ -6187,7 +6200,7 @@ pub(super) fn independent_maintenance_entry(
     eligible_maintenance_meta(entry, cfg, raft, meta, region).is_some_and(|meta| {
         append_allows_reordering()
             && protobuf::parse_from_bytes::<RaftCmdRequest>(&entry.data)
-                .is_ok_and(|req| ordinary_maintenance_request(&req, meta, region))
+                .is_ok_and(|req| ordinary_maintenance_request(&req, meta, region, None))
     })
 }
 
@@ -6212,11 +6225,21 @@ fn eligible_maintenance_meta<'a>(
     })
 }
 
-fn ordinary_maintenance_request(req: &RaftCmdRequest, meta: &ShardMeta, region: &Region) -> bool {
-    ordinary_maintenance_envelope(req, region)
-        && rlog::CustomRaftLog::new_from_data(req.get_custom_request().get_data())
-            .get_change_set()
-            .is_ok_and(|mut cs| ordinary_maintenance_change_set(&mut cs, meta))
+fn ordinary_maintenance_request(
+    req: &RaftCmdRequest,
+    meta: &ShardMeta,
+    region: &Region,
+    decoded: Option<&mut kvenginepb::ChangeSet>,
+) -> bool {
+    if !ordinary_maintenance_envelope(req, region) {
+        return false;
+    }
+    if let Some(cs) = decoded {
+        return ordinary_maintenance_change_set(cs, meta);
+    }
+    rlog::CustomRaftLog::new_from_data(req.get_custom_request().get_data())
+        .get_change_set()
+        .is_ok_and(|mut cs| ordinary_maintenance_change_set(&mut cs, meta))
 }
 
 /// Match the complete post-hook envelope before parsing the ChangeSet.
