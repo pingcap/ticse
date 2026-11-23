@@ -29,7 +29,7 @@ use tidb_query_datatype::{
 use tikv_util::{cpu_observe::CpuObserveFuture, deadline::Deadline};
 use tipb::{
     self, AggFunctionMode, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary,
-    FieldType, SelectResponse, StreamResponse,
+    FieldType, SelectResponse,
 };
 
 use super::{
@@ -60,12 +60,6 @@ struct IntermediateOutputChannel {
     encode_type: EncodeType,
     output_offsets: Vec<u32>,
     schema: Vec<FieldType>,
-}
-
-#[derive(Default)]
-struct StreamingRuStats {
-    executor_inputs: kvrpcpb::ExecutorInputs,
-    executor_iterations: u64,
 }
 
 fn collect_executor_inputs_from_stats(
@@ -125,25 +119,6 @@ fn collect_executor_iterations_from_stats(exec_stats: &ExecuteStats) -> u64 {
         .sum()
 }
 
-impl StreamingRuStats {
-    fn from_exec_stats(exec_stats: &ExecuteStats) -> Self {
-        let mut executor_inputs = kvrpcpb::ExecutorInputs::new();
-        collect_executor_inputs_from_stats(exec_stats, &mut executor_inputs);
-        let executor_iterations = collect_executor_iterations_from_stats(exec_stats);
-
-        Self {
-            executor_inputs,
-            executor_iterations,
-        }
-    }
-
-    fn write_to_ru_v2(self, ru_v2: &mut kvrpcpb::Ruv2, resp_bytes: u64) {
-        ru_v2.set_coprocessor_response_bytes(resp_bytes);
-        ru_v2.set_coprocessor_executor_iterations(self.executor_iterations);
-        ru_v2.set_executor_inputs(self.executor_inputs);
-    }
-}
-
 pub struct BatchExecutorsRunner<SS> {
     /// The deadline of this handler. For each check point (e.g. each iteration)
     /// we need to check whether or not the deadline is exceeded and break
@@ -164,9 +139,6 @@ pub struct BatchExecutorsRunner<SS> {
     collect_exec_summary: bool,
 
     exec_stats: ExecuteStats,
-
-    /// Maximum rows to return in batch stream mode.
-    stream_row_limit: usize,
 
     /// The encoding method for the response.
     /// Possible encoding methods are:
@@ -200,9 +172,6 @@ pub struct BatchExecutorsRunner<SS> {
     /// It is None when BatchExecutorsRunner is created
     /// and will be set to Some by the inner code by demand
     reserved_intermediate_results: Option<Vec<Vec<BatchExecuteResult>>>,
-
-    /// Streaming RUV2 stats captured before `exec_stats` is cleared.
-    last_streaming_ru_stats: Option<StreamingRuStats>,
 }
 
 // We assign a dummy type `()` so that we can omit the type when calling
@@ -807,7 +776,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         storage: S,
         extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
         deadline: Deadline,
-        stream_row_limit: usize,
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
@@ -913,7 +881,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             config,
             collect_exec_summary,
             exec_stats,
-            stream_row_limit,
             encode_type,
             paging_size,
             paging_size_bytes,
@@ -923,7 +890,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             copr_runtime_budget: None,
             intermediate_channels,
             reserved_intermediate_results: None,
-            last_streaming_ru_stats: None,
         })
     }
 
@@ -1001,7 +967,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             let (drained, record_len, _read_bytes_len) = {
                 let (cpu_time, res) = CpuObserveFuture::new_with_enabled(
                     self.internal_handle_request(
-                        false,
                         batch_size,
                         &mut chunk,
                         &mut intermediate_output_chunks,
@@ -1112,65 +1077,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         }
     }
 
-    pub async fn handle_streaming_request(
-        &mut self,
-    ) -> Result<(Option<(StreamResponse, IntervalRange)>, bool)> {
-        if !self.intermediate_channels.is_empty() {
-            return Err(other_err!(
-                "Intermediate result is not supported in streaming request"
-            ));
-        }
-
-        let mut warnings = self.config.new_eval_warnings();
-
-        let (mut record_len, mut is_drained) = (0, false);
-        let mut chunk = Chunk::default();
-        let mut ctx = EvalContext::new(self.config.clone());
-        let batch_size = self.stream_row_limit.min(BATCH_MAX_SIZE);
-
-        // record count less than batch size and is not drained
-        while record_len < self.stream_row_limit && !is_drained {
-            let mut current_chunk = Chunk::default();
-            // TODO: Streaming coprocessor on TiKV is just not enabled in TiDB now.
-            // Streaming only consumes cpu_time for the runtime budget; observe
-            // thread CPU only when a budget is installed, otherwise keep the
-            // zero-overhead default path.
-            let observe_cpu = self.copr_runtime_budget.is_some();
-            let (drained, len, _read_bytes_len) = {
-                let (cpu_time, res) = CpuObserveFuture::new_with_enabled(
-                    self.internal_handle_request(
-                        true,
-                        batch_size.min(self.stream_row_limit - record_len),
-                        &mut current_chunk,
-                        &mut [],
-                        &mut warnings,
-                        &mut ctx,
-                    ),
-                    observe_cpu,
-                )
-                .await;
-                if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(cpu_time) {
-                    budget.on_batch(cpu_delta_us).await?;
-                }
-                let (drained, len, read_bytes_len) = res?;
-                (drained, len, read_bytes_len)
-            };
-            chunk
-                .mut_rows_data()
-                .extend_from_slice(current_chunk.get_rows_data());
-            record_len += len;
-            is_drained = drained.stop();
-        }
-
-        if !is_drained || record_len > 0 {
-            let range = self.out_most_executor.take_scanned_range();
-            return self
-                .make_stream_response(chunk, warnings)
-                .map(|r| (Some((r, range)), is_drained));
-        }
-        Ok((None, true))
-    }
-
     pub fn collect_storage_stats(&mut self, dest: &mut SS) {
         self.out_most_executor.collect_storage_stats(dest);
     }
@@ -1200,26 +1106,11 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         collect_executor_iterations_from_stats(&self.exec_stats)
     }
 
-    pub fn take_streaming_ru_v2_metrics(
-        &mut self,
-        ru_v2: &mut kvrpcpb::Ruv2,
-        resp_bytes: u64,
-    ) -> bool {
-        match self.last_streaming_ru_stats.take() {
-            Some(stats) => {
-                stats.write_to_ru_v2(ru_v2, resp_bytes);
-                true
-            }
-            None => false,
-        }
-    }
-
     #[inline]
     fn consume_and_encode_intermediate_results(
         &mut self,
         chunks: &mut [Vec<Chunk>],
         ctx: &mut EvalContext,
-        is_streaming: bool,
     ) -> Result<(usize, usize)> {
         if self.reserved_intermediate_results.is_none() {
             self.reserved_intermediate_results = Some(
@@ -1246,7 +1137,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                     let mut chk = Chunk::default();
                     encode_result_to_chunk(
                         ctx,
-                        is_streaming,
                         ch.encode_type,
                         &ch.schema,
                         &ch.output_offsets,
@@ -1264,7 +1154,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
     async fn internal_handle_request(
         &mut self,
-        is_streaming: bool,
         batch_size: usize,
         chunk: &mut Chunk,
         intermediate_chunks: &mut [Vec<Chunk>],
@@ -1289,7 +1178,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             );
             encode_result_to_chunk(
                 ctx,
-                is_streaming,
                 self.encode_type,
                 self.out_most_executor.schema(),
                 &self.output_offsets,
@@ -1304,50 +1192,18 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
         warnings.merge(&mut result.warnings);
         if !self.intermediate_channels.is_empty() {
-            let (r_len, bytes_len) = self.consume_and_encode_intermediate_results(
-                intermediate_chunks,
-                ctx,
-                is_streaming,
-            )?;
+            let (r_len, bytes_len) =
+                self.consume_and_encode_intermediate_results(intermediate_chunks, ctx)?;
             record_len += r_len;
             read_bytes_len += bytes_len;
         }
         Ok((is_drained, record_len, read_bytes_len))
-    }
-
-    fn make_stream_response(
-        &mut self,
-        chunk: Chunk,
-        warnings: EvalWarnings,
-    ) -> Result<StreamResponse> {
-        self.out_most_executor
-            .collect_exec_stats(&mut self.exec_stats);
-        self.last_streaming_ru_stats = Some(StreamingRuStats::from_exec_stats(&self.exec_stats));
-
-        let mut s_resp = StreamResponse::default();
-        s_resp.set_data(box_try!(chunk.write_to_bytes()));
-
-        s_resp.set_output_counts(
-            self.exec_stats
-                .scanned_rows_per_range
-                .iter()
-                .map(|v| *v as i64)
-                .collect(),
-        );
-
-        s_resp.set_warnings(warnings.warnings.into());
-        s_resp.set_warning_count(warnings.warning_cnt as i64);
-
-        self.exec_stats.clear();
-
-        Ok(s_resp)
     }
 }
 
 #[inline]
 fn encode_result_to_chunk(
     ctx: &mut EvalContext,
-    is_streaming: bool,
     encode_type: EncodeType,
     schema: &[FieldType],
     output_offsets: &[u32],
@@ -1357,7 +1213,7 @@ fn encode_result_to_chunk(
     let data = chunk.mut_rows_data();
     // Although `schema()` can be deeply nested, it is ok since we process data in
     // batch.
-    if is_streaming || encode_type == EncodeType::TypeDefault {
+    if encode_type == EncodeType::TypeDefault {
         data.reserve(
             result
                 .physical_columns
@@ -1662,7 +1518,6 @@ mod tests {
             MockStorage(Region::default(), vec![]),
             Some(MockRegionStorageAccessor::with_expect_mode()),
             Deadline::from_now(Duration::from_secs(300)),
-            1024,
             None,
             paging_size_bytes,
             u64::MAX,
@@ -1753,7 +1608,6 @@ mod tests {
                     FixtureStorage::from(rows.clone()).with_cacheable_data(),
                     StubAccessor::none(),
                     Deadline::from_now(Duration::from_secs(10)),
-                    1024,
                     None,
                     None,
                     cap,
@@ -1829,7 +1683,6 @@ mod tests {
             FixtureStorage::from(rows),
             StubAccessor::none(),
             Deadline::from_now(Duration::from_secs(10)),
-            1024,
             None,
             None,
             1,
@@ -2019,35 +1872,6 @@ mod tests {
             calls,
             cpu_us,
         )
-    }
-
-    #[test]
-    fn test_streaming_ru_stats_survive_exec_stats_clear() {
-        let mut runner = build_simple_runner_for_test();
-        runner.exec_stats.summary_per_executor[0] = ExecSummary {
-            time_processed_ns: 0,
-            num_produced_rows: 7,
-            num_iterations: 3,
-        };
-        runner.exec_stats.executor_types = vec![BatchExecType::TableScan];
-
-        let _ = runner
-            .make_stream_response(Chunk::default(), EvalWarnings::default())
-            .unwrap();
-
-        assert_eq!(runner.collect_executor_iterations(), 0);
-
-        let mut ru_v2 = kvrpcpb::Ruv2::default();
-        assert!(runner.take_streaming_ru_v2_metrics(&mut ru_v2, 123));
-        assert_eq!(ru_v2.get_coprocessor_response_bytes(), 123);
-        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 3);
-        assert_eq!(
-            ru_v2
-                .get_executor_inputs()
-                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
-            7
-        );
-        assert!(!runner.take_streaming_ru_v2_metrics(&mut ru_v2, 123));
     }
 
     #[test]
@@ -2461,7 +2285,6 @@ mod tests {
             let mut chk = Chunk::default();
             encode_result_to_chunk(
                 &mut ctx,
-                false,
                 tp,
                 &field_types,
                 &output_offsets,
@@ -2592,7 +2415,7 @@ mod tests {
         let mut ctx = EvalContext::default();
         let mut chunks = vec![vec![exist_chk], vec![]];
         let (record_len, bytes_len) = runner
-            .consume_and_encode_intermediate_results(&mut chunks, &mut ctx, false)
+            .consume_and_encode_intermediate_results(&mut chunks, &mut ctx)
             .unwrap();
 
         assert_eq!(record_len, 9);
@@ -2727,28 +2550,6 @@ mod tests {
     }
 
     #[test]
-    fn test_copr_runtime_budget_called_per_streaming_batch() {
-        let mut runner = build_simple_runner_for_test();
-        let (budget, calls, _cpu_us) = counting_runtime_budget();
-        runner.set_copr_runtime_budget(Some(budget));
-        runner.stream_row_limit = 4;
-
-        let mut last = build_n_rows_int_result(10, 2);
-        last.is_drained = Ok(BatchExecIsDrain::Drain);
-        let mut mock_executor = MockExecutor::new(
-            vec![FieldTypeTp::Long.into()],
-            vec![build_n_rows_int_result(0, 2), last],
-        );
-        mock_executor.scanned_range = Some((b"a".to_vec(), b"b".to_vec()).into());
-        runner.out_most_executor = Box::new(mock_executor);
-
-        let (resp, drained) = block_on(runner.handle_streaming_request()).unwrap();
-        assert!(resp.is_some());
-        assert!(drained);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
     fn test_copr_runtime_budget_called_for_unary_error_batch() {
         let mut runner = build_simple_runner_for_test();
         let (budget, calls, _cpu_us) = counting_runtime_budget();
@@ -2759,20 +2560,6 @@ mod tests {
         ));
 
         let _err = block_on(runner.handle_request()).unwrap_err();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn test_copr_runtime_budget_called_for_streaming_error_batch() {
-        let mut runner = build_simple_runner_for_test();
-        let (budget, calls, _cpu_us) = counting_runtime_budget();
-        runner.set_copr_runtime_budget(Some(budget));
-        runner.out_most_executor = Box::new(MockExecutor::new(
-            vec![FieldTypeTp::Long.into()],
-            vec![build_error_result_for_test()],
-        ));
-
-        let _err = block_on(runner.handle_streaming_request()).unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 

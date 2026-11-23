@@ -7,7 +7,6 @@ use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::{
     coprocessor::{KeyRange, Response},
-    kvrpcpb,
     metapb::Region,
 };
 use protobuf::Message;
@@ -19,7 +18,7 @@ use tidb_query_common::{
     },
 };
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
-use tipb::{DagRequest, SelectResponse, StreamResponse};
+use tipb::{DagRequest, SelectResponse};
 
 pub use self::storage_impl::TikvStorage;
 use crate::{
@@ -38,7 +37,6 @@ where
     extra_storage_accessor: Option<R>,
     data_version: Option<u64>,
     deadline: Deadline,
-    batch_row_limit: usize,
     is_cache_enabled: bool,
     paging_size: Option<u64>,
     paging_size_bytes: Option<u64>,
@@ -57,7 +55,6 @@ where
         store: S,
         extra_storage_accessor: Option<R>,
         deadline: Deadline,
-        batch_row_limit: usize,
         is_cache_enabled: bool,
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
@@ -71,7 +68,6 @@ where
             extra_storage_accessor,
             data_version: None,
             deadline,
-            batch_row_limit,
             is_cache_enabled,
             paging_size,
             paging_size_bytes,
@@ -96,7 +92,6 @@ where
             self.data_version,
             self.deadline,
             self.is_cache_enabled,
-            self.batch_row_limit,
             self.paging_size,
             self.paging_size_bytes,
             self.max_resp_size,
@@ -165,7 +160,6 @@ impl BatchDagHandler {
         data_version: Option<u64>,
         deadline: Deadline,
         is_cache_enabled: bool,
-        streaming_batch_limit: usize,
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
@@ -181,7 +175,6 @@ impl BatchDagHandler {
                 TikvStorage::new(store, is_cache_enabled),
                 extra_storage_accessor,
                 deadline,
-                streaming_batch_limit,
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
@@ -199,10 +192,6 @@ impl RequestHandler for BatchDagHandler {
         let result = self.runner.handle_request().await;
         handle_qe_response(result, self.runner.can_be_cached(), self.data_version)
             .map(HandlerOutput::ready)
-    }
-
-    async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
-        handle_qe_stream_response(self.runner.handle_streaming_request().await)
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -228,17 +217,6 @@ impl RequestHandler for BatchDagHandler {
 
     fn collect_executor_iterations(&self) -> u64 {
         self.runner.collect_executor_iterations()
-    }
-
-    fn set_ru_v2_metrics(&mut self, ru_v2: &mut kvrpcpb::Ruv2, resp_bytes: u64) {
-        if !self.runner.take_streaming_ru_v2_metrics(ru_v2, resp_bytes) {
-            let iterations = self.runner.collect_executor_iterations();
-            let mut inputs = kvrpcpb::ExecutorInputs::new();
-            self.runner.collect_executor_inputs(&mut inputs);
-            ru_v2.set_coprocessor_response_bytes(resp_bytes);
-            ru_v2.set_coprocessor_executor_iterations(iterations);
-            ru_v2.set_executor_inputs(inputs);
-        }
     }
 }
 
@@ -283,40 +261,6 @@ fn handle_qe_response(
                 resp.set_can_be_cached(can_be_cached);
                 resp.set_is_cache_hit(false);
                 Ok(resp)
-            }
-        },
-    }
-}
-
-fn handle_qe_stream_response(
-    result: tidb_query_common::Result<(Option<(StreamResponse, IntervalRange)>, bool)>,
-) -> Result<(Option<Response>, bool)> {
-    use tidb_query_common::error::{ErrorInner, EvaluateError};
-
-    use crate::coprocessor::Error;
-
-    match result {
-        Ok((Some((s_resp, range)), finished)) => {
-            let mut resp = Response::default();
-            resp.set_data(box_try!(s_resp.write_to_bytes()));
-            resp.mut_range().set_start(range.lower_inclusive);
-            resp.mut_range().set_end(range.upper_exclusive);
-            Ok((Some(resp), finished))
-        }
-        Ok((None, finished)) => Ok((None, finished)),
-        Err(err) => match *err.0 {
-            ErrorInner::Storage(err) => Err(err.into()),
-            ErrorInner::Evaluate(EvaluateError::DeadlineExceeded) => Err(Error::DeadlineExceeded),
-            ErrorInner::Evaluate(EvaluateError::KeyIsLocked(lock_info)) => {
-                Err(Error::Locked(lock_info))
-            }
-            ErrorInner::Evaluate(err) => {
-                let mut resp = Response::default();
-                let mut s_resp = StreamResponse::default();
-                s_resp.mut_error().set_code(err.code());
-                s_resp.mut_error().set_msg(err.to_string());
-                resp.set_data(box_try!(s_resp.write_to_bytes()));
-                Ok((Some(resp), true))
             }
         },
     }

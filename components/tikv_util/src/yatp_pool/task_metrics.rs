@@ -344,7 +344,10 @@ mod tests {
     fn exported_keyspace_series(pool: &str, keyspace: &str) -> usize {
         prometheus::gather()
             .iter()
-            .filter(|family| family.get_name().starts_with("tikv_yatp_pool_keyspace_"))
+            .filter(|family| {
+                let name = family.get_name();
+                name.starts_with("tikv_yatp_pool_keyspace_") || name.starts_with("tikv_rpc_worker_")
+            })
             .flat_map(|family| family.get_metric())
             .filter(|metric| {
                 let labels = metric.get_label();
@@ -361,12 +364,15 @@ mod tests {
     #[test]
     fn test_task_metrics_cleanup_removes_suspended_task_series_and_recreates() {
         const NAME: &str = "task-metrics-cleanup";
+        // Seven generic series and one poll-CPU series per RPC task type are
+        // created eagerly. Heavy-codec series are created on observation.
+        const EAGER_SERIES: usize = 7 + RpcTaskMetricType::COUNT;
         let registry = create_keyspace_metrics(NAME);
         let mut pending = observer(&registry, 1);
         pending.on_poll_end(Duration::from_micros(1), Duration::from_micros(2), false);
         drop(observer(&registry, 2));
-        assert_eq!(exported_keyspace_series(NAME, "1"), 9);
-        assert_eq!(exported_keyspace_series(NAME, "2"), 9);
+        assert_eq!(exported_keyspace_series(NAME, "1"), EAGER_SERIES);
+        assert_eq!(exported_keyspace_series(NAME, "2"), EAGER_SERIES);
         let now = crate::yatp_pool::now_coarse_secs() + 700;
         // A suspended task only keeps a weak handle, so both keyspaces are
         // removable.
@@ -375,7 +381,7 @@ mod tests {
         assert_eq!(exported_keyspace_series(NAME, "2"), 0);
         // The next poll of the suspended task recreates the metrics target.
         pending.on_poll_end(Duration::ZERO, Duration::from_micros(1), true);
-        assert_eq!(exported_keyspace_series(NAME, "1"), 9);
+        assert_eq!(exported_keyspace_series(NAME, "1"), EAGER_SERIES);
         assert_eq!(
             YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC
                 .with_label_values(&[NAME, "1"])

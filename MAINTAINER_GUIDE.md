@@ -342,9 +342,13 @@ High-level sequence (simplified):
 9) Start schema manager and remote compaction registration.
 
 Shutdown principles:
-- Use a central controller to stop background loops.
+- Irreversibly close shared worker admission and stop registration/background
+  loops before draining accepted execution, including detached work and batch
+  finalization. Readiness and all enabled transports observe the same closure.
+- Keep transport, fair-executor, IO and metering owners alive until drain
+  completes; finish HTTP responses before stopping services and runtimes.
+  Elapsed time alone is not evidence that detached work stopped.
 - Stop replication_worker and join its threads cleanly.
-- Close runtimes after pending tasks finish or time out.
 
 ## 6. Data model and metadata contracts
 

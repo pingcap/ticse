@@ -362,6 +362,15 @@ impl<E: Engine> Endpoint<E> {
         // task suspending duration.
         let processed_time =
             Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns);
+        // Remote runs are skipped: their process time excludes the cop-worker wait.
+        with_tls_tracker(|tls_tracker| {
+            let reason = tls_tracker.req_info.remote_decision_reason;
+            if !reason.is_empty() && !tls_tracker.req_info.is_remote {
+                COPR_REMOTE_DECISION_DURATION_HISTOGRAM
+                    .with_label_values(&[reason])
+                    .observe(processed_time.as_secs_f64());
+            }
+        });
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
