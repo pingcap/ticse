@@ -112,6 +112,10 @@ pub struct Config {
     /// The maximum delay duration for delete range.
     #[online_config(skip)]
     pub max_del_range_delay: ReadableDuration,
+    /// Clear files, encryption and storage class when permanently retiring a
+    /// whole keyspace. Enable only after all replicas and replay readers
+    /// upgrade.
+    pub enable_whole_keyspace_cleanup: bool,
     #[online_config(skip)]
     pub compaction_request_version: u32,
     /// The ratio threshold of tombstone entries to trigger compaction.
@@ -312,6 +316,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             max_del_range_delay: ReadableDuration::secs(3600),
+            enable_whole_keyspace_cleanup: false,
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
@@ -531,6 +536,8 @@ mod tests {
     fn test_online_configurable_field_set_is_locked() {
         let cfg = Config::default();
         let mut new_cfg = cfg.clone();
+        assert!(!cfg.enable_whole_keyspace_cleanup);
+        new_cfg.enable_whole_keyspace_cleanup = true;
         new_cfg.remote_worker_addr = "x".to_string();
         new_cfg.remote_coprocessor_addr = "x".to_string();
         new_cfg.remote_coprocessor_min_blocks_size = cfg.remote_coprocessor_min_blocks_size + 1;
@@ -549,6 +556,7 @@ mod tests {
         new_cfg.file_gc_compaction_max_overlap_ratio = 10.0;
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
+            "enable_whole_keyspace_cleanup",
             "remote_worker_addr",
             "remote_coprocessor_addr",
             "remote_coprocessor_min_blocks_size",

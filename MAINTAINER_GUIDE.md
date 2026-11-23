@@ -717,6 +717,9 @@ rfengine snapshots provide Raft log state for recovery and backup.
 Why this matters:
 - Snapshot data must align with the Raft state and shard metadata.
 - Applying snapshots out of order can corrupt shard layout.
+- Permanent whole-keyspace cleanup checkpoints the empty shard at its Raft
+  index and term, so recovery does not need the retired encryption key for
+  older logs.
 
 ### 10.2 Split and merge safety
 

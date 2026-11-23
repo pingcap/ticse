@@ -1064,6 +1064,13 @@ Encryption flow.
   key should be handled by an explicit unsafe recovery flow rather than hidden
   peer lifecycle shortcuts.
 - Custom logs that are metadata only are not encrypted.
+- `SwitchMemTable` is also plaintext: it can be queued behind a whole-keyspace
+  DestroyRange marked `clear_keyspace` that clears the old key. Cleanup resets
+  Peer encryption state during metadata preprocessing and Applier state after
+  engine apply.
+- The default-off `kvengine.enable-whole-keyspace-cleanup` gate controls new
+  DestroyRange cleanup markers. Apply and replay follow those replicated
+  markers even when the local gate is off.
 
 Snapshot and encryption.
 - Snapshot change sets may carry encrypted properties.
@@ -1107,6 +1114,12 @@ Recover handler overview.
 - `RecoverHandler` loads region meta and raft state from rfengine.
 - It replays entries from applied index to last preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
+- Whole-keyspace cleanup persists a full empty checkpoint at its Raft index
+  and term. Replacing the metadata base and diffs together lets normal and
+  parent recovery skip obsolete encrypted logs after the key is removed.
+- Persisted removal of encryption or storage-class metadata takes precedence
+  over covered historical property logs, including during parent recovery.
+  Other property logs still replay when needed for memtable-switch side effects.
 - If replay reaches an encrypted raft command that cannot be parsed or
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region

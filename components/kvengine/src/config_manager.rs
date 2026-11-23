@@ -220,6 +220,7 @@ impl ConfigManager for KvEngineConfigManager {
         let update_file_gc_trigger_interval =
             change.contains_key("file_gc_compaction_min_interval");
         let update_file_gc_allow_l3 = change.contains_key("file_gc_compaction_allow_l3");
+        let update_whole_keyspace_cleanup = change.contains_key("enable_whole_keyspace_cleanup");
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects)?;
         }
@@ -251,6 +252,11 @@ impl ConfigManager for KvEngineConfigManager {
             let cfg = self.config.value();
             self.opts
                 .set_file_gc_compaction_allow_l3(cfg.file_gc_compaction_allow_l3);
+        }
+        if update_whole_keyspace_cleanup {
+            self.opts.set_enable_whole_keyspace_cleanup(
+                self.config.value().enable_whole_keyspace_cleanup,
+            );
         }
         if update_file_gc_ratio_opts || update_file_gc_allow_l3 {
             self.opts

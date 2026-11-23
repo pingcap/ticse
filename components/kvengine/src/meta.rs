@@ -159,8 +159,8 @@ pub struct ShardMeta {
     pub(crate) properties: Properties,
     pub base_version: u64,
 
-    /// `data_sequence` is the raft log index of data included in the latest L0
-    /// file.
+    /// Raft log index covered by persisted data, including an empty checkpoint
+    /// after whole-keyspace cleanup or advancement past data-free logs.
     ///
     /// Note: if meta is not initial flushed, the data persisted log index
     /// should be got from parent. Use `ShardMeta::data_persisted_log_index`.
@@ -1157,9 +1157,21 @@ impl ShardMeta {
         // ChangeSet of DestroyRange contains the corresponding delete-prefixes which
         // should be cleaned up.
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
+        let done = DeletePrefixes::unmarshal(cs.get_property_value(), self.range.keyspace_id);
+        if cs.get_destroy_range().get_clear_keyspace() {
+            assert!(done.covers_keyspace_shard(&self.range));
+            self.files.clear();
+            self.blob_id_map.clear();
+            self.schema.clear(self.schema.restore_ver());
+            self.clear_columnar_related_meta();
+            self.txn_file_locks = TxnFileLocks::from_lock_txn_files(cs.sequence, &[]);
+            self.del_property(ENCRYPTION_KEY);
+            self.del_property(ENCRYPTION_META_KEY);
+            self.del_property(STORAGE_CLASS_KEY);
+            self.del_property(TXN_FILE_REF);
+        }
         if let Some(data) = self.properties.get(DEL_PREFIXES_KEY) {
             let old = DeletePrefixes::unmarshal(data.chunk(), self.range.keyspace_id);
-            let done = DeletePrefixes::unmarshal(cs.get_property_value(), self.range.keyspace_id);
             let new = old.split(&done);
             self.properties.set(DEL_PREFIXES_KEY, &new.marshal());
             info!(
@@ -2708,6 +2720,33 @@ mod tests {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
         field
+    }
+
+    #[test]
+    fn test_destroy_range_requires_whole_keyspace_coverage() {
+        let (prefix, end) = ApiV2::get_txn_keyspace_range(255);
+        let middle = [prefix.as_slice(), b"m"].concat();
+        let (_, next_end) = ApiV2::get_txn_keyspace_range(256);
+        let prefixes = DeletePrefixes::new_with_keyspace_id(255).merge_prefix(&prefix);
+        for (start, end, covered) in [
+            (&prefix[..], &end[..], true),
+            (&prefix[..], &middle[..], true),
+            (&middle[..], &end[..], true),
+            (&prefix[..], &next_end[..], false),
+            (b"", &end[..], false),
+            (&prefix[..], b"", false),
+        ] {
+            assert_eq!(
+                prefixes.covers_keyspace_shard(&ShardRange::new(start, end)),
+                covered
+            );
+        }
+
+        assert!(
+            !DeletePrefixes::new_with_keyspace_id(255)
+                .merge_prefix(&middle)
+                .covers_keyspace_shard(&ShardRange::new(&prefix, &end))
+        );
     }
 
     // Helper to create a ShardMeta with files for testing.

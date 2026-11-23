@@ -564,6 +564,13 @@
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true
 
+## Permanently clear files, encryption and storage class on shards fully covered
+## by a whole-keyspace deletion. Online configurable; keep false while rolling
+## upgrading servers and metadata replay readers, then enable on every server.
+## Retired keyspaces must never receive writes or be used for restore.
+## Already replicated cleanup logs still apply after disabling this option.
+# enable-whole-keyspace-cleanup = false
+
 [raftstore]
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
 ## Requires restart and a PD version supporting WatchGCStates. When enabled,

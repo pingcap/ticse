@@ -2279,6 +2279,10 @@ impl Applier {
             );
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
+        } else if cs.has_destroy_range() {
+            if let Some(shard) = ctx.engine.get_shard(cs.shard_id) {
+                self.encryption_state = shard.get_encryption_state();
+            }
         }
     }
 

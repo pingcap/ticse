@@ -2965,10 +2965,17 @@ impl PreprocessRef<'_> {
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
+        let clear_keyspace = cs.has_destroy_range() && cs.get_destroy_range().get_clear_keyspace();
         let (reload_snap, prepare_type) = {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
+            if clear_keyspace {
+                // The retired shard is empty at this index. Checkpoint it before
+                // dropping its key so recovery skips older encrypted control logs.
+                shard_meta.data_sequence = entry.index;
+                shard_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
+            }
             let new_sc_spec = shard_meta.get_storage_class_spec();
             info!(
                 "shard meta apply change set {:?}", &cs;
@@ -3001,7 +3008,9 @@ impl PreprocessRef<'_> {
             } else {
                 FilePrepareType::from_shard_meta(shard_meta)
             };
-            if ctx.cfg.enable_kv_engine_meta_diff {
+            // Cleanup's new index and term are not in the original change set;
+            // replace the metadata base so diff rewrites retain this boundary.
+            if ctx.cfg.enable_kv_engine_meta_diff && !clear_keyspace {
                 write_engine_meta_diff(
                     ctx.raft,
                     &mut ctx.writes,
@@ -3040,6 +3049,11 @@ impl PreprocessRef<'_> {
                 );
             }
         }
+        // Prepared output files still use the key from before the cleanup.
+        let encryption_state = self.encryption_state.clone();
+        if clear_keyspace {
+            self.set_encryption_state(EncryptionState::Disabled);
+        }
         let release_cause = if cs.has_initial_flush() {
             Some("initial_flush")
         } else if cs.has_restore_shard() {
@@ -3056,7 +3070,7 @@ impl PreprocessRef<'_> {
 
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
-            encryption_state: self.encryption_state.clone(),
+            encryption_state,
             reload_snap,
             prepare_type,
         });
@@ -4773,6 +4787,10 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
+            if data.first() == Some(&(CustomRaftLogType::SwitchMemTable as u8)) {
+                // This control log can be queued behind cleanup of the old key.
+                return Ok(ctx);
+            }
             if rlog::is_engine_meta_log(data)
                 || rlog::is_trigger_trim_over_bound(data)
                 || rlog::is_txn_file_ref(data)
@@ -6144,6 +6162,11 @@ mod tests {
         let mut txn_file = RaftCmdRequest::default();
         txn_file.set_custom_request(builder.build());
 
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(0);
+        let mut switch_memtable = RaftCmdRequest::default();
+        switch_memtable.set_custom_request(builder.build());
+
         let mut malformed = write.clone();
         malformed.mut_custom_request().mut_data()[1] = 1;
         let mut one_pc = write.clone();
@@ -6180,6 +6203,11 @@ mod tests {
                 } else {
                     EncryptionState::Disabled
                 };
+                let switch_context = fsm
+                    .peer
+                    .pre_propose(&mut raft_ctx, &mut switch_memtable, false)
+                    .unwrap();
+                assert!(switch_context.is_empty());
                 for (mut req, inline_mvcc, allowed) in [
                     (write.clone(), true, true),
                     (write.clone(), false, false),

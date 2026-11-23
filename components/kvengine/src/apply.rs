@@ -986,17 +986,40 @@ impl EngineCore {
         let tc = cs.get_destroy_range();
         let mut del_files = HashMap::new();
         let mut builder = ShardDataBuilder::new(data.clone());
-        self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.keyspace_id);
-        shard.set_data(builder.build());
-        if cs.has_fts_update() {
-            self.apply_fts_update(shard, cs);
+        let clear_keyspace = tc.get_clear_keyspace();
+        if clear_keyspace {
+            assert!(done.covers_keyspace_shard(&shard.range));
+            // Whole-keyspace destroy is permanent retirement. Remove every file
+            // reference, including blobs and indexes, before dropping its key.
+            del_files.extend(
+                data.get_all_files_with_type()
+                    .into_iter()
+                    .map(|(file_type, id)| (id, file_type)),
+            );
+            builder.clear_files();
+            shard.set_data(builder.build());
+        } else {
+            self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
+            shard.set_data(builder.build());
+            if cs.has_fts_update() {
+                self.apply_fts_update(shard, cs);
+            }
         }
         let del_prefixes = shard.get_del_prefixes();
         let new_del_prefixes = del_prefixes.split(&done);
         shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
         self.remove_dfs_files(shard, del_files);
+        if clear_keyspace {
+            shard.del_property(ENCRYPTION_KEY);
+            shard.del_property(ENCRYPTION_META_KEY);
+            shard.del_property(STORAGE_CLASS_KEY);
+            shard.del_property(TXN_FILE_REF);
+            shard.set_encryption_state(EncryptionState::Disabled);
+            self.encryption_key_manager
+                .deregister_current_key_for_shard(shard.id);
+        }
     }
 
     fn apply_truncate_ts(&self, shard: &Shard, cs: &ChangeSet) {

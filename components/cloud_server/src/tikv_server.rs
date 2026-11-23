@@ -1564,6 +1564,7 @@ impl TikvServer {
         kv_opts.blob_table_build_options = conf.kvengine.blob_table_build_options;
         kv_opts.allow_fallback_local = conf.dfs.allow_fallback_local;
         kv_opts.max_del_range_delay = conf.kvengine.max_del_range_delay.into();
+        kv_opts.set_enable_whole_keyspace_cleanup(conf.kvengine.enable_whole_keyspace_cleanup);
         kv_opts.compaction_request_version = conf.kvengine.compaction_request_version;
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
