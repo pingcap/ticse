@@ -95,7 +95,7 @@ message RaftLogSegmentRef {
     uint64 segment_id = 2;
     // Uses rfengine CompressionType values.
     uint32 compression_type = 3;
-    // Blocks are ordered by (entry_type, region_id) and stored contiguously.
+    // Unordered references to blocks stored contiguously in the segment object.
     repeated RaftLogSegmentBlockRef block_refs = 4;
 }
 
