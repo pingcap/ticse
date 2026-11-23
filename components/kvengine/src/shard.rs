@@ -2711,7 +2711,7 @@ impl Shard {
         }
 
         if let Some((tombs, write_entries, tombs_ratio)) =
-            self.major_tombstone_ratio(&data, gc_safe_point, file_gc_enabled)
+            self.check_tombstones_for_major_compaction(&data, gc_safe_point, file_gc_enabled)
         {
             let mut priority = self.compaction_priority.write().unwrap();
             if priority.is_none() {
@@ -2762,11 +2762,23 @@ impl Shard {
         false
     }
 
+    /// Whether a file-GC candidate's overlap with the lower level stays within
+    /// `file_gc_compaction_max_overlap_ratio`. Shared by
+    /// `find_file_gc_candidate_level`, `find_file_gc_candidate_l0`, and the
+    /// wakeup hint so all three apply the identical overlap gate; a
+    /// mismatch would wake a tick the candidate scan rejects, or hide a
+    /// real candidate.
+    fn file_gc_overlap_within_limit(candidate_size: u64, lower_bytes: u64, limit: f64) -> bool {
+        file_gc_overlap_byte_ratio(candidate_size, lower_bytes) <= limit
+    }
+
+    /// Return the tombstone count, write-entry count and ratio when both
+    /// tombstone thresholds for major compaction are met.
     /// Check L2+ independently so L1 writes cannot dilute its ratio. The
     /// fallback adds all L1 keys to the denominator. Only shard-owned SSTs
     /// with `max_ts < gc_safe_point` contribute deletions, and only when
     /// file GC is disabled or its picker skips them.
-    fn major_tombstone_ratio(
+    fn check_tombstones_for_major_compaction(
         &self,
         data: &ShardData,
         gc_safe_point: u64,
@@ -2889,7 +2901,7 @@ impl Shard {
             lower_bytes,
             expand_neighbors: true,
         };
-        if file_gc_overlap_byte_ratio(tbl.size(), lower_bytes) <= limit {
+        if Self::file_gc_overlap_within_limit(tbl.size(), lower_bytes, limit) {
             return Some(candidate);
         }
         // A small L1 may use the budget of one target-sized SST when its
@@ -2932,8 +2944,10 @@ impl Shard {
             return None;
         }
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
-        let overlap = file_gc_overlap_ratio(l0.data_bound(), l0.size(), l1_tables);
-        (overlap <= self.opt.file_gc_compaction_max_overlap_ratio()).then_some(ratio)
+        let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
+        let lower_bytes = Engine::sum_tbl_size(&l1_tables[left..right]);
+        let limit = self.opt.file_gc_compaction_max_overlap_ratio();
+        Self::file_gc_overlap_within_limit(l0.size(), lower_bytes, limit).then_some(ratio)
     }
 
     /// Find a file-level GC candidate SST in WRITE_CF levels
