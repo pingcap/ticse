@@ -119,10 +119,6 @@ impl Runnable for GcRunner {
     type Task = GcTask;
 
     fn run(&mut self, task: GcTask) {
-        if matches!(task, GcTask::CollectRetiredFiles) {
-            self.collect_retired_files();
-            return;
-        }
         if let Some(cfg_tracker) = self.cfg_tracker.as_mut() {
             if let Some(c) = cfg_tracker.any_new() {
                 self.timeout = c.local_file_gc_timeout.0;
@@ -130,6 +126,11 @@ impl Runnable for GcRunner {
                     ia_gc_runner.set_meta_lifetime(ReadableDuration(self.timeout));
                 }
             }
+        }
+
+        if matches!(task, GcTask::CollectRetiredFiles) {
+            self.collect_retired_files();
+            return;
         }
 
         if let Err(err) = self.gc_kv_files() {
@@ -217,10 +218,24 @@ impl GcRunner {
                 .take_retired_file_ids()
                 .filter(|(_, ids)| !ids.is_empty()),
         );
+        self.expire_retired_files();
         fail_point!("after_collect_retired_file_ids");
     }
 
+    fn expire_retired_files(&mut self) {
+        // Preserve batch order so shared IDs survive until their latest retirement.
+        while self
+            .retired_files
+            .front()
+            .is_some_and(|(at, _)| at.saturating_elapsed() >= self.timeout)
+        {
+            self.retired_files.pop_front();
+        }
+    }
+
     fn gc_kv_files(&mut self) -> kvengine::Result<()> {
+        // Reclaim expired IDs even when directory or live-file collection fails.
+        self.expire_retired_files();
         // Take a snapshot of the filesystem at the beginning of GC process.
         let collect_fs_files = self.collect_files_from_dir()?;
         LOCAL_FILES
@@ -231,15 +246,6 @@ impl GcRunner {
         // removal.
         fail_point!("before_gc_collect_retired_files");
         self.collect_retired_files();
-        // Expire and copy IDs on this worker, outside the retirement mutex.
-        // Preserve batch order so shared IDs survive until their latest retirement.
-        while self
-            .retired_files
-            .front()
-            .is_some_and(|(at, _)| at.saturating_elapsed() >= self.timeout)
-        {
-            self.retired_files.pop_front();
-        }
         collect_file_ids.skip_gc_file_ids.extend(
             self.retired_files
                 .iter()
@@ -846,6 +852,56 @@ mod tests {
         assert!(path.exists());
         assert_eq!(gc.retired_files.len(), 1);
         // Expire the surviving retirement, with no sleep or mtime modification.
+        gc.retired_files.front_mut().unwrap().0 -= grace;
+        gc.run(GcTask::Gc);
+        assert!(!path.exists());
+        assert!(gc.retired_files.is_empty());
+    }
+
+    #[test]
+    fn test_retired_file_gc_expires_batches_when_directory_scan_fails() {
+        let (engine, _) = kvengine::test_engine::new_test_engine();
+        kvengine::test_engine::install_lock_cf_test_table(&engine, 9001, &[(1, b"value".to_vec())]);
+        let shard = engine.get_shard(1).unwrap();
+        let dir = engine.opts.local_dirs[0].clone();
+        let path = dir.join(kvengine::new_sst_filename(9001));
+        fs::write(&path, b"file").unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap();
+        let grace = Duration::from_secs(1800);
+        let mut gc = GcRunner::new(engine.engine.clone(), None, grace);
+        let hidden = dir.with_extension("hidden");
+        fs::rename(&dir, &hidden).unwrap();
+
+        engine.remove_shard(1);
+        gc.run(GcTask::CollectRetiredFiles);
+        for _ in 0..8 {
+            // A notification must expire the old occurrence of this same ID.
+            gc.retired_files.front_mut().unwrap().0 -= grace;
+            engine.insert_shard(shard.clone());
+            engine.remove_shard(1);
+            gc.run(GcTask::CollectRetiredFiles);
+            assert_eq!(gc.retired_files.len(), 1);
+            assert_eq!(gc.retired_files.front().unwrap().1.as_ref(), &[9001]);
+            gc.gc_kv_files().unwrap_err();
+            assert_eq!(gc.retired_files.len(), 1);
+
+            // With no new notification, a failed full scan must still expire it.
+            gc.retired_files.front_mut().unwrap().0 -= grace;
+            gc.gc_kv_files().unwrap_err();
+            assert!(gc.retired_files.is_empty());
+            engine.insert_shard(shard.clone());
+            engine.remove_shard(1);
+            gc.run(GcTask::CollectRetiredFiles);
+        }
+        fs::rename(hidden, &dir).unwrap();
+        gc.run(GcTask::Gc);
+        assert!(
+            path.exists(),
+            "the latest retirement still protects the file"
+        );
         gc.retired_files.front_mut().unwrap().0 -= grace;
         gc.run(GcTask::Gc);
         assert!(!path.exists());
