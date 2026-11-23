@@ -1120,9 +1120,6 @@ Recover handler overview.
 - Whole-keyspace cleanup persists a full empty checkpoint at its Raft index
   and term. Replacing the metadata base and diffs together lets normal and
   parent recovery skip obsolete encrypted logs after the key is removed.
-- Persisted removal of encryption or storage-class metadata takes precedence
-  over covered historical property logs, including during parent recovery.
-  Other property logs still replay when needed for memtable-switch side effects.
 - If replay reaches an encrypted raft command that cannot be parsed or
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region

@@ -8,8 +8,8 @@ use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionKeyError, EncryptionState, ToEncryptionState};
 use collections::HashSet;
 use kvengine::{
-    ENCRYPTION_KEY, ENCRYPTION_META_KEY, Engine, FilePrepareType, IoType, PrepareOpts,
-    STORAGE_CLASS_KEY, Shard, ShardMeta, collect_snap_lock_txn_file_refs,
+    Engine, FilePrepareType, IoType, PrepareOpts, Shard, ShardMeta,
+    collect_snap_lock_txn_file_refs,
     table::{
         SnapVersion,
         tiny_meta::{MetaPackReader, MetaPackScheduler},
@@ -332,35 +332,20 @@ impl RecoverHandler {
                     let encryption_state = encryption_key.to_encryption_state();
                     prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_state)?;
                 }
-                let cs = if rlog::is_engine_meta_log(custom.data) {
-                    Some(if is_parent {
-                        // Parent files may already be missing. Decode without preparing them.
-                        custom.get_change_set().unwrap()
-                    } else {
-                        recover_change_set(
-                            ctx,
-                            e,
-                            meta,
-                            encryption_key.as_ref(),
-                            &custom,
-                            self.meta_pack_reader.as_ref(),
-                        )?
-                    })
+                let cs = if rlog::is_engine_meta_log(custom.data) && !is_parent {
+                    // parent table may failed to apply change set, because write cf sst is mising.
+                    Some(recover_change_set(
+                        ctx,
+                        e,
+                        meta,
+                        encryption_key.as_ref(),
+                        &custom,
+                        self.meta_pack_reader.as_ref(),
+                    )?)
                 } else {
                     None
                 };
-                let should_replay = cs.as_ref().is_none_or(|cs| {
-                    // Cleanup can persist beyond the data sequence. Older metadata-only
-                    // properties must not undo its removals during memtable recovery.
-                    let property = cs.get_property_key();
-                    let restores_cleared_property = matches!(
-                        property,
-                        ENCRYPTION_KEY | ENCRYPTION_META_KEY | STORAGE_CLASS_KEY
-                    ) && e.index <= meta.seq
-                        && meta.get_property(property).is_none();
-                    !restores_cleared_property && (is_parent || is_change_set_affect_mem_table(cs))
-                });
-                if should_replay {
+                if cs.as_ref().is_none_or(is_change_set_affect_mem_table) {
                     match applier.exec_custom_log_may_pause(
                         ctx,
                         TraceContext::default(),
@@ -386,8 +371,6 @@ impl RecoverHandler {
             applier.apply_state.applied_index_term = ctx.exec_log_term;
         }
         if let Some(last_entry) = entries.last() {
-            // Skipped metadata and empty entries still determine the recovered apply term.
-            shard.set_property(TERM_KEY, &last_entry.term.to_le_bytes());
             shard.update_write_sequence_on_recover(last_entry.index);
         }
         Ok(())
