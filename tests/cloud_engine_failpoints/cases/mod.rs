@@ -27,7 +27,6 @@ mod test_read_pool_task_details;
 mod test_remote_coprocessor;
 mod test_rfengine;
 mod test_rfstore_online_config;
-mod test_rpc_worker;
 mod test_snapshot_cache;
 mod test_split_region;
 mod test_transaction;

@@ -40,7 +40,6 @@ pub mod config;
 pub mod coprocessor;
 pub mod import;
 pub mod read_pool;
-pub mod rpc_worker;
 pub mod server;
 pub mod storage;
 
