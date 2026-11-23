@@ -2924,12 +2924,7 @@ impl Engine {
             info!("{} no upper level {} table", tag, level - 1);
             return None;
         }
-        let no_lower_tables: [sstable::SsTable; 0] = [];
-        let lower_tables: &[sstable::SsTable] = if is_bottommost_level {
-            &no_lower_tables
-        } else {
-            &scf.levels[level].tables
-        };
+        let lower_tables = scf.next_level_tables(level);
         let shard_bound = shard.data_bound();
         let upper_level_bound = upper_level.get_data_bound().unwrap();
         let upper_level_candidates = if file_gc {
@@ -3132,30 +3127,9 @@ impl Engine {
         level: usize,
     ) -> Option<L1PlusInputPick> {
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
-        let ratio_threshold = self.opts.file_gc_compaction_ratio();
-        let max_overlap_ratio = self.opts.file_gc_compaction_max_overlap_ratio();
-        let mut best_idx: Option<usize> = None;
-        let mut best_ratio = 0.0_f64;
-        for (i, tbl) in candidates.iter().enumerate() {
-            if tbl.max_ts > gc_safe_point {
-                continue;
-            }
-            let Some(ratio) = file_gc_ratio(tbl) else {
-                continue;
-            };
-            if ratio < ratio_threshold {
-                continue;
-            }
-            if file_gc_overlap_ratio(tbl.data_bound(), tbl.size(), lower_tables) > max_overlap_ratio
-            {
-                continue;
-            }
-            if ratio > best_ratio {
-                best_ratio = ratio;
-                best_idx = Some(i);
-            }
-        }
-        let Some(candidate_idx) = best_idx else {
+        let Some((candidate_idx, ratio)) =
+            shard.pick_file_gc_candidate(candidates, level, lower_tables, gc_safe_point)
+        else {
             debug!(
                 "{} file-gc candidate disappeared between tick and pick L{} CF{}",
                 tag, level, cf;
@@ -3171,7 +3145,7 @@ impl Engine {
             "{} pick file-gc candidate L{} CF{}",
             tag, level, cf;
             "candidate_id" => tbl.id(),
-            "ratio" => best_ratio,
+            "ratio" => ratio,
         );
         Some(L1PlusInputPick {
             upper_left_idx: candidate_idx,
@@ -4636,16 +4610,21 @@ struct L1PlusInputPick {
 }
 
 /// Overlap ratio of a file-GC candidate against `lower_tables`:
-/// `overlap-size / candidate-size`. Shared by the overlap gate, the picker
-/// re-check, and the obsolete-file diagnostic so all read the identical value.
+/// `overlap-size / candidate-size`. Counts each intersecting SST in full.
 pub(crate) fn file_gc_overlap_ratio(
     bound: DataBound<'_>,
     candidate_size: u64,
     lower_tables: &[SsTable],
 ) -> f64 {
     let (left, right) = bound.get_overlap_data_sets(lower_tables);
-    let overlap_size: u64 = lower_tables[left..right].iter().map(|t| t.size()).sum();
-    overlap_size as f64 / candidate_size.max(1) as f64
+    file_gc_overlap_byte_ratio(candidate_size, &lower_tables[left..right])
+}
+
+/// Byte overlap for the intersecting SSTs. Shared by the overlap gate, the
+/// picker re-check, and the obsolete-file diagnostic so all read the identical
+/// value.
+pub(crate) fn file_gc_overlap_byte_ratio(candidate_size: u64, overlap: &[SsTable]) -> f64 {
+    Engine::sum_tbl_size(overlap) as f64 / candidate_size.max(1) as f64
 }
 
 /// File-level reclaimable ratio of an L1+ SSTable: the share of physical

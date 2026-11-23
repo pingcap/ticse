@@ -4395,7 +4395,8 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-            if shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf) {
+            let file_gc_tick = self.ctx.cfg.file_gc_compaction_check_tick_interval;
+            if shard.try_set_gc_compaction_priority(gc_safe_point, file_gc_tick.as_millis() > 0) {
                 kv.trigger_compact(shard.id_ver());
             }
         }
@@ -4448,7 +4449,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         // Yield to in-flight compaction, existing priority, and pending
-        // higher-priority ops (mirrors `Shard::check_need_gc_compaction`). Not
+        // higher-priority ops (mirrors `Shard::try_set_gc_compaction_priority`). Not
         // counted: these are expected, per-tick-persistent yields whose counts
         // would swamp the skip counter with no diagnostic value.
         if shard.is_compacting()

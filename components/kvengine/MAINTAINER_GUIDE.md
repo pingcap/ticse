@@ -1098,6 +1098,9 @@ Why:
   below 5% of capacity, because compaction can create replacement local files
   before local file GC removes obsolete ones.
 - Tombstone GC uses tombstone count and tombstone ratio thresholds.
+  L2+ qualifies independently. If it falls short, mature deletions in
+  shard-owned L1 files count when file GC is disabled or skips the file.
+  Both paths discount possible historical tombstones in L1.
 - Old-version-data GC uses compressed old data block bytes from the SST footer.
   It requires both `kvengine.compaction-old-data-size` and
   `kvengine.compaction-old-data-ratio` to pass.

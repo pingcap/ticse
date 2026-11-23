@@ -746,7 +746,7 @@ lazy_static! {
     ).unwrap();
     pub static ref ENGINE_FILE_GC_OBSOLETE_OVERLAP: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_file_gc_obsolete_overlap",
-        "Number of WRITE_CF ratio-passing obsolete files bucketed by overlap ratio; read file_gc_compaction_max_overlap_ratio as a line, files right of it are stuck on the overlap gate",
+        "WRITE_CF obsolete files meeting the reclaim threshold, bucketed by overlapping lower-level bytes per candidate byte. Above file_gc_compaction_max_overlap_ratio, L1 candidates can still qualify by entry count.",
         &["overlap_bucket"]
     ).unwrap();
 }

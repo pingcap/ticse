@@ -44,7 +44,7 @@ pub(crate) const DEFAULT_FILE_GC_COMPACTION_RATIO: f64 = 0.3;
 // Each level is 10x the size of the one above, so with uniformly distributed
 // keys an upper-level file overlaps about 10x its size in the level below.
 // That 10x is the write amplification a normal size-triggered compaction
-// already pays. We cap file-GC compaction at 15x, slightly above that
+// already pays. We cap file-GC byte overlap at 15x, slightly above that
 // baseline, to keep reclaim work conservative and avoid high write
 // amplification from thin-spread reclaimable data.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO: f64 = 15.0;
@@ -130,6 +130,9 @@ pub struct Config {
     /// multiple of its own size: thin-spread reclaimable data helps scans
     /// little while the merge pulls in all that lower data. Set very large
     /// to disable.
+    /// A shard-owned L1 file whose latest deletions meet
+    /// `file_gc_compaction_ratio` can also pass this limit in overlapping
+    /// L2 keys per deletion.
     pub file_gc_compaction_max_overlap_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,

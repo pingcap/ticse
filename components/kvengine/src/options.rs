@@ -119,7 +119,8 @@ pub struct Options {
     /// compaction. f64 bits in an atomic so online config can update it.
     file_gc_compaction_ratio: AtomicU64,
     /// Skip a file-level GC candidate when its lower-level overlap exceeds this
-    /// multiple of its own size. f64 bits in an atomic so online config can
+    /// multiple of its own size, unless a delete-heavy L1 file qualifies by
+    /// entry count. f64 bits in an atomic so online config can
     /// update it.
     file_gc_compaction_max_overlap_ratio: AtomicU64,
     /// Monotonic-ns time of the last online change to a file-GC knob the

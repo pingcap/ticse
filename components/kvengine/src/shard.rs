@@ -2662,6 +2662,7 @@ impl Shard {
     }
 
     /// Check whether to trigger GC-related compaction.
+    /// Return true after setting the priority so the caller can trigger it.
     ///
     /// Due to high costs of major compaction, the current strategies are
     /// relatively conservative.
@@ -2671,13 +2672,17 @@ impl Shard {
     /// (`find_file_gc_candidate_level` / `find_file_gc_candidate_l0`). So for
     /// row-store this shard-aggregate major chiefly acts as the fallback for
     /// what file-level GC leaves behind: a file whose lower-level overlap
-    /// exceeds `file_gc_compaction_max_overlap_ratio` (skipped to bound
+    /// fails the `file_gc_compaction_max_overlap_ratio` check (skipped to bound
     /// write amplification), and bottommost-level data while
     /// `file_gc_compaction_allow_l3` is off (usually only during a rolling
     /// upgrade). Blob bytes, which file-level GC never reclaims, are also
     /// freed by any major, but their trigger lives in
     /// `refresh_compaction_priority`, not here.
-    pub fn check_need_gc_compaction(&self, gc_safe_point: u64, gc_lock_extra: bool) -> bool {
+    pub fn try_set_gc_compaction_priority(
+        &self,
+        gc_safe_point: u64,
+        file_gc_enabled: bool,
+    ) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
             || self.pending_ops.read().unwrap().manual_major_compaction
@@ -2685,10 +2690,10 @@ impl Shard {
         {
             return false;
         }
-        if gc_lock_extra && self.check_need_gc_extra_file(gc_safe_point) {
-            return true;
-        }
-        if gc_lock_extra && self.check_need_gc_lock_file(gc_safe_point) {
+        if self.opt.gc_lock_extra_cf
+            && (self.check_need_gc_extra_file(gc_safe_point)
+                || self.check_need_gc_lock_file(gc_safe_point))
+        {
             return true;
         }
         let lv2plus_max_ts = self.lv2plus_max_ts.load(Ordering::Relaxed);
@@ -2696,20 +2701,16 @@ impl Shard {
             return false;
         }
 
-        if self.get_data().has_unconverted_l0s() {
+        let data = self.get_data();
+        if data.has_unconverted_l0s() {
             return false;
         }
 
-        let tombs = self.lv2plus_tombs.load(Ordering::Relaxed);
-        let write_entries = self.lv2plus_entries_write_cf.load(Ordering::Relaxed);
-        if tombs >= self.opt.compaction_tombs_count && write_entries >= tombs && write_entries > 0 {
-            let tombs_ratio = tombs as f64 / write_entries as f64;
-            if tombs_ratio >= self.opt.compaction_tombs_ratio {
-                let mut priority = self.compaction_priority.write().unwrap();
-                if priority.is_some() {
-                    return false;
-                }
-
+        if let Some((tombs, write_entries, tombs_ratio)) =
+            self.major_tombstone_ratio(&data, gc_safe_point, file_gc_enabled)
+        {
+            let mut priority = self.compaction_priority.write().unwrap();
+            if priority.is_none() {
                 info!("{} trigger major compaction for tombstones", self.tag();
                     "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio,
                     "max_ts" => lv2plus_max_ts, "gc_safe_point" => gc_safe_point);
@@ -2719,6 +2720,7 @@ impl Shard {
                 });
                 return true;
             }
+            return false;
         }
 
         let old_data_size_threshold = self.opt.compaction_old_data_size();
@@ -2756,19 +2758,98 @@ impl Shard {
         false
     }
 
-    /// Whether a file-GC candidate's overlap with `lower_tables` stays within
-    /// `file_gc_compaction_max_overlap_ratio`. Shared by
-    /// `find_file_gc_candidate_level`, `find_file_gc_candidate_l0`, and the
-    /// wakeup hint so all three apply the identical overlap gate; a mismatch
-    /// would wake a tick the candidate scan rejects, or hide a real candidate.
-    fn file_gc_overlap_within_limit(
+    /// Check L2+ independently so L1 writes cannot dilute its ratio. The
+    /// fallback adds all L1 keys to the denominator. Only shard-owned SSTs
+    /// with `max_ts < gc_safe_point` contribute deletions, and only when
+    /// file GC is disabled or its picker skips them.
+    fn major_tombstone_ratio(
         &self,
-        bound: DataBound<'_>,
-        candidate_size: u64,
-        lower_tables: &[SsTable],
-    ) -> bool {
-        file_gc_overlap_ratio(bound, candidate_size, lower_tables)
-            <= self.opt.file_gc_compaction_max_overlap_ratio()
+        data: &ShardData,
+        gc_safe_point: u64,
+        file_gc_enabled: bool,
+    ) -> Option<(u64, u64, f64)> {
+        let qualifying_counts = |tombs: u64, entries: u64| {
+            if entries == 0 || tombs < self.opt.compaction_tombs_count {
+                return None;
+            }
+            let ratio = tombs as f64 / entries as f64;
+            (ratio >= self.opt.compaction_tombs_ratio).then_some((tombs, entries, ratio))
+        };
+        let tombs = self.lv2plus_tombs.load(Ordering::Relaxed);
+        let mut entries = self.lv2plus_entries_write_cf.load(Ordering::Relaxed);
+        if tombs > entries {
+            return None;
+        }
+        if let Some(counts) = qualifying_counts(tombs, entries) {
+            return Some(counts);
+        }
+
+        let cf = data.get_cf(WRITE_CF);
+        let l1 = cf.get_level(1);
+        // The raw count bounds the eligible count without looking up any L2 overlaps.
+        let all_l1_tombs: u64 = l1.tables.iter().map(|tbl| u64::from(tbl.tombs)).sum();
+        if all_l1_tombs == 0 || tombs + all_l1_tombs < self.opt.compaction_tombs_count {
+            return None;
+        }
+        let l2_tables = cf.next_level_tables(1);
+        let mut l1_tombs = 0;
+        for (i, tbl) in l1.tables.iter().enumerate() {
+            // Match the L2+ estimate for a shared file after a shard split.
+            let shared = data.is_over_bound_table(l1, i, tbl);
+            entries += u64::from(tbl.entries) / if shared { 2 } else { 1 };
+            if tbl.max_ts >= gc_safe_point {
+                continue;
+            }
+            let deletes = self.l1_tombstone_lower_bound(tbl);
+            if deletes > 0
+                && (!file_gc_enabled
+                    || self
+                        .evaluate_file_gc_l1plus_ratio(tbl, 1, l2_tables)
+                        .is_none())
+            {
+                l1_tombs += u64::from(deletes);
+            }
+        }
+        if l1_tombs == 0 {
+            return None;
+        }
+        qualifying_counts(tombs + l1_tombs, entries)
+    }
+
+    /// Lower bound on latest-version deletions owned by this shard. A shared
+    /// SST has no per-shard count. Older writers included historical deletes
+    /// in `tombs`, at most one for each `old_entries` record.
+    fn l1_tombstone_lower_bound(&self, tbl: &SsTable) -> u32 {
+        let tombs = tbl.tombs.saturating_sub(tbl.old_entries);
+        if tombs > 0 && tombs <= tbl.entries && self.contains_bound(tbl.data_bound()) {
+            tombs
+        } else {
+            0
+        }
+    }
+
+    /// Pick the first mature SST with the highest eligible reclaim ratio.
+    pub(crate) fn pick_file_gc_candidate(
+        &self,
+        tables: &[SsTable],
+        level: usize,
+        lower: &[SsTable],
+        safe_point: u64,
+    ) -> Option<(usize, f64)> {
+        let mut best = None;
+        for (i, tbl) in tables.iter().enumerate() {
+            // Maturity is the only gate beyond the shared static gate.
+            if tbl.max_ts > safe_point {
+                continue;
+            }
+            let Some(ratio) = self.evaluate_file_gc_l1plus_ratio(tbl, level, lower) else {
+                continue;
+            };
+            if ratio > best.map_or(0.0, |(_, r)| r) {
+                best = Some((i, ratio));
+            }
+        }
+        best
     }
 
     /// The reclaim ratio of an L1+ WRITE_CF file at `level` if it is a static
@@ -2779,24 +2860,40 @@ impl Shard {
     /// share this so their per-file gates cannot drift.
     fn evaluate_file_gc_l1plus_ratio(
         &self,
-        scf: &ShardCf,
         tbl: &SsTable,
         level: usize,
-        bottommost_level: usize,
+        lower_tables: &[SsTable],
     ) -> Option<f64> {
         let ratio = file_gc_ratio(tbl)?;
-        if ratio < self.opt.file_gc_compaction_ratio() {
+        let min_ratio = self.opt.file_gc_compaction_ratio();
+        if ratio < min_ratio {
             return None;
         }
-        // The bottommost level rewrites in place with no lower-level input, so the
-        // overlap-bloat gate only applies above it.
-        if level < bottommost_level {
-            let lower = scf.get_level(level + 1);
-            if !self.file_gc_overlap_within_limit(tbl.data_bound(), tbl.size(), &lower.tables) {
+        let (left, right) = tbl.data_bound().get_overlap_data_sets(lower_tables);
+        let overlap = &lower_tables[left..right];
+        let limit = self.opt.file_gc_compaction_max_overlap_ratio();
+        if file_gc_overlap_byte_ratio(tbl.size(), overlap) <= limit {
+            return Some(ratio);
+        }
+
+        // L1 tombstones omit the old values. Counting L2 keys per deletion
+        // keeps the overlap estimate independent of value size.
+        if level != 1 {
+            return None;
+        }
+        let tombs = self.l1_tombstone_lower_bound(tbl);
+        if tombs == 0 || f64::from(tombs) / f64::from(tbl.entries) < min_ratio {
+            return None;
+        }
+        let mut lower_entries = 0u64;
+        for lower in overlap {
+            if lower.entries == 0 {
+                // Missing statistics would understate the number of overlapping keys.
                 return None;
             }
+            lower_entries += u64::from(lower.entries);
         }
-        Some(ratio)
+        (lower_entries as f64 / f64::from(tombs) <= limit).then_some(ratio)
     }
 
     /// The reclaim ratio of an L0 WRITE_CF file if it is a static file-GC
@@ -2817,10 +2914,8 @@ impl Shard {
             return None;
         }
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
-        if !self.file_gc_overlap_within_limit(l0.data_bound(), l0.size(), l1_tables) {
-            return None;
-        }
-        Some(ratio)
+        let overlap = file_gc_overlap_ratio(l0.data_bound(), l0.size(), l1_tables);
+        (overlap <= self.opt.file_gc_compaction_max_overlap_ratio()).then_some(ratio)
     }
 
     /// Find a file-level GC candidate SST in WRITE_CF levels
@@ -2828,7 +2923,8 @@ impl Shard {
     /// max_ratio)`, or `None` on no hit. File-level gates: `max_ts <=
     /// gc_safe_point`, ratio `>= file_gc_compaction_ratio`, and above the
     /// bottommost level overlap `<= file_gc_compaction_max_overlap_ratio`
-    /// of its size.
+    /// of its size. A delete-heavy L1 SST wholly within the shard can meet
+    /// the overlap limit using L2 keys per latest deletion instead.
     pub fn find_file_gc_candidate_level(&self, gc_safe_point: u64) -> Option<(usize, f64)> {
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
@@ -2852,23 +2948,11 @@ impl Shard {
                 continue;
             }
             let lh = scf.get_level(target_level);
-            let mut max_ratio = 0.0_f64;
-            for tbl in lh.tables.iter() {
-                // Maturity is the only gate beyond the shared static gate.
-                if tbl.max_ts > gc_safe_point {
-                    continue;
-                }
-                let Some(ratio) =
-                    self.evaluate_file_gc_l1plus_ratio(scf, tbl, target_level, bottommost_level)
-                else {
-                    continue;
-                };
-                if ratio > max_ratio {
-                    max_ratio = ratio;
-                }
-            }
-            if max_ratio > 0.0 {
-                return Some((target_level, max_ratio));
+            let lower = scf.next_level_tables(target_level);
+            if let Some((_, ratio)) =
+                self.pick_file_gc_candidate(&lh.tables, target_level, lower, gc_safe_point)
+            {
+                return Some((target_level, ratio));
             }
         }
         None
@@ -2951,6 +3035,8 @@ impl Shard {
     /// no maturity gate: it counts all obsolete files, not just GC-eligible
     /// ones, because this runs in a per-shard refresh with no GC safe
     /// point. Overlap is counted only for ratio-passing files.
+    /// These buckets measure byte overlap even when L1 qualifies by entry
+    /// count.
     pub(crate) fn classify_write_cf_obsolete(&self, buckets: &mut ObsoleteFileBuckets) {
         let ratio_threshold = self.opt.file_gc_compaction_ratio();
         let data = self.get_data();
@@ -3082,9 +3168,10 @@ impl Shard {
                 if target_level == bottommost_level && !self.opt.file_gc_compaction_allow_l3() {
                     continue;
                 }
+                let lower = scf.next_level_tables(target_level);
                 for tbl in scf.get_level(target_level).tables.iter() {
                     if self
-                        .evaluate_file_gc_l1plus_ratio(scf, tbl, target_level, bottommost_level)
+                        .evaluate_file_gc_l1plus_ratio(tbl, target_level, lower)
                         .is_some()
                     {
                         min_max_ts = min_max_ts.min(tbl.max_ts);
@@ -4681,6 +4768,14 @@ impl ShardCf {
 
     pub(crate) fn get_level(&self, level: usize) -> &LevelHandler {
         &self.levels[level - 1]
+    }
+
+    /// The bottommost level rewrites in place with no lower-level input, so the
+    /// overlap-bloat gate only applies above it.
+    pub(crate) fn next_level_tables(&self, level: usize) -> &[SsTable] {
+        self.levels
+            .get(level)
+            .map_or(&[], |next| next.tables.as_slice())
     }
 
     pub(crate) fn set_level(&mut self, level_handler: LevelHandler) {
