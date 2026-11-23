@@ -163,9 +163,10 @@ impl PersistBatch {
             .append_raft_log(peer_id, region_id, keyspace_id, entry)
     }
 
-    /// Appends a locally audited maintenance log. The caller checks the full
-    /// payload, current region epoch and recovery edges on this replica.
-    pub(in crate::store) fn append_peer_maintenance(
+    /// Appends a maintenance log eligible for cross-peer reordering. The caller
+    /// checks the full payload, region epoch and recovery edges on this
+    /// replica.
+    pub(in crate::store) fn append_reorder_eligible_maintenance(
         &mut self,
         peer_id: u64,
         region_id: u64,

@@ -862,12 +862,14 @@ impl PeerStorage {
                 &self.engines.raft,
                 self.shard_meta.as_ref(),
                 self.region(),
-            ) && self.region_match_preprocessed()
-                && !self.is_applying_snapshot()
-                && !ctx.global.destroying.contains(&self.get_region_id())
-                && e.index > self.raft_state.last_index
-            {
-                ctx.persist.append_peer_maintenance(
+                || {
+                    e.index > self.raft_state.last_index
+                        && self.region_match_preprocessed()
+                        && !self.is_applying_snapshot()
+                        && !ctx.global.destroying.contains(&self.get_region_id())
+                },
+            ) {
+                ctx.persist.append_reorder_eligible_maintenance(
                     self.peer_id,
                     self.get_region_id(),
                     self.keyspace_id,

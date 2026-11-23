@@ -957,6 +957,8 @@ struct PersistUnit {
     barrier_reason: Option<BarrierReason>,
     keyspace_id: Option<u32>,
     peer_id: Option<u64>,
+    // Populated by the final log-header check for independently scheduled peers.
+    mvcc_entries: u64,
     readies: Vec<PersistReady>,
     raft_wb: WriteBatch,
     remove_dependents: Vec<DependencyRelease>,
@@ -984,6 +986,7 @@ fn build_persist_units(batch: PersistBatch, fairness_enabled: bool) -> PersistUn
         barrier_reason: None,
         keyspace_id: None,
         peer_id: None,
+        mvcc_entries: 0,
         readies: parts.readies,
         raft_wb: parts.raft_wb,
         remove_dependents: parts.remove_dependents,
@@ -1057,6 +1060,7 @@ fn try_split_peer_persist_units(
                     barrier_reason: None,
                     keyspace_id: Some(ready.keyspace_id),
                     peer_id: Some(ready.peer_id),
+                    mvcc_entries: 0,
                     readies: Vec::with_capacity(1),
                     raft_wb: WriteBatch::new(),
                     remove_dependents: vec![],
@@ -1071,9 +1075,11 @@ fn try_split_peer_persist_units(
     let barrier_reason = peer_batches
         .iter()
         .find_map(|(peer_id, keyspace_id, batch)| {
-            let ready_keyspace = unit_positions
-                .get(peer_id)
-                .and_then(|&position| units[position].keyspace_id);
+            let position = unit_positions.entry(*peer_id);
+            let ready_keyspace = match &position {
+                Entry::Occupied(position) => units[*position.get()].keyspace_id,
+                Entry::Vacant(_) => None,
+            };
             let ownership_matches = match (*keyspace_id, ready_keyspace) {
                 (Some(batch), Some(ready)) => batch == ready,
                 (Some(_), None) | (None, Some(_)) => true,
@@ -1085,53 +1091,61 @@ fn try_split_peer_persist_units(
             // Retain a final header check in addition to the live mutation policy.
             // Raw batches already carry a veto, including when they have no logs.
             // Raw context shape was checked before conversion to RaftLogOp.
-            batch
-                .raft_logs()
-                .any(|log| {
-                    let permitted =
-                        ProposalContext::allows_independent_peer_persist(&[log.context])
-                            || (ProposalContext::is_maintenance_candidate(&[log.context])
-                                && maintenance_entries.contains(&(*peer_id, log.index)));
-                    log.e_type != raft_proto::eraftpb::EntryType::EntryNormal as u8 || !permitted
-                })
-                .then_some(BarrierReason::UnpermittedEntry)
-        });
-    if barrier_reason.is_none() {
-        for (ready, trackers) in original
-            .readies
-            .into_iter()
-            .zip(original.raft_wb_entry_trackers)
-        {
-            let unit = &mut units[unit_positions[&ready.peer_id]];
-            unit.readies.push(ready);
-            unit.raft_wb_entry_trackers.push(trackers);
-        }
-        // split_by_peer sorts by peer ID. Filtering out peers with Readies retains
-        // that order for the write-only units appended after the Ready units.
-        for (peer_id, keyspace_id, raft_wb) in peer_batches {
-            if let Some(&position) = unit_positions.get(&peer_id) {
-                units[position].raft_wb = raft_wb;
-            } else {
+            let mut mvcc_entries = 0;
+            for log in batch.raft_logs() {
+                if log.e_type != raft_proto::eraftpb::EntryType::EntryNormal as u8 {
+                    return Some(BarrierReason::UnpermittedEntry);
+                }
+                let context = [log.context];
+                if ProposalContext::is_independent_mvcc(&context) {
+                    mvcc_entries += 1;
+                } else if !(ProposalContext::is_independent_switch(&context)
+                    || (ProposalContext::is_maintenance_candidate(&context)
+                        && maintenance_entries.contains(&(*peer_id, log.index))))
+                {
+                    return Some(BarrierReason::UnpermittedEntry);
+                }
+            }
+            // split_by_peer yields sorted peer IDs, so write-only units are
+            // appended in that order after the Ready units.
+            let position = *position.or_insert_with(|| {
+                let position = units.len();
                 units.push(PersistUnit {
                     barrier_reason: None,
-                    keyspace_id,
-                    peer_id: Some(peer_id),
+                    keyspace_id: *keyspace_id,
+                    peer_id: Some(*peer_id),
+                    mvcc_entries: 0,
                     readies: vec![],
-                    raft_wb,
+                    raft_wb: WriteBatch::new(),
                     remove_dependents: vec![],
                     raft_wb_entry_trackers: vec![],
                     send_time: original.send_time,
                 });
-            }
-        }
-        Ok(units)
-    } else {
-        original.barrier_reason = barrier_reason;
+                position
+            });
+            units[position].mvcc_entries = mvcc_entries;
+            None
+        });
+    if let Some(reason) = barrier_reason {
+        original.barrier_reason = Some(reason);
         for (_, _, peer_batch) in peer_batches {
             original.raft_wb.merge_write_batch(peer_batch);
         }
-        Err(original)
+        return Err(original);
     }
+    for (ready, trackers) in original
+        .readies
+        .into_iter()
+        .zip(original.raft_wb_entry_trackers)
+    {
+        let unit = &mut units[unit_positions[&ready.peer_id]];
+        unit.readies.push(ready);
+        unit.raft_wb_entry_trackers.push(trackers);
+    }
+    for (peer_id, _, raft_wb) in peer_batches {
+        units[unit_positions[&peer_id]].raft_wb = raft_wb;
+    }
+    Ok(units)
 }
 
 fn for_each_raft_wb_entry_tracker(
@@ -3025,6 +3039,7 @@ mod tests {
                     barrier_reason: None,
                     keyspace_id: None,
                     peer_id: None,
+                    mvcc_entries: 0,
                     readies,
                     raft_wb: batch,
                     remove_dependents: vec![],
@@ -3801,6 +3816,7 @@ mod tests {
             barrier_reason: None,
             keyspace_id: None,
             peer_id: None,
+            mvcc_entries: 0,
             readies,
             raft_wb,
             remove_dependents: vec![],
@@ -3887,6 +3903,13 @@ mod tests {
         assert_eq!(
             units.iter().map(|unit| unit.peer_id).collect::<Vec<_>>(),
             vec![Some(50), Some(30), Some(90), Some(10), Some(70)]
+        );
+        assert_eq!(
+            units
+                .iter()
+                .map(|unit| unit.mvcc_entries)
+                .collect::<Vec<_>>(),
+            [1, 1, 0, 1, 1]
         );
         assert_eq!(
             units
@@ -4056,6 +4079,7 @@ mod tests {
                 barrier_reason: None,
                 keyspace_id: None,
                 peer_id: None,
+                mvcc_entries: 0,
                 readies: vec![],
                 raft_wb: WriteBatch::new(),
                 remove_dependents: vec![],
@@ -4177,6 +4201,7 @@ mod tests {
                 barrier_reason: None,
                 keyspace_id: None,
                 peer_id: None,
+                mvcc_entries: 0,
                 readies,
                 raft_wb,
                 remove_dependents: vec![],
@@ -4232,6 +4257,7 @@ mod tests {
                     barrier_reason: None,
                     keyspace_id: None,
                     peer_id: None,
+                    mvcc_entries: 0,
                     readies: vec![],
                     raft_wb,
                     remove_dependents: remove_dependents.clone(),

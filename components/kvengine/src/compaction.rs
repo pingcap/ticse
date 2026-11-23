@@ -2838,7 +2838,8 @@ impl Engine {
     }
 
     // A size-triggered job can still pick a file shared across a split boundary.
-    // Carry provenance only for physical rewrites wholly within this shard.
+    // Raft IO fairness uses size_driven_rewrite to identify candidates for
+    // cross-peer reordering. Set it only for physical rewrites within this shard.
     async fn compact_row_files(
         &self,
         shard: &Shard,
