@@ -67,7 +67,7 @@ tikv-client = { workspace = true }
 tikv_util = { workspace = true }
 tipb = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true, features = ["time"] }
+tokio-util = { workspace = true }
 toml = { workspace = true }
 tracker = { workspace = true }
 url = { workspace = true }
@@ -82,5 +82,4 @@ rand = "0.8.3"
 tempfile = { workspace = true }
 test_util = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-txn_types = { workspace = true }
 yatp = { workspace = true }

@@ -610,7 +610,7 @@ pub(super) mod tests {
         new_initial_snapshot(&region, &shard_meta)
     }
 
-    /// The SST baseline used by reference and discovery scenarios.
+    /// The initial snapshot used by reference and discovery scenarios.
     pub fn region_backup(
         region_id: u64,
         index: u64,

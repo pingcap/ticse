@@ -127,7 +127,7 @@ impl RaftLogBackupClient {
             .await?;
         // Read after capture: even if GC protection expired during an outage,
         // the manifest must not promise history that GC could have removed.
-        let safe_ts = self.backup_safe_ts(keyspace_id).await?;
+        let safe_ts = self.keyspace_gc_safe_point(keyspace_id).await?;
         let backup_key = self
             .publish_backup_meta(backup_ts, safe_ts, regions, keyspace_id)
             .await?;
@@ -141,24 +141,21 @@ impl RaftLogBackupClient {
 
     /// Reads the effective GC boundary, including inherited cluster-level
     /// state.
-    async fn backup_safe_ts(&self, keyspace: u32) -> Result<u64> {
-        let states = self.pd_client.get_all_keyspaces_gc_states().await?;
-        let local = states.keyspace_gc_states.get(&keyspace);
-        let inherits_global = local.map_or(keyspace == txn_types::DEFAULT_KEYSPACE_ID, |state| {
-            !state.is_keyspace_level_gc
-        });
-        let state = if inherits_global {
-            states
-                .keyspace_gc_states
-                .get(&txn_types::NULL_KEYSPACE_ID)
-                .or(local)
-        } else {
-            local
+    pub async fn keyspace_gc_safe_point(&self, keyspace_id: u32) -> Result<u64> {
+        let states = self
+            .pd_client
+            .get_all_keyspaces_gc_states()
+            .await?
+            .keyspace_gc_states;
+        let state = match states.get(&keyspace_id) {
+            Some(state) if state.is_keyspace_level_gc => Some(state),
+            None if keyspace_id != txn_types::DEFAULT_KEYSPACE_ID => None,
+            local_state => states.get(&txn_types::NULL_KEYSPACE_ID).or(local_state),
         };
         state
             .map(|state| state.gc_safe_point.into_inner())
             .ok_or_else(|| {
-                Error::RangeRequestFailed(format!("missing GC state for keyspace {keyspace}"))
+                Error::RangeRequestFailed(format!("missing GC state for keyspace {keyspace_id}"))
             })
     }
 

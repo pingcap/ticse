@@ -2551,7 +2551,6 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracker",
- "txn_types",
  "url",
  "uuid 0.8.2",
  "workspace-hack",

@@ -1066,21 +1066,15 @@ startup-only `native-br.raft-log-backup-enabled` setting starts the designated
 worker's scheduler and keyspace config provider. Scheduling waits for the first
 PD sync and uses a positive `raft_log_backup_interval`. TiKV export requires
 `pd.watch-keyspace-config` on each store.
-Changes preserve per-keyspace request serialization and GC renewal deadlines;
-removal drains in-flight work before releasing protection. The controller calls
-`RaftLogBackupClient` directly, keeping per-keyspace scheduling, execution and GC
-lifetime together. Lightweight backups retain their independent worker queue.
-GC protection uses a separate per-keyspace service barrier through
-[native_br's shared GC operations](../native_br/src/gc.rs). The controller owns
-renewal timing and barrier lifetime.
-It renews while idle, waiting for admission, or executing requests, so failed
-backups retain the previous recovery boundary. Only successful manifest
-publication permits advancing the barrier to that backup's timestamp. Policy
-removal waits for in-flight work before releasing the barrier; a zero interval
-follows the same removal path. Process shutdown leaves the TTL in
-place for a successor to reclaim. An outage longer than the TTL can break
-continuity; renewal failures must remain visible rather than silently adopting
-a newer boundary.
+Each enabled keyspace has one task that drives separate backup and GC renewal
+futures. The task reads its backup interval directly from the policy. GC
+renewal proceeds while a backup is in flight.
+Before capture, the backup future reconciles its shared retention timestamp
+with PD's effective GC safe point, warning on divergence. Successful manifest
+publication advances the timestamp to the backup timestamp.
+Each task uses a unique checkpoint ID so a re-enabled keyspace can start while
+the previous task removes its safepoint. The TTL covers process shutdown or
+outages that interrupt cleanup.
 
 ### API surface (conceptual)
 
