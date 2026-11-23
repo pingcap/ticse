@@ -1770,6 +1770,9 @@ Why:
 
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
+- A storage name is not an account identity: Azure containers can share names
+  across accounts. Copy-source routes must prove equivalence to ordinary reads
+  before consumers reuse source files without copying.
 - S3-backed DFS supports storage class operations.
 - S3-backed DFS also speaks the GCS XML API through the
   `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
