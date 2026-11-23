@@ -972,7 +972,92 @@ batch_commands is a duplex stream for heterogeneous requests.
 It accepts a stream of requests and returns a stream of responses.
 
 Key behaviors.
-- Request handlers are spawned on the tokio runtime.
+- Register through `KvService::register_services`: its raw BatchCommands handler
+  must follow the generated service registration to replace that method path.
+- The raw handler uses `MessageReader` and `GrpcSlice`; protobuf adapters run
+  when the request and response tasks are polled.
+  `server.rpc-worker.tasks` is a comma-separated string selecting which tasks
+  run on the unified read pool, for example `"stream-recv,stream-send"`:
+  `stream-recv` receives and decodes requests; `stream-send` encodes and sends
+  responses. An empty string disables offloading. Whitespace around each name
+  and duplicate names are ignored. `all` selects all current and future
+  categories, including when mixed with other valid names. Unknown names and
+  empty comma-separated entries, such as `"stream-recv,"`, are rejected even
+  alongside `all`. The selection is represented by a bitset and atomically
+  replaced on online updates.
+  Stream placement is selected at creation, so changes apply to new streams.
+  `handle_batch_commands` accepts request and response `CodecMethod` strategies
+  and routes both directions through `CodecHandle::codec_stream`. The dispatcher
+  uses the `RpcWorkerPool` submission/metrics interface, with `ReadPoolHandle` as
+  its default backend. Codec handles retain submission state weakly and upgrade
+  only around submission; single
+  calls release the upgraded handle before awaiting results. If submission
+  state has expired, selected offloads run inline instead.
+  The raw handler decodes `MessageReader` and encodes `GrpcSlice`; the generated
+  protobuf handler uses inline passthrough strategies because its marshallers
+  perform serialization. Both preserve gRPC errors and response write flags.
+  With a keyspace and `heavy-codec` enabled, each raw message's estimated size
+  is compared with the current `heavy-codec-threshold`. Other messages run inline.
+  Requests use raw body length; responses reuse the batch's payload estimate.
+  The codec returns actual processed bytes for scheduling: raw input length for
+  decoding and serialized output length for encoding. Only inline work counts
+  toward the accumulated 256 KiB checkpoint in each direction.
+
+  All streams and both codec directions for a keyspace share a semaphore
+  controlled by `heavy-codec-backlog-limit-per-keyspace` (default 64).
+  The registry holds only weak references to keyspace contexts. A stream with a
+  keyspace ID holds a strong reference from creation until input EOF or stream
+  drop, even if it processes every message inline. Successive single-call heavy
+  codec offloads for that keyspace can then reuse the context and its limiters,
+  avoiding repeated allocation between calls. Pending offloads also hold a
+  reference until execution admission. Dropping the last strong reference
+  removes the matching registry entry.
+  A slot is acquired before submission and held through queueing and the global
+  concurrency wait, then released before codec execution. When slots are
+  exhausted, further input polling pauses while completed results can still
+  drain. Tasks waiting for admission are not bounded by this limit, so total
+  backlog can exceed it. Workers acquire the shared
+  `heavy-codec-max-concurrency` execution permit before running synchronous
+  codec work. Its default is half the read pool worker count at startup, rounded
+  down with a minimum of 1; the default offload threshold is 8 MiB. Explicit
+  concurrency and backlog limits must be in `1..=65535`. Both limiters
+  observe shared atomic settings on acquisition and
+  resize the existing `ResizableSemaphore`. Shrinking retires permit IDs without
+  cancelling their holders, so outstanding work may temporarily exceed the new
+  capacity. Configuration writes alone do not wake pending acquisitions.
+
+  Worker results use an unbounded channel and can arrive out of order relative
+  to inline results or other workers. Completed results no longer consume a
+  keyspace slot, which was released before execution. Request IDs and write flags
+  stay with each body. Input EOF explicitly releases the producer's sender;
+  output drains until all worker senders are dropped. The local response task
+  monitors receive completion while sending. It drains responses on success
+  and fails the RPC without waiting for pending responses on receive failure.
+  Closing the result receiver lets polled workers exit their concurrency waits.
+  Synchronous codec work already started is not interrupted. Single-call
+  dispatch delivers results through a oneshot collector, while stream workers
+  use an unbounded mpsc collector. Dropping a single-call result future closes
+  its receiver, cancelling queued work and execution-permit waits when polled.
+  A rejected submission falls back to the polling task after releasing the pool
+  handle. It keeps its backlog slot until acquiring execution capacity, then
+  returns the result directly in both modes.
+  Accepted work dropped before execution reports cancellation through the
+  collector. Executor shutdown may leave pending futures alive.
+
+  Local batching uses a 128-response cap and a 1 MiB estimated-byte threshold;
+  an individually oversized response is kept separate. Estimates count payload
+  data rather than protobuf wire sizes, including Get values, coprocessor data,
+  BatchGet/Scan key-value bytes, and ScanLock key data. Forwarded batches use the
+  same estimator without fabricating local duration measurements.
+  Codec workers use `FairCpuTaskType::Codec` and separate `server_decode` /
+  `server_encode` CPU metrics. RPC tasks bypass ordinary read-task admission
+  slots while retaining keyspace fairness and configured CPU admission.
+  A stream without `tikv-keyspace-id` remains on the gRPC executor. Proxy
+  forwarding preserves the header and generated client wire format; its response
+  bridge uses the same caller-provided codec strategy as local responses.
+  If `resource-control.max-read-cpu-ratio` is omitted, startup resolves it to 0.8
+  when `stream-recv` or `stream-send` is selected, and 0.6 otherwise. Explicit
+  values take precedence; online task changes do not resize the startup budget.
 - Responses are multiplexed by request id.
 - A batcher may coalesce get requests into batch_get.
 

@@ -53,7 +53,7 @@ impl ReadSubscriberData {
             read_limiter,
             cpu_throttle_manager: None,
             cpu_cores: SysQuota::cpu_cores_quota().max(1.0),
-            startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
+            startup_max_read_cpu_ratio: config.max_read_cpu_ratio(),
         };
         subscriber.update_config(&config);
         subscriber
@@ -66,11 +66,11 @@ impl ReadSubscriberData {
 
     fn effective_max_read_cpu_ratio(&self, config: &Config) -> f64 {
         if self.read_limiter.is_legacy_read_limiter_allowed() {
-            return config.max_read_cpu_ratio;
+            return config.max_read_cpu_ratio();
         }
         self.cpu_throttle_manager
             .as_ref()
-            .map_or(config.max_read_cpu_ratio, |manager| {
+            .map_or(config.max_read_cpu_ratio(), |manager| {
                 manager.enforced_max_read_cpu_ratio()
             })
     }
@@ -762,7 +762,7 @@ mod tests {
 
         let mut config = Config::default();
         config.window_size = ReadableDuration(Duration::from_secs(1));
-        config.max_read_cpu_ratio = 1.0;
+        config.max_read_cpu_ratio = Some(1.0);
         config.enable_qps_bytes_limiter = false;
 
         let read_limiter = ReadLimiter::new(config.clone());
@@ -835,7 +835,7 @@ mod tests {
     fn test_legacy_read_budget_tracks_online_max_read_cpu_ratio_with_cpu_throttle() {
         let config = Config {
             enabled: true,
-            max_read_cpu_ratio: 0.6,
+            max_read_cpu_ratio: Some(0.6),
             cpu_throttle: crate::config::CpuThrottleSettings {
                 enabled: true,
                 ..Default::default()
@@ -854,7 +854,7 @@ mod tests {
         let initial_max_cpu_time = data.max_cpu_time;
 
         let updated = Config {
-            max_read_cpu_ratio: 0.3,
+            max_read_cpu_ratio: Some(0.3),
             ..config
         };
         data.update_config(&updated);
@@ -927,7 +927,7 @@ mod tests {
         };
         let config = Config {
             enabled: true,
-            max_read_cpu_ratio: 0.6,
+            max_read_cpu_ratio: Some(0.6),
             cpu_throttle,
             ..Config::default()
         };

@@ -98,6 +98,27 @@ impl<F> TrackedFuture<F> {
             trace_ctx: get_tls_trace_ctx(),
         }
     }
+
+    /// Wraps a future, capturing the current request context when tracking is
+    /// enabled.
+    ///
+    /// With tracking disabled, each poll starts with an invalid tracker and
+    /// the default trace context. Both modes restore the previous thread-local
+    /// context after the poll.
+    pub fn new_with_tracking(future: F, tracked: bool) -> TrackedFuture<F> {
+        // Select only the context in this branch. Moving the future through
+        // both branches can reserve a separate stack slot for each move.
+        let (tracker, trace_ctx) = if tracked {
+            (get_tls_tracker_token(), get_tls_trace_ctx())
+        } else {
+            (INVALID_TRACKER_TOKEN, TraceContext::default())
+        };
+        TrackedFuture {
+            future,
+            tracker,
+            trace_ctx,
+        }
+    }
 }
 
 impl<F: Future> Future for TrackedFuture<F> {
@@ -215,5 +236,49 @@ mod tests {
         clear_tls_trace_ctx();
         GLOBAL_TRACKERS.remove(captured_tracker);
         GLOBAL_TRACKERS.remove(prev_tracker);
+    }
+
+    #[test]
+    fn test_untracked_future_scopes_tls_without_capturing_outer_context() {
+        let outer_tracker = new_test_tracker(1);
+        let inner_tracker = new_test_tracker(2);
+        let outer_trace_ctx = TraceContext::from_proto(b"outer", 1);
+        let inner_trace_ctx = TraceContext::from_proto(b"inner", 2);
+        set_tls_tracker_token(outer_tracker);
+        set_tls_trace_ctx(outer_trace_ctx.clone());
+
+        let mut future = std::pin::pin!(TrackedFuture::new_with_tracking(
+            {
+                let inner_trace_ctx = inner_trace_ctx.clone();
+                async move {
+                    assert_eq!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
+                    assert_trace_ctx_eq(get_tls_trace_ctx(), &TraceContext::default());
+
+                    // Simulate a BatchCommands helper setting request-local context.
+                    set_tls_tracker_token(inner_tracker);
+                    set_tls_trace_ctx(inner_trace_ctx);
+                }
+            },
+            false,
+        ));
+        assert!(matches!(poll_once(future.as_mut()), Poll::Ready(())));
+
+        // The outer context is restored on the worker thread.
+        assert_eq!(get_tls_tracker_token(), outer_tracker);
+        assert_trace_ctx_eq(get_tls_trace_ctx(), &outer_trace_ctx);
+
+        let mut next_future = std::pin::pin!(TrackedFuture::new_with_tracking(
+            async {
+                assert_eq!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
+                assert_trace_ctx_eq(get_tls_trace_ctx(), &TraceContext::default());
+            },
+            false,
+        ));
+        assert!(matches!(poll_once(next_future.as_mut()), Poll::Ready(())));
+
+        clear_tls_tracker_token();
+        clear_tls_trace_ctx();
+        GLOBAL_TRACKERS.remove(outer_tracker);
+        GLOBAL_TRACKERS.remove(inner_tracker);
     }
 }

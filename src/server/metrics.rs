@@ -188,6 +188,25 @@ make_static_metric! {
     }
 }
 
+/// The runtime pool executing an RPC stream task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcStreamPool {
+    /// The gRPC completion queue executor.
+    Cq,
+    /// The unified read pool through `RpcWorkerPoolHandle`.
+    RpcWorker,
+}
+
+impl RpcStreamPool {
+    /// The `pool` label value of this runtime pool.
+    pub fn label(self) -> &'static str {
+        match self {
+            RpcStreamPool::Cq => "grpc_cq",
+            RpcStreamPool::RpcWorker => "rpc_worker",
+        }
+    }
+}
+
 lazy_static! {
     pub static ref GC_COMMAND_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "gc_command_total",
@@ -231,6 +250,13 @@ lazy_static! {
         &["type", "success"]
     )
     .unwrap();
+    pub static ref GRPC_BATCH_COMMANDS_STREAM_TASKS_GAUGE_VEC: IntGaugeVec =
+        register_int_gauge_vec!(
+            "tikv_grpc_batch_commands_stream_tasks",
+            "Current number of active BatchCommands stream tasks, by task type and runtime pool.",
+            &["type", "pool"]
+        )
+        .unwrap();
     pub static ref GC_KEYS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_gcworker_gc_keys",
         "Counter of keys affected during gc",
@@ -285,6 +311,13 @@ lazy_static! {
             "tikv_grpc_request_source_duration_vec",
             "Total duration of different sources of RPC requests (in microseconds)",
             &["source"]
+        )
+        .unwrap();
+    pub(crate) static ref RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rpc_worker_heavy_codec_offload_skipped_total",
+            "RPC codecs eligible for heavy codec offload that were routed to inline execution.",
+            &["type", "reason"]
         )
         .unwrap();
     pub static ref GRPC_COMPRESSION_TYPE_FOR_MSG: IntGauge = register_int_gauge!(
