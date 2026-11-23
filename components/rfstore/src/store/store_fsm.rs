@@ -2009,14 +2009,14 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_flush_raft_log_backup(
         &self,
-        mut regions: Vec<RegionIdVer>,
+        regions: Vec<RegionIdVer>,
         force_generate_initial_snapshot: bool,
         completion: oneshot::Sender<exporting::FlushResults>,
     ) {
-        regions.sort_unstable_by_key(|region| (region.id(), region.ver()));
-        regions.dedup();
+        let mut seen = HashSet::new();
         let regions = regions
             .into_iter()
+            .filter(|region| seen.insert(*region))
             .filter_map(|region| {
                 let peer = self.ctx.try_get_peer(region.id())?;
                 let peer = peer.peer_fsm.lock().unwrap();

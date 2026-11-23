@@ -327,7 +327,7 @@ impl Runnable for Runner {
         let results = self
             .dfs
             .get_runtime()
-            .block_on(self.publish(&regions, force_generate_initial_snapshot));
+            .block_on(self.publish(regions, force_generate_initial_snapshot));
         let _ = completion.send(results);
     }
 }
@@ -372,7 +372,7 @@ impl RunnableWithTimer for Runner {
             let _ = self
                 .dfs
                 .get_runtime()
-                .block_on(self.publish(&regions, false));
+                .block_on(self.publish(regions, false));
         }
     }
 }
@@ -625,11 +625,12 @@ impl Runner {
 
     async fn publish(
         &self,
-        regions: &[(RegionIdVer, u64)],
+        mut regions: Vec<(RegionIdVer, u64)>,
         force_generate_initial_snapshot: bool,
     ) -> FlushResults {
+        regions.sort_unstable_by_key(|(region, _)| (region.id(), region.ver()));
         let mut publication = match self
-            .build_publication(regions, force_generate_initial_snapshot)
+            .build_publication(&regions, force_generate_initial_snapshot)
             .await
         {
             Ok(publication) => publication,

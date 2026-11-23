@@ -596,10 +596,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   invalidate the previous baseline; metadata recovery and snapshot replacement
   retain the coverage carried by their metadata image.
 - Entry blocks evolve independently of publication metadata and writer
-  provenance. The archive has one format: independently compressed blocks
-  ordered by preprocessing class and Region. No published archive format
-  predates this layout, so readers and writers need no mixed-block compatibility
-  path.
+  provenance. Published archives share the two-class layout of independently
+  compressed blocks. Replay uses the byte range and Raft index range in each
+  block reference, independent of metadata order.
 - Data files precede segment metadata, including snapshot-only publications.
   Snapshot references become visible only after segment publication. They use a
   segment ID and zero-based entry ordinal, independently of Region identity or

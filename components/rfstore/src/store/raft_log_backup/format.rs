@@ -220,8 +220,6 @@ impl SegmentWriter {
                 block.compressed_offset += prefix_len;
             }
         }
-        self.blocks
-            .sort_by_key(|block| (block.entry_type.value(), block.region_id));
         if !self.preprocess_data.is_empty() {
             let data_len = self.data.len();
             let prefix_len = self.preprocess_data.len();
@@ -303,6 +301,8 @@ fn restore_entry(record: RaftEntryRecord) -> Result<Entry> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::HashSet;
+
     use eraftpb::EntryType::{EntryConfChange, EntryConfChangeV2};
 
     use super::*;
@@ -338,22 +338,21 @@ pub(crate) mod tests {
                 writer.append(*id, entries.clone()).unwrap();
             }
             let (data, file) = writer.finish(0);
-            assert_eq!(
-                file.block_refs
-                    .iter()
-                    .map(|b| (b.entry_type, b.region_id))
-                    .collect::<Vec<_>>(),
-                [
-                    (BlockEntryType::Preprocess, 101),
-                    (BlockEntryType::Preprocess, 202),
-                    (BlockEntryType::Preprocess, 303),
-                    (BlockEntryType::Ordinary, 101),
-                    (BlockEntryType::Ordinary, 202),
-                    (BlockEntryType::Ordinary, 303),
-                ]
-            );
+            let mut expected_blocks: HashSet<_> = histories
+                .iter()
+                .flat_map(|(id, _)| {
+                    [
+                        (BlockEntryType::Preprocess, *id),
+                        (BlockEntryType::Ordinary, *id),
+                    ]
+                })
+                .collect();
+            let mut blocks: Vec<_> = file.block_refs.iter().collect();
+            // Empty blocks can share an offset with the next payload.
+            blocks.sort_unstable_by_key(|block| (block.compressed_offset, block.compressed_length));
             let mut offset = 0;
-            for block in &file.block_refs {
+            for block in blocks {
+                assert!(expected_blocks.remove(&(block.entry_type, block.region_id)));
                 assert_eq!(block.compressed_offset, offset);
                 offset += block.compressed_length;
                 let history = &histories
@@ -387,6 +386,7 @@ pub(crate) mod tests {
                 .unwrap();
                 assert_eq!(decoded, expected);
             }
+            assert!(expected_blocks.is_empty());
             assert_eq!(offset as usize, data.len());
         }
     }
