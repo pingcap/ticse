@@ -363,23 +363,30 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
         }
     };
     assert_eq!(engine.gc_keyspace_count(), 0);
-    assert!(engine.all_gc_safe_points().is_empty());
+    assert_eq!(engine.gc_safe_points_if_at_most(0), Some(vec![]));
 
     publish(vec![gc_state(NULL_KEYSPACE_ID, false, 0)]);
     assert_eq!(engine.gc_keyspace_count(), 0);
     assert_eq!(engine.gc_states_cache_len(), 1);
-    assert_eq!(engine.all_gc_safe_points(), vec![(NULL_KEYSPACE_ID, 0)]);
+    assert_eq!(
+        engine.gc_safe_points_if_at_most(0),
+        Some(vec![(NULL_KEYSPACE_ID, 0)])
+    );
 
-    // NULL-free snapshots count every scope, including zero, DEFAULT, and SYSTEM.
+    // Refill after the metric tick's count check. The read must reject the
+    // whole result, counting even DEFAULT's zero safe point.
+    let threshold = 2;
+    assert!(engine.gc_keyspace_count() <= threshold);
     let mut states = vec![
         gc_state(DEFAULT_KEYSPACE_ID, false, 0),
         gc_state(SYSTEM_KEYSPACE_ID, true, 42),
         gc_state(5, true, 50),
     ];
     publish(states.clone());
+    assert_eq!(engine.gc_safe_points_if_at_most(threshold), None);
     assert_eq!(engine.gc_keyspace_count(), 3);
     assert_eq!(engine.gc_states_cache_len(), 3);
-    let mut points = engine.all_gc_safe_points();
+    let mut points = engine.gc_safe_points_if_at_most(3).unwrap();
     points.sort_unstable();
     assert_eq!(points, vec![(0, 0), (5, 50), (0xFFFFFE, 42)]);
 
@@ -392,7 +399,7 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         99
     );
-    let mut points = engine.all_gc_safe_points();
+    let mut points = engine.gc_safe_points_if_at_most(3).unwrap();
     points.sort_unstable();
     assert_eq!(
         points,
@@ -406,7 +413,7 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
     publish(vec![]);
     assert_eq!(engine.gc_keyspace_count(), 0);
     assert_eq!(engine.gc_states_cache_len(), 0);
-    assert!(engine.all_gc_safe_points().is_empty());
+    assert_eq!(engine.gc_safe_points_if_at_most(0), Some(vec![]));
 }
 
 #[test]

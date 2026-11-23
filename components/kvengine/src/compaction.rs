@@ -1705,20 +1705,28 @@ impl Engine {
         }
     }
 
-    /// Copies all cached raw scope safe points for metrics, including zero and
-    /// NULL values. GC decisions must use `get_gc_safe_point` to resolve
-    /// unified/default scopes. Watch reads may observe partial publication.
-    pub fn all_gc_safe_points(&self) -> Vec<(u32, u64)> {
+    /// Copies raw scope safe points for metrics, stopping with `None` as soon
+    /// as more than `max_keyspaces` non-NULL scopes are observed. Zero values
+    /// count. Watch may refill during this read, after the caller's count
+    /// check.
+    pub fn gc_safe_points_if_at_most(&self, max_keyspaces: usize) -> Option<Vec<(u32, u64)>> {
+        let mut remaining = max_keyspaces;
+        let mut take_point = |id, point: TimeStamp| {
+            if id != txn_types::NULL_KEYSPACE_ID {
+                remaining = remaining.checked_sub(1)?;
+            }
+            Some((id, point.into_inner()))
+        };
         match &self.cluster_gc_states {
             GcStatesCache::Watch(states) => states
                 .iter()
-                .map(|state| (*state.key(), state.gc_safe_point.into_inner()))
+                .map(|state| take_point(*state.key(), state.gc_safe_point))
                 .collect(),
             GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
                 snapshot
                     .keyspace_gc_states
                     .iter()
-                    .map(|(&id, state)| (id, state.gc_safe_point.into_inner()))
+                    .map(|(&id, state)| take_point(id, state.gc_safe_point))
                     .collect()
             }),
         }

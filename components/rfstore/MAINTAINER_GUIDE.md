@@ -1531,10 +1531,11 @@ Key rfstore specific metrics.
   points until the known GC scope count, excluding NULL, exceeds
   `raftstore.gc-safe-point-metrics-keyspace-count-threshold` (restart required).
   Above it, `skip-storage-size-metrics-threshold` filters local candidates;
-  SYSTEM is exempt and labeled `SYSTEM`. Zero filters every
-  nonempty population; the count threshold is not a series cap. Poll counts its
-  fresh response; Watch accepts approximate cache counts and reads only selected
-  IDs when size-filtered. Zero, removed, or filtered scopes lose stale series.
+  SYSTEM is exempt and labeled `SYSTEM`. Zero filters every nonempty population.
+  Poll counts its fresh response. Watch reads selected IDs when its approximate
+  count exceeds the threshold. If a cache refill brings the full read over the
+  threshold, Watch stops that read and uses the same selected IDs. All qualifying
+  series are exported. Zero, removed, or filtered scopes lose stale series.
 - The keyspace label for both storage-size metric families is selected at
   startup from PD config: legacy deployments emit `keyspace_id`; Premium emits
   `keyspace_name`.

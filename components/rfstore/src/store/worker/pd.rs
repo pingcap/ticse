@@ -394,14 +394,17 @@ fn update_watched_gc_safe_point_metrics(
     keyspace_count_threshold: usize,
     last_reported_labels: &Mutex<HashSet<String>>,
 ) {
-    let safe_points = if engine.gc_keyspace_count() > keyspace_count_threshold {
+    let all_safe_points = if engine.gc_keyspace_count() <= keyspace_count_threshold {
+        engine.gc_safe_points_if_at_most(keyspace_count_threshold)
+    } else {
+        None
+    };
+    let safe_points = all_safe_points.unwrap_or_else(|| {
         let reportable = reportable_gc_safe_point_keyspaces(storage_sizes, size_threshold);
         engine.gc_safe_points_for_keyspaces(
             std::iter::once(NULL_KEYSPACE_ID).chain(reportable.iter().copied()),
         )
-    } else {
-        engine.all_gc_safe_points()
-    };
+    });
     update_keyspace_gc_safe_point_metrics(safe_points, last_reported_labels);
 }
 
