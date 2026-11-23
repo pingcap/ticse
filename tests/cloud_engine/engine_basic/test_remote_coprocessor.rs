@@ -444,7 +444,8 @@ fn test_remote_coprocessor_offloads_heavy_request_and_response_codecs() {
     let resp = client.simple_cop_request(req);
     assert!(
         !resp.has_region_error() && resp.get_other_error().is_empty(),
-        "{resp:?}"
+        "{:?}",
+        resp
     );
     let mut result = tipb::SelectResponse::default();
     result.merge_from_bytes(resp.get_data()).unwrap();
