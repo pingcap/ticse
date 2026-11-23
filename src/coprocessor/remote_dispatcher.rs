@@ -1145,7 +1145,9 @@ impl CodecMethod<RemoteDagRequest, (Bytes, bool)> for RemoteCopCodec {
 
 impl CodecMethod<Vec<u8>, ProtobufResult<Response>> for RemoteCopCodec {
     fn codec(body: Vec<u8>) -> (ProtobufResult<Response>, usize) {
-        (Response::parse_from_bytes(&body), body.len())
+        let mut response = Response::default();
+        let result = response.merge_from_bytes(&body).map(|()| response);
+        (result, body.len())
     }
 
     fn estimate_offload(&self, body: &Vec<u8>) -> bool {

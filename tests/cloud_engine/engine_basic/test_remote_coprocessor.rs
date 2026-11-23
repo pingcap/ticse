@@ -446,7 +446,8 @@ fn test_remote_coprocessor_offloads_heavy_request_and_response_codecs() {
         !resp.has_region_error() && resp.get_other_error().is_empty(),
         "{resp:?}"
     );
-    let result = tipb::SelectResponse::parse_from_bytes(resp.get_data()).unwrap();
+    let mut result = tipb::SelectResponse::default();
+    result.merge_from_bytes(resp.get_data()).unwrap();
     assert_eq!(
         datum::decode(&mut result.get_chunks()[0].get_rows_data()).unwrap(),
         vec![Datum::Bytes(name.into_bytes())]
