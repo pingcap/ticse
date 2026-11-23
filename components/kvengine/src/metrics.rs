@@ -658,6 +658,16 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction result",
         &["result"]
     ).unwrap();
+    pub static ref ENGINE_COLUMNAR_SYNC_BYTES_TOTAL: IntCounter = register_int_counter!(
+        "kv_engine_columnar_sync_bytes_total",
+        "Uncompressed SST KV bytes converted to columnar in successful compaction results accepted by TiKV",
+    ).unwrap();
+    pub static ref ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_columnar_sync_bytes_by_keyspace_total",
+            "Uncompressed SST KV bytes converted to columnar in successful compaction results accepted by TiKV, by keyspace",
+            &["keyspace_id"]
+        ).unwrap();
     pub static ref ENGINE_COMPACTION_PROCESS_BYTES_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "kv_engine_compaction_process_bytes_total",
