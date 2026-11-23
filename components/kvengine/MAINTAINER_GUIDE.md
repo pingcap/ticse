@@ -1793,6 +1793,9 @@ Why:
 
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
+- A storage name is not an account identity: Azure containers can share names
+  across accounts. Copy-source routes must prove equivalence to ordinary reads
+  before consumers reuse source files without copying.
 - S3-backed DFS supports storage class operations.
 - Each S3 runtime sizes its worker pool at construction as
   `max(2, floor(available CPU cores / 5))`, using `SysQuota` so CPU affinity,
