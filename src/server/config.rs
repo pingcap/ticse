@@ -228,12 +228,11 @@ impl TryFrom<online_config::ConfigValue> for RpcWorkerTasks {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RpcWorkerConfig {
-    /// Comma-separated task categories offloaded from the gRPC executor to the
-    /// unified read pool. An empty string disables offloading; `all` enables
-    /// every category. Whitespace around names is ignored; empty names are
-    /// invalid.
+    /// Comma-separated RPC task categories offloaded to the unified read pool.
+    /// An empty string disables offloading; `all` enables every category.
+    /// Whitespace around names is ignored; empty names are invalid.
     pub tasks: RpcWorkerTasks,
-    /// Protobuf message size above which `heavy-codec` offloads codec work.
+    /// Message size threshold for `heavy-codec` offloading.
     /// Must be at least 1 KiB. Defaults to 8 MiB.
     pub heavy_codec_threshold: ReadableSize,
     /// Maximum number of concurrently executing heavy codec tasks, shared by
@@ -326,8 +325,14 @@ impl RpcWorkerRuntimeConfig {
     #[inline]
     pub fn should_offload_codec(&self, size: usize) -> bool {
         size > 0
-            && self.tasks().contains(RpcWorkerTasks::HEAVY_CODEC)
+            && self.heavy_codec_enabled()
             && size as u64 >= self.heavy_codec_threshold.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether heavy-codec dispatch is enabled.
+    #[inline]
+    pub fn heavy_codec_enabled(&self) -> bool {
+        self.tasks().contains(RpcWorkerTasks::HEAVY_CODEC)
     }
 
     #[inline]

@@ -629,6 +629,9 @@ Keyspace fairness and admission:
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
 
+For HTTP DAG and DB9 offload, TiKV shares its RPC worker codec budget with
+BatchCommands. See the [cloud_server codec contract](components/cloud_server/MAINTAINER_GUIDE.md#coprocessor-requests).
+
 For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
 while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable
 serialization observed data absent from that snapshot. The origin

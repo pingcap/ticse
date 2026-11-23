@@ -51,11 +51,15 @@ pub enum RpcTaskMetricType {
     ServerDecode = 2,
     /// Encodes a response body in a separate task selected by `heavy-codec`.
     ServerEncode = 3,
+    /// Encodes a request to a remote coprocessor worker.
+    ClientEncode = 4,
+    /// Decodes a response from a remote coprocessor worker.
+    ClientDecode = 5,
 }
 
 impl RpcTaskMetricType {
     /// Number of RPC task metric types.
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 6;
 
     /// All RPC task metric types, in numeric order.
     pub const ALL: [RpcTaskMetricType; Self::COUNT] = [
@@ -63,7 +67,14 @@ impl RpcTaskMetricType {
         RpcTaskMetricType::StreamSend,
         RpcTaskMetricType::ServerDecode,
         RpcTaskMetricType::ServerEncode,
+        RpcTaskMetricType::ClientEncode,
+        RpcTaskMetricType::ClientDecode,
     ];
+
+    /// Returns whether this task records heavy-codec bytes.
+    pub fn is_codec(self) -> bool {
+        !matches!(self, Self::StreamRecv | Self::StreamSend)
+    }
 
     /// The `type` label value of this metric type.
     pub fn label(self) -> &'static str {
@@ -72,6 +83,8 @@ impl RpcTaskMetricType {
             RpcTaskMetricType::StreamSend => "stream_send",
             RpcTaskMetricType::ServerDecode => "server_decode",
             RpcTaskMetricType::ServerEncode => "server_encode",
+            RpcTaskMetricType::ClientEncode => "client_encode",
+            RpcTaskMetricType::ClientDecode => "client_decode",
         }
     }
 }
@@ -267,22 +280,12 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
             let _ =
                 RPC_WORKER_HEAVY_CODEC_BACKLOG_AT_ENTRY_COUNTER_VEC.remove_label_values(&labels);
             let _ = RPC_WORKER_HEAVY_CODEC_COUNTER_VEC.remove_label_values(&labels);
-            for task_type in [
-                RpcTaskMetricType::ServerDecode,
-                RpcTaskMetricType::ServerEncode,
-            ] {
-                let _ = RPC_WORKER_HEAVY_CODEC_BYTES_HISTOGRAM_VEC.remove_label_values(&[
-                    remove_pool_name.as_str(),
-                    keyspace_label,
-                    task_type.label(),
-                ]);
-            }
             for task_type in RpcTaskMetricType::ALL {
-                let _ = RPC_WORKER_POLL_CPU_DURATION_HISTOGRAM_VEC.remove_label_values(&[
-                    remove_pool_name.as_str(),
-                    keyspace_label,
-                    task_type.label(),
-                ]);
+                let labels = [remove_pool_name.as_str(), keyspace_label, task_type.label()];
+                let _ = RPC_WORKER_POLL_CPU_DURATION_HISTOGRAM_VEC.remove_label_values(&labels);
+                if task_type.is_codec() {
+                    let _ = RPC_WORKER_HEAVY_CODEC_BYTES_HISTOGRAM_VEC.remove_label_values(&labels);
+                }
             }
         },
     )

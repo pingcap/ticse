@@ -290,10 +290,9 @@
 ## read pool: "stream-recv" receives and decodes requests; "stream-send" encodes
 ## and sends responses. Task names are comma-separated, for example:
 ## "stream-recv,stream-send".
-## "heavy-codec" spawns encoding or decoding for messages exceeding
-## heavy-codec-threshold as separate RPC worker tasks and waits for the result,
-## independently of the stream selections.
-## The codec selection is checked for each message, including on existing streams.
+## "heavy-codec" runs large BatchCommands and TiKV-to-worker coprocessor
+## codecs on the unified read pool. This selection is independent of stream
+## placement and is checked for each codec operation.
 ## An empty string disables offloading. Whitespace around each name is ignored,
 ## as are duplicate names. "all" enables all current and future task categories
 ## and can be combined with other valid names. Unknown names and empty entries
@@ -303,8 +302,9 @@
 ## keep both directions on the gRPC executor.
 # tasks = ""
 
-## Messages exceeding this protobuf size are offloaded with "heavy-codec";
-## other messages execute locally. The minimum allowed value is 1KiB.
+## Minimum message size for "heavy-codec" offloading. Remote coprocessor
+## requests use an estimate and responses use the received body length.
+## The minimum allowed value is 1KiB.
 ## This option can be updated online and applies to existing streams.
 # heavy-codec-threshold = "8MiB"
 

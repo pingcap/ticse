@@ -564,7 +564,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// Constructing the stream does not consume input. Estimation, inline work,
     /// and worker submission happen as the returned stream is polled.
     ///
-    /// Only `ServerDecode` and `ServerEncode` are valid. An invalid task type
+    /// This accepts only codec task types. An invalid task type
     /// yields one error and ends without polling input. Worker cancellation and
     /// dispatch errors are yielded as items; errors do not end this stream by
     /// themselves.
@@ -581,9 +581,8 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
         O: Send + 'static,
     {
         if !codec_type.is_codec_task_type() {
-            let err = RpcWorkerError::Internal(format!(
-                "invalid RPC codec task type {codec_type:?}: expected ServerDecode or ServerEncode"
-            ));
+            let err =
+                RpcWorkerError::Internal(format!("invalid RPC codec task type {codec_type:?}"));
             return Either::Left(stream::once(future::ready(Err(err))));
         }
 
@@ -656,7 +655,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// has been released, the caller waits for the same execution capacity and
     /// runs the selected offload inline.
     ///
-    /// Only `ServerDecode` and `ServerEncode` are accepted. The future owns its
+    /// This accepts only codec task types. The future owns its
     /// input and weak dispatch state, borrowing neither this handle nor
     /// `codec`. Dropping it closes the oneshot receiver so queued workers and
     /// workers waiting for execution capacity can cancel before running.
@@ -719,7 +718,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             return Either::Left(async move {
                 if !is_codec_task {
                     return Err(RpcWorkerError::Internal(format!(
-                        "invalid RPC codec task type {codec_type:?}: expected ServerDecode or ServerEncode"
+                        "invalid RPC codec task type {codec_type:?}"
                     )));
                 }
                 if offload_eligible {

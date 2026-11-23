@@ -101,7 +101,8 @@ use crate::{
         FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, ReadPoolTaskPollCpuRecorder,
         sync_read_pool_metrics_to_current_tracker,
     },
-    server::Config,
+    rpc_worker::CodecHandle,
+    server::{Config, config::RpcWorkerRuntimeConfig},
     storage::{
         self, Engine, Snapshot,
         config::{ReadRescheduleOptions, StorageRuntimeConfig},
@@ -847,6 +848,18 @@ impl<E: Engine> Endpoint<E> {
             self.status_addr.clone(),
         ));
         self.remote_pool = Some(pool);
+    }
+
+    /// Shares the server's RPC codec dispatcher with the configured remote
+    /// coprocessor endpoint.
+    pub fn set_remote_coprocessor_codec(
+        &mut self,
+        handle: CodecHandle,
+        config: RpcWorkerRuntimeConfig,
+    ) {
+        if let Some(remote_ctx) = &mut self.remote_ctx {
+            remote_ctx.set_rpc_codec(handle, config);
+        }
     }
 
     /// Configures the resource controller before building the remote

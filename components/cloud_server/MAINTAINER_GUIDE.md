@@ -1051,6 +1051,14 @@ Design rationale.
 Coprocessor requests are handled by the Endpoint.
 The endpoint can be configured for remote execution.
 
+With `server.rpc-worker.tasks` selecting `heavy-codec`, TiKV's HTTP DAG and
+DB9 dispatch use the same keyspace-fair codec pool, per-keyspace backlog and
+execution capacity as BatchCommands. Request eligibility uses protobuf size
+and the shard's memtable size as an estimate. Response eligibility uses the
+received body length. Codec waits share the request deadline, and HTTP retries
+reuse the encoded request. The codec metrics label these two directions as
+`client_encode` and `client_decode`.
+
 Why remote coprocessor.
 - Cloud deployments may offload heavy scans to remote workers.
 - The endpoint supports remote URLs and minimum thresholds.

@@ -1358,14 +1358,11 @@ impl KeyspaceInnerMetricsHandle {
         codec.heavy_codec.with_label_values(&labels).inc();
     }
 
-    /// Records actual bytes processed by `ServerDecode` or `ServerEncode`.
+    /// Records actual bytes processed by heavy-codec tasks.
     /// Stream receive/send task types do not record codec-byte samples.
     #[inline]
     pub fn observe_rpc_worker_heavy_codec_bytes(&self, task_type: RpcTaskMetricType, bytes: usize) {
-        if !matches!(
-            task_type,
-            RpcTaskMetricType::ServerDecode | RpcTaskMetricType::ServerEncode
-        ) {
+        if !task_type.is_codec() {
             return;
         }
         self.renew_active();
@@ -3854,7 +3851,7 @@ mod tests {
 
     #[test]
     fn test_rpc_task_metric_type_labels_and_enumeration() {
-        assert_eq!(RpcTaskMetricType::COUNT, 4);
+        assert_eq!(RpcTaskMetricType::COUNT, 6);
         assert_eq!(
             RpcTaskMetricType::ALL,
             [
@@ -3862,6 +3859,8 @@ mod tests {
                 RpcTaskMetricType::StreamSend,
                 RpcTaskMetricType::ServerDecode,
                 RpcTaskMetricType::ServerEncode,
+                RpcTaskMetricType::ClientEncode,
+                RpcTaskMetricType::ClientDecode,
             ]
         );
         assert_eq!(RpcTaskMetricType::StreamRecv.label(), "stream_recv");

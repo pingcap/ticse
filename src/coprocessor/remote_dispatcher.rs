@@ -37,7 +37,7 @@ use kvproto::{
     kvrpcpb::ExecDetailsV2,
     metapb,
 };
-use protobuf::Message;
+use protobuf::{Message, ProtobufResult};
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use resource_metering::{FutureExt, ResourceTagFactory};
 use security::{HttpClientOptions, SecurityManager};
@@ -47,7 +47,7 @@ use tikv_kv::Statistics;
 use tikv_util::{
     backoff::ExponentialBackoff,
     config::VersionTrack,
-    deadline::Deadline,
+    deadline::{Deadline, timeout_at},
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     memory::{HeapSize, MemoryQuota, OwnedAllocated},
     retry::sleep_async,
@@ -61,6 +61,8 @@ use crate::{
         Error, HandlerOutput, MEMTRACE_ANALYZE, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
         ReqContext, RequestHandler, Result, TracedResponse, decode_query_digest, metrics::*,
     },
+    rpc_worker::{CodecHandle, CodecMethod, RpcTaskType},
+    server::config::RpcWorkerRuntimeConfig,
     storage::{Snapshot, mvcc::NewerTsCheckState, txn::check_locks},
 };
 
@@ -266,6 +268,12 @@ pub async fn remote_handle_request_with_retry(
 #[derive(Clone)]
 pub struct RemoteContext {
     pub core: Arc<RemoteContextCore>,
+    rpc_codec: Option<Arc<RemoteCopRpcCodec>>,
+}
+
+struct RemoteCopRpcCodec {
+    handle: CodecHandle,
+    config: RpcWorkerRuntimeConfig,
 }
 
 impl Deref for RemoteContext {
@@ -359,7 +367,12 @@ impl RemoteContext {
                 total_cpu_ratio_override: std::sync::RwLock::new(None),
                 status_addr,
             }),
+            rpc_codec: None,
         }
+    }
+
+    pub(super) fn set_rpc_codec(&mut self, handle: CodecHandle, config: RpcWorkerRuntimeConfig) {
+        self.rpc_codec = Some(Arc::new(RemoteCopRpcCodec { handle, config }));
     }
 
     pub fn active_worker_addr(&self) -> Option<String> {
@@ -1099,6 +1112,47 @@ fn set_remote_cache_metadata(
     }
 }
 
+struct RemoteDagRequest {
+    req: Request,
+    snap: SnapAccess,
+    ranges: Vec<(Bytes, Bytes)>,
+}
+
+struct RemoteCopCodec(RpcWorkerRuntimeConfig);
+
+impl CodecMethod<RemoteDagRequest, (Bytes, bool)> for RemoteCopCodec {
+    fn codec(input: RemoteDagRequest) -> ((Bytes, bool), usize) {
+        let cop_req = input.req.write_to_bytes().unwrap();
+        let (_, body, met_newer_ts) = encode_remote_request_body(
+            &cop_req,
+            &input.ranges,
+            input.req.start_ts,
+            &input.snap,
+            false,
+        );
+        let size = body.len();
+        ((Bytes::from(body), met_newer_ts), size)
+    }
+
+    fn estimate_offload(&self, input: &RemoteDagRequest) -> bool {
+        // Use the shard's memtable size as a proxy for the portion sent in the
+        // requested ranges. Getting the exact envelope size would require
+        // building it on the caller.
+        let size = input.req.compute_size() as usize + input.snap.full_mem_table_kv_size();
+        self.0.should_offload_codec(size)
+    }
+}
+
+impl CodecMethod<Vec<u8>, ProtobufResult<Response>> for RemoteCopCodec {
+    fn codec(body: Vec<u8>) -> (ProtobufResult<Response>, usize) {
+        (Response::parse_from_bytes(&body), body.len())
+    }
+
+    fn estimate_offload(&self, body: &Vec<u8>) -> bool {
+        self.0.should_offload_codec(body.len())
+    }
+}
+
 pub struct RemoteDagDispatcher {
     req: kvproto::coprocessor::Request,
     snap: SnapAccess,
@@ -1159,17 +1213,34 @@ impl RemoteDagDispatcher {
         Ok(met_uncacheable_lock == NewerTsCheckState::Met)
     }
 
-    async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
-        let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
-        let (_, req_body, met_newer_ts) = encode_remote_request_body(
-            &cop_req,
-            &self.ranges,
-            self.req.start_ts,
-            &self.snap,
-            false,
+    async fn run_codec<I, O>(&self, task_type: RpcTaskType, input: I) -> Result<O>
+    where
+        RemoteCopCodec: CodecMethod<I, O>,
+        I: Send + 'static,
+        O: Send + 'static,
+    {
+        let Some(rpc_codec) = self
+            .remote_ctx
+            .rpc_codec
+            .as_ref()
+            .filter(|codec| codec.config.heavy_codec_enabled())
+        else {
+            return Ok(RemoteCopCodec::codec(input).0);
+        };
+        let dispatch = rpc_codec.handle.dispatch_codec(
+            Some(self.snap.get_keyspace_id()),
+            task_type,
+            None,
+            input,
+            RemoteCopCodec(rpc_codec.config.clone()),
         );
-        let req_body = Bytes::from(req_body);
+        let (output, _) = timeout_at(self.deadline, dispatch)
+            .await?
+            .map_err(|err| Error::Other(err.to_string()))?;
+        Ok(output)
+    }
 
+    async fn dispatch(&self, req_body: Bytes, deadline: Deadline) -> Result<Vec<u8>> {
         let mut remote_service_unavailable_backoff =
             ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
         // Remote network failures use a shorter backoff so TiKV can quickly
@@ -1190,7 +1261,7 @@ impl RemoteDagDispatcher {
             )
             .await
             {
-                Ok(data) => return Ok((data, met_newer_ts)),
+                Ok(data) => return Ok(data),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
@@ -1234,12 +1305,25 @@ impl RemoteDagDispatcher {
 impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let met_uncacheable_lock = self.check_locks()?;
-        let ret = self.dispatch(self.deadline).await;
+        let cache_enabled = self.req.get_is_cache_enabled();
+        // The HTTP retry loop reuses the encoded body, so the codec can own
+        // the unary request and its ranges without cloning them.
+        let input = RemoteDagRequest {
+            req: mem::take(&mut self.req),
+            snap: self.snap.clone(),
+            ranges: mem::take(&mut self.ranges),
+        };
+        let (req_body, met_newer_ts) = self.run_codec(RpcTaskType::ClientEncode, input).await?;
+        let ret = self.dispatch(req_body, self.deadline).await;
         match ret {
-            Ok((data, met_newer_ts)) => {
+            Ok(data) => {
                 let memory_size = data.capacity();
-                let mut resp = kvproto::coprocessor::Response::default();
-                resp.merge_from_bytes(&data).unwrap();
+                let mut resp = self
+                    .run_codec(RpcTaskType::ClientDecode, data)
+                    .await?
+                    .map_err(|err| {
+                        Error::Other(format!("{}: decode response failed: {err}", self.tag))
+                    })?;
                 // The worker snapshot message does not carry the origin
                 // shard's write sequence. Veto worker-side cache admission if
                 // the origin observed newer data omitted from the serialized
@@ -1247,7 +1331,7 @@ impl RequestHandler for RemoteDagDispatcher {
                 // used to build this request.
                 set_remote_cache_metadata(
                     &mut resp,
-                    self.req.get_is_cache_enabled(),
+                    cache_enabled,
                     self.snap.get_write_sequence(),
                     met_uncacheable_lock || met_newer_ts,
                 );
