@@ -1773,6 +1773,7 @@ pub mod v1x {
             ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun, UnpackStep,
             offline_pd::OfflinePd,
         },
+        raft_log_backup,
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreSource, RestoreStep},
     };
     use pd_client::{PdClient, pd_control::PdControl};
@@ -2197,6 +2198,7 @@ pub mod v1x {
         PackBackup(CreatePackBackupRequest),
         RestorePacked(CreateRestorePackedBackupRequest),
         CopyPacked(CreateCopyBackupRequest),
+        RestoreRaftLogBackup(CreateRestoreRaftLogBackupRequest),
     }
 
     impl TaskRequest {
@@ -2205,6 +2207,7 @@ pub mod v1x {
                 TaskRequest::PackBackup(r) => r.id,
                 TaskRequest::RestorePacked(r) => r.id,
                 TaskRequest::CopyPacked(r) => r.id,
+                TaskRequest::RestoreRaftLogBackup(r) => r.id,
             }
         }
 
@@ -2213,6 +2216,7 @@ pub mod v1x {
                 TaskRequest::PackBackup(_) => "pack_backup",
                 TaskRequest::RestorePacked(_) => "restore_packed",
                 TaskRequest::CopyPacked(_) => "copy_packed",
+                TaskRequest::RestoreRaftLogBackup(_) => "restore_raft_log_backup",
             }
         }
 
@@ -2227,7 +2231,26 @@ pub mod v1x {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
+                TaskRequest::RestoreRaftLogBackup(req) => {
+                    Self::run_restore_raft_log_backup(br_mgr, req).await
+                }
             }
+        }
+
+        async fn instant_backup_before_restore(
+            br_cx: &BrContext,
+            timeout: std::time::Duration,
+            reporter: &dyn ReportRestoreStepTrait,
+        ) -> Result<()> {
+            if !br_cx.should_run_restore_instant_backup().await? {
+                return Ok(());
+            }
+            reporter.report_step(RestoreStep::InstantBackup);
+            br_cx
+                .backup_worker
+                .instant_backup_with_retry(timeout)
+                .await?;
+            Ok(())
         }
 
         async fn run_copy_packed(br: Arc<NativeBrManager>, req: CreateCopyBackupRequest) {
@@ -2321,16 +2344,12 @@ pub mod v1x {
                 let br_cx = br_cx.clone();
                 let dfs = Arc::clone(&*dfs);
 
-                if br_cx.should_run_restore_instant_backup().await? {
-                    ReportRestoreStepTrait::report_step(
-                        reporter.as_ref(),
-                        RestoreStep::InstantBackup,
-                    );
-                    br_cx
-                        .backup_worker
-                        .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
-                        .await?;
-                }
+                Self::instant_backup_before_restore(
+                    br_cx.as_ref(),
+                    cfg.native_br.instant_backup_timeout.0,
+                    reporter.as_ref(),
+                )
+                .await?;
                 let restored = spawn_blocking(move || {
                     restore_keyspace::restore_keyspace(
                         packed_keyspace_id,
@@ -2384,6 +2403,71 @@ pub mod v1x {
             let result =
                 run_online_pack(br.clone(), names, OnlinePackTrigger::Manual, reporter).await;
             br_cx.finish_task(task_id, result);
+        }
+
+        async fn run_restore_raft_log_backup(
+            br: Arc<NativeBrManager>,
+            req: CreateRestoreRaftLogBackupRequest,
+        ) {
+            let cfg = br.config.rl().clone();
+            let br_cx = &br.context;
+            let exec = async {
+                let reporter = Arc::new(ApiV1xReporter {
+                    cx: br_cx.clone(),
+                    id: req.id,
+                });
+                let restore_cfg = cfg.to_restore_config();
+                let mut pd_control =
+                    PdControl::new(restore_cfg.pd.clone(), br_cx.pd_client.get_security_mgr())?;
+                pd_control.set_timeout(restore_cfg.timeout_pd_control.0);
+                let target = pd_control.get_keyspace_by_name(&req.keyspace).await?;
+                let limiter = br_cx.make_throughput_limiter(
+                    &cfg.native_br.restore_rate_limit,
+                    req.max_throughput,
+                    req.id,
+                );
+                Self::instant_backup_before_restore(
+                    br_cx,
+                    cfg.native_br.instant_backup_timeout.0,
+                    reporter.as_ref(),
+                )
+                .await?;
+
+                let working_path = br_cx.working_path(req.id);
+                let context = br_cx.clone();
+                let backup_name = req.backup_name.clone();
+                let source_keyspace_id = req.source_keyspace_id;
+                let restored = spawn_blocking(move || {
+                    raft_log_backup::restore_keyspace(
+                        source_keyspace_id,
+                        target.id,
+                        &backup_name,
+                        Some(working_path),
+                        raft_log_backup::RestoreContext {
+                            dfs: context.dfs.clone(),
+                            config: restore_cfg,
+                            pd_client: context.pd_client.clone(),
+                            pd_control: Some(pd_control),
+                            master_key: Some(context.master_key.clone()),
+                            limiter,
+                        },
+                        &context.runtime,
+                        reporter,
+                    )
+                })
+                .await
+                .unwrap()?;
+                Result::Ok(RestoredRaftLogBackupView {
+                    source_keyspace_id: restored.keyspace_id,
+                    target_keyspace_id: restored.target_keyspace_id,
+                    target_cluster_id: req.cluster_id,
+                    target_keyspace_name: req.keyspace.clone(),
+                    point_in_time: ts_to_datetime(restored.ts),
+                    restore_bytes: restored.restore_bytes,
+                    tolerated_err: restored.tolerated_err,
+                })
+            };
+            br_cx.finish_task(req.id, exec.await);
         }
 
         async fn run_create_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
@@ -2625,6 +2709,24 @@ pub mod v1x {
         max_throughput: ReadableSize,
     }
 
+    /// Restores a manifest using source Region identities and a target keyspace
+    /// name.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct CreateRestoreRaftLogBackupRequest {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        id: u64,
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        cluster_id: u64,
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        source_keyspace_id: u32,
+        backup_name: String,
+        keyspace: String,
+        /// Zero follows the global restore rate limit; a positive value sets
+        /// an independent per-request limit.
+        #[serde(default)]
+        max_throughput: ReadableSize,
+    }
+
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     pub struct CreateCopyBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
@@ -2758,6 +2860,18 @@ pub mod v1x {
         pub point_in_time: DateTime<Utc>,
         pub restore_bytes: u64,
 
+        pub tolerated_err: usize,
+    }
+
+    /// Result published by a completed Raft-group restore task.
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct RestoredRaftLogBackupView {
+        pub source_keyspace_id: u32,
+        pub target_cluster_id: u64,
+        pub target_keyspace_id: u32,
+        pub target_keyspace_name: String,
+        pub point_in_time: DateTime<Utc>,
+        pub restore_bytes: u64,
         pub tolerated_err: usize,
     }
 
@@ -3001,8 +3115,6 @@ pub mod v1x {
         id: u64,
     }
 
-    impl ApiV1xReporter {}
-
     impl ReportPackBackupStepTrait for ApiV1xReporter {
         fn report_step(&self, step: PackBackupStep) {
             self.cx.with_task(self.id, |task| {
@@ -3202,6 +3314,16 @@ pub mod v1x {
                     _ => method_not_allowed(&ctx),
                 }
             }
+            [.., "task", "restore_raft_log_backup", id] => match method {
+                Method::PUT => {
+                    ctx.request_params.insert("id".to_owned(), id.to_string());
+                    let res = handle_restore_raft_log_backup(ctx)
+                        .await
+                        .json_with_status(StatusCode::CREATED);
+                    (res, "x_restore_raft_log_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
             [.., "task", id] => {
                 ctx.request_params.insert("id".to_string(), id.to_string());
                 match method {
@@ -3393,6 +3515,26 @@ pub mod v1x {
 
         let task = ctx.br.spawn_task(TaskRequest::RestorePacked(req.clone()))?;
         Ok(task)
+    }
+
+    async fn handle_restore_raft_log_backup(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let req: CreateRestoreRaftLogBackupRequest = ctx.query_params()?;
+        let cluster_id = ctx.br.get_cluster_id()?;
+        if req.cluster_id != cluster_id {
+            return Err(Error::CheckError(format!(
+                "our cluster is {cluster_id} but you want to restore {}",
+                req.cluster_id,
+            ))
+            .into());
+        }
+        if req.backup_name.is_empty() || req.keyspace.is_empty() {
+            return Err(
+                Error::CheckError("Backup name and target keyspace are required".into()).into(),
+            );
+        }
+        ctx.br
+            .spawn_task(TaskRequest::RestoreRaftLogBackup(req))
+            .map_err(Into::into)
     }
 
     async fn handle_get_backup(ctx: HttpRequestContext) -> HttpResult<Backup> {
@@ -4895,6 +5037,30 @@ pub mod test_utils {
             self.inner
                 .put(
                     format!("api/v1/restore_keyspace/{restore_id}?{query}"),
+                    &DummyRequest {},
+                )
+                .await
+        }
+
+        /// Restores a managed export's manifest through the v1x task API.
+        pub async fn restore_raft_log_backup(
+            &self,
+            restore_id: u64,
+            source_keyspace_id: u32,
+            target_keyspace: &str,
+            backup_name: &str,
+        ) -> HttpResult<super::v1x::Task> {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("cluster_id", self.cluster_id.to_string()),
+                    ("keyspace", target_keyspace.to_owned()),
+                    ("source_keyspace_id", source_keyspace_id.to_string()),
+                    ("backup_name", backup_name.to_owned()),
+                ])
+                .finish();
+            self.inner
+                .put(
+                    format!("api/v1/x/task/restore_raft_log_backup/{restore_id}?{query}"),
                     &DummyRequest {},
                 )
                 .await
