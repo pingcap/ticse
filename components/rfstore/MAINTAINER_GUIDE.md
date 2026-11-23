@@ -868,10 +868,9 @@ Proposal pre checks.
 
 Request policy in peer.
 - Admin requests choose propose or read behavior via `RequestInspector`.
-- A voluntary transfer may send a bounded [cache offer](src/store/cache_transfer.rs)
-  alongside the readiness probe. Only the current target's readiness reply and
-  the existing in-memory lock fence advance the transfer. An outstanding fetch
-  may finish after that target becomes leader, within the original lease.
+- A voluntary transfer may attach [point-read hints](src/store/cache_transfer.rs)
+  to its readiness probe. The pending destination constrains ordinary and lock
+  fence replies independently of cache availability.
 - Conf change requests use special proposal paths.
 
 `pre_propose` flags.

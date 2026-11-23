@@ -177,12 +177,6 @@ lazy_static! {
         exponential_buckets(128.0, 4.0, 8).unwrap()
     )
     .unwrap();
-    pub static ref LEADER_CACHE_BATCH_TABLES: Histogram = register_histogram!(
-        "kv_engine_leader_cache_tables_per_response",
-        "SST groups examined per leader cache response",
-        vec![1.0, 2.0, 4.0, 8.0]
-    )
-    .unwrap();
 }
 
 lazy_static! {

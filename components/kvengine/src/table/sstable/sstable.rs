@@ -13,7 +13,7 @@ use std::{
 
 use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, EncryptionState};
 use kvenginepb::TableCreate;
 use schema::schema::StorageClass;
@@ -129,6 +129,137 @@ impl SsTable {
         })
     }
 
+    /// Privately read only the local sections needed for this point. Holding
+    /// the concrete file pins its identity across compaction and Auto-IA
+    /// changes.
+    pub(crate) fn prefetch_point(
+        &self,
+        key: InnerKey<'_>,
+        level: usize,
+        admission: &crate::cache_transfer::CacheTransfer,
+        deadline: std::time::Instant,
+    ) -> Result<()> {
+        use std::{cell::LazyCell, os::unix::fs::FileExt};
+
+        use crate::{
+            cache_transfer::MAX_ITEM_BYTES,
+            table::file::{InMemFile, LocalFile},
+        };
+        if self.start_off != 0 {
+            return Ok(());
+        }
+        let file = if let Some(auto) = self.try_get_auto_ia_file() {
+            let Some(file) = auto.local_file.try_lock().and_then(|f| f.clone()) else {
+                return Ok(());
+            };
+            file
+        } else {
+            self.file.clone()
+        };
+        let backing = file.clone().as_any();
+        let local_fd = backing
+            .downcast_ref::<LocalFile>()
+            .map(|local| LazyCell::new(move || local.open_for_prefetch()));
+        if local_fd.is_none() && !backing.is::<InMemFile>() {
+            return Ok(());
+        }
+        let Ok(encryption) = self
+            .encryption_state
+            .cached_key_for_header(self.encryption_ver)
+        else {
+            return Ok(());
+        };
+        let read = |offset: u32, size: usize| -> Result<Bytes> {
+            if !admission.admit_read(size, deadline) {
+                return Err(table::Error::Other("prefetch budget exhausted".into()));
+            }
+            let mut bytes = vec![0; size];
+            if let Some(fd) = &local_fd {
+                fd.as_ref()
+                    .map_err(Clone::clone)?
+                    .read_exact_at(&mut bytes, u64::from(offset))
+                    .table_ctx(self.id(), "local.prefetch.read")?;
+            } else {
+                file.read_at(&mut bytes, u64::from(offset))?;
+            }
+            Ok(Bytes::from(bytes))
+        };
+        let publish = |key, item: CacheItem, kind| {
+            if std::time::Instant::now() < deadline
+                && !tikv_util::sys::memory_usage_reaches_high_water(&mut 0)
+            {
+                let size = item.size();
+                if self.cache.publish_transfer(key, item) {
+                    crate::metrics::LEADER_CACHE_PUBLISHED_SIZE
+                        .with_label_values(&[kind])
+                        .observe(size as f64);
+                }
+            }
+        };
+        if self.should_read_filter(level) {
+            let id = self.filter_cache_key();
+            let filter = match self.cache.peek_for_transfer(&id) {
+                Some(CacheItem::Filter(f)) => f,
+                _ if self.cache.missing_for_transfer(&id) => {
+                    let raw = read(self.filter_offset(), self.filter_size() as usize)?;
+                    validate_checksum(self.id(), &raw, &self.footer)?;
+                    let f = Arc::new(self.decode_filter(&SsTableCore::filter_payload(raw)?)?);
+                    publish(id, CacheItem::Filter(f.clone()), "filter");
+                    f
+                }
+                _ => return Ok(()),
+            };
+            let mut hash = farmhash::fingerprint64(&key);
+            self.maybe_update_key_hash(key, &mut hash);
+            if !filter.contains(&hash) {
+                return Ok(());
+            }
+        }
+        let id = self.index_cache_key();
+        let index = match self.cache.peek_for_transfer(&id) {
+            Some(CacheItem::Index(i)) => i,
+            _ if self.cache.missing_for_transfer(&id) => {
+                let raw = read(self.index_offset(), self.current_index_size() as usize)?;
+                let i = self.decode_prefetch_index(raw)?;
+                publish(id, CacheItem::Index(i.clone()), "index");
+                i
+            }
+            _ => return Ok(()),
+        };
+        let Some(pos) = index.point_block_pos(key) else {
+            return Ok(());
+        };
+        let addr = index.get_block_addr(pos);
+        let id = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
+        if !self.cache.missing_for_transfer(&id) {
+            return Ok(());
+        }
+        let end = if pos + 1 < index.num_blocks() {
+            index.get_block_addr(pos + 1).curr_off
+        } else {
+            self.data_end_offset()
+        };
+        let len = end
+            .checked_sub(addr.curr_off)
+            .ok_or(table::Error::InvalidFileSize)?;
+        let mut raw = read(addr.curr_off, len as usize)?;
+        if let Some(enc) = encryption {
+            let mut plain = Vec::with_capacity(raw.len() + enc.encryption_block_size());
+            enc.try_decrypt(&raw, addr.origin_fid, addr.curr_off, &mut plain)
+                .map_err(|e| table::Error::Other(e.to_string()))?;
+            raw = Bytes::from(plain);
+        }
+        validate_checksum(self.id(), &raw, &self.footer)?;
+        let content = raw.slice(4..);
+        let block = if self.footer.compression_type == NO_COMPRESSION {
+            content
+        } else {
+            decode_block_content(&content, self.footer.compression_type, MAX_ITEM_BYTES)?
+        };
+        publish(id, CacheItem::Block(block), "block");
+        Ok(())
+    }
+
     pub fn new_iterator(&self, reversed: bool, fill_cache: bool) -> Box<TableIterator> {
         let it = TableIterator::new(self.clone(), reversed, fill_cache);
         Box::new(it)
@@ -147,12 +278,8 @@ impl SsTable {
         out_val_owner: &mut Vec<u8>,
         level: usize,
     ) -> table::Value {
-        // For small value on level 3, load the filter is not cost-effective.
-        // TODO: avoid build filter on level 3 small value table.
-        let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
-        let skip_filter = small_value && level == 3;
         self.maybe_update_key_hash(key, &mut key_hash);
-        if self.filter_size() > 0 && !skip_filter {
+        if self.should_read_filter(level) {
             let filter = self.get_filter();
             if !filter.contains(&key_hash) {
                 return table::Value::new();
@@ -173,6 +300,12 @@ impl SsTable {
         out_val_owner.resize(val.encoded_size(), 0);
         val.encode(out_val_owner.as_mut_slice());
         Value::decode(out_val_owner.as_slice())
+    }
+
+    fn should_read_filter(&self, level: usize) -> bool {
+        // For small values on level 3, reading the data directly costs less.
+        self.filter_size() > 0
+            && !(level == 3 && self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE)
     }
 
     fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
@@ -333,7 +466,7 @@ pub struct SsTableCore {
     /// tables whose builder did not record it.
     pub blob_eligible_inline_size: Option<u64>,
     encryption_state: EncryptionState,
-    encryption_ver: Option<u32>,
+    encryption_ver: u32,
     pub snap_version: SnapVersion,
     // Legacy table has key with keyspace_id prefix,
     // We need to prepend it to perform bloom filter get.
@@ -392,7 +525,7 @@ impl SsTableCore {
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
         let mut blob_eligible_inline_size = None;
-        let mut encryption_ver = None;
+        let mut encryption_ver = 0;
         let mut snap_version = SnapVersion::default();
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice)?;
@@ -418,7 +551,7 @@ impl SsTableCore {
             } else if key == PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE {
                 blob_eligible_inline_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_ENCRYPTION_VER {
-                encryption_ver = Some(parse_u32_property(val)?);
+                encryption_ver = parse_u32_property(val)?;
             } else if key == PROP_KEY_SNAP_VERSION {
                 snap_version = parse_u64_property(val)?.into();
             }
@@ -541,31 +674,16 @@ impl SsTableCore {
         self.footer
     }
 
-    pub(crate) fn index_cache_key(&self) -> BlockCacheKey {
+    fn index_cache_key(&self) -> BlockCacheKey {
         // Index sections do not have BlockAddress entries. Use the physical
         // file id plus the absolute index-section offset so normal SSTs, L0
         // per-CF SST segments, and current/old indexes never collide.
         BlockCacheKey::new(self.id(), self.index_offset())
     }
 
-    /// A transfer can only use a whole SST with a locally available key.
-    pub(crate) fn can_transfer_cache(&self) -> bool {
-        self.start_off == 0
-            && self
-                .encryption_state
-                .has_cached_sst_key(self.encryption_ver)
-    }
-
-    pub(crate) fn transfer_block_key(&self, index: &Index, pos: usize) -> Option<BlockCacheKey> {
-        if pos >= index.num_blocks() {
-            return None;
-        }
-        let addr = index.get_block_addr(pos);
-        Some(BlockCacheKey::new(addr.origin_fid, addr.origin_off))
-    }
-
-    /// Validate every current block extent before publishing a received index.
-    pub(crate) fn decode_transfer_index(&self, data: Bytes) -> Result<Arc<Index>> {
+    /// Validate block extents before using a speculative index to issue local
+    /// reads.
+    fn decode_prefetch_index(&self, data: Bytes) -> Result<Arc<Index>> {
         validate_checksum(self.id(), &data, &self.footer)?;
         let index = Index::new(data)?;
         let mut end = self.footer.data_len() as u32;
@@ -800,7 +918,7 @@ impl SsTableCore {
             return Ok(None);
         }
         self.encryption_state
-            .switch_if_header_mismatch(self.encryption_ver())
+            .switch_if_header_mismatch(self.encryption_ver)
             .map(Some)
             .map_err(|_| {
                 table::Error::EncryptionKeyUnavailable(
@@ -848,7 +966,7 @@ impl SsTableCore {
             .expect("load filter")
     }
 
-    pub(crate) fn filter_cache_key(&self) -> BlockCacheKey {
+    fn filter_cache_key(&self) -> BlockCacheKey {
         // The filter section does not have a BlockAddress in the SST index.
         // The physical file id plus absolute filter-section offset is stable
         // for both normal SSTs and L0 files that concatenate per-CF SSTs.
@@ -856,14 +974,21 @@ impl SsTableCore {
     }
 
     fn read_filter_data_from_file(&self) -> Result<Bytes> {
-        let mut data = self
+        let data = self
             .file
             .read_table_meta(self.filter_offset() as u64, self.filter_size() as usize)?;
         self.validate_checksum_with_fix(data.chunk())?;
-        data.get_u32_le();
-        assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
-        let len = data.get_u32_le();
-        assert_eq!(len as usize, data.len());
+        Self::filter_payload(data)
+    }
+
+    fn filter_payload(mut data: Bytes) -> Result<Bytes> {
+        if data.len() < 12 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        data.advance(4); // checksum
+        if data.get_u32_le() != AUX_INDEX_BINARY_FUSE8 || data.get_u32_le() as usize != data.len() {
+            return Err(table::Error::InvalidFileSize);
+        }
         Ok(data)
     }
 
@@ -956,7 +1081,7 @@ impl SsTableCore {
     }
 
     pub fn encryption_ver(&self) -> u32 {
-        self.encryption_ver.unwrap_or(0)
+        self.encryption_ver
     }
 
     pub fn get_max_lock_ts(&self) -> u64 {
@@ -1082,29 +1207,6 @@ impl Index {
         Ok(())
     }
 
-    /// Reconstruct the immutable wire index only when a peer requests it.
-    pub(crate) fn append_transfer_bytes(&self, buf: &mut Vec<u8>, checksum: ChecksumType) {
-        let begin = buf.len();
-        buf.put_u32_le(0);
-        buf.put_u32_le(INDEX_FORMAT_V1);
-        buf.put_u32_le(self.num_blocks() as u32);
-        buf.extend_from_slice(&self.block_key_offs);
-        buf.extend_from_slice(&self.block_addrs);
-        buf.put_u16_le(self.common_prefix.len() as u16);
-        buf.extend_from_slice(&self.common_prefix);
-        buf.put_u32_le(self.block_keys.len() as u32);
-        buf.extend_from_slice(&self.block_keys);
-        let crc = checksum.checksum(&buf[begin + 4..]);
-        buf[begin..begin + 4].copy_from_slice(&crc.to_le_bytes());
-    }
-
-    pub(crate) fn matches_block_key(&self, pos: usize, prefix: &[u8], suffix: &[u8]) -> bool {
-        self.common_prefix
-            .iter()
-            .chain(self.block_diff_key(pos))
-            .eq(prefix.iter().chain(suffix))
-    }
-
     fn get_common_prefix(&self) -> InnerKey<'_> {
         InnerKey::from_inner_buf(self.common_prefix.chunk())
     }
@@ -1121,6 +1223,12 @@ impl Index {
 
     pub fn num_blocks(&self) -> usize {
         self.block_key_offs.len() / 4
+    }
+
+    /// Match the forward iterator's seek, including a key equal to the entire
+    /// common prefix, which starts in block zero.
+    pub(crate) fn point_block_pos(&self, key: InnerKey<'_>) -> Option<usize> {
+        (self.num_blocks() > 0).then(|| self.seek_block(key).saturating_sub(1))
     }
 
     /// Returns the block index of the first block whose key > `key`.
@@ -1211,8 +1319,8 @@ impl Index {
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
 pub struct BlockCacheKey {
-    pub(crate) origin_id: u64,
-    pub(crate) origin_off: u32,
+    origin_id: u64,
+    origin_off: u32,
 }
 
 impl BlockCacheKey {
@@ -1253,7 +1361,7 @@ pub(crate) enum CacheItem {
 }
 
 impl CacheItem {
-    pub(crate) fn size(&self) -> usize {
+    fn size(&self) -> usize {
         match self {
             CacheItem::Block(bytes) => bytes.len(),
             CacheItem::Filter(filter) => {
@@ -1333,12 +1441,12 @@ impl BlockCache {
         }
     }
 
-    pub(crate) fn missing_for_transfer(&self, key: &BlockCacheKey) -> bool {
+    fn missing_for_transfer(&self, key: &BlockCacheKey) -> bool {
         matches!(self, Self::Quick(cache) if matches!(cache.0.try_contains_key(key), Ok(false)))
     }
 
     /// A concurrent foreground initializer or a resident entry takes priority.
-    pub(crate) fn publish_transfer(&self, key: BlockCacheKey, item: CacheItem) -> bool {
+    fn publish_transfer(&self, key: BlockCacheKey, item: CacheItem) -> bool {
         let Self::Quick(cache) = self else {
             return false;
         };
@@ -1560,6 +1668,41 @@ pub struct BlockWeighter;
 impl quick_cache::Weighter<BlockCacheKey, CacheItem> for BlockWeighter {
     fn weight(&self, key: &BlockCacheKey, val: &CacheItem) -> u64 {
         block_weight(key, val) as u64
+    }
+}
+
+fn decode_block_content(content: &[u8], compression: u8, max_output: usize) -> Result<Bytes> {
+    let invalid = || table::Error::InvalidFileSize;
+    match compression {
+        LZ4_COMPRESSION => {
+            if content.len() < 4 {
+                return Err(invalid());
+            }
+            let length = LittleEndian::read_i32(content);
+            if length < 0 || length as usize > max_output {
+                return Err(invalid());
+            }
+            lz4::block::decompress(content, None)
+                .map(Bytes::from)
+                .map_err(|e| table::Error::Other(e.to_string()))
+        }
+        ZSTD_COMPRESSION => {
+            use zstd::zstd_safe::{decompress, get_frame_content_size};
+            let length = get_frame_content_size(content)
+                .ok()
+                .flatten()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n <= max_output)
+                .ok_or_else(invalid)?;
+            let mut block = Vec::with_capacity(length);
+            if decompress(&mut block, content) != Ok(length) {
+                return Err(invalid());
+            }
+            Ok(Bytes::from(block))
+        }
+        _ => Err(table::Error::Other(format!(
+            "unknown compression type {compression}"
+        ))),
     }
 }
 
@@ -2725,6 +2868,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_local_prefetch_decodes_encrypted_blocks_without_claiming_a_cold_fd() {
+        use crate::cache_transfer::{CacheTransfer, HANDOFF_WINDOW};
+        let state = new_test_v2_encryption_state();
+        let encryption = state.resolve_ready_key().unwrap();
+        let key = InnerKey::from_inner_buf(b"k");
+        let value = Value::encode_buf(0, &[0], 1, b"hot value");
+        for compression in [NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION] {
+            let mut builder = Builder::new(
+                42,
+                4096,
+                compression,
+                1,
+                ChecksumType::default(),
+                encryption.clone(),
+            );
+            builder.add(key, &Value::decode(&value), None).unwrap();
+            let mut buf = Vec::new();
+            builder.finish(0, &mut buf).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("42.sst");
+            std::fs::write(&path, buf).unwrap();
+            let file = Arc::new(file::LocalFile::open(42, path).unwrap());
+            let table = SsTable::new(
+                file.clone(),
+                BlockCache::new(BlockCacheType::Quick, 1 << 20, 4096),
+                state.clone(),
+            )
+            .unwrap();
+            file.expire_open_file(0);
+            table
+                .prefetch_point(
+                    key,
+                    1,
+                    &CacheTransfer::new(1),
+                    std::time::Instant::now() + HANDOFF_WINDOW,
+                )
+                .unwrap();
+            assert!(
+                !file.is_open(),
+                "prefetch claimed the foreground file handle"
+            );
+            let addr = table.load_index(false).get_block_addr(0);
+            assert!(matches!(
+                table
+                    .cache
+                    .peek_for_transfer(&BlockCacheKey::new(addr.origin_fid, addr.origin_off)),
+                Some(CacheItem::Block(_))
+            ));
+            let mut owner = Vec::new();
+            let got = table.get(key, 1, farmhash::fingerprint64(&key), &mut owner, 1);
+            assert_eq!(got.get_value(), b"hot value");
+        }
+    }
+
     #[maybe_async::test]
     async fn test_v2_key_reads_legacy_unencrypted_sst_header_zero_as_noop() {
         // Keep this compatibility test: enabling CMEK for API v2 must not make
@@ -2738,6 +2936,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(table.encryption_ver(), 0);
+        assert!(
+            table
+                .encryption_state
+                .cached_key_for_header(0)
+                .unwrap()
+                .is_none()
+        );
 
         for (key, value) in kvs {
             let key_hash = farmhash::fingerprint64(key.as_bytes());

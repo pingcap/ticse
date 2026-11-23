@@ -291,6 +291,17 @@ impl LocalFile {
         self.fd_cache.get(self.id, self.path.as_path())
     }
 
+    /// Reuse an open handle or open privately so a foreground miss never
+    /// waits on a speculative file open.
+    pub(super) fn open_for_prefetch(&self) -> table::Result<Arc<std::fs::File>> {
+        if let Ok(Some(cached)) = self.fd_cache.cache.try_peek(&self.id) {
+            return Ok(cached.file.clone());
+        }
+        std::fs::File::open(&self.path)
+            .map(Arc::new)
+            .table_ctx(self.id, "local.prefetch.open")
+    }
+
     fn mmap_cached(&self) -> table::Result<Bytes> {
         let mut guard = self.mmap_bytes.lock().unwrap();
         if let Some(bytes) = guard.as_ref() {

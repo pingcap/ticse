@@ -457,7 +457,7 @@ impl PeerFsm {
 
     #[inline]
     pub fn stop(&mut self) {
-        self.peer.cache_handoff = None;
+        self.peer.transfer_target = None;
         self.peer.clear_cold_state_for_removal();
         self.cold_leader_probe_task = None;
         self.stopped = true;
@@ -798,7 +798,6 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ColdRegionTick(sweep_id) => self.on_cold_region_tick(sweep_id),
                 PeerMsg::ColdReadIndexTimeout => self.on_cold_read_index_timeout(),
-                PeerMsg::LeaderCachePulled(token) => self.fsm.peer.finish_cache_pull(token),
                 PeerMsg::ColdLeaderProbeTimeout => self.on_cold_leader_probe_timeout(),
                 PeerMsg::ApplyResult(res) => {
                     self.on_apply_result(res);
@@ -1389,7 +1388,7 @@ impl<'a> PeerMsgHandler<'a> {
                 Some(p) => p,
                 None => return,
             };
-            if !self.fsm.peer.accept_cache_reply(self.ctx, msg) {
+            if !self.fsm.peer.accepts_transfer_reply(msg) {
                 return;
             }
             match self
@@ -1663,8 +1662,10 @@ impl<'a> PeerMsgHandler<'a> {
         self.fsm.peer.insert_peer_cache(msg.take_from_peer());
 
         let result = if msg_type == MessageType::MsgTransferLeader {
-            let extra = msg.take_extra_ctx();
-            self.on_transfer_leader_msg(msg.get_message(), extra);
+            if msg.get_region_epoch() == self.fsm.peer.region().get_region_epoch() {
+                let extra = msg.take_extra_ctx();
+                self.on_transfer_leader_msg(msg.get_message(), extra);
+            }
             Ok(())
         } else {
             // This can be a message that sent when it's still a follower. Nevertheless,

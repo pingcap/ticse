@@ -279,8 +279,8 @@ pub struct Config {
     #[online_config(skip)]
     pub block_cache_type: BlockCacheType,
 
-    /// Concurrent voluntary cache preparations per Store and direction.
-    /// Zero disables transfers. A response holds at most one MiB of payload.
+    /// Maximum concurrent local point prefetches during voluntary leader
+    /// transfers. Zero disables both point sampling and prefetch.
     #[online_config(skip)]
     pub leader_transfer_cache_concurrency: usize,
 

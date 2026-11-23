@@ -4505,13 +4505,6 @@ impl StatusServer {
                         let mut is_unknown_path = false;
                         let start = Instant::now();
                         let resp = match (method.clone(), path.as_ref()) {
-                            (Method::POST, kvengine::cache_transfer::PATH) => {
-                                if peer_identity.as_ref().is_some_and(|p| p.is_authenticated()) {
-                                    Ok(ctx.kvengine.serve_cache_transfer(req).await)
-                                } else {
-                                    Ok(make_response(StatusCode::FORBIDDEN, "client certificate required"))
-                                }
-                            }
                             (Method::GET, "/metrics") => {
                                 Self::handle_get_metrics(req, &ctx.cfg_controller)
                             }
@@ -4755,12 +4748,6 @@ impl StatusServer {
                 self.start_serve(server);
             }
             Either::Right(tls_acceptor) => {
-                if let Err(err) = self.kvengine.cache_transfer.configure(
-                    &self.pd_client.get_security_mgr(),
-                    self.thread_pool.handle(),
-                ) {
-                    warn!("leader cache TLS client initialization failed"; "err" => %err);
-                }
                 let server =
                     Server::builder(tls_acceptor).http1_header_read_timeout(SERVER_READ_TIMEOUT);
                 self.start_serve(server);

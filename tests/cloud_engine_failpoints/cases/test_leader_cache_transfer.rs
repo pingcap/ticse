@@ -25,7 +25,7 @@ fn key(i: usize) -> Vec<u8> {
 }
 
 #[test]
-fn test_leader_and_lock_fence_progress_while_cache_pull_is_paused() {
+fn test_leader_and_lock_fence_progress_while_prefetch_is_paused() {
     use test_cloud_server::{MajorCompactionTarget, ServerClusterBuilder};
     use test_pd_client::PdWrapper;
 
@@ -70,12 +70,39 @@ fn test_leader_and_lock_fence_progress_while_cache_pull_is_paused() {
         30,
         || "waiting for SST".to_owned(),
     );
-    for _ in 0..2 {
+    let mut batch = kvproto::kvrpcpb::BatchGetRequest::default();
+    batch.set_context(client.new_rpc_ctx(region.id, &key(0)).unwrap());
+    batch.set_version(u64::MAX);
+    batch.set_keys(vec![key(17)].into());
+    let rpc = client.get_kv_client(source.store_id);
+    let samples = source_kv.cache_transfer.samples.as_ref().unwrap();
+    // put_kv verifies the first key with a Get. Check a different key here.
+    let encoded = txn_types::Key::from_raw(&key(17));
+    let sampled = || {
+        samples
+            .hints(&region)
+            .windows(encoded.len())
+            .any(|k| k == encoded.as_encoded())
+    };
+    batch.mut_context().set_not_fill_cache(true);
+    for _ in 0..128 {
         assert_eq!(
-            client.get_key_version(&key(0), u64::MAX).unwrap(),
-            Some(vec![42; 256])
+            rpc.kv_batch_get(&batch).unwrap().get_pairs()[0].get_value(),
+            &[42; 256]
         );
     }
+    assert!(!sampled());
+    batch.mut_context().set_not_fill_cache(false);
+    for _ in 0..2048 {
+        assert_eq!(
+            rpc.kv_batch_get(&batch).unwrap().get_pairs()[0].get_value(),
+            &[42; 256]
+        );
+        if sampled() {
+            break;
+        }
+    }
+    assert!(sampled());
     let ts = client.get_ts();
     let lock = key(1);
     let (_, errors) = client
@@ -89,7 +116,7 @@ fn test_leader_and_lock_fence_progress_while_cache_pull_is_paused() {
         )
         .unwrap();
     assert!(errors.is_empty());
-    let (entered, guard) = super::cfg_notify_once("leader_cache_before_pull");
+    let (entered, guard) = super::cfg_notify_once("leader_cache_before_prefetch");
     let mut cmd = test_raftstore::new_admin_request(
         region.id,
         region.get_region_epoch(),
@@ -128,19 +155,17 @@ fn test_leader_and_lock_fence_progress_while_cache_pull_is_paused() {
 }
 
 #[test]
-fn test_leader_cache_transfer_serves_first_reads_from_received_blocks() {
-    race_first_get(0, true);
+fn test_leader_cache_transfer_preloads_sampled_points() {
+    race_first_get(0);
 }
 
 #[test]
 #[ignore = "local timing under concurrent foreground traffic"]
 fn measure_first_get_under_foreground_traffic() {
-    for read_hot in [false, true] {
-        race_first_get(8, read_hot);
-    }
+    race_first_get(8);
 }
 
-fn race_first_get(background_readers: usize, read_hot: bool) {
+fn race_first_get(background_readers: usize) {
     use std::thread;
 
     use api_version::ApiV2;
@@ -151,7 +176,7 @@ fn race_first_get(background_readers: usize, read_hot: bool) {
     };
     use test_pd_client::PdWrapper;
     use test_raftstore::{new_admin_request, new_transfer_leader_cmd};
-    use tikv_util::config::{ReadableDuration, ReadableSize};
+    use tikv_util::config::ReadableSize;
 
     fn key(i: usize) -> Vec<u8> {
         let mut key = ApiV2::get_keyspace_prefix_by_id(42);
@@ -189,11 +214,9 @@ fn race_first_get(background_readers: usize, read_hot: bool) {
         cfg.security.cert_path = tls.cert_path.clone();
         cfg.security.key_path = tls.key_path.clone();
         cfg.kvengine.leader_transfer_cache_concurrency = 1;
-        // Keep real heartbeat reports from replacing the trial's chosen budget.
-        cfg.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::secs(60);
         cfg.kvengine.value_cache_capacity = 0.into();
         cfg.rocksdb.writecf.block_size = ReadableSize(1024);
-        // Keep the test Region below the per-offer table cap.
+        // Force distinct files and data blocks for the point and its witness.
         cfg.rocksdb.writecf.target_file_size_base = ReadableSize::kb(8);
     })
     .pd(pd)
@@ -228,20 +251,20 @@ fn race_first_get(background_readers: usize, read_hot: bool) {
         Duration::from_secs(30),
     );
     let source = cluster.leader_of_region(region).unwrap();
-    let peers = cluster
+    let region_meta = cluster
         .get_pd_client()
         .get_region(&tikv_util::codec::bytes::encode_bytes(&key(0)))
-        .unwrap()
-        .peers;
-    let targets: Vec<_> = peers
+        .unwrap();
+    let targets: Vec<_> = region_meta
+        .peers
         .iter()
         .filter(|p| p.id != source.id)
         .cloned()
         .collect();
     let engine = |store| cluster.get_kvengine(cluster.get_server_node_id(store).unwrap());
-    for peer in &peers {
+    for peer in &region_meta.peers {
         let kv = engine(peer.store_id);
-        assert!(kv.cache_transfer.enabled());
+        assert!(kv.cache_transfer.samples.is_some());
         must_wait(
             || kv.get_shard_stat(region).is_major_compacted(),
             30,
@@ -252,13 +275,7 @@ fn race_first_get(background_readers: usize, read_hot: bool) {
     // Address the successor directly. Its first accepted Get races the actual
     // handoff instead of starting after the PD leader polling interval.
     let mut base = client.new_rpc_ctx(region, &key(0)).unwrap();
-    base.set_region_epoch(
-        cluster
-            .get_pd_client()
-            .get_region(&tikv_util::codec::bytes::encode_bytes(&key(0)))
-            .unwrap()
-            .take_region_epoch(),
-    );
+    base.set_region_epoch(region_meta.get_region_epoch().clone());
     let mut from = source.clone();
     for (round, to) in [
         targets[0].clone(),
@@ -304,9 +321,22 @@ fn race_first_get(background_readers: usize, read_hot: bool) {
         let old = client.get_kv_client(from.store_id);
         for j in [i, i + 8] {
             req.set_key(key(j));
-            for _ in 0..2 {
+            let encoded = txn_types::Key::from_raw(&key(j));
+            let src = engine(from.store_id);
+            for _ in 0..2048 {
                 let resp = old.kv_get(&req).unwrap();
                 assert_eq!(resp.get_value(), value(j));
+                if src
+                    .cache_transfer
+                    .samples
+                    .as_ref()
+                    .unwrap()
+                    .hints(&region_meta)
+                    .windows(encoded.len())
+                    .any(|k| k == encoded.as_encoded())
+                {
+                    break;
+                }
             }
         }
         req.set_key(key(i));
@@ -320,7 +350,7 @@ fn race_first_get(background_readers: usize, read_hot: bool) {
         assert_ne!(physical, witness);
         assert!(!dst.test_block_resident(&witness));
         assert!(!dst.test_block_resident(&physical));
-        let busy = (round == 3).then(|| dst.cache_transfer.try_receive().unwrap());
+        let busy = (round == 3).then(|| dst.cache_transfer.try_receive(region).unwrap());
         req.mut_context().set_peer(to.clone());
         let kv = client.get_kv_client(to.store_id);
         assert!(kv.kv_get(&req).unwrap().has_region_error());
@@ -387,11 +417,6 @@ fn race_first_get(background_readers: usize, read_hot: bool) {
                 }
             });
             rx.recv().unwrap();
-            if read_hot {
-                engine(from.store_id)
-                    .cache_transfer
-                    .update_reported_read_peers(std::iter::once(region), Duration::from_secs(60));
-            }
             let response = cluster.send_raft_command(cmd).unwrap();
             assert!(!response.get_header().has_error());
             let misses = reader.join().unwrap();
@@ -407,11 +432,11 @@ fn race_first_get(background_readers: usize, read_hot: bool) {
                 );
             }
         });
-        // The foreground trial ran past the offer deadline. Count missed
+        // The foreground trial ran past the prefetch deadline. Count missed
         // transfers as observations even when the client filled its own block.
         if background_readers > 0 {
             println!(
-                "witness round={round} read_hot={read_hot} resident={}",
+                "witness round={round} resident={}",
                 dst.test_block_resident(&witness)
             );
         } else if round < 3 {

@@ -503,7 +503,7 @@ impl DiskFullPeers {
 }
 
 pub(crate) struct Peer {
-    pub(super) cache_handoff: Option<Box<super::cache_transfer::Handoff>>,
+    pub(super) transfer_target: Option<Box<super::cache_transfer::TransferTarget>>,
     /// The ID of the Region which this Peer belongs to.
     pub(crate) region_id: u64,
     pub(crate) keyspace_id: u32,
@@ -793,7 +793,7 @@ impl Peer {
             last_bucket_update_meta_sequence: 0,
             buckets: None,
             bucket_version: 0,
-            cache_handoff: None,
+            transfer_target: None,
             pending_merge_state: None,
             want_rollback_merge_peers: Default::default(),
             prepare_merge_fence: 0,
@@ -908,7 +908,7 @@ impl Peer {
             return false;
         }
         self.set_encryption_paused_index(None);
-        self.cache_handoff = None;
+        self.transfer_target = None;
         self.pending_remove = true;
         true
     }
@@ -993,7 +993,7 @@ impl Peer {
         reason: RegionChangeReason,
     ) {
         if self.region().get_region_epoch() != region.get_region_epoch() {
-            self.cache_handoff = None;
+            self.transfer_target = None;
             if self.is_leader() {
                 self.mark_region_meta_heartbeat_pending();
             }
@@ -1517,7 +1517,7 @@ impl Peer {
         }
 
         if msg.get_msg_type() == eraftpb::MessageType::MsgTransferLeader {
-            send_msg.set_extra_ctx(self.take_cache_offer(&msg));
+            send_msg.set_extra_ctx(self.take_transfer_hints(&msg));
         }
         send_msg.set_message(msg);
 
@@ -2004,7 +2004,9 @@ impl Peer {
                 self.clear_in_memory_pessimistic_locks();
             }
             self.last_ready_role = ss.raft_state;
-            self.cache_role_changed();
+            if ss.raft_state != StateRole::Leader {
+                self.transfer_target = None;
+            }
             match ss.raft_state {
                 StateRole::Leader => {
                     // The local read can only be performed after a new leader has applied
@@ -4396,7 +4398,7 @@ impl Peer {
         self.raft_group.ping();
         let mut msg = eraftpb::Message::new();
         msg.set_to(peer.get_id());
-        msg.set_context(self.cache_probe(ctx, peer.get_id()));
+        self.select_transfer_target(ctx, peer.get_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
         msg.set_from(self.peer_id());
         // log term here represents the term of last log. For leader, the term of last
@@ -5054,11 +5056,16 @@ impl Peer {
             return;
         }
 
-        let Some(context) = self.on_cache_invitation(ctx, msg, extra) else {
+        if !self.accept_transfer_probe(msg) {
             return;
-        };
+        }
+        if msg.context.is_empty() && !extra.is_empty() {
+            ctx.global.engines.kv.prefetch_handoff_keys(
+                kvengine::IdVer::new(self.region_id, self.region().get_region_epoch().version),
+                extra,
+            );
+        }
         let mut msg = eraftpb::Message::new();
-        msg.set_context(context);
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
