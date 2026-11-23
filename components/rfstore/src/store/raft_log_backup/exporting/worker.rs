@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures::{channel::oneshot, future::join_all};
 use kvengine::{
     ShardMeta,
-    dfs::{Dfs, FileType},
+    dfs::{Dfs, FileType, Options},
 };
 use kvproto::{
     metapb::Region,
@@ -686,10 +686,9 @@ impl Runner {
     }
 
     async fn publish_object(&self, object_id: u64, file_type: FileType, data: Bytes) -> Result<()> {
-        let key = self.dfs.file_key(object_id, file_type);
         let physical_size = data.len();
         self.dfs
-            .put_object(key.clone(), data, key)
+            .create(object_id, data, Options::default().with_type(file_type))
             .await
             .map_err(|err| -> crate::Error { box_err!(err) })?;
         // Publication writes only complete segment metadata and data objects.

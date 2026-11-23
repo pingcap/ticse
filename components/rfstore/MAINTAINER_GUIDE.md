@@ -599,7 +599,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   provenance. Published archives share the two-class layout of independently
   compressed blocks. Replay uses the byte range and Raft index range in each
   block reference, independent of metadata order.
-- Data files precede segment metadata, including snapshot-only publications.
+- Typed DFS writes let archive files inherit the backend's upload checksum and
+  storage class policies. Data files precede segment metadata, including
+  snapshot-only publications.
   Snapshot references become visible only after segment publication. They use a
   segment ID and zero-based entry ordinal, independently of Region identity or
   the snapshot's Raft index. The worker waits for the progress commands to
