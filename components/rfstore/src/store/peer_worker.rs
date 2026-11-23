@@ -1671,8 +1671,16 @@ impl std::future::Future for ApplyFuture {
                     timer.saturating_duration_since(batch.send_time),
                 ));
                 tikv_util::set_current_region(applier.region_id());
+                let mut trim_for_cold = false;
                 for msg in batch.msgs.drain(..) {
+                    trim_for_cold |= matches!(msg, ApplyMsg::TrimForCold);
                     applier.handle_msg(apply_ctx, msg);
+                }
+                if trim_for_cold {
+                    let mut pending_state = this.apply_task_state.lock().unwrap();
+                    if pending_state.pending_msgs.is_empty() {
+                        pending_state.pending_msgs.shrink_to_fit();
+                    }
                 }
 
                 applier.update_memory_trace(&mut Default::default());
