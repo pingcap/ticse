@@ -1442,6 +1442,7 @@ fn test_columnar_major_compaction_reads_blob_values(#[case] remap: bool) {
     // Install row data whose values all live in a blob table, as if an
     // earlier compaction had separated them.
     let (sst, blob_table) = new_blob_sst_table_for_columnar(&engine, table_id, 0, 500, 100, remap);
+    let expected_kv_bytes = sst.kv_size;
     let mut write_cf = ShardCf::new(WRITE_CF);
     write_cf.set_level(LevelHandler::new(2, vec![sst]));
     let mut builder = ShardDataBuilder::new(shard.get_data());
@@ -1473,6 +1474,10 @@ fn test_columnar_major_compaction_reads_blob_values(#[case] remap: bool) {
         !columnar_creates.is_empty(),
         "no columnar file built from blob values: {:?}",
         cs
+    );
+    assert_eq!(
+        cs.get_columnar_compaction().converted_kv_bytes,
+        expected_kv_bytes
     );
 }
 

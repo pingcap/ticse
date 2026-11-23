@@ -534,6 +534,10 @@
 ## must be enabled before setting `raftstore.raft-entry-max-size` above 16MiB.
 # enable-crossbeam-memtable = false
 
+## Export row-to-columnar sync bytes with a keyspace_id label. Enable only
+## when the number of keyspaces is small enough. Requires restart.
+# enable-columnar-sync-keyspace-metrics = false
+
 [raftstore]
 ## Skip storage-size metrics for whole-keyspace ranges smaller than this size.
 ## GC safe point metrics share this size threshold when the count policy below activates.
