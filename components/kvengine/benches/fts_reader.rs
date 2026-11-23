@@ -50,6 +50,8 @@ use kvengine::table::{
 use tidb_query_datatype::FieldTypeTp;
 use tipb::ColumnInfo;
 
+const BENCH_NAME: &str = "fts_reader";
+const FILE_KINDS: [&str; 3] = ["packed-l0", "packed-l1", "dedicated"];
 const TABLE_ID: i64 = 808;
 const INDEX_ID: i64 = 9;
 const TEXT_COL_ID: i64 = 133;
@@ -190,15 +192,32 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn main() {
-    let args: Vec<_> = env::args().skip(1).filter(|arg| arg != "--bench").collect();
+    let args: Vec<_> = env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("fts_reader [packed-l0|packed-l1|dedicated] [shared|independent] [clients]");
+        println!("{BENCH_NAME} [packed-l0|packed-l1|dedicated] [shared|independent] [clients]");
         println!("FTS_BENCH_ROWS, FTS_BENCH_MILLIS, FTS_BENCH_HANDLE_BLOCK_BYTES");
         return;
     }
-    let mut args = args.iter().map(String::as_str);
+    let list = args.iter().any(|arg| arg == "--list");
+    let mut args = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| !matches!(*arg, "--bench" | "--list"))
+        .peekable();
+    // Cargo forwards the name filter to every harness. A file kind in the
+    // first position selects a workload directly.
+    if let Some(filter) = args.peek().copied().filter(|arg| !FILE_KINDS.contains(arg)) {
+        if !BENCH_NAME.contains(filter) {
+            return;
+        }
+        args.next();
+    }
+    if list {
+        println!("{BENCH_NAME}: benchmark");
+        return;
+    }
     let kind = args.next().unwrap_or("dedicated");
-    assert!(matches!(kind, "packed-l0" | "packed-l1" | "dedicated"));
+    assert!(FILE_KINDS.contains(&kind));
     let mapping = args.next().unwrap_or("shared");
     assert!(matches!(mapping, "shared" | "independent"));
     let clients: usize = args.next().unwrap_or("1").parse().unwrap();
