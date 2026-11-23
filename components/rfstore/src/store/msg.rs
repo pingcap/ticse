@@ -175,6 +175,8 @@ pub(crate) enum ApplyMsg {
     Maintenance {
         region_id: u64,
     },
+    /// Release idle apply capacity in order with writes on a Cold sweep.
+    TrimForCold,
     PrepareTxnFile {
         txn_file_ref: TxnFileRef,
         commit_index: u64,
@@ -273,6 +275,11 @@ pub enum StoreMsg {
         region_ids: Arc<HashSet<u64>>,
         callback: Box<dyn FnOnce(ColdPeerStateSnapshot) + Send>,
     },
+    #[cfg(feature = "testexport")]
+    QueryPeerMemory {
+        region_id: u64,
+        callback: Box<dyn FnOnce(Option<PeerMemorySnapshot>) + Send>,
+    },
     #[cfg(any(test, feature = "testexport"))]
     PdStoreHeartbeatTick,
 }
@@ -311,6 +318,28 @@ pub struct ColdPeerStateSnapshot {
     pub temp_regular_count: usize,
     /// Details for Regular and TempRegular peers.
     pub non_cold_peers: Vec<NonColdPeerState>,
+}
+
+/// Memory of one replica sampled without waking it.
+#[cfg(feature = "testexport")]
+#[derive(Debug)]
+pub struct PeerMemorySnapshot {
+    /// Local replica identity.
+    pub peer_id: u64,
+    /// Whether this peer currently skips regular ticks.
+    pub cold: bool,
+    /// Whether every scheduled apply task has finished, including Cold
+    /// trimming.
+    pub apply_idle: bool,
+    /// Usable jemalloc bytes in this replica's sampled Vec backing allocations.
+    pub vec_allocated_bytes: Option<usize>,
+    /// Retained Peer encryption scratch capacity in bytes.
+    pub encryption_capacity: usize,
+    /// Retained Apply decryption scratch capacity in bytes.
+    pub decryption_capacity: usize,
+    /// Raft inflights, the Apply task queue and the lock cache have released
+    /// their storage.
+    pub queues_released: bool,
 }
 
 impl fmt::Debug for StoreMsg {
