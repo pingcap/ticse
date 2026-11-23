@@ -32,7 +32,11 @@ use tikv_util::info;
 use tokio::sync::Mutex;
 use url::form_urlencoded;
 
-use crate::{common::make_response, encryption, worker_limiter::WorkerLimiter};
+use crate::{
+    common::make_response,
+    encryption,
+    worker_limiter::{PermitError, WorkerLimiter},
+};
 
 /// Handle the /write_sst HTTP endpoint for chunked SST file writing and
 /// building. TiDB calls this API to write kv pairs, returns the SST filename in
@@ -85,8 +89,14 @@ pub async fn handle_write_sst(
     )
     .await;
     let _permit = match res {
-        Ok(Some(permit)) => permit,
-        Ok(None) => {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(PermitError::Closed)) => {
+            return Ok(make_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "worker is draining".to_string(),
+            ));
+        }
+        Ok(Err(PermitError::QueueFull)) => {
             return Ok(make_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "write_sst request wait queue is full".to_string(),

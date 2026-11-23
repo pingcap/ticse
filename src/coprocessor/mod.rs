@@ -15,8 +15,7 @@
 //! - Retrieve a snapshot from the underlying engine according to the given
 //!   timestamp.
 //! - Build corresponding request handlers from the snapshot and request detail.
-//! - Run request handlers once (for unary requests) or multiple times (for
-//!   streaming requests) on a future thread pool.
+//! - Run the request handler on the read pool.
 //! - Return handling result as a response.
 //!
 //! Please refer to `Endpoint` for more details.
@@ -93,8 +92,6 @@ pub fn decode_query_digest(resource_group_tag: &[u8]) -> String {
     }
     hex::encode(tag.get_sql_digest())
 }
-
-type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;
 
 /// An in-memory result that can be combined before serialization.
 pub(crate) trait MergeableResult: Any + Send {
@@ -204,14 +201,7 @@ impl HandlerOutput {
 pub trait RequestHandler: Send {
     /// Processes current request and produces either a ready response or a
     /// result kept unserialized for merging.
-    async fn handle_request(&mut self) -> Result<HandlerOutput> {
-        panic!("unary request is not supported for this handler");
-    }
-
-    /// Processes current request and produces streaming responses.
-    async fn handle_streaming_request(&mut self) -> HandlerStreamStepResult {
-        panic!("streaming request is not supported for this handler");
-    }
+    async fn handle_request(&mut self) -> Result<HandlerOutput>;
 
     /// Collects scan statistics generated in this request handler so far.
     fn collect_scan_statistics(&mut self, _dest: &mut Statistics) {

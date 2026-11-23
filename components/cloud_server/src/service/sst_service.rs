@@ -164,6 +164,9 @@ where
         let router = self.router.clone();
         let importer = self.importer.clone();
         async move {
+            let _timer = sst_importer::metrics::IMPORTER_INGEST_DURATION
+                .with_label_values(&[label])
+                .start_timer();
             // check api version
             if !importer.as_ref().check_api_version(&ssts)? {
                 return Err(Error::IncompatibleApiVersion);
@@ -218,6 +221,9 @@ where
                 pb_error_inc(label, header.get_error());
                 resp.set_error(header.take_error());
             } else {
+                sst_importer::metrics::INPORTER_INGEST_COUNT.observe(ssts.len() as f64);
+                sst_importer::metrics::IMPORTER_INGEST_BYTES
+                    .observe(ssts.iter().map(|sst| sst.get_length() as f64).sum());
                 for sst in ssts.iter() {
                     if let Err(e) = importer.delete(sst) {
                         warn!("Fail to clean ingested sst file {:?}, err {:?}", sst, e);

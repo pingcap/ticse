@@ -67,73 +67,12 @@ make_auto_flush_static_metric! {
         success,
     }
 
-    pub label_enum SnapValidationType {
-        stale,
-        decode,
-        epoch,
-        cancel,
-    }
-
-    pub label_enum RegionHashType {
-        verify,
-        compute,
-    }
-
-    pub label_enum RegionHashResult {
-        miss,
-        matched,
-        all,
-        failed,
-    }
-
     pub label_enum CfNames {
         default,
         lock,
         write,
         raft,
         ver_default,
-    }
-
-    pub label_enum RaftEntryType {
-        hit,
-        miss,
-        async_fetch,
-        sync_fetch,
-        fallback_fetch,
-        fetch_invalid,
-        fetch_unused,
-    }
-
-    pub label_enum WarmUpEntryCacheType {
-        started,
-        timeout,
-        finished,
-    }
-
-    pub label_enum CompactionGuardAction {
-        init,
-        init_failure,
-        partition,
-        skip_partition,
-    }
-
-    pub struct RaftEntryFetches : LocalIntCounter {
-        "type" => RaftEntryType
-    }
-
-    pub struct WarmUpEntryCacheCounter : LocalIntCounter {
-        "type" => WarmUpEntryCacheType
-    }
-
-    pub struct SnapCf : LocalHistogram {
-        "type" => CfNames,
-    }
-    pub struct SnapCfSize : LocalHistogram {
-        "type" => CfNames,
-    }
-    pub struct RegionHashCounter: LocalIntCounter {
-        "type" => RegionHashType,
-        "result" => RegionHashResult,
     }
 
     pub struct AdminCmdVec : LocalIntCounter {
@@ -145,22 +84,14 @@ make_auto_flush_static_metric! {
         "type" => RfAdminCmdType,
     }
 
-
     pub struct WriteCmdVec : LocalIntCounter {
         "type" => WriteCmdType,
     }
 
-    pub struct SnapValidVec : LocalIntCounter {
-        "type" => SnapValidationType
-    }
     pub struct PerfContextTimeDuration : LocalHistogram {
         "type" => PerfContextType
     }
 
-    pub struct CompactionGuardActionVec: LocalIntCounter {
-        "cf" => CfNames,
-        "type" => CompactionGuardAction,
-    }
 }
 
 make_static_metric! {
@@ -251,12 +182,6 @@ make_static_metric! {
         local_file_gc,
     }
 
-    pub label_enum RaftLogGcSkippedReason {
-        reserve_log,
-        compact_idx_too_small,
-        threshold_limit,
-    }
-
     pub label_enum LoadBaseSplitEventType {
         // Workload fits the QPS threshold or byte threshold.
         load_fit,
@@ -340,10 +265,6 @@ make_static_metric! {
         "type" => RaftEventDurationType
     }
 
-    pub struct RaftLogGcSkippedCounterVec: LocalIntCounter {
-        "reason" => RaftLogGcSkippedReason,
-    }
-
     pub struct LoadBaseSplitEventCounterVec: IntCounter {
         "type" => LoadBaseSplitEventType,
     }
@@ -369,23 +290,11 @@ lazy_static! {
             "Bucketed histogram of store write task wait time duration.",
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
-    pub static ref STORE_WRITE_HANDLE_MSG_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_raftstore_store_write_handle_msg_duration_secs",
-            "Bucketed histogram of handle store write msg duration.",
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
-        ).unwrap();
     pub static ref STORE_WRITE_TRIGGER_SIZE_HISTOGRAM: Histogram =
         register_histogram!(
             "tikv_raftstore_store_write_trigger_wb_bytes",
             "Bucketed histogram of store write task size of raft writebatch.",
             exponential_buckets(8.0, 2.0, 24).unwrap()
-        ).unwrap();
-    pub static ref STORE_WRITE_KVDB_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_raftstore_store_write_kvdb_duration_seconds",
-            "Bucketed histogram of store write kv db duration.",
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
     pub static ref STORE_WRITE_RAFTDB_DURATION_HISTOGRAM: Histogram =
         register_histogram!(
@@ -403,30 +312,6 @@ lazy_static! {
         register_histogram!(
             "tikv_raftstore_store_write_send_duration_seconds",
             "Bucketed histogram of sending msg duration after writing db.",
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
-        ).unwrap();
-    pub static ref STORE_WRITE_CALLBACK_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_raftstore_store_write_callback_duration_seconds",
-            "Bucketed histogram of sending callback to store thread duration.",
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
-        ).unwrap();
-    pub static ref STORE_WRITE_TO_DB_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_raftstore_append_log_duration_seconds",
-            "Bucketed histogram of peer appending log duration.",
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
-        ).unwrap();
-    pub static ref STORE_WRITE_LOOP_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_raftstore_store_write_loop_duration_seconds",
-            "Bucketed histogram of store write loop duration.",
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
-        ).unwrap();
-    pub static ref STORE_WRITE_MSG_BLOCK_WAIT_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_raftstore_store_write_msg_block_wait_duration_seconds",
-            "Bucketed histogram of write msg block wait duration.",
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
 
@@ -453,12 +338,6 @@ lazy_static! {
         register_histogram!(
             "tikv_raftstore_store_wf_before_write_duration_seconds",
             "Bucketed histogram of proposals' before write duration.",
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
-        ).unwrap();
-    pub static ref STORE_WF_WRITE_KVDB_END_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_raftstore_store_wf_write_kvdb_end_duration_seconds",
-            "Bucketed histogram of proposals' write kv db end duration.",
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
     pub static ref STORE_WF_WRITE_END_DURATION_HISTOGRAM: Histogram =
@@ -571,22 +450,6 @@ lazy_static! {
             &["type"]
         ).unwrap();
 
-    pub static ref STORE_SNAPSHOT_TRAFFIC_GAUGE_VEC: IntGaugeVec =
-        register_int_gauge_vec!(
-            "tikv_raftstore_snapshot_traffic_total",
-            "Total number of raftstore snapshot traffic.",
-            &["type"]
-        ).unwrap();
-
-    pub static ref STORE_SNAPSHOT_VALIDATION_FAILURE_COUNTER_VEC: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_raftstore_snapshot_validation_failure_total",
-            "Total number of raftstore snapshot validation failure.",
-            &["type"]
-        ).unwrap();
-    pub static ref STORE_SNAPSHOT_VALIDATION_FAILURE_COUNTER: SnapValidVec =
-        auto_flush_from!(STORE_SNAPSHOT_VALIDATION_FAILURE_COUNTER_VEC, SnapValidVec);
-
     pub static ref PEER_RAFT_PROCESS_DURATION: HistogramVec =
         register_histogram_vec!(
             "tikv_raftstore_raft_process_duration_secs",
@@ -601,15 +464,6 @@ lazy_static! {
             "Bucketed histogram of peer proposing log size.",
             exponential_buckets(8.0, 2.0, 22).unwrap()
         ).unwrap();
-
-    pub static ref REGION_HASH_COUNTER_VEC: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_raftstore_hash_total",
-            "Total number of hash has been computed.",
-            &["type", "result"]
-        ).unwrap();
-    pub static ref REGION_HASH_COUNTER: RegionHashCounter =
-        auto_flush_from!(REGION_HASH_COUNTER_VEC, RegionHashCounter);
 
     pub static ref REGION_MAX_LOG_LAG: Histogram =
         register_histogram!(
@@ -626,111 +480,12 @@ lazy_static! {
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
 
-    pub static ref PEER_GC_RAFT_LOG_COUNTER: IntCounter =
-        register_int_counter!(
-            "tikv_raftstore_gc_raft_log_total",
-            "Total number of GC raft log."
-        ).unwrap();
-
-    pub static ref UPDATE_REGION_SIZE_BY_COMPACTION_COUNTER: IntCounter =
-        register_int_counter!(
-            "update_region_size_count_by_compaction",
-            "Total number of update region size caused by compaction."
-        ).unwrap();
-
-    pub static ref COMPACTION_RELATED_REGION_COUNT: HistogramVec =
-        register_histogram_vec!(
-            "compaction_related_region_count",
-            "Associated number of regions for each compaction job.",
-            &["output_level"],
-            exponential_buckets(1.0, 2.0, 20).unwrap()
-        ).unwrap();
-
-    pub static ref COMPACTION_DECLINED_BYTES: HistogramVec =
-        register_histogram_vec!(
-            "compaction_declined_bytes",
-            "Total bytes declined for each compaction job.",
-            &["output_level"],
-            exponential_buckets(1024.0, 2.0, 30).unwrap()
-        ).unwrap();
-
-    pub static ref SNAPSHOT_CF_KV_COUNT_VEC: HistogramVec =
-        register_histogram_vec!(
-            "tikv_snapshot_cf_kv_count",
-            "Total number of kv in each cf file of snapshot.",
-            &["type"],
-            exponential_buckets(100.0, 2.0, 20).unwrap()
-        ).unwrap();
-    pub static ref SNAPSHOT_CF_KV_COUNT: SnapCf =
-        auto_flush_from!(SNAPSHOT_CF_KV_COUNT_VEC, SnapCf);
-
-    pub static ref SNAPSHOT_CF_SIZE_VEC: HistogramVec =
-        register_histogram_vec!(
-            "tikv_snapshot_cf_size",
-            "Total size of each cf file of snapshot.",
-            &["type"],
-            exponential_buckets(1024.0, 2.0, 31).unwrap()
-        ).unwrap();
-    pub static ref SNAPSHOT_CF_SIZE: SnapCfSize =
-        auto_flush_from!(SNAPSHOT_CF_SIZE_VEC, SnapCfSize);
-    pub static ref SNAPSHOT_BUILD_TIME_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_snapshot_build_time_duration_secs",
-            "Bucketed histogram of snapshot build time duration.",
-            exponential_buckets(0.05, 2.0, 20).unwrap()
-        ).unwrap();
-
-    pub static ref SNAPSHOT_KV_COUNT_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_snapshot_kv_count",
-            "Total number of kv in snapshot.",
-            exponential_buckets(100.0, 2.0, 20).unwrap() //100,100*2^1,...100M
-        ).unwrap();
-
-    pub static ref SNAPSHOT_SIZE_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_snapshot_size",
-            "Size of snapshot.",
-            exponential_buckets(1024.0, 2.0, 22).unwrap() // 1024,1024*2^1,..,4G
-        ).unwrap();
-
-    pub static ref RAFT_ENTRY_FETCHES_VEC: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_raftstore_entry_fetches",
-            "Total number of raft entry fetches.",
-            &["type"]
-        ).unwrap();
-    pub static ref RAFT_ENTRY_FETCHES: RaftEntryFetches =
-        auto_flush_from!(RAFT_ENTRY_FETCHES_VEC, RaftEntryFetches);
-
     // The max task duration can be a few minutes.
-    pub static ref RAFT_ENTRY_FETCHES_TASK_DURATION_HISTOGRAM: Histogram =
-        register_histogram!(
-            "tikv_raftstore_entry_fetches_task_duration_seconds",
-            "Bucketed histogram of raft entry fetches task duration.",
-            exponential_buckets(0.0005, 2.0, 21).unwrap()  // 500us ~ 8.7m
-        ).unwrap();
-
-    pub static ref WARM_UP_ENTRY_CACHE_COUNTER_VEC: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_raftstore_prefill_entry_cache_total",
-            "Total number of prefill entry cache.",
-            &["type"]
-        ).unwrap();
-    pub static ref WARM_UP_ENTRY_CACHE_COUNTER: WarmUpEntryCacheCounter =
-        auto_flush_from!(WARM_UP_ENTRY_CACHE_COUNTER_VEC, WarmUpEntryCacheCounter);
 
     pub static ref LEADER_MISSING: IntGauge =
         register_int_gauge!(
             "tikv_raftstore_leader_missing",
             "Total number of leader missed region."
-        ).unwrap();
-
-    pub static ref INGEST_SST_DURATION_SECONDS: Histogram =
-        register_histogram!(
-            "tikv_snapshot_ingest_sst_duration_seconds",
-            "Bucketed histogram of rocksdb ingestion durations.",
-            exponential_buckets(0.005, 2.0, 20).unwrap()
         ).unwrap();
 
     pub static ref RAFT_INVALID_PROPOSAL_COUNTER_VEC: IntCounterVec =
@@ -809,25 +564,6 @@ lazy_static! {
         exponential_buckets(8.0, 2.0, 24).unwrap()
     ).unwrap();
 
-    pub static ref RAFT_ENTRIES_CACHES_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_raft_entries_caches",
-        "Total memory size of raft entries caches."
-    ).unwrap();
-
-    pub static ref RAFT_ENTRIES_EVICT_BYTES: IntCounter = register_int_counter!(
-        "tikv_raft_entries_evict_bytes",
-        "Cache evict bytes."
-    ).unwrap();
-
-    pub static ref COMPACTION_GUARD_ACTION_COUNTER_VEC: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_raftstore_compaction_guard_action_total",
-            "Total number of compaction guard actions.",
-            &["cf", "type"]
-        ).unwrap();
-    pub static ref COMPACTION_GUARD_ACTION_COUNTER: CompactionGuardActionVec =
-        auto_flush_from!(COMPACTION_GUARD_ACTION_COUNTER_VEC, CompactionGuardActionVec);
-
     pub static ref RAFT_PEER_PENDING_DURATION: Histogram =
     register_histogram!(
         "tikv_raftstore_peer_pending_duration_seconds",
@@ -835,52 +571,12 @@ lazy_static! {
         exponential_buckets(0.1, 1.5, 30).unwrap()  // 0.1s ~ 5.3 hours
     ).unwrap();
 
-    pub static ref HIBERNATED_PEER_STATE_GAUGE: HibernatedPeerStateGauge = register_static_int_gauge_vec!(
-        HibernatedPeerStateGauge,
-        "tikv_raftstore_hibernated_peer_state",
-        "Number of peers in hibernated state.",
-        &["state"],
-    ).unwrap();
 
-    pub static ref STORE_IO_RESCHEDULE_PEER_TOTAL_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_raftstore_io_reschedule_region_total",
-        "Total number of io rescheduling peers"
-    ).unwrap();
-
-    pub static ref STORE_IO_RESCHEDULE_PENDING_TASKS_TOTAL_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_raftstore_io_reschedule_pending_tasks_total",
-        "Total number of pending write tasks from io rescheduling peers"
-    ).unwrap();
-
-    pub static ref STORE_INSPECT_DURTION_HISTOGRAM: HistogramVec =
-        register_histogram_vec!(
-            "tikv_raftstore_inspect_duration_seconds",
-            "Bucketed histogram of inspect duration.",
-            &["type"],
-            exponential_buckets(0.00001, 2.0, 26).unwrap()
+    pub static ref PEER_GC_RAFT_LOG_COUNTER: IntCounter =
+        register_int_counter!(
+            "tikv_raftstore_gc_raft_log_total",
+            "Raft log indexes truncated by peer GC ticks"
         ).unwrap();
-
-    pub static ref STORE_SLOW_SCORE_GAUGE: Gauge =
-    register_gauge!("tikv_raftstore_slow_score", "Slow score of the store.").unwrap();
-
-    pub static ref RAFT_LOG_GC_SKIPPED_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_raftstore_raft_log_gc_skipped",
-        "Total number of skipped raft log gc.",
-        &["reason"]
-    )
-    .unwrap();
-
-    pub static ref RAFT_APPLYING_SST_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_raft_applying_sst",
-        "Sum of applying sst.",
-        &["type"]
-    ).unwrap();
-
-    pub static ref SNAPSHOT_LIMIT_GENERATE_BYTES: IntCounter = register_int_counter!(
-        "tikv_snapshot_limit_generate_bytes",
-        "Total snapshot generate limit used",
-    )
-    .unwrap();
 
     pub static ref KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC: IntGaugeVec =
     register_int_gauge_vec!(

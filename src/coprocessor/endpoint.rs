@@ -24,12 +24,8 @@ use ::tracker::{
 };
 use anyhow::anyhow;
 use api_version::{KvFormat, dispatch_api_version};
-use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
-use futures::{
-    channel::{mpsc, oneshot},
-    prelude::*,
-};
+use futures::{channel::oneshot, prelude::*, stream::FuturesUnordered};
 use futures_util::future::join_all;
 use kvengine::{
     KvEngineConfig, SnapAccess,
@@ -55,7 +51,7 @@ use resource_control::{
     ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{
-    FutureExt, ResourceMeteringTag, ResourceTagFactory, StreamExt, record_logical_read_bytes,
+    FutureExt, ResourceMeteringTag, ResourceTagFactory, record_logical_read_bytes,
     record_network_in_bytes, record_network_out_bytes,
 };
 use security::SecurityManager;
@@ -576,10 +572,6 @@ pub struct Endpoint<E: Engine> {
     /// The recursion limit when parsing Coprocessor Protobuf requests.
     recursion_limit: u32,
 
-    batch_row_limit: usize,
-    stream_batch_row_limit: usize,
-    stream_channel_size: usize,
-
     /// The soft time limit of handling Coprocessor requests.
     max_handle_duration: Duration,
 
@@ -823,9 +815,6 @@ impl<E: Engine> Endpoint<E> {
             region_info_accessor,
             resource_tag_factory,
             recursion_limit: cfg.end_point_recursion_limit,
-            batch_row_limit: cfg.end_point_batch_row_limit,
-            stream_batch_row_limit: cfg.end_point_stream_batch_row_limit,
-            stream_channel_size: cfg.end_point_stream_channel_size,
             max_handle_duration: cfg.end_point_request_max_handle_duration.0,
             slow_log_threshold: cfg.end_point_slow_log_threshold.0,
             _phantom: Default::default(),
@@ -928,20 +917,12 @@ impl<E: Engine> Endpoint<E> {
         &self,
         req: coppb::Request,
         peer: Option<String>,
-        is_streaming: bool,
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         let api_version = req.get_context().get_api_version();
         dispatch_api_version!(
             api_version,
-            {
-                self.parse_request_and_check_memory_locks_impl::<API>(
-                    req,
-                    peer,
-                    is_streaming,
-                    max_resp_size,
-                )
-            },
+            self.parse_request_and_check_memory_locks_impl::<API>(req, peer, max_resp_size),
             Err(box_err!(
                 "API V3 is not supported on the cloud-engine branch"
             ))
@@ -956,7 +937,6 @@ impl<E: Engine> Endpoint<E> {
         &self,
         mut req: coppb::Request,
         peer: Option<String>,
-        is_streaming: bool,
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         // Filter before constructing ReqContext, checking memory locks, or
@@ -1052,7 +1032,6 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
-                let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let remote_ctx = self.remote_ctx.clone();
                 let paging_size = match req.get_paging_size() {
                     0 => None,
@@ -1105,7 +1084,6 @@ impl<E: Engine> Endpoint<E> {
                     let local_paging_size = paging_size;
                     let local_paging_size_bytes = paging_size_bytes;
                     let local_is_cache_enabled = req.get_is_cache_enabled();
-                    let local_batch_row_limit = batch_row_limit;
                     let local_start_ts = start_ts;
                     let local_builder = move || {
                         let data_version = snap.ext().get_data_version();
@@ -1131,7 +1109,6 @@ impl<E: Engine> Endpoint<E> {
                                 storage_runtime_config.clone(),
                             ),
                             local_req_ctx.deadline,
-                            local_batch_row_limit,
                             local_is_cache_enabled,
                             local_paging_size,
                             local_paging_size_bytes,
@@ -1201,30 +1178,20 @@ impl<E: Engine> Endpoint<E> {
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let remote_ctx = self.remote_ctx.clone();
-                if !is_streaming {
-                    remote_dispatch_precharge_bytes = estimate_remote_db9_dispatch_extra_bytes(
-                        &db9,
-                        &req_ctx,
-                        remote_ctx.as_ref(),
-                    );
-                }
+                remote_dispatch_precharge_bytes =
+                    estimate_remote_db9_dispatch_extra_bytes(&db9, &req_ctx, remote_ctx.as_ref());
                 let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
-                    if !is_streaming {
-                        if let Some(handler) = try_remote_db9_handler(
-                            snap.get_kvengine_snap(),
-                            &db9,
-                            req_ctx,
-                            remote_ctx,
-                        ) {
-                            with_tls_tracker(|tracker| {
-                                // Remote handlers must mark the request before returning so the
-                                // endpoint keeps the remote dispatch precharge instead of refunding
-                                // it as a local request.
-                                tracker.req_info.is_remote = true;
-                            });
-                            return Ok(RequestExecution::Handler(handler));
-                        }
+                    if let Some(handler) =
+                        try_remote_db9_handler(snap.get_kvengine_snap(), &db9, req_ctx, remote_ctx)
+                    {
+                        with_tls_tracker(|tracker| {
+                            // Remote handlers must mark the request before returning so the
+                            // endpoint keeps the remote dispatch precharge instead of refunding
+                            // it as a local request.
+                            tracker.req_info.is_remote = true;
+                        });
+                        return Ok(RequestExecution::Handler(handler));
                     }
                     let extra_storage_accessor = ExtraSnapStoreAccessor::<E>::new(
                         req_ctx.clone(),
@@ -1358,16 +1325,6 @@ impl<E: Engine> Endpoint<E> {
             remote_dispatch_precharge_bytes,
             execution_builder: builder,
         })
-    }
-
-    /// Get the batch row limit configuration.
-    #[inline]
-    fn get_batch_row_limit(&self, is_streaming: bool) -> usize {
-        if is_streaming {
-            self.stream_batch_row_limit
-        } else {
-            self.batch_row_limit
-        }
     }
 
     fn add_ranges_to_snap_context(ctx: &ReqContext, snap_ctx: &mut SnapContext<'_>) {
@@ -1566,7 +1523,6 @@ impl<E: Engine> Endpoint<E> {
             .parse_request_and_check_memory_locks(
                 req,
                 peer,
-                false,
                 self.max_resp_size.load(Ordering::Relaxed),
             )
             .map(|parsed| self.handle_unary_request(parsed));
@@ -1660,7 +1616,6 @@ impl<E: Engine> Endpoint<E> {
         let parsed = self.parse_request_and_check_memory_locks(
             request,
             peer,
-            false,
             self.max_resp_size.load(Ordering::Relaxed),
         );
         (tracker_guard, parsed)
@@ -1684,172 +1639,6 @@ impl<E: Engine> Endpoint<E> {
             new_context.set_buckets_version(buckets_version);
         }
         (new_req, task.get_task_id())
-    }
-
-    /// The real implementation of handling a stream request.
-    ///
-    /// It first retrieves a snapshot, then builds the `RequestHandler` over the
-    /// snapshot and the given `execution_builder`. Finally, it calls the stream
-    /// request interface of the `RequestHandler` multiple times to process the
-    /// request and produce multiple results.
-    fn handle_stream_request_impl(
-        mut tracker: Box<Tracker<E>>,
-        execution_builder: RequestExecutionBuilder<E::Snap>,
-        remote_dispatch_precharge_bytes: usize,
-        request_memory_quota_guard: Option<SharedOwnedAllocated>,
-    ) -> impl futures::stream::Stream<Item = Result<coppb::Response>> {
-        try_stream! {
-            // When this function is being executed, it may be queued for a long time, so that
-            // deadline may exceed.
-            tracker.on_scheduled();
-            tracker.req_ctx.deadline.check()?;
-
-            // Safety: spawning this function using a `FuturePool` ensures that a TLS engine
-            // exists.
-            let snapshot = unsafe {
-                with_tls_engine(|engine| Self::async_snapshot(engine, &tracker.req_ctx))
-            }
-            .await?;
-
-            // When snapshot is retrieved, deadline may exceed.
-            tracker.on_snapshot_finished();
-            tracker.req_ctx.deadline.check()?;
-
-            let mut handler = execution_builder(snapshot, &tracker.req_ctx)?.into_handler();
-            Self::refund_remote_dispatch_precharge_if_local(
-                &request_memory_quota_guard,
-                remote_dispatch_precharge_bytes,
-            );
-
-            tracker.on_slow_down();
-            tracker.on_begin_all_items();
-
-            loop {
-                let result = {
-                    tracker.on_begin_item();
-
-                    let result = handler.handle_streaming_request().await;
-
-                    let mut storage_stats = Statistics::default();
-                    handler.collect_scan_statistics(&mut storage_stats);
-                    tracker.on_finish_item(Some(storage_stats));
-
-                    result
-                };
-
-                let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
-
-                LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
-                    local_stats.record_cpu_time(tracker.req_ctx.context.get_keyspace_id(), Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
-                });
-
-                match result {
-                    Err(e) => {
-                        let mut resp = make_error_response(e);
-                        resp.set_exec_details(exec_details);
-                        resp.set_exec_details_v2(exec_details_v2);
-                        let resp_bytes = resp.get_data().len() as u64;
-                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
-                        yield resp;
-                        break;
-                    },
-                    Ok((None, _)) => break,
-                    Ok((Some(mut resp), finished)) => {
-                        let resp_size = resp.data.len() as u64;
-                        COPR_RESP_SIZE.inc_by(resp_size);
-                        record_network_out_bytes(resp_size);
-                        record_logical_read_bytes(exec_details_v2.get_scan_detail_v2().processed_versions_size);
-                        resp.set_exec_details(exec_details);
-                        resp.set_exec_details_v2(exec_details_v2);
-                        let resp_bytes = resp.get_data().len() as u64;
-                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
-                        yield resp;
-                        if finished {
-                            break;
-                        }
-                    }
-                }
-            }
-            tracker.on_finish_all_items();
-        }
-    }
-
-    /// Handle a stream request and run on the read pool.
-    ///
-    /// Returns `Err(err)` if the read pool is full. Returns `Ok(stream)` in
-    /// other cases. The stream inside may produce errors however.
-    fn handle_stream_request(
-        &self,
-        r: ParseCopRequestResult<E::Snap>,
-    ) -> Result<impl futures::stream::Stream<Item = Result<coppb::Response>>> {
-        let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
-        let req_tag = r.req_tag;
-        let req_ctx = r.req_ctx;
-        let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
-        let priority = req_ctx.context.get_priority();
-        let keyspace_id = req_ctx.context.get_keyspace_id();
-        let task_id = req_ctx.build_task_id();
-        let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
-        let resource_tag = new_cop_resource_tag(
-            &self.resource_tag_factory,
-            &tracker.req_ctx,
-            req_tag,
-            tracker.load_based_split_enabled(),
-        );
-        let allocated_bytes = resource_tag.approximate_heap_size() + tracker.approximate_mem_size();
-        let request_memory_quota_guard =
-            Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
-
-        let future = Self::handle_stream_request_impl(
-            tracker,
-            r.execution_builder,
-            remote_dispatch_precharge_bytes,
-            Some(Arc::clone(&request_memory_quota_guard)),
-        )
-        .in_resource_metering_tag(resource_tag)
-        .then(futures::future::ok::<_, mpsc::SendError>)
-        .forward(tx)
-        .unwrap_or_else(|e| {
-            warn!("coprocessor stream send error"; "error" => %e);
-        });
-
-        Self::read_pool_spawn_with_memory_quota_check(
-            &self.read_pool,
-            allocated_bytes,
-            remote_dispatch_precharge_bytes,
-            future,
-            request_memory_quota_guard,
-            priority,
-            keyspace_id,
-            task_id,
-            ReadPoolTaskOptions::default(),
-        )?;
-        Ok(rx)
-    }
-
-    /// Parses and handles a stream request. Returns a stream that produce each
-    /// result in a `Response` and will never fail. If there are errors during
-    /// parsing or handling, they will be converted into a `Response` as the
-    /// only stream item.
-    #[inline]
-    pub fn parse_and_handle_stream_request(
-        &self,
-        req: coppb::Request,
-        peer: Option<String>,
-    ) -> impl futures::stream::Stream<Item = coppb::Response> {
-        let max_resp_size = if req.get_tp() == REQ_TYPE_DB9_DAG {
-            self.max_resp_size.load(Ordering::Relaxed)
-        } else {
-            u64::MAX
-        };
-        let result_of_stream = self
-            .parse_request_and_check_memory_locks(req, peer, true, max_resp_size)
-            .and_then(|r| self.handle_stream_request(r)); // Result<Stream<Resp, Error>, Error>
-
-        futures::stream::once(futures::future::ready(result_of_stream))
-            .try_flatten()
-            .or_else(|e| futures::future::ok(make_error_response(e)))
-            .map(|item: std::result::Result<_, ()>| item.unwrap())
     }
 
     pub fn handle_delegate_request(
@@ -1884,7 +1673,7 @@ impl<E: Engine> Endpoint<E> {
         // superseded by the HTTP-based `RemoteDagDispatcher` in
         // https://github.com/tidbcloud/cloud-storage-engine/pull/1096. No
         // production traffic reaches it today, but this route still bypasses
-        // `read_pool_spawn_with_memory_quota_check`, so we make any unexpected
+        // coprocessor memory quota admission, so we make any unexpected
         // traffic explicit via the warning log and
         // `COPR_DELEGATE_LEGACY_REQUEST_TOTAL`.
         COPR_DELEGATE_LEGACY_REQUEST_TOTAL.inc();
@@ -1938,36 +1727,6 @@ impl<E: Engine> Endpoint<E> {
                 Err(e) => make_error_delegate_response(e),
             }
         }
-    }
-
-    fn read_pool_spawn_with_memory_quota_check<F>(
-        read_pool: &ReadPoolHandle,
-        allocated_bytes: usize,
-        remote_dispatch_precharge_bytes: usize,
-        future: F,
-        request_memory_quota_guard: SharedOwnedAllocated,
-        priority: kvrpcpb::CommandPri,
-        keyspace_id: u32,
-        task_id: u64,
-        task_options: ReadPoolTaskOptions,
-    ) -> Result<()>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        let request_memory_quota_bytes =
-            allocated_bytes + remote_dispatch_precharge_bytes + mem::size_of_val(&future);
-        request_memory_quota_guard
-            .lock()
-            .unwrap()
-            .alloc(request_memory_quota_bytes)?;
-        let fut = future.map(move |_| {
-            // Release the remaining quota after handle completed. Local requests
-            // may already have refunded the remote-dispatch extra portion.
-            drop(request_memory_quota_guard);
-        });
-        read_pool
-            .spawn_with_options(fut, priority, keyspace_id, task_id, task_options)
-            .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 
     fn refund_remote_dispatch_precharge_if_local(
@@ -2254,7 +2013,6 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
                 store,
                 tidb_query_common::storage::StubAccessor::none(),
                 req_ctx.deadline,
-                64,
                 is_cache_enabled,
                 paging_size,
                 paging_size_bytes,
@@ -2581,7 +2339,7 @@ pub async fn prefetch_ia_remote_segments(
     let keyspace_id = snap_access.get_keyspace_id();
     let from_ia_region = snap_access.from_ia_region();
     let mut tasks = tokio::task::JoinSet::new();
-    let mut inline_tasks = vec![];
+    let inline_tasks = snap_ctx.prepare_on_caller.then(FuturesUnordered::new);
     for (ident, ftype) in segments {
         let reservation = reservations.next();
         let tag = tag.to_string();
@@ -2606,7 +2364,7 @@ pub async fn prefetch_ia_remote_segments(
                 }
             }).await
         };
-        if snap_ctx.prepare_on_caller {
+        if let Some(inline_tasks) = &inline_tasks {
             let ia_mgr = ia_mgr.clone();
             inline_tasks.push(async move {
                 let mut task = std::pin::pin!(task);
@@ -2623,28 +2381,26 @@ pub async fn prefetch_ia_remote_segments(
     }
 
     let collect = async move {
-        if snap_ctx.prepare_on_caller {
-            Ok(join_all(inline_tasks).await)
-        } else {
-            // Own the spawned tasks so timeout/drop also cancels their reservations.
-            let mut results = Vec::with_capacity(tasks.len());
-            while let Some(result) = tasks.join_next().await {
-                results.push(result.map_err(|err| -> Error {
-                    box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
-                })?);
+        let mut retained = Vec::new();
+        if let Some(mut inline_tasks) = inline_tasks {
+            while let Some(segment) = inline_tasks.try_next().await? {
+                retained.extend(segment);
             }
-            Ok::<_, Error>(results)
+            return Ok(retained);
         }
+        while let Some(result) = tasks.join_next().await {
+            let segment = result.map_err(|err| -> Error {
+                box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
+            })??;
+            if let Some(segment) = segment {
+                retained.push(segment);
+            }
+        }
+        Ok::<_, Error>(retained)
     };
     match timeout_at(deadline, collect).await {
         Ok(res) => {
-            let res = res?;
-            let retained = res
-                .into_iter()
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .collect();
+            let retained = res?;
             let cache_hit = (total_segments - prefetch_segments) as f64 / total_segments as f64;
             info!("{} prefetch ia remote segments", tag;
                 "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);
@@ -3036,7 +2792,7 @@ mod tests {
             mpsc,
         },
         task::{Context, Poll},
-        thread, vec,
+        thread,
     };
 
     use ::tracker::{
@@ -3044,12 +2800,12 @@ mod tests {
     };
     use api_version::ApiV2;
     use cloud_server::mock_kv_engine::TestKvEngine;
-    use futures::executor::{block_on, block_on_stream};
+    use futures::executor::block_on;
     use kvproto::{
         db9_coprocessor::{
             Db9BinaryExpr, Db9BinaryOp, Db9ColumnInfo, Db9ColumnRefExpr, Db9ConstantExpr,
-            Db9DagRequest, Db9Expr, Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9Row,
-            Db9ScanKind, Db9SelectResponse, Db9Type, Db9TypeKind, Db9Value,
+            Db9DagRequest, Db9Expr, Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9ScanKind,
+            Db9SelectResponse, Db9Type, Db9TypeKind, Db9Value,
         },
         kvrpcpb::{ApiVersion, IsolationLevel, LockInfo},
     };
@@ -3641,94 +3397,6 @@ mod tests {
         assert!(max_active_store_batch_tasks(false) > 1);
     }
 
-    /// A streaming `RequestHandler` that always produces a fixture.
-    struct StreamFixture {
-        result_len: usize,
-        result_iter: vec::IntoIter<Result<coppb::Response>>,
-        handle_durations_millis: vec::IntoIter<u64>,
-        nth: usize,
-    }
-
-    impl StreamFixture {
-        pub fn new(result: Vec<Result<coppb::Response>>) -> StreamFixture {
-            let len = result.len();
-            StreamFixture {
-                result_len: len,
-                result_iter: result.into_iter(),
-                handle_durations_millis: vec![0; len].into_iter(),
-                nth: 0,
-            }
-        }
-
-        pub fn new_with_duration(
-            result: Vec<Result<coppb::Response>>,
-            handle_durations_millis: Vec<u64>,
-        ) -> StreamFixture {
-            assert_eq!(result.len(), handle_durations_millis.len());
-            StreamFixture {
-                result_len: result.len(),
-                result_iter: result.into_iter(),
-                handle_durations_millis: handle_durations_millis.into_iter(),
-                nth: 0,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl RequestHandler for StreamFixture {
-        async fn handle_streaming_request(&mut self) -> Result<(Option<coppb::Response>, bool)> {
-            let is_finished = if self.result_len == 0 {
-                true
-            } else {
-                self.nth >= (self.result_len - 1)
-            };
-            let ret = match self.result_iter.next() {
-                None => {
-                    assert!(is_finished);
-                    Ok((None, is_finished))
-                }
-                Some(val) => {
-                    let handle_duration_ms = self.handle_durations_millis.next().unwrap();
-                    thread::sleep(Duration::from_millis(handle_duration_ms));
-                    match val {
-                        Ok(resp) => Ok((Some(resp), is_finished)),
-                        Err(e) => Err(e),
-                    }
-                }
-            };
-            self.nth += 1;
-
-            ret
-        }
-    }
-
-    /// A streaming `RequestHandler` that produces values according a closure.
-    struct StreamFromClosure {
-        result_generator: Box<dyn Fn(usize) -> HandlerStreamStepResult + Send>,
-        nth: usize,
-    }
-
-    impl StreamFromClosure {
-        pub fn new<F>(result_generator: F) -> StreamFromClosure
-        where
-            F: Fn(usize) -> HandlerStreamStepResult + Send + 'static,
-        {
-            StreamFromClosure {
-                result_generator: Box::new(result_generator),
-                nth: 0,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl RequestHandler for StreamFromClosure {
-        async fn handle_streaming_request(&mut self) -> Result<(Option<coppb::Response>, bool)> {
-            let result = (self.result_generator)(self.nth);
-            self.nth += 1;
-            result
-        }
-    }
-
     #[test]
     fn test_outdated_request() {
         let engine = TestEngineBuilder::new().build().unwrap();
@@ -4308,8 +3976,8 @@ mod tests {
         copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
             remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
             remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            remote_coprocessor_load_aware: false,
             ..KvEngineConfig::default()
         })));
 
@@ -4335,41 +4003,6 @@ mod tests {
             remote_resp.get_other_error().contains("invalid"),
             "mismatched cache version should still exercise the remote path, got: {}",
             remote_resp.get_other_error()
-        );
-    }
-
-    #[test]
-    fn test_stream_cache_match_does_not_use_copr_cache_hit() {
-        let mut engine = TestKvEngine::new().unwrap();
-        let snap = block_on(crate::storage::Engine::async_snapshot(
-            &mut engine,
-            Default::default(),
-        ))
-        .unwrap();
-        let data_version = snap.ext().get_data_version().unwrap();
-        let mut copr = build_db9_test_endpoint(engine.clone());
-        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
-            remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
-            remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
-            remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
-            ..KvEngineConfig::default()
-        })));
-
-        let responses = block_on_stream(copr.parse_and_handle_stream_request(
-            make_remote_cache_test_dag_request(&engine, data_version),
-            None,
-        ))
-        .collect::<Vec<_>>();
-        assert_eq!(responses.len(), 1);
-        assert!(
-            !responses[0].get_is_cache_hit(),
-            "streaming requests must not use the coprocessor cache-hit response"
-        );
-        assert!(
-            responses[0].get_other_error().contains("invalid"),
-            "cache-valid streaming request should follow normal remote policy, got: {}",
-            responses[0].get_other_error()
         );
     }
 
@@ -5711,7 +5344,7 @@ mod tests {
         req.mut_context().mut_resolved_locks().push(42);
 
         let parsed = copr
-            .parse_request_and_check_memory_locks(req, None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(req, None, u64::MAX)
             .unwrap();
         assert_eq!(
             parsed.req_ctx.bypass_locks,
@@ -5871,128 +5504,6 @@ mod tests {
     }
 
     #[test]
-    fn test_db9_streaming_request_returns_rows() {
-        let db_id = 31;
-        let table_id = 41;
-        let mut engine = TestKvEngine::new().unwrap();
-        put_db9_committed_row(
-            &mut engine,
-            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
-            crate::coprocessor::db9::test_encode_row(vec![
-                crate::coprocessor::db9::TestStoredValue::Int64(1),
-                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
-            ]),
-            10,
-            20,
-        );
-        put_db9_committed_row(
-            &mut engine,
-            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 2]),
-            crate::coprocessor::db9::test_encode_row(vec![
-                crate::coprocessor::db9::TestStoredValue::Int64(2),
-                crate::coprocessor::db9::TestStoredValue::Text("bravo".to_owned()),
-            ]),
-            30,
-            40,
-        );
-        let (range_start, range_end) = db9_test_snapshot_range(&engine);
-        let copr = build_db9_test_endpoint(engine);
-
-        let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
-        dag.set_db_id(db_id);
-        dag.mut_table().set_table_id(table_id);
-        dag.mut_table()
-            .mut_columns()
-            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
-        dag.mut_table()
-            .mut_columns()
-            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
-        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
-        let req = make_db9_unary_request(dag, range_start, range_end);
-
-        let responses =
-            block_on_stream(copr.parse_and_handle_stream_request(req, None)).collect::<Vec<_>>();
-        assert_eq!(responses.len(), 1);
-        assert!(
-            responses[0].get_other_error().is_empty(),
-            "unexpected other_error: {}",
-            responses[0].get_other_error()
-        );
-        let mut db9_resp = Db9SelectResponse::default();
-        db9_resp
-            .merge_from_bytes(responses[0].get_data())
-            .expect("decode streamed DB9 response");
-        assert_eq!(db9_resp.get_rows().len(), 2);
-        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 1);
-        assert_eq!(db9_resp.get_rows()[1].get_values()[0].get_int64_value(), 2);
-        assert_eq!(db9_resp.get_stats().get_returned_rows(), 2);
-    }
-
-    #[test]
-    fn test_db9_streaming_api_v2_scoped_table_range_returns_rows() {
-        let db_id = 31;
-        let table_id = 41;
-        let mut engine = TestKvEngine::new().unwrap();
-        for (pk, id, name) in [(1_u8, 1_i64, "alpha"), (2_u8, 2_i64, "bravo")] {
-            let scoped_row_key = db9_test_scope_raw_key(
-                &engine,
-                crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, pk]),
-            );
-            put_db9_committed_row(
-                &mut engine,
-                scoped_row_key,
-                crate::coprocessor::db9::test_encode_row(vec![
-                    crate::coprocessor::db9::TestStoredValue::Int64(id),
-                    crate::coprocessor::db9::TestStoredValue::Text(name.to_owned()),
-                ]),
-                (10 + id) as u64,
-                (20 + id) as u64,
-            );
-        }
-        let (range_start, range_end) = db9_test_scoped_table_data_range(&engine, db_id, table_id);
-        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
-        let keyspace_id = snap.get_keyspace_id();
-        let copr = build_db9_test_endpoint(engine);
-
-        let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
-        dag.set_db_id(db_id);
-        dag.mut_table().set_table_id(table_id);
-        dag.mut_table()
-            .mut_columns()
-            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
-        dag.mut_table()
-            .mut_columns()
-            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
-        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
-        let mut req = make_db9_unary_request(dag, range_start, range_end);
-        req.mut_context().set_api_version(ApiVersion::V2);
-        req.mut_context().set_keyspace_id(keyspace_id);
-
-        let responses =
-            block_on_stream(copr.parse_and_handle_stream_request(req, None)).collect::<Vec<_>>();
-        assert_eq!(responses.len(), 1);
-        assert!(
-            responses[0].get_other_error().is_empty(),
-            "unexpected other_error: {}",
-            responses[0].get_other_error()
-        );
-        assert!(!responses[0].has_region_error());
-        let mut db9_resp = Db9SelectResponse::default();
-        db9_resp
-            .merge_from_bytes(responses[0].get_data())
-            .expect("decode streamed DB9 response");
-        assert_eq!(db9_resp.get_rows().len(), 2);
-        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 1);
-        assert_eq!(db9_resp.get_rows()[1].get_values()[0].get_int64_value(), 2);
-        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 2);
-        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 2);
-        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 2);
-        assert_eq!(db9_resp.get_stats().get_returned_rows(), 2);
-    }
-
-    #[test]
     fn test_db9_request_uses_remote_cop_when_configured() {
         let db_id = 21;
         let table_id = 51;
@@ -6019,8 +5530,8 @@ mod tests {
             remote_worker_addr: String::new(),
             remote_coprocessor_addr: "%%%invalid-db9-remote-uri%%%".to_owned(),
             remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            remote_coprocessor_load_aware: false,
             ..KvEngineConfig::default()
         })));
 
@@ -6149,13 +5660,10 @@ mod tests {
             remote_worker_addr: String::new(),
             remote_coprocessor_addr: "%%%invalid-db9-remote-uri%%%".to_owned(),
             remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
             remote_coprocessor_load_aware: true,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
-            remote_coprocessor_load_aware_force_blocks_size: 256 * 1024 * 1024,
-            remote_coprocessor_load_aware_force_num_ranges: 2,
             ..KvEngineConfig::default()
         }));
         let total_cpu_monitor = controller.total_cpu_monitor();
@@ -6265,7 +5773,7 @@ mod tests {
         req.set_cache_if_match_version(42);
 
         let parsed = copr
-            .parse_request_and_check_memory_locks(req.clone(), None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(req.clone(), None, u64::MAX)
             .unwrap();
         assert!(
             parsed.req_ctx.cache_match_version.is_none(),
@@ -6590,199 +6098,6 @@ mod tests {
     }
 
     #[test]
-    fn test_db9_streaming_splits_chunks_under_max_resp_size() {
-        let db_id = 35;
-        let table_id = 45;
-        let payloads = (1..=3)
-            .map(|id| format!("payload-{id:02}-{}", "x".repeat(48)))
-            .collect::<Vec<_>>();
-
-        let wire_row = |id: i64, payload: &str| {
-            let mut row = Db9Row::default();
-            let mut id_value = Db9Value::default();
-            id_value.set_int64_value(id);
-            row.mut_values().push(id_value);
-            let mut payload_value = Db9Value::default();
-            payload_value.set_text_value(payload.to_owned());
-            row.mut_values().push(payload_value);
-            row
-        };
-        let response_len = |rows: Vec<Db9Row>, returned_rows: u64| {
-            let mut response = Db9SelectResponse::default();
-            for row in rows {
-                response.mut_rows().push(row);
-            }
-            response.mut_stats().set_scanned_keys(3);
-            response.mut_stats().set_scanned_rows(3);
-            response.mut_stats().set_decoded_rows(3);
-            response.mut_stats().set_returned_rows(returned_rows);
-            response.write_to_bytes().unwrap().len()
-        };
-        let one_row_frame_size = response_len(vec![wire_row(1, &payloads[0])], 1);
-        let two_row_frame_size = response_len(
-            vec![wire_row(1, &payloads[0]), wire_row(2, &payloads[1])],
-            2,
-        );
-        let max_resp_size = one_row_frame_size + 1;
-        assert!(
-            max_resp_size < two_row_frame_size,
-            "test setup should allow one DB9 row per stream frame"
-        );
-
-        let mut engine = TestKvEngine::new().unwrap();
-        for id in 1_i64..=3 {
-            put_db9_committed_row(
-                &mut engine,
-                crate::coprocessor::db9::test_encode_table_data_key(
-                    db_id,
-                    table_id,
-                    &[0, id as u8],
-                ),
-                crate::coprocessor::db9::test_encode_row(vec![
-                    crate::coprocessor::db9::TestStoredValue::Int64(id),
-                    crate::coprocessor::db9::TestStoredValue::Text(
-                        payloads[(id - 1) as usize].clone(),
-                    ),
-                ]),
-                (10 + id) as u64,
-                (20 + id) as u64,
-            );
-        }
-        let (range_start, range_end) = db9_test_snapshot_range(&engine);
-        let mut config = Config::default();
-        config.cop_max_resp_size = tikv_util::config::ReadableSize(max_resp_size as u64);
-        let copr = build_db9_test_endpoint_with_config(
-            engine,
-            config,
-            ConcurrencyManager::new(1.into()),
-            None,
-        );
-
-        let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
-        dag.set_db_id(db_id);
-        dag.mut_table().set_table_id(table_id);
-        dag.mut_table()
-            .mut_columns()
-            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
-        dag.mut_table()
-            .mut_columns()
-            .push(db9_column("payload", Db9TypeKind::Db9TypeKindText));
-        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
-
-        let responses = block_on_stream(copr.parse_and_handle_stream_request(
-            make_db9_unary_request(dag, range_start, range_end),
-            None,
-        ))
-        .collect::<Vec<_>>();
-
-        assert!(
-            responses.len() > 1,
-            "expected multiple DB9 stream chunks, got {}",
-            responses.len()
-        );
-        let mut ids = Vec::new();
-        for response in responses {
-            assert!(
-                response.get_other_error().is_empty(),
-                "unexpected DB9 other_error: {}",
-                response.get_other_error()
-            );
-            assert!(
-                response.get_data().len() <= max_resp_size,
-                "stream frame exceeded configured max_resp_size: {}",
-                response.get_data().len()
-            );
-            let mut db9_resp = Db9SelectResponse::default();
-            db9_resp
-                .merge_from_bytes(response.get_data())
-                .expect("decode streamed DB9 response chunk");
-            ids.extend(
-                db9_resp
-                    .get_rows()
-                    .iter()
-                    .map(|row| row.get_values()[0].get_int64_value()),
-            );
-        }
-        assert_eq!(ids, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn test_db9_streaming_reports_error_after_emitted_chunk() {
-        let db_id = 36;
-        let table_id = 46;
-
-        let mut engine = TestKvEngine::new().unwrap();
-        put_db9_committed_row(
-            &mut engine,
-            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
-            crate::coprocessor::db9::test_encode_row(vec![
-                crate::coprocessor::db9::TestStoredValue::Int64(1),
-                crate::coprocessor::db9::TestStoredValue::Text("ok".to_owned()),
-            ]),
-            10,
-            20,
-        );
-        put_db9_committed_row(
-            &mut engine,
-            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 2]),
-            crate::coprocessor::db9::test_encode_row(vec![
-                crate::coprocessor::db9::TestStoredValue::Int64(2),
-                crate::coprocessor::db9::TestStoredValue::Text("x".repeat(60)),
-            ]),
-            30,
-            40,
-        );
-        let (range_start, range_end) = db9_test_snapshot_range(&engine);
-        let mut config = Config::default();
-        config.cop_max_resp_size = tikv_util::config::ReadableSize(64);
-        let copr = build_db9_test_endpoint_with_config(
-            engine,
-            config,
-            ConcurrencyManager::new(1.into()),
-            None,
-        );
-
-        let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
-        dag.set_db_id(db_id);
-        dag.mut_table().set_table_id(table_id);
-        dag.mut_table()
-            .mut_columns()
-            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
-        dag.mut_table()
-            .mut_columns()
-            .push(db9_column("payload", Db9TypeKind::Db9TypeKindText));
-        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
-
-        let responses = block_on_stream(copr.parse_and_handle_stream_request(
-            make_db9_unary_request(dag, range_start, range_end),
-            None,
-        ))
-        .collect::<Vec<_>>();
-
-        assert_eq!(responses.len(), 2);
-        assert!(
-            responses[0].get_other_error().is_empty(),
-            "unexpected first DB9 other_error: {}",
-            responses[0].get_other_error()
-        );
-        let mut db9_resp = Db9SelectResponse::default();
-        db9_resp
-            .merge_from_bytes(responses[0].get_data())
-            .expect("decode first streamed DB9 response chunk");
-        assert_eq!(db9_resp.get_rows().len(), 1);
-        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 1);
-        assert!(
-            responses[1]
-                .get_other_error()
-                .contains("exceeds coprocessor max_resp_size"),
-            "unexpected DB9 other_error: {}",
-            responses[1].get_other_error()
-        );
-    }
-
-    #[test]
     fn test_db9_wide_filtered_row_survives_small_max_resp_size() {
         let db_id = 34;
         let table_id = 44;
@@ -7077,7 +6392,7 @@ mod tests {
         let (resume_tx, resume_rx) = mpsc::channel();
 
         let mut large_request = copr
-            .parse_request_and_check_memory_locks(index_request(25_000, 10), None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(index_request(25_000, 10), None, u64::MAX)
             .unwrap();
         let large_builder = large_request.execution_builder;
         let completed = completed_tx.clone();
@@ -7105,7 +6420,7 @@ mod tests {
         started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
         let mut small_request = copr
-            .parse_request_and_check_memory_locks(index_request(1, 20), None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(index_request(1, 20), None, u64::MAX)
             .unwrap();
         let small_builder = small_request.execution_builder;
         small_request.execution_builder = Box::new(move |snap, ctx| {
@@ -7182,226 +6497,7 @@ mod tests {
         assert!(!resp.get_other_error().is_empty());
     }
 
-    #[test]
-    fn test_error_streaming_response() {
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let read_pool = ReadPool::from(build_read_pool_for_test(
-            &CoprReadPoolConfig::default_for_test(),
-            engine,
-        ));
-        let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<BTreeEngine>::new(
-            &Config::default(),
-            read_pool.handle(),
-            cm,
-            None,
-            ResourceTagFactory::new_for_test(),
-            Arc::new(SecurityManager::default()),
-        );
-
-        // Fail immediately
-        let handler_builder =
-            Box::new(|_, _: &_| Ok(StreamFixture::new(vec![Err(box_err!("foo"))]).into_boxed()));
-        let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
-        )
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
-        assert_eq!(resp_vec.len(), 1);
-        assert_eq!(resp_vec[0].get_data().len(), 0);
-        assert!(!resp_vec[0].get_other_error().is_empty());
-
-        // Fail after some success responses
-        let mut responses = Vec::new();
-        for i in 0..5 {
-            let mut resp = coppb::Response::default();
-            resp.set_data(vec![1, 2, i]);
-            responses.push(Ok(resp));
-        }
-        responses.push(Err(box_err!("foo")));
-
-        let handler_builder = Box::new(|_, _: &_| Ok(StreamFixture::new(responses).into_boxed()));
-        let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
-        )
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
-        assert_eq!(resp_vec.len(), 6);
-        for (i, resp) in resp_vec.iter().enumerate().take(5) {
-            assert_eq!(resp.get_data(), [1, 2, i as u8]);
-        }
-        assert_eq!(resp_vec[5].get_data().len(), 0);
-        assert!(!resp_vec[5].get_other_error().is_empty());
-    }
-
-    #[test]
-    fn test_empty_streaming_response() {
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let read_pool = ReadPool::from(build_read_pool_for_test(
-            &CoprReadPoolConfig::default_for_test(),
-            engine,
-        ));
-        let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<BTreeEngine>::new(
-            &Config::default(),
-            read_pool.handle(),
-            cm,
-            None,
-            ResourceTagFactory::new_for_test(),
-            Arc::new(SecurityManager::default()),
-        );
-
-        let handler_builder = Box::new(|_, _: &_| Ok(StreamFixture::new(vec![]).into_boxed()));
-        let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
-        )
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
-        assert_eq!(resp_vec.len(), 0);
-    }
-
     // TODO: Test panic?
-
-    #[test]
-    fn test_special_streaming_handlers() {
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let read_pool = ReadPool::from(build_read_pool_for_test(
-            &CoprReadPoolConfig::default_for_test(),
-            engine,
-        ));
-        let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<BTreeEngine>::new(
-            &Config::default(),
-            read_pool.handle(),
-            cm,
-            None,
-            ResourceTagFactory::new_for_test(),
-            Arc::new(SecurityManager::default()),
-        );
-
-        // handler returns `finished == true` should not be called again.
-        let counter = Arc::new(atomic::AtomicIsize::new(0));
-        let counter_clone = Arc::clone(&counter);
-        let handler = StreamFromClosure::new(move |nth| match nth {
-            0 => {
-                let mut resp = coppb::Response::default();
-                resp.set_data(vec![1, 2, 7]);
-                Ok((Some(resp), true))
-            }
-            _ => {
-                // we cannot use `unreachable!()` here because CpuPool catches panic.
-                counter_clone.store(1, atomic::Ordering::SeqCst);
-                Err(box_err!("unreachable"))
-            }
-        });
-        let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
-        let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
-        )
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
-        assert_eq!(resp_vec.len(), 1);
-        assert_eq!(resp_vec[0].get_data(), [1, 2, 7]);
-        assert_eq!(counter.load(atomic::Ordering::SeqCst), 0);
-
-        // handler returns `None` but `finished == false` should not be called again.
-        let counter = Arc::new(atomic::AtomicIsize::new(0));
-        let counter_clone = Arc::clone(&counter);
-        let handler = StreamFromClosure::new(move |nth| match nth {
-            0 => {
-                let mut resp = coppb::Response::default();
-                resp.set_data(vec![1, 2, 13]);
-                Ok((Some(resp), false))
-            }
-            1 => Ok((None, false)),
-            _ => {
-                counter_clone.store(1, atomic::Ordering::SeqCst);
-                Err(box_err!("unreachable"))
-            }
-        });
-        let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
-        let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
-        )
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
-        assert_eq!(resp_vec.len(), 1);
-        assert_eq!(resp_vec[0].get_data(), [1, 2, 13]);
-        assert_eq!(counter.load(atomic::Ordering::SeqCst), 0);
-
-        // handler returns `Err(..)` should not be called again.
-        let counter = Arc::new(atomic::AtomicIsize::new(0));
-        let counter_clone = Arc::clone(&counter);
-        let handler = StreamFromClosure::new(move |nth| match nth {
-            0 => {
-                let mut resp = coppb::Response::default();
-                resp.set_data(vec![1, 2, 23]);
-                Ok((Some(resp), false))
-            }
-            1 => Err(box_err!("foo")),
-            _ => {
-                counter_clone.store(1, atomic::Ordering::SeqCst);
-                Err(box_err!("unreachable"))
-            }
-        });
-        let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
-        let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
-        )
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
-        assert_eq!(resp_vec.len(), 2);
-        assert_eq!(resp_vec[0].get_data(), [1, 2, 23]);
-        assert!(!resp_vec[1].get_other_error().is_empty());
-        assert_eq!(counter.load(atomic::Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn test_channel_size() {
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let read_pool = ReadPool::from(build_read_pool_for_test(
-            &CoprReadPoolConfig::default_for_test(),
-            engine,
-        ));
-        let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<BTreeEngine>::new(
-            &Config {
-                end_point_stream_channel_size: 3,
-                ..Config::default()
-            },
-            read_pool.handle(),
-            cm,
-            None,
-            ResourceTagFactory::new_for_test(),
-            Arc::new(SecurityManager::default()),
-        );
-
-        let counter = Arc::new(atomic::AtomicIsize::new(0));
-        let counter_clone = Arc::clone(&counter);
-        let handler = StreamFromClosure::new(move |nth| {
-            // produce an infinite stream
-            let mut resp = coppb::Response::default();
-            resp.set_data(vec![1, 2, nth as u8]);
-            counter_clone.fetch_add(1, atomic::Ordering::SeqCst);
-            Ok((Some(resp), false))
-        });
-        let handler_builder = Box::new(move |_, _: &_| Ok(handler.into_boxed()));
-        let resp_vec = block_on_stream(
-            copr.handle_stream_request(ParseCopRequestResult::default_for_test(handler_builder))
-                .unwrap(),
-        )
-        .take(7)
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
-        assert_eq!(resp_vec.len(), 7);
-        assert!(counter.load(atomic::Ordering::SeqCst) < 14);
-    }
 
     #[test]
     fn test_handle_time() {
@@ -7477,7 +6573,7 @@ mod tests {
                 ..ParseCopRequestResult::default_for_test(handler_builder)
             });
             let sender = tx.clone();
-            thread::spawn(move || sender.send(vec![block_on(resp_future_1).unwrap()]).unwrap());
+            thread::spawn(move || sender.send(block_on(resp_future_1).unwrap()).unwrap());
             // Sleep a while to make sure that thread is spawn and snapshot is taken.
             thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
 
@@ -7495,11 +6591,11 @@ mod tests {
                 ..ParseCopRequestResult::default_for_test(handler_builder)
             });
             let sender = tx.clone();
-            thread::spawn(move || sender.send(vec![block_on(resp_future_2).unwrap()]).unwrap());
+            thread::spawn(move || sender.send(block_on(resp_future_2).unwrap()).unwrap());
             thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
 
             // Response 1
-            let resp = &rx.recv().unwrap()[0];
+            let resp = rx.recv().unwrap();
             assert!(resp.get_other_error().is_empty());
             assert_ge!(
                 resp.get_exec_details()
@@ -7528,7 +6624,7 @@ mod tests {
             wait_time += PAYLOAD_SMALL - SNAPSHOT_DURATION_MS;
 
             // Response 2
-            let resp = &rx.recv().unwrap()[0];
+            let resp = rx.recv().unwrap();
             assert!(!resp.get_other_error().is_empty());
             assert_ge!(
                 resp.get_exec_details()
@@ -7573,7 +6669,7 @@ mod tests {
                 ..ParseCopRequestResult::default_for_test(handler_builder)
             });
             let sender = tx.clone();
-            thread::spawn(move || sender.send(vec![block_on(resp_future_1).unwrap()]).unwrap());
+            thread::spawn(move || sender.send(block_on(resp_future_1).unwrap()).unwrap());
             // Sleep a while to make sure that thread is spawn and snapshot is taken.
             thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
 
@@ -7591,7 +6687,7 @@ mod tests {
                 ..ParseCopRequestResult::default_for_test(handler_builder)
             });
             let sender = tx.clone();
-            thread::spawn(move || sender.send(vec![block_on(resp_future_2).unwrap()]).unwrap());
+            thread::spawn(move || sender.send(block_on(resp_future_2).unwrap()).unwrap());
             thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
 
             // Response 1
@@ -7602,7 +6698,7 @@ mod tests {
             //
             // In the worst case, `total_suspend_time` could be totally req2 payload.
             // So here: req1 payload <= process time <= (req1 payload + req2 payload)
-            let resp = &rx.recv().unwrap()[0];
+            let resp = rx.recv().unwrap();
             assert!(resp.get_other_error().is_empty());
             assert_ge!(
                 resp.get_exec_details()
@@ -7625,7 +6721,7 @@ mod tests {
             //
             // In the worst case, `total_suspend_time` could be totally req1 payload.
             // So here: req2 payload <= process time <= (req1 payload + req2 payload)
-            let resp = &rx.recv().unwrap()[0];
+            let resp = rx.recv().unwrap();
             assert!(!resp.get_other_error().is_empty());
             assert_ge!(
                 resp.get_exec_details()
@@ -7638,150 +6734,6 @@ mod tests {
                     .get_time_detail()
                     .get_process_wall_time_ms(),
                 PAYLOAD_SMALL + PAYLOAD_LARGE + HANDLE_ERROR_MS + COARSE_ERROR_MS
-            );
-        }
-
-        {
-            let mut wait_time: u64 = 0;
-
-            // Request 1: Unary, success response.
-            let handler_builder = Box::new(|_, _: &_| {
-                Ok(
-                    UnaryFixture::new_with_duration(Ok(coppb::Response::default()), PAYLOAD_LARGE)
-                        .into_boxed(),
-                )
-            });
-            let resp_future_1 = copr.handle_unary_request(ParseCopRequestResult {
-                req_tag: ReqTag::test,
-                req_ctx: req_with_exec_detail.clone(),
-                remote_dispatch_precharge_bytes: 0,
-                ..ParseCopRequestResult::default_for_test(handler_builder)
-            });
-            let sender = tx.clone();
-            thread::spawn(move || sender.send(vec![block_on(resp_future_1).unwrap()]).unwrap());
-            // Sleep a while to make sure that thread is spawn and snapshot is taken.
-            thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
-
-            // Request 2: Stream.
-            let handler_builder = Box::new(|_, _: &_| {
-                Ok(StreamFixture::new_with_duration(
-                    vec![
-                        Ok(coppb::Response::default()),
-                        Err(box_err!("foo")),
-                        Ok(coppb::Response::default()),
-                    ],
-                    vec![PAYLOAD_SMALL, PAYLOAD_LARGE, PAYLOAD_SMALL],
-                )
-                .into_boxed())
-            });
-            let resp_future_3 = copr
-                .handle_stream_request(ParseCopRequestResult {
-                    req_tag: ReqTag::test,
-                    req_ctx: req_with_exec_detail.clone(),
-                    remote_dispatch_precharge_bytes: 0,
-                    ..ParseCopRequestResult::default_for_test(handler_builder)
-                })
-                .unwrap()
-                .map(|x| x.map(|x| x.into()));
-            thread::spawn(move || {
-                tx.send(
-                    block_on_stream(resp_future_3)
-                        .collect::<Result<Vec<_>>>()
-                        .unwrap(),
-                )
-                .unwrap()
-            });
-
-            // Response 1
-            let resp = &rx.recv().unwrap()[0];
-            assert!(resp.get_other_error().is_empty());
-            assert_ge!(
-                resp.get_exec_details()
-                    .get_time_detail()
-                    .get_process_wall_time_ms(),
-                PAYLOAD_LARGE.saturating_sub(COARSE_ERROR_MS)
-            );
-            assert_lt!(
-                resp.get_exec_details()
-                    .get_time_detail()
-                    .get_process_wall_time_ms(),
-                PAYLOAD_LARGE + HANDLE_ERROR_MS + COARSE_ERROR_MS
-            );
-            assert_ge!(
-                resp.get_exec_details()
-                    .get_time_detail()
-                    .get_wait_wall_time_ms(),
-                wait_time.saturating_sub(HANDLE_ERROR_MS + COARSE_ERROR_MS)
-            );
-            assert_lt!(
-                resp.get_exec_details()
-                    .get_time_detail()
-                    .get_wait_wall_time_ms(),
-                wait_time + HANDLE_ERROR_MS + COARSE_ERROR_MS
-            );
-            wait_time += PAYLOAD_LARGE - SNAPSHOT_DURATION_MS;
-
-            // Response 2
-            let resp = &rx.recv().unwrap();
-            assert_eq!(resp.len(), 2);
-            assert!(resp[0].get_other_error().is_empty());
-            assert_ge!(
-                resp[0]
-                    .get_exec_details()
-                    .get_time_detail()
-                    .get_process_wall_time_ms(),
-                PAYLOAD_SMALL.saturating_sub(COARSE_ERROR_MS)
-            );
-            assert_lt!(
-                resp[0]
-                    .get_exec_details()
-                    .get_time_detail()
-                    .get_process_wall_time_ms(),
-                PAYLOAD_SMALL + HANDLE_ERROR_MS + COARSE_ERROR_MS
-            );
-            assert_ge!(
-                resp[0]
-                    .get_exec_details()
-                    .get_time_detail()
-                    .get_wait_wall_time_ms(),
-                wait_time.saturating_sub(HANDLE_ERROR_MS + COARSE_ERROR_MS)
-            );
-            assert_lt!(
-                resp[0]
-                    .get_exec_details()
-                    .get_time_detail()
-                    .get_wait_wall_time_ms(),
-                wait_time + HANDLE_ERROR_MS + COARSE_ERROR_MS
-            );
-
-            assert!(!resp[1].get_other_error().is_empty());
-            assert_ge!(
-                resp[1]
-                    .get_exec_details()
-                    .get_time_detail()
-                    .get_process_wall_time_ms(),
-                PAYLOAD_LARGE.saturating_sub(COARSE_ERROR_MS)
-            );
-            assert_lt!(
-                resp[1]
-                    .get_exec_details()
-                    .get_time_detail()
-                    .get_process_wall_time_ms(),
-                PAYLOAD_LARGE + HANDLE_ERROR_MS + COARSE_ERROR_MS
-            );
-            assert_ge!(
-                resp[1]
-                    .get_exec_details()
-                    .get_time_detail()
-                    .get_wait_wall_time_ms(),
-                wait_time.saturating_sub(HANDLE_ERROR_MS + COARSE_ERROR_MS)
-            );
-            assert_lt!(
-                resp[1]
-                    .get_exec_details()
-                    .get_time_detail()
-                    .get_wait_wall_time_ms(),
-                wait_time + HANDLE_ERROR_MS + COARSE_ERROR_MS
             );
         }
     }
@@ -7906,7 +6858,7 @@ mod tests {
         req.mut_context().set_resolved_locks(vec![10]);
         req.mut_context().set_committed_locks(vec![30]);
         let parsed = copr
-            .parse_request_and_check_memory_locks(req.clone(), None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(req.clone(), None, u64::MAX)
             .unwrap();
         assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
         assert_eq!(parsed.req_ctx.access_locks, TsSet::Empty);
@@ -7921,7 +6873,7 @@ mod tests {
         req.mut_context()
             .set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
         let parsed = copr
-            .parse_request_and_check_memory_locks(req, None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(req, None, u64::MAX)
             .unwrap();
         assert_eq!(parsed.req_ctx.access_locks, TsSet::from_u64s(vec![30]));
         assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
@@ -9023,41 +7975,6 @@ mod tests {
         assert!(
             !executed.load(Ordering::SeqCst),
             "handler must not execute after precharge quota rejection"
-        );
-        assert_eq!(copr.memory_quota.in_use(), 0);
-    }
-
-    // Admission rejection on the stream path. `test_memory_quota` only covers
-    // the unary path, so a regression in `handle_stream_request`'s
-    // `read_pool_spawn_with_memory_quota_check` call would otherwise slip
-    // through.
-    #[test]
-    fn test_memory_quota_stream_path() {
-        let engine = TestEngineBuilder::new().build().unwrap();
-        let read_pool = ReadPool::from(build_read_pool_for_test(
-            &CoprReadPoolConfig::default_for_test(),
-            engine,
-        ));
-        let cm = ConcurrencyManager::new(1.into());
-        let copr = Endpoint::<BTreeEngine>::new(
-            &Config::default(),
-            read_pool.handle(),
-            cm,
-            None,
-            ResourceTagFactory::new_for_test(),
-            Arc::new(SecurityManager::default()),
-        );
-        copr.memory_quota.set_capacity(1);
-
-        let handler_builder = Box::new(|_, _: &_| {
-            Ok(StreamFixture::new(vec![Ok(coppb::Response::default())]).into_boxed())
-        });
-        let r = ParseCopRequestResult::default_for_test(handler_builder);
-        let res = copr.handle_stream_request(r);
-        assert!(
-            matches!(res, Err(Error::MemoryQuotaExceeded)),
-            "stream admission should reject with MemoryQuotaExceeded, got {:?}",
-            res.err()
         );
         assert_eq!(copr.memory_quota.in_use(), 0);
     }

@@ -300,6 +300,8 @@ pub enum FairCpuTaskType {
     KvScan = 6,
     KvScanLock = 7,
     RpcBatchCommandsStream = 8,
+    /// Encodes or decodes an RPC message body in a separate task.
+    Codec = 9,
 }
 
 /// Optional scheduling behavior attached to one read-pool task.
@@ -1239,11 +1241,7 @@ impl ReadPoolHandle {
                     CommandPri::Low => read_pool_low,
                 };
 
-                if tracked {
-                    pool.spawn(f)?;
-                } else {
-                    pool.spawn_gated_untracked(f)?;
-                }
+                pool.spawn_with_tracking(f, tracked)?;
             }
             ReadPoolHandle::Yatp {
                 pool_name,
@@ -1357,18 +1355,19 @@ impl ReadPoolHandle {
                     keyspace_id,
                     fair_cpu_admission,
                 );
-                let task_body = async move {
-                    let _keyspace_task_permit = keyspace_task_permit;
-                    tikv_util::init_task_local(f).await;
-                    if track_task_count {
-                        running_tasks.dec();
-                    }
-                };
-                let task_cell = if tracked {
-                    TaskCell::new(TrackedFuture::new(task_body), extras)
-                } else {
-                    TaskCell::new(TrackedFuture::new_untracked(task_body), extras)
-                };
+                let task_cell = TaskCell::new(
+                    TrackedFuture::new_with_tracking(
+                        async move {
+                            let _keyspace_task_permit = keyspace_task_permit;
+                            tikv_util::init_task_local(f).await;
+                            if track_task_count {
+                                running_tasks.dec();
+                            }
+                        },
+                        tracked,
+                    ),
+                    extras,
+                );
                 remote.spawn(task_cell);
             }
         }
@@ -1484,15 +1483,14 @@ impl ReadPoolHandle {
         }
     }
 
-    /// Returns the metrics target of `keyspace_id`: the keyspace itself unless
-    /// the active set routes it into a shared lane.
-    pub fn keyspace_metrics_key(&self, keyspace_id: u32) -> KeyspaceMetricsKey {
+    /// Returns the KeyspaceMetricsKeyResolver
+    pub fn get_metrics_key_resolver(&self) -> KeyspaceMetricsKeyResolver {
         match self {
             ReadPoolHandle::Yatp {
                 keyspace_fair_queue: Some(queue),
                 ..
-            } => queue.metrics_key(keyspace_id),
-            _ => KeyspaceMetricsKey::Keyspace(keyspace_id),
+            } => queue.get_metrics_key_resolver(),
+            _ => Arc::new(KeyspaceMetricsKey::Keyspace),
         }
     }
 
@@ -4002,6 +4000,100 @@ mod tests {
                 .get_sample_count(),
             2
         );
+    }
+
+    #[test]
+    fn test_get_metrics_key_resolver_without_fair_queue_uses_keyspace_ids() {
+        let mut builder = YatpPoolBuilder::new(yatp_pool::DefaultTicker);
+        builder
+            .name_prefix("metrics-resolver-future-pool")
+            .thread_count(1, 1, 1);
+        let future_pool = builder.build_future_pool();
+        let future_handle = ReadPoolHandle::FuturePools {
+            read_pool_high: future_pool.clone(),
+            read_pool_normal: future_pool.clone(),
+            read_pool_low: future_pool,
+        };
+
+        let mut config = keyspace_fairness_yatp_config();
+        config.keyspace_fairness.enabled = false;
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let yatp_pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
+        for handle in [future_handle, yatp_pool.handle()] {
+            assert!(!handle.uses_keyspace_fair_queue());
+            let resolver = handle.get_metrics_key_resolver();
+            drop(handle);
+            for keyspace_id in [0, 42, u32::MAX] {
+                assert_eq!(
+                    resolver(keyspace_id),
+                    KeyspaceMetricsKey::Keyspace(keyspace_id)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_get_metrics_key_resolver_follows_routing_without_retaining_queue() {
+        const KEYSPACE_ID: u32 = 42;
+        for max_active_keyspaces in [0, 2] {
+            let mut config = keyspace_fairness_yatp_config();
+            config.keyspace_fairness.max_active_keyspaces = max_active_keyspaces;
+            let pool = build_keyspace_fair_read_pool(
+                &format!("metrics-resolver-active-{max_active_keyspaces}"),
+                &config,
+                KeyspaceQueuePolicy::Multilevel,
+            );
+            let handle = pool.handle();
+            let weak_queue = match &handle {
+                ReadPoolHandle::Yatp {
+                    keyspace_fair_queue: Some(queue),
+                    ..
+                } => Arc::downgrade(queue),
+                _ => unreachable!(),
+            };
+            let resolver = handle.get_metrics_key_resolver();
+            for keyspace_id in [0, KEYSPACE_ID, u32::MAX] {
+                let expected = if max_active_keyspaces == 0 {
+                    KeyspaceMetricsKey::Keyspace(keyspace_id)
+                } else {
+                    KeyspaceMetricsKey::Tail
+                };
+                assert_eq!(resolver(keyspace_id), expected);
+            }
+
+            if max_active_keyspaces > 0 {
+                // Drive the production classifier until the busy keyspace is
+                // promoted. The resolver created before promotion must follow it.
+                let ledger = yatp_fairness_ledger(&handle);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while resolver(KEYSPACE_ID) == KeyspaceMetricsKey::Tail {
+                    assert!(Instant::now() < deadline, "keyspace was not promoted");
+                    ledger.record_usage(KEYSPACE_ID, 1_000_000);
+                    block_on(handle.spawn_handle(async {}, CommandPri::Normal, KEYSPACE_ID, 1))
+                        .unwrap();
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(resolver(0), KeyspaceMetricsKey::Tail);
+            }
+
+            // Retaining the resolver must not keep the task queue alive, even
+            // though active-set routing state remains available to the resolver.
+            drop(handle);
+            drop(pool);
+            assert!(weak_queue.upgrade().is_none());
+            assert_eq!(
+                resolver(KEYSPACE_ID),
+                KeyspaceMetricsKey::Keyspace(KEYSPACE_ID)
+            );
+            assert_eq!(
+                resolver(u32::MAX),
+                if max_active_keyspaces == 0 {
+                    KeyspaceMetricsKey::Keyspace(u32::MAX)
+                } else {
+                    KeyspaceMetricsKey::Tail
+                }
+            );
+        }
     }
 
     #[test]

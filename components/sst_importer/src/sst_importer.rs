@@ -785,6 +785,7 @@ impl SstImporter {
         let mut smallest_key = None;
         let mut largest_key = None;
         let mut total_key = 0;
+        let mut applied_bytes = 0;
         let mut ts_not_expected = 0;
         let mut not_in_range = 0;
         let start = Instant::now();
@@ -818,6 +819,7 @@ impl SstImporter {
                 continue;
             }
 
+            applied_bytes += key.len() + value.len();
             build_fn(key.clone(), value);
             smallest_key = smallest_key
                 .map_or_else(|| Some(key.clone()), |v: Vec<u8>| Some(v.min(key.clone())));
@@ -830,6 +832,7 @@ impl SstImporter {
             "range filtered keys" => %not_in_range);
         }
 
+        IMPORTER_APPLY_BYTES.observe(applied_bytes as f64);
         IMPORTER_APPLY_DURATION
             .with_label_values(&["normal"])
             .observe(start.saturating_elapsed().as_secs_f64());
