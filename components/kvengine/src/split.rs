@@ -407,7 +407,7 @@ impl Engine {
                     )
             }
         } else {
-            source_sc_spec.is_specified() || target_sc_spec.is_specified()
+            false
         };
 
         let shard_is_empty = |shard: &Shard| -> bool {
