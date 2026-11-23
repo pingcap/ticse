@@ -74,7 +74,7 @@ impl<Pk: PkType> PackedFileLp<Pk> {
         let n_pk = self.0.props.get_n_pk() as usize;
         if doc_id >= n_pk {
             bail!(
-                "packed_file_lp.async_at OOB: file_id={}, lp_key={:?}, doc_id={}, n_pk={}",
+                "packed_file_lp.visible_at OOB: file_id={}, lp_key={:?}, doc_id={}, n_pk={}",
                 self.0.file_id,
                 self.lp_key(),
                 doc_id,

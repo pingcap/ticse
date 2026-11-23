@@ -218,6 +218,7 @@ fn main() {
     let path = dir.path().join("fts");
     build_file(&path, kind, rows, handle_block_bytes);
 
+    // Only warmup drives the loader, so cache cleanup pauses during timing.
     let loader = runtime();
     let cache = FtsCache::new(Default::default(), loader.handle().clone());
     // LocalFile caches its mapping. Distinct IDs also give each mapping a

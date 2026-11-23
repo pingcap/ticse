@@ -880,6 +880,7 @@ mod tests {
             }),
         );
         let mut batch = reader.search_batch(&[]).await.unwrap();
+        // The batch must still be able to read primary keys after FtsLevels is dropped.
         drop(reader);
         let ordered: Vec<_> = batch
             .iter_by_pk()
