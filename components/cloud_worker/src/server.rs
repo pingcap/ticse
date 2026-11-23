@@ -44,7 +44,7 @@ use kvengine::{
     table::{
         ChecksumType,
         columnar::ColumnarMetaCache,
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         schema_file::SchemaFile,
         sstable::BlockCache,
     },
@@ -179,6 +179,7 @@ impl Context {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: self.schema_files.clone(),
             txn_chunk_manager: self.txn_chunk_manager.clone(),
             ia_ctx: self.ia_ctx.clone(),

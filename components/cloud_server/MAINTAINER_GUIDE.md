@@ -923,7 +923,7 @@ Thread load tracking.
 - The load signal is used to report system pressure and guide batching.
 
 ### Streaming request pattern
-Streaming RPCs (coprocessor_stream, batch_commands, raft) use streams.
+Coprocessor requests use unary responses. BatchCommands and Raft use streams.
 They use async tasks and channels to decouple request handling.
 
 Design rationale.
@@ -1291,6 +1291,14 @@ Online snapshot control endpoints:
   observation.
 - `GET /kvengine/online-snapshot/file-refs/<region>` returns typed references
   from one stable `SnapAccess` without entering the snapshot dump path.
+- `POST /kvengine/online-snapshot/capture-batch` accepts a bounded JSON list of
+  Region IDs and expected versions at one branch timestamp. It streams V1
+  frames for each Region independently, including its HTTP status and an
+  explicit completion marker. A failed Region does not discard other results.
+  Each batch prefetches under the Store's CPU and memory admission bounds and
+  retains memory permits through body consumption. Responses may arrive in
+  any order; HTTP backpressure bounds prefetch rather than collecting all
+  responses before sending the first one.
 - Online `POST /restore-shard` requests carry `expected_conf_ver`; the status
   server preserves it when routing to the Region leader, while legacy restore
   requests omit it and retain their existing version-only behavior.

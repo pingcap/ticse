@@ -102,13 +102,14 @@ impl FuturePool {
     }
 
     /// Spawns a future with the same admission gating and task metrics as
-    /// [`FuturePool::spawn`], but without capturing the current request
-    /// tracker.
-    pub fn spawn_gated_untracked<F>(&self, future: F) -> Result<(), Full>
+    /// [`FuturePool::spawn`], with optional capture of the current request
+    /// tracker and trace context.
+    pub fn spawn_with_tracking<F>(&self, future: F, tracked: bool) -> Result<(), Full>
     where
         F: Future + Send + 'static,
     {
-        self.inner.spawn(TrackedFuture::new_untracked(future), None)
+        self.inner
+            .spawn(TrackedFuture::new_with_tracking(future, tracked), None)
     }
 
     /// Spawns a future in the pool and returns a handle to the result of the
@@ -353,25 +354,31 @@ mod tests {
 
         let (finished_tx, finished_rx) = mpsc::channel();
         let task_default_trace_ctx = default_trace_ctx.clone();
-        pool.spawn_gated_untracked(async move {
-            assert_eq!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
-            let trace_ctx = get_tls_trace_ctx();
-            assert_eq!(trace_ctx.trace_id, task_default_trace_ctx.trace_id);
-            set_tls_tracker_token(inner_tracker);
-            set_tls_trace_ctx(inner_trace_ctx);
-            finished_tx.send(()).unwrap();
-        })
+        pool.spawn_with_tracking(
+            async move {
+                assert_eq!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
+                let trace_ctx = get_tls_trace_ctx();
+                assert_eq!(trace_ctx.trace_id, task_default_trace_ctx.trace_id);
+                set_tls_tracker_token(inner_tracker);
+                set_tls_trace_ctx(inner_trace_ctx);
+                finished_tx.send(()).unwrap();
+            },
+            false,
+        )
         .unwrap();
         finished_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("first untracked task did not finish");
 
         let (observed_tx, observed_rx) = mpsc::channel();
-        pool.spawn_gated_untracked(async move {
-            observed_tx
-                .send((get_tls_tracker_token(), get_tls_trace_ctx()))
-                .unwrap();
-        })
+        pool.spawn_with_tracking(
+            async move {
+                observed_tx
+                    .send((get_tls_tracker_token(), get_tls_trace_ctx()))
+                    .unwrap();
+            },
+            false,
+        )
         .unwrap();
         let (observed_tracker, observed_trace_ctx) = observed_rx
             .recv_timeout(Duration::from_secs(5))

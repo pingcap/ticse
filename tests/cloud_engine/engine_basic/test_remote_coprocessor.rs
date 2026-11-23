@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use codec::prelude::NumberEncoder;
-use futures::executor::block_on;
+use futures::{StreamExt, executor::block_on};
 use kvengine::{
     STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
@@ -15,7 +15,7 @@ use kvengine::{
     },
     table::{
         columnar::ColumnarMetaCache,
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         sstable::{BlockCache, BlockCacheType},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
@@ -63,6 +63,24 @@ const FLAG_IGNORE_TRUNCATE: u64 = 1;
 const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
 const MAX_INSERT_BATCH_SIZE: i64 = 200;
 const MAJOR_COMPACTION_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[test]
+fn test_coprocessor_stream_rpc_returns_unimplemented() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, _| {}).build();
+    let client = cluster
+        .new_client()
+        .get_kv_client(cluster.get_store_id(node_id));
+    let mut stream = client.coprocessor_stream(&Request::default()).unwrap();
+    let error = block_on(stream.next()).unwrap().unwrap_err();
+    assert!(
+        matches!(error, grpcio::Error::RpcFailure(ref status)
+        if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED),
+        "unexpected gRPC error: {:?}",
+        error
+    );
+    cluster.stop();
+}
 
 // sort_by sorts the `$v`(a vector of `Vec<Datum>`) by the $index elements in
 // `Vec<Datum>`
@@ -2879,6 +2897,7 @@ impl<'a> DagTest<'a> {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled(cluster.get_kvengine(node_id).transition_limiter()),
