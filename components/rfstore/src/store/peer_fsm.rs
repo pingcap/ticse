@@ -3896,10 +3896,8 @@ impl<'a> PeerMsgHandler<'a> {
 
         let truncated_idx = self.peer.get_store().truncated_index();
         let export_fence = self.peer.export_fence(&self.ctx.global.backup_policy);
-        // TODO
-        // 当 backup 的 client 遇到 outage 的时候，阻塞 gc 可能会将问题放大。
-        //
-        // 应该想办法解决。
+        // During an export outage, logs may be retained past the Raft log GC
+        // size limit because publication has not reached the truncate index.
         to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
         // Shouldn't truncate unpersisted logs.
