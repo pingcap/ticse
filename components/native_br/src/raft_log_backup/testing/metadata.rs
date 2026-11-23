@@ -10,7 +10,7 @@ use rfenginepb::{InitialSnapshot, RegionMeta};
 pub struct RegionBackup(RegionMeta);
 
 impl RegionBackup {
-    /// Captures a Region baseline before selecting its replay tail.
+    /// Captures a Region initial snapshot before selecting its replay tail.
     pub fn new(region: &Region, snapshot: InitialSnapshot) -> Self {
         let mut region_meta = RegionMeta::default();
         region_meta.region_id = region.id;
