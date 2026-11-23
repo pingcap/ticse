@@ -3138,9 +3138,8 @@ impl Engine {
             return None;
         };
         let tbl = &candidates[candidate_idx];
-        let (left, right) = tbl.data_bound().get_overlap_data_sets(lower_tables);
         let upper_size = tbl.size();
-        let lower_size = Self::sum_tbl_size(&lower_tables[left..right]);
+        let lower_size = candidate.lower_bytes;
         debug!(
             "{} pick file-gc candidate L{} CF{}",
             tag, level, cf;
@@ -3151,8 +3150,8 @@ impl Engine {
             upper_left_idx: candidate_idx,
             upper_right_idx: candidate_idx + 1,
             upper_size,
-            lower_left_idx: left,
-            lower_right_idx: right,
+            lower_left_idx: candidate.lower.start,
+            lower_right_idx: candidate.lower.end,
             lower_size,
             ratio: Self::calc_ratio(upper_size, lower_size),
             expand_neighbors: candidate.expand_neighbors,

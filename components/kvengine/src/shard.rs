@@ -131,6 +131,8 @@ pub enum ApproxSplitKey {
 /// The input-density exception is valid only for the exact files evaluated.
 pub(crate) struct FileGcCandidate {
     pub reclaim_ratio: f64,
+    pub lower: std::ops::Range<usize>,
+    pub lower_bytes: u64,
     pub expand_neighbors: bool,
 }
 
@@ -2879,18 +2881,20 @@ impl Shard {
         }
         let (left, right) = tbl.data_bound().get_overlap_data_sets(lower_tables);
         let overlap = &lower_tables[left..right];
-        let limit = self.opt.file_gc_compaction_max_overlap_ratio();
         let lower_bytes = Engine::sum_tbl_size(overlap);
+        let limit = self.opt.file_gc_compaction_max_overlap_ratio();
+        let mut candidate = FileGcCandidate {
+            reclaim_ratio: ratio,
+            lower: left..right,
+            lower_bytes,
+            expand_neighbors: true,
+        };
         if file_gc_overlap_byte_ratio(tbl.size(), lower_bytes) <= limit {
-            return Some(FileGcCandidate {
-                reclaim_ratio: ratio,
-                expand_neighbors: true,
-            });
+            return Some(candidate);
         }
-
-        // For a small L1 full of deletions, allow the byte budget of one
-        // target-sized SST only if deletions are dense across the whole input.
-        let target_size = self.opt.table_builder_options.max_table_size as u64;
+        // A small L1 may use the budget of one target-sized SST when its
+        // deletions are dense across the entire merge input.
+        let target_size = self.opt.table_builder_options.max_table_size;
         if level != 1 || lower_bytes as f64 > target_size as f64 * limit {
             return None;
         }
@@ -2898,19 +2902,16 @@ impl Shard {
         if tombs == 0 {
             return None;
         }
-        let mut input_entries = u64::from(tbl.entries) + u64::from(tbl.old_entries);
+        let mut records = u64::from(tbl.entries) + u64::from(tbl.old_entries);
         for lower in overlap {
             if lower.entries == 0 {
-                // Missing statistics would understate the number of overlapping keys.
-                return None;
+                return None; // Missing statistics would undercount the input.
             }
-            input_entries += u64::from(lower.entries) + u64::from(lower.old_entries);
+            records += u64::from(lower.entries) + u64::from(lower.old_entries);
         }
-        (f64::from(tombs) / input_entries as f64 >= self.opt.file_gc_l1_input_tombstone_ratio())
-            .then_some(FileGcCandidate {
-                reclaim_ratio: ratio,
-                expand_neighbors: false,
-            })
+        candidate.expand_neighbors = false;
+        (f64::from(tombs) / records as f64 >= self.opt.file_gc_l1_input_tombstone_ratio())
+            .then_some(candidate)
     }
 
     /// The reclaim ratio of an L0 WRITE_CF file if it is a static file-GC

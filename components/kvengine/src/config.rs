@@ -473,16 +473,16 @@ impl Config {
         }
         // Reject values that turn the trigger into a runaway (`0.0`, `NaN`)
         // or a silent no-op (`> 1.0`, infinity).
-        if !self.file_gc_compaction_ratio.is_finite()
-            || self.file_gc_compaction_ratio <= 0.0
-            || self.file_gc_compaction_ratio > 1.0
-        {
-            return Err("file-gc-compaction-ratio must be finite and in (0.0, 1.0]".into());
-        }
-        if !(self.file_gc_l1_input_tombstone_ratio > 0.0
-            && self.file_gc_l1_input_tombstone_ratio <= 1.0)
-        {
-            return Err("file-gc-l1-input-tombstone-ratio must be in (0.0, 1.0]".into());
+        for (name, ratio) in [
+            ("file-gc-compaction-ratio", self.file_gc_compaction_ratio),
+            (
+                "file-gc-l1-input-tombstone-ratio",
+                self.file_gc_l1_input_tombstone_ratio,
+            ),
+        ] {
+            if !(ratio > 0.0 && ratio <= 1.0) {
+                return Err(format!("{} must be finite and in (0.0, 1.0]", name).into());
+            }
         }
         // `0.0` would skip every candidate with any lower overlap; `NaN` /
         // infinity would break the guard. No upper bound: very large
@@ -698,12 +698,8 @@ mod tests {
             );
             cfg.file_gc_compaction_ratio = DEFAULT_FILE_GC_COMPACTION_RATIO;
             cfg.file_gc_l1_input_tombstone_ratio = invalid_ratio;
-            assert!(
-                cfg.validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("file-gc-l1-input-tombstone-ratio")
-            );
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("file-gc-l1-input-tombstone-ratio"));
         }
 
         for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
