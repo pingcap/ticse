@@ -1329,6 +1329,9 @@ Flow stats reporting.
   their resource-metering tags, and the load-split CPU collector ignores records
   without ranges. Dispatch failures before current-Peer split validation are
   counted separately from final Raft split failures.
+- CPU fallback dispatch starts a cooldown of `2 * detect_times` seconds for each `(Region ID, start, end)`.
+  A suppressed candidate yields to the next eligible Region. Cooldowns survive dropped recorders
+  and reset when load split is disabled, its configuration changes, or the Unified Read Pool is resized.
 - Unified Read Pool "busy" is `thread_count * unified_read_pool_thread_cpu_overload_threshold_ratio`
   (default 0.4). It does not use the effective global read CPU budget
   (`max_read_cpu_ratio`). A store whose reads are quota-capped can stay below

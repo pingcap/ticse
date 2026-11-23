@@ -35,6 +35,7 @@ use txn_types::Key;
 use crate::store::SplitValidator;
 
 pub const TOP_N: usize = 10;
+const MAX_CPU_TOP_FALLBACK_SUPPRESSIONS_PER_REGION: usize = 8;
 
 // It will return prefix sum of the given iter,
 // `read` is a function to process the item from the iter.
@@ -337,9 +338,17 @@ impl Recorder {
     }
 }
 
+struct CpuTopFallbackSuppressionEntry {
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+    dispatched_at: Instant,
+}
+
 pub struct AutoSplitController {
     // RegionID -> Recorder
     pub recorders: HashMap<RegionId, Recorder>,
+    // Cooldowns outlive dropped recorders. Each Region keeps its entries in dispatch order.
+    cpu_top_fallback_suppressions: HashMap<RegionId, Vec<CpuTopFallbackSuppressionEntry>>,
     pub cfg: SplitConfig,
     cfg_tracker: Tracker<SplitConfig>,
     // Thread-related info
@@ -396,6 +405,7 @@ impl AutoSplitController {
     ) -> AutoSplitController {
         AutoSplitController {
             recorders: HashMap::default(),
+            cpu_top_fallback_suppressions: HashMap::default(),
             cfg: config_manager.value().clone(),
             cfg_tracker: config_manager.0.clone().tracker("split_hub".to_owned()),
             max_grpc_thread_count,
@@ -468,6 +478,39 @@ impl AutoSplitController {
         }
         region_cpu_usage.0 / unified_read_pool_thread_usage.0
             >= self.cfg.region_cpu_overload_threshold_ratio
+    }
+
+    /// Returns whether this exact Region/range pair is cooling down.
+    fn should_suppress_cpu_top_fallback(
+        &self,
+        region_id: RegionId,
+        hottest_key_range: &KeyRange,
+    ) -> bool {
+        self.cpu_top_fallback_suppressions
+            .get(&region_id)
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry.start_key == hottest_key_range.start_key
+                        && entry.end_key == hottest_key_range.end_key
+                })
+            })
+    }
+
+    /// Records a dispatch after candidate selection has filtered active
+    /// repeats.
+    fn record_cpu_top_fallback(&mut self, region_id: RegionId, hottest_key_range: &KeyRange) {
+        let entries = self
+            .cpu_top_fallback_suppressions
+            .entry(region_id)
+            .or_default();
+        if entries.len() == MAX_CPU_TOP_FALLBACK_SUPPRESSIONS_PER_REGION {
+            entries.remove(0);
+        }
+        entries.push(CpuTopFallbackSuppressionEntry {
+            start_key: hottest_key_range.start_key.clone(),
+            end_key: hottest_key_range.end_key.clone(),
+            dispatched_at: Instant::now_coarse(),
+        });
     }
 
     // collect the read stats from read_stats_vec and dispatch them to a Region
@@ -789,6 +832,13 @@ impl AutoSplitController {
             }
         }
 
+        let now = Instant::now_coarse();
+        let cooldown = Duration::from_secs(2 * self.cfg.detect_times);
+        self.cpu_top_fallback_suppressions.retain(|_, entries| {
+            entries.retain(|entry| now.saturating_duration_since(entry.dispatched_at) < cooldown);
+            !entries.is_empty()
+        });
+
         // Check if a CPU fallback Region could be split.
         // TODO: avoid unnecessary split by introducing the feedback mechanism from PD.
         if !top_cpu_usage.is_empty() {
@@ -818,6 +868,14 @@ impl AutoSplitController {
                             LOAD_BASE_SPLIT_EVENT.cpu_fallback_region_not_busy.inc();
                             None
                         }
+                        Some(key_range)
+                            if self.should_suppress_cpu_top_fallback(*region_id, key_range) =>
+                        {
+                            LOAD_BASE_SPLIT_EVENT
+                                .cpu_top_fallback_suppressed_repeat
+                                .inc();
+                            None
+                        }
                         Some(key_range) => Some((*region_id, key_range.clone())),
                         None => {
                             LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.inc();
@@ -826,6 +884,7 @@ impl AutoSplitController {
                     }
                 });
                 if let Some((region_id, key_range)) = candidate {
+                    self.record_cpu_top_fallback(region_id, &key_range);
                     split_infos.push(SplitInfo::with_key_range(region_id, key_range));
                     LOAD_BASE_SPLIT_EVENT.ready_to_split_cpu_top.inc();
                     info!("load base split CPU range"; "region_id" => region_id.0);
@@ -845,6 +904,7 @@ impl AutoSplitController {
 
     fn reset_stats(&mut self) {
         self.recorders.clear();
+        self.cpu_top_fallback_suppressions.clear();
         self.grpc_thread_usage_vec.clear();
     }
 
@@ -1213,6 +1273,91 @@ mod tests {
                 SplitInfo::SplitKey { .. } => panic!("expected CPU-range split candidate"),
             }
         }
+    }
+
+    #[test]
+    fn test_cpu_top_fallback_cooldown() {
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let suppressed = &LOAD_BASE_SPLIT_EVENT.cpu_top_fallback_suppressed_repeat;
+        let before = suppressed.get();
+        let mut hub = AutoSplitController::new(SplitConfigManager::default(), 0, 1, None);
+        hub.cfg.enable_load_based_split = true;
+        hub.cfg.detect_times = 2;
+        let original = build_key_range(b"a", b"m", false);
+        let moved = build_key_range(b"a", b"n", false);
+        let hot = [(1, &original, 100)];
+
+        let tick = |hub: &mut AutoSplitController, ranges: &[(u64, &KeyRange, u32)]| {
+            let mut read_stats = vec![];
+            let mut cpu_stats = vec![];
+            for &(region, range, cpu) in ranges {
+                read_stats.push(gen_read_stats(region, vec![range.clone()]));
+                cpu_stats.push(gen_cpu_stats(region, vec![range.clone()], vec![cpu]));
+            }
+            let (mut ctx, read_rx, cpu_rx) = new_auto_split_controller_ctx(read_stats, cpu_stats);
+            let (_, splits) = hub.flush_with_thread_usage(
+                &mut ctx,
+                &read_rx,
+                &cpu_rx,
+                &SplitValidator::new(),
+                ThreadUsage(0.0),
+                ThreadUsage(1.0),
+            );
+            hub.clear();
+            match splits.as_slice() {
+                [] => None,
+                [split] if !split.is_split_key() => Some(split.region_id().0),
+                _ => panic!("expected at most one CPU-range fallback candidate"),
+            }
+        };
+        let detect = |hub: &mut AutoSplitController, ranges: &[(u64, &KeyRange, u32)]| {
+            assert!(tick(hub, ranges).is_none());
+            tick(hub, ranges)
+        };
+
+        assert_eq!(detect(&mut hub, &hot), Some(1));
+        assert_eq!(detect(&mut hub, &[hot[0], (2, &original, 90)]), Some(2));
+        assert_eq!(suppressed.get(), before + 1);
+        assert_eq!(detect(&mut hub, &[(1, &moved, 100)]), Some(1));
+        assert!(hub.should_suppress_cpu_top_fallback(RegionId(1), &moved));
+
+        assert!(tick(&mut hub, &hot).is_none());
+        assert!(hub.recorders.contains_key(&RegionId(1)));
+        assert!(tick(&mut hub, &[(1, &original, 0)]).is_none());
+        assert!(!hub.recorders.contains_key(&RegionId(1)));
+        assert!(detect(&mut hub, &hot).is_none());
+        assert_eq!(suppressed.get(), before + 2);
+
+        let cooldown = Duration::from_secs(2 * hub.cfg.detect_times);
+        hub.cpu_top_fallback_suppressions
+            .get_mut(&RegionId(1))
+            .unwrap()[0]
+            .dispatched_at = Instant::now_coarse() - cooldown;
+        assert_eq!(detect(&mut hub, &hot), Some(1));
+    }
+
+    #[test]
+    fn test_cpu_top_fallback_fifo_and_resets() {
+        let mut cfg = SplitConfigManager::default();
+        let (sender, receiver) = mpsc::channel();
+        let mut hub = AutoSplitController::new(cfg.clone(), 0, 1, Some(receiver));
+        let region = RegionId(1);
+        let range = |end| build_key_range(b"a", &[end], false);
+        for end in b'b'..=b'j' {
+            hub.record_cpu_top_fallback(region, &range(end));
+        }
+        let entries = &hub.cpu_top_fallback_suppressions[&region];
+        assert!(entries.iter().map(|entry| entry.end_key[0]).eq(b'c'..=b'j'));
+
+        dispatch_split_cfg_change(&mut cfg, "detect_times", ConfigValue::U64(2));
+        assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
+        assert!(hub.cpu_top_fallback_suppressions.is_empty());
+        hub.record_cpu_top_fallback(region, &range(b'j'));
+        sender.send(2).unwrap();
+        assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
+        assert!(hub.cpu_top_fallback_suppressions.is_empty());
     }
 
     fn dispatch_split_cfg_change(
