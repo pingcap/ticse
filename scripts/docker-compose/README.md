@@ -12,7 +12,7 @@ cd scripts/docker-compose
 docker compose up -d
 ```
 
-Keep `COMPOSE_PROJECT_NAME` set for all commands below. It groups containers, networks, and volumes by Unix user and branch, so commits on that branch reuse the cluster. No ports are published to the host.
+Keep `COMPOSE_PROJECT_NAME` set for all commands below. It groups containers, networks, and volumes by Unix user and branch, so commits on that branch reuse the cluster. Prometheus and Grafana publish their ports on the host loopback interface.
 
 ## Resource Limits
 
@@ -98,6 +98,14 @@ Prometheus: http://127.0.0.1:9090
 Grafana:    http://127.0.0.1:3000
 ```
 
+To run a second stack on the same host, use a distinct `COMPOSE_PROJECT_NAME`
+and set free host ports for both monitoring services:
+
+```bash
+export PROMETHEUS_PORT=9091 GRAFANA_PORT=3001
+docker compose up -d
+```
+
 Grafana allows anonymous read access. To make local dashboard changes, sign in
 with username `admin` and password `admin`. The provisioned `TiDB Compose`
 folder contains:
@@ -124,9 +132,9 @@ copies.
 
 ```bash
 docker compose ps
-curl --noproxy '*' -fsS http://127.0.0.1:9090/-/healthy
-curl --noproxy '*' -fsS http://127.0.0.1:9090/api/v1/targets
-curl --noproxy '*' -fsS http://127.0.0.1:3000/api/health
+curl --noproxy '*' -fsS "http://127.0.0.1:${PROMETHEUS_PORT:-9090}/-/healthy"
+curl --noproxy '*' -fsS "http://127.0.0.1:${PROMETHEUS_PORT:-9090}/api/v1/targets"
+curl --noproxy '*' -fsS "http://127.0.0.1:${GRAFANA_PORT:-3000}/api/health"
 docker compose logs -f pd
 docker compose logs -f tikv-1
 docker compose logs -f tikv-worker

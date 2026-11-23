@@ -268,7 +268,7 @@ services:
     image: docker.io/prom/prometheus:v3.13.1
     environment: *no-proxy-env
     ports:
-      - "9090:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - prometheus-data:/prometheus
       - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
@@ -319,7 +319,7 @@ services:
       prometheus:
         condition: service_healthy
     ports:
-      - "3000:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
     volumes:
       - grafana-data:/var/lib/grafana
       - ./configs/grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
