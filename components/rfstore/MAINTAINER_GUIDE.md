@@ -484,8 +484,11 @@ Per-peer memory.
   per-peer fixed cost and retained capacity dominate process memory.
 - Per-peer buffers and queues must not keep their high-water capacity: reused
   encryption/decryption buffers are dropped after large entries, rarely used
-  change-set maps are freed once empty, and raft-rs inflight buffers are freed
-  on the maintenance tick.
+  change-set maps are freed once empty, and idle raft-rs inflight buffers are
+  freed on maintenance ticks. While regular ticks are suspended, the segmented
+  Cold sweep trims idle inflights, crypt scratch and empty queues about once
+  an hour per replica. Apply trims in message order and shrinks the lock cache
+  around live locks. Busy buffers remain eligible on subsequent sweeps.
 - Rarely set large fields are boxed to keep `PeerFsm` within its allocation
   size class.
 - `tests/cloud_engine/small_keyspace_memory.rs` measures per-peer cost and
@@ -1326,6 +1329,9 @@ Flow stats reporting.
   their resource-metering tags, and the load-split CPU collector ignores records
   without ranges. Dispatch failures before current-Peer split validation are
   counted separately from final Raft split failures.
+- CPU fallback dispatch starts a cooldown of `2 * detect_times` seconds for each `(Region ID, start, end)`.
+  A suppressed candidate yields to the next eligible Region. Cooldowns survive dropped recorders
+  and reset when load split is disabled, its configuration changes, or the Unified Read Pool is resized.
 - Unified Read Pool "busy" is `thread_count * unified_read_pool_thread_cpu_overload_threshold_ratio`
   (default 0.4). It does not use the effective global read CPU budget
   (`max_read_cpu_ratio`). A store whose reads are quota-capped can stay below
