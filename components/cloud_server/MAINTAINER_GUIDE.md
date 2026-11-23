@@ -923,7 +923,7 @@ Thread load tracking.
 - The load signal is used to report system pressure and guide batching.
 
 ### Streaming request pattern
-Streaming RPCs (coprocessor_stream, batch_commands, raft) use streams.
+Coprocessor requests use unary responses. BatchCommands and Raft use streams.
 They use async tasks and channels to decouple request handling.
 
 Design rationale.

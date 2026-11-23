@@ -48,8 +48,6 @@ Response-side fields:
 
 The cache-hit response intentionally does not carry the full DAG result. TiDB is
 expected to read the cached result locally when `is_cache_hit` is true.
-Streaming coprocessor requests do not use this empty-response cache-hit shape;
-they always execute normally and stream normal response chunks.
 
 ## Data Version Source
 
@@ -114,13 +112,6 @@ The key property is that the unary cache-hit decision happens after snapshot
 acquisition. This avoids comparing TiDB's cached version with a moving live
 store value that might not match the actual read snapshot.
 
-Streaming endpoint paths intentionally do not use `CachedRequestHandler`.
-`CachedRequestHandler` returns an empty metadata-only response, while streaming
-requests expect normal streamed chunks. A streaming request with a matching
-`cache_if_match_version` therefore still follows the normal local or remote
-execution policy. It may produce a normal response with `can_be_cached` and
-`cache_last_version`, but it will not return `Response.is_cache_hit = true`.
-
 ## Remote Coprocessor Paths
 
 CSE supports two remote coprocessor shapes, both documented in
@@ -161,8 +152,6 @@ For unary requests, the local TiKV endpoint checks `CachedRequestHandler`
 eligibility before it asks the offload dispatcher to create a remote handler. A
 cache-valid unary request should therefore never be sent to `tikv-worker`; it
 returns a local cache-hit response immediately after snapshot validation.
-Streaming requests skip this fast path and continue through normal local or
-remote execution.
 
 The rebuilt offload request still preserves cache enablement, but not the match
 version. Preserving `Request.is_cache_enabled` lets the normal worker-side DAG
@@ -279,8 +268,7 @@ When debugging a miss, inspect these layers in order:
 4. `RemoteDagDispatcher::handle_request` must overwrite the worker response's
    `cache_last_version` with the retained origin snapshot's `write_sequence`.
 5. For unary requests, the local endpoint must choose `CachedRequestHandler`
-   before constructing a remote handler when the versions match. Streaming
-   requests must not choose `CachedRequestHandler`.
+   before constructing a remote handler when the versions match.
 6. Normal responses must set both `can_be_cached = true` and
    `cache_last_version`.
 7. `CloudStore` must mark responses uncacheable when newer MVCC state is seen.
@@ -326,8 +314,6 @@ when no relevant data changed between the two runs.
 - Engines that return `None` from `SnapshotExt::get_data_version()` cannot
   produce a cache hit.
 - DB9 DAG requests are not handled by the generic worker cache-hit fast path.
-- Streaming coprocessor requests do not return cache-hit responses. They may
-  still return normal cacheable responses for TiDB to store.
 - Cache admission depends on MVCC newer-version tracking. Disabling or
   bypassing that tracking can create timestamp-related stale-read risk, because
   TiDB's cache key omits the request timestamp.
