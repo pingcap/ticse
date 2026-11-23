@@ -58,8 +58,8 @@ fn check_commit_ts_not_requested(columns_info: &[ColumnInfo]) -> Result<()> {
 }
 
 impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
-    pub(super) fn with_paging_drain(mut self, paging_drain: &mut Option<Arc<AtomicBool>>) -> Self {
-        self.0.attach_paging_drain(paging_drain, false);
+    pub(super) fn with_paging_drain(mut self, paging_drain: Option<Arc<AtomicBool>>) -> Self {
+        self.0.attach_paging_drain(paging_drain);
         self
     }
 

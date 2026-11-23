@@ -424,7 +424,16 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             exec_types.push(BatchExecType::TableScan);
 
             let table_scan = first_ed.take_tbl_scan();
-            let forward = !table_scan.get_desc();
+            if paging_drain.is_some()
+                && allow_columnar_scanner
+                && snap
+                    .as_ref()
+                    .is_some_and(|snap| snap.can_read_columnar_table(table_scan.get_table_id()))
+            {
+                // A row scan over multiple ranges can select columnar storage
+                // when only one range remains on the next page.
+                *paging_drain = None;
+            }
 
             Box::new(
                 BatchTableScanExecutor::<_, F>::new(
@@ -436,7 +445,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     allow_columnar_scanner,
                     reschedule,
                 )?
-                .with_paging_drain(paging_drain, forward)
+                .with_paging_drain(paging_drain.clone())
                 .collect_summary(summary_slot_index),
             )
         }
@@ -471,7 +480,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     fill_extra_common_handles,
                     reschedule,
                 )?
-                .with_paging_drain(paging_drain)
+                .with_paging_drain(paging_drain.clone())
                 .collect_summary(summary_slot_index),
             )
         }
