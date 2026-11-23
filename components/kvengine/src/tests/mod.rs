@@ -538,7 +538,12 @@ fn test_new_shard_version_keeps_store_usage_stats() {
     );
 
     let shard = engine.get_shard(1).unwrap();
+    let old_cached_stats = shard.store_usage_stats.read().unwrap().clone();
     let new_shard = engine.new_shard_version(&shard, shard.get_write_sequence() + 1);
+    assert_eq!(
+        *new_shard.store_usage_stats.read().unwrap(),
+        old_cached_stats
+    );
     engine.insert_shard(Arc::new(new_shard));
 
     let new_stats = engine.collect_store_usage_stats();
@@ -735,6 +740,23 @@ fn test_collect_store_usage_stats_matches_full_stats() {
             }
             let engine_stats = engine.get_engine_stats(all_shard_stats);
             store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
+                && store_usage_stats.num_shards == engine_stats.num_shards
+                && store_usage_stats.num_initial_flushed_shards
+                    == engine_stats.num_initial_flushed_shard
+                && store_usage_stats.num_active_shards == engine_stats.num_active_shards
+                && store_usage_stats.num_compacting_shards == engine_stats.num_compacting_shards
+                && store_usage_stats.num_pending_compaction_shards
+                    == engine_stats.num_pending_compaction_shards
+                && store_usage_stats.num_has_del_prefixes_shards
+                    == engine_stats.num_has_del_prefixes_shards
+                && store_usage_stats.num_inner_key_shards == engine_stats.num_inner_key_shards
+                && store_usage_stats.mem_tables_count == engine_stats.mem_tables_count
+                && store_usage_stats.open_files == engine_stats.open_files
+                && store_usage_stats.txn_file_locks == engine_stats.txn_file_locks
+                && store_usage_stats.engine_metrics
+                    == EngineMetricsStats::from_full_engine_stats(&engine_stats)
+                && store_usage_stats.ready_destroy_range_shards
+                    == engine_stats.ready_destroy_range_shards
                 && store_usage_stats.row_size
                     + engine_stats
                         .columnar_levels
@@ -761,6 +783,61 @@ fn test_collect_store_usage_stats_matches_full_stats() {
         10,
     );
     assert!(ok, "store usage stats should match full engine stats");
+}
+
+#[test]
+fn test_collect_store_usage_stats_exports_engine_metrics() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+
+    engine.collect_store_usage_stats();
+
+    let metric_names = prometheus::gather()
+        .into_iter()
+        .map(|family| family.get_name().to_owned())
+        .collect::<HashSet<_>>();
+    for expected in [
+        "kv_engine_shards_total",
+        "kv_engine_initial_flushed_shards",
+        "kv_engine_active_shards",
+        "kv_engine_compacting_shards",
+        "kv_engine_pending_compaction_shards",
+        "kv_engine_has_del_prefixes_shards",
+        "kv_engine_inner_key_shards",
+        "kv_engine_ready_destroy_range_shards",
+        "kv_engine_mem_tables_count",
+        "kv_engine_l0_tables_count",
+        "kv_engine_l0_tables_size_bytes",
+        "kv_engine_blob_tables_count",
+        "kv_engine_in_use_blob_size_bytes",
+        "kv_engine_total_blob_size_bytes",
+        "kv_engine_partial_l0_count",
+        "kv_engine_partial_blob_count",
+        "kv_engine_partial_ln_count",
+        "kv_engine_cf_level_num_files",
+        "kv_engine_cf_level_total_sizes_bytes",
+        "kv_engine_index_size_bytes",
+        "kv_engine_filter_size_bytes",
+        "kv_engine_open_files",
+        "kv_engine_max_ts",
+        "kv_engine_entries",
+        "kv_engine_old_entries",
+        "kv_engine_tombstones",
+        "kv_engine_kv_size_bytes",
+        "kv_engine_txn_file_locks",
+        "kv_engine_columnar_files_count",
+        "kv_engine_columnar_data_size_bytes",
+        "kv_engine_vector_index_file_count",
+        "kv_engine_vector_index_data_size_bytes",
+        "kv_engine_ia_shards_total",
+        "kv_engine_ia_sst_tables_total",
+    ] {
+        assert!(
+            metric_names.contains(expected),
+            "missing exported metric family {}",
+            expected
+        );
+    }
 }
 
 #[test]
@@ -2621,6 +2698,45 @@ fn test_refresh_stats_with_memtables() {
     assert_eq!(load_u64(&shard.sst_max_ts), 150);
     assert_eq!(load_u64(&shard.max_ts), 220);
     assert_eq!(shard.get_max_ts(), 220);
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_l0_size_preserves_split_boundary_estimates(#[case] enable_inner_key_off: bool) {
+    let (engine, _) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, "");
+    let shard = engine.get_shard(1).unwrap();
+    assert_eq!(shard.get_data().get_l0_total_size(), 0);
+
+    let tables = [0, 10].map(|begin| {
+        let file = new_l0table_file(
+            &engine,
+            31 + begin as u64,
+            [begin; NUM_CFS],
+            [begin + 10; NUM_CFS],
+            100,
+            [false; NUM_CFS],
+        );
+        L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
+            .unwrap()
+            .unwrap()
+    });
+    let sizes = tables.each_ref().map(|table| table.size());
+    for (begin, end, expected) in [
+        (0, 20, sizes[0] + sizes[1]),
+        (0, 15, sizes[0] + sizes[1] / 2),
+        (5, 15, sizes[0] / 2 + sizes[1] / 2),
+    ] {
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_l0_tbls(tables.to_vec());
+        builder.set_range(ShardRange::new(
+            &engine.key_builder.i_to_outer_key(begin),
+            &engine.key_builder.i_to_outer_key(end),
+        ));
+        let data = builder.build();
+        assert_eq!(data.get_l0_total_size(), expected);
+        assert_eq!(data.get_l0_total_size(), data.get_l0_stats().data_size);
+    }
 }
 
 #[test]
