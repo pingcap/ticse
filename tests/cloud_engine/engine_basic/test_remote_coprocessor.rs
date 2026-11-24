@@ -528,6 +528,8 @@ fn test_remote_dag_reports_remote_coprocessor_details() {
         conf.kvengine.remote_coprocessor_addr = worker_url.clone();
         // Offload every eligible DAG, including one that reads only memtables.
         conf.kvengine.remote_coprocessor_min_blocks_size = 0;
+        // An idle store would otherwise keep the DAG local.
+        conf.kvengine.remote_coprocessor_load_aware = false;
     })
     .pd_server_cnt(1)
     .build_ext();
