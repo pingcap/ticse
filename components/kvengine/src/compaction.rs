@@ -2029,14 +2029,6 @@ impl Engine {
             );
             return Ok(None);
         }
-        if del_prefixes.covers_keyspace_shard(&shard.range) {
-            let mut cs = new_change_set(shard.id, shard.ver);
-            cs.set_destroy_range(pb::TableChange::default());
-            cs.set_property_key(DEL_PREFIXES_KEY.to_string());
-            cs.set_property_value(del_prefixes.marshal());
-            return Ok(Some(cs));
-        }
-
         let data = shard.get_data();
         let mut direct_destroy_stats = CompactionFileStats::default();
         // Tables that full covered by delete-prefixes.

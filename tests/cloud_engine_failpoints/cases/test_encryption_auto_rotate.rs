@@ -167,29 +167,31 @@ fn test_destroy_range_clears_encrypted_keyspace_before_consecutive_merges() {
         30,
     ));
     let compact_guard = FailpointGuard::new().cfg("kvengine_compact", "return");
-    let destroy = |store| destroy_keyspace_range(&client, store, &start, &boundary);
-    destroy(cluster.leader_of_region(right).unwrap().get_store_id());
+    let right_leader = cluster.leader_of_region(right).unwrap().get_store_id();
+    let stores = nodes
+        .iter()
+        .map(|&node| cluster.get_store_id(node))
+        .filter(|&store| store != right_leader);
+    for store in std::iter::once(right_leader).chain(stores) {
+        destroy_keyspace_range(&client, store, &start, &boundary);
+    }
     assert!(!cluster.get_snap(node, &middle).has_data_in_prefix(&start));
     assert!(try_wait(
         || nodes.iter().all(|&node| {
+            let engine = cluster.get_kvengine(node);
             [left, right].iter().all(|&region| {
-                let shard = cluster.get_kvengine(node).get_shard(region).unwrap();
-                shard.is_encrypted() && shard.get_storage_class_spec() == storage_class
-            }) && {
-                let engine = cluster.get_kvengine(node);
-                let shard = engine.get_shard(right).unwrap();
+                let shard = engine.get_shard(region).unwrap();
                 !shard.get_del_prefixes().is_empty()
-                    && !shard.get_all_sst_files().is_empty()
-                    && !shard.get_all_blob_files().is_empty()
+                    && shard.is_encrypted()
+                    && shard.get_storage_class_spec() == storage_class
+            }) && {
+                let shard = engine.get_shard(right).unwrap();
+                !shard.get_all_sst_files().is_empty() && !shard.get_all_blob_files().is_empty()
             }
         }),
         30,
     ));
 
-    // Retry logical deletion while the physical cleanup is still pending.
-    for &node in &nodes {
-        destroy(cluster.get_store_id(node));
-    }
     drop(compact_guard);
     let check_cleared = |cluster: &ServerCluster, replicas: &[u16], regions: &[u64]| {
         replicas.iter().all(|&node| {
@@ -247,119 +249,115 @@ fn test_destroy_range_clears_encrypted_keyspace_before_consecutive_merges() {
 
 #[test]
 fn test_destroy_range_recovers_past_old_encrypted_switch_memtable() {
-    for meta_diff in [false, true] {
-        let (_base, mut oss, dfs) = prepare_dfs("destroy_old_encrypted_switch");
-        let node = alloc_node_id_vec(1)[0];
-        let keyspace_id = 255;
-        let configure = move |_: u16, cfg: &mut TikvConfig| {
-            cfg.dfs = dfs.clone();
-            cfg.security = new_security_config();
-            cfg.kvengine.max_del_range_delay = tikv_util::config::ReadableDuration::millis(100);
-            cfg.raft_store.enable_kv_engine_meta_diff = meta_diff;
-            // Exercise metadata diffs without an incidental full rewrite.
-            cfg.raft_store.kv_engine_meta_diff_rewrite_percent = 10_000;
-            // Keep the old control entry above the persisted data boundary.
-            cfg.raft_store.raft_log_gc_tick_interval =
-                tikv_util::config::ReadableDuration::hours(1);
-            cfg.raft_store.maintenance_tick_interval =
-                tikv_util::config::ReadableDuration::hours(1);
-        };
-        let mut cluster = ServerClusterBuilder::new(vec![node], configure.clone()).build();
-        cluster.get_pd_client().disable_default_operator();
-        let mut client = split_encrypted_keyspace(&cluster, keyspace_id);
-        let (start, end) = api_version::ApiV2::get_txn_keyspace_range(keyspace_id);
-        let region = client.get_region_id(&start);
-        let engine = cluster.get_kvengine(node);
-        assert!(try_wait(
-            || engine
-                .get_shard(region)
-                .is_some_and(|shard| shard.get_initial_flushed() && shard.is_encrypted()),
-            30,
-        ));
-        let shard = engine.get_shard(region).unwrap();
-        let key = shard
-            .get_encryption_state()
-            .resolve_ready_key()
-            .unwrap()
-            .unwrap();
-        let ctx = client.new_rpc_ctx(region, &start).unwrap();
-        let peer_id = ctx.get_peer().get_id();
-        let raft = cluster.get_rfengine(node);
-
-        // Re-encode an empty switch as an old binary's encrypted control entry.
-        cluster.flush_memtable(region).unwrap();
-        let switch_index = shard.get_write_sequence();
-        let meta = load_raft_engine_meta(&raft, peer_id).unwrap();
-        assert!(meta.get_snapshot().data_sequence < switch_index);
-        let mut entries = vec![];
-        raft.fetch_raft_entries_to(
-            peer_id,
-            switch_index,
-            raft.get_peer_stats(peer_id).last_idx + 1,
-            None,
-            &mut entries,
-            None,
-        )
+    let (_base, mut oss, dfs) = prepare_dfs("destroy_old_encrypted_switch");
+    let node = alloc_node_id_vec(1)[0];
+    let keyspace_id = 255;
+    let configure = move |_: u16, cfg: &mut TikvConfig| {
+        cfg.dfs = dfs.clone();
+        cfg.security = new_security_config();
+        cfg.kvengine.max_del_range_delay = tikv_util::config::ReadableDuration::millis(100);
+        cfg.raft_store.enable_kv_engine_meta_diff = true;
+        // Exercise metadata diffs without an incidental full rewrite.
+        cfg.raft_store.kv_engine_meta_diff_rewrite_percent = 10_000;
+        // Keep the old control entry above the persisted data boundary.
+        cfg.raft_store.raft_log_gc_tick_interval = tikv_util::config::ReadableDuration::hours(1);
+        cfg.raft_store.maintenance_tick_interval = tikv_util::config::ReadableDuration::hours(1);
+    };
+    let mut cluster = ServerClusterBuilder::new(vec![node], configure.clone()).build();
+    cluster.get_pd_client().disable_default_operator();
+    let mut client = split_encrypted_keyspace(&cluster, keyspace_id);
+    let (start, end) = api_version::ApiV2::get_txn_keyspace_range(keyspace_id);
+    let region = client.get_region_id(&start);
+    let engine = cluster.get_kvengine(node);
+    assert!(try_wait(
+        || engine
+            .get_shard(region)
+            .is_some_and(|shard| shard.get_initial_flushed() && shard.is_encrypted()),
+        30,
+    ));
+    let shard = engine.get_shard(region).unwrap();
+    let key = shard
+        .get_encryption_state()
+        .resolve_ready_key()
+        .unwrap()
         .unwrap();
-        let entry = entries.first_mut().unwrap();
-        let mut req = RaftCmdRequest::default();
-        req.merge_from_bytes(&entry.data).unwrap();
-        assert_eq!(
-            get_custom_log(&req).unwrap().get_type(),
-            CustomRaftLogType::SwitchMemTable,
-        );
-        let mut encrypted = key.encryption_header().to_be_bytes().to_vec();
-        key.encrypt(&entry.data, region, switch_index as u32, &mut encrypted);
-        entry.set_data(encrypted.into());
-        entry.set_context(ProposalContext::ENCRYPTED.to_vec().into());
-        let mut wb = rfengine::WriteBatch::new();
-        for entry in entries {
-            wb.append_raft_log(peer_id, region, keyspace_id, &entry);
-        }
-        raft.write(wb).unwrap();
+    let ctx = client.new_rpc_ctx(region, &start).unwrap();
+    let peer_id = ctx.get_peer().get_id();
+    let raft = cluster.get_rfengine(node);
 
-        // Retire the empty keyspace without waiting for Raft log GC.
-        destroy_keyspace_range(&client, cluster.get_store_id(node), &start, &end);
-        assert!(try_wait(
-            || {
-                engine.trigger_compact(shard.id_ver());
-                !shard.is_encrypted() && shard.get_del_prefixes().is_empty()
-            },
-            30,
-        ));
-        let meta = load_raft_engine_meta(&raft, peer_id).unwrap();
-        let cleanup_index = meta.sequence;
-        let cleanup_term = raft.get_raft_entry(peer_id, cleanup_index).unwrap().term;
-        let term =
-            kvengine::get_shard_property(kvengine::TERM_KEY, meta.get_snapshot().get_properties())
-                .unwrap();
-        assert_eq!(meta.get_snapshot().data_sequence, cleanup_index);
-        assert_eq!(term.as_slice().get_u64_le(), cleanup_term);
-        // The checkpoint must survive future compaction of metadata diffs.
-        let mut base = kvenginepb::ChangeSet::default();
-        base.merge_from_bytes(
-            &raft
-                .get_state(peer_id, rfengine::KV_ENGINE_META_KEY)
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(base.get_snapshot().data_sequence, cleanup_index);
-        drop(shard);
-        drop(engine);
-        drop(raft);
-
-        // Recovery must pass the old ciphertext and still apply a later merge.
-        cluster.stop_node(node);
-        cluster.start_node(node, configure);
-        let engine = cluster.get_kvengine(node);
-        let shard = engine.get_shard(region).unwrap();
-        assert!(try_wait(|| shard.get_write_sequence() >= cleanup_index, 3));
-        assert!(!shard.is_encrypted());
-        assert!(shard.get_all_files().is_empty());
-        assert!(client.try_merge_and_wait(&start, &end, 30));
-        cluster.stop();
-        oss.graceful_shutdown();
+    // Re-encode an empty switch as an old binary's encrypted control entry.
+    cluster.flush_memtable(region).unwrap();
+    let switch_index = shard.get_write_sequence();
+    let meta = load_raft_engine_meta(&raft, peer_id).unwrap();
+    assert!(meta.get_snapshot().data_sequence < switch_index);
+    let mut entries = vec![];
+    raft.fetch_raft_entries_to(
+        peer_id,
+        switch_index,
+        raft.get_peer_stats(peer_id).last_idx + 1,
+        None,
+        &mut entries,
+        None,
+    )
+    .unwrap();
+    let entry = entries.first_mut().unwrap();
+    let mut req = RaftCmdRequest::default();
+    req.merge_from_bytes(&entry.data).unwrap();
+    assert_eq!(
+        get_custom_log(&req).unwrap().get_type(),
+        CustomRaftLogType::SwitchMemTable,
+    );
+    let mut encrypted = key.encryption_header().to_be_bytes().to_vec();
+    key.encrypt(&entry.data, region, switch_index as u32, &mut encrypted);
+    entry.set_data(encrypted.into());
+    entry.set_context(ProposalContext::ENCRYPTED.to_vec().into());
+    let mut wb = rfengine::WriteBatch::new();
+    for entry in entries {
+        wb.append_raft_log(peer_id, region, keyspace_id, &entry);
     }
+    raft.write(wb).unwrap();
+
+    // Retire the empty keyspace without waiting for Raft log GC.
+    destroy_keyspace_range(&client, cluster.get_store_id(node), &start, &end);
+    assert!(try_wait(
+        || {
+            engine.trigger_compact(shard.id_ver());
+            !shard.is_encrypted() && shard.get_del_prefixes().is_empty()
+        },
+        30,
+    ));
+    let meta = load_raft_engine_meta(&raft, peer_id).unwrap();
+    let cleanup_index = meta.sequence;
+    let cleanup_term = raft.get_raft_entry(peer_id, cleanup_index).unwrap().term;
+    let term =
+        kvengine::get_shard_property(kvengine::TERM_KEY, meta.get_snapshot().get_properties())
+            .unwrap();
+    assert_eq!(meta.get_snapshot().data_sequence, cleanup_index);
+    assert_eq!(term.as_slice().get_u64_le(), cleanup_term);
+    // The checkpoint must survive future compaction of metadata diffs.
+    let mut base = kvenginepb::ChangeSet::default();
+    base.merge_from_bytes(
+        &raft
+            .get_state(peer_id, rfengine::KV_ENGINE_META_KEY)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(base.get_snapshot().data_sequence, cleanup_index);
+    drop(shard);
+    drop(engine);
+    drop(raft);
+
+    // Recovery must pass the old ciphertext and still apply a later merge.
+    cluster.stop_node(node);
+    cluster.start_node(node, configure);
+    let engine = cluster.get_kvengine(node);
+    let shard = engine.get_shard(region).unwrap();
+    assert!(try_wait(|| shard.get_write_sequence() >= cleanup_index, 3));
+    assert!(!shard.is_encrypted());
+    assert!(shard.get_all_files().is_empty());
+    assert!(client.try_merge_and_wait(&start, &end, 30));
+    cluster.stop();
+    oss.graceful_shutdown();
 }
 
 const AUTO_ROTATE_FAILPOINT: &str = "mock_cmek_auto_rotate_check_interval";

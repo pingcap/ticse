@@ -986,26 +986,17 @@ impl EngineCore {
         let tc = cs.get_destroy_range();
         let mut del_files = HashMap::new();
         let mut builder = ShardDataBuilder::new(data.clone());
+        self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
+        if cs.has_fts_update() {
+            self.apply_fts_update_to_builder(shard, cs, &data, &mut builder);
+        }
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.keyspace_id);
         let clear_keyspace = done.covers_keyspace_shard(&shard.range);
         if clear_keyspace {
-            // Whole-keyspace destroy is permanent retirement. Remove every file
-            // reference, including blobs and indexes, before dropping its key.
-            del_files.extend(
-                data.get_all_files_with_type()
-                    .into_iter()
-                    .map(|(file_type, id)| (id, file_type)),
-            );
-            builder.clear_files();
-            shard.set_data(builder.build());
-        } else {
-            self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
-            shard.set_data(builder.build());
-            if cs.has_fts_update() {
-                self.apply_fts_update(shard, cs);
-            }
+            builder.clear_files(&mut del_files);
         }
+        shard.set_data(builder.build());
         let del_prefixes = shard.get_del_prefixes();
         let new_del_prefixes = del_prefixes.split(&done);
         shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
@@ -1497,12 +1488,22 @@ impl EngineCore {
 
     fn apply_fts_update(&self, shard: &Shard, cs: &ChangeSet) {
         let data = shard.get_data();
+        let mut builder = ShardDataBuilder::new(data.clone());
+        self.apply_fts_update_to_builder(shard, cs, &data, &mut builder);
+        shard.set_data(builder.build());
+    }
+
+    fn apply_fts_update_to_builder(
+        &self,
+        shard: &Shard,
+        cs: &ChangeSet,
+        data: &ShardData,
+        builder: &mut ShardDataBuilder,
+    ) {
         let update = cs.get_fts_update();
         if update.get_clear_all() {
             info!("{} shard apply clear_fts_index", shard.tag());
-            let mut builder = ShardDataBuilder::new(data);
             builder.set_fts_levels(FtsLevels::default());
-            shard.set_data(builder.build());
             return;
         }
 
@@ -1589,9 +1590,7 @@ impl EngineCore {
 
         let new_l0_snap_version = new_levels.l0_snap_version;
 
-        let mut builder = ShardDataBuilder::new(data);
         builder.set_fts_levels(new_levels);
-        shard.set_data(builder.build());
 
         info!(
             "{} applied FTS update: add {} / drop {} indexes, L0 +{} / -{} files (+{} rows), L1 +{} / -{} files (+{} rows), L2 +{} / -{} files (+{} rows), new_l0_snap_version: {}",

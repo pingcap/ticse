@@ -352,11 +352,12 @@ Why:
   forces a memtable switch to isolate old data.
 - Destroy range compaction consumes delete prefixes and materializes deletions
   by removing/compacting affected files.
-- For permanently retired keyspaces, DestroyRange drops all immutable file
-  references, encryption state and storage class on fully covered shards
-  without rewriting files. Metadata preprocessing and live apply derive
-  whole-keyspace coverage from the prefixes recorded in compaction's ChangeSet
-  `DEL_PREFIXES_KEY` property, never from local pending operations.
+- For permanently retired keyspaces, DestroyRange uses normal compaction
+  and drops all remaining immutable file references, encryption state and
+  storage class during apply on fully covered shards. Metadata preprocessing
+  and live apply derive whole-keyspace coverage from the prefixes recorded in
+  compaction's ChangeSet `DEL_PREFIXES_KEY` property, never from local pending
+  operations.
   Retirement assumes no pending transaction-file references in metadata-only
   memtables. rfstore checkpoints the empty state at the cleanup index and term,
   replacing the metadata base and diffs together. Normal DeletePrefix memtable
