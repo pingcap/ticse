@@ -3339,10 +3339,7 @@ impl Peer {
                     cb.invoke_proposed();
                 }
                 if is_urgent {
-                    self.last_urgent_proposal_idx = idx;
-                    // Eager flush to make urgent proposal be applied on all nodes as soon as
-                    // possible.
-                    self.raft_group.skip_bcast_commit(false);
+                    self.broadcast_commit_eagerly(idx);
                 }
                 if is_encryption_meta_change {
                     self.pending_encryption_meta_change = Some(idx);
@@ -3915,6 +3912,11 @@ impl Peer {
         Ok(ctx)
     }
 
+    fn broadcast_commit_eagerly(&mut self, index: u64) {
+        self.last_urgent_proposal_idx = index;
+        self.raft_group.skip_bcast_commit(false);
+    }
+
     /// Propose normal request to raft
     ///
     /// Returns Ok(Either::Left(index)) means the proposal is proposed
@@ -3949,6 +3951,7 @@ impl Peer {
             }
         }
 
+        let mut propagate_merge_flush = false;
         if self.pending_merge_state.is_some() {
             if req.has_admin_request() {
                 if req.get_admin_request().get_cmd_type() != AdminCmdType::RollbackMerge {
@@ -3963,6 +3966,9 @@ impl Peer {
                 if !cs.has_initial_flush() {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
+                // The target leader needs its local source peer to observe this commit
+                // before it can propose CommitMerge. The source may have no more writes.
+                propagate_merge_flush = true;
             }
         }
 
@@ -4042,6 +4048,9 @@ impl Peer {
             // The message is dropped silently, this usually due to leader absence
             // or transferring leader. Both cases can be considered as NotLeader error.
             return Err(Error::NotLeader(self.region_id, None));
+        }
+        if propagate_merge_flush {
+            self.broadcast_commit_eagerly(propose_index);
         }
         if req.has_admin_request()
             && req.get_admin_request().get_cmd_type() == AdminCmdType::CommitMerge
