@@ -542,6 +542,8 @@ mod tests {
         let open = [(b"b".as_slice(), b"".as_slice())];
         check(1, &[]).unwrap();
         check(5, &open).unwrap();
+        check(1, &[(b"g", b"")]).unwrap();
+        check(1, &[(b"g", b"p")]).unwrap();
         let Err(Error::Region(err)) = check(1, &open) else {
             panic!("expected BucketVersionNotMatch");
         };

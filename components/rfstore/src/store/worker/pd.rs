@@ -110,6 +110,7 @@ use crate::{
         AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, ColdStoreLiveness,
         Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RaftCommand, ReadDelegate,
         RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
+        cmd_resp::message_error,
         encode_split_flag_encryption_keys, encode_split_flag_encryption_metas,
         msg::RaftCommandKind,
         raw_end_key, raw_start_key,
@@ -3474,6 +3475,18 @@ impl Runnable for PdRunner {
                 reason,
             } => {
                 let task = if reason == SplitReason::Load {
+                    if self
+                        .readers
+                        .pin()
+                        .get(&region.get_id())
+                        .is_none_or(|reader| reader.peer_id != peer.get_id())
+                    {
+                        LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                        callback.invoke_with_response(message_error(
+                            "load-based split target peer changed before asking PD",
+                        ));
+                        return;
+                    }
                     "auto_split"
                 } else {
                     "batch_split"
@@ -3499,19 +3512,21 @@ impl Runnable for PdRunner {
             PdTask::AutoSplit { split_infos } => {
                 let pd_client = self.pd_client.clone();
                 let router = self.router.clone();
+                let readers = self.readers.clone();
 
                 let f = async move {
                     for split_info in split_infos {
-                        let region_id = split_info.region_id().into();
-                        let is_split_key = split_info.is_split_key();
+                        let peer = split_info.peer();
+                        let region_id = peer.region_id;
+                        let dispatch_failed = if split_info.is_split_key() {
+                            &LOAD_BASE_SPLIT_EVENT.split_failed
+                        } else {
+                            &LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed
+                        };
                         let region = match pd_client.get_region_by_id(region_id).await {
                             Ok(Some(region)) => region,
                             Ok(None) => {
-                                if is_split_key {
-                                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
-                                } else {
-                                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
-                                }
+                                dispatch_failed.inc();
                                 warn!(
                                     "region disappeared before auto split dispatch";
                                     "region_id" => region_id,
@@ -3519,11 +3534,7 @@ impl Runnable for PdRunner {
                                 continue;
                             }
                             Err(e) => {
-                                if is_split_key {
-                                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
-                                } else {
-                                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
-                                }
+                                dispatch_failed.inc();
                                 warn!(
                                     "failed to load region before auto split dispatch";
                                     "region_id" => region_id,
@@ -3532,25 +3543,33 @@ impl Runnable for PdRunner {
                                 continue;
                             }
                         };
+                        if readers
+                            .pin()
+                            .get(&region_id)
+                            .is_none_or(|reader| reader.peer_id != peer.peer_id)
+                        {
+                            dispatch_failed.inc();
+                            continue;
+                        }
                         let region_epoch = region.get_region_epoch().clone();
                         let dispatched = match split_info {
-                            SplitInfo::SplitKey { split_key, .. } => {
-                                router.ask_load_split(region_id, region_epoch, split_key)
-                            }
+                            SplitInfo::SplitKey { split_key, .. } => router.ask_load_split(
+                                region_id,
+                                peer.peer_id,
+                                region_epoch,
+                                split_key,
+                            ),
                             SplitInfo::KeyRange { key_range, .. } => router.try_send(
                                 region_id,
                                 PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange {
+                                    peer_id: peer.peer_id,
                                     region_epoch,
                                     key_range,
                                 }),
                             ),
                         };
                         if !dispatched {
-                            if is_split_key {
-                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
-                            } else {
-                                LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
-                            }
+                            dispatch_failed.inc();
                         }
                     }
                 };
@@ -4188,8 +4207,7 @@ mod tests {
         }
     }
 
-    fn hot_read_stats() -> ReadStats {
-        let peer = RegionPeerId::new(1, 1);
+    fn hot_read_stats(peer: RegionPeerId) -> ReadStats {
         let mut read_stats = ReadStats::with_sample_num(2);
         for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
             read_stats.add_query_num(
@@ -4216,7 +4234,9 @@ mod tests {
         let mut context = AutoSplitControllerContext::new(8);
         let (read_sender, read_receiver) = mpsc::sync_channel(8);
         let (cpu_sender, cpu_receiver) = mpsc::sync_channel(8);
-        read_sender.send(hot_read_stats()).unwrap();
+        read_sender
+            .send(hot_read_stats(RegionPeerId::new(1, 1)))
+            .unwrap();
         cpu_sender.send(Arc::new(RawRecords::default())).unwrap();
 
         let mut change = ConfigChange::new();
@@ -4366,6 +4386,10 @@ mod tests {
             let mut ctx = new_test_raft_ctx(engines.clone(), Some(scheduler));
             let region = initial_region(1, 1, 1);
             let mut fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
+            runner
+                .readers
+                .pin()
+                .insert(1, ReadDelegate::from_peer(&fsm.peer));
             fsm.peer.raft_group.raft.state = StateRole::Leader;
             let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
             let (callback_tx, callback_rx) = mpsc::channel();
@@ -4373,7 +4397,7 @@ mod tests {
                 region_epoch: region.get_region_epoch().clone(),
                 split_keys: vec![encode_bytes(b"k1")],
                 callback: Callback::write(Box::new(move |resp| callback_tx.send(resp).unwrap())),
-                source: SplitSource::Load,
+                source: SplitSource::Load { peer_id: 1 },
             });
 
             PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![Box::new(request)]);
@@ -4424,7 +4448,9 @@ mod tests {
         let mut context = AutoSplitControllerContext::new(1);
         let (read_sender, read_receiver) = mpsc::sync_channel(1);
         let (_cpu_sender, cpu_receiver) = mpsc::sync_channel(1);
-        read_sender.send(hot_read_stats()).unwrap();
+        read_sender
+            .send(hot_read_stats(RegionPeerId::new(1, 1)))
+            .unwrap();
         let (_, mut split_infos) = controller.flush(
             &mut context,
             &read_receiver,
@@ -4435,7 +4461,7 @@ mod tests {
         assert_eq!(split_infos.len(), 1);
         let split_key_candidate = split_infos.pop().unwrap();
         assert!(split_key_candidate.is_split_key());
-        let region_id = split_key_candidate.region_id();
+        let peer = split_key_candidate.peer();
 
         let (scheduler, receiver) = tikv_util::worker::dummy_scheduler::<PdTask>();
         let reporter = WrappedScheduler(scheduler);
@@ -4444,7 +4470,7 @@ mod tests {
         let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
         let dispatch_failed_before = LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get();
         reporter.auto_split(vec![SplitInfo::KeyRange {
-            region_id,
+            peer,
             key_range: Default::default(),
         }]);
         assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
@@ -4459,6 +4485,177 @@ mod tests {
             LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
             dispatch_failed_before + 1
         );
+    }
+
+    #[test]
+    fn test_load_split_history_stays_with_the_sampled_peer() {
+        use crate::store::tests::test_pd_worker::with_test_pd_runner;
+
+        with_test_pd_runner(|runner, _| {
+            let original = RegionPeerId::new(1, 1);
+            let replacement = RegionPeerId::new(1, 10);
+            let (read_tx, read_rx) = mpsc::sync_channel(2);
+            let (_cpu_tx, cpu_rx) = mpsc::sync_channel(1);
+            runner.stats_monitor.read_stats_sender = Some(read_tx);
+            let config = raftstore::store::SplitConfig {
+                detect_times: 2,
+                ..enabled_split_config()
+            };
+            let manager = raftstore::store::SplitConfigManager(Arc::new(VersionTrack::new(config)));
+            let mut controller = AutoSplitController::new(manager, 0, 0, None);
+            let mut context = AutoSplitControllerContext::new(2);
+            let mut thread_stats = ThreadInfoStatistics::default();
+            let split_validator = runner.split_validator.clone();
+            let mut detect = || {
+                controller
+                    .flush(
+                        &mut context,
+                        &read_rx,
+                        &cpu_rx,
+                        &mut thread_stats,
+                        &split_validator,
+                    )
+                    .1
+            };
+
+            runner
+                .readers
+                .pin()
+                .insert(1, Arc::new(ReadDelegate::mock(1)));
+            runner.handle_read_stats(hot_read_stats(original));
+            assert!(detect().is_empty());
+
+            // Leave a second sample in the controller queue when the peer is removed.
+            runner.handle_read_stats(hot_read_stats(original));
+            runner.readers.pin().remove(&1);
+            runner.handle_destroy_peer(1, None);
+            let mut reader = ReadDelegate::mock(1);
+            reader.peer_id = replacement.peer_id;
+            runner.readers.pin().insert(1, Arc::new(reader));
+            runner.handle_read_stats(hot_read_stats(replacement));
+
+            let candidates = detect();
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].peer(), original);
+
+            runner.handle_read_stats(hot_read_stats(replacement));
+            let candidates = detect();
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].peer(), replacement);
+        });
+    }
+
+    #[test]
+    fn test_auto_split_rejects_candidates_after_peer_replacement() {
+        use futures::channel::oneshot;
+        use pd_client::PdFuture;
+        use security::GetSecurityManager;
+
+        use crate::store::{initial_region, tests::test_pd_worker::with_test_pd_runner};
+
+        struct RefreshPdClient {
+            region: Region,
+            started: mpsc::SyncSender<()>,
+            resume: Mutex<Option<oneshot::Receiver<()>>>,
+        }
+
+        impl GetSecurityManager for RefreshPdClient {}
+
+        #[async_trait::async_trait]
+        impl PdClient for RefreshPdClient {
+            fn get_region_by_id(&self, region_id: u64) -> PdFuture<Option<Region>> {
+                assert_eq!(region_id, self.region.get_id());
+                let resume = self.resume.lock().unwrap().take();
+                let started = self.started.clone();
+                let region = self.region.clone();
+                Box::pin(async move {
+                    if let Some(resume) = resume {
+                        started.send(()).unwrap();
+                        resume.await.unwrap();
+                    }
+                    Ok(Some(region))
+                })
+            }
+
+            fn handle_region_heartbeat_response(
+                &self,
+                _: u64,
+                _: Box<dyn Fn(pdpb::RegionHeartbeatResponse) + Send + 'static>,
+            ) -> PdFuture<()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let timeout = Duration::from_secs(3);
+        with_test_pd_runner(|runner, _| {
+            let original = RegionPeerId::new(1, 1);
+            let replacement = RegionPeerId::new(1, 10);
+            let mut region = initial_region(1, 1, replacement.peer_id);
+            region.mut_region_epoch().set_conf_ver(2);
+            let (started, started_rx) = mpsc::sync_channel(1);
+            let (resume_tx, resume) = oneshot::channel();
+            runner.pd_client = Arc::new(RefreshPdClient {
+                region: region.clone(),
+                started,
+                resume: Mutex::new(Some(resume)),
+            });
+            let (peer_tx, peer_rx) = crate::raft_router_peer_channel(0);
+            let (store_tx, _store_rx) = tikv_util::mpsc::unbounded();
+            runner.router = RaftRouter::new(peer_tx, store_tx);
+            runner
+                .readers
+                .pin()
+                .insert(1, Arc::new(ReadDelegate::mock(1)));
+
+            // The live candidate at the end of the batch proves dispatch got past
+            // both stale candidates without delivering either of them.
+            runner.run(PdTask::AutoSplit {
+                split_infos: vec![
+                    SplitInfo::SplitKey {
+                        peer: original,
+                        split_key: Key::from_raw(b"old"),
+                    },
+                    SplitInfo::KeyRange {
+                        peer: original,
+                        key_range: util::build_key_range(b"a", b"z", false),
+                    },
+                    SplitInfo::SplitKey {
+                        peer: replacement,
+                        split_key: Key::from_raw(b"live"),
+                    },
+                ],
+            });
+            started_rx.recv_timeout(timeout).unwrap();
+            runner.readers.pin().remove(&1);
+            runner.handle_destroy_peer(1, None);
+            let mut reader = ReadDelegate::mock(1);
+            reader.peer_id = replacement.peer_id;
+            runner.readers.pin().insert(1, Arc::new(reader));
+            resume_tx.send(()).unwrap();
+
+            let (region_id, msg) = peer_rx.recv_timeout(timeout).unwrap();
+            assert_eq!(region_id, replacement.region_id);
+            let PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                region_epoch,
+                split_keys,
+                source,
+                ..
+            }) = *msg
+            else {
+                panic!("expected a split key for the replacement peer");
+            };
+            assert_eq!(&region_epoch, region.get_region_epoch());
+            assert_eq!(split_keys, vec![Key::from_raw(b"live").into_encoded()]);
+            assert_eq!(
+                source,
+                SplitSource::Load {
+                    peer_id: replacement.peer_id
+                }
+            );
+        });
     }
 
     #[test]

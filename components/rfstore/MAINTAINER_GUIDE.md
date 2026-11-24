@@ -1277,11 +1277,13 @@ Flow stats reporting.
   detection tick. A TLS or resource-metering window already in progress can
   still arrive after the drain; the boundary is best effort until producers
   carry a configuration generation.
-- Normal load-split candidates carry only the Region id and split key. The PD
-  worker refreshes the Region epoch, then routes the request through the
-  current local peer FSM; that peer revalidates leadership, epoch, key range,
-  and supplies its current peer identity before asking PD for split IDs. The
-  peer checks import mode both before asking PD and before proposing the split.
+- Load-split samples, recorder history, and candidates are scoped to the local
+  peer ID as well as the Region ID. After refreshing the Region epoch, the PD
+  worker checks that the sampled peer is still local. Both key and CPU-range
+  candidates retain that identity through the peer FSM and asynchronous SST
+  lookup. The FSM revalidates peer identity, leadership, epoch, key range, and
+  import mode before asking PD for split IDs, and checks import mode again
+  before proposing the split.
 - Candidate dispatch is store local. A hotspot observed only through follower
   reads is rejected by the local leadership check; forwarding such candidates
   to the Region leader is not implemented. Region refreshes are also performed

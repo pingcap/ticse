@@ -699,7 +699,10 @@ pub enum SignificantMsg {
 /// [`CasualMessage::HalfSplitRegion`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SplitSource {
-    Load,
+    /// Load-based split bound to the local peer that produced the sample.
+    Load {
+        peer_id: u64,
+    },
     Schema,
     /// PD-initiated split; carries a label identifying the specific code path
     /// (e.g. `"heartbeat.use_key"`, `"heartbeat.half_split"`) for logging.
@@ -712,7 +715,7 @@ pub enum SplitSource {
 impl fmt::Display for SplitSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SplitSource::Load => f.write_str("load"),
+            SplitSource::Load { .. } => f.write_str("load"),
             SplitSource::Schema => f.write_str("schema"),
             SplitSource::Pd(label) => write!(f, "pd.{}", label),
             SplitSource::Peer(peer) => write!(f, "peer.{}", peer),
@@ -742,6 +745,7 @@ pub enum CasualMessage {
     },
     /// Half split the target region within the given key range.
     HalfSplitKeyRange {
+        peer_id: u64,
         region_epoch: metapb::RegionEpoch,
         key_range: KeyRange,
     },
