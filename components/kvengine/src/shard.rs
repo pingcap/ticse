@@ -2948,10 +2948,8 @@ impl Shard {
             return None;
         }
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
-        let (left, right) = l0.data_bound().get_overlap_data_sets(l1_tables);
-        let overlap_bytes = Engine::sum_tbl_size(&l1_tables[left..right]);
-        let limit = self.opt.file_gc_compaction_max_overlap_ratio();
-        Self::file_gc_overlap_within_limit(l0.size(), overlap_bytes, limit).then_some(ratio)
+        let overlap = file_gc_overlap_ratio(l0.data_bound(), l0.size(), l1_tables);
+        (overlap <= self.opt.file_gc_compaction_max_overlap_ratio()).then_some(ratio)
     }
 
     /// Find a file-level GC candidate SST in WRITE_CF levels
