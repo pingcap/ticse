@@ -3,6 +3,7 @@
 
 mod blockv1_builder;
 pub mod builder;
+mod cache_item;
 pub mod iterator;
 pub mod l0table;
 pub mod sstable;
