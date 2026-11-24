@@ -294,7 +294,7 @@ mod tests {
         worker::{LazyWorker, Runnable, RunnableWithTimer},
     };
 
-    use super::*;
+    use super::{single_target::SingleTargetDataSink, *};
     use crate::{RawRecord, TagInfos, error::Result};
 
     #[derive(Default, Clone)]
@@ -420,6 +420,119 @@ mod tests {
         assert_eq!(ds3.op_count.load(SeqCst), 2);
 
         r.shutdown();
+    }
+
+    /// Forwards tasks to a shared [Reporter] so that the test can inspect its
+    /// state, and signals each processed [Task::Records].
+    struct SharedReporter {
+        reporter: Arc<std::sync::Mutex<Reporter>>,
+        records_processed: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Runnable for SharedReporter {
+        type Task = Task;
+
+        fn run(&mut self, task: Task) {
+            let is_records = matches!(task, Task::Records(_));
+            self.reporter.lock().unwrap().run(task);
+            if is_records {
+                self.records_processed.send(()).unwrap();
+            }
+        }
+    }
+
+    /// Calls `start` against a reporter that is not running yet, fills the
+    /// reporter queue, calls `update` on the started value, and then lets the
+    /// reporter process its whole queue.
+    ///
+    /// Returns the started value, kept alive until the state is read, with the
+    /// reporter's data sink count and whether it holds a collector.
+    fn run_update_with_full_reporter_queue<T>(
+        start: impl FnOnce(DataSinkRegHandle) -> T,
+        update: impl FnOnce(&mut T),
+    ) -> (T, usize, bool) {
+        let mut worker = LazyWorker::new_with_pending_capacity("test-reporter", 2);
+        let scheduler = worker.scheduler();
+        let reporter = Arc::new(std::sync::Mutex::new(Reporter::new(
+            Config::default(),
+            CollectorRegHandle::new_for_test(),
+            scheduler.clone(),
+        )));
+
+        let mut started = start(DataSinkRegHandle::new(scheduler.clone()));
+        while scheduler
+            .schedule(Task::ConfigChange(PendingConfig::default()))
+            .is_ok()
+        {}
+        update(&mut started);
+
+        // Process the queue, using a trailing records task as a marker.
+        scheduler
+            .schedule_force(Task::Records(Arc::new(RawRecords::default())))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        worker.start(SharedReporter {
+            reporter: reporter.clone(),
+            records_processed: tx,
+        });
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let (sink_count, has_collector) = {
+            let reporter = reporter.lock().unwrap();
+            (reporter.data_sinks.len(), reporter.collector.is_some())
+        };
+        worker.stop();
+        (started, sink_count, has_collector)
+    }
+
+    #[test]
+    fn test_data_sink_deregister_survives_full_reporter_queue() {
+        let (_, sink_count, has_collector) = run_update_with_full_reporter_queue(
+            |reg_handle| Some(reg_handle.register(Box::new(MockDataSink::default()))),
+            |guard| drop(guard.take()),
+        );
+        assert_eq!(sink_count, 0);
+        assert!(!has_collector);
+    }
+
+    #[test]
+    fn test_clear_receiver_address_with_full_reporter_queue_matches_fresh_start() {
+        let env = Arc::new(grpcio::Environment::new(1));
+        let single_target_scheduler = LazyWorker::new("test-single-target").scheduler();
+
+        // Start with a receiver address, then clear it online while the
+        // reporter queue is full.
+        let (_online, online_sinks, online_collector) = run_update_with_full_reporter_queue(
+            |reg_handle| {
+                SingleTargetDataSink::new(
+                    "127.0.0.1:1".to_owned(),
+                    env.clone(),
+                    reg_handle,
+                    single_target_scheduler.clone(),
+                )
+            },
+            |single_target| {
+                single_target.run(single_target::Task::ChangeAddress(String::new()));
+            },
+        );
+
+        // Start fresh with an empty receiver address.
+        let (_fresh, fresh_sinks, fresh_collector) = run_update_with_full_reporter_queue(
+            |reg_handle| {
+                SingleTargetDataSink::new(
+                    String::new(),
+                    env.clone(),
+                    reg_handle,
+                    single_target_scheduler.clone(),
+                )
+            },
+            |_| {},
+        );
+
+        assert_eq!(fresh_sinks, 0);
+        assert!(!fresh_collector);
+        assert_eq!(online_sinks, fresh_sinks);
+        assert_eq!(online_collector, fresh_collector);
     }
 
     #[test]

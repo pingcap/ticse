@@ -60,6 +60,12 @@ pub struct DataSinkGuard {
 }
 
 impl Drop for DataSinkGuard {
+    /// Deregisters the data sink from the reporter.
+    ///
+    /// Uses `schedule_force` so that a full reporter queue cannot drop the
+    /// deregistration; otherwise the reporter would keep the data sink and its
+    /// collector forever. The task stays ordered after the matching
+    /// registration, so it only fails when the reporter is stopped.
     fn drop(&mut self) {
         if self.reporter_scheduler.is_none() {
             return;
@@ -69,7 +75,7 @@ impl Drop for DataSinkGuard {
             .reporter_scheduler
             .as_ref()
             .unwrap()
-            .schedule(Task::DataSinkReg(DataSinkReg::Deregister { id: self.id }))
+            .schedule_force(Task::DataSinkReg(DataSinkReg::Deregister { id: self.id }))
         {
             warn!("failed to unregister datasink"; "err" => ?err);
         }
