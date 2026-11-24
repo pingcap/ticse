@@ -1324,7 +1324,14 @@ fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
 fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites(#[case] deeper_overlap: bool) {
     let engine = new_engine_with_major_thresholds(60, 0.1);
     let opts = &engine.opts;
-    let deletes = build_sst_with_tombs(&engine, 611, 0, 120, 50, 1);
+    let mut builder = sst_builder(&engine, 611);
+    let meta = crate::UserMeta::new(49, 50).to_array();
+    let delete = table::Value::new_with_meta_version(0, 50, meta.len() as u8, &meta);
+    for i in 0..120 {
+        let key = engine.key_builder.i_to_inner_key(i);
+        builder.add(key.as_ref(), &delete, None).unwrap();
+    }
+    let deletes = finish_sst(&engine, 611, builder);
     let neighbor = build_sst_with_tombs(&engine, 613, 120, 130, 50, 0);
     let lower = build_sst_with_tombs(&engine, 612, 0, 280, 40, 0);
     let byte_ratio = lower.size() as f64 / deletes.size() as f64;
@@ -1336,7 +1343,7 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites(#[case] deeper_ov
     let child = new_narrow_range_shard(&engine, 119, 120);
     install_write_cf_levels(&child, levels.clone());
     let shard = install_layout(&engine, vec![], levels);
-    let eligible = || shard.find_file_gc_candidate_level(100).is_some();
+    let eligible = || shard.find_file_gc_candidate_level(51).is_some();
 
     // The normal byte path ignores density. The exception counts 120 L1
     // deletions over 120 L1 and 280 clean L2 records (30%).
@@ -1349,13 +1356,14 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites(#[case] deeper_ov
     // Full-file credit for the child's one deletion would trigger both pickers.
     assert!(child.find_file_gc_candidate_level(100).is_none());
     assert!(!child.check_need_gc_compaction(100, false));
+    assert!(shard.find_file_gc_candidate_level(50).is_none());
     assert_eq!(eligible(), !deeper_overlap);
     if deeper_overlap {
         opts.set_file_gc_compaction_max_overlap_ratio(byte_ratio);
     }
-    set_gc_safe_point(&engine, 100);
+    set_gc_safe_point(&engine, 51);
     let (level, tombs_ratio) = shard
-        .find_file_gc_candidate_level(100)
+        .find_file_gc_candidate_level(51)
         .expect("expected L1 hit");
     assert_eq!(level, 1);
     assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, tombs_ratio));

@@ -10,7 +10,7 @@ use std::{
     iter::Iterator,
     ops::Deref,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
     },
     time::Duration,
@@ -171,9 +171,6 @@ pub struct Shard {
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
 
     // Used for GC major compaction. Stats are collected from WRITE_CF & level 2+ only.
-    pub(crate) lv2plus_max_ts: AtomicU64, // the max_ts of sst files
-    pub(crate) lv2plus_latest_tombs: AtomicU64,
-    pub(crate) lv2plus_entries_write_cf: AtomicU64, // number of entries in WRITE_CF
     pub(crate) lv2plus_data_size: AtomicU64,
     pub(crate) lv2plus_old_data_size: AtomicU64,
     // File GC also scans deep levels for historical data in legacy SSTs.
@@ -438,9 +435,6 @@ impl Shard {
             estimated_columnar_kv_size: Default::default(),
             store_usage_stats: RwLock::new(ShardStoreUsageStats::default()),
             sst_max_ts: Default::default(),
-            lv2plus_max_ts: Default::default(),
-            lv2plus_latest_tombs: Default::default(),
-            lv2plus_entries_write_cf: Default::default(),
             lv2plus_data_size: Default::default(),
             lv2plus_old_data_size: Default::default(),
             lv2plus_has_obsolete_entries: Default::default(),
@@ -1038,12 +1032,8 @@ impl Shard {
         store_u64(&self.estimated_columnar_size, lv_stats.columnar_size);
         store_u64(&self.estimated_columnar_kv_size, lv_stats.columnar_kv_size);
 
-        store_u64(&self.lv2plus_max_ts, lv_stats.lv2plus_max_ts);
-        store_u64(&self.lv2plus_latest_tombs, lv_stats.lv2plus_latest_tombs);
-        store_u64(
-            &self.lv2plus_entries_write_cf,
-            lv_stats.lv2plus_entries_write_cf,
-        );
+        data.lv2plus_gc_stats
+            .get_or_init(|| lv_stats.lv2plus_gc_stats());
         store_u64(&self.lv2plus_data_size, lv_stats.lv2plus_data_size);
         store_u64(&self.lv2plus_old_data_size, lv_stats.lv2plus_old_data_size);
         self.lv2plus_has_obsolete_entries.store(
@@ -2703,18 +2693,13 @@ impl Shard {
         if gc_lock_extra && self.check_need_gc_lock_file(gc_safe_point) {
             return true;
         }
-        let lv2plus_max_ts = self.lv2plus_max_ts.load(Ordering::Relaxed);
-        if lv2plus_max_ts > gc_safe_point {
-            return false;
-        }
-
         let data = self.get_data();
-        if data.has_unconverted_l0s() {
+        let (lv2plus_max_ts, ..) = data.lv2plus_gc_stats();
+        if lv2plus_max_ts > gc_safe_point || data.has_unconverted_l0s() {
             return false;
         }
 
-        let (tombs, write_entries) =
-            self.mature_tombstone_counts(&data, gc_safe_point, lv2plus_max_ts);
+        let (tombs, write_entries) = self.mature_tombstone_counts(&data, gc_safe_point);
         if tombs >= self.opt.compaction_tombs_count && write_entries > 0 {
             let tombs_ratio = tombs as f64 / write_entries as f64;
             if tombs_ratio >= self.opt.compaction_tombs_ratio {
@@ -2772,17 +2757,11 @@ impl Shard {
     /// Combine cached L2+ counts with mature L1 files. Shared L1 files
     /// contribute estimated entries but no deletions attributable to this
     /// shard.
-    fn mature_tombstone_counts(
-        &self,
-        data: &ShardData,
-        gc_safe_point: u64,
-        lv2plus_max_ts: u64,
-    ) -> (u64, u64) {
+    fn mature_tombstone_counts(&self, data: &ShardData, gc_safe_point: u64) -> (u64, u64) {
+        let (lv2plus_max_ts, mut tombs, mut write_entries) = data.lv2plus_gc_stats();
         if lv2plus_max_ts >= gc_safe_point {
             return (0, 0);
         }
-        let mut tombs = self.lv2plus_latest_tombs.load(Ordering::Relaxed);
-        let mut write_entries = self.lv2plus_entries_write_cf.load(Ordering::Relaxed);
         let l1 = data.get_cf(WRITE_CF).get_level(1);
         for tbl in l1.tables.iter().filter(|tbl| tbl.max_ts < gc_safe_point) {
             if self.contains_bound(tbl.data_bound()) {
@@ -2873,11 +2852,6 @@ impl Shard {
         }
         let mut records = u64::from(tbl.entries) + u64::from(tbl.old_entries);
         let mut reclaimable = u64::from(tbl.old_entries);
-        if tbl.latest_tombs > 0
-            && !scf.has_overlap_below_inputs(1, std::slice::from_ref(tbl), overlapping)
-        {
-            reclaimable += u64::from(tbl.latest_tombs);
-        }
         let mut pending_history = Vec::new();
         for lower in overlapping {
             if lower.entries == 0 {
@@ -2896,6 +2870,15 @@ impl Shard {
         let qualifies = |count: u64| count as f64 / records as f64 > threshold;
         if qualifies(reclaimable) {
             return Some(tbl.max_ts);
+        }
+        if tbl.latest_tombs > 0
+            && !scf.has_overlap_below_inputs(1, std::slice::from_ref(tbl), overlapping)
+        {
+            reclaimable += u64::from(tbl.latest_tombs);
+            if qualifies(reclaimable) {
+                // SQL deletes at the safe point are retained by the writer.
+                return tbl.max_ts.checked_add(1);
+            }
         }
         // Overlaps are in key order. Credit their old records as each SST
         // matures, so a newer, unrelated file cannot delay an eligible merge.
@@ -4021,6 +4004,7 @@ impl ShardData {
                 unloaded_tbls,
                 limiter,
                 update_counter,
+                lv2plus_gc_stats: OnceLock::new(),
                 schema_version,
                 restore_version,
                 schema_file,
@@ -4051,6 +4035,8 @@ pub(crate) struct ShardDataCore {
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
     pub limiter: RegionLimiter,
     pub update_counter: u64,
+    // Maximum timestamp, latest deletions and main entries for this WRITE_CF L2+ layout.
+    lv2plus_gc_stats: OnceLock<(u64, u64, u64)>,
     /// `schema_version` is used to indicate the schema version even if the
     /// `schema_file` is None.
     pub(crate) schema_version: i64,
@@ -4369,6 +4355,20 @@ impl ShardDataCore {
                 }
             })
             .sum()
+    }
+
+    pub(crate) fn lv2plus_gc_stats(&self) -> (u64, u64, u64) {
+        // A GC tick can reach a new layout before its stats refresh.
+        *self.lv2plus_gc_stats.get_or_init(|| {
+            let mut stats = LevelStatsLite::default();
+            for level in &self.get_cf(WRITE_CF).levels[1..] {
+                stats.add(
+                    &self.get_level_stats(WRITE_CF, level, &StorageClassSpec::default()),
+                    WRITE_CF,
+                );
+            }
+            stats.lv2plus_gc_stats()
+        })
     }
 
     pub(crate) fn get_l0_stats(&self) -> LevelStatsLite {

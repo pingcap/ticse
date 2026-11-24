@@ -1123,6 +1123,14 @@ impl CachedFileMetrics {
 }
 
 impl LevelStatsLite {
+    pub(crate) fn lv2plus_gc_stats(&self) -> (u64, u64, u64) {
+        (
+            self.lv2plus_max_ts,
+            self.lv2plus_latest_tombs,
+            self.lv2plus_entries_write_cf,
+        )
+    }
+
     pub fn add(&mut self, other: &LevelStatsLite, cf: usize) {
         self.data_size += other.data_size;
         self.blob_size += other.blob_size;

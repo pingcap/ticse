@@ -1081,8 +1081,8 @@ Why:
 - File GC can admit a shard-owned L1 SST above its usual byte limit when
   latest L1 deletions and mature history exceed the configured fraction of
   all input records. L1 deletions count only when the merge can drop them
-  (no deeper overlap). L2 history counts in mature, shard-owned SSTs. This pick skips neighbor expansion so the
-  files merged are exactly those evaluated.
+  (safe point past L1 `max_ts`, no deeper overlap). L2 history counts in mature,
+  shard-owned SSTs. Neighbor expansion is skipped so only the evaluated files are merged.
 
 Why:
 
