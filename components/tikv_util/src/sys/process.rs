@@ -762,6 +762,7 @@ mod tests {
 
     const PYTHON: &str = "python3";
     const FAILFAST_ENV: &str = "TIKV_UTIL_CHILD_SUPERVISOR_FAILFAST_SUBPROCESS";
+    const CHILD_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
     fn test_spawn_spec(process_name: &str, script: &str, dir: &TempDir) -> ProcessSpawnSpec {
         let mut spec = ProcessSpawnSpec::new(
@@ -796,7 +797,7 @@ mod tests {
         let child = spawn_child(&spec).unwrap();
         let pid = Arc::new(AtomicU32::new(child.id()));
         let supervisor = ChildSupervisor::new(spec, child, pid);
-        wait_for_path(&ready_file, Duration::from_secs(1));
+        wait_for_child_ready(&ready_file);
         (dir, supervisor)
     }
 
@@ -853,15 +854,16 @@ mod tests {
         )
     }
 
-    fn wait_for_path(path: &std::path::Path, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if path.exists() {
-                return;
-            }
+    fn wait_for_child_ready(ready_file: &std::path::Path) {
+        let deadline = Instant::now() + CHILD_READY_TIMEOUT;
+        while !ready_file.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "child did not create {} within {CHILD_READY_TIMEOUT:?}",
+                ready_file.display(),
+            );
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("timed out waiting for {}", path.display());
     }
 
     #[test]
@@ -963,12 +965,15 @@ mod tests {
 
     #[test]
     fn test_restart_child_restarts_process_without_false_stop_error() {
-        let (_dir, mut supervisor) =
+        let (dir, mut supervisor) =
             test_supervisor("rep-pd", |ready| graceful_term_script(0, ready));
+        let ready_file = dir.path().join("rep-pd.ready");
+        std::fs::remove_file(&ready_file).unwrap();
         supervisor.restart_child().unwrap();
         assert_eq!(supervisor.state, ChildState::Running);
         assert!(supervisor.child.try_wait().unwrap().is_none());
-        thread::sleep(Duration::from_millis(50));
+        // Wait for the new child to install its SIGTERM handler.
+        wait_for_child_ready(&ready_file);
         supervisor.stop_child(StopReason::Destroy).unwrap();
     }
 
@@ -1094,7 +1099,7 @@ mod tests {
         let mut spec = test_spawn_spec("rep-tidb", &ignore_term_script(&ready_file), &dir);
         spec.config_mut().panic_on_stop_failure = false;
         let handle = spawn_supervisor(spec).unwrap();
-        wait_for_path(&ready_file, Duration::from_secs(1));
+        wait_for_child_ready(&ready_file);
 
         let err = handle.request_stop(StopReason::Destroy).unwrap_err();
         assert_eq!(
@@ -1118,7 +1123,7 @@ mod tests {
         let ready_file = dir.path().join("rep-tidb.ready");
         let spec = test_spawn_spec("rep-tidb", &ignore_term_script(&ready_file), &dir);
         let handle = spawn_supervisor(spec).unwrap();
-        wait_for_path(&ready_file, Duration::from_secs(1));
+        wait_for_child_ready(&ready_file);
 
         let err = handle.request_stop(StopReason::Destroy).unwrap_err();
         assert_eq!(
@@ -1179,7 +1184,7 @@ mod tests {
         let ready_file = dir.path().join("rep-cdc.ready");
         let spec = test_spawn_spec("rep-cdc", &graceful_term_script(0, &ready_file), &dir);
         let handle = spawn_supervisor(spec).unwrap();
-        wait_for_path(&ready_file, Duration::from_secs(1));
+        wait_for_child_ready(&ready_file);
         let pid = handle.pid().unwrap();
         send_signal_to_child_pid(pid, Signal::SIGTERM).unwrap();
 

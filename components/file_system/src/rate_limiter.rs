@@ -218,6 +218,9 @@ macro_rules! do_sleep {
             $duration + offset
         });
     };
+    ($duration:expr,(record_wait $wait:ident)) => {
+        *$wait = $duration;
+    };
 }
 
 /// Actual implementation for requesting IOs from PriorityBasedIoRateLimiter.
@@ -226,7 +229,10 @@ macro_rules! do_sleep {
 /// and sleep until served. Macro is necessary to de-dup codes used both in
 /// async/sync functions.
 macro_rules! request_imp {
-    ($limiter:ident, $priority:ident, $amount:ident, $mode:tt) => {{
+    ($limiter:ident, $priority:ident, $amount:ident, $mode:tt) => {
+        request_imp!($limiter, $priority, $amount, $mode, Instant::now_coarse())
+    };
+    ($limiter:ident, $priority:ident, $amount:ident, $mode:tt, $now:expr) => {{
         debug_assert!($amount > 0);
         let priority_idx = $priority as usize;
         let cached_bytes_per_epoch = $limiter.bytes_per_epoch[priority_idx].load(Ordering::Relaxed);
@@ -244,7 +250,7 @@ macro_rules! request_imp {
             return amount;
         }
         let wait = {
-            let now = Instant::now_coarse();
+            let now = $now;
             let mut locked = $limiter.protected.lock();
             // The request is already partially fulfilled in current epoch when consumption
             // overflow bytes are smaller than requested amount.
@@ -353,6 +359,17 @@ impl PriorityBasedIoRateLimiter {
     #[cfg(test)]
     fn request_with_skewed_clock(&self, priority: IoPriority, amount: usize) -> usize {
         request_imp!(self, priority, amount, skewed_sync)
+    }
+
+    #[cfg(test)]
+    fn request_recording_wait(
+        &self,
+        priority: IoPriority,
+        amount: usize,
+        now: Instant,
+        wait: &mut Duration,
+    ) -> usize {
+        request_imp!(self, priority, amount, (record_wait wait), now)
     }
 
     /// Updates and refills IO budgets for next epoch based on IO priority.
@@ -812,91 +829,68 @@ mod tests {
         verify_rate_limit(&limiter, low_bytes_per_sec, Duration::from_secs(2));
     }
 
+    fn request_at(
+        limiter: &PriorityBasedIoRateLimiter,
+        priority: IoPriority,
+        amount: usize,
+        now: Instant,
+    ) -> (usize, Duration) {
+        let mut wait = Duration::ZERO;
+        let granted = limiter.request_recording_wait(priority, amount, now, &mut wait);
+        (granted, wait)
+    }
+
     #[test]
     fn test_rate_limited_light_flow() {
-        let kbytes_per_sec = 3;
-        let actual_kbytes_per_sec = 2;
-        let limiter = Arc::new(IoRateLimiter::new_for_test());
-        limiter.set_io_rate_limit(kbytes_per_sec * 1000);
-        let stats = limiter.statistics().unwrap();
-        let duration = {
-            let begin = Instant::now();
-            {
-                // each thread request at most 1000 bytes per second
-                let _context = start_background_jobs(
-                    &limiter,
-                    actual_kbytes_per_sec, // job_count
-                    Request(IoType::Compaction, IoOp::Write, 1),
-                    Some(Duration::from_millis(1)),
+        let limiter = PriorityBasedIoRateLimiter::new(true);
+        limiter.set_bytes_per_sec(3000);
+        let mut now = Instant::from_timespec_second_coarse(0);
+        limiter.critical_section(now);
+
+        // All 20 bytes of demand per epoch fit in the 30-byte budget.
+        for _ in 0..3 {
+            for _ in 0..20 {
+                assert_eq!(
+                    request_at(&limiter, IoPriority::High, 1, now),
+                    (1, Duration::ZERO)
                 );
-                std::thread::sleep(Duration::from_secs(2));
             }
-            let end = Instant::now();
-            end.duration_since(begin)
-        };
-        approximate_eq!(
-            stats.fetch(IoType::Compaction, IoOp::Write) as f64,
-            actual_kbytes_per_sec as f64 * duration.as_secs_f64() * 1000.0
-        );
+            now += DEFAULT_REFILL_PERIOD;
+            limiter.refill(&mut limiter.protected.lock(), now);
+        }
     }
 
     #[test]
     fn test_rate_limited_hybrid_flow() {
-        let bytes_per_sec = 100000;
-        let write_work = 50;
-        let compaction_work = 80;
-        let import_work = 50;
-        let limiter = IoRateLimiter::new_for_test();
-        limiter.set_io_rate_limit(bytes_per_sec);
-        limiter.set_io_priority(IoType::Compaction, IoPriority::Medium);
-        limiter.set_io_priority(IoType::Import, IoPriority::Low);
-        let stats = limiter.statistics().unwrap();
-        let limiter = Arc::new(limiter);
-        let begin = Instant::now();
-        {
-            let _write = start_background_jobs(
-                &limiter,
-                1, // job_count
-                Request(
-                    IoType::ForegroundWrite,
-                    IoOp::Write,
-                    write_work * bytes_per_sec / 100 / 1000,
-                ),
-                Some(Duration::from_millis(1)),
-            );
-            let _compaction = start_background_jobs(
-                &limiter,
-                1, // job_count
-                Request(
-                    IoType::Compaction,
-                    IoOp::Write,
-                    compaction_work * bytes_per_sec / 100 / 1000,
-                ),
-                Some(Duration::from_millis(1)),
-            );
-            let _import = start_background_jobs(
-                &limiter,
-                1, // job_count
-                Request(
-                    IoType::Import,
-                    IoOp::Write,
-                    import_work * bytes_per_sec / 100 / 1000,
-                ),
-                Some(Duration::from_millis(1)),
-            );
-            std::thread::sleep(Duration::from_secs(2));
+        let limiter = PriorityBasedIoRateLimiter::new(true);
+        limiter.set_bytes_per_sec(100_000);
+        let mut now = Instant::from_timespec_second_coarse(0);
+        let request = |priority, amount, now| request_at(&limiter, priority, amount, now);
+        limiter.critical_section(now);
+
+        // Without usage history, each priority starts with the full budget.
+        for (priority, amount) in [
+            (IoPriority::High, 500),
+            (IoPriority::Medium, 800),
+            (IoPriority::Low, 500),
+        ] {
+            assert_eq!(request(priority, amount, now), (amount, Duration::ZERO));
         }
-        let end = Instant::now();
-        let duration = end.duration_since(begin);
-        let write_bytes = stats.fetch(IoType::ForegroundWrite, IoOp::Write);
-        approximate_eq!(
-            write_bytes as f64,
-            (write_work * bytes_per_sec / 100) as f64 * duration.as_secs_f64()
-        );
-        let compaction_bytes = stats.fetch(IoType::Compaction, IoOp::Write);
-        let import_bytes = stats.fetch(IoType::Import, IoOp::Write);
-        let total_bytes = write_bytes + import_bytes + compaction_bytes;
-        approximate_eq!((compaction_bytes + write_bytes) as f64, total_bytes as f64);
+        now += DEFAULT_REFILL_PERIOD;
+        limiter.refill(&mut limiter.protected.lock(), now);
+
+        // High and medium can maintain their previous usage, but any extra
+        // medium demand waits and low only gets the minimum budget.
+        // Stay outside the recent-refill race window when checking waits.
+        let offset = Duration::from_millis(2);
+        now += offset;
+        let wait = DEFAULT_REFILL_PERIOD - offset;
+        for priority in [IoPriority::High, IoPriority::Medium] {
+            assert_eq!(request(priority, 500, now), (500, Duration::ZERO));
+        }
+        assert_eq!(request(IoPriority::Medium, 300, now), (300, wait));
+        assert_eq!(request(IoPriority::Low, 50, now), (1, Duration::ZERO));
+        assert_eq!(request(IoPriority::Low, 50, now), (1, wait));
     }
 
     #[bench]

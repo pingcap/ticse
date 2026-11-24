@@ -2182,8 +2182,11 @@ pub mod tests {
             assert_eq!(&data[..], b"x");
             (pinned.unwrap(), data, guard)
         });
-        assert!(budget.used() > 0);
         drop(pinned);
+        // Isolate the pinned backing: admitting it again into a full FIFO can
+        // evict an unrelated segment and change the shared usage mid-check.
+        runtime.block_on(mgr.reclaim_memory(budget.used())).unwrap();
+        assert_eq!(budget.used(), hot.size());
         // The mmap slice alone keeps the evicted backing discoverable.
         let consumed = mgr.remote_read_total_bytes_consumed();
         // Pressure gates retention; recovery restores mmap cache validity
@@ -2202,6 +2205,7 @@ pub mod tests {
                 .into_inner()
                 .mmap2()
                 .unwrap();
+            assert_eq!(runtime.block_on(mgr.fifo.flush_tasks()).unwrap(), 0);
             assert_eq!(mgr.remote_read_total_bytes_consumed(), consumed);
             assert_eq!(reused.as_ptr(), mmap.as_ptr());
             assert_eq!(budget.used(), used);
@@ -2649,13 +2653,14 @@ pub mod tests {
                     None,
                     true,
                 ));
-                assert!(futures::poll!(read.as_mut()).is_pending());
-                assert_eq!(
-                    tokio::time::timeout(Duration::from_secs(5), reads.recv())
-                        .await
-                        .unwrap(),
-                    Some(1)
-                );
+                // Admission can yield before spawning the DFS task, so keep
+                // polling the read until the download signals that it started.
+                tokio::select! {
+                    started = tokio::time::timeout(Duration::from_secs(5), reads.recv()) => {
+                        assert_eq!(started.expect("remote download did not start"), Some(1));
+                    }
+                    result = read.as_mut() => panic!("gated remote read finished early: {:?}", result),
+                }
 
                 let (resume, pause) = pause_dfs_runtime(&fs).await;
                 if timeout {

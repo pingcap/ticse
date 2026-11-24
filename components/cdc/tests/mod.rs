@@ -970,6 +970,35 @@ impl TestSuite {
         req
     }
 
+    /// Waits for the initial leader to serve a transactional snapshot.
+    pub fn must_wait_region_readable(&mut self, region_id: u64, key: &[u8]) {
+        let deadline = Instant::now() + REGION_STABILIZATION_TIMEOUT;
+        let mut req = GetRequest::default();
+        req.set_key(key.to_vec());
+        req.set_version(block_on(self.pd_client.get_tso()).unwrap().into_inner());
+        loop {
+            req.set_context(self.get_context(region_id));
+            let resp = self
+                .get_tikv_client(region_id)
+                .kv_get_opt(&req, CallOption::default().timeout(EVENT_RECEIVE_TIMEOUT))
+                .unwrap();
+            if !resp.has_region_error() {
+                assert!(!resp.has_error(), "{:?}", resp.get_error());
+                return;
+            }
+            // After the bootstrap split, PD can report a leader before its
+            // current-term log is applied and it can serve read-index requests.
+            let err = resp.get_region_error();
+            assert!(
+                err.has_stale_command() && Instant::now() < deadline,
+                "region {} is not ready for transactional reads: {:?}",
+                region_id,
+                err
+            );
+            sleep_ms(20);
+        }
+    }
+
     pub fn must_kv_prewrite(
         &mut self,
         region_id: u64,

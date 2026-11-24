@@ -63,8 +63,12 @@ struct Delay {
 impl Delay {
     /// Create a new `Delay` instance that elapses at `deadline`.
     fn new(deadline: Instant) -> Self {
+        Self::with_timer(deadline, &GLOBAL_TIMER_HANDLE)
+    }
+
+    fn with_timer(deadline: Instant, handle: &tokio_timer::timer::Handle) -> Self {
         let inner = DelayInner {
-            timer: GLOBAL_TIMER_HANDLE.delay(deadline).compat(),
+            timer: handle.delay(deadline).compat(),
             cancelled: false,
         };
         Self {
@@ -703,7 +707,7 @@ impl FutureRunnable<Task> for WaiterManager {
 pub mod tests {
     use std::{sync::mpsc, time::Duration};
 
-    use futures::{executor::block_on, future::FutureExt};
+    use futures::executor::block_on;
     use kvproto::kvrpcpb::LockInfo;
     use rand::prelude::*;
     use tikv_util::{
@@ -745,50 +749,73 @@ pub mod tests {
 
     #[test]
     fn test_delay() {
-        let delay = Delay::new(Instant::now() + Duration::from_millis(100));
-        assert_elapsed(
-            || {
-                block_on(delay.map(|not_cancelled| assert!(not_cancelled)));
-            },
-            50,
-            200,
-        );
+        use std::sync::{Mutex, atomic::AtomicBool};
+
+        use futures::task::{ArcWake, waker_ref};
+        use tokio_timer::clock::{self, Clock, Now};
+
+        struct TestClock(Arc<Mutex<Instant>>);
+
+        impl Now for TestClock {
+            fn now(&self) -> Instant {
+                *self.0.lock().unwrap()
+            }
+        }
+
+        #[derive(Default)]
+        struct WakeFlag(AtomicBool);
+
+        impl ArcWake for WakeFlag {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let start = Instant::now();
+        let now = Arc::new(Mutex::new(start));
+        let clock = Clock::new_with_now(TestClock(now.clone()));
+        // Timer::default captures the current clock. Drive this private timer
+        // explicitly so scheduler pauses can't affect the deadline assertions.
+        let mut timer = {
+            let _guard = clock::set_default(&clock);
+            tokio_timer::Timer::default()
+        };
+        let handle = timer.handle();
+        let at = |ms| start + Duration::from_millis(ms);
+        let new_delay = |ms| Delay::with_timer(at(ms), &handle);
+        let wake_flag = Arc::new(WakeFlag::default());
+        let waker = waker_ref(&wake_flag);
+        let mut poll_at = |delay: &mut Delay, ms| {
+            *now.lock().unwrap() = at(ms);
+            wake_flag.0.store(false, Ordering::Relaxed);
+            timer.turn(Some(Duration::ZERO)).unwrap();
+            let woken = wake_flag.0.load(Ordering::Relaxed);
+            (
+                Pin::new(delay).poll(&mut Context::from_waker(&waker)),
+                woken,
+            )
+        };
+
+        let mut delay = new_delay(100);
+        assert_eq!(poll_at(&mut delay, 99), (Poll::Pending, false));
+        assert_eq!(poll_at(&mut delay, 100), (Poll::Ready(true), true));
 
         // Should reset timeout successfully with cloned delay.
-        let delay = Delay::new(Instant::now() + Duration::from_millis(100));
-        let delay_clone = delay.clone();
-        delay_clone.reset(Instant::now() + Duration::from_millis(50));
-        assert_elapsed(
-            || {
-                block_on(delay.map(|not_cancelled| assert!(not_cancelled)));
-            },
-            20,
-            100,
-        );
+        let mut delay = new_delay(200);
+        delay.clone().reset(at(150));
+        assert_eq!(poll_at(&mut delay, 149), (Poll::Pending, false));
+        assert_eq!(poll_at(&mut delay, 150), (Poll::Ready(true), true));
 
         // New deadline can't exceed the initial deadline.
-        let delay = Delay::new(Instant::now() + Duration::from_millis(100));
-        let delay_clone = delay.clone();
-        delay_clone.reset(Instant::now() + Duration::from_millis(300));
-        assert_elapsed(
-            || {
-                block_on(delay.map(|not_cancelled| assert!(not_cancelled)));
-            },
-            50,
-            200,
-        );
+        let mut delay = new_delay(250);
+        delay.clone().reset(at(450));
+        assert_eq!(poll_at(&mut delay, 249), (Poll::Pending, false));
+        assert_eq!(poll_at(&mut delay, 250), (Poll::Ready(true), true));
 
         // Cancel timer.
-        let delay = Delay::new(Instant::now() + Duration::from_millis(100));
-        let delay_clone = delay.clone();
-        delay_clone.cancel();
-        assert_elapsed(
-            || {
-                block_on(delay.map(|not_cancelled| assert!(!not_cancelled)));
-            },
-            0,
-            200,
-        );
+        let mut delay = new_delay(350);
+        delay.clone().cancel();
+        assert_eq!(poll_at(&mut delay, 250).0, Poll::Ready(false));
     }
 
     // Make clippy happy.

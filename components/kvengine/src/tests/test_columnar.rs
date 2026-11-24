@@ -18,7 +18,6 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex, atomic::Ordering},
     thread,
-    time::Duration,
 };
 
 use bytes::{Buf, Bytes};
@@ -976,8 +975,13 @@ fn test_columnar_major_compaction_multiple_tables() {
     };
 
     ::test_util::init_log_for_test();
-    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    engine.opts.set_build_columnar(true);
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.set_build_columnar(true);
+            // Keep multiple output files without loading hundreds of tiny files
+            // before the compaction result can be applied.
+            opts.columnar_build_options.max_columnar_table_size = 16 * 1024;
+        });
     let keyspace_id = KEYSPACE_ID;
     let table_ids = vec![1, 2, 3, 4, 5];
     let mut schemas = vec![];
@@ -1218,6 +1222,7 @@ fn test_columnar_major_compaction_multiple_tables() {
     // Test manual columnar major compaction.
     let data = shard.get_data();
     shard.set_data(ShardDataBuilder::new(data).build());
+    let old_file_ids = HashSet::from_iter(shard.get_all_col_files().iter().cloned());
     *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::ColumnarMajor {
         table_ids_to_add: vec![1, 2, 4, 5],
         table_ids_to_clear: vec![],
@@ -1226,7 +1231,6 @@ fn test_columnar_major_compaction_multiple_tables() {
     });
     engine.trigger_compact(id_ver);
     info!("trigger manual columnar major compaction {}", shard.tag());
-    let old_file_ids = HashSet::from_iter(shard.get_all_col_files().iter().cloned());
     let ok = wait_columnar_compaction_idle(&engine, &shard);
     assert!(ok, "manual columnar major compaction failed");
     let new_file_ids = HashSet::from_iter(shard.get_all_col_files().iter().cloned());
@@ -1607,12 +1611,13 @@ fn test_columnar_trim_over_bound() {
         "trigger columnar trim over bound compaction {}",
         shard.tag()
     );
+    // The split already leaves two L0 files. Wait for apply to clear the
+    // request after installing the trimmed files instead of counting L0 files.
     let ok = try_wait(
-        || shard.get_data().get_col_table_counts(0) == 2,
+        || !shard.pending_ops.read().unwrap().trim_over_bound,
         COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok, "columnar trim over bound compaction failed");
-    std::thread::sleep(Duration::from_secs(2));
     let snap = shard.new_snap_access();
     let mut mvcc_reader = snap
         .new_columnar_mvcc_reader_without_pack_clean_read(

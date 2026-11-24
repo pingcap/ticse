@@ -3959,9 +3959,22 @@ mod tests {
             ctx.spawn(async move {
                 futures::pin_mut!(stream);
                 futures::pin_mut!(sink);
-                while let Some(request) = stream.next().await {
-                    request.expect("failed to receive forwarded BatchCommands request");
-                }
+                assert!(
+                    stream
+                        .try_next()
+                        .await
+                        .expect("failed to receive forwarded BatchCommands request")
+                        .is_some()
+                );
+                // Dropping a grpcio request stream before EOF cancels the RPC.
+                // Wait for the forwarded client half-close before replying.
+                assert!(
+                    stream
+                        .try_next()
+                        .await
+                        .expect("failed to receive forwarded BatchCommands EOF")
+                        .is_none()
+                );
                 sink.close()
                     .await
                     .expect("failed to close BatchCommands response stream");
@@ -4041,7 +4054,7 @@ mod tests {
             .batch_commands_opt(
                 grpcio::CallOption::default()
                     .headers(metadata.build())
-                    .timeout(Duration::from_secs(5)),
+                    .timeout(Duration::from_secs(15)),
             )
             .unwrap();
         block_on(sender.send((BatchCommandsRequest::default(), WriteFlags::default()))).unwrap();
@@ -4055,7 +4068,9 @@ mod tests {
         );
 
         assert!(
-            block_on(receiver.next()).is_none(),
+            block_on(receiver.try_next())
+                .expect("failed to receive forwarded BatchCommands response")
+                .is_none(),
             "expected clean response EOF"
         );
         proxy_server.shutdown();
