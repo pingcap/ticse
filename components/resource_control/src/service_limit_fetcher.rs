@@ -733,6 +733,15 @@ impl ServiceLimitFetcher {
         }
         match self.last_quota_us.get(&keyspace_id) {
             Some(old_quota) => {
+                // A disable may have restored a static quota or removed the bucket.
+                // Only apply the threshold while the cached PD quota is still installed.
+                if self
+                    .cpu_throttle_manager
+                    .keyspace_base_refill_rate(keyspace_id)
+                    != Some(*old_quota)
+                {
+                    return true;
+                }
                 let old = *old_quota as f64;
                 let base = old.max(1.0);
                 ((new_quota_us as f64 - old).abs() / base) > self.update_threshold
@@ -842,6 +851,20 @@ mod tests {
         // produces a 1,000,000us capacity, not a second 10x scale-up.
         assert_eq!(fetcher.last_quota_us.get(&7).map(|v| *v), Some(100_000));
         assert_eq!(manager.keyspace_available(7), Some(1_000_000));
+    }
+
+    #[test]
+    fn test_reenabled_service_limits_reinstall_unchanged_pd_quota() {
+        let (manager, fetcher) = build_fetcher();
+        let apply = || fetcher.apply_quotas([(991007, 100.0)].into(), fetcher.config_generation());
+        apply();
+        let original = manager.keyspace_available(991007).unwrap();
+
+        manager.update_pd_service_limit_enabled(false);
+        assert_eq!(manager.keyspace_available(991007), None);
+        manager.update_pd_service_limit_enabled(true);
+        apply();
+        assert_eq!(manager.keyspace_available(991007), Some(original));
     }
 
     #[test]

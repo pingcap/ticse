@@ -80,6 +80,7 @@ impl ReadSubscriberData {
     }
 
     pub fn update_config(&mut self, new_config: &Config) {
+        self.read_limiter.update_enabled(new_config.enabled);
         if self.config.dry_run != new_config.dry_run {
             if let (true, Some(manager)) = (
                 self.config.dry_run && !new_config.dry_run,
@@ -589,6 +590,55 @@ mod tests {
         monitor.set_ratio(0.42);
         std::thread::sleep(Duration::from_millis(1));
         assert!(monitor.ratio().is_none());
+    }
+
+    #[test]
+    fn test_disabling_pd_service_limits_restores_cold_start_quotas() {
+        const OVERRIDDEN: u32 = 991003;
+        const REMOVED: u32 = 991004;
+        const STATIC_ONLY: u32 = 991005;
+        const PD_ONLY: u32 = 991006;
+        let mut config = Config::default();
+        config.enabled = true;
+        config.cpu_throttle.enabled = true;
+        config.cpu_throttle.keyspace_cpu_quotas = format!("{OVERRIDDEN}:100,{REMOVED}:200");
+        let build_manager = |config: &Config| {
+            let cpu = config.to_cpu_throttle_config();
+            let quotas = cpu.keyspace_cpu_us();
+            Arc::new(CpuThrottleManager::new(cpu, 100_000, quotas))
+        };
+        let manager = build_manager(&config);
+        let mut subscriber = ReadSubscriber::new(ReadLimiter::new(config.clone()), config.clone());
+        subscriber.set_cpu_throttle_manager(manager.clone());
+
+        // Use the latest static config as the fallback for both an overridden quota
+        // and a quota that PD removed entirely.
+        config.cpu_throttle.keyspace_cpu_quotas =
+            format!("{OVERRIDDEN}:400,{REMOVED}:500,{STATIC_ONLY}:600");
+        subscriber.update_config(&config);
+        assert!(manager.update_keyspace_quota_for_pd_service_limit(OVERRIDDEN, 42));
+        assert!(manager.remove_keyspace_for_pd_service_limit(REMOVED));
+        assert!(manager.update_keyspace_quota_for_pd_service_limit(PD_ONLY, 42));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(matches!(
+            manager.try_allocate(PD_ONLY, 1_000, deadline),
+            Err(crate::ThrottleError::KeyspaceCpuExhaustedNoBurst { .. })
+        ));
+
+        config.cpu_throttle.enable_pd_service_limit = false;
+        subscriber.update_config(&config);
+        let fresh = build_manager(&config);
+        assert!(!manager.update_keyspace_quota_for_pd_service_limit(PD_ONLY, 42));
+        assert!(!manager.remove_keyspace_for_pd_service_limit(OVERRIDDEN));
+        for keyspace_id in [OVERRIDDEN, REMOVED, STATIC_ONLY, PD_ONLY] {
+            assert_eq!(
+                manager.keyspace_available(keyspace_id),
+                fresh.keyspace_available(keyspace_id)
+            );
+            let online = manager.try_allocate(keyspace_id, 1_000, deadline).unwrap();
+            let cold = fresh.try_allocate(keyspace_id, 1_000, deadline).unwrap();
+            assert_eq!(online.skip_throttle, cold.skip_throttle);
+        }
     }
 
     #[test]
