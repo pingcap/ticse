@@ -34,6 +34,10 @@ use crate::{
     store::{Config, initial_region, prepare_bootstrap_cluster, *},
 };
 
+// Hold this guard through the last writer, including background PD tasks, when
+// testing the process-wide NULL gauge or the fixed SYSTEM label.
+pub(super) static GC_SAFE_POINT_METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 // Creates new engines (`kvengine` and `rf_engine`) for use in tests.
 pub(crate) fn new_test_engines() -> (Engines, TempDir) {
     let region = initial_region(1, 1, 1);

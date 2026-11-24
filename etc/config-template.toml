@@ -535,6 +535,28 @@
 # enable-crossbeam-memtable = false
 
 [raftstore]
+<<<<<<< HEAD
+=======
+## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
+## Requires restart and a PD version supporting WatchGCStates. When enabled,
+## failures retry Watch without falling back to full polling or legacy GC.
+## Disable this option and restart CSE before downgrading PD to a version without Watch support.
+# enable-watch-gc-states = false
+
+## Skip storage-size metrics for whole-keyspace ranges smaller than this size.
+## GC safe point metrics share this size threshold when the count policy below activates.
+# skip-storage-size-metrics-threshold = "50MB"
+
+## Apply skip-storage-size-metrics-threshold to GC safe point metrics only when
+## the known GC keyspace count exceeds this value. Count SYSTEM, DEFAULT, and
+## zero-valued scopes; exclude NULL only when present. At or below this count,
+## report every available nonzero keyspace safe point without local size samples.
+## SYSTEM is always exempt from size filtering. This switches reporting modes,
+## not the maximum number of exported series: all size-qualified candidates are
+## reported. Requires restart.
+# gc-safe-point-metrics-keyspace-count-threshold = 256
+
+>>>>>>> be8f689c3d (fix(rfstore): adapt GC safepoint metrics to keyspace count (#6985))
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase
 ## election.
