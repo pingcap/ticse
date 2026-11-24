@@ -212,54 +212,95 @@ pub struct SnapAccess {
     pub core: Arc<SnapAccessCore>,
 }
 
-/// Collects the WRITE_CF memtable rows sent with a remote request: keys in
-/// ascending order, and the versions of one key from oldest to newest.
-#[derive(Default)]
-struct MemDataRows {
-    rows: Vec<table::Row>,
-    /// Versions of `last_key` in iteration order, newest first.
-    mvcc_rows: Vec<table::Row>,
+/// Writes the WRITE_CF memtable rows sent with a remote request straight into
+/// the memtable data, in the bincode encoding of `Vec<table::Row>` that the
+/// worker decodes. After a `u64` byte length, that is a `u64` row count and,
+/// per row, the key with its `u64` length, the start and commit timestamps,
+/// and the value with its `u64` length. Keys are in ascending order, and the
+/// versions of one key from oldest to newest.
+struct MemDataRowWriter<'a> {
+    mem_data: &'a mut Vec<u8>,
+    /// Offset of the byte length and row count that `finish` fills in.
+    header: usize,
+    rows: u64,
+    /// Whether every version of a key is exported. The iterator yields
+    /// versions newest first, so they are buffered until the key changes.
+    all_versions: bool,
     last_key: Vec<u8>,
+    /// Versions of `last_key` in iteration order, newest first.
+    versions: Vec<(UserMeta, Vec<u8>)>,
 }
 
-impl MemDataRows {
+impl<'a> MemDataRowWriter<'a> {
+    fn new(mem_data: &'a mut Vec<u8>, all_versions: bool) -> Self {
+        let header = mem_data.len();
+        mem_data.put_u64_le(0); // byte length
+        mem_data.put_u64_le(0); // row count
+        Self {
+            mem_data,
+            header,
+            rows: 0,
+            all_versions,
+            last_key: Vec::new(),
+            versions: Vec::new(),
+        }
+    }
+
     /// Adds the current entry of `iter` if it is valid and before `range_end`.
     /// Returns whether the entry was added.
     fn push_in_range(&mut self, iter: &mut Iterator, range_end: &Bytes) -> bool {
-        if !iter.valid() {
+        if !iter.valid() || iter.key() >= range_end.chunk() {
             return false;
         }
-        let key = iter.key().to_vec();
-        if key.as_slice() >= range_end.chunk() {
-            return false;
+        let user_meta = UserMeta::from_slice(iter.user_meta());
+        if !self.all_versions {
+            // Only one version of each key is visible, so write it as is.
+            put_mem_data_bytes(self.mem_data, iter.key());
+            put_mem_data_user_meta(self.mem_data, user_meta);
+            put_mem_data_bytes(self.mem_data, iter.val());
+            self.rows += 1;
+            return true;
         }
-        if key != self.last_key {
+        if iter.key() != self.last_key.as_slice() {
             self.flush_versions();
+            self.last_key.clear();
+            self.last_key.extend_from_slice(iter.key());
         }
-        self.mvcc_rows.push(table::Row {
-            key: key.clone(),
-            user_meta: UserMeta::from_slice(iter.user_meta()),
-            value: iter.val().to_vec(),
-        });
-        self.last_key = key;
+        self.versions.push((user_meta, iter.val().to_vec()));
         true
     }
 
-    /// Moves the buffered versions of the last key to `rows`, oldest first.
+    /// Writes the buffered versions of the last key, oldest first.
     fn flush_versions(&mut self) {
-        self.rows.extend(self.mvcc_rows.drain(..).rev());
+        for (user_meta, value) in self.versions.drain(..).rev() {
+            put_mem_data_bytes(self.mem_data, &self.last_key);
+            put_mem_data_user_meta(self.mem_data, user_meta);
+            put_mem_data_bytes(self.mem_data, &value);
+            self.rows += 1;
+        }
     }
 
-    /// Serializes the collected rows to `mem_data`.
-    fn finish(mut self, mem_data: &mut Vec<u8>) {
+    /// Fills in the byte length and the row count.
+    fn finish(mut self) {
         self.flush_versions();
-        let mem_size = bincode::serialized_size(&self.rows)
-            .map_err(|e| Error::Other(e))
-            .unwrap();
-        mem_data.reserve(U64_SIZE /* mem_size */ + mem_size as usize);
-        mem_data.put_u64_le(mem_size);
-        bincode::serialize_into(mem_data, &self.rows).unwrap();
+        let header = self.header;
+        let len = (self.mem_data.len() - header - U64_SIZE) as u64;
+        self.mem_data[header..header + U64_SIZE].copy_from_slice(&len.to_le_bytes());
+        self.mem_data[header + U64_SIZE..header + 2 * U64_SIZE]
+            .copy_from_slice(&self.rows.to_le_bytes());
     }
+}
+
+/// Writes `bytes` with its `u64` length, as bincode encodes a `Vec<u8>`.
+fn put_mem_data_bytes(mem_data: &mut Vec<u8>, bytes: &[u8]) {
+    mem_data.put_u64_le(bytes.len() as u64);
+    mem_data.extend_from_slice(bytes);
+}
+
+/// Writes `user_meta` as bincode encodes it.
+fn put_mem_data_user_meta(mem_data: &mut Vec<u8>, user_meta: UserMeta) {
+    mem_data.put_u64_le(user_meta.start_ts);
+    mem_data.put_u64_le(user_meta.commit_ts);
 }
 
 impl SnapAccess {
@@ -1879,14 +1920,14 @@ impl SnapAccessCore {
         mem_data: &mut Vec<u8>,
     ) -> bool {
         let mut mem_iterator = self.new_mem_data_iterator(start_ts, skls);
-        let mut rows = MemDataRows::default();
+        let mut rows = MemDataRowWriter::new(mem_data, mem_iterator.all_versions);
         for (range_start, range_end) in ranges {
             mem_iterator.set_range(range_start.clone(), range_end.clone());
             while rows.push_in_range(&mut mem_iterator, range_end) {
                 mem_iterator.next();
             }
         }
-        rows.finish(mem_data);
+        rows.finish();
         mem_iterator.met_newer_ts()
     }
 
@@ -1900,7 +1941,7 @@ impl SnapAccessCore {
         mem_data: &mut Vec<u8>,
     ) -> bool {
         let mut mem_iterator = self.new_mem_data_iterator(start_ts, skls);
-        let mut rows = MemDataRows::default();
+        let mut rows = MemDataRowWriter::new(mem_data, mem_iterator.all_versions);
         let mut seeks = 0;
         let mut checkpointed_entries = 0;
         for (range_start, range_end) in ranges {
@@ -1922,7 +1963,7 @@ impl SnapAccessCore {
                 mem_iterator.next();
             }
         }
-        rows.finish(mem_data);
+        rows.finish();
         mem_iterator.met_newer_ts()
     }
 
@@ -7475,6 +7516,86 @@ mod tests {
         assert!(!met_newer_ts);
     }
 
+    /// Encodes the memtable rows of `ranges` the way they were encoded before
+    /// they were written directly: collect `table::Row`s, then serialize them
+    /// with bincode.
+    fn encode_mem_rows_with_bincode(
+        snap: &SnapAccess,
+        ranges: &[(Bytes, Bytes)],
+        start_ts: u64,
+    ) -> Vec<u8> {
+        let (_, skls, _) = snap.start_mem_data(ranges);
+        let mut iter = snap.new_mem_data_iterator(start_ts, skls);
+        let mut rows = vec![];
+        let mut versions = vec![];
+        let mut last_key = vec![];
+        for (range_start, range_end) in ranges {
+            iter.set_range(range_start.clone(), range_end.clone());
+            while iter.valid() {
+                let key = iter.key().to_vec();
+                if key.as_slice() >= range_end.chunk() {
+                    break;
+                }
+                if key != last_key {
+                    rows.extend(versions.drain(..).rev());
+                }
+                versions.push(table::Row {
+                    key: key.clone(),
+                    user_meta: UserMeta::from_slice(iter.user_meta()),
+                    value: iter.val().to_vec(),
+                });
+                iter.next();
+                last_key = key;
+            }
+        }
+        rows.extend(versions.drain(..).rev());
+        bincode::serialize(&rows).unwrap()
+    }
+
+    #[test]
+    fn test_build_mem_data_writes_rows_as_bincode_encodes_them() {
+        use tikv_util::codec::number::{U32_SIZE, U64_SIZE};
+
+        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        // Two memtables with overlapping keys, and extra versions per key in
+        // the first one.
+        let (mem_tbls, _) = make_mem_tables(
+            vec![
+                MemTableOp::WriteBatch((0..60).collect(), true, 2),
+                MemTableOp::WriteBatch((30..90).collect(), false, 0),
+            ],
+            &kb,
+            dfs,
+            None,
+        );
+        let snap = new_mem_table_snap(mem_tbls);
+        let ranges = [(0, 40), (50, 100)].map(|(start, end)| {
+            (
+                Bytes::from(kb.i_to_outer_key(start)),
+                Bytes::from(kb.i_to_outer_key(end)),
+            )
+        });
+
+        // The worker decodes the rows with bincode, so the directly written
+        // rows must be exactly its encoding. Cover reads before the second
+        // batch, after all writes, and of every version.
+        for start_ts in [150, 250, u64::MAX] {
+            let expected = encode_mem_rows_with_bincode(&snap, &ranges, start_ts);
+            assert!(expected.len() > U64_SIZE, "start_ts {}: no rows", start_ts);
+            let (mem_data, _) = snap.build_mem_data(&ranges, start_ts);
+            // The format version is followed by the byte length of the rows.
+            let mut buf = &mem_data[U32_SIZE..];
+            let rows_len = buf.get_u64_le() as usize;
+            assert_eq!(
+                &buf[..rows_len],
+                expected.as_slice(),
+                "start_ts {}",
+                start_ts
+            );
+        }
+    }
+
     #[test]
     fn test_build_mem_data_async_matches_sync() {
         let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
@@ -7504,7 +7625,8 @@ mod tests {
             assert_eq!(
                 block_on(snap.build_mem_data_async(&ranges, start_ts)),
                 snap.build_mem_data(&ranges, start_ts),
-                "start_ts {start_ts}"
+                "start_ts {}",
+                start_ts
             );
         }
     }
