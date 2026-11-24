@@ -989,7 +989,7 @@ impl EngineCore {
         self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.keyspace_id);
-        let clear_keyspace = done.covers_keyspace_shard(&shard.range);
+        let clear_keyspace = tc.clear_keyspace && done.covers_keyspace_shard(&shard.range);
         if clear_keyspace {
             builder.clear_files(&mut del_files);
         }

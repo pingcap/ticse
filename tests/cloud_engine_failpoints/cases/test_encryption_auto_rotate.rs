@@ -285,11 +285,34 @@ fn test_destroy_range_recovers_past_old_encrypted_switch_memtable() {
     let peer_id = ctx.get_peer().get_id();
     let raft = cluster.get_rfengine(node);
 
+    // Replay the same range cleanup command a legacy leader would have written.
+    let mut legacy_destroy = kvengine::new_change_set(region, ctx.get_region_epoch().get_version());
+    legacy_destroy.mut_destroy_range();
+    legacy_destroy.set_property_key(kvengine::DEL_PREFIXES_KEY.to_string());
+    legacy_destroy.set_property_value(
+        kvengine::DeletePrefixes::new_with_keyspace_id(keyspace_id)
+            .merge_prefix(&start)
+            .marshal(),
+    );
+    let mut builder = CustomBuilder::new();
+    builder.set_change_set(&legacy_destroy);
+    let mut req = RaftCmdRequest::default();
+    req.mut_header().set_region_id(region);
+    req.mut_header()
+        .set_region_epoch(ctx.get_region_epoch().clone());
+    req.mut_header().set_peer(ctx.get_peer().clone());
+    req.set_custom_request(builder.build());
+    let response = cluster.send_raft_command(req).unwrap();
+    assert!(!response.get_header().has_error(), "{:?}", response);
+    assert!(shard.is_encrypted());
+    let legacy_index = shard.get_meta_sequence();
+
     // Re-encode an empty switch as an old binary's encrypted control entry.
     cluster.flush_memtable(region).unwrap();
     let switch_index = shard.get_write_sequence();
     let meta = load_raft_engine_meta(&raft, peer_id).unwrap();
-    assert!(meta.get_snapshot().data_sequence < switch_index);
+    assert!(meta.get_snapshot().data_sequence < legacy_index);
+    assert!(legacy_index < switch_index);
     let mut entries = vec![];
     raft.fetch_raft_entries_to(
         peer_id,
@@ -316,6 +339,18 @@ fn test_destroy_range_recovers_past_old_encrypted_switch_memtable() {
         wb.append_raft_log(peer_id, region, keyspace_id, &entry);
     }
     raft.write(wb).unwrap();
+
+    // Restart across the legacy destroy and the ciphertext that follows it.
+    drop(shard);
+    drop(engine);
+    drop(raft);
+    cluster.stop_node(node);
+    cluster.start_node(node, configure.clone());
+    let engine = cluster.get_kvengine(node);
+    let shard = engine.get_shard(region).unwrap();
+    assert!(try_wait(|| shard.get_write_sequence() >= switch_index, 3));
+    assert!(shard.is_encrypted());
+    let raft = cluster.get_rfengine(node);
 
     // Retire the empty keyspace without waiting for Raft log GC.
     destroy_keyspace_range(&client, cluster.get_store_id(node), &start, &end);

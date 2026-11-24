@@ -2168,6 +2168,8 @@ impl Engine {
         cs.set_shard_ver(shard.ver);
         cs.set_property_key(DEL_PREFIXES_KEY.to_string());
         cs.set_property_value(del_prefixes.marshal());
+        cs.mut_destroy_range()
+            .set_clear_keyspace(del_prefixes.covers_keyspace_shard(&shard.range));
         Ok(Some(cs))
     }
 
@@ -9832,6 +9834,7 @@ mod tests {
             let mut cs = futures::executor::block_on(engine.destroy_range(&shard))
                 .unwrap()
                 .unwrap();
+            assert_eq!(cs.get_destroy_range().clear_keyspace, cleanup_keyspace);
             cs.set_sequence(shard.get_meta_sequence() + 1);
             let pending = if cleanup_keyspace {
                 &partial_prefix

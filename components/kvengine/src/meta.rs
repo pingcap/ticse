@@ -1152,7 +1152,7 @@ impl ShardMeta {
     /// persist a full metadata checkpoint; historical metadata diff replay must
     /// not invoke this cleanup.
     pub fn clear_destroyed_keyspace(&mut self, cs: &pb::ChangeSet, term: u64) -> bool {
-        if !cs.has_destroy_range() {
+        if !cs.get_destroy_range().clear_keyspace {
             return false;
         }
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
@@ -2782,10 +2782,15 @@ mod tests {
         cs.set_property_value(prefixes.marshal());
 
         meta.apply_change_set(&cs);
+        assert!(!meta.clear_destroyed_keyspace(&cs, 9));
         assert_eq!(
             meta.get_property(ENCRYPTION_KEY).unwrap().as_ref(),
             b"old-key"
         );
+        assert_eq!(meta.data_sequence, 7);
+        cs.mut_destroy_range().set_clear_keyspace(true);
+        meta.apply_change_set(&cs);
+        assert!(meta.get_property(ENCRYPTION_KEY).is_some());
         assert_eq!(meta.data_sequence, 7);
         assert!(meta.clear_destroyed_keyspace(&cs, 9));
         assert!(meta.get_property(ENCRYPTION_KEY).is_none());

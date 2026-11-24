@@ -719,7 +719,7 @@ Why this matters:
 - Applying snapshots out of order can corrupt shard layout.
 - Permanent whole-keyspace cleanup checkpoints the empty shard at its Raft
   index and term, so recovery does not need the retired encryption key for
-  older logs. Cleanup follows the DestroyRange's recorded delete prefixes.
+  older logs. Cleanup requires a marked DestroyRange with full coverage.
   Pause whole-keyspace destroy calls and drain pending asynchronous deletions
   during rolling upgrades or downgrades of replicas and metadata replay readers.
 

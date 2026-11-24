@@ -1067,10 +1067,10 @@ Encryption flow.
   key should be handled by an explicit unsafe recovery flow rather than hidden
   peer lifecycle shortcuts.
 - Custom logs that are metadata only are not encrypted.
-- `SwitchMemTable` is also plaintext: it can be queued behind a whole-keyspace
-  DestroyRange that clears the old key. Cleanup is derived from the replicated
-  delete-prefix property and shard range. It resets Peer encryption state during
-  metadata preprocessing and Applier state after engine apply.
+- `SwitchMemTable` is also plaintext so it can follow a key-clearing
+  DestroyRange. Cleanup requires a replicated marker and full shard coverage.
+  It resets Peer encryption state during preprocessing and Applier state after
+  engine apply. Unmarked entries retain the key for later legacy ciphertext.
 - Pause whole-keyspace `UnsafeDestroyRange` calls and drain pending asynchronous
   deletions before rolling upgrades or downgrades. Resume after all replicas and
   metadata replay readers have the same DestroyRange cleanup semantics.

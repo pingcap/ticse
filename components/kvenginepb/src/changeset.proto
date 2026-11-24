@@ -220,6 +220,9 @@ message TableChange {
   // Columnar Tables that created by destroy range / truncate ts / compaction /
   // trim over bound.
   repeated ColumnarCreate columnarCreates = 5;
+  // For destroy_range, retire the fully covered keyspace shard.
+  // Unmarked entries retain ordinary range-compaction semantics.
+  bool clear_keyspace = 6;
 }
 
 message TxnFileRefs { repeated TxnFileRef txn_file_refs = 1; }
