@@ -161,6 +161,10 @@ pub struct RfEngineCore {
     /// lightweight backup on at runtime needs. Fixed at open.
     has_async_wal_writer: bool,
 
+    /// Whether the DFS worker thread has exited. It does not restart, so the
+    /// lightweight-backup switch then needs a process restart.
+    pub(crate) dfs_worker_exited: Arc<AtomicBool>,
+
     pub(crate) dfs_worker_healthy: Healthy,
 
     pub(crate) epoch_rotate_len: usize,
@@ -303,6 +307,7 @@ impl RfEngineCore {
             lightweight: Arc::new(AtomicBool::new(cfg.lightweight_backup)),
             has_dfs_worker: false,
             has_async_wal_writer: false,
+            dfs_worker_exited: Arc::new(AtomicBool::new(false)),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
             epoch_rotate_len: cfg.epoch_rotate_len,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
@@ -377,6 +382,7 @@ impl RfEngineCore {
                 compacted_epoch.clone(),
                 lightweight_backup_args,
                 en.lightweight.clone(),
+                en.dfs_worker_exited.clone(),
                 dfs_worker_healthy,
                 compact_rate_limiter,
                 en.async_wal_sync_success_at_millis.clone(),
@@ -698,10 +704,12 @@ impl RfEngineCore {
     }
 
     /// Returns whether `set_lightweight_backup_enabled(enabled)` would succeed,
-    /// following the checks of the service worker.
+    /// following the checks of the service worker and the DFS worker thread.
     pub fn can_set_lightweight_backup_enabled(&self, enabled: bool) -> bool {
         enabled == self.is_lightweight_backup_enabled()
-            || (self.has_dfs_worker && (!enabled || self.has_async_wal_writer))
+            || (self.has_dfs_worker
+                && !self.dfs_worker_exited.load(Ordering::SeqCst)
+                && (!enabled || self.has_async_wal_writer))
     }
 
     pub fn is_dfs_worker_healthy(&self) -> bool {

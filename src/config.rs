@@ -4036,8 +4036,12 @@ impl ConfigController {
     /// invalid.
     ///
     /// A caller that applies only the returned changes must treat any
-    /// remaining difference from `candidate` as requiring a restart. The result
-    /// holds only while no other config update happens in between.
+    /// remaining difference from `candidate` as requiring a restart, and must
+    /// find it before applying anything: apply the returned changes to a copy
+    /// of the current config and compare that copy with `candidate`. Comparing
+    /// field names is not enough, as online values can lose precision (a
+    /// duration is encoded in whole milliseconds). The result holds only while
+    /// no other config update happens in between.
     pub fn dry_run(&self, candidate: &TikvConfig) -> CfgResult<ConfigChange> {
         let mut candidate = candidate.clone();
         candidate.adjust_cpu_limited_worker_counts();

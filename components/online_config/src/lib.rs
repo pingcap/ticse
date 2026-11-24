@@ -137,9 +137,11 @@ pub trait ConfigManager: Send + Sync {
     /// Reuse the checks of `dispatch` rather than guessing the state of other
     /// components, so the dry run accepts what `dispatch` accepts. In turn,
     /// `dispatch` must reject a change that a restart would apply but it
-    /// cannot, rather than accept it without effect. The one exception: leave
-    /// out a field whose change takes effect after `dispatch` returns and can
-    /// be lost without notice.
+    /// cannot, rather than accept it without effect. A change counts as
+    /// applied when `dispatch` applies it before returning, or enqueues it in
+    /// order to a worker that applies every queued change. The one exception:
+    /// leave out a field whose change takes effect after `dispatch` returns and
+    /// can be lost without notice.
     ///
     /// Defaults to nothing, so any change to a module whose manager does not
     /// override this requires a restart.

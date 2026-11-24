@@ -71,7 +71,14 @@ mod tests {
         cfg.wal_sync_dir = wal_sync_dir.path().to_str().unwrap().to_owned();
         let dfs = Arc::new(InMemFs::new());
         let engine = RfEngine::open(dir.path(), &cfg, None, Some(dfs)).unwrap();
-        let manager = RfEngineConfigManager::new(engine);
+        let manager = RfEngineConfigManager::new(engine.clone());
         assert_eq!(manager.dry_run(&change), change);
+
+        // It cannot once the DFS worker thread has exited, as after a sync
+        // failure: the worker does not restart.
+        engine
+            .dfs_worker_exited
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(manager.dry_run(&change).is_empty());
     }
 }
