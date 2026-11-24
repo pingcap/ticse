@@ -1057,7 +1057,9 @@ execution capacity as BatchCommands. Request eligibility uses protobuf size
 and the shard's memtable size as an estimate. Response eligibility uses the
 received body length. Codec waits share the request deadline, and HTTP retries
 reuse the encoded request. The codec metrics label these two directions as
-`client_encode` and `client_decode`.
+`client_encode` and `client_decode`. An offloaded codec runs under the
+request's resource metering tag, so TopSQL and load-based split still charge
+its CPU to the request.
 
 Why remote coprocessor.
 - Cloud deployments may offload heavy scans to remote workers.

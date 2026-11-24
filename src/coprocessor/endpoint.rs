@@ -858,7 +858,7 @@ impl<E: Engine> Endpoint<E> {
         config: RpcWorkerRuntimeConfig,
     ) {
         if let Some(remote_ctx) = &mut self.remote_ctx {
-            remote_ctx.set_rpc_codec(handle, config);
+            remote_ctx.set_rpc_codec(handle, config, self.resource_tag_factory.clone());
         }
     }
 

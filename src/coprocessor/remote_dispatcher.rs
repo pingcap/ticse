@@ -39,7 +39,7 @@ use kvproto::{
 };
 use protobuf::{Message, ProtobufResult};
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
-use resource_metering::{FutureExt, ResourceTagFactory};
+use resource_metering::{FutureExt, ResourceMeteringTag, ResourceTagFactory};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
@@ -274,6 +274,21 @@ pub struct RemoteContext {
 struct RemoteCopRpcCodec {
     handle: CodecHandle,
     config: RpcWorkerRuntimeConfig,
+    resource_tag_factory: ResourceTagFactory,
+}
+
+impl RemoteCopRpcCodec {
+    /// Creates the tag that charges offloaded codec CPU to `req`. It has the
+    /// same contents as the tag of the request's read-pool task, so both are
+    /// recorded as one request.
+    fn new_resource_tag(&self, req: &Request, ranges: &[(Bytes, Bytes)]) -> ResourceMeteringTag {
+        let ranges = ranges
+            .iter()
+            .map(|(start, end)| (start.to_vec(), end.to_vec()))
+            .collect();
+        self.resource_tag_factory
+            .new_tag_with_key_ranges(req.get_context(), ranges)
+    }
 }
 
 impl Deref for RemoteContext {
@@ -371,8 +386,17 @@ impl RemoteContext {
         }
     }
 
-    pub(super) fn set_rpc_codec(&mut self, handle: CodecHandle, config: RpcWorkerRuntimeConfig) {
-        self.rpc_codec = Some(Arc::new(RemoteCopRpcCodec { handle, config }));
+    pub(super) fn set_rpc_codec(
+        &mut self,
+        handle: CodecHandle,
+        config: RpcWorkerRuntimeConfig,
+        resource_tag_factory: ResourceTagFactory,
+    ) {
+        self.rpc_codec = Some(Arc::new(RemoteCopRpcCodec {
+            handle,
+            config,
+            resource_tag_factory,
+        }));
     }
 
     pub fn active_worker_addr(&self) -> Option<String> {
@@ -1165,6 +1189,9 @@ pub struct RemoteDagDispatcher {
     tag: String,
     exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
+    /// Attached by RPC workers while they run this request's codecs. Present
+    /// only if codec offload was enabled when the request was dispatched.
+    codec_resource_tag: Option<ResourceMeteringTag>,
 }
 
 impl RemoteDagDispatcher {
@@ -1178,6 +1205,12 @@ impl RemoteDagDispatcher {
         tag: String,
         deadline: Deadline,
     ) -> Self {
+        // The tag copies the ranges, so build it only when codecs may be offloaded.
+        let codec_resource_tag = remote_ctx
+            .rpc_codec
+            .as_ref()
+            .filter(|codec| codec.config.heavy_codec_enabled())
+            .map(|codec| codec.new_resource_tag(&req, &ranges));
         Self {
             req,
             snap,
@@ -1188,6 +1221,7 @@ impl RemoteDagDispatcher {
             tag,
             exec_details: None,
             deadline,
+            codec_resource_tag,
         }
     }
 
@@ -1233,6 +1267,7 @@ impl RemoteDagDispatcher {
             Some(self.snap.get_keyspace_id()),
             task_type,
             None,
+            self.codec_resource_tag.clone(),
             input,
             RemoteCopCodec(rpc_codec.config.clone()),
         );
