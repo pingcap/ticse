@@ -3183,9 +3183,14 @@ impl BackupCluster {
                 }
             }
 
-            tikv_util::init_task_local_sync(|| {
+            let result = tikv_util::init_task_local_sync(|| {
                 kv_engine.load_shards(metas, recoverer, table_filter)
-            })?;
+            });
+            // Native BR owns this engine and has no local GC worker. Children
+            // retain the parent data they need; drop the remaining snapshots
+            // without enumerating files, including on partial recovery failure.
+            drop(kv_engine.take_retired_file_ids());
+            result?;
         }
         Ok(())
     }
@@ -6565,6 +6570,101 @@ mod tests {
         }
 
         cluster.load_shards()
+    }
+
+    #[test]
+    fn test_setup_kv_engine_releases_retired_parents() {
+        use kvengine::{
+            table::{InnerKey, SnapVersion, memtable},
+            test_engine::{new_initial_cs, new_test_engine_opt_with_custom_options},
+        };
+
+        #[derive(Clone)]
+        struct RecoverParent {
+            fail_second_parent: bool,
+            parents: Arc<AtomicUsize>,
+        }
+
+        impl kvengine::RecoverHandler for RecoverParent {
+            fn recover(
+                &self,
+                engine: &kvengine::Engine,
+                shard: &Arc<kvengine::Shard>,
+                _: &kvengine::ShardMeta,
+                is_parent: bool,
+            ) -> kvengine::Result<()> {
+                if !is_parent {
+                    return Ok(());
+                }
+                if self.parents.fetch_add(1, Ordering::Relaxed) > 0 && self.fail_second_parent {
+                    // The preceding parent has already entered the retirement queue.
+                    assert!(engine.collect_store_usage_stats().mem_tables_memory_usage >= 1 << 20);
+                    return Err(kvengine::Error::Io {
+                        err: std::io::Error::other("parent recovery failed"),
+                        ctx: "test recovery".into(),
+                    });
+                }
+                // Keep the large, out-of-range value in a separate generation.
+                let mut batch = memtable::WriteBatch::new();
+                batch.put(InnerKey::from_inner_buf(b"x"), 0, &[], 1, &vec![1; 1 << 20]);
+                shard
+                    .get_writable_mem_table()
+                    .get_cf(kvengine::WRITE_CF)
+                    .put_batch(&mut batch, None, kvengine::WRITE_CF);
+                engine.switch_mem_table(shard, SnapVersion::new(1, 1), false, 1);
+                let mut batch = memtable::WriteBatch::new();
+                batch.put(InnerKey::from_inner_buf(b"a"), 0, &[], 2, b"child value");
+                shard
+                    .get_writable_mem_table()
+                    .get_cf(kvengine::WRITE_CF)
+                    .put_batch(&mut batch, None, kvengine::WRITE_CF);
+                Ok(())
+            }
+        }
+
+        for fail_second_parent in [false, true] {
+            let (_dir, mut cluster) = new_full_range_test_cluster("retired-parents");
+            let (engine, _sender) =
+                new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                    opts.for_restore = true;
+                });
+            cluster.kv_engine = Some(engine.engine.clone());
+            let child_count = if fail_second_parent { 2 } else { 1 };
+            for child_id in 3..3 + child_count {
+                let mut parent = new_initial_cs(false);
+                parent.set_shard_id(child_id + 10);
+                let mut child = new_initial_cs(false);
+                child.set_shard_id(child_id);
+                child.mut_snapshot().set_outer_end(b"m".to_vec());
+                child.set_parent(parent);
+                cluster.raw_metas.insert(child_id, child);
+                cluster.store_shards.entry(1).or_default().push(child_id);
+            }
+            let result = cluster.setup_kv_engine_with(
+                1,
+                &TikvConfig::default(),
+                RecoverParent {
+                    fail_second_parent,
+                    parents: Arc::new(AtomicUsize::new(0)),
+                },
+                None,
+            );
+            // TestEngine owns shutdown for this injected engine.
+            cluster.kv_engine.take();
+            assert_eq!(result.is_err(), fail_second_parent);
+            if let Err(err) = result {
+                assert!(err.to_string().contains("parent recovery failed"));
+            }
+            // Neither successful nor partial recovery leaves parent-only memory charged.
+            assert!(engine.collect_store_usage_stats().mem_tables_memory_usage < 1 << 20);
+            assert_eq!(engine.take_retired_file_ids().count(), 0);
+            if !fail_second_parent {
+                let snapshot = engine.try_get_snap_access(3, 1).unwrap().unwrap();
+                let item =
+                    futures::executor::block_on(snapshot.get_async(WRITE_CF, b"a", u64::MAX));
+                assert_eq!(item.get_value(), b"child value");
+            }
+        }
     }
 
     #[test]

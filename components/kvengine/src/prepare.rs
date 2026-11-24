@@ -162,6 +162,7 @@ impl EngineCore {
             free_tx,
             loaded: std::sync::atomic::AtomicBool::new(false),
             file_locks,
+            retired_files: Mutex::default(),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             fallback_to_legacy_gc_api: std::sync::atomic::AtomicBool::new(false),
             ks_safepoint_v2: None,
