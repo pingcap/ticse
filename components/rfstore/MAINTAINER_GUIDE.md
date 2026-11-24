@@ -321,8 +321,9 @@ IO batching.
   writes and completion work. Generic mutable access records a sticky barrier;
   only audited entry, Raft-state, and Ready-continuation methods retain
   eligibility. `pre_propose` forwards the ordinary inline MVCC permission
-  from RaftKv into the replicated entry context before encryption. The
-  generic proposal constructor leaves internal and unclassified work ordered.
+  from RaftKv into the replicated entry context before encryption and marks
+  plain single-peer memtable switches independently of the fairness setting.
+  Other unclassified proposals remain ordered.
   Append, committed-entry, and stored-header checks reject missing/unknown
   permission. Overwrite, truncation, and batch merging cannot clear a veto.
   Split, merge, snapshots, dependency removal, and unknown ownership remain

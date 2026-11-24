@@ -1184,3 +1184,215 @@ fn test_raft_io_fairness_disabled_multiple_keyspace_split_crash_image_reopens() 
 fn test_raft_io_fairness_disabled_api_v1_boundary_split_crash_image_reopens() {
     check_split_crash_image(SplitShape::ApiV1Boundary, false);
 }
+
+#[test]
+fn test_independent_memtable_switch_recovers_overtaking_victim() {
+    use online_config::{ConfigManager, ConfigValue};
+    use rfstore::store::{CustomBuilder, CustomRaftLogType, ProposalRouter, RaftCommand};
+
+    let mut cluster = new_node_cluster(1, 1);
+    cluster.cfg.raft_store.io_worker_keyspace_fairness = true;
+    cluster.cfg.raft_store.max_apply_unpersisted_log_limit = 0;
+    cluster.cfg.raft_store.raft_worker_max_batch_size = ReadableSize(1);
+    cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(600);
+    cluster.cfg.raft_store.disk_hang_timeout = Some(ReadableDuration::secs(0));
+    cluster.cfg.raft_store.maintenance_tick_interval = ReadableDuration::secs(600);
+    cluster.cfg.rocksdb.writecf.write_buffer_size = ReadableSize::mb(16);
+    cluster.cfg.rfengine.disable_compaction = true;
+    cluster.cfg.rfengine.target_file_size = ReadableSize::mb(16);
+    cluster.cfg.raft_store.right_derive_when_split = true;
+    cluster.pd_client.disable_default_operator();
+    cluster.run();
+
+    // Give each writer a distinct keyspace on the same single-voter Store.
+    for (boundary, region, peer) in [(42, 4000, 4001), (44, CHILD_ID, CHILD_PEER_ID)] {
+        let parent = cluster
+            .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(boundary)).as_encoded());
+        split_at(&mut cluster, &parent, boundary, region, peer);
+        wait_until(
+            || {
+                [parent.id, region].iter().all(|id| {
+                    cluster
+                        .get_engine(STORE_ID)
+                        .get_shard(*id)
+                        .is_some_and(|shard| shard.get_initial_flushed())
+                })
+            },
+            "initial flush after split",
+        );
+    }
+    let offender = keyspace_region(&cluster, 42);
+    let victim = keyspace_region(&cluster, 44);
+    let offender_id = offender.get_peers()[0].id;
+    let victim_id = victim.get_peers()[0].id;
+    assert_ne!(offender_id, victim_id);
+    let key = |ks| [ApiV2::get_txn_keyspace_prefix(ks).as_slice(), b"row"].concat();
+    let offender_key = key(42);
+    let victim_key = key(44);
+    let raft = cluster.get_raft_engine(STORE_ID);
+    assert_eq!(raft.get_peer_stats(offender_id).keyspace_id, 42);
+    assert_eq!(raft.get_peer_stats(victim_id).keyspace_id, 44);
+    let router = cluster.sim.rl().get_router(STORE_ID).unwrap();
+
+    let put = |region: &metapb::Region, key: &[u8], value: &[u8], ts| {
+        let mut builder = CustomBuilder::new();
+        builder.set_type(CustomRaftLogType::OnePc);
+        builder.append_one_pc(key, value, false, false, ts - 1, ts);
+        let mut req = test_rfstore::new_write_request(
+            region.id,
+            region.get_region_epoch().clone(),
+            builder.build(),
+        );
+        req.mut_header().set_peer(region.get_peers()[0].clone());
+        let (tx, rx) = mpsc::channel();
+        let cb = Callback::write(Box::new(move |resp| {
+            let _ = tx.send(resp.response);
+        }));
+        ProposalRouter::send(
+            &router,
+            RaftCommand::new_inline_mvcc(req, Default::default(), cb),
+        );
+        rx
+    };
+    let before = vec![b'o'; 256 * 1024];
+    assert!(
+        !put(&victim, &victim_key, b"v-before", 10)
+            .recv_timeout(TIMEOUT)
+            .unwrap()
+            .get_header()
+            .has_error()
+    );
+    // Charge the offender through the real fair queue so a later victim can pass
+    // it.
+    assert!(
+        !put(&offender, &offender_key, &before, 10)
+            .recv_timeout(TIMEOUT)
+            .unwrap()
+            .get_header()
+            .has_error()
+    );
+
+    let pauses = Pauses {
+        flush: Arc::default(),
+        io: Arc::default(),
+    };
+    let stage = pauses.flush.clone();
+    let (ready, paused) = mpsc::channel();
+    let stage_guard =
+        FailpointGuard::new().cfg_callback("rfstore_io_worker_update_cfg", move || {
+            ready.send(()).unwrap();
+            stage.wait();
+        });
+    cluster
+        .mut_rfstore_config_manager(STORE_ID)
+        .unwrap()
+        .dispatch(
+            [(
+                "io_worker_min_write_duration".to_owned(),
+                ConfigValue::Duration(0),
+            )]
+            .into(),
+        )
+        .unwrap();
+    paused.recv_timeout(TIMEOUT).unwrap();
+    let switch_idx = raft.get_peer_stats(offender_id).last_idx + 1;
+    let victim_idx = raft.get_peer_stats(victim_id).last_idx + 1;
+
+    // Submit in distinct producer turns while the physical writer is paused.
+    router.send_casual_msg(
+        offender.id,
+        CasualMessage::ForceSwitchMemTable {
+            current_size: 1,
+            callback: Callback::None,
+        },
+    );
+    wait_until(
+        || raft.get_raft_entry(offender_id, switch_idx).is_some(),
+        "offender switch queued",
+    );
+    assert_eq!(
+        raft.get_raft_entry(offender_id, switch_idx)
+            .unwrap()
+            .context
+            .as_ref(),
+        &[0x40]
+    );
+    let _victim_response = put(&victim, &victim_key, b"v-after", 30);
+    wait_until(
+        || raft.get_raft_entry(victim_id, victim_idx).is_some(),
+        "victim queued after switch",
+    );
+    let _offender_response = put(&offender, &offender_key, b"o-after", 30);
+    wait_until(
+        || raft.get_raft_entry(offender_id, switch_idx + 1).is_some(),
+        "offender version queued after switch",
+    );
+
+    let wal = |engine: &rfengine::RfEngine, peer, last| {
+        (engine.get_peer_stats(peer).first_idx..=last)
+            .map(|i| engine.get_raft_entry(peer, i).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let offender_prefix = wal(&raft, offender_id, switch_idx - 1);
+    let victim_prefix = wal(&raft, victim_id, victim_idx);
+    // Stop at whichever stream advances first. Selecting the switch first
+    // must fail this oracle, even if the victim eventually persists too.
+    let (images, capture_guard, captured) =
+        capture_crash_images(&cluster, pauses.io.clone(), move |disk| {
+            let ends = (
+                disk.get_peer_stats(offender_id).last_idx,
+                disk.get_peer_stats(victim_id).last_idx,
+            );
+            (ends.0 >= switch_idx || ends.1 >= victim_idx).then_some(ends)
+        });
+    pauses.flush.release();
+    assert_eq!(
+        captured.recv_timeout(TIMEOUT).unwrap(),
+        (switch_idx - 1, victim_idx)
+    );
+    pauses.io.release();
+    drop(capture_guard);
+    drop(stage_guard);
+    cluster.stop_node(STORE_ID);
+
+    // Discard everything the old worker drained during teardown. Restart the
+    // full node from the captured physical prefix.
+    let image = Arc::try_unwrap(images.after).unwrap();
+    let _old_dir = cluster.engine_dirs.insert(STORE_ID, image);
+    cluster.run_node(STORE_ID).unwrap();
+    let reopened = cluster.get_raft_engine(STORE_ID);
+    assert_eq!(wal(&reopened, offender_id, switch_idx - 1), offender_prefix);
+    assert_eq!(wal(&reopened, victim_id, victim_idx), victim_prefix);
+    let engine = cluster.get_engine(STORE_ID);
+    // The single voter can commit its durable victim entry upon reelection.
+    wait_until(
+        || {
+            engine.get_snap_access(victim.id).is_some_and(|snap| {
+                snap.get(kvengine::WRITE_CF, &victim_key, 30).get_value() == b"v-after"
+            })
+        },
+        "victim version to be applied from the recovered WAL",
+    );
+    let offender_snap = engine.get_snap_access(offender.id).unwrap();
+    let victim_snap = engine.get_snap_access(victim.id).unwrap();
+    for ts in [10, 30] {
+        assert_eq!(
+            offender_snap
+                .get(kvengine::WRITE_CF, &offender_key, ts)
+                .get_value(),
+            before.as_slice()
+        );
+    }
+    assert_eq!(
+        victim_snap
+            .get(kvengine::WRITE_CF, &victim_key, 10)
+            .get_value(),
+        b"v-before"
+    );
+    assert_eq!(
+        victim_snap
+            .get(kvengine::WRITE_CF, &victim_key, 30)
+            .get_value(),
+        b"v-after"
+    );
+}

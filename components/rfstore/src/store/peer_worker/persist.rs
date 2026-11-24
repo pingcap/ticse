@@ -154,6 +154,8 @@ impl PersistBatch {
     ) -> i64 {
         if let Some(reason) = BarrierReason::for_entry(entry) {
             self.require_barrier(reason);
+        } else if ProposalContext::is_independent_switch(&entry.context) {
+            crate::store::metrics::PERMITTED_SWITCH_APPENDS.inc();
         }
         self.raft_wb
             .append_raft_log(peer_id, region_id, keyspace_id, entry)

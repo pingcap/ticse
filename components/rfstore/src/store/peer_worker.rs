@@ -2592,6 +2592,54 @@ mod tests {
     }
 
     #[test]
+    fn test_memtable_switch_preserves_peer_fifo_and_other_store_barriers() {
+        let mut entry = peer_migration_entry(2, false);
+        entry.context = ProposalContext::INDEPENDENT_MEMTABLE_SWITCH.to_vec().into();
+        let mut queue = ThroughputFairQueue::new(1, 100);
+        for reason in [
+            None,
+            Some(BarrierReason::Flush),
+            Some(BarrierReason::Split),
+            Some(BarrierReason::DependencyRelease),
+            Some(BarrierReason::UnclassifiedWrite),
+        ] {
+            let mut batch = PersistBatch::new();
+            batch.append_raft_log(10, 100, 1, &entry);
+            if let Some(reason) = reason {
+                batch.require_barrier(reason);
+            }
+            batch.record_ready(
+                PersistReady {
+                    region_id: 100,
+                    peer_id: 10,
+                    keyspace_id: 1,
+                    ready_number: 2,
+                    _commit_idx: 2,
+                    raft_messages: vec![],
+                },
+                vec![],
+            );
+            let units = build_persist_units(batch, true).0;
+            assert_eq!(units.len(), 1);
+            let switch = &units[0];
+            assert_eq!(switch.barrier_reason, reason);
+            if reason.is_some() {
+                assert!(switch.keyspace_id.is_none());
+                continue;
+            }
+            let owner = switch.peer_id.zip(switch.keyspace_id);
+            assert_eq!(owner, Some((10, 1)));
+            assert_eq!(fair_metrics::marked_ready_keyspaces(switch).count(), 0);
+            queue.push(owner, 100, "before");
+            queue.push(owner, 1, "switch");
+            queue.push(owner, 1, "after");
+            queue.push(Some((20, 2)), 1, "other");
+        }
+        let selected: Vec<_> = std::iter::from_fn(|| queue.pop(None).map(|p| p.0)).collect();
+        assert_eq!(selected, ["before", "other", "switch", "after"]);
+    }
+
+    #[test]
     fn test_live_batch_unclassified_metadata_cannot_borrow_log_permission() {
         for metadata_first in [false, true] {
             for merge_batches in [false, true] {
