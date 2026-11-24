@@ -567,6 +567,9 @@ pub(crate) struct Peer {
 
     /// Index of last scheduled committed raft log.
     pub(crate) last_applying_idx: u64,
+    /// Ready whose persistence makes the local source metadata usable for a
+    /// merge check.
+    merge_check_ready_number: Option<u64>,
     /// The index of the latest urgent proposal index.
     pub(crate) last_urgent_proposal_idx: u64,
     /// The index of the latest committed split command.
@@ -789,6 +792,7 @@ impl Peer {
             enable_apply_unpersisted_log_state: false,
             min_safe_index_for_unpersisted_apply: last_index,
             last_applying_idx: applied_index,
+            merge_check_ready_number: None,
             last_urgent_proposal_idx: u64::MAX,
             last_committed_split_idx: 0,
             last_sent_snapshot_idx: 0,
@@ -2452,8 +2456,12 @@ impl Peer {
             ctx.persist.require_barrier(BarrierReason::EngineMeta);
         }
 
+        let was_merge_ready = self.ready_to_check_merge();
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+        if !was_merge_ready && self.ready_to_check_merge() {
+            self.merge_check_ready_number = Some(ready.number());
+        }
 
         // Waterfall metrics: record the timestamp when raft entries are sent to
         // IoWorker's queue.
@@ -2549,12 +2557,25 @@ impl Peer {
                 .any(|e| ProposalContext::is_maintenance_candidate(&e.context))
     }
 
+    pub(crate) fn ready_to_check_merge(&self) -> bool {
+        self.is_merging() && self.get_store().initial_flushed()
+    }
+
     pub(crate) fn on_persist_ready(&mut self, ctx: &mut RaftContext, ready_number: u64) {
         // If peer is set `pending_remove`, no need to update persist index.
         if !self.pending_remove {
             let pre_persist_index = self.raft_group.raft.raft_log.persisted;
             let pre_commit_index = self.raft_group.raft.raft_log.committed;
             self.raft_group.on_persist_ready(ready_number);
+            if self
+                .merge_check_ready_number
+                .is_some_and(|n| n <= ready_number)
+            {
+                self.merge_check_ready_number = None;
+                ctx.global
+                    .router
+                    .send_store(StoreMsg::CheckMerge(self.region_id));
+            }
             self.report_persist_log_duration(pre_persist_index, &ctx.raft_metrics);
             self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         }
@@ -4274,10 +4295,7 @@ impl Peer {
                     cb.invoke_proposed();
                 }
                 if is_urgent {
-                    self.last_urgent_proposal_idx = idx;
-                    // Eager flush to make urgent proposal be applied on all nodes as soon as
-                    // possible.
-                    self.raft_group.skip_bcast_commit(false);
+                    self.broadcast_commit_eagerly(idx);
                 }
                 if is_encryption_meta_change {
                     self.pending_encryption_meta_change = Some(idx);
@@ -4976,6 +4994,11 @@ impl Peer {
         Ok(ctx)
     }
 
+    fn broadcast_commit_eagerly(&mut self, index: u64) {
+        self.last_urgent_proposal_idx = index;
+        self.raft_group.skip_bcast_commit(false);
+    }
+
     /// Propose normal request to raft
     ///
     /// Returns Ok(Either::Left(index)) means the proposal is proposed
@@ -5011,6 +5034,7 @@ impl Peer {
             }
         }
 
+        let mut propagate_merge_flush = false;
         if self.pending_merge_state.is_some() {
             if req.has_admin_request() {
                 if req.get_admin_request().get_cmd_type() != AdminCmdType::RollbackMerge {
@@ -5038,7 +5062,10 @@ impl Peer {
                 } else {
                     false
                 };
-                if !cs.has_initial_flush() && !has_pending_convert_l0 {
+                // The target leader needs its local source peer to observe this commit.
+                // A merging source may have no subsequent writes to carry the commit index.
+                propagate_merge_flush = cs.has_initial_flush();
+                if !propagate_merge_flush && !has_pending_convert_l0 {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
             }
@@ -5151,6 +5178,9 @@ impl Peer {
             // The message is dropped silently, this usually due to leader absence
             // or transferring leader. Both cases can be considered as NotLeader error.
             return Err(Error::NotLeader(self.region_id, None));
+        }
+        if propagate_merge_flush {
+            self.broadcast_commit_eagerly(propose_index);
         }
         raft_ctx
             .raft_metrics
