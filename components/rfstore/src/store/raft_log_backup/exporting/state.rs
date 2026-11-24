@@ -24,9 +24,10 @@ use crate::store::{
 /// Captures an initial-flushed Region snapshot for raft-log backup replay.
 /// The archive carries publication state separately from the initial snapshot
 /// metadata.
-pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapshot {
+pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta, created_at: u64) -> InitialSnapshot {
     let mut snapshot = InitialSnapshot::new();
     snapshot.index = meta.data_sequence;
+    snapshot.created_at = created_at;
     let mut cs = meta.to_change_set();
     cs.mut_snapshot().clear_raft_log_backup_region_state();
     snapshot.set_snapshot_data(encode_snap_data(region, &cs));
@@ -67,7 +68,9 @@ impl Peer {
         let meta = self.get_store().shard_meta.as_ref().unwrap();
         meta.raft_log_backup_region_state
             .as_ref()
-            .filter(|state| state.epoch_version == meta.ver)
+            .filter(|state| {
+                state.epoch_version == meta.ver && state.get_initial_snapshot().data.is_some()
+            })
             .map_or(truncated_index, |state| state.exported_index)
     }
 }
@@ -156,13 +159,16 @@ impl RaftLogBackupRegionState {
     /// same range version, retaining the newer snapshot and its subsequent
     /// file references.
     pub fn join(&mut self, other: Self) {
+        debug_assert_eq!(self.epoch_version, other.epoch_version);
+        let replace_snapshot = other.get_initial_snapshot().data.is_some()
+            && other.snapshot_order() > self.snapshot_order();
         let state = &mut self.0;
         let mut other = other.0;
-        debug_assert_eq!(state.epoch_version, other.epoch_version);
-        if other.has_initial_snapshot()
-            && other.get_initial_snapshot().index > state.get_initial_snapshot().index
-        {
+        if replace_snapshot {
             state.set_initial_snapshot(other.take_initial_snapshot());
+        }
+        if state.get_initial_snapshot().data.is_none() {
+            return;
         }
         state.exported_index = state.exported_index.max(other.exported_index);
         let snapshot_index = state.get_initial_snapshot().index;
@@ -181,5 +187,65 @@ impl RaftLogBackupRegionState {
                 .or_insert(dep);
         }
         state.dependency_objects = dependencies.into_values().collect();
+    }
+
+    fn snapshot_order(&self) -> (u64, Option<u64>) {
+        // Raft snapshots guarantee logical data consistency. For entries that do
+        // not write the memtable, PeerMsgHandler::on_raft_log_gc_tick can advance
+        // data_sequence locally. Comparing it first could let another peer's
+        // older snapshot replace a more recently generated initial snapshot.
+        let snapshot = self.get_initial_snapshot();
+        (
+            snapshot.created_at.max(snapshot.index),
+            snapshot.data.as_ref().map(|_| snapshot.index),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_join_after_ingest_preserves_newer_capture_with_lower_data_sequence() {
+        let mut meta = ShardMeta::default();
+        let mut ingest = kvengine::new_change_set(meta.id, meta.ver);
+        ingest.sequence = 130;
+        ingest
+            .mut_ingest_files()
+            .table_creates
+            .push(kvenginepb::TableCreate {
+                id: 42,
+                level: kvengine::WRITE_CF_BOTTOM_LEVEL,
+                ..Default::default()
+            });
+        meta.apply_change_set(&ingest);
+        let mut state = RaftLogBackupRegionState::from(Arc::unwrap_or_clone(
+            meta.raft_log_backup_region_state.unwrap(),
+        ));
+        let publication = |capture, data_sequence| {
+            let mut update = RaftLogBackupRegionState::default();
+            update.exported_index = capture;
+            let snapshot = update.mut_initial_snapshot();
+            snapshot.created_at = capture;
+            snapshot.index = data_sequence;
+            snapshot.mut_in_segment().segment_meta_id = data_sequence;
+            update
+        };
+
+        let old = publication(125, 120);
+        state.join(old.clone());
+        assert!(state.get_initial_snapshot().data.is_none());
+        assert_eq!(state.exported_index, 0);
+
+        let fresh = publication(130, 100);
+        state.join(fresh.clone());
+        state.join(old);
+        assert_eq!(state, fresh);
+
+        let advanced_gc = publication(130, 115);
+        state.join(advanced_gc.clone());
+        state.join(fresh);
+        assert_eq!(state, advanced_gc);
     }
 }

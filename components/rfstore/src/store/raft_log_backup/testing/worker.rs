@@ -208,7 +208,11 @@ impl Exporter {
                 ..Default::default()
             });
             state.set_initial_snapshot(
-                crate::store::raft_log_backup::exporting::new_initial_snapshot(region, &meta),
+                crate::store::raft_log_backup::exporting::new_initial_snapshot(
+                    region,
+                    &meta,
+                    data_sequence,
+                ),
             );
             meta.raft_log_backup_region_state = Some(Arc::new(state.into()));
         }

@@ -230,6 +230,7 @@ impl Publication {
     fn add_initial_snapshot(&mut self, snapshot: InitialSnapshot) -> InitialSnapshot {
         let mut reference = InitialSnapshot {
             index: snapshot.index,
+            created_at: snapshot.created_at,
             ..Default::default()
         };
         reference.set_in_segment(SnapshotPosition {
@@ -401,7 +402,9 @@ impl Runner {
         let exported_index = meta
             .raft_log_backup_region_state
             .as_ref()
-            .filter(|state| state.epoch_version == meta.ver)
+            .filter(|state| {
+                state.epoch_version == meta.ver && state.get_initial_snapshot().data.is_some()
+            })
             .map_or(meta.data_sequence, |state| state.exported_index);
         let pending = raft_state
             .last_preprocessed_index
@@ -552,6 +555,9 @@ impl Runner {
         let (previous, snapshot_reason) = match meta.raft_log_backup_region_state.take() {
             None => (None, Some("initial")),
             Some(state) if state.epoch_version != meta.ver => (None, Some("state_reset")),
+            Some(state) if state.get_initial_snapshot().data.is_none() => {
+                (None, Some("state_reset"))
+            }
             Some(state) => {
                 // Refreshing an existing initial snapshot requires advancing its index.
                 let reason = if state.get_initial_snapshot().index >= meta.data_sequence {
@@ -599,7 +605,11 @@ impl Runner {
         if write_initial_snapshot || !entries.is_empty() {
             let dependency_objects = FileDependencies::from_entries(&entries)?.into_proto();
             if let Some(reason) = snapshot_reason {
-                state.set_initial_snapshot(new_initial_snapshot(&region, &meta));
+                state.set_initial_snapshot(new_initial_snapshot(
+                    &region,
+                    &meta,
+                    preprocessed_index,
+                ));
                 NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER
                     .with_label_values(&[reason])
                     .inc();
@@ -749,9 +759,11 @@ mod tests {
                 ordinal as u64
             );
             assert_eq!(update.get_initial_snapshot().index, 30);
+            assert_eq!(update.get_initial_snapshot().created_at, 30);
             let inline = segment
                 .resolve_snapshot(update.get_initial_snapshot())
                 .unwrap();
+            assert_eq!(inline.created_at, update.get_initial_snapshot().created_at);
             assert_eq!(
                 crate::store::peer_storage::decode_snap_region(inline.get_snapshot_data())
                     .unwrap()
@@ -763,7 +775,7 @@ mod tests {
 
     #[test]
     fn test_publication_exports_committed_histories_across_keyspaces() {
-        use FileType::{Blob, Sst, TxnChunk};
+        use FileType::{Sst, TxnChunk};
 
         let exporter = exporter();
         let dfs = exporter.dfs.clone();
@@ -781,39 +793,38 @@ mod tests {
                 id: 883,
                 ..Default::default()
             });
-        // Retain flush, ingest, and txn files while omitting compaction outputs.
+        // Retain flush and txn files while omitting compaction outputs.
         let (_, mut committed) = History::new(&a, 11, 7)
-            .change_set(&ingest(811, 823, 811))
             .txn_file(&kvenginepb::TxnFileRef {
                 chunk_ids: vec![839, 853],
                 ..Default::default()
             })
             .change_set(&flush(877))
-            .change_set(&ingest(811, 823, 811))
+            .txn_file(&kvenginepb::TxnFileRef {
+                chunk_ids: vec![839],
+                ..Default::default()
+            })
             .change_set(&compaction)
             .into_entries();
-        committed.push(entry(16, 11, b"last committed"));
+        committed.push(entry(15, 11, b"last committed"));
         let history = [
             vec![entry(10, 3, b"already exported")],
             committed.clone(),
-            vec![entry(17, 13, b"uncommitted tail")],
+            vec![entry(16, 13, b"uncommitted tail")],
         ]
         .concat();
         let b_entries = vec![entry(21, 17, b"b-old"), entry(22, 19, b"b-new")];
         let c_entries = vec![entry(31, 21, b"c-old"), entry(32, 23, b"c-new")];
-        let a = exporter.seed(&a, 10, 16, Some(10), &history);
+        let a = exporter.seed(&a, 10, 15, Some(10), &history);
         let b = exporter.seed(&b, 20, 22, Some(20), &b_entries);
         let c = exporter.seed(&c, 30, 32, Some(30), &c_entries);
         let caught_up = exporter.seed(&caught_up, 50, 50, Some(50), &[]);
 
         let updates = exporter.publish(vec![c, caught_up, a, b], 3);
         let references = BTreeSet::from([
-            FileReference::new(Sst, 811, 14),
-            FileReference::new(Sst, 823, 14),
-            FileReference::new(Sst, 877, 13),
-            FileReference::new(Blob, 811, 14),
-            FileReference::new(TxnChunk, 839, 12),
-            FileReference::new(TxnChunk, 853, 12),
+            FileReference::new(Sst, 877, 12),
+            FileReference::new(TxnChunk, 839, 13),
+            FileReference::new(TxnChunk, 853, 11),
         ]);
         assert_eq!(
             updates,
@@ -821,7 +832,7 @@ mod tests {
                 ExportUpdate {
                     region_id: 301,
                     peer_id: 501,
-                    exported_index: 16,
+                    exported_index: 15,
                     references,
                 },
                 ExportUpdate {
@@ -978,28 +989,6 @@ mod tests {
         region.set_start_key(txn_types::Key::from_raw(&start).into_encoded());
         region.set_end_key(txn_types::Key::from_raw(&end).into_encoded());
         region
-    }
-
-    /// Encodes an ingest with SST and blob dependencies.
-    fn ingest(l0: u64, table: u64, blob: u64) -> kvenginepb::ChangeSet {
-        let mut cs = kvengine::new_change_set(301, 19);
-        cs.mut_ingest_files().l0_creates.push(kvenginepb::L0Create {
-            id: l0,
-            ..Default::default()
-        });
-        cs.mut_ingest_files()
-            .table_creates
-            .push(kvenginepb::TableCreate {
-                id: table,
-                ..Default::default()
-            });
-        cs.mut_ingest_files()
-            .blob_creates
-            .push(kvenginepb::BlobCreate {
-                id: blob,
-                ..Default::default()
-            });
-        cs
     }
 
     /// Encodes a flush output retained by backup replay.

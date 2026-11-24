@@ -176,8 +176,8 @@ pub struct ShardMeta {
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
     pub columnar_l2_snap_version: SnapVersion,
 
-    /// Published backup coverage for this metadata image, serialized with full
-    /// snapshots and metadata diffs. Clones share the immutable publication.
+    /// Backup coverage or its ingest invalidation marker, persisted in full
+    /// snapshots and metadata diffs.
     pub raft_log_backup_region_state: Option<Arc<rfenginepb::RaftLogBackupRegionState>>,
 
     // The followings are FTS related fields ============
@@ -577,6 +577,16 @@ impl ShardMeta {
         }
         if cs.has_ingest_files() {
             self.apply_ingest_files(cs.get_ingest_files());
+            self.raft_log_backup_region_state =
+                Some(Arc::new(rfenginepb::RaftLogBackupRegionState {
+                    epoch_version: self.ver,
+                    initial_snapshot: Some(rfenginepb::InitialSnapshot {
+                        created_at: cs.sequence,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                }));
             return;
         }
         if cs.has_restore_shard() {

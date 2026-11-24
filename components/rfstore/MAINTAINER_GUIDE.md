@@ -613,10 +613,12 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   independently of local backup policy.
 - Committed-entry preprocessing installs progress in `ShardMeta`, persisted
   through ordinary metadata snapshots and diffs. Progress joins within one
-  `epoch.version` because overlapping publications may have been built from
-  older state. Delayed commands from another version are no-ops. Backup
-  initial snapshots omit publication state because the archive carries it
-  separately.
+  `epoch.version` using the preprocess position captured with the snapshot.
+  An accepted ingest invalidates coverage in the same metadata update and
+  causes the next export to build a fresh initial snapshot, even at the same
+  `data_sequence`. The snapshot carries the ingest results while preserving the
+  Raft tail for unflushed writes. Backup initial snapshots omit publication
+  state because the archive carries it separately.
   Initial-flushed snapshots establish the new replay base, allowing historical
   topology commands to become no-ops. Metadata sequence only deduplicates metadata
   changes; advancing it beyond persisted data must not skip ordinary replay writes.

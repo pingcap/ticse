@@ -107,6 +107,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         initial_snapshot: Some(exporting::new_initial_snapshot(
             &region,
             fsm.peer.get_store().shard_meta.as_ref().unwrap(),
+            fsm.peer.get_store().raft_state.last_preprocessed_index,
         ))
         .into(),
         ..Default::default()
