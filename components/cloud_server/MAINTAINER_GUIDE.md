@@ -342,8 +342,9 @@ the manager dry runs (in module name order), and rejects the whole file before
 applying anything if any other field changed. Reload never writes the file, so a
 later persisting `POST /config` makes the mounted file differ from its published
 digest. After any manager fails to apply a change, an update includes a change
-the dry runs do not accept, or a reload does not converge to its candidate, the
-controller can no longer prove what the managers run, so no
+the dry runs do not accept, a status route flips a restart-only engine switch
+(`/build_columnar`, `/build_fts_index`), or a reload does not converge to its
+candidate, the controller can no longer prove what the managers run, so no
 later reload reports `reloaded` or `unchanged` until restart. The operator
 contract and rollout protocol are in
 [config-hot-reload.md](../../doc/features/config-hot-reload.md).

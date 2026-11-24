@@ -68,4 +68,7 @@ mount: it can apply the change and then fail to write the file. A
 `POST /config` that fails while applying, or that changes a setting without a
 confirmed runtime update (for example one without a config manager), disables
 reload until a restart: from then on every reload that reads a file with the
-expected digest returns `runtime_state_uncertain`.
+expected digest returns `runtime_state_uncertain`. So does a change through
+`POST /build_columnar` or `POST /build_fts_index`, which switch restart-only
+engine settings directly. `PUT /log-level` goes through the config controller,
+so a reload restores the file's level.

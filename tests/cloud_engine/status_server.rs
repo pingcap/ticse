@@ -23,6 +23,7 @@ use protobuf::Message;
 use test_cloud_server::ServerCluster;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableSize},
+    logger::get_log_level,
     sys::SysQuota,
 };
 
@@ -121,6 +122,19 @@ async fn put_config_reload(
     assert_eq!(resp.headers()["Content-Type"], "application/json");
     let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
     (status, serde_json::from_slice(&body).unwrap())
+}
+
+async fn put_log_level(
+    http_client: &Client<hyper::client::HttpConnector>,
+    status_addr: &str,
+    level: &str,
+) -> StatusCode {
+    let req = Request::put(format!("http://{status_addr}/log-level"))
+        .body(Body::from(
+            serde_json::json!({ "log-level": level }).to_string(),
+        ))
+        .unwrap();
+    http_client.request(req).await.unwrap().status()
 }
 
 fn reload_request(expected_sha256: &str) -> String {
@@ -250,6 +264,19 @@ fn test_config_reload_applies_the_published_file_with_the_expected_digest() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["code"], "unchanged");
 
+        // A log level set through /log-level is part of the live config, so
+        // reloading the file restores the file's level.
+        assert_eq!(
+            put_log_level(&http_client, &status_addr, "debug").await,
+            StatusCode::OK
+        );
+        assert_eq!(get_log_level(), Some(slog::Level::Debug));
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["changed_fields"], serde_json::json!(["log.level"]));
+        assert_eq!(get_log_level(), Some(config.log.level.into()));
+
         // An invalid file with the expected digest is rejected.
         std::fs::write(&config_path, "[split\n").unwrap();
         let (status, body) = put_config_reload(
@@ -267,6 +294,29 @@ fn test_config_reload_applies_the_published_file_with_the_expected_digest() {
             put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body, serde_json::json!({ "code": "config_read_failed" }));
+
+        // Setting a restart-only engine switch to its current value changes
+        // nothing; flipping it leaves reload unable to prove the file applied.
+        let digest = publish_config(&config_path, &config);
+        let build_fts_index = kvengine.opts.build_fts_index();
+        for (switch, expected_code) in [
+            (build_fts_index, "unchanged"),
+            (!build_fts_index, "runtime_state_uncertain"),
+        ] {
+            let uri = format!("http://{status_addr}/build_fts_index?switch={switch}");
+            let req = Request::post(uri).body(Body::empty()).unwrap();
+            assert_eq!(
+                http_client.request(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+            let (_, body) =
+                put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
+            assert_eq!(body["code"], expected_code, "{body}");
+        }
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body.get("applied_sha256").is_none());
     });
     cluster.stop();
 }
