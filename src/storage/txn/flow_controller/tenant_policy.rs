@@ -26,6 +26,7 @@ const CONTROL_INTERVAL: Duration = Duration::from_millis(100);
 const STALE_AFTER: Duration = Duration::from_secs(3);
 // Allow one more sampling window after freshness expires.
 const STALE_BUDGET_MAX_AGE: Duration = STALE_AFTER.saturating_mul(2);
+const HEALTHY_SOFT_RATIO: f64 = 0.95;
 const HEALTHY_WINDOW: Duration = Duration::from_secs(5);
 const RESIDENCY: Duration = Duration::from_secs(10);
 const IDLE_RETENTION: Duration = Duration::from_secs(60);
@@ -319,7 +320,10 @@ pub struct Policy {
     debt_repayment_rate: f64,
     last_refill: Instant,
     last_control: Option<Instant>,
-    last_fresh_observation: Option<Instant>,
+    last_fresh_observation: Option<(Instant, u64)>,
+    // Only a budget reduced by a sampling gap may probe near the soft limit.
+    recovering_stale_floor: bool,
+    near_soft_stable_since: Option<Instant>,
     last_recovery_step: Instant,
     healthy_since: Option<Instant>,
     fallback_until: Instant,
@@ -376,6 +380,8 @@ impl Policy {
             last_refill: now,
             last_control: None,
             last_fresh_observation: None,
+            recovering_stale_floor: false,
+            near_soft_stable_since: None,
             last_recovery_step: now,
             healthy_since: None,
             fallback_until: now,
@@ -761,7 +767,7 @@ impl Policy {
             // A short sampling gap freezes the memory budget. Only a prolonged
             // gap (or no valid history) needs the emergency minimum.
             self.last_fresh_observation
-                .is_none_or(|at| now.saturating_duration_since(at) > STALE_BUDGET_MAX_AGE)
+                .is_none_or(|(at, _)| now.saturating_duration_since(at) > STALE_BUDGET_MAX_AGE)
                 .then_some("stale")
         } else if pressure.process_pressure {
             Some("process_memory")
@@ -858,7 +864,8 @@ impl Policy {
 
         let healthy = pressure.rate.is_infinite()
             && !pressure.process_pressure
-            && (pressure.soft == 0 || pressure.usage as f64 <= pressure.soft as f64 * 0.95);
+            && (pressure.soft == 0
+                || pressure.usage as f64 <= pressure.soft as f64 * HEALTHY_SOFT_RATIO);
         if !healthy {
             self.growth_healthy_since = None;
             self.growth_idle_since = None;
@@ -893,11 +900,41 @@ impl Policy {
         }
     }
 
+    /// Qualify on distinct source observations so repeated polls cannot turn
+    /// one flat sample into five seconds of evidence.
+    fn stale_floor_probe_ready(
+        &mut self,
+        pressure: Pressure,
+        previous: Option<(Instant, u64)>,
+    ) -> bool {
+        if !self.recovering_stale_floor
+            || self.emergency_active
+            || pressure.usage as f64 <= pressure.soft as f64 * HEALTHY_SOFT_RATIO
+            || pressure.usage >= pressure.soft
+            || self.inflight_bytes > self.max_pending_bytes / 10
+        {
+            self.near_soft_stable_since = None;
+            return false;
+        }
+        let at = pressure.observed_at;
+        if let Some((last, usage)) = previous {
+            if at == last {
+                return false;
+            }
+            if at < last || at.duration_since(last) > STALE_AFTER || pressure.usage > usage {
+                self.near_soft_stable_since = None;
+            }
+        }
+        let since = *self.near_soft_stable_since.get_or_insert(at);
+        at.saturating_duration_since(since) >= HEALTHY_WINDOW && !self.global_fallback
+    }
+
     fn control(&mut self, now: Instant, pressure: Pressure) {
         self.last_control = Some(now);
         let tick = self.window_tick(now);
+        let previous = self.last_fresh_observation;
         if pressure.is_fresh() {
-            self.last_fresh_observation = Some(pressure.observed_at);
+            self.last_fresh_observation = Some((pressure.observed_at, pressure.usage));
             self.observe_growth(pressure, tick);
         }
         let emergency = self.emergency_reason(pressure, now);
@@ -917,7 +954,8 @@ impl Policy {
         let recovering = pressure.rate.is_infinite()
             && pressure.age <= STALE_AFTER
             && !pressure.process_pressure
-            && (pressure.soft == 0 || pressure.usage as f64 <= pressure.soft as f64 * 0.95)
+            && (pressure.soft == 0
+                || pressure.usage as f64 <= pressure.soft as f64 * HEALTHY_SOFT_RATIO)
             && self.inflight_bytes <= self.max_pending_bytes / 10;
         if recovering && emergency.is_none() {
             self.healthy_since.get_or_insert(now);
@@ -925,10 +963,15 @@ impl Policy {
             self.healthy_since = None;
         }
         if !pressure.is_fresh() {
+            self.near_soft_stable_since = None;
             if emergency.is_some() {
-                self.memory_rate = pressure.min_rate.max(1.0);
+                let floor = pressure.min_rate.max(1.0);
+                self.recovering_stale_floor |= self.memory_rate > floor;
+                self.memory_rate = floor;
             }
         } else if pressure.rate.is_finite() || self.growth_rate_limit.is_finite() {
+            self.recovering_stale_floor = false;
+            self.near_soft_stable_since = None;
             self.memory_rate = pressure.rate.min(self.growth_rate_limit).max(0.0);
             self.last_recovery_step = now;
         } else if self.memory_rate.is_finite() || self.global_fallback {
@@ -939,12 +982,22 @@ impl Policy {
             let healthy = self
                 .healthy_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= HEALTHY_WINDOW);
+            if emergency.is_some() {
+                self.recovering_stale_floor = false;
+            }
+            let probe_ready = self.stale_floor_probe_ready(pressure, previous);
             if healthy && !self.has_pending() && self.balance >= 0.0 {
+                self.recovering_stale_floor = false;
                 self.memory_rate = f64::INFINITY;
-            } else if healthy
+            } else if (healthy || probe_ready)
                 && now.saturating_duration_since(self.last_recovery_step) >= Duration::from_secs(1)
             {
-                self.memory_rate *= RECOVERY_RATE_FACTOR;
+                let mut next = self.memory_rate * RECOVERY_RATE_FACTOR;
+                if probe_ready {
+                    let queued_rate = self.pending_bytes as f64 / HEALTHY_WINDOW.as_secs_f64();
+                    next = next.min(self.demand_rate(tick).max(queued_rate));
+                }
+                self.memory_rate = self.memory_rate.max(next);
                 self.last_recovery_step = now;
             }
         }

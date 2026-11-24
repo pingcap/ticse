@@ -351,6 +351,112 @@ fn test_cancelling_last_queued_request_finishes_draining_exit() {
     assert_eq!(policy.snapshot().inflight_requests, 0);
 }
 
+fn stale_floor_sample(origin: Instant, seconds: u64, usage: u64) -> Pressure {
+    Pressure {
+        min_rate: 100.0,
+        ..sample(origin + Duration::from_secs(seconds), usage, f64::INFINITY)
+    }
+}
+
+fn policy_after_stale_cut(origin: Instant) -> Policy {
+    let mut policy = policy_at(origin);
+    let initial = stale_floor_sample(origin, 0, 970);
+    policy.tick(origin, initial, true);
+    let age = Duration::from_secs(7);
+    policy.tick(origin + age, Pressure { age, ..initial }, true);
+    assert_eq!(policy.snapshot().total_rate, initial.min_rate);
+    assert!(policy.snapshot().global_fallback);
+    policy
+}
+
+#[test]
+fn test_stale_floor_recovers_at_97_percent_only_with_stable_samples_and_demand() {
+    let origin = Instant::now();
+    let mut policy = policy_after_stale_cut(origin);
+    for seconds in 8..=12 {
+        let p = stale_floor_sample(origin, seconds, 970);
+        policy.record_offered(1, 105, p.observed_at);
+        policy.tick(p.observed_at, p, true);
+        assert_eq!(policy.snapshot().total_rate, 100.0);
+    }
+
+    // A control poll of the previous sample cannot finish the five-second window.
+    let p = stale_floor_sample(origin, 12, 970);
+    let age = Duration::from_secs(1);
+    policy.tick(p.observed_at + age, Pressure { age, ..p }, true);
+    assert_eq!(policy.snapshot().total_rate, 100.0);
+    for (seconds, offered, expected) in [(14, 105, 105.0), (15, 1000, 105.0 * 1.1)] {
+        let p = stale_floor_sample(origin, seconds, 970);
+        policy.record_offered(1, offered, p.observed_at);
+        policy.tick(p.observed_at, p, true);
+        assert_eq!(policy.snapshot().total_rate, expected);
+    }
+    let p = stale_floor_sample(origin, 15, 970);
+    let half = Duration::from_millis(500);
+    let at = p.observed_at + half;
+    policy.tick(
+        at,
+        Pressure {
+            observed_at: at,
+            ..p
+        },
+        true,
+    );
+    assert_eq!(policy.snapshot().total_rate, 105.0 * 1.1);
+
+    // Once demand ages out the finite budget holds, even with fresh samples.
+    for seconds in 21..=28 {
+        let p = stale_floor_sample(origin, seconds, 970);
+        policy.tick(p.observed_at, p, true);
+        assert_eq!(policy.snapshot().total_rate, 105.0 * 1.1);
+    }
+    for seconds in 29..=34 {
+        let p = stale_floor_sample(origin, seconds, 950);
+        policy.tick(p.observed_at, p, true);
+        assert_eq!(policy.snapshot().total_rate.is_infinite(), seconds == 34);
+    }
+}
+
+#[test]
+fn test_stale_floor_probe_stops_on_growth_near_97_percent_and_requalifies() {
+    let origin = Instant::now();
+    let mut policy = policy_after_stale_cut(origin);
+    let first_step = 100.0 * RECOVERY_RATE_FACTOR;
+    for seconds in 8..=24 {
+        let usage = 970 + seconds.clamp(13, 19) - 13;
+        let p = stale_floor_sample(origin, seconds, usage);
+        policy.record_offered(1, 1000, p.observed_at);
+        policy.tick(p.observed_at, p, true);
+        let expected = match seconds {
+            8..=12 => 100.0,
+            13..=23 => first_step,
+            _ => first_step * RECOVERY_RATE_FACTOR,
+        };
+        assert_eq!(policy.snapshot().total_rate, expected, "second {seconds}");
+    }
+}
+
+#[test]
+fn test_near_soft_probe_requires_a_stale_cut_and_uninterrupted_samples() {
+    let origin = Instant::now();
+    let mut stale = policy_after_stale_cut(origin);
+    let mut finite = policy_at(origin);
+    let p = stale_floor_sample(origin, 0, 1000);
+    finite.tick(origin, Pressure { rate: 100.0, ..p }, true);
+    for seconds in [8, 9, 10, 11, 15, 16, 17, 18, 19, 20] {
+        let p = stale_floor_sample(origin, seconds, 970);
+        for policy in [&mut stale, &mut finite] {
+            policy.record_offered(1, 1000, p.observed_at);
+            policy.tick(p.observed_at, p, true);
+        }
+        assert_eq!(finite.snapshot().total_rate, 100.0);
+        assert_eq!(
+            stale.snapshot().total_rate,
+            if seconds == 20 { 100.0 * 1.1 } else { 100.0 }
+        );
+    }
+}
+
 #[test]
 fn test_stale_budget_expires_from_the_last_fresh_observation() {
     let origin = Instant::now();

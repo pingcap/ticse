@@ -94,7 +94,11 @@ seconds. During a sampling gap the controller holds the last effective memory
 budget until six seconds after the last valid observation. Beyond that age, or
 without a valid observation, it uses the Store minimum and enters all-tenant
 fallback. Recovery from emergency fallback requires fresh healthy observations,
-a protection hold and gradual budget recovery while work or debt remains.
+a protection hold and gradual budget recovery while work or debt remains. If stale
+sampling cut the budget to the minimum, five seconds of fresh, non-increasing
+usage above 95% and below 100% of the soft limit permit a demand-driven increase
+of at most 10% per second after the hold. Increased usage restarts the sample
+window. Full release still requires the existing healthy window at or below 95%.
 
 A full tenant metadata table rejects writes that require a new entry. Existing
 tenants continue under the current Store memory curve and learned growth cap.
