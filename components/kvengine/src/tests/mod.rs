@@ -2662,7 +2662,7 @@ fn test_refresh_stats() {
     assert_eq!(shard.get_max_ts(), 150); // max(WRITE_CF, EXTRA_CF)
     assert_eq!(shard.get_estimated_kv_size(), 3780); // 100*27 + 120*9
     assert_eq!(load_u64(&shard.lv2plus_max_ts), 102); // max(WRITE_CF & Level 2+)
-    assert_eq!(load_u64(&shard.lv2plus_tombs), 100); // WRITE_CF & Level 2+ only
+    assert_eq!(load_u64(&shard.lv2plus_latest_tombs), 100); // WRITE_CF & Level 2+ only
     assert_eq!(load_u64(&shard.lv2plus_entries_write_cf), 200); // WRITE_CF & Level 2+ only
 }
 

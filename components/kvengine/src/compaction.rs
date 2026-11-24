@@ -2973,14 +2973,10 @@ impl Engine {
             lower_size,
             ..
         } = pick;
-        let upper_level_table_ids: Vec<_> = upper_level_candidates[upper_left_idx..upper_right_idx]
-            .iter()
-            .map(|t| t.id())
-            .collect();
-        let lower_level_table_ids: Vec<_> = lower_tables[lower_left_idx..lower_right_idx]
-            .iter()
-            .map(|t| t.id())
-            .collect();
+        let upper_tables = &upper_level_candidates[upper_left_idx..upper_right_idx];
+        let lower_tables = &lower_tables[lower_left_idx..lower_right_idx];
+        let upper_level_table_ids: Vec<_> = upper_tables.iter().map(|t| t.id()).collect();
+        let lower_level_table_ids: Vec<_> = lower_tables.iter().map(|t| t.id()).collect();
         // A file-level GC pick above `bottommost_level - 1` takes the
         // metadata-only move-down: the moved file stays inside the tick's
         // scan range and is re-picked one level lower on the next trigger.
@@ -2998,7 +2994,7 @@ impl Engine {
             comp.set_cf(cf as i32);
             comp.set_level(level as u32);
             comp.set_top_deletes(upper_level_table_ids);
-            let tbl_creates = upper_level_candidates[upper_left_idx..upper_right_idx]
+            let tbl_creates = upper_tables
                 .iter()
                 .map(|top_tbl| top_tbl.to_table_create(cf as usize, level + 1))
                 .collect::<Vec<_>>();
@@ -3007,24 +3003,11 @@ impl Engine {
             cs.set_compaction(comp);
             return Some(Ok(cs));
         }
-        let mut has_overlap = false;
-        let mut kr = KeyRange::default();
-        // The range for overlapping check should include both upper level and lower
-        // level.
-        kr.update(&upper_level_candidates[upper_left_idx..upper_right_idx]);
-        kr.update(&lower_tables[lower_left_idx..lower_right_idx]);
-        for lvl_idx in (level + 1)..scf.levels.len() {
-            let lh = &scf.levels[lvl_idx];
-            let (left, right) = kr.data_bound().get_overlap_data_sets(&lh.tables);
-            if left < right {
-                has_overlap = true;
-            }
-        }
         let bt_config = if cf as usize == WRITE_CF {
             let min_blob_size = self.opts.blob_table_build_options.min_blob_size;
-            let estimated_blob_size = upper_level_candidates[upper_left_idx..upper_right_idx]
+            let estimated_blob_size = upper_tables
                 .iter()
-                .chain(&lower_tables[lower_left_idx..lower_right_idx])
+                .chain(lower_tables)
                 .map(|t| estimate_blob_size(t, min_blob_size))
                 .sum();
             self.get_blob_table_build_options_for_inputs(shard, estimated_blob_size)
@@ -3036,13 +3019,13 @@ impl Engine {
         // wire slot an id goes into, so `FileMeta.level` must stay the table's real
         // level, which is what `can_use_ia()` tests. `upper_level` is
         // `scf.levels[level - 1]`, which holds level `level`.
-        for tbl in &upper_level_candidates[upper_left_idx..upper_right_idx] {
+        for tbl in upper_tables {
             req.input_files.insert(
                 tbl.id(),
                 FileMeta::from_table(&tbl.to_table_create(cf as usize, level)),
             );
         }
-        for tbl in &lower_tables[lower_left_idx..lower_right_idx] {
+        for tbl in lower_tables {
             req.input_files.insert(
                 tbl.id(),
                 FileMeta::from_table(&tbl.to_table_create(cf as usize, level + 1)),
@@ -3071,7 +3054,11 @@ impl Engine {
             cf,
             level: req_level,
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
-            keep_latest_obsolete_tombstone: has_overlap,
+            keep_latest_obsolete_tombstone: scf.has_overlap_below_inputs(
+                level,
+                upper_tables,
+                lower_tables,
+            ),
             upper_level: req_upper_ids,
             lower_level: req_lower_ids,
             sst_config,
@@ -4872,42 +4859,6 @@ impl PartialEq for CompactionPriority {
 }
 
 impl Eq for CompactionPriority {}
-
-#[derive(Clone, Default)]
-pub(crate) struct KeyRange {
-    pub left: Bytes,
-    pub right: Bytes,
-}
-
-impl KeyRange {
-    pub(crate) fn left_key(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.left)
-    }
-
-    pub(crate) fn right_key(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.right)
-    }
-
-    pub(crate) fn update(&mut self, tables: &[SsTable]) {
-        if tables.is_empty() {
-            return;
-        }
-        let lower_smallest = tables.first().unwrap().smallest();
-        if self.left.is_empty() || lower_smallest < self.left_key() {
-            self.left = Bytes::copy_from_slice(lower_smallest.deref());
-        }
-        let lower_biggest = tables.last().unwrap().biggest();
-        if lower_biggest > self.right_key() {
-            self.right = Bytes::copy_from_slice(lower_biggest.deref());
-        }
-    }
-}
-
-impl BoundedDataSet for KeyRange {
-    fn data_bound(&self) -> DataBound<'_> {
-        DataBound::new(self.left_key(), self.right_key(), true)
-    }
-}
 
 /// `streamed_inputs` is `Some` only when `tbl_ids` form ONE SST level in key
 /// order, the group `open_inputs` opened them as. Ids it did not open, and

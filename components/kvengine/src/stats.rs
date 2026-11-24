@@ -1074,6 +1074,7 @@ pub struct LevelStatsLite {
     // The followings are for WRITE_CF & level 2+ only.
     pub lv2plus_max_ts: u64,
     pub lv2plus_tombs: u64,
+    pub lv2plus_latest_tombs: u64,
     pub lv2plus_entries_write_cf: u64,
     pub lv2plus_data_size: u64,
     pub lv2plus_old_data_size: u64,
@@ -1133,6 +1134,7 @@ impl LevelStatsLite {
             self.ia_num_tables += other.ia_num_tables;
             self.lv2plus_max_ts = cmp::max(self.lv2plus_max_ts, other.lv2plus_max_ts);
             self.lv2plus_tombs += other.lv2plus_tombs;
+            self.lv2plus_latest_tombs += other.lv2plus_latest_tombs;
             self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
             self.lv2plus_data_size += other.lv2plus_data_size;
             self.lv2plus_old_data_size += other.lv2plus_old_data_size;

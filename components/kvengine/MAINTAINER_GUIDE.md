@@ -1080,8 +1080,8 @@ Why:
 - Base size and level ratios determine pressure.
 - File GC can admit a shard-owned L1 SST above its usual byte limit when
   latest L1 deletions and mature history exceed the configured fraction of
-  all input records. L2 history earns credit once its SST is below the safe
-  point and fully shard-owned. This pick skips neighbor expansion so the
+  all input records. L1 deletions count only when the merge can drop them
+  (no deeper overlap). L2 history counts in mature, shard-owned SSTs. This pick skips neighbor expansion so the
   files merged are exactly those evaluated.
 
 Why:
@@ -1102,7 +1102,8 @@ Why:
   before local file GC removes obsolete ones.
 - Once WRITE_CF L2+ `max_ts` is below the GC safe point, tombstone GC applies
   its count and ratio thresholds to L2+ and all L1 SSTs with `max_ts` below
-  that point. L1 credits only confirmed latest deletions owned by the shard.
+  that point. Both use confirmed latest deletions from the SST footer. Shared
+  L1 files contribute only to the entry count.
 - Old-version-data GC uses compressed old data block bytes from the SST footer
   when L2+ `max_ts` is at or below the GC safe point.
   It requires both `kvengine.compaction-old-data-size` and

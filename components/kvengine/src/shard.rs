@@ -172,11 +172,12 @@ pub struct Shard {
 
     // Used for GC major compaction. Stats are collected from WRITE_CF & level 2+ only.
     pub(crate) lv2plus_max_ts: AtomicU64, // the max_ts of sst files
-    pub(crate) lv2plus_tombs: AtomicU64,  // number of tombstone entries
+    pub(crate) lv2plus_latest_tombs: AtomicU64,
     pub(crate) lv2plus_entries_write_cf: AtomicU64, // number of entries in WRITE_CF
     pub(crate) lv2plus_data_size: AtomicU64,
     pub(crate) lv2plus_old_data_size: AtomicU64,
-    pub(crate) lv2plus_old_entries: AtomicU64, // number of old-version entries
+    // File GC also scans deep levels for historical data in legacy SSTs.
+    pub(crate) lv2plus_has_obsolete_entries: AtomicBool,
 
     // Earliest safe point for a file-GC candidate under the current layout and
     // configuration. For L1 this can depend on when overlapping L2 history matures.
@@ -438,11 +439,11 @@ impl Shard {
             store_usage_stats: RwLock::new(ShardStoreUsageStats::default()),
             sst_max_ts: Default::default(),
             lv2plus_max_ts: Default::default(),
-            lv2plus_tombs: Default::default(),
+            lv2plus_latest_tombs: Default::default(),
             lv2plus_entries_write_cf: Default::default(),
             lv2plus_data_size: Default::default(),
             lv2plus_old_data_size: Default::default(),
-            lv2plus_old_entries: Default::default(),
+            lv2plus_has_obsolete_entries: Default::default(),
             file_gc_candidate_min_max_ts: AtomicU64::new(u64::MAX),
             lv1plus_min_lock_file_max_ts: Default::default(),
             lv1_min_max_extra_ts: Default::default(),
@@ -1038,14 +1039,17 @@ impl Shard {
         store_u64(&self.estimated_columnar_kv_size, lv_stats.columnar_kv_size);
 
         store_u64(&self.lv2plus_max_ts, lv_stats.lv2plus_max_ts);
-        store_u64(&self.lv2plus_tombs, lv_stats.lv2plus_tombs);
+        store_u64(&self.lv2plus_latest_tombs, lv_stats.lv2plus_latest_tombs);
         store_u64(
             &self.lv2plus_entries_write_cf,
             lv_stats.lv2plus_entries_write_cf,
         );
         store_u64(&self.lv2plus_data_size, lv_stats.lv2plus_data_size);
         store_u64(&self.lv2plus_old_data_size, lv_stats.lv2plus_old_data_size);
-        store_u64(&self.lv2plus_old_entries, lv_stats.lv2plus_old_entries);
+        self.lv2plus_has_obsolete_entries.store(
+            lv_stats.lv2plus_tombs != 0 || lv_stats.lv2plus_old_entries != 0,
+            Ordering::Relaxed,
+        );
         store_u64(
             &self.lv1plus_min_lock_file_max_ts,
             lv_stats.lv1plus_min_max_lock_ts,
@@ -2777,12 +2781,8 @@ impl Shard {
         if lv2plus_max_ts >= gc_safe_point {
             return (0, 0);
         }
-        let mut tombs = self.lv2plus_tombs.load(Ordering::Relaxed);
+        let mut tombs = self.lv2plus_latest_tombs.load(Ordering::Relaxed);
         let mut write_entries = self.lv2plus_entries_write_cf.load(Ordering::Relaxed);
-        if tombs > write_entries {
-            // Legacy L2+ counters can include historical deletions. L1 can still qualify.
-            tombs = 0;
-        }
         let l1 = data.get_cf(WRITE_CF).get_level(1);
         for tbl in l1.tables.iter().filter(|tbl| tbl.max_ts < gc_safe_point) {
             if self.contains_bound(tbl.data_bound()) {
@@ -2803,15 +2803,13 @@ impl Shard {
         level: usize,
         gc_safe_point: u64,
     ) -> Option<(usize, FileGcCandidate)> {
-        let next_level_tables = scf.next_level_tables(level);
         let mut best = None;
         let mut best_ratio = 0.0;
         for (candidate_idx, tbl) in scf.get_level(level).tables.iter().enumerate() {
             if tbl.max_ts > gc_safe_point {
                 continue;
             }
-            let Some(candidate) = self.evaluate_file_gc_l1plus_ratio(tbl, level, next_level_tables)
-            else {
+            let Some(candidate) = self.evaluate_file_gc_l1plus_ratio(scf, tbl, level) else {
                 continue;
             };
             if candidate.min_safe_point <= gc_safe_point && candidate.reclaim_ratio > best_ratio {
@@ -2831,14 +2829,15 @@ impl Shard {
     /// hint share this so their per-file gates cannot drift.
     fn evaluate_file_gc_l1plus_ratio(
         &self,
+        scf: &ShardCf,
         tbl: &SsTable,
         level: usize,
-        next_level_tables: &[SsTable],
     ) -> Option<FileGcCandidate> {
         let ratio = file_gc_ratio(tbl)?;
         if ratio < self.opt.file_gc_compaction_ratio() {
             return None;
         }
+        let next_level_tables = scf.next_level_tables(level);
         let (left, right) = tbl.data_bound().get_overlap_data_sets(next_level_tables);
         let overlapping_tables = &next_level_tables[left..right];
         let overlap_bytes = Engine::sum_tbl_size(overlapping_tables);
@@ -2847,7 +2846,7 @@ impl Shard {
         let min_safe_point = if within_byte_limit {
             tbl.max_ts
         } else if level == 1 {
-            self.l1_input_reclaim_safe_point(tbl, overlapping_tables)?
+            self.l1_input_reclaim_safe_point(scf, tbl, overlapping_tables)?
         } else {
             return None;
         };
@@ -2863,12 +2862,22 @@ impl Shard {
     /// Earliest safe point where the reclaimable share of this exact merge
     /// input exceeds the threshold. Shared SSTs provide no shard-local
     /// garbage counts.
-    fn l1_input_reclaim_safe_point(&self, tbl: &SsTable, overlapping: &[SsTable]) -> Option<u64> {
+    fn l1_input_reclaim_safe_point(
+        &self,
+        scf: &ShardCf,
+        tbl: &SsTable,
+        overlapping: &[SsTable],
+    ) -> Option<u64> {
         if tbl.entries == 0 || !self.contains_bound(tbl.data_bound()) {
             return None;
         }
         let mut records = u64::from(tbl.entries) + u64::from(tbl.old_entries);
-        let mut reclaimable = u64::from(tbl.latest_tombs) + u64::from(tbl.old_entries);
+        let mut reclaimable = u64::from(tbl.old_entries);
+        if tbl.latest_tombs > 0
+            && !scf.has_overlap_below_inputs(1, std::slice::from_ref(tbl), overlapping)
+        {
+            reclaimable += u64::from(tbl.latest_tombs);
+        }
         let mut pending_history = Vec::new();
         for lower in overlapping {
             if lower.entries == 0 {
@@ -2883,7 +2892,7 @@ impl Shard {
                 }
             }
         }
-        let threshold = self.opt.file_gc_l1_input_tombstone_ratio();
+        let threshold = self.opt.file_gc_l1_input_reclaim_ratio();
         let qualifies = |count: u64| count as f64 / records as f64 > threshold;
         if qualifies(reclaimable) {
             return Some(tbl.max_ts);
@@ -2951,9 +2960,7 @@ impl Shard {
         if !self.opt.file_gc_compaction_allow_l3() {
             end = end.saturating_sub(1);
         }
-        if self.lv2plus_tombs.load(Ordering::Relaxed) == 0
-            && self.lv2plus_old_entries.load(Ordering::Relaxed) == 0
-        {
+        if !self.lv2plus_has_obsolete_entries.load(Ordering::Relaxed) {
             end = end.min(1);
         }
         &scf.levels[..end]
@@ -3148,11 +3155,8 @@ impl Shard {
 
         let scf = data.get_cf(WRITE_CF);
         for level in self.file_gc_levels(scf) {
-            let next_level_tables = scf.next_level_tables(level.level);
             for tbl in level.tables.iter() {
-                if let Some(candidate) =
-                    self.evaluate_file_gc_l1plus_ratio(tbl, level.level, next_level_tables)
-                {
+                if let Some(candidate) = self.evaluate_file_gc_l1plus_ratio(scf, tbl, level.level) {
                     min_max_ts = min_max_ts.min(candidate.min_safe_point);
                 }
             }
@@ -4426,6 +4430,15 @@ impl ShardDataCore {
             if cf == WRITE_CF {
                 stats.engine_metrics.tombstones += tbl.tombs as u64 / divisor;
                 stats.engine_metrics.kv_size += tbl.kv_size / divisor;
+                if level.level >= 2 {
+                    stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
+                    stats.lv2plus_tombs += u64::from(tbl.tombs) / divisor;
+                    stats.lv2plus_latest_tombs += u64::from(tbl.latest_tombs) / divisor;
+                    stats.lv2plus_entries_write_cf += u64::from(tbl.entries) / divisor;
+                    stats.lv2plus_data_size += tbl.size() / divisor;
+                    stats.lv2plus_old_data_size += tbl.old_data_size() / divisor;
+                    stats.lv2plus_old_entries += u64::from(tbl.old_entries) / divisor;
+                }
             }
             stats.engine_metrics.max_ts = max_ts_by_cf(stats.engine_metrics.max_ts, cf, tbl.max_ts);
             if partial {
@@ -4435,14 +4448,6 @@ impl ShardDataCore {
                 stats.entries += tbl.entries as u64 / 2;
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size / 2;
-                    if level.level >= 2 {
-                        stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
-                        stats.lv2plus_tombs += tbl.tombs as u64 / 2;
-                        stats.lv2plus_entries_write_cf += tbl.entries as u64 / 2;
-                        stats.lv2plus_data_size += tbl.size() / 2;
-                        stats.lv2plus_old_data_size += tbl.old_data_size() / 2;
-                        stats.lv2plus_old_entries += tbl.old_entries as u64 / 2;
-                    }
                 }
             } else {
                 stats.data_size += tbl.size();
@@ -4450,14 +4455,6 @@ impl ShardDataCore {
                 stats.entries += tbl.entries as u64;
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size;
-                    if level.level >= 2 {
-                        stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
-                        stats.lv2plus_tombs += tbl.tombs as u64;
-                        stats.lv2plus_entries_write_cf += tbl.entries as u64;
-                        stats.lv2plus_data_size += tbl.size();
-                        stats.lv2plus_old_data_size += tbl.old_data_size();
-                        stats.lv2plus_old_entries += tbl.old_entries as u64;
-                    }
                 } else if cf == LOCK_CF {
                     let max_lock_ts = tbl.get_max_lock_ts();
                     if stats.lv1plus_min_max_lock_ts == 0
@@ -4754,6 +4751,27 @@ impl ShardCf {
         self.levels
             .get(level)
             .map_or(&[], |next| next.tables.as_slice())
+    }
+
+    /// A merge must keep its latest deletion markers if older values could
+    /// survive below either input level, anywhere in the combined key range.
+    pub(crate) fn has_overlap_below_inputs(
+        &self,
+        level: usize,
+        upper: &[SsTable],
+        lower: &[SsTable],
+    ) -> bool {
+        let mut start = upper[0].smallest();
+        let mut end = upper.last().unwrap().biggest();
+        if let (Some(first), Some(last)) = (lower.first(), lower.last()) {
+            start = start.min(first.smallest());
+            end = end.max(last.biggest());
+        }
+        let bound = DataBound::new(start, end, true);
+        self.levels
+            .iter()
+            .skip(level + 1)
+            .any(|level| bound.find_overlap(&level.tables, true).is_some())
     }
 
     pub(crate) fn set_level(&mut self, level_handler: LevelHandler) {
