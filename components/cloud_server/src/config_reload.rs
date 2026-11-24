@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Startup-equivalent candidate resolution. This module does not apply changes
-//! or expose an HTTP route. Environment and resource limits are
-//! process-immutable.
+//! File-based config reload: startup-equivalent candidate resolution and one
+//! reload attempt of the startup config file. Environment and resource limits
+//! are process-immutable.
 
 use std::{collections::BTreeSet, path::PathBuf};
 
 use serde::Serialize;
 use tikv::config::{
-    TikvConfig, check_critical_config_for_reload,
+    ConfigController, ReloadError, TikvConfig, check_critical_config_for_reload,
     reload::{ComparisonError, changed_fields},
 };
 
@@ -183,6 +183,113 @@ impl ResolvedConfig {
     }
 }
 
+/// The result of one reload attempt. Serialized as the response body, with
+/// `code` naming the variant. Holds digests and field names only, never config
+/// values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ReloadOutcome {
+    /// Every changed field was applied by its config manager.
+    Reloaded {
+        applied_sha256: String,
+        changed_fields: Vec<String>,
+        overridden_fields: Vec<OverrideDiagnostic>,
+    },
+    /// The file already matches the live config. `changed_fields` is always
+    /// empty; it is kept so that both successes have the same fields.
+    Unchanged {
+        applied_sha256: String,
+        changed_fields: Vec<String>,
+        overridden_fields: Vec<OverrideDiagnostic>,
+    },
+    /// The expected digest is not 64 lowercase hexadecimal characters.
+    InvalidRequest,
+    /// The file cannot be parsed, has unknown fields, or fails validation or
+    /// the startup compatibility check.
+    InvalidConfig,
+    /// These changed fields cannot be applied at runtime. Nothing was applied.
+    RestartRequired { fields: Vec<String> },
+    /// An earlier update failed while applying or included a change the dry
+    /// runs do not accept, or a reload did not converge; only a restart
+    /// recovers.
+    RuntimeStateUncertain,
+    /// The file does not have the expected content, for example because the
+    /// mount has not been updated yet.
+    ConfigContentMismatch {
+        expected_sha256: String,
+        observed_sha256: String,
+    },
+    /// The startup config file cannot be read.
+    ConfigReadFailed,
+    /// A config manager failed to apply its change. Changes to other modules
+    /// may have been applied.
+    ApplyFailed,
+}
+
+impl ReloadContext {
+    /// Reloads the startup config file if its content has `expected_sha256`.
+    ///
+    /// The digest is checked on the same bytes that are then resolved, and
+    /// `UpdateGuard::reload` applies the result only if every change can be
+    /// applied at runtime. The file is never written.
+    pub fn reload(&self, controller: &ConfigController, expected_sha256: &str) -> ReloadOutcome {
+        if !is_sha256_hex(expected_sha256) {
+            return ReloadOutcome::InvalidRequest;
+        }
+        // Hold the update lock from reading the file to applying it, so a
+        // `POST /config` that persists to the same file cannot run in between.
+        let updates = controller.lock_updates();
+        if self.config_path.as_os_str().is_empty() {
+            return ReloadOutcome::ConfigReadFailed;
+        }
+        let Ok(contents) = std::fs::read(&self.config_path) else {
+            return ReloadOutcome::ConfigReadFailed;
+        };
+        let observed_sha256 = hex::encode(openssl::sha::sha256(&contents));
+        if observed_sha256 != expected_sha256 {
+            return ReloadOutcome::ConfigContentMismatch {
+                expected_sha256: expected_sha256.to_owned(),
+                observed_sha256,
+            };
+        }
+        let Ok(contents) = std::str::from_utf8(&contents) else {
+            return ReloadOutcome::InvalidConfig;
+        };
+        let resolved = match self.resolve(contents) {
+            Ok(resolved) => resolved,
+            Err(ResolutionError::NoConfigFile) => return ReloadOutcome::ConfigReadFailed,
+            Err(_) => return ReloadOutcome::InvalidConfig,
+        };
+        // Settings consumed before validation never change at runtime. They can
+        // differ even when their validated values match, so they are compared
+        // with the startup settings rather than the live config.
+        let startup_fields = self.startup.changed_fields(&resolved.startup);
+        match updates.reload(&resolved.config, startup_fields) {
+            Ok(changed_fields) if changed_fields.is_empty() => ReloadOutcome::Unchanged {
+                applied_sha256: observed_sha256,
+                changed_fields,
+                overridden_fields: resolved.overrides,
+            },
+            Ok(changed_fields) => ReloadOutcome::Reloaded {
+                applied_sha256: observed_sha256,
+                changed_fields,
+                overridden_fields: resolved.overrides,
+            },
+            Err(ReloadError::Invalid | ReloadError::Comparison) => ReloadOutcome::InvalidConfig,
+            Err(ReloadError::RestartRequired(fields)) => ReloadOutcome::RestartRequired { fields },
+            Err(ReloadError::ApplyFailed) => ReloadOutcome::ApplyFailed,
+            Err(ReloadError::RuntimeStateUncertain) => ReloadOutcome::RuntimeStateUncertain,
+        }
+    }
+}
+
+fn is_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn observe_overrides(
     before: &TikvConfig,
     after: &TikvConfig,
@@ -244,6 +351,206 @@ mod tests {
             "[storage]\ndata-dir = {:?}\n{fields}",
             dir.path().join("data").display().to_string()
         )
+    }
+
+    /// Applies every split change, or fails every dispatch.
+    struct SplitCfgMgr {
+        fail: bool,
+    }
+
+    impl online_config::ConfigManager for SplitCfgMgr {
+        fn dispatch(&mut self, _: online_config::ConfigChange) -> online_config::Result<()> {
+            if self.fail {
+                return Err("injected dispatch failure".into());
+            }
+            Ok(())
+        }
+
+        fn dry_run(&self, change: &online_config::ConfigChange) -> online_config::ConfigChange {
+            change.clone()
+        }
+    }
+
+    /// Publishes a startup config file and starts the live config from it, as
+    /// startup does.
+    fn reload_fixture(fail: bool) -> (ReloadContext, ConfigController, tempfile::TempDir) {
+        let (context, dir) = fixture();
+        let text = file_in(&dir, "");
+        std::fs::write(&context.config_path, &text).unwrap();
+        let controller = ConfigController::new(context.resolve(&text).unwrap().config);
+        controller.register(tikv::config::Module::Split, Box::new(SplitCfgMgr { fail }));
+        (context, controller, dir)
+    }
+
+    fn sha256(contents: &[u8]) -> String {
+        hex::encode(openssl::sha::sha256(contents))
+    }
+
+    #[test]
+    fn test_reload_verifies_the_digest_of_the_bytes_it_resolves() {
+        let (context, controller, dir) = reload_fixture(false);
+        let text = file_in(&dir, "");
+        let digest = sha256(text.as_bytes());
+        for invalid in ["", "abc", &digest.to_uppercase(), &format!("{digest}0")] {
+            assert_eq!(
+                context.reload(&controller, invalid),
+                ReloadOutcome::InvalidRequest
+            );
+        }
+        let stale = sha256(b"stale");
+        assert_eq!(
+            context.reload(&controller, &stale),
+            ReloadOutcome::ConfigContentMismatch {
+                expected_sha256: stale.clone(),
+                observed_sha256: digest.clone(),
+            }
+        );
+        // Comments and whitespace are part of the content.
+        std::fs::write(&context.config_path, format!("{text}# comment\n")).unwrap();
+        assert!(matches!(
+            context.reload(&controller, &digest),
+            ReloadOutcome::ConfigContentMismatch { .. }
+        ));
+        for invalid in [&[0xff][..], b"private-key = ["] {
+            std::fs::write(&context.config_path, invalid).unwrap();
+            // The digest is compared before the content is parsed.
+            assert!(matches!(
+                context.reload(&controller, &digest),
+                ReloadOutcome::ConfigContentMismatch { .. }
+            ));
+            assert_eq!(
+                context.reload(&controller, &sha256(invalid)),
+                ReloadOutcome::InvalidConfig
+            );
+        }
+        std::fs::remove_file(&context.config_path).unwrap();
+        assert_eq!(
+            context.reload(&controller, &digest),
+            ReloadOutcome::ConfigReadFailed
+        );
+    }
+
+    #[test]
+    fn test_reload_applies_runtime_changes_and_then_reports_unchanged() {
+        let (context, controller, dir) = reload_fixture(false);
+        let text = file_in(&dir, "");
+        assert_eq!(
+            context.reload(&controller, &sha256(text.as_bytes())),
+            ReloadOutcome::Unchanged {
+                applied_sha256: sha256(text.as_bytes()),
+                changed_fields: vec![],
+                overridden_fields: vec![],
+            }
+        );
+
+        let changed = file_in(&dir, "[split]\nqps-threshold = 12345\n");
+        std::fs::write(&context.config_path, &changed).unwrap();
+        let digest = sha256(changed.as_bytes());
+        assert_eq!(
+            context.reload(&controller, &digest),
+            ReloadOutcome::Reloaded {
+                applied_sha256: digest.clone(),
+                changed_fields: vec!["split.qps-threshold".to_owned()],
+                overridden_fields: vec![],
+            }
+        );
+        assert_eq!(controller.get_current().split.qps_threshold, 12345);
+        // A retry, for example after a lost response, confirms convergence.
+        assert!(matches!(
+            context.reload(&controller, &digest),
+            ReloadOutcome::Unchanged { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&context.config_path).unwrap(),
+            changed
+        );
+    }
+
+    #[test]
+    fn test_reload_rejects_restart_only_changes_without_applying_any() {
+        let (context, controller, dir) = reload_fixture(false);
+        let current = controller.get_current();
+        let changed = file_in(
+            &dir,
+            "[split]\nqps-threshold = 12345\n[raftstore]\nraft-log-gc-threshold = 12345\n",
+        );
+        std::fs::write(&context.config_path, &changed).unwrap();
+        assert_eq!(
+            context.reload(&controller, &sha256(changed.as_bytes())),
+            ReloadOutcome::RestartRequired {
+                fields: vec!["raftstore.raft-log-gc-threshold".to_owned()],
+            }
+        );
+        assert_eq!(controller.get_current(), current);
+
+        // Settings consumed before validation are listed with the others.
+        let limit = current.memory_usage_limit.unwrap().0;
+        let changed = format!("memory-usage-limit = '{limit}B'\n{changed}");
+        std::fs::write(&context.config_path, &changed).unwrap();
+        assert_eq!(
+            context.reload(&controller, &sha256(changed.as_bytes())),
+            ReloadOutcome::RestartRequired {
+                fields: vec![
+                    "memory-usage-limit".to_owned(),
+                    "raftstore.raft-log-gc-threshold".to_owned(),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn test_reload_reports_apply_failure_and_then_uncertain_state() {
+        let (context, controller, dir) = reload_fixture(true);
+        let changed = file_in(&dir, "[split]\nqps-threshold = 12345\n");
+        std::fs::write(&context.config_path, &changed).unwrap();
+        let digest = sha256(changed.as_bytes());
+        assert_eq!(
+            context.reload(&controller, &digest),
+            ReloadOutcome::ApplyFailed
+        );
+        assert_eq!(
+            context.reload(&controller, &digest),
+            ReloadOutcome::RuntimeStateUncertain
+        );
+    }
+
+    #[test]
+    fn test_reload_outcome_is_serialized_with_its_code() {
+        assert_eq!(
+            serde_json::to_value(ReloadOutcome::InvalidRequest).unwrap(),
+            serde_json::json!({"code": "invalid_request"})
+        );
+        let outcome = ReloadOutcome::Unchanged {
+            applied_sha256: "digest".to_owned(),
+            changed_fields: vec![],
+            overridden_fields: vec![],
+        };
+        assert_eq!(
+            serde_json::to_value(outcome).unwrap(),
+            serde_json::json!({
+                "code": "unchanged",
+                "applied_sha256": "digest",
+                "changed_fields": [],
+                "overridden_fields": [],
+            })
+        );
+        let outcome = ReloadOutcome::Reloaded {
+            applied_sha256: "digest".to_owned(),
+            changed_fields: vec!["log.level".to_owned()],
+            overridden_fields: vec![OverrideDiagnostic {
+                field: "log.file.filename".to_owned(),
+                source: OverrideSource::CommandLine,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(outcome).unwrap(),
+            serde_json::json!({
+                "code": "reloaded",
+                "applied_sha256": "digest",
+                "changed_fields": ["log.level"],
+                "overridden_fields": [{"field": "log.file.filename", "source": "command_line"}],
+            })
+        );
     }
 
     #[test]
