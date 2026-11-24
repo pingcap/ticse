@@ -1,8 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use file_system::{IoPriority, IoType};
 use hyper::Method;
 use security::{HttpResult, RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::ServerCluster;
@@ -42,6 +43,54 @@ fn get_config(status_addr: String) -> serde_json::Value {
             .unwrap();
         serde_json::from_slice(&resp).unwrap()
     })
+}
+
+#[test]
+fn test_io_priorities_match_after_online_update_and_restart() {
+    use IoPriority::{High, Low, Medium};
+
+    test_util::init_log_for_test();
+    let node_ids = alloc_node_id_vec(1);
+    let node_id = node_ids[0];
+    let mut cluster = ServerCluster::new(node_ids, |_, _| {});
+    let status_addr = cluster.status_addr(node_id);
+    let expected = [
+        (IoType::Other, High),
+        (IoType::ForegroundRead, High),
+        (IoType::ForegroundWrite, High),
+        (IoType::Flush, High),
+        (IoType::LevelZeroCompaction, High),
+        (IoType::Compaction, Medium),
+        (IoType::Replication, High),
+        (IoType::LoadBalance, High),
+        (IoType::Gc, High),
+        (IoType::Import, Low),
+        (IoType::Export, High),
+    ];
+    let priorities = |cluster: &ServerCluster| {
+        let engine = cluster.get_kvengine(node_id);
+        expected.map(|(ty, _)| engine.io_rate_limiter().io_priority(ty))
+    };
+
+    // Starting without priority overrides preserves the all-High runtime map.
+    assert!(priorities(&cluster).iter().all(|p| *p == High));
+
+    // Inspect the limiter owned by the engine after the online updates.
+    update_config(
+        status_addr.clone(),
+        "storage.io-rate-limit.compaction-priority",
+        "medium",
+    );
+    update_config(status_addr, "storage.io-rate-limit.import-priority", "low");
+    let online = priorities(&cluster);
+    assert_eq!(online, expected.map(|(_, priority)| priority));
+
+    // Cold-start the same node with those explicit priorities.
+    cluster.restart_node(node_id, Duration::ZERO, false, |_, config| {
+        config.storage.io_rate_limit.compaction_priority = Medium;
+        config.storage.io_rate_limit.import_priority = Low;
+    });
+    assert_eq!(priorities(&cluster), online);
 }
 
 #[test]
