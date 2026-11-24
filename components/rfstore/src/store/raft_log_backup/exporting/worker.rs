@@ -559,10 +559,11 @@ impl Runner {
                 (None, Some("state_reset"))
             }
             Some(state) => {
+                let coverage = RaftLogBackupRegionState::from_ref(&state);
                 // Refreshing an existing initial snapshot requires advancing its index.
-                let reason = if state.get_initial_snapshot().index >= meta.data_sequence {
+                let reason = if coverage.get_initial_snapshot().index >= meta.data_sequence {
                     None
-                } else if state.exported_index < truncated_index {
+                } else if coverage.replay_index() < truncated_index {
                     Some("log_gc")
                 } else {
                     force_generate_initial_snapshot.then_some("forced_refresh")
@@ -590,11 +591,16 @@ impl Runner {
         let covered_index = snapshot_reason.map_or(state.exported_index, |_| {
             state.exported_index.max(meta.data_sequence)
         });
+        let replay_index = state.replay_index();
+        let replay_index =
+            snapshot_reason.map_or(replay_index, |_| replay_index.max(meta.data_sequence));
         let mut entries = Vec::new();
         if covered_index < preprocessed_index {
+            // A new replayable entry makes the preceding no-op suffix part of
+            // the archive again. The export GC fence keeps that suffix readable.
             self.raft.fetch_raft_entries_to(
                 peer_id,
-                covered_index + 1,
+                replay_index + 1,
                 preprocessed_index + 1,
                 None,
                 &mut entries,
@@ -614,11 +620,12 @@ impl Runner {
                     .with_label_values(&[reason])
                     .inc();
             }
-            let exported_index = entries.last().map_or(covered_index, |entry| entry.index);
+            let exported_index = entries.last().map_or(replay_index, |entry| entry.index);
             state.join(
                 rfenginepb::RaftLogBackupRegionState {
                     epoch_version: meta.ver,
                     exported_index,
+                    nop_after_index: exported_index,
                     dependency_objects,
                     ..Default::default()
                 }
@@ -813,12 +820,14 @@ mod tests {
             vec![entry(16, 13, b"uncommitted tail")],
         ]
         .concat();
-        let b_entries = vec![entry(21, 17, b"b-old"), entry(22, 19, b"b-new")];
+        let b_entries = vec![entry(21, 17, b""), entry(22, 19, b"b-new")];
         let c_entries = vec![entry(31, 21, b"c-old"), entry(32, 23, b"c-new")];
-        let a = exporter.seed(&a, 10, 15, Some(10), &history);
-        let b = exporter.seed(&b, 20, 22, Some(20), &b_entries);
-        let c = exporter.seed(&c, 30, 32, Some(30), &c_entries);
-        let caught_up = exporter.seed(&caught_up, 50, 50, Some(50), &[]);
+        let a = exporter.seed(&a, 10, 15, Some((10, 10)), &history);
+        // New writes cause the previous no-op suffix to be archived as part of
+        // the contiguous range.
+        let b = exporter.seed(&b, 20, 22, Some((20, 21)), &b_entries);
+        let c = exporter.seed(&c, 30, 32, Some((30, 30)), &c_entries);
+        let caught_up = exporter.seed(&caught_up, 50, 50, Some((50, 50)), &[]);
 
         let updates = exporter.publish(vec![c, caught_up, a, b], 3);
         let references = BTreeSet::from([
@@ -873,6 +882,40 @@ mod tests {
                 ((29, 311), c_entries),
             ])
         );
+    }
+
+    #[test]
+    fn test_idle_noop_suffix_reuses_coverage_without_uploading() {
+        use futures::StreamExt;
+
+        let exporter = exporter();
+        let region = region_in_keyspace(301, 501, 17);
+        let target = exporter.seed(&region, 100, 101, Some((100, 101)), &[entry(101, 1, b"")]);
+        exporter.dfs.get_runtime().block_on(async {
+            for _ in 0..2 {
+                let (completion, completed) = oneshot::channel();
+                exporter.scheduler.submit(Task {
+                    regions: vec![target],
+                    force_generate_initial_snapshot: false,
+                    completion,
+                });
+                // No test peer acknowledges proposals, so an idle capture
+                // must return its already committed coverage directly.
+                let results = tokio::time::timeout(Duration::from_secs(3), completed)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let state = results[&region.id].as_ref().unwrap().get_state();
+                assert_eq!(state.exported_index, 101);
+                assert_eq!(
+                    RaftLogBackupRegionState::from_ref(state).replay_index(),
+                    100
+                );
+            }
+            for file_type in [FileType::RaftLogSegmentMeta, FileType::RaftLogSegment] {
+                assert!(exporter.dfs.enumerate(file_type).next().await.is_none());
+            }
+        });
     }
 
     #[test]

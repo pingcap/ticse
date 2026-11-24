@@ -101,9 +101,11 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         .pin()
         .insert(region.id, ReadDelegate::from_peer(&fsm.peer));
     ctx.global.backup_policy = BackupPolicy::new(keyspace_config_for_test([1]));
+    let exported_index = fsm.peer.get_store().commit_index();
     let state = exporting::RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
         epoch_version: region.get_region_epoch().version,
-        exported_index: fsm.peer.get_store().commit_index(),
+        exported_index,
+        nop_after_index: exported_index,
         initial_snapshot: Some(exporting::new_initial_snapshot(
             &region,
             fsm.peer.get_store().shard_meta.as_ref().unwrap(),

@@ -274,6 +274,7 @@ mod tests {
         super::super::RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
             epoch_version: epoch,
             exported_index: index,
+            nop_after_index: index,
             initial_snapshot: Some(rfenginepb::InitialSnapshot::default()).into(),
             ..Default::default()
         })

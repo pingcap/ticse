@@ -186,12 +186,13 @@ pub fn read_archive(dfs: &dyn Dfs, segment_meta_id: u64) -> BTreeMap<(u32, u64),
 
 impl Exporter {
     /// Seeds an admitted Region's metadata and log history in rfengine.
+    /// Coverage is an optional (replay index, exported index) pair.
     pub fn seed(
         &self,
         region: &Region,
         data_sequence: u64,
         preprocessed_index: u64,
-        exported_index: Option<u64>,
+        coverage: Option<(u64, u64)>,
         entries: &[Entry],
     ) -> (RegionIdVer, u64) {
         let peer_id = region.get_peers()[0].id;
@@ -201,10 +202,11 @@ impl Exporter {
         meta.range = ShardRange::new(&raw_start_key(region), &raw_end_key(region));
         meta.seq = data_sequence;
         meta.data_sequence = data_sequence;
-        if let Some(exported_index) = exported_index {
+        if let Some((replay_index, exported_index)) = coverage {
             let mut state = RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
                 epoch_version: meta.ver,
                 exported_index,
+                nop_after_index: replay_index,
                 ..Default::default()
             });
             state.set_initial_snapshot(

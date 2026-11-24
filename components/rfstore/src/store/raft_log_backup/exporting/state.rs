@@ -5,6 +5,7 @@
 use std::{
     collections::BTreeMap,
     ops::{Deref, DerefMut},
+    ptr,
     sync::Arc,
 };
 
@@ -67,11 +68,13 @@ impl Peer {
         let truncated_index = self.get_store().truncated_index();
         let meta = self.get_store().shard_meta.as_ref().unwrap();
         meta.raft_log_backup_region_state
-            .as_ref()
+            .as_deref()
             .filter(|state| {
                 state.epoch_version == meta.ver && state.get_initial_snapshot().data.is_some()
             })
-            .map_or(truncated_index, |state| state.exported_index)
+            .map_or(truncated_index, |state| {
+                RaftLogBackupRegionState::from_ref(state).replay_index()
+            })
     }
 }
 
@@ -82,6 +85,7 @@ impl PreprocessRef<'_> {
         &mut self,
         ctx: &mut PreprocessContext<'_>,
         mut state: RaftLogBackupRegionState,
+        entry_index: u64,
     ) {
         let meta = self.shard_meta.as_mut().unwrap();
         if state.epoch_version != meta.ver {
@@ -96,6 +100,7 @@ impl PreprocessRef<'_> {
             current.join(state);
             state = current;
         }
+        state.opportunistically_cover_progress_entry(entry_index);
         meta.raft_log_backup_region_state = Some(Arc::new(state.into()));
         if ctx.cfg.enable_kv_engine_meta_diff {
             write_engine_meta_diff(
@@ -114,6 +119,7 @@ impl PreprocessRef<'_> {
 
 /// Raft-log backup progress and initial snapshot for one Region range version.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[repr(transparent)]
 pub struct RaftLogBackupRegionState(rfenginepb::RaftLogBackupRegionState);
 
 impl From<rfenginepb::RaftLogBackupRegionState> for RaftLogBackupRegionState {
@@ -143,6 +149,33 @@ impl DerefMut for RaftLogBackupRegionState {
 }
 
 impl RaftLogBackupRegionState {
+    /// Borrows a protobuf state through the domain wrapper.
+    pub fn from_ref(state: &rfenginepb::RaftLogBackupRegionState) -> &Self {
+        // SAFETY: The transparent wrapper has the same layout and validity
+        // requirements as its only field. The returned reference borrows it.
+        unsafe { &*ptr::from_ref(state).cast::<Self>() }
+    }
+
+    /// Returns the inclusive archive and replay boundary.
+    pub fn replay_index(&self) -> u64 {
+        self.nop_after_index
+    }
+
+    /// Cover the committed export-state command when it follows known coverage.
+    /// A write can enter Raft between archive preparation and this proposal.
+    pub(crate) fn opportunistically_cover_progress_entry(&mut self, entry_index: u64) {
+        if self.get_initial_snapshot().data.is_some()
+            && self.exported_index.checked_add(1) == Some(entry_index)
+        {
+            self.set_coverage(entry_index, self.nop_after_index);
+        }
+    }
+
+    /// Stores both ends of the certified no-op suffix together.
+    fn set_coverage(&mut self, exported_index: u64, nop_after_index: u64) {
+        (self.exported_index, self.nop_after_index) = (exported_index, nop_after_index);
+    }
+
     /// Combines published coverage with the Region identity frozen for export.
     pub fn into_region_meta(self, region: Region) -> rfenginepb::RegionMeta {
         rfenginepb::RegionMeta {
@@ -158,22 +191,22 @@ impl RaftLogBackupRegionState {
     /// Extends a complete initial snapshot with publication progress in the
     /// same range version, retaining the newer snapshot and its subsequent
     /// file references.
-    pub fn join(&mut self, other: Self) {
+    pub fn join(&mut self, mut other: Self) {
         debug_assert_eq!(self.epoch_version, other.epoch_version);
         let replace_snapshot = other.get_initial_snapshot().data.is_some()
             && other.snapshot_order() > self.snapshot_order();
-        let state = &mut self.0;
-        let mut other = other.0;
         if replace_snapshot {
-            state.set_initial_snapshot(other.take_initial_snapshot());
+            self.set_initial_snapshot(other.take_initial_snapshot());
         }
-        if state.get_initial_snapshot().data.is_none() {
+        if self.get_initial_snapshot().data.is_none() {
             return;
         }
-        state.exported_index = state.exported_index.max(other.exported_index);
-        let snapshot_index = state.get_initial_snapshot().index;
+        if other.exported_index > self.exported_index {
+            self.set_coverage(other.exported_index, other.nop_after_index);
+        }
+        let snapshot_index = self.get_initial_snapshot().index;
         let mut dependencies = BTreeMap::<FileDependencyKey, FileDependency>::new();
-        for dep in state
+        for dep in self
             .take_dependency_objects()
             .into_iter()
             .chain(other.take_dependency_objects().into_iter())
@@ -186,7 +219,7 @@ impl RaftLogBackupRegionState {
                 .and_modify(|current| current.index = current.index.max(dep.index))
                 .or_insert(dep);
         }
-        state.dependency_objects = dependencies.into_values().collect();
+        self.dependency_objects = dependencies.into_values().collect();
     }
 
     fn snapshot_order(&self) -> (u64, Option<u64>) {
@@ -225,7 +258,7 @@ mod tests {
         ));
         let publication = |capture, data_sequence| {
             let mut update = RaftLogBackupRegionState::default();
-            update.exported_index = capture;
+            update.set_coverage(capture, capture);
             let snapshot = update.mut_initial_snapshot();
             snapshot.created_at = capture;
             snapshot.index = data_sequence;

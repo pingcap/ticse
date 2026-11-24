@@ -611,6 +611,12 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   already published objects. The Peer validates leadership when proposing the
   progress command. A committed command is processed on all replicas
   independently of local backup policy.
+- A progress command immediately after known coverage certifies its own index
+  as a replay no-op. `exported_index` remains the capture boundary and
+  `nop_after_index` records the archive boundary. Equal indexes indicate an
+  empty no-op suffix. Idle captures reuse this coverage. Raft log GC retains
+  the no-op suffix so the next active publication can archive it with later
+  entries and keep the replay range contiguous.
 - Committed-entry preprocessing installs progress in `ShardMeta`, persisted
   through ordinary metadata snapshots and diffs. Progress joins within one
   `epoch.version` using the preprocess position captured with the snapshot.
