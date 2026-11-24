@@ -42,7 +42,8 @@ use rfstore::{
 use security::SecurityManager;
 use tempfile::TempDir;
 use test_rfstore::{
-    Cluster, Filter, NodeCluster, Simulator, create_test_engine, must_get_equal, new_node_cluster,
+    Cluster, Direction, Filter, NodeCluster, RegionPacketFilter, Simulator, create_test_engine,
+    must_get_equal, new_node_cluster,
 };
 use tikv_util::{
     HandyRwLock,
@@ -1611,6 +1612,45 @@ fn prepare_maintenance(
     (hold_result, rows)
 }
 
+fn pause_after_maintenance_setup(
+    cluster: &Cluster<NodeCluster>,
+    router: &RaftRouter,
+    offender: &metapb::Region,
+    victim_peer: u64,
+    pause: Arc<Pause>,
+) -> (kvenginepb::ChangeSet, Option<(u64, u64)>) {
+    let raft = cluster.get_raft_engine(STORE_ID);
+    let offender_peer = offender.peers[0].id;
+    let setup_seq = load_raft_engine_meta(&raft, offender_peer)
+        .unwrap()
+        .sequence;
+    let charge_index = raft.get_peer_stats(offender_peer).last_idx + 1;
+    let victim_index = raft.get_peer_stats(victim_peer).last_idx;
+    let (_images, guard, captured) =
+        capture_crash_images_with(cluster, pause, copy_raft_image, move |disk| {
+            let manifest = load_raft_engine_meta(disk, offender_peer)?;
+            (manifest.sequence == setup_seq
+                && disk.get_raft_entry(offender_peer, charge_index).is_some()
+                && disk.get_peer_stats(victim_peer).last_idx >= victim_index)
+                .then(|| (manifest, truncated_prefix(disk, offender_peer)))
+        });
+
+    // Charge the contender that should go second. The capture pauses IO only
+    // after this write and the setup manifest are present in the leader's WAL.
+    let key = [row_key(42).as_slice(), b"charge"].concat();
+    must_write(put_version(
+        router,
+        offender,
+        &key,
+        &vec![b'c'; 512 * 1024],
+        25,
+        false,
+    ));
+    let baseline = captured.recv_timeout(TIMEOUT).unwrap();
+    drop(guard);
+    baseline
+}
+
 fn check_maintenance_crash(
     op: Maintenance,
     cut: MaintenanceCut,
@@ -1634,6 +1674,25 @@ fn check_maintenance_crash(
     let mut offender = keyspace_region(&cluster, 42);
     let mut victim = keyspace_region(&cluster, 44);
     if ack_before_local_persist {
+        // Keep both leaders on Store 1 during the paused-IO phase. The
+        // followers can still vote for Store 1 and acknowledge replication.
+        for store in cluster
+            .get_node_ids()
+            .into_iter()
+            .filter(|&id| id != STORE_ID)
+        {
+            for region in [&offender, &victim] {
+                cluster.add_send_filter_on_node(
+                    store,
+                    Box::new(
+                        RegionPacketFilter::new(region.id, store)
+                            .direction(Direction::Send)
+                            .msg_type(MessageType::MsgRequestPreVote)
+                            .msg_type(MessageType::MsgRequestVote),
+                    ),
+                );
+            }
+        }
         transfer_leader_to_store(&mut cluster, &mut offender, STORE_ID);
         transfer_leader_to_store(&mut cluster, &mut victim, STORE_ID);
     }
@@ -1651,23 +1710,28 @@ fn check_maintenance_crash(
     };
     tikv_util::defer!(publish.release());
     let (hold_result, rows) = prepare_maintenance(op, &router, &offender, &raft, publish.clone());
-    let old = load_raft_engine_meta(&raft, offender_peer).unwrap();
+    let (old, old_trunc) = if ack_before_local_persist {
+        pause_after_maintenance_setup(
+            &cluster,
+            &router,
+            &offender,
+            victim_peer,
+            pauses.flush.clone(),
+        )
+    } else {
+        (
+            load_raft_engine_meta(&raft, offender_peer).unwrap(),
+            truncated_prefix(&raft, offender_peer),
+        )
+    };
     assert!(!old.has_parent() && !raft.has_dependents(offender.id));
-    let old_trunc = truncated_prefix(&raft, offender_peer);
     let old_files = row_files(old.get_snapshot());
     assert!(!old_files.is_empty());
     let mut new_files = old_files.clone();
     let maintenance_idx = raft.get_peer_stats(offender_peer).last_idx + 1;
     let victim_idx = raft.get_peer_stats(victim_peer).last_idx + 1;
-    let writer_guard = if ack_before_local_persist {
-        pause_io_at(
-            &mut cluster,
-            "rfstore_before_io_fair_lookahead_on_store_1",
-            pauses.flush.clone(),
-        )
-    } else {
-        pause_io(&mut cluster, pauses.flush.clone())
-    };
+    let writer_guard =
+        (!ack_before_local_persist).then(|| pause_io(&mut cluster, pauses.flush.clone()));
     publish.release();
     wait_until(
         || {
@@ -1778,6 +1842,9 @@ fn check_maintenance_crash(
         return;
     }
     cluster.stop_node(STORE_ID);
+    if ack_before_local_persist {
+        cluster.clear_send_filters();
+    }
 
     // Inspect the physical prefix before starting background workers. Recovery
     // may legitimately publish a replacement flush for the same memtable.
