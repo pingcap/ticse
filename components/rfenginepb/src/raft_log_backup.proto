@@ -31,11 +31,12 @@ message RaftLogBackupRegionState {
     repeated FileDependency dependency_objects = 3;
     // Region epoch's range version. Conf changes preserve export progress.
     uint64 epoch_version = 5;
+    reserved 6;
 }
 
-// Snapshot selected only by Raft log index.
 message InitialSnapshot {
     uint64 index = 1;
+    uint64 created_at = 4;
     oneof data {
         bytes snapshot_data = 2;
         SnapshotPosition in_segment = 3;
