@@ -21,7 +21,7 @@ use std::{
     ops::AddAssign,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, Once, mpsc::sync_channel},
+    sync::{Arc, Mutex, Once},
     thread,
 };
 
@@ -73,7 +73,7 @@ use rfstore::{
         AutoSplitController, BlackList, CheckLeaderRunner, ColdRegionPolicy, Engines, LocalReader,
         MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator, RaftBatchSystem,
         ResolveTxnFileLocksTask, StoreMeta, StoreMsg, TxnFileLockResolveLimiter,
-        TxnFileLockResolveScheduler, load_raft_engine_meta,
+        TxnFileLockResolveScheduler, UnifiedReadPoolSize, load_raft_engine_meta,
         memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
     },
 };
@@ -841,12 +841,13 @@ impl TikvServer {
             raft_kv.clone(),
             read_limiter,
         );
-        let (unified_read_pool_scale_notifier, unified_read_pool_scale_receiver) = sync_channel(10);
+        let unified_read_pool_size =
+            UnifiedReadPoolSize::new(self.config.readpool.unified.max_thread_count);
         cfg_controller.register(
             tikv::config::Module::Readpool,
             Box::new(ReadPoolConfigManager::new(
                 unified_read_pool.handle(),
-                unified_read_pool_scale_notifier,
+                unified_read_pool_size.clone(),
                 &self.background_worker,
                 self.config.readpool.unified.max_thread_count,
                 self.config.readpool.unified.auto_adjust_pool_size,
@@ -1119,7 +1120,7 @@ impl TikvServer {
             split_config_manager,
             self.config.server.grpc_concurrency,
             self.config.readpool.unified.max_thread_count,
-            Some(unified_read_pool_scale_receiver),
+            Some(unified_read_pool_size),
         );
         node.start(
             self.raw_engines.clone(),
