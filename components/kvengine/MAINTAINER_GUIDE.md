@@ -352,21 +352,22 @@ Why:
   forces a memtable switch to isolate old data.
 - Destroy range compaction consumes delete prefixes and materializes deletions
   by removing/compacting affected files.
-- For permanently retired keyspaces, `TableChange.clear_keyspace` tells
-  DestroyRange to drop all immutable file references, encryption state and
-  storage class on fully covered shards without rewriting files. Metadata
-  preprocessing and live apply validate coverage from the recorded prefixes.
+- For permanently retired keyspaces, DestroyRange drops all immutable file
+  references, encryption state and storage class on fully covered shards
+  without rewriting files. Metadata preprocessing and live apply derive
+  whole-keyspace coverage from the prefixes recorded in compaction's ChangeSet
+  `DEL_PREFIXES_KEY` property, never from local pending operations.
   Retirement assumes no pending transaction-file references in metadata-only
   memtables. rfstore checkpoints the empty state at the cleanup index and term,
   replacing the metadata base and diffs together. Normal DeletePrefix memtable
   switching and live memtable flush versions are preserved.
-  `kvengine.enable-whole-keyspace-cleanup` defaults off and supports online
-  updates. Keep it off until all replicas and metadata replay readers upgrade,
-  then enable it on all servers. The gate controls log generation, never apply
-  or replay; disabling it does not cancel already replicated cleanup.
-  Retry whole-keyspace deletions completed while disabled to clear residual
-  metadata. Callers must permanently retire the keyspace, with no later writes
-  or restore use.
+  Cleanup runs during preprocessing and is persisted only as a full checkpoint;
+  replaying historical metadata diffs retains their original deletion semantics.
+  Callers must permanently retire the keyspace, with no later writes or restore
+  use. Whole-keyspace `UnsafeDestroyRange` calls must be paused and existing
+  asynchronous deletions drained before rolling upgrades or downgrades; resume
+  only after all replicas and metadata replay readers use the same semantics.
+  Retry historical whole-keyspace deletions to clear residual metadata.
 
 Why:
 

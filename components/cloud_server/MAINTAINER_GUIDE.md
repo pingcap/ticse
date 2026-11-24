@@ -923,11 +923,12 @@ Thread load tracking.
 - The load signal is used to report system pressure and guide batching.
 
 `UnsafeDestroyRange` for an exact transaction-keyspace prefix requires permanent
-retirement by the caller. With `kvengine.enable-whole-keyspace-cleanup` enabled,
-it sends DeletePrefix even to empty shards so retries can clean residual
-encryption and storage-class state. The default-off gate supports online updates
-after all servers and replay readers upgrade. RPC completion confirms logical
-deletion; physical cleanup still runs asynchronously through DestroyRange.
+retirement by the caller. It sends DeletePrefix even to empty shards so retries
+can clean residual encryption and storage-class state. Pause these calls and
+drain asynchronous deletions before rolling upgrades or downgrades, then resume
+after all servers and replay readers have the same cleanup semantics. RPC
+completion confirms logical deletion; physical cleanup still runs asynchronously
+through DestroyRange.
 
 ### Streaming request pattern
 Coprocessor requests use unary responses. BatchCommands and Raft use streams.

@@ -97,9 +97,6 @@ pub struct Options {
 
     pub max_del_range_delay: Duration,
 
-    /// Controls generation of whole-keyspace cleanup logs, not their replay.
-    enable_whole_keyspace_cleanup: AtomicBool,
-
     /// Indicate kvengine is used for restore or not.
     pub for_restore: bool,
 
@@ -197,7 +194,6 @@ impl Default for Options {
             blob_gc_min_garbage_size: 64 << 20,
             blob_prefetch_size: 256 * 1024,
             max_del_range_delay: Duration::from_secs(3600),
-            enable_whole_keyspace_cleanup: AtomicBool::new(false),
             for_restore: false,
             enable_safe_point_v2: false,
             enable_watch_gc_states: false,
@@ -235,18 +231,6 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Whether new logs may request permanent whole-keyspace cleanup.
-    pub fn enable_whole_keyspace_cleanup(&self) -> bool {
-        self.enable_whole_keyspace_cleanup.load(Ordering::Relaxed)
-    }
-
-    /// Changes admission of cleanup logs; already replicated decisions still
-    /// apply regardless of the current setting.
-    pub fn set_enable_whole_keyspace_cleanup(&self, enabled: bool) {
-        self.enable_whole_keyspace_cleanup
-            .store(enabled, Ordering::Relaxed);
-    }
-
     pub fn build_columnar(&self) -> bool {
         self.build_columnar.load(Ordering::Relaxed)
     }

@@ -23,7 +23,6 @@ use rfstore::store::{
     CustomBuilder, CustomRaftLogType, ProposalContext, get_custom_log, load_raft_engine_meta,
 };
 use schema::schema::{StorageClass, StorageClassSpec};
-use security::GetSecurityManager;
 use test_cloud_server::{
     MajorCompactionTarget, ServerCluster, ServerClusterBuilder, alloc_node_id_vec,
     client::ClusterClient, oss::prepare_dfs, try_wait,
@@ -187,35 +186,10 @@ fn test_destroy_range_clears_encrypted_keyspace_before_consecutive_merges() {
         30,
     ));
 
-    // Enable the two leaders online. Followers with the gate off must still
-    // follow the cleanup decision recorded in Raft.
-    for region_id in [left, right] {
-        let region = futures::executor::block_on(pd.get_region_by_id(region_id))
-            .unwrap()
-            .unwrap();
-        let peer = tikv_util::store::find_peer(&region, cluster.get_store_id(node))
-            .unwrap()
-            .clone();
-        cluster.transfer_leader(region_id, peer);
+    // Retry logical deletion while the physical cleanup is still pending.
+    for &node in &nodes {
+        destroy(cluster.get_store_id(node));
     }
-    Runtime::new().unwrap().block_on(async {
-        let http_client = security::RestfulClient::new(
-            "keyspace-cleanup",
-            vec![cluster.status_addr(node)],
-            pd.get_security_mgr(),
-        )
-        .unwrap();
-        let change = serde_json::json!({"kvengine.enable-whole-keyspace-cleanup": "true"});
-        http_client
-            .request(
-                "config",
-                hyper::Method::POST,
-                Some(bytes::Bytes::from(serde_json::to_vec(&change).unwrap())),
-            )
-            .await
-            .unwrap();
-    });
-    destroy(cluster.get_store_id(node));
     drop(compact_guard);
     let check_cleared = |cluster: &ServerCluster, replicas: &[u16], regions: &[u64]| {
         replicas.iter().all(|&node| {
@@ -280,7 +254,6 @@ fn test_destroy_range_recovers_past_old_encrypted_switch_memtable() {
         let configure = move |_: u16, cfg: &mut TikvConfig| {
             cfg.dfs = dfs.clone();
             cfg.security = new_security_config();
-            cfg.kvengine.enable_whole_keyspace_cleanup = true;
             cfg.kvengine.max_del_range_delay = tikv_util::config::ReadableDuration::millis(100);
             cfg.raft_store.enable_kv_engine_meta_diff = meta_diff;
             // Exercise metadata diffs without an incidental full rewrite.

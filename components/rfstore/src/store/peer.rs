@@ -3004,17 +3004,11 @@ impl PreprocessRef<'_> {
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
-        let clear_keyspace = cs.has_destroy_range() && cs.get_destroy_range().get_clear_keyspace();
-        let (reload_snap, prepare_type) = {
+        let (reload_snap, prepare_type, clear_keyspace) = {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
-            if clear_keyspace {
-                // The retired shard is empty at this index. Checkpoint it before
-                // dropping its key so recovery skips older encrypted control logs.
-                shard_meta.data_sequence = entry.index;
-                shard_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
-            }
+            let clear_keyspace = shard_meta.clear_destroyed_keyspace(&cs, entry.term);
             let new_sc_spec = shard_meta.get_storage_class_spec();
             info!(
                 "shard meta apply change set {:?}", &cs;
@@ -3061,7 +3055,7 @@ impl PreprocessRef<'_> {
             } else {
                 write_engine_meta(&mut ctx.writes, peer_id, shard_meta);
             }
-            (reload_snap, prepare_type)
+            (reload_snap, prepare_type, clear_keyspace)
         };
         // If encryption meta is updated, update the in-memory encryption key
         // immediately at the preprocess stage.

@@ -2029,11 +2029,9 @@ impl Engine {
             );
             return Ok(None);
         }
-        if self.opts.enable_whole_keyspace_cleanup()
-            && del_prefixes.covers_keyspace_shard(&shard.range)
-        {
+        if del_prefixes.covers_keyspace_shard(&shard.range) {
             let mut cs = new_change_set(shard.id, shard.ver);
-            cs.mut_destroy_range().clear_keyspace = true;
+            cs.set_destroy_range(pb::TableChange::default());
             cs.set_property_key(DEL_PREFIXES_KEY.to_string());
             cs.set_property_value(del_prefixes.marshal());
             return Ok(Some(cs));
@@ -9819,28 +9817,48 @@ mod tests {
     }
 
     #[test]
-    fn test_destroy_range_cleanup_follows_replicated_marker_after_config_change() {
+    fn test_destroy_range_cleanup_uses_recorded_prefixes() {
         let (engine, _) = crate::test_engine::new_test_engine_api_v2();
         engine.set_shard_active(1, false);
         let shard = engine.get_shard(1).unwrap();
         let prefix = shard.outer_start.to_vec();
+        let partial_prefix = [prefix.as_slice(), b"t"].concat();
         // Only property handling is under test; there are no encrypted files.
         shard.set_property(ENCRYPTION_KEY, b"old-key");
-        for enabled in [false, true] {
-            engine.opts.set_enable_whole_keyspace_cleanup(enabled);
-            shard.merge_del_prefix(&prefix);
+        for cleanup_keyspace in [false, true] {
+            let recorded = if cleanup_keyspace {
+                &prefix
+            } else {
+                &partial_prefix
+            };
+            shard.set_property(
+                DEL_PREFIXES_KEY,
+                &DeletePrefixes::new_with_keyspace_id(shard.keyspace_id)
+                    .merge_prefix(recorded)
+                    .marshal(),
+            );
             let mut cs = futures::executor::block_on(engine.destroy_range(&shard))
                 .unwrap()
                 .unwrap();
-            assert_eq!(cs.get_destroy_range().get_clear_keyspace(), enabled);
-
-            // Changing the gate after log generation must not change replay.
-            engine.opts.set_enable_whole_keyspace_cleanup(!enabled);
             cs.set_sequence(shard.get_meta_sequence() + 1);
+            let pending = if cleanup_keyspace {
+                &partial_prefix
+            } else {
+                &prefix
+            };
+            shard.set_property(
+                DEL_PREFIXES_KEY,
+                &DeletePrefixes::new_with_keyspace_id(shard.keyspace_id)
+                    .merge_prefix(pending)
+                    .marshal(),
+            );
             engine
                 .apply_change_set(&crate::apply::ChangeSet::new(cs))
                 .unwrap();
-            assert_eq!(shard.get_property(ENCRYPTION_KEY).is_none(), enabled);
+            assert_eq!(
+                shard.get_property(ENCRYPTION_KEY).is_none(),
+                cleanup_keyspace
+            );
         }
     }
 

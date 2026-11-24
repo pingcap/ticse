@@ -1126,8 +1126,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let ch = self.ch.clone();
         let kv = self.storage.get_engine().kv_engine().unwrap();
         let store_id = kv.get_engine_id();
-        let cleanup_keyspace = kv.opts.enable_whole_keyspace_cleanup()
-            && ApiV2::get_keyspace_prefix(&prefix) == Some(prefix.as_slice());
+        let cleanup_keyspace = ApiV2::get_keyspace_prefix(&prefix) == Some(prefix.as_slice());
         let task = async move {
             let mut resp = UnsafeDestroyRangeResponse::default();
             let regions = future.await?;

@@ -564,12 +564,6 @@
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true
 
-## Permanently clear files, encryption and storage class on shards fully covered
-## by a whole-keyspace deletion. Online configurable; keep false while rolling
-## upgrading servers and metadata replay readers, then enable on every server.
-## Retired keyspaces must never receive writes or be used for restore.
-## Already replicated cleanup logs still apply after disabling this option.
-# enable-whole-keyspace-cleanup = false
 ## Export row-to-columnar sync bytes with a keyspace_id label. Enable only
 ## when the number of keyspaces is small enough. Requires restart.
 # enable-columnar-sync-keyspace-metrics = false

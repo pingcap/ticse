@@ -1147,6 +1147,33 @@ impl ShardMeta {
         self.unconverted_l0s = unconverted_l0s.into_iter().collect();
     }
 
+    /// Clears a fully covered, permanently retired keyspace after preprocessing
+    /// its DestroyRange. Returns whether cleanup occurred. The caller must
+    /// persist a full metadata checkpoint; historical metadata diff replay must
+    /// not invoke this cleanup.
+    pub fn clear_destroyed_keyspace(&mut self, cs: &pb::ChangeSet, term: u64) -> bool {
+        if !cs.has_destroy_range() {
+            return false;
+        }
+        assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
+        let done = DeletePrefixes::unmarshal(cs.get_property_value(), self.range.keyspace_id);
+        if !done.covers_keyspace_shard(&self.range) {
+            return false;
+        }
+        self.files.clear();
+        self.blob_id_map.clear();
+        self.schema.clear(self.schema.restore_ver());
+        self.clear_columnar_related_meta();
+        self.txn_file_locks = TxnFileLocks::from_lock_txn_files(cs.sequence, &[]);
+        self.del_property(ENCRYPTION_KEY);
+        self.del_property(ENCRYPTION_META_KEY);
+        self.del_property(STORAGE_CLASS_KEY);
+        self.del_property(TXN_FILE_REF);
+        self.data_sequence = cs.sequence;
+        self.set_property(TERM_KEY, &term.to_le_bytes());
+        true
+    }
+
     fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
         assert!(cs.has_destroy_range());
         self.apply_table_change(cs.get_destroy_range());
@@ -1157,21 +1184,9 @@ impl ShardMeta {
         // ChangeSet of DestroyRange contains the corresponding delete-prefixes which
         // should be cleaned up.
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
-        let done = DeletePrefixes::unmarshal(cs.get_property_value(), self.range.keyspace_id);
-        if cs.get_destroy_range().get_clear_keyspace() {
-            assert!(done.covers_keyspace_shard(&self.range));
-            self.files.clear();
-            self.blob_id_map.clear();
-            self.schema.clear(self.schema.restore_ver());
-            self.clear_columnar_related_meta();
-            self.txn_file_locks = TxnFileLocks::from_lock_txn_files(cs.sequence, &[]);
-            self.del_property(ENCRYPTION_KEY);
-            self.del_property(ENCRYPTION_META_KEY);
-            self.del_property(STORAGE_CLASS_KEY);
-            self.del_property(TXN_FILE_REF);
-        }
         if let Some(data) = self.properties.get(DEL_PREFIXES_KEY) {
             let old = DeletePrefixes::unmarshal(data.chunk(), self.range.keyspace_id);
+            let done = DeletePrefixes::unmarshal(cs.get_property_value(), self.range.keyspace_id);
             let new = old.split(&done);
             self.properties.set(DEL_PREFIXES_KEY, &new.marshal());
             info!(
@@ -2746,6 +2761,38 @@ mod tests {
             !DeletePrefixes::new_with_keyspace_id(255)
                 .merge_prefix(&middle)
                 .covers_keyspace_shard(&ShardRange::new(&prefix, &end))
+        );
+    }
+
+    #[test]
+    fn test_destroy_range_meta_diff_preserves_encryption_until_checkpoint() {
+        let (prefix, end) = ApiV2::get_txn_keyspace_range(255);
+        let prefixes = DeletePrefixes::new_with_keyspace_id(255).merge_prefix(&prefix);
+        let mut meta = ShardMeta {
+            range: ShardRange::new(&prefix, &end),
+            data_sequence: 7,
+            ..Default::default()
+        };
+        meta.set_property(ENCRYPTION_KEY, b"old-key");
+        meta.set_property(DEL_PREFIXES_KEY, &prefixes.marshal());
+        let mut cs = crate::new_change_set(meta.id, meta.ver);
+        cs.set_sequence(8);
+        cs.set_destroy_range(pb::TableChange::default());
+        cs.set_property_key(DEL_PREFIXES_KEY.to_string());
+        cs.set_property_value(prefixes.marshal());
+
+        meta.apply_change_set(&cs);
+        assert_eq!(
+            meta.get_property(ENCRYPTION_KEY).unwrap().as_ref(),
+            b"old-key"
+        );
+        assert_eq!(meta.data_sequence, 7);
+        assert!(meta.clear_destroyed_keyspace(&cs, 9));
+        assert!(meta.get_property(ENCRYPTION_KEY).is_none());
+        assert_eq!(meta.data_sequence, 8);
+        assert_eq!(
+            meta.get_property(TERM_KEY).unwrap().as_ref(),
+            &9u64.to_le_bytes()
         );
     }
 

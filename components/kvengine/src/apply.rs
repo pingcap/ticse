@@ -988,9 +988,8 @@ impl EngineCore {
         let mut builder = ShardDataBuilder::new(data.clone());
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.keyspace_id);
-        let clear_keyspace = tc.get_clear_keyspace();
+        let clear_keyspace = done.covers_keyspace_shard(&shard.range);
         if clear_keyspace {
-            assert!(done.covers_keyspace_shard(&shard.range));
             // Whole-keyspace destroy is permanent retirement. Remove every file
             // reference, including blobs and indexes, before dropping its key.
             del_files.extend(

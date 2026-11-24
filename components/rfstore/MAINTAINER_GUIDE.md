@@ -1068,12 +1068,12 @@ Encryption flow.
   peer lifecycle shortcuts.
 - Custom logs that are metadata only are not encrypted.
 - `SwitchMemTable` is also plaintext: it can be queued behind a whole-keyspace
-  DestroyRange marked `clear_keyspace` that clears the old key. Cleanup resets
-  Peer encryption state during metadata preprocessing and Applier state after
-  engine apply.
-- The default-off `kvengine.enable-whole-keyspace-cleanup` gate controls new
-  DestroyRange cleanup markers. Apply and replay follow those replicated
-  markers even when the local gate is off.
+  DestroyRange that clears the old key. Cleanup is derived from the replicated
+  delete-prefix property and shard range. It resets Peer encryption state during
+  metadata preprocessing and Applier state after engine apply.
+- Pause whole-keyspace `UnsafeDestroyRange` calls and drain pending asynchronous
+  deletions before rolling upgrades or downgrades. Resume after all replicas and
+  metadata replay readers have the same DestroyRange cleanup semantics.
 
 Snapshot and encryption.
 - Snapshot change sets may carry encrypted properties.
