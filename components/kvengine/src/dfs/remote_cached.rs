@@ -23,7 +23,9 @@ use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
 
-use crate::dfs::{Dfs, FileType, ListObjectContent, MultipartUploadPart, Options};
+use crate::dfs::{
+    Dfs, EnumerateOptions, FileType, ListObjectContent, MultipartUploadPart, Options,
+};
 
 pub const DFS_REMOTE_CACHE_ADDR_HEADER: &str = "x-dfs-remote-cache-addr";
 const READ_REMOTE_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -186,8 +188,12 @@ impl Dfs for RemoteCachedDfs {
         self.inner.get_prefix()
     }
 
-    fn enumerate(&self, file_type: FileType) -> BoxStream<'_, crate::dfs::Result<u64>> {
-        self.inner.enumerate(file_type)
+    fn enumerate(
+        &self,
+        file_type: FileType,
+        opts: EnumerateOptions,
+    ) -> BoxStream<'_, crate::dfs::Result<u64>> {
+        self.inner.enumerate(file_type, opts)
     }
 
     fn list_objects(
@@ -294,7 +300,7 @@ mod tests {
             );
             assert_eq!(
                 cached
-                    .enumerate(FileType::Sst)
+                    .enumerate(FileType::Sst, Default::default())
                     .try_collect::<Vec<_>>()
                     .await
                     .unwrap(),

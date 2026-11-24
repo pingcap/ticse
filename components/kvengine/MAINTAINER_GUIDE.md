@@ -1986,8 +1986,8 @@ Why:
 - File ids are allocated by an IdAllocator shared across components.
 - Segment metadata and data objects use the same hash partitions as SSTs to
   spread object-store traffic. `Dfs::enumerate` owns discovery and returns
-  ascending, unique IDs per `FileType`, keeping file consumers independent of
-  object layout. Raw listing serves named objects and storage properties.
+  ascending, unique IDs per `FileType`. Its inclusive ID bound lets consumers
+  skip older objects across hash partitions. Raw listing serves named objects and storage properties.
 - File IDs hash into `[storage.data-dir/db, ...kvengine.extra-dirs]`. The
   [critical config check](../../src/config.rs) preserves both membership and
   order across restarts. Changing either would remap existing files.

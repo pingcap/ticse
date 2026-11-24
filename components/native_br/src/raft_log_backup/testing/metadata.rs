@@ -17,14 +17,18 @@ impl RegionBackup {
         region_meta.epoch_version = region.get_region_epoch().version;
         region_meta.start_key = region.start_key.clone().into();
         region_meta.end_key = region.end_key.clone().into();
-        region_meta.mut_state().exported_index = snapshot.index;
-        region_meta.mut_state().set_initial_snapshot(snapshot);
+        let state = region_meta.mut_state();
+        state.exported_index = snapshot.index;
+        state.nop_after_index = snapshot.index;
+        state.set_initial_snapshot(snapshot);
         Self(region_meta)
     }
 
     /// Includes committed entries after the snapshot through `target`.
     pub fn replay_to(mut self, target: u64) -> Self {
-        self.0.mut_state().exported_index = target;
+        let state = self.0.mut_state();
+        state.exported_index = target;
+        state.nop_after_index = target;
         self
     }
 

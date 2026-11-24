@@ -730,8 +730,8 @@ pipeline. Architectural requirements for the replay/restore boundary:
 Raft-log replay uses the same engine as native BR lock resolution and flush
 ([implementation](src/raft_log_backup/restore.rs)):
 - Region identity belongs beside the group-scoped export state. Restore must
-  validate the selected snapshot against that identity before replay. Snapshot
-  ordering and replay boundaries follow the
+  validate the selected snapshot against that identity before replay. Replay
+  boundaries follow the
   [rfstore export contract](../rfstore/MAINTAINER_GUIDE.md#persistence-pipeline-rfengine-and-io-worker).
 - In-flight publications across leader changes can use different initial
   snapshots and publish Raft ranges out of order.
@@ -754,10 +754,10 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
   metadata tail. This keeps phase boundaries local to a Region while preserving
   the source hard-limit/flush ordering described above.
 - Restore expects the archive and its file dependencies in the restore worker's
-  DFS namespace. Any log tail uses the full segment metadata stream because
-  publication order can differ from Region Raft order. Snapshot resolution
-  shares that stream to avoid rereading metadata during log selection.
-  Snapshot-only restores read only explicitly referenced segments.
+  DFS namespace. Log discovery starts at the earliest snapshot meta ID among
+  Regions with a replay tail. A Region's snapshot meta contains its original tail,
+  and later extensions have higher meta IDs. An inline snapshot with a tail
+  requires a full scan. Snapshot-only Regions read their referenced metadata directly.
 - Replay validates source metadata through shared preprocessing while preserving
   flush inputs and properties for restoration. Accepted ingest changes come from
   the initial snapshot. Replay loads the resulting snapshot before passing
@@ -787,9 +787,11 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
 - Exported-log state stays in the replay adapter. Online snapshots retain their
   captured Region metadata and memtables; `is_online_snapshot` gates source-voter
   placement, required scheduling guards, and target epoch fences.
-- The Raft-log backup timestamp is the MVCC cutoff; each region's exported
-  index is the Raft replay ceiling. Lock resolution, flush, region alignment,
-  snapshot delivery, and retained-file handling remain shared with native BR.
+- The Raft-log backup timestamp is the MVCC cutoff. Replay ends at
+  `nop_after_index`, which equals `exported_index` for Regions with an empty
+  no-op suffix. An initial snapshot at or beyond this boundary can be restored
+  directly. Lock resolution, flush, region alignment, snapshot delivery, and
+  retained-file handling are shared with native BR.
 
 ### Shard selection and leader choice
 

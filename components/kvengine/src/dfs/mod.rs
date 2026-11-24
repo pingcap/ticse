@@ -198,24 +198,25 @@ pub trait Dfs: Any + Sync + Send {
     /// order. Listing consistency follows the backend; the first error ends
     /// the stream. The default implementation merges object-store hash
     /// partitions.
-    fn enumerate(&self, file_type: FileType) -> BoxStream<'_, Result<u64>> {
+    fn enumerate(&self, file_type: FileType, opts: EnumerateOptions) -> BoxStream<'_, Result<u64>> {
         let partitions = (u8::MIN..=u8::MAX).map(move |partition| {
             let prefix = format!("{}{partition:02x}/", file_type.prefix());
-            stream::try_unfold(
-                (Some(String::new()), prefix),
-                move |(cursor, prefix)| async move {
-                    let Some(cursor) = cursor else {
-                        return Ok::<_, Error>(None);
-                    };
-                    let (objects, _, next) = self
-                        .list(&cursor, Some(&prefix), Some(LIST_PAGE_SIZE))
-                        .await?;
-                    let ids = objects.into_iter().filter_map(move |object| {
-                        file_type.file_id_from_key(&object.key).transpose()
-                    });
-                    Ok(Some((stream::iter(ids), (next, prefix))))
-                },
-            )
+            // The bare hex ID sorts just before the filename with its extension.
+            let cursor = opts
+                .min_id
+                .map_or_else(String::new, |id| format!("{id:016x}"));
+            stream::try_unfold((Some(cursor), prefix), move |(cursor, prefix)| async move {
+                let Some(cursor) = cursor else {
+                    return Ok::<_, Error>(None);
+                };
+                let (objects, _, next) = self
+                    .list(&cursor, Some(&prefix), Some(LIST_PAGE_SIZE))
+                    .await?;
+                let ids = objects
+                    .into_iter()
+                    .filter_map(move |object| file_type.file_id_from_key(&object.key).transpose());
+                Ok(Some((stream::iter(ids), (next, prefix))))
+            })
             .try_flatten()
         });
         dedup_ids(try_merge_sorted(partitions, |id| *id)).boxed()
@@ -489,7 +490,7 @@ impl InMemFs {
 
 #[async_trait]
 impl Dfs for InMemFs {
-    fn enumerate(&self, file_type: FileType) -> BoxStream<'_, Result<u64>> {
+    fn enumerate(&self, file_type: FileType, opts: EnumerateOptions) -> BoxStream<'_, Result<u64>> {
         stream::once(async move {
             let prefix = format!("{}/{}", self.get_prefix(), file_type.prefix());
             let mut ids = self
@@ -498,6 +499,9 @@ impl Dfs for InMemFs {
                 .filter(|object| object.key().starts_with(&prefix))
                 .filter_map(|object| file_type.file_id_from_key(object.key()).transpose())
                 .collect::<Result<Vec<_>>>()?;
+            if let Some(min_id) = opts.min_id {
+                ids.retain(|id| *id >= min_id);
+            }
             ids.sort_unstable();
             ids.dedup();
             Ok::<_, Error>(stream::iter(ids.into_iter().map(Ok)))
@@ -891,7 +895,7 @@ impl LocalFsCore {
 
 #[async_trait]
 impl Dfs for LocalFs {
-    fn enumerate(&self, file_type: FileType) -> BoxStream<'_, Result<u64>> {
+    fn enumerate(&self, file_type: FileType, opts: EnumerateOptions) -> BoxStream<'_, Result<u64>> {
         let dir = self
             .local_file_path(0, file_type)
             .parent()
@@ -918,7 +922,10 @@ impl Dfs for LocalFs {
                         let Some(name) = name.to_str() else {
                             continue;
                         };
-                        if let Some(id) = file_type.file_id_from_key(name)? {
+                        if let Some(id) = file_type
+                            .file_id_from_key(name)?
+                            .filter(|id| *id >= opts.min_id.unwrap_or_default())
+                        {
                             ids.push(id);
                         }
                     }
@@ -1031,6 +1038,13 @@ impl Dfs for LocalFs {
     fn get_prefix(&self) -> String {
         "local".to_string()
     }
+}
+
+/// Options for enumerating DFS files of a given type.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnumerateOptions {
+    /// Inclusive lower bound on file IDs. `None` lists from the beginning.
+    pub min_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1238,13 +1252,13 @@ mod tests {
     fn check_enumeration(fs: &dyn Dfs) {
         fs.get_runtime().block_on(async {
             assert!(
-                fs.enumerate(FileType::RaftLogSegmentMeta)
+                fs.enumerate(FileType::RaftLogSegmentMeta, Default::default())
                     .try_collect::<Vec<_>>()
                     .await
                     .unwrap()
                     .is_empty()
             );
-            let segments = fs.enumerate(FileType::RaftLogSegmentMeta);
+            let segments = fs.enumerate(FileType::RaftLogSegmentMeta, Default::default());
             let expected = vec![0, 3, 9, u64::MAX];
             for value in 0..=FileType::RaftLogSegment as u8 {
                 let file_type = FileType::from_u8(value).unwrap();
@@ -1263,7 +1277,7 @@ mod tests {
             for value in 0..=FileType::RaftLogSegment as u8 {
                 let file_type = FileType::from_u8(value).unwrap();
                 let ids = fs
-                    .enumerate(file_type)
+                    .enumerate(file_type, Default::default())
                     .try_collect::<Vec<_>>()
                     .await
                     .unwrap();
@@ -1280,14 +1294,14 @@ mod tests {
             }
             fs.permanently_remove(3, Options::default()).await.unwrap();
             assert_eq!(
-                fs.enumerate(FileType::Sst)
+                fs.enumerate(FileType::Sst, Default::default())
                     .try_collect::<Vec<_>>()
                     .await
                     .unwrap(),
                 vec![0, 9, u64::MAX]
             );
             assert_eq!(
-                fs.enumerate(FileType::Blob)
+                fs.enumerate(FileType::Blob, Default::default())
                     .try_collect::<Vec<_>>()
                     .await
                     .unwrap(),

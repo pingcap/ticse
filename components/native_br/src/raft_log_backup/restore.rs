@@ -91,7 +91,7 @@ pub fn restore_keyspace(
     }
     let backup_ts = backup_meta.backup_ts;
     let source_cluster_id = backup_meta.cluster_id;
-    let downloader = SegmentDownloader::new(context.dfs.clone(), &backup_meta);
+    let downloader = SegmentDownloader::new(context.dfs.clone(), &backup_meta)?;
     let blocks = runtime.block_on(downloader.discover(
         backup_meta.mut_regions(),
         context.config.raft_log_backup_prefetch,

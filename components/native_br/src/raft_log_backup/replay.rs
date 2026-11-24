@@ -21,8 +21,9 @@ use tokio::{
 };
 
 use super::{
-    SHARD_META_ENGINE_ID, decode_error_source, manifest::region_meta_matches_region,
-    source::BlockRead,
+    SHARD_META_ENGINE_ID, decode_error_source,
+    manifest::region_meta_matches_region,
+    source::{BlockRead, replay_target},
 };
 use crate::error::{Error, RaftLogBackupError, Result};
 
@@ -85,14 +86,9 @@ impl ReplayRegion {
         permits: Arc<Semaphore>,
     ) -> Result<Self> {
         let (region, meta) = validate_export(&region_meta)?;
-        let replayer = Replayer::new(
-            &engine,
-            raft,
-            region,
-            meta,
-            region_meta.get_state().exported_index,
-        )?;
-        let phase = if replayer.consumed_index() >= region_meta.get_state().exported_index {
+        let target = replay_target(&region_meta)?;
+        let replayer = Replayer::new(&engine, raft, region, meta, target)?;
+        let phase = if replayer.consumed_index() >= target {
             ReplayPhase::Complete
         } else {
             ReplayPhase::Preprocess
@@ -133,7 +129,7 @@ impl ReplayRegion {
     /// Publication ranges cover both block classes, including empty payloads.
     /// Reaching the captured target therefore advances each phase locally.
     async fn advance(&mut self) -> Result<()> {
-        let target = self.region_meta.get_state().exported_index;
+        let target = self.region_meta.get_state().replay_index();
         if self.phase == ReplayPhase::Preprocess && self.order.covered_index >= target {
             self.replayer.begin_tail().await?;
             self.phase = ReplayPhase::Tail;
@@ -160,7 +156,7 @@ impl ReplayRegion {
             "Region {region_id} has incomplete {:?} coverage at {}, target {}",
             self.phase,
             self.order.covered_index,
-            self.region_meta.get_state().exported_index,
+            self.region_meta.get_state().replay_index(),
         ))
         .into())
     }
@@ -203,8 +199,14 @@ impl ReplayRegion {
     /// replay, sealing input, or changing the actor's state.
     fn current(&self) -> RegionProgress {
         let mut region_meta = self.region_meta.clone();
-        let state = region_meta.mut_state();
         let consumed_index = self.replayer.consumed_index();
+        let state = region_meta.mut_state();
+        if state.get_initial_snapshot().index >= state.replay_index() {
+            return RegionProgress {
+                consumed_index,
+                region_meta,
+            };
+        }
         let snapshot = self.replayer.snapshot();
         let mut dependencies = state.take_dependency_objects().into_vec();
         dependencies.retain(|dependency| dependency.index > snapshot.index);

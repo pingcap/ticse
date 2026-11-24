@@ -1177,7 +1177,14 @@ mod tests {
                 assert_eq!(state.replay_index(), 100);
             }
             for file_type in [FileType::RaftLogSegmentMeta, FileType::RaftLogSegment] {
-                assert!(exporter.dfs.enumerate(file_type).next().await.is_none());
+                assert!(
+                    exporter
+                        .dfs
+                        .enumerate(file_type, Default::default())
+                        .next()
+                        .await
+                        .is_none()
+                );
             }
         });
     }

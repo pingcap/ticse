@@ -19,7 +19,7 @@ use dashmap::DashSet;
 use futures::{StreamExt, stream::BoxStream};
 use tikv_util::stream::try_merge_sorted;
 
-use crate::dfs::{Dfs, Error, FileType, Options, Result, dedup_ids};
+use crate::dfs::{Dfs, EnumerateOptions, Error, FileType, Options, Result, dedup_ids};
 
 /// An DFS with an "overlay".
 ///
@@ -140,10 +140,10 @@ impl Dfs for OverlaidFs {
         self.overlay.get_prefix()
     }
 
-    fn enumerate(&self, file_type: FileType) -> BoxStream<'_, Result<u64>> {
+    fn enumerate(&self, file_type: FileType, opts: EnumerateOptions) -> BoxStream<'_, Result<u64>> {
         let layers = [
-            self.base.enumerate(file_type),
-            self.overlay.enumerate(file_type),
+            self.base.enumerate(file_type, opts),
+            self.overlay.enumerate(file_type, opts),
         ];
         dedup_ids(try_merge_sorted(layers, |id| *id)).boxed()
     }
@@ -265,7 +265,7 @@ mod tests {
             let fs = OverlaidFs::new(base.clone(), overlay.clone());
             assert!(fs.modified_files().is_empty());
             let ids = fs
-                .enumerate(opts.file_type)
+                .enumerate(opts.file_type, Default::default())
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
