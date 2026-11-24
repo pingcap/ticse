@@ -340,6 +340,82 @@ fn gc_state(id: u32, independent: bool, ts: u64) -> GcState {
     )
 }
 
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
+    use txn_types::{GcStateChange::Upsert, SYSTEM_KEYSPACE_ID};
+
+    let (engine, _) = new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
+        opts.enable_watch_gc_states = watch;
+    });
+    let publish = |states: Vec<GcState>| {
+        if watch {
+            engine.apply_gc_states_changes(true, states.into_iter().map(Upsert).collect());
+        } else {
+            engine.update_cluster_gc_states_cache(ClusterGcStates::new(
+                states
+                    .into_iter()
+                    .map(|state| (state.keyspace_id, state))
+                    .collect(),
+                Instant::now(),
+            ));
+        }
+    };
+    assert_eq!(engine.gc_keyspace_count(), 0);
+    assert_eq!(engine.try_collect_gc_safe_points(0), Some(vec![]));
+
+    publish(vec![gc_state(NULL_KEYSPACE_ID, false, 0)]);
+    assert_eq!(engine.gc_keyspace_count(), 0);
+    assert_eq!(engine.gc_states_cache_len(), 1);
+    assert_eq!(
+        engine.try_collect_gc_safe_points(0),
+        Some(vec![(NULL_KEYSPACE_ID, 0)])
+    );
+
+    // Refill after the metric tick's count check. The read must reject the
+    // whole result, counting even DEFAULT's zero safe point.
+    let threshold = 2;
+    assert!(engine.gc_keyspace_count() <= threshold);
+    let mut states = vec![
+        gc_state(DEFAULT_KEYSPACE_ID, false, 0),
+        gc_state(SYSTEM_KEYSPACE_ID, true, 42),
+        gc_state(5, true, 50),
+    ];
+    publish(states.clone());
+    assert_eq!(engine.try_collect_gc_safe_points(threshold), None);
+    assert_eq!(engine.gc_keyspace_count(), 3);
+    assert_eq!(engine.gc_states_cache_len(), 3);
+    let mut points = engine.try_collect_gc_safe_points(3).unwrap();
+    points.sort_unstable();
+    assert_eq!(points, vec![(0, 0), (5, 50), (0xFFFFFE, 42)]);
+
+    // Raw metrics must not substitute the effective unified-GC boundary.
+    states.push(gc_state(NULL_KEYSPACE_ID, false, 99));
+    publish(states);
+    assert_eq!(engine.gc_keyspace_count(), 3);
+    assert_eq!(engine.gc_states_cache_len(), 4);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        99
+    );
+    let mut points = engine.try_collect_gc_safe_points(3).unwrap();
+    points.sort_unstable();
+    assert_eq!(
+        points,
+        vec![(0, 0), (5, 50), (0xFFFFFE, 42), (NULL_KEYSPACE_ID, 99)]
+    );
+    assert_eq!(
+        engine.gc_safe_points_for_keyspaces([DEFAULT_KEYSPACE_ID, 7, NULL_KEYSPACE_ID]),
+        vec![(DEFAULT_KEYSPACE_ID, 0), (NULL_KEYSPACE_ID, 99)]
+    );
+
+    publish(vec![]);
+    assert_eq!(engine.gc_keyspace_count(), 0);
+    assert_eq!(engine.gc_states_cache_len(), 0);
+    assert_eq!(engine.try_collect_gc_safe_points(0), Some(vec![]));
+}
+
 #[test]
 fn test_gc_watch_default_requires_its_own_state() {
     use txn_types::GcStateChange::{Removed, Upsert};
