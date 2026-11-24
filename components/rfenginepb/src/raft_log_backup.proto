@@ -32,6 +32,19 @@ message RaftLogBackupRegionState {
     // Region epoch's range version. Conf changes preserve export progress.
     uint64 epoch_version = 5;
     reserved 6;
+    // Idle Region without nop_after_index
+    //
+    // [1] Archive through 100  -> append progress(100) at 101
+    //      |
+    //      v
+    // [2] Next capture archives 101 -> append progress(101) at 102
+    //      |
+    //      v
+    // [3] Next capture archives 102 -> append progress(102) at 103
+    //      |
+    //      v
+    //     Repeat without new user writes
+    uint64 nop_after_index = 7;
 }
 
 message InitialSnapshot {

@@ -284,6 +284,7 @@ pub struct RaftLogBackupRegionState {
     pub exported_index: u64,
     pub dependency_objects: ::protobuf::RepeatedField<FileDependency>,
     pub epoch_version: u64,
+    pub nop_after_index: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -387,6 +388,21 @@ impl RaftLogBackupRegionState {
     pub fn set_epoch_version(&mut self, v: u64) {
         self.epoch_version = v;
     }
+
+    // uint64 nop_after_index = 7;
+
+
+    pub fn get_nop_after_index(&self) -> u64 {
+        self.nop_after_index
+    }
+    pub fn clear_nop_after_index(&mut self) {
+        self.nop_after_index = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_nop_after_index(&mut self, v: u64) {
+        self.nop_after_index = v;
+    }
 }
 
 impl ::protobuf::Message for RaftLogBackupRegionState {
@@ -428,6 +444,13 @@ impl ::protobuf::Message for RaftLogBackupRegionState {
                     let tmp = is.read_uint64()?;
                     self.epoch_version = tmp;
                 },
+                7 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.nop_after_index = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -454,6 +477,9 @@ impl ::protobuf::Message for RaftLogBackupRegionState {
         if self.epoch_version != 0 {
             my_size += ::protobuf::rt::value_size(5, self.epoch_version, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.nop_after_index != 0 {
+            my_size += ::protobuf::rt::value_size(7, self.nop_after_index, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -475,6 +501,9 @@ impl ::protobuf::Message for RaftLogBackupRegionState {
         };
         if self.epoch_version != 0 {
             os.write_uint64(5, self.epoch_version)?;
+        }
+        if self.nop_after_index != 0 {
+            os.write_uint64(7, self.nop_after_index)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -538,6 +567,11 @@ impl ::protobuf::Message for RaftLogBackupRegionState {
                     |m: &RaftLogBackupRegionState| { &m.epoch_version },
                     |m: &mut RaftLogBackupRegionState| { &mut m.epoch_version },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "nop_after_index",
+                    |m: &RaftLogBackupRegionState| { &m.nop_after_index },
+                    |m: &mut RaftLogBackupRegionState| { &mut m.nop_after_index },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<RaftLogBackupRegionState>(
                     "RaftLogBackupRegionState",
                     fields,
@@ -564,6 +598,7 @@ impl ::protobuf::Clear for RaftLogBackupRegionState {
         self.exported_index = 0;
         self.dependency_objects.clear();
         self.epoch_version = 0;
+        self.nop_after_index = 0;
         self.unknown_fields.clear();
     }
 }
@@ -577,6 +612,7 @@ impl ::protobuf::PbPrint for RaftLogBackupRegionState {
         ::protobuf::PbPrint::fmt(&self.exported_index, "exported_index", buf);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", buf);
         ::protobuf::PbPrint::fmt(&self.epoch_version, "epoch_version", buf);
+        ::protobuf::PbPrint::fmt(&self.nop_after_index, "nop_after_index", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -591,6 +627,7 @@ impl ::std::fmt::Debug for RaftLogBackupRegionState {
         ::protobuf::PbPrint::fmt(&self.exported_index, "exported_index", &mut s);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", &mut s);
         ::protobuf::PbPrint::fmt(&self.epoch_version, "epoch_version", &mut s);
+        ::protobuf::PbPrint::fmt(&self.nop_after_index, "nop_after_index", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -4228,53 +4265,54 @@ impl ::protobuf::reflect::ProtobufValue for RegionMeta {
 static file_descriptor_proto_data: &'static [u8] = b"\
     \n\x15raft_log_backup.proto\x12\x04rfpb\"K\n\x0eFileDependency\x12\x13\n\
     \tfile_type\x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01(\
-    \x04B\0\x12\x0f\n\x05index\x18\x03\x20\x01(\x04B\0:\0\"\xb6\x01\n\x18Raf\
+    \x04B\0\x12\x0f\n\x05index\x18\x03\x20\x01(\x04B\0:\0\"\xd1\x01\n\x18Raf\
     tLogBackupRegionState\x121\n\x10initial_snapshot\x18\x01\x20\x01(\x0b2\
     \x15.rfpb.InitialSnapshotB\0\x12\x18\n\x0eexported_index\x18\x02\x20\x01\
     (\x04B\0\x122\n\x12dependency_objects\x18\x03\x20\x03(\x0b2\x14.rfpb.Fil\
-    eDependencyB\0\x12\x17\n\repoch_version\x18\x05\x20\x01(\x04B\0:\0\"\x8d\
-    \x01\n\x0fInitialSnapshot\x12\x0f\n\x05index\x18\x01\x20\x01(\x04B\0\x12\
-    \x14\n\ncreated_at\x18\x04\x20\x01(\x04B\0\x12\x19\n\rsnapshot_data\x18\
-    \x02\x20\x01(\x0cH\0B\0\x12.\n\nin_segment\x18\x03\x20\x01(\x0b2\x16.rfp\
-    b.SnapshotPositionH\0B\0B\x06\n\x04data:\0\"@\n\x10SnapshotPosition\x12\
-    \x19\n\x0fsegment_meta_id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\
-    \x02\x20\x01(\x04B\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion\
-    _id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\
-    \x12\x0e\n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\
-    \x20\x01(\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\
-    \x0e\n\x04data\x18\x06\x20\x01(\x0cB\0:\0\"T\n\x13RaftLogSegmentBlock\
-    \x12\x11\n\x07version\x18\x01\x20\x01(\rB\0\x12(\n\x07entries\x18\x02\
-    \x20\x03(\x0b2\x15.rfpb.RaftEntryRecordB\0:\0\"\xdf\x02\n\x16RaftLogSegm\
-    entBlockRef\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x1b\n\x11co\
-    mpressed_offset\x18\x02\x20\x01(\x04B\0\x12\x1b\n\x11compressed_length\
-    \x18\x03\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x04\x20\x01(\x04B\
-    \0\x12\x14\n\nlast_index\x18\x05\x20\x01(\x04B\0\x12<\n\nentry_type\x18\
-    \x06\x20\x01(\x0e2&.rfpb.RaftLogSegmentBlockRef.EntryTypeB\0\x12\x1d\n\
-    \x13first_payload_index\x18\x07\x20\x01(\x04B\0\x12\x1c\n\x12last_payloa\
-    d_index\x18\x08\x20\x01(\x04B\0\x12\x12\n\x08checksum\x18\t\x20\x01(\rB\
-    \0\"8\n\tEntryType\x12\x0b\n\x07Invalid\x10\0\x12\x0e\n\nPreprocess\x10\
-    \x01\x12\x0c\n\x08Ordinary\x10\x02\x1a\0:\0\"\x92\x01\n\x11RaftLogSegmen\
-    tRef\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_i\
-    d\x18\x02\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\x18\x03\x20\x01(\
-    \rB\0\x122\n\nblock_refs\x18\x04\x20\x03(\x0b2\x1c.rfpb.RaftLogSegmentBl\
-    ockRefB\0:\0\"\xb8\x01\n\x12RaftLogSegmentMeta\x12\x11\n\x07version\x18\
-    \x01\x20\x01(\rB\0\x12\x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12/\n\
-    \x0csegment_refs\x18\x03\x20\x03(\x0b2\x17.rfpb.RaftLogSegmentRefB\0\x12\
-    \x12\n\x08store_id\x18\x04\x20\x01(\x04B\0\x122\n\x11initial_snapshots\
-    \x18\x05\x20\x03(\x0b2\x15.rfpb.InitialSnapshotB\0:\0\"x\n\x11RaftLogBac\
-    kupMeta\x12\x14\n\ncluster_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_\
-    ts\x18\x02\x20\x01(\x04B\0\x12#\n\x07regions\x18\x03\x20\x03(\x0b2\x10.r\
-    fpb.RegionMetaB\0\x12\x11\n\x07safe_ts\x18\x04\x20\x01(\x04B\0:\0\"D\n\
-    \x15RaftLogBackupResponse\x12)\n\x07results\x18\x01\x20\x03(\x0b2\x16.rf\
-    pb.RegionMetaResultB\0:\0\"q\n\x10RegionMetaResult\x12\x13\n\tregion_id\
-    \x18\x01\x20\x01(\x04B\0\x12)\n\x0bregion_meta\x18\x02\x20\x01(\x0b2\x10\
-    .rfpb.RegionMetaH\0B\0\x12\x11\n\x05error\x18\x03\x20\x01(\x0cH\0B\0B\
-    \x08\n\x06result:\0\"\xba\x01\n\nRegionMeta\x12\x13\n\tregion_id\x18\x01\
-    \x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\x20\x01(\x04B\0\x12\
-    \x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07end_key\x18\x04\
-    \x20\x01(\x0cB\0\x12/\n\x05state\x18\x05\x20\x01(\x0b2\x1e.rfpb.RaftLogB\
-    ackupRegionStateB\0\x12#\n\x19has_missing_commit_record\x18\x06\x20\x01(\
-    \x08B\0:\0B\0b\x06proto3\
+    eDependencyB\0\x12\x17\n\repoch_version\x18\x05\x20\x01(\x04B\0\x12\x19\
+    \n\x0fnop_after_index\x18\x07\x20\x01(\x04B\0:\0\"\x8d\x01\n\x0fInitialS\
+    napshot\x12\x0f\n\x05index\x18\x01\x20\x01(\x04B\0\x12\x14\n\ncreated_at\
+    \x18\x04\x20\x01(\x04B\0\x12\x19\n\rsnapshot_data\x18\x02\x20\x01(\x0cH\
+    \0B\0\x12.\n\nin_segment\x18\x03\x20\x01(\x0b2\x16.rfpb.SnapshotPosition\
+    H\0B\0B\x06\n\x04data:\0\"@\n\x10SnapshotPosition\x12\x19\n\x0fsegment_m\
+    eta_id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\
+    \0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\x01\x20\
+    \x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\n\x04ter\
+    m\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01(\rB\0\
+    \x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04data\
+    \x18\x06\x20\x01(\x0cB\0:\0\"T\n\x13RaftLogSegmentBlock\x12\x11\n\x07ver\
+    sion\x18\x01\x20\x01(\rB\0\x12(\n\x07entries\x18\x02\x20\x03(\x0b2\x15.r\
+    fpb.RaftEntryRecordB\0:\0\"\xdf\x02\n\x16RaftLogSegmentBlockRef\x12\x13\
+    \n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x1b\n\x11compressed_offset\x18\
+    \x02\x20\x01(\x04B\0\x12\x1b\n\x11compressed_length\x18\x03\x20\x01(\x04\
+    B\0\x12\x15\n\x0bfirst_index\x18\x04\x20\x01(\x04B\0\x12\x14\n\nlast_ind\
+    ex\x18\x05\x20\x01(\x04B\0\x12<\n\nentry_type\x18\x06\x20\x01(\x0e2&.rfp\
+    b.RaftLogSegmentBlockRef.EntryTypeB\0\x12\x1d\n\x13first_payload_index\
+    \x18\x07\x20\x01(\x04B\0\x12\x1c\n\x12last_payload_index\x18\x08\x20\x01\
+    (\x04B\0\x12\x12\n\x08checksum\x18\t\x20\x01(\rB\0\"8\n\tEntryType\x12\
+    \x0b\n\x07Invalid\x10\0\x12\x0e\n\nPreprocess\x10\x01\x12\x0c\n\x08Ordin\
+    ary\x10\x02\x1a\0:\0\"\x92\x01\n\x11RaftLogSegmentRef\x12\x15\n\x0bkeysp\
+    ace_id\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\x02\x20\x01(\x04B\
+    \0\x12\x1a\n\x10compression_type\x18\x03\x20\x01(\rB\0\x122\n\nblock_ref\
+    s\x18\x04\x20\x03(\x0b2\x1c.rfpb.RaftLogSegmentBlockRefB\0:\0\"\xb8\x01\
+    \n\x12RaftLogSegmentMeta\x12\x11\n\x07version\x18\x01\x20\x01(\rB\0\x12\
+    \x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12/\n\x0csegment_refs\x18\
+    \x03\x20\x03(\x0b2\x17.rfpb.RaftLogSegmentRefB\0\x12\x12\n\x08store_id\
+    \x18\x04\x20\x01(\x04B\0\x122\n\x11initial_snapshots\x18\x05\x20\x03(\
+    \x0b2\x15.rfpb.InitialSnapshotB\0:\0\"x\n\x11RaftLogBackupMeta\x12\x14\n\
+    \ncluster_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\x20\
+    \x01(\x04B\0\x12#\n\x07regions\x18\x03\x20\x03(\x0b2\x10.rfpb.RegionMeta\
+    B\0\x12\x11\n\x07safe_ts\x18\x04\x20\x01(\x04B\0:\0\"D\n\x15RaftLogBacku\
+    pResponse\x12)\n\x07results\x18\x01\x20\x03(\x0b2\x16.rfpb.RegionMetaRes\
+    ultB\0:\0\"q\n\x10RegionMetaResult\x12\x13\n\tregion_id\x18\x01\x20\x01(\
+    \x04B\0\x12)\n\x0bregion_meta\x18\x02\x20\x01(\x0b2\x10.rfpb.RegionMetaH\
+    \0B\0\x12\x11\n\x05error\x18\x03\x20\x01(\x0cH\0B\0B\x08\n\x06result:\0\
+    \"\xba\x01\n\nRegionMeta\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\
+    \x12\x17\n\repoch_version\x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\
+    \x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\
+    \x12/\n\x05state\x18\x05\x20\x01(\x0b2\x1e.rfpb.RaftLogBackupRegionState\
+    B\0\x12#\n\x19has_missing_commit_record\x18\x06\x20\x01(\x08B\0:\0B\0b\
+    \x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
