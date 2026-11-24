@@ -99,7 +99,7 @@ use tikv_util::{
     future::paired_future_callback,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     init_task_local_sync,
-    logger::set_log_level,
+    logger::get_string_by_level,
     memory::MemoryLimiterGuard,
     metrics::{dump, dump_to},
     shutdown_runtimes,
@@ -916,7 +916,12 @@ impl StatusServer {
         }
     }
 
-    async fn change_log_level(req: Request<Body>) -> hyper::Result<Response<Body>> {
+    /// Changes `log.level` through the config controller, so config reload
+    /// sees it, without writing the config file.
+    async fn change_log_level(
+        cfg_controller: ConfigController,
+        req: Request<Body>,
+    ) -> hyper::Result<Response<Body>> {
         let mut body = Vec::new();
         req.into_body()
             .try_for_each(|bytes| {
@@ -928,13 +933,26 @@ impl StatusServer {
         let log_level_request: std::result::Result<LogLevelRequest, serde_json::error::Error> =
             serde_json::from_slice(&body);
 
-        match log_level_request {
-            Ok(req) => {
-                set_log_level(req.log_level.into());
-                Ok(Response::new(Body::empty()))
-            }
-            Err(err) => Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
-        }
+        let level = match log_level_request {
+            Ok(req) => get_string_by_level(req.log_level.into()),
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+        let change = std::collections::HashMap::from([("log.level".to_owned(), level.to_owned())]);
+        // `update_without_persistence` waits for any reload.
+        let updated = tokio::task::spawn_blocking(move || {
+            cfg_controller
+                .update_without_persistence(change)
+                .map_err(|e| format!("{:?}", e))
+        })
+        .await
+        .unwrap_or_else(|_| Err("update task did not complete".to_owned()));
+        Ok(match updated {
+            Ok(()) => Response::new(Body::empty()),
+            Err(e) => make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to change log level, error: {}", e),
+            ),
+        })
     }
 
     // URI: /kvengine/columnar_status?keyspace_id=xxx&table_id=xxx[&index_id=xxx]
@@ -3870,17 +3888,49 @@ impl StatusServer {
         ))))
     }
 
+    /// Flips a restart-only engine switch with `set`, which returns the
+    /// previous value, under the config update lock. A real change makes the
+    /// live config stale, so config reload stops reporting success until
+    /// restart. Returns the previous value, or `None` if the task did not run.
+    async fn switch_restart_only_setting(
+        cfg_controller: ConfigController,
+        switch: bool,
+        set: impl FnOnce() -> bool + Send + 'static,
+    ) -> Option<bool> {
+        tokio::task::spawn_blocking(move || {
+            let updates = cfg_controller.lock_updates();
+            let previous = set();
+            if previous != switch {
+                updates.mark_runtime_state_uncertain();
+            }
+            previous
+        })
+        .await
+        .ok()
+    }
+
     /// Enable/disable to build columnar tables
     ///
     /// POST /build_columnar?switch=true|false
     async fn handle_build_columnar(
         req: Request<Body>,
-        engine: &kvengine::Engine,
+        engine: kvengine::Engine,
+        cfg_controller: ConfigController,
     ) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if let Some(switch) = get_bool_param(&query_pairs, "switch") {
-            let previous = engine.opts.set_build_columnar(switch);
+            let Some(previous) =
+                Self::switch_restart_only_setting(cfg_controller, switch, move || {
+                    engine.opts.set_build_columnar(switch)
+                })
+                .await
+            else {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "switch task did not complete",
+                ));
+            };
             info!("build columnar switch: {} -> {}", previous, switch);
             Ok(make_response(
                 StatusCode::OK,
@@ -3979,12 +4029,23 @@ impl StatusServer {
     /// POST /build_fts_index?switch=true|false
     async fn handle_build_fts_index(
         req: Request<Body>,
-        engine: &kvengine::Engine,
+        engine: kvengine::Engine,
+        cfg_controller: ConfigController,
     ) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if let Some(switch) = get_bool_param(&query_pairs, "switch") {
-            let previous = engine.opts.set_build_fts_index(switch);
+            let Some(previous) =
+                Self::switch_restart_only_setting(cfg_controller, switch, move || {
+                    engine.opts.set_build_fts_index(switch)
+                })
+                .await
+            else {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "switch task did not complete",
+                ));
+            };
             info!("build fts index switch: {} -> {}", previous, switch);
             Ok(make_response(
                 StatusCode::OK,
@@ -4655,7 +4716,7 @@ impl StatusServer {
                                 Self::handle_sync_region(req, ctx).await
                             }
                             (Method::PUT, path) if path.starts_with("/log-level") => {
-                                Self::change_log_level(req).await
+                                Self::change_log_level(ctx.cfg_controller.clone(), req).await
                             }
                             (Method::GET, path) if path.starts_with("/kvengine") => {
                                 if path.starts_with("/kvengine/online-snapshot/file-refs/") {
@@ -4731,13 +4792,13 @@ impl StatusServer {
                                 Self::handle_clear_columnar(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/build_columnar") => {
-                                Self::handle_build_columnar(req, &ctx.kvengine).await
+                                Self::handle_build_columnar(req, ctx.kvengine.clone(), ctx.cfg_controller.clone()).await
                             }
                             (Method::POST, path) if path.starts_with("/clear_fts_index") => {
                                 Self::handle_clear_fts_index(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/build_fts_index") => {
-                                Self::handle_build_fts_index(req, &ctx.kvengine).await
+                                Self::handle_build_fts_index(req, ctx.kvengine.clone(), ctx.cfg_controller.clone()).await
                             }
                             (Method::GET, path) if path.starts_with("/dfs/") => {
                                 Self::handle_dfs_file_read(req, ctx).await

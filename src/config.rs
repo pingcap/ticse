@@ -4020,6 +4020,13 @@ impl ConfigController {
         self.update_impl(&mut updates, diff, Some(change), Admission::Unchecked)
     }
 
+    /// Like `update`, but leaves the config file as it is.
+    pub fn update_without_persistence(&self, change: HashMap<String, String>) -> CfgResult<()> {
+        let diff = to_config_change(change)?;
+        let mut updates = self.updates.lock().unwrap();
+        self.update_impl(&mut updates, diff, None, Admission::Unchecked)
+    }
+
     pub fn update_from_toml_file(&self) -> CfgResult<()> {
         let mut updates = self.updates.lock().unwrap();
         let current = self.get_current();
@@ -4186,6 +4193,15 @@ pub struct UpdateGuard<'a> {
 }
 
 impl UpdateGuard<'_> {
+    /// Records that a setting changed outside the config controller, such as
+    /// a restart-only engine switch flipped by a status route. The live config
+    /// then no longer describes what runs, so every later reload returns
+    /// `RuntimeStateUncertain` until restart.
+    pub fn mark_runtime_state_uncertain(mut self) {
+        warn!("a setting changed outside the config controller, reload disabled until restart");
+        self.state.runtime_state_uncertain = true;
+    }
+
     /// Updates the config to `candidate`, a complete resolved config, if every
     /// effective change can be applied at runtime. Returns the changed fields,
     /// which are empty when the live config already matches `candidate`.
