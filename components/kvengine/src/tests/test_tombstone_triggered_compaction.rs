@@ -266,20 +266,6 @@ fn install_layout(
     write_cf: Vec<(usize, Vec<SsTable>)>,
 ) -> Arc<Shard> {
     let shard = engine.get_shard(1).unwrap();
-    install_shard_layout(&shard, l0_tables, write_cf);
-    // `Engine::compact` bails unless the shard is active and initially
-    // flushed; synthetic layouts must satisfy both.
-    shard.initial_flushed.store(true, Ordering::Release);
-    shard
-}
-
-/// Keep the supplied shard's key range so split tests can install the same
-/// SSTs in a child that owns only part of a file.
-fn install_shard_layout(
-    shard: &Shard,
-    l0_tables: Vec<L0Table>,
-    write_cf: Vec<(usize, Vec<SsTable>)>,
-) {
     let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
     for (level, ssts) in write_cf {
         for sst in ssts {
@@ -296,6 +282,10 @@ fn install_shard_layout(
     builder.set_persisted_version(SnapVersion::new(100, 100));
     shard.set_data(builder.build());
     shard.refresh_estimated_size_and_entries();
+    // `Engine::compact` bails unless the shard is active and initially
+    // flushed; synthetic layouts must satisfy both.
+    shard.initial_flushed.store(true, Ordering::Release);
+    shard
 }
 
 /// Mark the given L0 tables as unconverted in shard 1's data.
@@ -460,37 +450,40 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
 
 fn new_engine_with_major_thresholds(count: u64, ratio: f64) -> TestEngine {
     new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
-        // Make byte-overlap fixtures independent of payload compression.
-        opts.table_builder_options.compression_tps[0] = table::NO_COMPRESSION;
         opts.compaction_tombs_count = count;
         opts.compaction_tombs_ratio = ratio;
     })
     .0
 }
 
-#[test]
-fn test_major_counts_deletions_across_mature_write_files() {
-    let engine = new_engine_with_major_thresholds(10, 0.5);
+#[rstest::rstest]
+#[case::current(0.18, 10)]
+#[case::legacy(0.16, 21)]
+fn test_major_counts_deletions_across_mature_write_files(
+    #[case] ratio: f64,
+    #[case] deep_tombs: u64,
+) {
+    let engine = new_engine_with_major_thresholds(10, ratio);
     let lower = build_sst_with_tombs(&engine, 1010, 0, 20, 50, 2);
-    let live = build_sst_with_tombs(&engine, 1011, 0, 20, 55, 0);
-    let deletes = build_sst_with_tombs(&engine, 1012, 20, 40, 60, 1);
-    let fresh = build_sst_with_tombs(&engine, 1013, 40, 60, 100, 0);
+    let live = build_sst_with_tombs(&engine, 1011, 0, 80, 55, 0);
+    let mixed = build_sst_mixed_tombs_and_old(&engine, 1012, 80, 480, 60);
+    let fresh = build_sst_with_tombs(&engine, 1013, 480, 580, 100, 0);
     let shard = install_layout(
         &engine,
         vec![],
-        vec![(1, vec![live, deletes, fresh]), (2, vec![lower])],
+        vec![(1, vec![live, mixed, fresh]), (2, vec![lower])],
     );
-
-    // L2 alone meets 10/20, but equality defers it. At 60 the mature
-    // live L1 file dilutes that ratio to 10/40.
+    // A legacy footer reporting more deletes than its 20 main entries adds no
+    // deletes.
+    shard.lv2plus_tombs.store(deep_tombs, Ordering::Relaxed);
     assert!(!shard.check_need_gc_compaction(50, false));
     assert!(!shard.check_need_gc_compaction(60, false));
-    // The locally collectible deletes now count. The fresh L1 file still
-    // contributes nothing, leaving exactly 30/60.
+    // At 61 the mixed L1 adds 80 latest deletions, independently of its 80 old
+    // versions. The current and legacy totals are exactly 90/500 and 80/500.
     assert!(shard.check_need_gc_compaction(61, false));
     set_gc_safe_point(&engine, 61);
-    let cs = run_compact(&engine, &shard).unwrap().unwrap();
-    assert!(cs.has_major_compaction());
+    let changes = run_compact(&engine, &shard).unwrap().unwrap();
+    assert!(changes.has_major_compaction());
 }
 
 // ---------------------------------------------------------------------------
@@ -631,62 +624,56 @@ fn test_tombstone_candidate_level_prefers_deepest_level() {
 
 #[test]
 fn test_tombstone_candidate_level_finds_l1_candidate() {
-    let engine = new_engine_with_major_thresholds(60, 0.1);
-    let opts = &engine.opts;
-    let tombstone_candidate_l1 = build_sst_with_tombs(&engine, 144, 0, 120, 50, 1);
-    let neighbor = build_sst_with_tombs(&engine, 146, 120, 130, 50, 0);
-    let lower_l2 = build_sst_with_tombs(&engine, 145, 0, 280, 40, 0);
-    let bytes = lower_l2.size() as f64;
-    let target = opts.table_builder_options.max_table_size as f64;
-    let byte_ratio = bytes / tombstone_candidate_l1.size() as f64;
-    let levels = vec![
-        (1, vec![tombstone_candidate_l1.clone(), neighbor]),
-        (2, vec![lower_l2]),
-    ];
-    let child = new_narrow_range_shard(&engine, 119, 120);
-    install_shard_layout(&child, vec![], levels.clone());
-    let shard = install_layout(&engine, vec![], levels);
-    let eligible = || shard.find_file_gc_candidate_level(100).is_some();
-
-    // The normal byte path ignores density. The exception counts 120 L1
-    // deletions over 120 L1 and 280 clean L2 records (30%).
-    opts.set_file_gc_l1_input_tombstone_ratio(0.31);
-    opts.set_file_gc_compaction_max_overlap_ratio(byte_ratio);
-    assert!(eligible());
-    opts.set_file_gc_compaction_max_overlap_ratio(bytes / target);
-    opts.set_file_gc_compaction_ratio(0.05);
-    shard.refresh_candidate_hint();
-    assert_eq!(shard.file_gc_candidate_min_max_ts(), u64::MAX);
-    assert!(!eligible());
-    opts.set_file_gc_l1_input_tombstone_ratio(0.30);
-    opts.set_file_gc_compaction_max_overlap_ratio((bytes - 1.0) / target);
-    assert!(!eligible());
-    opts.set_file_gc_compaction_max_overlap_ratio(bytes / target);
-    shard.refresh_candidate_hint();
-    assert_eq!(shard.file_gc_candidate_min_max_ts(), 50);
-
-    // Keep the L2 keys and add an old version per key. Even at the exact
-    // byte budget, 120 / (120 + 280 + 280) falls below the entry threshold.
-    let history = build_sst_with_old_versions(&engine, 147, 0, 280, 40);
-    opts.set_file_gc_compaction_max_overlap_ratio(history.size() as f64 / target);
-    assert!(
-        shard
-            .pick_file_gc_candidate(&[tombstone_candidate_l1], 1, &[history], 100)
-            .is_none()
+    let engine = new_engine_with_ratio(0.3);
+    // A candidate at L1 with clean L2/L3: L1 is scanned too (the lv2plus
+    // counter is zero here, narrowing the scan to exactly L1) so the
+    // move-down path can drain it.
+    let tombstone_candidate_l1 = build_sst_with_tombs(&engine, 144, 0, 200, 50, 1);
+    let lower_l2 = build_sst_with_tombs(&engine, 145, 0, 20, 40, 0);
+    let lower_l3 = build_sst_with_tombs(&engine, 146, 0, 20, 40, 0);
+    install_layout(
+        &engine,
+        vec![],
+        vec![
+            (1, vec![tombstone_candidate_l1]),
+            (2, vec![lower_l2]),
+            (3, vec![lower_l3]),
+        ],
     );
-    opts.set_file_gc_compaction_max_overlap_ratio(bytes / target);
+    let (level, tombs_ratio) = engine
+        .get_shard(1)
+        .unwrap()
+        .find_file_gc_candidate_level(100)
+        .expect("expected L1 hit");
+    assert_eq!(level, 1);
+    assert!(tombs_ratio > 0.9);
+}
 
-    // Full-file credit for the child's one deletion would trigger both pickers.
-    assert!(child.find_file_gc_candidate_level(100).is_none());
-    assert!(!child.check_need_gc_compaction(100, false));
-    let (level, tombs_ratio) = shard.find_file_gc_candidate_level(100).unwrap();
-    assert_eq!((level, tombs_ratio), (1, 1.0));
-    set_gc_safe_point(&engine, 100);
-    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, tombs_ratio));
-    let cs = run_compact(&engine, &shard).unwrap().unwrap();
-    // Neighbor 146 overlaps L2 but was outside the budgeted input.
-    assert_eq!(cs.get_compaction().get_top_deletes(), &[144]);
-    assert_eq!(cs.get_compaction().get_bottom_deletes(), &[145]);
+#[test]
+fn test_l1_gc_wakes_when_enough_l2_history_matures() {
+    let engine = new_engine_with_ratio(0.75);
+    let opts = &engine.opts;
+    let deletes = build_sst_with_tombs(&engine, 144, 0, 120, 50, 1);
+    // Key order is the reverse of maturity order. Each L2 key has two versions.
+    let newer = build_sst_with_old_versions(&engine, 145, 0, 60, 90);
+    let older = build_sst_with_old_versions(&engine, 146, 60, 280, 60);
+    opts.set_file_gc_compaction_max_overlap_ratio(f64::MIN_POSITIVE);
+    let levels = vec![(1, vec![deletes]), (2, vec![newer, older])];
+    let child = new_narrow_range_shard(&engine, 0, 120);
+    install_write_cf_levels(&child, levels.clone());
+    // The 220 old records belong to an SST shared across the split.
+    assert_eq!(child.find_file_gc_candidate_level(100), None);
+    let shard = install_layout(&engine, vec![], levels);
+    // 220 old records mature at 61; the remaining 60 at 91. The final
+    // reclaimable share is (120 + 280) / 680, about 58.8%.
+    let candidate_at = |ts| shard.find_file_gc_candidate_level(ts);
+    for (threshold, first_safe_point) in [(0.30, 61), (0.58, 91)] {
+        opts.set_file_gc_l1_input_tombstone_ratio(threshold);
+        shard.refresh_candidate_hint();
+        assert_eq!(shard.file_gc_candidate_min_max_ts(), first_safe_point);
+        assert_eq!(candidate_at(first_safe_point - 1), None);
+        assert_eq!(candidate_at(first_safe_point), Some((1, 1.0)));
+    }
 }
 
 #[test]
@@ -1326,17 +1313,30 @@ fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
 
 #[test]
 fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
-    let engine = new_engine_with_ratio(0.3);
-    // An L1 candidate overlapping an L2 file: move-down is impossible, so the
-    // trigger rewrites L1+L2 into L2. L3 is empty, so the rewrite drops the
-    // tombstones right here.
-    let tombstone_candidate = build_sst_with_tombs(&engine, 611, 0, 200, 50, 1);
-    let lower = build_sst_with_tombs(&engine, 612, 0, 20, 40, 0);
-    let shard = install_layout(
-        &engine,
-        vec![],
-        vec![(1, vec![tombstone_candidate]), (2, vec![lower])],
-    );
+    let engine = new_engine_with_major_thresholds(60, 0.1);
+    let opts = &engine.opts;
+    let deletes = build_sst_with_tombs(&engine, 611, 0, 120, 50, 1);
+    let neighbor = build_sst_with_tombs(&engine, 613, 120, 130, 50, 0);
+    let lower = build_sst_with_tombs(&engine, 612, 0, 280, 40, 0);
+    let byte_ratio = lower.size() as f64 / deletes.size() as f64;
+    let levels = vec![(1, vec![deletes, neighbor]), (2, vec![lower])];
+    let child = new_narrow_range_shard(&engine, 119, 120);
+    install_write_cf_levels(&child, levels.clone());
+    let shard = install_layout(&engine, vec![], levels);
+    let eligible = || shard.find_file_gc_candidate_level(100).is_some();
+
+    // The normal byte path ignores density. The exception counts 120 L1
+    // deletions over 120 L1 and 280 clean L2 records (30%).
+    opts.set_file_gc_compaction_max_overlap_ratio(byte_ratio);
+    assert!(eligible());
+    // Force the same input above both the normal and former target-SST byte limits.
+    opts.set_file_gc_compaction_max_overlap_ratio(f64::MIN_POSITIVE);
+    assert!(!eligible()); // Exactly 30% only passes on the normal byte path.
+    opts.set_file_gc_l1_input_tombstone_ratio(0.29);
+
+    // Full-file credit for the child's one deletion would trigger both pickers.
+    assert!(child.find_file_gc_candidate_level(100).is_none());
+    assert!(!child.check_need_gc_compaction(100, false));
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
         .find_file_gc_candidate_level(100)
@@ -1347,7 +1347,7 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
         .expect("compaction picked")
         .expect("compaction succeeded");
     let comp = cs.get_compaction();
-    assert!(comp.get_top_deletes().contains(&611));
+    assert_eq!(comp.get_top_deletes(), &[611]); // Only the evaluated L1 file is merged.
     assert!(comp.get_bottom_deletes().contains(&612));
     // Rewritten, not moved down: no output table reuses the candidate id.
     assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 611));
@@ -1930,7 +1930,16 @@ fn new_narrow_range_shard(engine: &TestEngine, lo: usize, hi: usize) -> Shard {
 }
 
 fn install_single_l0(shard: &Shard, l0: L0Table) {
-    install_shard_layout(shard, vec![l0], vec![]);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_l0_tbls(vec![l0]);
+    builder.set_cfs([
+        ShardCfBuilder::new(WRITE_CF).build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    builder.set_persisted_version(SnapVersion::new(100, 100));
+    shard.set_data(builder.build());
+    shard.refresh_estimated_size_and_entries();
 }
 
 #[test]
@@ -1969,6 +1978,26 @@ fn test_file_gc_hint_includes_out_of_bound_split_leftover() {
     );
 }
 
+/// Install a WRITE_CF `(level -> ssts)` layout into a detached shard, used for
+/// the post-split out-of-bound dispatch tests where the shard range is narrow.
+fn install_write_cf_levels(shard: &Shard, write_cf: Vec<(usize, Vec<SsTable>)>) {
+    let mut write_cf_builder = ShardCfBuilder::new(WRITE_CF);
+    for (level, ssts) in write_cf {
+        for sst in ssts {
+            write_cf_builder.add_table(sst, level);
+        }
+    }
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs([
+        write_cf_builder.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    builder.set_persisted_version(SnapVersion::new(100, 100));
+    shard.set_data(builder.build());
+    shard.refresh_estimated_size_and_entries();
+}
+
 #[test]
 fn test_compact_dispatch_file_gc_l1_plus_reclaims_interior_past_split_leftover() {
     let engine = new_engine_with_ratio(0.3);
@@ -1982,9 +2011,8 @@ fn test_compact_dispatch_file_gc_l1_plus_reclaims_interior_past_split_leftover()
     let boundary_leftover = build_sst_with_tombs(&engine, 950, 80, 120, 50, 0);
     let interior_candidate = build_sst_with_tombs(&engine, 951, 130, 170, 50, 1);
     let shard = Arc::new(new_narrow_range_shard(&engine, 100, 200));
-    install_shard_layout(
+    install_write_cf_levels(
         &shard,
-        vec![],
         vec![(2, vec![boundary_leftover, interior_candidate])],
     );
     shard.set_active(true);
@@ -2020,9 +2048,8 @@ fn test_compact_dispatch_file_gc_l1_plus_reclaims_interior_before_right_split_le
     let interior_candidate = build_sst_with_tombs(&engine, 952, 120, 160, 50, 1);
     let boundary_leftover = build_sst_with_tombs(&engine, 953, 180, 220, 50, 0);
     let shard = Arc::new(new_narrow_range_shard(&engine, 100, 200));
-    install_shard_layout(
+    install_write_cf_levels(
         &shard,
-        vec![],
         vec![(2, vec![interior_candidate, boundary_leftover])],
     );
     shard.set_active(true);
@@ -2075,20 +2102,31 @@ fn test_compact_dispatch_file_gc_l0_reclaims_out_of_bound_split_leftover() {
 // OldVersion driver: find_file_gc_candidate_level / find_file_gc_candidate_l0
 // ---------------------------------------------------------------------------
 
-#[test]
-/// A file whose old_data/size ratio exceeds the threshold triggers a hit.
-fn test_old_version_candidate_level_basic_hit() {
+/// A history-only file can qualify at L2 and above the L1 byte-overlap limit.
+#[rstest::rstest]
+#[case::l2(2)]
+#[case::over_budget_l1(1)]
+fn test_old_version_candidate_level_basic_hit(#[case] level: usize) {
     let engine = new_engine_with_ratio(0.1);
     // Two MVCC versions per key: ~half the SST bytes land in old-data section.
     let sst = build_sst_with_old_versions(&engine, 1001, 0, 200, 50);
     let lower = build_sst_with_tombs(&engine, 1002, 0, 20, 40, 0);
-    install_layout(&engine, vec![], vec![(2, vec![sst]), (3, vec![lower])]);
-    let (level, ratio) = engine
+    if level == 1 {
+        engine
+            .opts
+            .set_file_gc_compaction_max_overlap_ratio(f64::MIN_POSITIVE);
+    }
+    install_layout(
+        &engine,
+        vec![],
+        vec![(level, vec![sst]), (level + 1, vec![lower])],
+    );
+    let (picked_level, ratio) = engine
         .get_shard(1)
         .unwrap()
         .find_file_gc_candidate_level(200)
         .expect("expected old-version hit");
-    assert_eq!(level, 2);
+    assert_eq!(picked_level, level);
     assert!(
         ratio > 0.1,
         "old_data ratio {} should exceed threshold",
@@ -2284,25 +2322,6 @@ fn test_mixed_file_triggers_under_unified_ratio() {
         "unified ratio {} should clear 0.3 while neither sub-ratio (0.2) would",
         ratio
     );
-}
-
-#[test]
-fn test_sparse_l1_deletes_do_not_override_the_byte_limit() {
-    let engine = new_engine_with_major_thresholds(1, 0.1);
-    // A legacy footer can count all 20 historical records among its 21 tombs.
-    // Only one latest deletion is certain. Using the raw count clears 10%
-    // for both local GC and major.
-    let mixed = build_sst_mixed_tombs_and_old(&engine, 1101, 0, 101, 50);
-    assert_eq!((mixed.old_entries, mixed.tombs), (20, 21));
-    let large = super::sst_with_indexed_keys(&engine, 1102, &[3], 64 * 1024);
-    let opts = &engine.opts;
-    opts.set_file_gc_compaction_max_overlap_ratio(
-        large.size() as f64 / opts.table_builder_options.max_table_size as f64,
-    );
-    opts.set_file_gc_l1_input_tombstone_ratio(0.1);
-    let shard = install_layout(&engine, vec![], vec![(1, vec![mixed]), (2, vec![large])]);
-    assert!(shard.find_file_gc_candidate_level(100).is_none());
-    assert!(!shard.check_need_gc_compaction(100, false));
 }
 
 #[test]
@@ -2819,11 +2838,8 @@ fn test_file_gc_trigger_rate_limiter_bounds_frequency() {
 // 1.0), so a reclaim compaction can never preempt user-facing compaction.
 #[test]
 fn test_file_gc_priority_score_stays_below_foreground() {
-    // Legacy footer: 100 keys, every latest and all 50 old versions deleted.
-    assert_eq!(
-        file_gc_priority_score(200.0 / 150.0),
-        file_gc_priority_score(1.0)
-    );
+    // Legacy footers can count historical tombstones twice.
+    assert_eq!(file_gc_priority_score(1.5), file_gc_priority_score(1.0));
     assert!((file_gc_priority_score(0.3) - 0.69).abs() < 1e-9);
     assert!((file_gc_priority_score(1.0) - 0.90).abs() < 1e-9);
     assert!(file_gc_priority_score(1.0) < 1.0);

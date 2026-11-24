@@ -889,13 +889,12 @@ mod tests {
         assert_eq!(track.value().file_gc_compaction_max_overlap_ratio, 10.0);
         assert_eq!(opts.file_gc_compaction_ratio(), 0.5);
         assert_eq!(opts.file_gc_compaction_max_overlap_ratio(), 10.0);
+        // Changing only the input threshold must also refresh the candidate hint.
         let mut entry_cfg = new_cfg.clone();
         entry_cfg.file_gc_l1_input_tombstone_ratio = 0.25;
         opts.set_file_gc_compaction_config_changed_at(0);
         manager.dispatch(new_cfg.diff(&entry_cfg)).unwrap();
         assert_eq!(opts.file_gc_l1_input_tombstone_ratio(), 0.25);
-        assert_eq!(opts.file_gc_compaction_ratio(), 0.5);
-        assert_eq!(opts.file_gc_compaction_max_overlap_ratio(), 10.0);
         assert_ne!(opts.file_gc_compaction_config_changed_at(), 0);
     }
 

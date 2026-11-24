@@ -2947,14 +2947,7 @@ impl Engine {
         // Fork on trigger source so the size-driven pick keeps its
         // max-ratio semantics.
         let mut pick = if file_gc {
-            self.pick_file_gc_l1_plus_input(
-                shard,
-                &upper_level_candidates,
-                lower_tables,
-                tag,
-                cf,
-                level,
-            )?
+            self.pick_file_gc_l1_plus_input(shard, scf, tag, cf, level)?
         } else {
             Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?
         };
@@ -3120,15 +3113,15 @@ impl Engine {
     fn pick_file_gc_l1_plus_input(
         &self,
         shard: &Shard,
-        candidates: &[sstable::SsTable],
-        lower_tables: &[sstable::SsTable],
+        scf: &ShardCf,
         tag: ShardTag,
         cf: isize,
         level: usize,
     ) -> Option<L1PlusInputPick> {
+        let candidates = &scf.get_level(level).tables;
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
         let Some((candidate_idx, candidate)) =
-            shard.pick_file_gc_candidate(candidates, level, lower_tables, gc_safe_point)
+            shard.pick_file_gc_candidate(scf, level, gc_safe_point)
         else {
             debug!(
                 "{} file-gc candidate disappeared between tick and pick L{} CF{}",
@@ -4625,9 +4618,7 @@ pub(crate) fn file_gc_overlap_ratio(
     )
 }
 
-/// Byte overlap for the intersecting SSTs. Shared by the overlap gate, the
-/// picker re-check, and the obsolete-file diagnostic so all read the identical
-/// value.
+/// Shared byte ratio for candidate selection and obsolete-file diagnostics.
 pub(crate) fn file_gc_overlap_byte_ratio(candidate_size: u64, overlap_bytes: u64) -> f64 {
     overlap_bytes as f64 / candidate_size.max(1) as f64
 }

@@ -1568,8 +1568,10 @@ mod tests {
         assert_eq!(builder.kv_size, 0);
     }
 
-    #[test]
-    fn test_builder_tombs_count_main_region_only() {
+    #[rstest::rstest]
+    #[case::current(false)]
+    #[case::legacy(true)]
+    fn test_builder_tombs_count_main_region_only(#[case] legacy: bool) {
         // A tombstone in the latest (main-region) version of a key is counted,
         // but a tombstone that is only an old version of a key is not. This
         // keeps `tombs` consistent with `entries` (which only covers the main
@@ -1597,6 +1599,11 @@ mod tests {
         assert_eq!(builder.old_entries, 1);
         assert_eq!(builder.tombs, 0);
 
+        if legacy {
+            // The earlier writer included the historical delete in its footer.
+            builder.skip_old_kv_size();
+            builder.tombs = 1;
+        }
         let mut buf = Vec::with_capacity(builder.estimated_size());
         builder.finish(0, &mut buf).unwrap();
         let table = SsTable::new(
@@ -1607,7 +1614,8 @@ mod tests {
         .unwrap();
         assert_eq!(table.entries, 1);
         assert_eq!(table.old_entries, 1);
-        assert_eq!(table.tombs, 0);
+        assert_eq!(table.tombs, u32::from(legacy));
+        assert_eq!(table.latest_tombs, 0);
     }
 
     #[test]

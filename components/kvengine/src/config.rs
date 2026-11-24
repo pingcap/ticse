@@ -127,15 +127,16 @@ pub struct Config {
     /// `compaction_old_data_ratio`; more sensitive since any single file at
     /// this ratio triggers.
     pub file_gc_compaction_ratio: f64,
-    /// Minimum share of physical L1+L2 input records accounted for by latest
-    /// L1 deletions when the L1 file exceeds its normal byte-overlap budget.
+    /// Above its normal byte-overlap budget, an L1 input must strictly exceed
+    /// this reclaimable fraction of all L1+L2 records (latest L1 deletions
+    /// and mature historical versions).
     pub file_gc_l1_input_tombstone_ratio: f64,
     /// Skip a file-level GC candidate when its lower-level overlap exceeds this
     /// multiple of its own size: thin-spread reclaimable data helps scans
     /// little while the merge pulls in all that lower data. Set very large
     /// to disable.
-    /// A delete-heavy L1 file can use the same multiple of the target SST
-    /// size when it meets `file_gc_l1_input_tombstone_ratio`.
+    /// L1 inputs above this limit can qualify via
+    /// `file_gc_l1_input_tombstone_ratio`.
     pub file_gc_compaction_max_overlap_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
@@ -473,16 +474,12 @@ impl Config {
         }
         // Reject values that turn the trigger into a runaway (`0.0`, `NaN`)
         // or a silent no-op (`> 1.0`, infinity).
-        for (name, ratio) in [
-            ("file-gc-compaction-ratio", self.file_gc_compaction_ratio),
-            (
-                "file-gc-l1-input-tombstone-ratio",
-                self.file_gc_l1_input_tombstone_ratio,
-            ),
-        ] {
-            if !(ratio > 0.0 && ratio <= 1.0) {
-                return Err(format!("{} must be finite and in (0.0, 1.0]", name).into());
-            }
+        let valid_ratio = |ratio: f64| ratio > 0.0 && ratio <= 1.0;
+        if !valid_ratio(self.file_gc_compaction_ratio) {
+            return Err("file-gc-compaction-ratio must be finite and in (0.0, 1.0]".into());
+        }
+        if !valid_ratio(self.file_gc_l1_input_tombstone_ratio) {
+            return Err("file-gc-l1-input-tombstone-ratio must be finite and in (0.0, 1.0]".into());
         }
         // `0.0` would skip every candidate with any lower overlap; `NaN` /
         // infinity would break the guard. No upper bound: very large

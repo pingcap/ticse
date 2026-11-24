@@ -121,7 +121,7 @@ pub struct Options {
     file_gc_compaction_ratio: AtomicU64,
     file_gc_l1_input_tombstone_ratio: AtomicU64,
     /// Skip a file-level GC candidate when its lower-level overlap exceeds this
-    /// multiple of its own size, unless a delete-heavy L1 file qualifies by
+    /// multiple of its own size, unless a reclaimable L1 input qualifies by
     /// entry count. f64 bits in an atomic so online config can
     /// update it.
     file_gc_compaction_max_overlap_ratio: AtomicU64,

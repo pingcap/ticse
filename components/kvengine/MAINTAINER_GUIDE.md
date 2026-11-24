@@ -1079,9 +1079,10 @@ Why:
 - Compaction selects a level and merges with overlapping next level files.
 - Base size and level ratios determine pressure.
 - File GC can admit a shard-owned L1 SST above its usual byte limit when
-  latest deletions account for enough of the combined L1 and L2 records.
-  L2 input is bounded by the overlap multiple of one target-sized SST.
-  This pick skips neighbor expansion so both bounds hold at execution.
+  latest L1 deletions and mature history exceed the configured fraction of
+  all input records. L2 history earns credit once its SST is below the safe
+  point and fully shard-owned. This pick skips neighbor expansion so the
+  files merged are exactly those evaluated.
 
 Why:
 
