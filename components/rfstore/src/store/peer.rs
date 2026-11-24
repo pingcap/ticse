@@ -4820,16 +4820,12 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
-            if data.first() == Some(&(CustomRaftLogType::SwitchMemTable as u8)) {
-                // This control log can be queued behind cleanup of the old key.
-                return Ok(ctx);
-            }
             if rlog::is_engine_meta_log(data)
                 || rlog::is_trigger_trim_over_bound(data)
                 || rlog::is_txn_file_ref(data)
             {
                 ctx.insert(ProposalContext::PRE_PROCESS);
-            } else if self.has_encryption_key() {
+            } else if self.has_encryption_key() && !rlog::is_switch_mem_table(data) {
                 // only encrypt entry with user data.
                 ctx.insert(ProposalContext::ENCRYPTED);
             }
@@ -6261,11 +6257,16 @@ mod tests {
                 } else {
                     EncryptionState::Disabled
                 };
-                let switch_context = fsm
-                    .peer
-                    .pre_propose(&mut raft_ctx, &mut switch_memtable, false)
-                    .unwrap();
-                assert!(switch_context.is_empty());
+                for (inline_mvcc, expected) in [
+                    (false, ProposalContext::empty()),
+                    (true, ProposalContext::INDEPENDENT_PEER_PERSIST),
+                ] {
+                    let switch_context = fsm
+                        .peer
+                        .pre_propose(&mut raft_ctx, &mut switch_memtable, inline_mvcc)
+                        .unwrap();
+                    assert_eq!(switch_context, expected);
+                }
                 for (mut req, inline_mvcc, allowed) in [
                     (write.clone(), true, true),
                     (write.clone(), false, false),

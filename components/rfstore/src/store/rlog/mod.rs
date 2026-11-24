@@ -879,6 +879,11 @@ pub fn is_engine_meta_log(data: &[u8]) -> bool {
     data[0] == CustomRaftLogType::EngineMeta as u8
 }
 
+/// Returns whether the custom Raft log is a memtable switch.
+pub fn is_switch_mem_table(data: &[u8]) -> bool {
+    data.first() == Some(&(CustomRaftLogType::SwitchMemTable as u8))
+}
+
 pub fn is_trigger_trim_over_bound(data: &[u8]) -> bool {
     data[0] == CustomRaftLogType::TriggerTrimOverBound as u8
 }
