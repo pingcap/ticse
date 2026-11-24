@@ -130,7 +130,7 @@ impl SubRecorder for SummaryRecorder {
                         let tag = if t.raw_key_ranges().is_empty() {
                             t
                         } else {
-                            TagInfos::from_summary_key(t.summary_key.clone())
+                            TagInfos::from_summary_key(t.summary_key())
                         };
                         records.records.entry(tag).or_default().merge_summary(&s);
                     }
