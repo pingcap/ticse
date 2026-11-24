@@ -2566,6 +2566,7 @@ impl<'a> PeerMsgHandler<'a> {
         const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
         let snap = shard.try_new_snap_access().ok()?;
         let (start, end) = shard.intersect_inner_range(range)?;
+        let end = end.as_ref();
         if !snap.is_cf_sync(kvengine::WRITE_CF) {
             return None;
         }

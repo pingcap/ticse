@@ -930,6 +930,11 @@ impl Debug for OwnedInnerKey {
 }
 
 impl OwnedInnerKey {
+    /// Wraps bytes already in the inner key ordering domain.
+    pub(crate) fn from_normalized(inner: bytes::Bytes) -> Self {
+        Self { inner }
+    }
+
     pub fn new(mut inner: bytes::Bytes) -> Self {
         if ApiV2::is_txn_key(inner.chunk()) {
             inner = inner.slice(KEYSPACE_PREFIX_LEN..);

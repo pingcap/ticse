@@ -14,6 +14,7 @@
 
 use std::fmt;
 
+use api_version::ApiV2;
 use bytes::{Buf, Bytes};
 use collections::HashMap;
 use kvenginepb::TxnFileRef;
@@ -221,7 +222,7 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 pub struct PropertiesHelper {
     del_prefixes: DeletePrefixes,
 
-    /// Prefix of shard range, see `ShardRange::prefix()`.
+    /// Shard prefix in the delete-prefix property format.
     range_prefix: Vec<u8>,
     /// Whether to rewrite range prefix of `del_prefixes`.
     /// When enabled, range prefix of `del_prefixes` to be merged will be
@@ -231,10 +232,17 @@ pub struct PropertiesHelper {
 
 impl PropertiesHelper {
     pub fn new_from_shard_meta(meta: &ShardMeta) -> Self {
+        let keyspace_id = meta.range.keyspace_id;
+        // DeletePrefixes treats ID 0 as unprefixed when rewriting properties.
+        let range_prefix = if ApiV2::is_default_keyspace(keyspace_id) {
+            Vec::new()
+        } else {
+            meta.range.keyspace_prefix().to_owned()
+        };
         Self::new(
             meta.get_property(DEL_PREFIXES_KEY),
-            meta.range.keyspace_id,
-            meta.range.keyspace_prefix().to_owned(),
+            keyspace_id,
+            range_prefix,
         )
     }
 

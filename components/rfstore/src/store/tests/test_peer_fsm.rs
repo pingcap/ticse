@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use kvengine::{
     ShardMeta,
     table::{
@@ -2842,16 +2843,21 @@ struct HalfSplitTest {
     ctx: RaftContext,
     pd: ReceiverWrapper<PdTask>,
     dir: TempDir,
+    prefix: Vec<u8>,
 }
 
 impl HalfSplitTest {
     fn new() -> Self {
+        Self::with_range(b"x\0\0\x01a", b"x\0\0\x01z")
+    }
+
+    fn with_range(start: &[u8], end: &[u8]) -> Self {
         ::test_util::init_log_for_test();
         set_properties(Some(GroupProperties::default()));
         let (pd_scheduler, pd) = tikv_util::worker::dummy_scheduler();
         let mut region = cold_test_region();
-        region.set_start_key(Self::encoded_key(b"a"));
-        region.set_end_key(Self::encoded_key(b"z"));
+        region.set_start_key(encode_bytes(start));
+        region.set_end_key(encode_bytes(end));
         let (mut fsm, ctx, dir) = build_test_env_with_region(
             TestConfig {
                 pd_scheduler: Some(pd_scheduler),
@@ -2860,15 +2866,23 @@ impl HalfSplitTest {
         );
         fsm.peer.raft_group.raft.state = Leader;
         fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
-        Self { fsm, ctx, pd, dir }
+        Self {
+            fsm,
+            ctx,
+            pd,
+            dir,
+            prefix: ApiV2::get_keyspace_prefix(start)
+                .unwrap_or_default()
+                .to_vec(),
+        }
     }
 
-    fn raw_key(key: &[u8]) -> Vec<u8> {
-        [b"x\0\0\x01".as_slice(), key].concat()
+    fn raw_key(&self, key: &[u8]) -> Vec<u8> {
+        [self.prefix.as_slice(), key].concat()
     }
 
-    fn encoded_key(key: &[u8]) -> Vec<u8> {
-        encode_bytes(&Self::raw_key(key))
+    fn encoded_key(&self, key: &[u8]) -> Vec<u8> {
+        encode_bytes(&self.raw_key(key))
     }
 
     fn region(&self) -> &metapb::Region {
@@ -2885,15 +2899,15 @@ impl HalfSplitTest {
 
     fn set_live_range(&mut self, start: &[u8], end: &[u8]) {
         let mut region = self.region().clone();
-        region.set_start_key(Self::encoded_key(start));
-        region.set_end_key(Self::encoded_key(end));
+        region.set_start_key(self.encoded_key(start));
+        region.set_end_key(self.encoded_key(end));
         self.fsm.peer.mut_store().set_region(region);
     }
 
     fn set_buckets(&mut self, keys: &[&[u8]]) {
         let meta = pd_client::BucketMeta::new(
             self.region(),
-            keys.iter().map(|key| Self::encoded_key(key)).collect(),
+            keys.iter().map(|key| self.encoded_key(key)).collect(),
             self.ctx.cfg.region_bucket_size.0,
         );
         self.fsm.peer.buckets = Some(pd_client::BucketStat {
@@ -2908,7 +2922,7 @@ impl HalfSplitTest {
         let value = vec![b'v'; size];
         let version = u64::from(cf == kvengine::WRITE_CF);
         for key in keys {
-            batch.put(cf, &Self::raw_key(key.as_ref()), &value, 0, &[], version);
+            batch.put(cf, &self.raw_key(key.as_ref()), &value, 0, &[], version);
         }
         self.kv().write(&mut batch, &[]);
     }
@@ -3007,7 +3021,7 @@ impl HalfSplitTest {
                 split_keys, reason, ..
             } => {
                 assert_eq!(reason, expected_reason);
-                assert_eq!(split_keys, [Self::encoded_key(key)]);
+                assert_eq!(split_keys, [self.encoded_key(key)]);
             }
             other => panic!("expected AskBatchSplit, got {}", other),
         }
@@ -3078,7 +3092,7 @@ fn test_half_split_write_cf_budget(
         for index in 0..tombstones {
             batch.delete(
                 kvengine::WRITE_CF,
-                &HalfSplitTest::raw_key(format!("del_{index:04}").as_bytes()),
+                &test.raw_key(format!("del_{index:04}").as_bytes()),
                 1,
             );
         }
@@ -3107,6 +3121,22 @@ fn test_half_split_scan_live_region() {
     test.request(CheckPolicy::Scan, Some(b"p"));
     test.set_live_range(b"m", b"p");
     test.request(CheckPolicy::Scan, Some(b"n"));
+}
+
+#[rstest]
+#[case::txn_zero(b"x\0\0\0ta", b"x\0\0\0tz", &[b"tm".as_slice(), b"tn"], b"tn")]
+#[case::classic_high(b"za", b"zz", &[b"zm".as_slice(), b"zn"], b"zn")]
+#[case::classic_crossing(b"x", b"zz", &[b"x".as_slice(), b"x\0", b"y", b"z"], b"x\0")]
+#[case::txn_reserved(b"x\xff\xff\xffta", b"y", &[b"tm".as_slice(), b"tn"], b"tn")]
+fn test_half_split_scan_key_encoding(
+    #[case] start: &[u8],
+    #[case] end: &[u8],
+    #[case] rows: &[&[u8]],
+    #[case] expected: &[u8],
+) {
+    let mut test = HalfSplitTest::with_range(start, end);
+    test.write_rows(rows, kvengine::WRITE_CF, 1);
+    test.request(CheckPolicy::Scan, Some(expected));
 }
 
 #[rstest]
@@ -3167,8 +3197,8 @@ fn test_split_validator_gates_automatic_half_split(#[case] buckets: bool, #[case
     let load_check = |test: &mut HalfSplitTest| {
         let epoch = test.region().get_region_epoch().clone();
         let mut range = kvproto::kvrpcpb::KeyRange::default();
-        range.set_start_key(HalfSplitTest::raw_key(b"a"));
-        range.set_end_key(HalfSplitTest::raw_key(b"z"));
+        range.set_start_key(test.raw_key(b"a"));
+        range.set_end_key(test.raw_key(b"z"));
         PeerMsgHandler::new(&mut test.fsm, &mut test.ctx)
             .on_schedule_half_split_key_range(epoch, range);
     };
