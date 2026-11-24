@@ -1116,13 +1116,40 @@ fn set_remote_cache_metadata(
     }
 }
 
+/// A codec output and the wall time spent producing it.
+struct Timed<T> {
+    value: T,
+    elapsed: Duration,
+}
+
+impl<T> Timed<T> {
+    /// Runs `codec`, which returns its output and the bytes it processed.
+    fn measure(codec: impl FnOnce() -> (T, usize)) -> (Self, usize) {
+        let start = Instant::now();
+        let (value, bytes) = codec();
+        let elapsed = start.saturating_elapsed();
+        (Self { value, elapsed }, bytes)
+    }
+}
+
+/// How the wall time of one remote coprocessor codec was spent.
+struct CodecDurations {
+    /// Waiting instead of running, such as for codec capacity and scheduling
+    /// when offloaded, and for the request task to resume afterwards.
+    wait: Duration,
+    /// Running the codec.
+    run: Duration,
+}
+
 struct RemoteCopCodec(RpcWorkerRuntimeConfig);
 
-impl CodecMethod<Vec<u8>, ProtobufResult<Response>> for RemoteCopCodec {
-    fn codec(body: Vec<u8>) -> (ProtobufResult<Response>, usize) {
-        let mut response = Response::default();
-        let result = response.merge_from_bytes(&body).map(|()| response);
-        (result, body.len())
+impl CodecMethod<Vec<u8>, Timed<ProtobufResult<Response>>> for RemoteCopCodec {
+    fn codec(body: Vec<u8>) -> (Timed<ProtobufResult<Response>>, usize) {
+        Timed::measure(|| {
+            let mut response = Response::default();
+            let result = response.merge_from_bytes(&body).map(|()| response);
+            (result, body.len())
+        })
     }
 
     fn estimate_offload(&self, body: &Vec<u8>) -> bool {
@@ -1194,32 +1221,42 @@ impl RemoteDagDispatcher {
         Ok(met_uncacheable_lock == NewerTsCheckState::Met)
     }
 
-    async fn run_codec<I, O>(&self, task_type: RpcTaskType, input: I) -> Result<O>
+    /// Runs one codec of this request, offloading it to an RPC worker when
+    /// eligible, and reports how its wall time was spent.
+    async fn run_codec<I, O>(&self, task_type: RpcTaskType, input: I) -> Result<(O, CodecDurations)>
     where
-        RemoteCopCodec: CodecMethod<I, O>,
+        RemoteCopCodec: CodecMethod<I, Timed<O>>,
         I: Send + 'static,
         O: Send + 'static,
     {
-        let Some(rpc_codec) = self
+        let start = Instant::now();
+        let timed = match self
             .remote_ctx
             .rpc_codec
             .as_ref()
             .filter(|codec| codec.config.heavy_codec_enabled())
-        else {
-            return Ok(RemoteCopCodec::codec(input).0);
+        {
+            Some(rpc_codec) => {
+                let dispatch = rpc_codec.handle.dispatch_codec(
+                    Some(self.snap.get_keyspace_id()),
+                    task_type,
+                    None,
+                    self.codec_resource_tag.clone(),
+                    input,
+                    RemoteCopCodec(rpc_codec.config.clone()),
+                );
+                timeout_at(self.deadline, dispatch)
+                    .await?
+                    .map_err(|err| Error::Other(err.to_string()))?
+                    .0
+            }
+            None => RemoteCopCodec::codec(input).0,
         };
-        let dispatch = rpc_codec.handle.dispatch_codec(
-            Some(self.snap.get_keyspace_id()),
-            task_type,
-            None,
-            self.codec_resource_tag.clone(),
-            input,
-            RemoteCopCodec(rpc_codec.config.clone()),
-        );
-        let (output, _) = timeout_at(self.deadline, dispatch)
-            .await?
-            .map_err(|err| Error::Other(err.to_string()))?;
-        Ok(output)
+        let durations = CodecDurations {
+            wait: start.saturating_elapsed().saturating_sub(timed.elapsed),
+            run: timed.elapsed,
+        };
+        Ok((timed.value, durations))
     }
 
     /// Sends the request body to the worker, retrying retryable errors until
@@ -1297,15 +1334,20 @@ impl RequestHandler for RemoteDagDispatcher {
         // parts, so it runs inline rather than holding them while queued for
         // a codec worker. The parts are dropped with this block, before the
         // body is sent.
-        let (req_body, met_newer_ts) = {
+        let (req_body, met_newer_ts, encode_duration) = {
             let (mem_data, met_newer_ts) = self
                 .snap
                 .build_mem_data_async(&self.ranges, self.req.start_ts)
                 .await;
+            let encode_start = Instant::now();
             let (_, snap_data) = self.snap.marshal(&self.ranges, true, false);
             let cop_req = self.req.write_to_bytes().unwrap();
             let body = encode_remote_cop_request(&cop_req, &mem_data, &snap_data);
-            (Bytes::from(body), met_newer_ts)
+            (
+                Bytes::from(body),
+                met_newer_ts,
+                encode_start.saturating_elapsed(),
+            )
         };
         let request_bytes = req_body.len() as u64;
         let dispatch_start = Instant::now();
@@ -1316,12 +1358,10 @@ impl RequestHandler for RemoteDagDispatcher {
                 let dispatch_duration = dispatch_start.saturating_elapsed();
                 let memory_size = data.capacity();
                 let response_bytes = data.len() as u64;
-                let mut resp = self
-                    .run_codec(RpcTaskType::ClientDecode, data)
-                    .await?
-                    .map_err(|err| {
-                        Error::Other(format!("{}: decode response failed: {err}", self.tag))
-                    })?;
+                let (decoded, decode) = self.run_codec(RpcTaskType::ClientDecode, data).await?;
+                let mut resp = decoded.map_err(|err| {
+                    Error::Other(format!("{}: decode response failed: {err}", self.tag))
+                })?;
                 // The worker snapshot message does not carry the origin
                 // shard's write sequence. Veto worker-side cache admission if
                 // the origin observed newer data omitted from the serialized
@@ -1340,6 +1380,9 @@ impl RequestHandler for RemoteDagDispatcher {
                 remote_details.set_prepare_wall_nanos(duration_to_ns(prepare_duration));
                 remote_details.set_dispatch_wall_nanos(duration_to_ns(dispatch_duration));
                 remote_details.set_attempts(attempts);
+                remote_details.set_request_encode_wall_nanos(duration_to_ns(encode_duration));
+                remote_details.set_response_decode_wait_nanos(duration_to_ns(decode.wait));
+                remote_details.set_response_decode_wall_nanos(duration_to_ns(decode.run));
                 let scan_detail_v2 = resp.get_exec_details_v2().get_scan_detail_v2();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());

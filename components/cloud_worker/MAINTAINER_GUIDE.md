@@ -499,7 +499,10 @@ time, including rescheduling and asynchronous IO waits.
 The response reports the worker's pool task and stage durations in
 `ExecDetailsV2.remote_coprocessor_details`, and leaves the top-level
 `read_pool_task_details` to the originating CSE node, which also adds its
-dispatch measurements (sizes, prepare and dispatch time, attempts) there.
+dispatch measurements (sizes, prepare and dispatch time, attempts) there. The
+node also reports how long it encoded the request, and splits its response
+decoding into wait and run time, because the decoding may be offloaded to an
+RPC worker and run outside its read-pool task.
 
 ### Timeouts, response size, and DFS cache
 

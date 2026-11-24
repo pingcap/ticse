@@ -224,7 +224,20 @@ fn test_http_worker_fairness_request_routes(#[case] fairness: bool, #[case] ia: 
         assert!(response.get_other_error().is_empty(), "{:?}", response);
         assert!(!response.get_data().is_empty());
         let details = response.get_exec_details_v2();
-        assert_eq!(details.has_read_pool_task_details(), fairness);
+        // The worker reports its pool task in the remote details, leaving the
+        // top-level field to the store that relays the response.
+        assert!(!details.has_read_pool_task_details());
+        let remote = details.get_remote_coprocessor_details();
+        assert_eq!(remote.has_worker_pool_task_details(), fairness);
+        assert_eq!(
+            remote.get_worker_admission_wait_nanos()
+                + remote.get_worker_snapshot_wall_nanos()
+                + remote.get_worker_prefetch_wall_nanos()
+                + remote.get_worker_process_wall_nanos(),
+            remote.get_worker_handle_wall_nanos(),
+            "{:?}",
+            remote
+        );
         if ia && tp == REQ_TYPE_ANALYZE {
             assert!(
                 details
@@ -497,6 +510,11 @@ fn test_remote_coprocessor_offloads_heavy_response_decode() {
         heavy_codec_samples(["client_decode"]),
         before.map(|count| count + 1)
     );
+    // An offloaded decode waits for a worker, so its wait is reported apart
+    // from its run time.
+    let remote = resp.get_exec_details_v2().get_remote_coprocessor_details();
+    assert!(remote.get_response_decode_wait_nanos() > 0, "{:?}", remote);
+    assert!(remote.get_response_decode_wall_nanos() > 0, "{:?}", remote);
 }
 
 // A DAG that the store offloads to its worker reports the offload in its
@@ -548,6 +566,15 @@ fn test_remote_dag_reports_remote_coprocessor_details() {
     assert!(remote.get_prepare_wall_nanos() > 0, "{:?}", remote);
     assert!(remote.get_dispatch_wall_nanos() > 0, "{:?}", remote);
     assert_eq!(remote.get_attempts(), 1, "{:?}", remote);
+    // Encoding always runs inline within the prepare phase, and a small
+    // response is decoded inline after the dispatch.
+    assert!(remote.get_request_encode_wall_nanos() > 0, "{:?}", remote);
+    assert!(
+        remote.get_prepare_wall_nanos() >= remote.get_request_encode_wall_nanos(),
+        "{:?}",
+        remote
+    );
+    assert!(remote.get_response_decode_wall_nanos() > 0, "{:?}", remote);
     assert!(remote.has_worker_pool_task_details(), "{:?}", remote);
     assert!(
         remote.get_worker_pool_task_details().get_poll_count() > 0,
