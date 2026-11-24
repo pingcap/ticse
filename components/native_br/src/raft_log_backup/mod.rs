@@ -10,7 +10,6 @@ use txn_types::Key;
 
 mod manifest;
 mod replay;
-mod replay_engine;
 mod restore;
 mod source;
 #[cfg(test)]

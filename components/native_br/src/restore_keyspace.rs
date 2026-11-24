@@ -2899,12 +2899,12 @@ impl BackupCluster {
         Ok(cluster)
     }
 
-    /// Builds a cluster from complete, durable snapshots whose locks may still
-    /// need resolution. Region metadata is derived from the snapshot ranges.
-    pub fn of_snapshots<'a>(
+    /// Loads replayed Regions and their snapshot-only neighbors into one
+    /// restore engine so lock resolution can use the entire keyspace before
+    /// flush.
+    pub(crate) fn of_replayed_snapshots(
         source_cluster_id: u64,
         keyspace_id: u32,
-        snapshots: impl IntoIterator<Item = &'a pb::ChangeSet>,
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
         pd_control: Option<PdControl>,
@@ -2913,6 +2913,7 @@ impl BackupCluster {
         target_keyspace_id: u32,
         truncate_ts: u64,
         master_key: Option<MasterKey>,
+        replay: impl FnOnce(kvengine::Engine) -> Result<Vec<ShardMeta>>,
     ) -> Result<Self> {
         let mut cluster = Self::new_snapshot_restore_cluster(
             source_cluster_id,
@@ -2926,7 +2927,21 @@ impl BackupCluster {
             truncate_ts,
             master_key,
         )?;
-        cluster.initialize_snapshot_shards(snapshots)?;
+        let store_id = SNAPSHOT_RESTORE_STORE_ID;
+        let config = cluster.generate_store_config(store_id);
+        let (sender, receiver) = cluster.open_kv_engine(store_id, &config, SnapshotNoopRecovery)?;
+        let engine = cluster.get_kvengine();
+        let snapshots = replay(engine.clone())?
+            .into_iter()
+            .map(|mut meta| {
+                if let Some(shard) = engine.get_shard(meta.id) {
+                    meta.max_ts = meta.max_ts.max(shard.get_max_ts());
+                    cluster.shards_need_flush.insert(meta.id);
+                }
+                meta.to_change_set()
+            })
+            .collect::<Vec<_>>();
+        cluster.initialize_snapshot_shards(&snapshots)?;
         cluster.verify_snapshot_shards()?;
 
         let regions = cluster
@@ -2950,11 +2965,15 @@ impl BackupCluster {
         cluster.initialize_static_region_metas(regions);
         cluster.check_all_shard_files()?;
 
-        let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
         let table_filter = cluster.lock_resolving_restore_table_filter();
-        cluster.setup_kv_engine_with(
-            SNAPSHOT_RESTORE_STORE_ID,
-            &config,
+        let mut raw_metas = cluster.take_raw_metas(store_id);
+        let mut snapshot_only = cluster.store_shards[&store_id].clone();
+        snapshot_only.retain(|id| !cluster.shards_need_flush.contains(id));
+        raw_metas.retain(|id, _| !cluster.shards_need_flush.contains(id));
+        cluster.start_meta_applier(sender, receiver)?;
+        cluster.load_kv_engine_shards(
+            snapshot_only,
+            raw_metas,
             SnapshotNoopRecovery,
             table_filter,
         )?;
@@ -3357,81 +3376,101 @@ impl BackupCluster {
         table_filter: Option<LoadTableFilterFn>,
     ) -> Result<()> {
         if self.kv_engine.is_none() {
-            let io_rate_limiter =
-                Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
-            io_rate_limiter
-                .set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
-            // TODO: enable flow control to avoid OOM during recovery.
-            let store_limiter = Arc::new(StoreLimiter::dummy());
-
-            let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::default());
-            let dfs = if let Some(odfs) = self.override_dfs.as_ref() {
-                odfs.clone()
-            } else {
-                self.dfs.clone()
-            };
-            let (kv_engine, sender, receiver) = TikvServer::init_kv_engine(
-                self.pd_client.clone(),
-                conf,
-                dfs,
-                io_rate_limiter,
-                store_limiter,
-                &mut meta_iter,
-                recoverer.clone(),
-                true,
-                self.master_key.clone(),
-                self.pd_client.get_security_mgr(),
-            )?;
-
-            let shard_meta = &self.get_sorted_shard(0).meta;
-            let encryption_key = encryption_key_from_shard_properties(
-                &shard_meta.get_properties_pb(),
-                kv_engine.get_encryption_key_manager(),
-                &kv_engine.get_master_key(),
-                Some(shard_meta.range.keyspace_id),
-            )
-            .map_err(|err| -> Error {
-                box_err!("failed to resolve encryption key for restore: {}", err)
-            })?;
-            // Move shards to meta_applier to apply meta change in `flush_mem_table`.
-            // Move back after flush finished.
-            let mut shards = mem::take(&mut self.shards);
-            for shard in shards.values_mut() {
-                if self.shards_need_reset_columnar.contains(&shard.region_id) {
-                    info!(
-                        "Keyspace {} shard {} reset columnar",
-                        self.keyspace_id, shard.region_id
-                    );
-                    shard.reset_columnar();
-                }
-            }
-            let meta_applier = Arc::new(MetaApplier::new(
-                self.keyspace_id,
-                kv_engine.clone(),
-                encryption_key,
-                shards,
-                receiver,
-            ));
-            self.meta_applier = Some(meta_applier.clone());
-            self.meta_sender = Some(sender);
-            std::thread::Builder::new()
-                .name("native-br-handler".into())
-                .spawn_wrapper(move || {
-                    meta_applier.run();
-                })
-                .unwrap();
-
-            self.kv_engine = Some(kv_engine);
+            let (sender, receiver) = self.open_kv_engine(store_id, conf, recoverer.clone())?;
+            self.start_meta_applier(sender, receiver)?;
         }
+        let store_shards = self.store_shards[&store_id].clone();
+        let raw_metas = self.take_raw_metas(store_id);
+        self.load_kv_engine_shards(store_shards, raw_metas, recoverer, table_filter)
+    }
 
+    fn open_kv_engine(
+        &mut self,
+        store_id: u64,
+        conf: &TikvConfig,
+        recoverer: impl kvengine::RecoverHandler + 'static,
+    ) -> Result<(mpsc::Sender<StoreMsg>, mpsc::Receiver<StoreMsg>)> {
+        let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
+        io_rate_limiter.set_io_rate_limit(conf.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
+        // TODO: enable flow control to avoid OOM during recovery.
+        let store_limiter = Arc::new(StoreLimiter::dummy());
+
+        let mut meta_iter = MetaIterator::new(store_id, Vec::new(), HashMap::default());
+        let dfs = self.override_dfs.as_ref().unwrap_or(&self.dfs).clone();
+        let (kv_engine, sender, receiver) = TikvServer::init_kv_engine(
+            self.pd_client.clone(),
+            conf,
+            dfs,
+            io_rate_limiter,
+            store_limiter,
+            &mut meta_iter,
+            recoverer,
+            true,
+            self.master_key.clone(),
+            self.pd_client.get_security_mgr(),
+        )?;
+        self.kv_engine = Some(kv_engine);
+        Ok((sender, receiver))
+    }
+
+    fn start_meta_applier(
+        &mut self,
+        sender: mpsc::Sender<StoreMsg>,
+        receiver: mpsc::Receiver<StoreMsg>,
+    ) -> Result<()> {
+        let kv_engine = self.get_kvengine();
+        let shard_meta = &self.get_sorted_shard(0).meta;
+        let encryption_key = encryption_key_from_shard_properties(
+            &shard_meta.get_properties_pb(),
+            kv_engine.get_encryption_key_manager(),
+            &kv_engine.get_master_key(),
+            Some(shard_meta.range.keyspace_id),
+        )
+        .map_err(|err| -> Error {
+            box_err!("failed to resolve encryption key for restore: {}", err)
+        })?;
+        // The applier owns shard metadata until flush_shards takes it back.
+        let mut shards = mem::take(&mut self.shards);
+        for shard in shards.values_mut() {
+            if self.shards_need_reset_columnar.contains(&shard.region_id) {
+                info!(
+                    "Keyspace {} shard {} reset columnar",
+                    self.keyspace_id, shard.region_id
+                );
+                shard.reset_columnar();
+            }
+        }
+        let meta_applier = Arc::new(MetaApplier::new(
+            self.keyspace_id,
+            kv_engine,
+            encryption_key,
+            shards,
+            receiver,
+        ));
+        self.meta_applier = Some(meta_applier.clone());
+        self.meta_sender = Some(sender);
+        std::thread::Builder::new()
+            .name("native-br-handler".into())
+            .spawn_wrapper(move || {
+                meta_applier.run();
+            })
+            .unwrap();
+        Ok(())
+    }
+
+    fn load_kv_engine_shards(
+        &self,
+        store_shards: Vec<u64>,
+        raw_metas: HashMap<u64, pb::ChangeSet>,
+        recoverer: impl kvengine::RecoverHandler + 'static,
+        table_filter: Option<LoadTableFilterFn>,
+    ) -> Result<()> {
         // Load immutable tables selected by the source path. Normal and online
         // restores include L0 and LOCK_CF tables for lock resolution; packed
         // backups have already resolved locks.
         // TODO: L0 & LOCK_CF with `max_ts` < `safe_ts` can be skipped.
         // (Currently there is no `max_ts` for LOCK_CF of L0)
-        let store_shards = self.store_shards.get(&store_id).unwrap().to_owned();
-        let raw_metas = self.take_raw_metas(store_id);
-        let kv_engine = self.kv_engine.as_mut().unwrap();
+        let kv_engine = self.kv_engine.as_ref().unwrap();
         if !store_shards.is_empty() {
             let mut meta_iter =
                 MetaIterator::new(kv_engine.get_engine_id(), store_shards, raw_metas);
@@ -5460,6 +5499,13 @@ impl BackupCluster {
         let shard = kvengine
             .get_shard_with_ver(shard_meta.id, shard_meta.ver)
             .expect("Could not find shard with meta");
+        // Raft-log replay loaded the lock tables only. Truncation also needs
+        // the bounds and timestamps of the remaining tables in these shards.
+        if self.shards_need_truncate.contains(&shard_id)
+            && shard.try_new_snap_access()?.has_unloaded_tables()
+        {
+            kvengine.load_unloaded_tables(shard.id, shard.ver, false, IoType::Import)?;
+        }
         let keyspace_id = self.keyspace_id;
         let mut res_cs = kvengine
             .truncate_with_ts(&shard, self.truncate_ts)

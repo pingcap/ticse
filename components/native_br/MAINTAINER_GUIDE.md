@@ -692,13 +692,9 @@ Important invariants:
 - `shards_need_flush` and `shards_need_truncate` are computed only after shards
   are loaded. Rfengine-backed restore derives them from Raft state; direct
   snapshot sources derive them from the materialized data.
-- The master key is resolved once per restore or packing path and reused across
-  replay and cluster engines. `BackupCluster` reuses a caller's resolved master
-  key for restore or packing; otherwise it decrypts from `restore_conf.security`
-  once at construction.
-- After `BackupCluster` is built, the cached key is reused for WAL scanning
-  and kvengine setup. Do not issue a second KMS decrypt from later helper
-  paths.
+- `BackupCluster` reuses a caller's resolved master key for restore or packing,
+  or resolves it once from `restore_conf.security`. WAL scanning and KVEngine
+  setup use the cached key.
 
 ### Raft-log backup and restore
 
@@ -731,7 +727,7 @@ pipeline. Architectural requirements for the replay/restore boundary:
   receives any required source identity through trusted runtime context. Segment
   readers and object addressing are independent of stored cluster IDs.
 
-Restore materializes replay output before initializing the restore cluster
+Raft-log replay uses the same engine as native BR lock resolution and flush
 ([implementation](src/raft_log_backup/restore.rs)):
 - Region identity belongs beside the group-scoped export state. Restore must
   validate the selected snapshot against that identity before replay. Snapshot
@@ -781,24 +777,16 @@ Restore materializes replay output before initializing the restore cluster
   must still prove coverage, while a trailing flush record must not force reading
   already-persisted ordinary writes. Tail apply independently checks
   contiguous entries, allowing duplicate prefixes and past-target data.
-- `BackupCluster::of_snapshots` consumes complete `ChangeSet` snapshots and
-  derives synthetic Region metadata for lock resolution. Exported-log state
-  stays in the replay adapter. Online snapshots retain their captured Region
-  metadata and memtables; `is_online_snapshot` gates source-voter placement,
-  required scheduling guards, and target epoch fences.
-- Replay loads a Region into its separate engine after preprocessing. Regions
-  already covered by their initial snapshot go straight to `BackupCluster`.
-  Before creating `BackupCluster`, restore passes only Regions with a replay
-  interval to the replay engine's final flush. Flush results update snapshot
-  metadata directly so new SSTs are first loaded by the restore engine.
-  Per-shard acknowledgments drain all sealed memtables before close.
-  Closing replay establishes the restore boundary: table loading, encryption,
-  and lock-resolution metadata are derived from the final snapshots. Only DFS,
-  encryption context, and durable snapshots cross this boundary. The snapshots
-  include lock-only transaction-file references, and lock resolution may
-  require another flush in the restore engine.
-  Both engines open the same store directory sequentially to reuse local file
-  caches; cache residency is separate from the durable snapshot boundary.
+- Keep the replayed memtables and live lock state in the restore engine until
+  the shared lock resolver finishes. A sealed memtable can carry older
+  transaction-file properties than the live shard. Resolution searches primary
+  records across the complete restored keyspace, including Regions covered by
+  their initial snapshots. The shared flush path persists the resolved data.
+  Load deferred WRITE_CF tables when needed for primary lookup or timestamp
+  truncation.
+- Exported-log state stays in the replay adapter. Online snapshots retain their
+  captured Region metadata and memtables; `is_online_snapshot` gates source-voter
+  placement, required scheduling guards, and target epoch fences.
 - The Raft-log backup timestamp is the MVCC cutoff; each region's exported
   index is the Raft replay ceiling. Lock resolution, flush, region alignment,
   snapshot delivery, and retained-file handling remain shared with native BR.
