@@ -528,7 +528,7 @@ Flow control uses a `StoreLimiter` and `FlowController`.
 It ties memory usage to write throttling.
 
 Key design points.
-- The max speed is derived from hard limit and PD heartbeat interval.
+- Each store memtable usage sample derives the maximum write speed from the hard limit and the live PD store heartbeat interval.
 - The min speed is clamped to `CLOUD_MIN_THROTTLE_SPEED`.
 - Flow control is enabled via storage config.
 

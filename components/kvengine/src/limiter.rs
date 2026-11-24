@@ -100,6 +100,29 @@ pub struct WriteRateLimiter<Ty: LimiterTypeTrait> {
 }
 
 impl WriteRateLimiter<StoreMemTable> {
+    /// Bounds store writes over a heartbeat period by the hard memtable limit.
+    /// The caller validates that the interval is at least one millisecond.
+    pub fn heartbeat_max_speed(hard_limit: u64, min_speed: u64, interval: Duration) -> u64 {
+        let rate = u128::from(hard_limit) * 1_000 / interval.as_millis();
+        (rate.min(u128::from(u64::MAX)) as u64).max(min_speed)
+    }
+
+    /// Applies a store usage sample using the current PD heartbeat interval.
+    pub fn update_store_usage(
+        &self,
+        tag: &ShardTag,
+        usage: u64,
+        heartbeat_interval: Duration,
+        over_throttling_level: impl Fn() -> Option<(u64, u64)>,
+    ) {
+        let max_speed = Self::heartbeat_max_speed(
+            self.options.hard_limit,
+            self.options.min_speed_limit,
+            heartbeat_interval,
+        );
+        self.update_usage_with_max_speed(tag, usage, max_speed, over_throttling_level);
+    }
+
     pub fn new_with_metric(options: LimiterOptions, speed_metric: IntGauge) -> Self {
         Self::new_impl(options, Some(speed_metric))
     }
@@ -267,6 +290,21 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
         usage: u64,
         over_throttling_level: impl Fn() -> Option<(u64, u64)>,
     ) {
+        self.update_usage_with_max_speed(
+            tag,
+            usage,
+            self.options.max_speed_limit,
+            over_throttling_level,
+        );
+    }
+
+    fn update_usage_with_max_speed(
+        &self,
+        tag: &ShardTag,
+        usage: u64,
+        max_speed: u64,
+        over_throttling_level: impl Fn() -> Option<(u64, u64)>,
+    ) {
         if !self.options.enable {
             return;
         }
@@ -275,7 +313,7 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
             usage,
             self.options.soft_limit,
             self.options.hard_limit,
-            self.options.max_speed_limit,
+            max_speed,
             self.options.min_speed_limit,
             over_throttling_level,
         );

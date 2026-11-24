@@ -33,7 +33,7 @@ use resource_metering::CollectorRegHandle;
 use security::GetSecurityManager;
 use tempfile::TempDir;
 use test_pd_client::TestPdClient;
-use tikv_util::{box_err, time::Instant};
+use tikv_util::{box_err, config::VersionTrack, time::Instant};
 use tokio::sync::Mutex;
 use txn_types::{ClusterGcStates, DEFAULT_KEYSPACE_ID, GcState, NULL_KEYSPACE_ID};
 use yatp::task::future;
@@ -44,7 +44,7 @@ use crate::{
     store::{Config, CpuUtilCollector, Engines, PdRunner, PdTask, worker::AutoSplitController},
 };
 
-struct TestPdRunnerSuite {
+pub struct TestPdRunnerSuite {
     pd_worker: tikv_util::worker::LazyWorker<PdTask>,
     background_worker: tikv_util::worker::Worker,
     engines: Engines,
@@ -100,11 +100,28 @@ impl TestPdRunnerSuite {
             &pd_client::Config::default(),
         );
 
+        let (mut suite, runner) = Self::build(
+            pd_client,
+            Arc::new(VersionTrack::new(rf_store_cfg)),
+            enable_safe_point_v2,
+        );
+        suite.pd_worker.start(runner);
+        suite
+    }
+
+    /// Builds the runner without starting it so a test can drive tasks
+    /// synchronously.
+    pub fn build(
+        pd_client: Arc<dyn PdClient>,
+        config: Arc<VersionTrack<Config>>,
+        enable_safe_point_v2: bool,
+    ) -> (Self, PdRunner) {
+        let rf_store_cfg = config.value();
         let (peer_sender, _) = crate::raft_router_peer_channel(0);
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
 
-        let mut pd_worker = tikv_util::worker::LazyWorker::new("pd-worker");
+        let pd_worker = tikv_util::worker::LazyWorker::new("pd-worker");
         let background_worker = tikv_util::worker::Worker::new("test-background-worker");
 
         let runner = IdleObservedRunner::default();
@@ -120,16 +137,12 @@ impl TestPdRunnerSuite {
             super::new_test_engines_with_options(&super::initial_region(1, 1, 1), |options| {
                 options.enable_watch_gc_states = rf_store_cfg.enable_watch_gc_states
             });
-        let cold_region_cfg_tracker =
-            Arc::new(tikv_util::config::VersionTrack::new(rf_store_cfg.clone()))
-                .tracker("test-pd-cold-region".to_owned());
-
         let auto_split_controller =
             AutoSplitController::new(SplitConfigManager::default(), 1, 1, None);
         let collector_reg_handle = CollectorRegHandle::new_for_test();
         let pd_runner = PdRunner::new(
             &rf_store_cfg,
-            cold_region_cfg_tracker,
+            config.clone().tracker("test-pd-worker".to_owned()),
             1,
             pd_client,
             router,
@@ -148,16 +161,17 @@ impl TestPdRunnerSuite {
             HealthController::new(),
         );
 
-        pd_worker.start(pd_runner);
-
-        Self {
-            _temp_dir: temp_dir,
-            engines: engine,
-            pool: yatp_pool,
-            idle_notification,
-            background_worker,
-            pd_worker,
-        }
+        (
+            Self {
+                _temp_dir: temp_dir,
+                engines: engine,
+                pool: yatp_pool,
+                idle_notification,
+                background_worker,
+                pd_worker,
+            },
+            pd_runner,
+        )
     }
 
     fn assert_gc_tick_does_not_poll(&self, pd: &WatchPdClient) {

@@ -1851,22 +1851,15 @@ impl TikvServer {
             .as_ref()
             .unwrap()
             .0;
-        let interval_ms = config
-            .raft_store
-            .pd_store_heartbeat_tick_interval
-            .as_millis();
-
-        // Memory usage of store is reported on every
-        // `pd_store_heartbeat_tick_interval`, so it's safe to set `max_speed_limit` to
-        // `hard_limit / interval`, that even if there is no flush in next period, the
-        // memory usage will not exceed `hard_limit`.
-        let max_speed_limit = hard_limit * 1_000 / interval_ms;
-
         let options = LimiterOptions {
             enable: config.storage.flow_control.enable,
             soft_limit,
             hard_limit,
-            max_speed_limit: max_speed_limit.max(CLOUD_MIN_THROTTLE_SPEED),
+            max_speed_limit: StoreLimiter::heartbeat_max_speed(
+                hard_limit,
+                CLOUD_MIN_THROTTLE_SPEED,
+                config.raft_store.pd_store_heartbeat_tick_interval.0,
+            ),
             min_speed_limit: CLOUD_MIN_THROTTLE_SPEED,
         };
         info!("init_flow_control"; "options" => ?options);

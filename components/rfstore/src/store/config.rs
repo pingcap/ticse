@@ -973,6 +973,17 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Store flow control computes a byte rate using this interval in
+    /// milliseconds.
+    pub(crate) fn validate_store_heartbeat_interval(interval: ReadableDuration) -> Result<()> {
+        if interval.as_millis() == 0 {
+            return Err(box_err!(
+                "raftstore.pd-store-heartbeat-tick-interval must be at least 1ms"
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_disk_hang_timeout(timeout: Option<ReadableDuration>) -> Result<()> {
         if let Some(timeout) = timeout {
             if !timeout.is_zero() && timeout < DISK_HANG_TIMEOUT_MIN {
@@ -1129,6 +1140,7 @@ impl Config {
         enable_region_bucket: bool,
         region_bucket_size: ReadableSize,
     ) -> Result<()> {
+        Self::validate_store_heartbeat_interval(self.pd_store_heartbeat_tick_interval)?;
         if self.raft_base_tick_interval.as_millis() == 0 {
             return Err(box_err!("raft base tick interval must greater than 0"));
         }
@@ -1779,6 +1791,20 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.apply_batch_system.pool_size, 1);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 2048);
+    }
+
+    #[test]
+    fn test_startup_rejects_zero_store_heartbeat_interval() {
+        let mut cfg = Config::new();
+        cfg.pd_store_heartbeat_tick_interval = ReadableDuration::ZERO;
+        let error = cfg
+            .validate(ReadableSize::mb(96), None, false, ReadableSize::mb(96))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("pd-store-heartbeat-tick-interval must be at least 1ms")
+        );
     }
 
     #[test]

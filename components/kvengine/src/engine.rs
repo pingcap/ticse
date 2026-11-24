@@ -465,14 +465,22 @@ impl Engine {
         self.join_workers();
     }
 
-    /// Updates the memtables usages in bytes.
-    pub fn update_memtables_usage(&self, size: u64) {
+    /// Updates store write throttling from sampled memtable usage and the live
+    /// heartbeat interval.
+    pub fn update_memtables_usage(&self, size: u64, heartbeat_interval: Duration) {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
-        self.store_limiter.update_usage(
+        self.store_limiter.update_store_usage(
             &tag,
             size,
+            heartbeat_interval,
             tikv_util::sys::memory_usage_over_throttling_level,
         );
+    }
+
+    /// Returns the write rate currently enforced by the store limiter.
+    #[cfg(feature = "testexport")]
+    pub fn store_write_speed_limit(&self) -> f64 {
+        self.store_limiter.speed_limit()
     }
 
     /// Returns the hard limit of the memory usage of memtables.

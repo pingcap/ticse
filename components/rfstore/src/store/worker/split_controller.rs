@@ -902,7 +902,8 @@ impl AutoSplitController {
         (top_vec.iter().map(|r| r.0).collect(), split_infos)
     }
 
-    fn reset_stats(&mut self) {
+    /// Discards samples and decisions from the previous collection window.
+    pub(super) fn reset_stats(&mut self) {
         self.recorders.clear();
         self.cpu_top_fallback_suppressions.clear();
         self.grpc_thread_usage_vec.clear();

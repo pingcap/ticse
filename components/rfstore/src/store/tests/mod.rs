@@ -37,6 +37,7 @@ use security::SecurityManager;
 use sst_importer::SstImporter;
 use tempfile::TempDir;
 use test_pd_client::TestPdClient;
+pub(super) use test_pd_worker::TestPdRunnerSuite;
 use tikv_util::{
     codec::bytes::encode_bytes, config::VersionTrack, store::new_peer, worker::LazyWorker,
 };

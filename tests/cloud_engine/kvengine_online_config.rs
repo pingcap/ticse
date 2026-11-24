@@ -158,3 +158,57 @@ fn test_kvengine_online_config_via_http() {
     assert_eq!(opts.compaction_old_data_ratio(), 0.5);
     assert_eq!(opts.compaction_old_data_size(), 128 << 20);
 }
+
+#[test]
+fn test_store_heartbeat_update_matches_cold_start_write_rate() {
+    use std::time::Duration;
+
+    use tikv::storage::txn::flow_controller::CLOUD_MIN_THROTTLE_SPEED;
+    use tikv_util::config::{ReadableDuration, ReadableSize};
+
+    let node_ids = alloc_node_id_vec(1);
+    let node = node_ids[0];
+    let mut cluster = ServerCluster::new(node_ids, |_, cfg| {
+        cfg.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::secs(10);
+        cfg.storage.flow_control.soft_store_mem_limit = Some(ReadableSize(1));
+        cfg.storage.flow_control.hard_store_mem_limit = Some(ReadableSize::mb(16));
+    });
+    let write = |cluster: &ServerCluster| {
+        cluster
+            .new_client()
+            .put_kv(0..1, crate::i_to_key, crate::i_to_val);
+    };
+    let wait_for_rate = |cluster: &ServerCluster, matches: fn(f64) -> bool| {
+        let engine = cluster.get_kvengine(node);
+        let mut rate = f64::INFINITY;
+        test_util::eventually(Duration::from_millis(50), Duration::from_secs(10), || {
+            rate = engine.store_write_speed_limit();
+            matches(rate)
+        });
+        rate
+    };
+
+    // One write crosses the soft limit. At 10s the cap exceeds the minimum.
+    cluster.wait_region_replicated(&[], 1);
+    write(&cluster);
+    wait_for_rate(&cluster, |rate| {
+        rate.is_finite() && rate > CLOUD_MIN_THROTTLE_SPEED as f64
+    });
+
+    // At 20s the cap reaches the minimum for every throttled sample.
+    update_config(
+        cluster.status_addr(node),
+        "raftstore.pd-store-heartbeat-tick-interval",
+        "20s",
+    );
+    let online = wait_for_rate(&cluster, |rate| rate == CLOUD_MIN_THROTTLE_SPEED as f64);
+
+    cluster.stop_node(node);
+    cluster.start_node(node, |_, cfg| {
+        cfg.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::secs(20);
+    });
+    cluster.wait_region_replicated(&[], 1);
+    write(&cluster);
+    let cold = wait_for_rate(&cluster, |rate| rate.is_finite());
+    assert_eq!(online, cold);
+}

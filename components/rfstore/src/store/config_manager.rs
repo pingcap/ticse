@@ -64,6 +64,9 @@ impl RfstoreConfigManager {
 
 impl ConfigManager for RfstoreConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+        if let Some(interval) = change.get("pd_store_heartbeat_tick_interval") {
+            Config::validate_store_heartbeat_interval(ReadableDuration::from(interval.clone()))?;
+        }
         let cold_region_policy = match change.get("cold_region") {
             Some(ConfigValue::Module(cold_region_change)) => cold_region_change.get("policy"),
             _ => None,
@@ -249,6 +252,24 @@ mod tests {
             limiter.clone(),
         );
         (manager, limiter, apply_pool)
+    }
+
+    #[test]
+    fn test_dispatch_rejects_zero_store_heartbeat_interval_before_updating_consumers() {
+        let (mut manager, limiter, apply_pool) = build_manager(1);
+        let old = manager.get_config();
+        let mut new = old.clone();
+        new.pd_store_heartbeat_tick_interval = ReadableDuration::ZERO;
+        new.txn_file_lock_active_resolve.concurrency = 2;
+        let error = manager.dispatch(old.diff(&new)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("pd-store-heartbeat-tick-interval must be at least 1ms")
+        );
+        assert_eq!(manager.get_config(), old);
+        assert_eq!(limiter.configured_concurrency(), 1);
+        apply_pool.shutdown();
     }
 
     #[test]

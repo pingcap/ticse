@@ -345,7 +345,7 @@ impl RaftBatchSystem {
         let cpu_util_ref = raft_cpu_util_collector.get_cpu_util_ref();
         let pd_runner = PdRunner::new(
             &ctx.cfg.value(),
-            ctx.cfg.clone().tracker("pd-cold-region".to_owned()),
+            ctx.cfg.clone().tracker("pd-worker".to_owned()),
             store_id,
             pd_client,
             self.router.clone(),
@@ -507,7 +507,7 @@ impl RaftBatchSystem {
 
         // Spawn statistics task in background worker to periodically update
         // metrics of storage usage
-        self.init_store_usage_stats_task(engines, background_worker, &cfg.value());
+        self.init_store_usage_stats_task(engines, background_worker);
         // Initialize disk stats before startup so the first store heartbeat does
         // not report a zero capacity.
         self.router.send_store(StoreMsg::Start {
@@ -614,8 +614,8 @@ impl RaftBatchSystem {
         Ok(peers)
     }
 
-    fn init_store_usage_stats_task(&self, engines: Engines, bg_worker: Worker, config: &Config) {
-        let config_disk_capacity: u64 = config.capacity.0;
+    fn init_store_usage_stats_task(&self, engines: Engines, bg_worker: Worker) {
+        let config_disk_capacity = self.conf.value().capacity.0;
         let reserve_space = disk::get_disk_reserved_space();
         let reserve_raft_space = disk::get_raft_disk_reserved_space();
         let need_update_disk_status = reserve_space != 0 || reserve_raft_space != 0;
@@ -662,10 +662,13 @@ impl RaftBatchSystem {
         let mut last_disk_status = disk::get_disk_status(0);
         let mut last_capacity = disk::get_disk_capacity();
         let mut last_available = disk::get_disk_available_size();
+        let config = self.conf.clone();
         let mut update_storage_stats = move || {
+            let heartbeat_interval = config.value().pd_store_heartbeat_tick_interval.0;
             Self::update_store_usage_stats(
                 &engines,
                 &disk_usage_checker,
+                heartbeat_interval,
                 &router,
                 separated_raft_mount_path,
                 need_update_disk_status,
@@ -690,6 +693,7 @@ impl RaftBatchSystem {
     fn update_store_usage_stats(
         engines: &Engines,
         disk_usage_checker: &DiskUsageChecker,
+        heartbeat_interval: Duration,
         router: &RaftRouter,
         separated_raft_mount_path: bool,
         need_update_disk_status: bool,
@@ -743,9 +747,10 @@ impl RaftBatchSystem {
         disk::set_disk_used_size(used_size);
         disk::set_disk_available_size(*last_available);
         engines.kv.set_available_space(*last_available);
-        engines
-            .kv
-            .update_memtables_usage(kv_store_usage_stats.mem_tables_memory_usage);
+        engines.kv.update_memtables_usage(
+            kv_store_usage_stats.mem_tables_memory_usage,
+            heartbeat_interval,
+        );
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
             // Online config only publishes desired IA cache settings. This
             // periodic stats task is the sole runtime reconciler of live caps.

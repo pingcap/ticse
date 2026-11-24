@@ -7,7 +7,7 @@ use std::{
     mem,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
     },
     thread::JoinHandle,
@@ -960,22 +960,26 @@ impl StoreStatsReporter for WrappedScheduler {
     }
 }
 
+/// Collects PD statistics and feeds load-based split checks on the same thread.
 pub struct StatsMonitor<T>
 where
     T: StoreStatsReporter,
 {
     reporter: T,
     handle: Option<JoinHandle<()>>,
-    timer: Option<Sender<bool>>,
+    timer: Option<Sender<()>>,
+    collect_store_infos_ticks: Arc<AtomicU64>,
     read_stats_sender: Option<SyncSender<ReadStats>>,
     cpu_stats_sender: Option<SyncSender<Arc<RawRecords>>>,
-    collect_store_infos_interval: Duration,
-    // Load-based split evaluation cadence.
-    load_base_split_check_interval: Duration,
-    collect_tick_interval: Duration,
-    inspect_raft_latency_interval: Duration, // for raft mount path
-    inspect_kvdb_latency_interval: Duration, // for kvdb mount path
+    tick_interval: Duration,
+    inspect_raft_latency_interval: Duration,
+    inspect_kvdb_latency_interval: Duration,
     inspect_network_interval: Duration,
+    // Each monitor thread takes the lock once. stop() joins it before a new
+    // thread starts, preserving the controller and its read-pool subscription.
+    auto_split_controller: Arc<Mutex<AutoSplitController>>,
+    collector_reg_handle: CollectorRegHandle,
+    split_validator: SplitValidator,
     region_cpu_records_collector: Option<CollectorGuard>,
 }
 
@@ -983,72 +987,70 @@ impl<T> StatsMonitor<T>
 where
     T: StoreStatsReporter,
 {
-    pub fn new(
-        interval: Duration,
-        inspect_raft_latency_interval: Duration,
-        inspect_kvdb_latency_interval: Duration,
-        inspect_network_interval: Duration,
+    fn new(
+        cfg: &RfStoreConfig,
         reporter: T,
+        controller: AutoSplitController,
+        collector_reg_handle: CollectorRegHandle,
+        split_validator: SplitValidator,
     ) -> Self {
         StatsMonitor {
             reporter,
             handle: None,
             timer: None,
+            collect_store_infos_ticks: Arc::default(),
             read_stats_sender: None,
             cpu_stats_sender: None,
-            collect_store_infos_interval: interval,
-            load_base_split_check_interval: cmp::min(
-                DEFAULT_LOAD_BASE_SPLIT_CHECK_INTERVAL,
-                interval,
-            ),
-            // Use the smallest inspect latency as the minimal limitation for collecting tick.
-            collect_tick_interval: cmp::min(
-                get_minimal_inspect_tick_interval(
-                    inspect_raft_latency_interval,
-                    inspect_kvdb_latency_interval,
-                    inspect_network_interval,
-                ),
-                interval.min(default_collect_tick_interval()),
-            ),
-            inspect_raft_latency_interval,
-            inspect_kvdb_latency_interval,
-            inspect_network_interval,
+            tick_interval: get_minimal_inspect_tick_interval(
+                cfg.inspect_interval.0,
+                cfg.inspect_kvdb_interval.0,
+                cfg.inspect_network_interval.0,
+            )
+            .min(default_collect_tick_interval()),
+            inspect_raft_latency_interval: cfg.inspect_interval.0,
+            inspect_kvdb_latency_interval: cfg.inspect_kvdb_interval.0,
+            inspect_network_interval: cfg.inspect_network_interval.0,
+            auto_split_controller: Arc::new(Mutex::new(controller)),
+            collector_reg_handle,
+            split_validator,
             region_cpu_records_collector: None,
         }
     }
 
-    // Collecting thread information and obtaining qps informations.
-    // They run together in the same thread by taking module at different intervals.
-    pub fn start(
-        &mut self,
-        mut auto_split_controller: AutoSplitController,
-        collector_reg_handle: CollectorRegHandle,
-        split_validator: SplitValidator,
-    ) -> Result<(), std::io::Error> {
-        if self.collect_tick_interval
-            < cmp::min(
-                get_minimal_inspect_tick_interval(
-                    self.inspect_raft_latency_interval,
-                    self.inspect_kvdb_latency_interval,
-                    self.inspect_network_interval,
-                ),
-                default_collect_tick_interval(),
-            )
-        {
-            info!(
-                "interval is too small, skip stats monitoring. If we are running tests, it is normal, otherwise a check is needed."
-            );
-            return Ok(());
+    /// A short heartbeat disables monitoring. Within the enabled range, keep
+    /// the same queues, collector and split history when changing cadence.
+    fn set_heartbeat_interval(&mut self, heartbeat_interval: Duration) {
+        let interval = heartbeat_interval / NUM_COLLECT_STORE_INFOS_PER_HEARTBEAT;
+        if interval < self.tick_interval {
+            info!("store heartbeat interval is too short for stats monitoring"; "interval" => ?heartbeat_interval);
+            self.collect_store_infos_ticks.store(0, Ordering::Relaxed);
+            self.stop();
+            return;
         }
-        let region_cpu_records_collector =
-            collector_reg_handle.register(Box::new(self.reporter.clone()), false);
-        info!("registered region cpu records collector for rfstore");
-        let mut timer_cnt = 0; // to run functions with different intervals in a loop
-        let tick_interval = self.collect_tick_interval;
-        let collect_store_infos_interval =
-            interval_to_tick_count(self.collect_store_infos_interval, tick_interval);
-        let load_base_split_check_interval =
-            interval_to_tick_count(self.load_base_split_check_interval, tick_interval);
+        self.collect_store_infos_ticks.store(
+            interval_to_tick_count(interval, self.tick_interval),
+            Ordering::Relaxed,
+        );
+        self.ensure_started();
+    }
+
+    /// A transient spawn failure leaves the controller available for retry on
+    /// the next regular store heartbeat.
+    fn ensure_started(&mut self) {
+        if self.handle.is_some() || self.collect_store_infos_ticks.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Err(e) = self.start() {
+            error!("failed to start stats collector"; "err" => ?e);
+        }
+    }
+
+    fn start(&mut self) -> std::io::Result<()> {
+        let mut timer_cnt = 0;
+        let tick_interval = self.tick_interval;
+        let collect_store_infos_ticks = self.collect_store_infos_ticks.clone();
+        let split_check_ticks =
+            interval_to_tick_count(DEFAULT_LOAD_BASE_SPLIT_CHECK_INTERVAL, tick_interval);
         let update_raftdisk_latency_stats_interval =
             interval_to_tick_count(self.inspect_raft_latency_interval, tick_interval);
         let update_kvdisk_latency_stats_interval =
@@ -1057,15 +1059,14 @@ where
             interval_to_tick_count(self.inspect_network_interval, tick_interval);
 
         let (timer_tx, timer_rx) = mpsc::channel();
-        self.timer = Some(timer_tx);
+        let auto_split_controller = self.auto_split_controller.clone();
+        let split_validator = self.split_validator.clone();
 
         let (read_stats_sender, read_stats_receiver) =
             mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
-        self.read_stats_sender = Some(read_stats_sender);
 
         let (cpu_stats_sender, cpu_stats_receiver) =
             mpsc::sync_channel(STATS_CHANNEL_CAPACITY_LIMIT);
-        self.cpu_stats_sender = Some(cpu_stats_sender);
 
         let reporter = self.reporter.clone();
         let props = tikv_util::thread_group::current_properties();
@@ -1078,6 +1079,8 @@ where
             .spawn_wrapper(move || {
                 tikv_util::thread_group::set_properties(props);
 
+                let mut auto_split_controller = auto_split_controller.lock().unwrap();
+
                 // Create different `ThreadInfoStatistics` for different purposes to
                 // make sure the record won't be disturbed.
                 let mut collect_store_infos_thread_stats = ThreadInfoStatistics::new();
@@ -1087,6 +1090,10 @@ where
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     timer_rx.recv_timeout(tick_interval)
                 {
+                    let collect_store_infos_interval =
+                        collect_store_infos_ticks.load(Ordering::Relaxed);
+                    let load_base_split_check_interval =
+                        split_check_ticks.min(collect_store_infos_interval);
                     if is_enable_tick(timer_cnt, collect_store_infos_interval) {
                         StatsMonitor::collect_store_infos(
                             &mut collect_store_infos_thread_stats,
@@ -1115,10 +1122,20 @@ where
                     }
                     timer_cnt += 1;
                 }
+                // Samples taken before monitoring stopped cannot contribute to
+                // the next split window when monitoring resumes.
+                auto_split_controller.reset_stats();
             })?;
 
         self.handle = Some(h);
-        self.region_cpu_records_collector = Some(region_cpu_records_collector);
+        self.region_cpu_records_collector = Some(
+            self.collector_reg_handle
+                .register(Box::new(self.reporter.clone()), false),
+        );
+        info!("registered region cpu records collector for rfstore");
+        self.timer = Some(timer_tx);
+        self.read_stats_sender = Some(read_stats_sender);
+        self.cpu_stats_sender = Some(cpu_stats_sender);
         Ok(())
     }
 
@@ -1239,7 +1256,7 @@ pub struct PdRunner {
     region_map: RegionMap,
     region_buckets: HashMap<u64, ReportBucket>,
     store_heartbeat_interval: Duration,
-    cold_region_cfg_tracker: Tracker<RfStoreConfig>,
+    cfg_tracker: Tracker<RfStoreConfig>,
     cold_store_down_grace_period: Option<Duration>,
     last_cold_store_liveness_refresh: Option<Instant>,
     cold_store_liveness_refreshing: Arc<AtomicBool>,
@@ -1526,7 +1543,7 @@ impl PdRunner {
 
     pub(crate) fn new(
         cfg: &RfStoreConfig,
-        cold_region_cfg_tracker: Tracker<RfStoreConfig>,
+        cfg_tracker: Tracker<RfStoreConfig>,
         store_id: u64,
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
@@ -1550,22 +1567,15 @@ impl PdRunner {
         store_stat.set_cpu_quota(SysQuota::cpu_cores_quota(), cfg.inspect_cpu_util_thd);
 
         let store_heartbeat_interval = cfg.pd_store_heartbeat_tick_interval.0;
-        let interval = store_heartbeat_interval / NUM_COLLECT_STORE_INFOS_PER_HEARTBEAT;
-        let mut stats_monitor = StatsMonitor::new(
-            interval,
-            cfg.inspect_interval.0,
-            cfg.inspect_kvdb_interval.0,
-            cfg.inspect_network_interval.0,
-            WrappedScheduler(scheduler.clone()),
-        );
         let split_validator = SplitValidator::new();
-        if let Err(e) = stats_monitor.start(
+        let mut stats_monitor = StatsMonitor::new(
+            cfg,
+            WrappedScheduler(scheduler.clone()),
             auto_split_controller,
             collector_reg_handle,
             split_validator.clone(),
-        ) {
-            error!("failed to start stats collector, error = {:?}", e);
-        }
+        );
+        stats_monitor.set_heartbeat_interval(store_heartbeat_interval);
 
         let health_reporter_config = ReporterConfig {
             inspect_raft_interval: cfg.inspect_interval.0,
@@ -1596,7 +1606,7 @@ impl PdRunner {
             router,
             cold_store_liveness,
             store_heartbeat_interval,
-            cold_region_cfg_tracker,
+            cfg_tracker,
             cold_store_down_grace_period: (cfg.cold_region.policy != ColdRegionPolicy::Disabled)
                 .then_some(cfg.cold_region.store_down_grace_period.0),
             last_cold_store_liveness_refresh: None,
@@ -2478,12 +2488,21 @@ impl PdRunner {
         self.remote.spawn(f);
     }
 
-    fn take_cold_store_liveness_refresh(&mut self) -> Option<Duration> {
-        if let Some(cfg) = self.cold_region_cfg_tracker.any_new() {
-            self.cold_store_down_grace_period = (cfg.cold_region.policy
-                != ColdRegionPolicy::Disabled)
-                .then_some(cfg.cold_region.store_down_grace_period.0);
+    fn refresh_config(&mut self) {
+        let Some(cfg) = self.cfg_tracker.any_new() else {
+            return;
+        };
+        self.cold_store_down_grace_period = (cfg.cold_region.policy != ColdRegionPolicy::Disabled)
+            .then_some(cfg.cold_region.store_down_grace_period.0);
+        let interval = cfg.pd_store_heartbeat_tick_interval.0;
+        drop(cfg);
+        if self.store_heartbeat_interval != interval {
+            self.store_heartbeat_interval = interval;
+            self.stats_monitor.set_heartbeat_interval(interval);
         }
+    }
+
+    fn take_cold_store_liveness_refresh(&mut self) -> Option<Duration> {
         let grace_period = self.cold_store_down_grace_period?;
         let refresh_interval = cmp::min(MAX_COLD_STORE_LIVENESS_REFRESH_INTERVAL, grace_period);
         let now = Instant::now();
@@ -2520,8 +2539,7 @@ impl PdRunner {
         );
     }
 
-    fn is_store_heartbeat_delayed(&self) -> bool {
-        let now = UnixSecs::now();
+    fn is_store_heartbeat_delayed(&self, now: UnixSecs) -> bool {
         let interval_second = now.into_inner() - self.store_stat.last_report_ts.into_inner();
         // Only if the `last_report_ts`, that is, the last timestamp of
         // store_heartbeat, exceeds the interval of store heartbaet but less than
@@ -3165,7 +3183,7 @@ impl PdRunner {
                     // reporting by `store-heartbeat` to PD, we should report it here manually as
                     // a FAKE `store-heartbeat`.
                     if slow_score_tick_result.should_force_report_slow_store
-                        && self.is_store_heartbeat_delayed()
+                        && self.is_store_heartbeat_delayed(UnixSecs::now())
                     {
                         self.handle_fake_store_heartbeat();
                     }
@@ -3446,6 +3464,7 @@ impl Runnable for PdRunner {
 
     fn run(&mut self, task: PdTask) {
         debug!("executing task"; "task" => %task);
+        self.refresh_config();
 
         if !self.is_hb_receiver_scheduled {
             self.schedule_heartbeat_receiver();
@@ -3681,7 +3700,10 @@ impl Runnable for PdRunner {
                 stats,
                 store_info,
                 send_detailed_report,
-            } => self.handle_store_heartbeat(stats, Some(store_info), send_detailed_report),
+            } => {
+                self.stats_monitor.ensure_started();
+                self.handle_store_heartbeat(stats, Some(store_info), send_detailed_report);
+            }
             PdTask::ReportBatchSplit { regions } => self.handle_report_batch_split(regions),
             PdTask::ValidatePeer { region, peer } => self.handle_validate_peer(region, peer),
             PdTask::ReadStats { read_stats } => self.handle_read_stats(read_stats),
@@ -4202,6 +4224,73 @@ mod tests {
         }
         read_stats.region_infos.get_mut(&1).unwrap().flow.read_bytes = 100;
         read_stats
+    }
+
+    #[test]
+    fn test_store_heartbeat_update_matches_cold_start() {
+        use tikv_util::config::ReadableDuration;
+
+        use crate::store::tests::TestPdRunnerSuite;
+
+        fn build(
+            seconds: u64,
+        ) -> (
+            TestPdRunnerSuite,
+            PdRunner,
+            Arc<VersionTrack<RfStoreConfig>>,
+        ) {
+            let config = Arc::new(VersionTrack::new(RfStoreConfig {
+                pd_store_heartbeat_tick_interval: ReadableDuration::secs(seconds),
+                inspect_interval: ReadableDuration::millis(100),
+                ..Default::default()
+            }));
+            let (suite, runner) = TestPdRunnerSuite::build(
+                Arc::new(test_pd_client::TestPdClient::new(1, false)),
+                config.clone(),
+                false,
+            );
+            (suite, runner, config)
+        }
+
+        fn state(runner: &mut PdRunner) -> (bool, Option<u64>) {
+            runner.run(PdTask::StoreInfos {
+                cpu_usages: vec![],
+                read_io_rates: vec![],
+                write_io_rates: vec![],
+            });
+            runner.store_stat.last_report_ts = 100.into();
+            let monitor = &runner.stats_monitor;
+            let ticks = monitor
+                .handle
+                .as_ref()
+                .map(|_| monitor.collect_store_infos_ticks.load(Ordering::Relaxed));
+            (runner.is_store_heartbeat_delayed(115.into()), ticks)
+        }
+
+        let (_cold_suite, mut cold, _) = build(20);
+        let expected = state(&mut cold);
+        assert_eq!(expected, (false, Some(100)));
+
+        let (_online_suite, mut online, config) = build(10);
+        assert_eq!(state(&mut online), (true, Some(50)));
+        let set_interval = |duration| {
+            config
+                .update(|cfg| {
+                    cfg.pd_store_heartbeat_tick_interval = duration;
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .unwrap()
+        };
+        set_interval(ReadableDuration::secs(20));
+        assert_eq!(state(&mut online), expected);
+
+        // Cross the stats monitor's minimum interval in both directions.
+        set_interval(ReadableDuration::millis(1));
+        assert_eq!(state(&mut online), (true, None));
+        set_interval(ReadableDuration::secs(20));
+        assert_eq!(state(&mut online), expected);
+        online.shutdown();
+        cold.shutdown();
     }
 
     #[test]
