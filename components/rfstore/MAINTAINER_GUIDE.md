@@ -1189,6 +1189,9 @@ GC worker behavior.
   changing, the current GC tick fails instead of looping forever.
 - It removes unused SST, blob, columnar, vector, fts and schema files.
 - It also cleans up importer files and txn chunk files.
+- Retirement notifications expire old ID batches after collection; full GC
+  also expires them before fallible scans. Full GC must collect live references
+  before draining retirements to cover concurrent shard removal.
 
 IA GC behavior.
 - When IA is enabled, `IaGcRunner` removes expired IA metadata.
@@ -1540,11 +1543,15 @@ Key rfstore specific metrics.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.
-- Per-keyspace GC safe point metrics reuse the same storage-size threshold:
-  `tikv_raftstore_keyspace_gc_safe_points` is reported only for non-null
-  keyspaces whose aggregate storage size reaches the threshold, and stale
-  series are removed when a keyspace falls below it or reports a zero safe
-  point, or disappears from PD GC state responses.
+- `tikv_raftstore_keyspace_gc_safe_points` reports all nonzero keyspace safe
+  points until the known GC scope count, excluding NULL, exceeds
+  `raftstore.gc-safe-point-metrics-keyspace-count-threshold` (restart required).
+  Above it, `skip-storage-size-metrics-threshold` filters local candidates;
+  SYSTEM is exempt and labeled `SYSTEM`. Zero filters every nonempty population.
+  Poll counts its fresh response. Watch reads selected IDs when its approximate
+  count exceeds the threshold. If a cache refill brings the full read over the
+  threshold, Watch stops that read and uses the same selected IDs. All qualifying
+  series are exported. Zero, removed, or filtered scopes lose stale series.
 - The keyspace label for both storage-size metric families is selected at
   startup from PD config: legacy deployments emit `keyspace_id`; Premium emits
   `keyspace_name`.

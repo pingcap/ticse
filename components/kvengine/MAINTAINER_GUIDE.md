@@ -684,6 +684,14 @@ Each SSTable contains:
 - Index blocks for data and old data.
 - BinaryFuse8 filter for key existence checks.
 - Properties and footer with offsets and magic number.
+- [BlockV1Builder](src/table/sstable/blockv1_builder.rs) owns entry buffering
+  and body encoding; the enclosing `BlockBuilder` owns compression, checksums
+  and indexes. Both retain buffers across blocks.
+- BlockV1 rotates before the next distinct key only when its accumulated entry
+  estimate exceeds the target. Late old-version links affect encoded offsets but
+  not this estimate. Versions of one key stay together; the separate uncompressed
+  old-block limit bounds their growth. Do not substitute full serialized size for
+  the historical rotation estimate.
 - `entries` and `tombs` properties describe only latest-version data-block
   entries; old-version data is accounted separately through `old_entries` and
   old data block bytes.
@@ -1880,10 +1888,38 @@ Why:
 - Per-dir progress avoids letting writes on one mounted disk mask a hang on a
   different kvengine-mounted disk.
 
+Shard removal captures an Arc-backed `ShardData` snapshot and retirement time
+under the same mutex as registry removal. A linked queue avoids reallocating a
+backlog on the Raft worker. Empty-to-nonempty notification wakes the existing GC
+worker. It takes the queue with `mem::take`, then enumerates files and drops each
+snapshot outside the mutex. Each queued snapshot owns a `MemoryLimiterGuard`
+charged with its enqueue-time memtable estimate. Store usage adds these charges
+until enumeration or iterator cancellation releases the snapshot and token.
+Txn file size sums are cached when attached, keeping retirement proportional to
+memtable generations, without walking files. Shared memtables can be counted
+conservatively more than once; this tracks GC retention, not all reader lifetimes.
+The worker retains only boxed ID batches after enumeration; expiry and skip-set
+construction also happen outside the mutex. Full GC collects live references
+before draining retirements, protecting concurrent removals through either path.
+Repeated IDs stay protected until their latest retirement expires. Full GC cadence
+is unchanged; notifications enumerate and release snapshots, with no mtime updates
+or retries.
+Readers must finish within `local_file_gc_timeout` after retirement. A blocked
+worker can accumulate snapshots and IDs; there is no hard backlog memory cap.
+Temporary writers and independent IA eviction need separate protection. See
+[`take_retired_file_ids`](src/engine.rs).
+
 ### 24.3 File Caches
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
+- SST readers receive an owning `DataBlockHandle`; eviction cannot invalidate
+  an active reader. [CacheItem](src/table/sstable/cache_item.rs) owns the cached
+  representation and its payload accounting. BlockV1 retains `Bytes` without
+  another allocation or reference-counting layer. Shared file slices are
+  detached on cache insertion so a block cannot pin an entire SST; cache-bypass
+  reads retain the original backing. Current and old-version blocks use the
+  same loading path with their respective section boundaries.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
