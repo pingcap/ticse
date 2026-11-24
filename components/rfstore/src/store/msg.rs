@@ -378,6 +378,7 @@ pub struct PersistReady {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
     pub(crate) ready_number: u64,
+    pub(crate) check_merge_after_persist: bool,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
 }

@@ -515,7 +515,7 @@ impl<'a> PeerMsgHandler<'a> {
             // need to check if snapshot is applied.
             return;
         }
-        if peer.pending_merge_state.is_some() && peer.get_store().initial_flushed() {
+        if peer.ready_to_check_merge() {
             self.ctx
                 .global
                 .router
@@ -2203,6 +2203,14 @@ impl<'a> PeerMsgHandler<'a> {
                 .report_persist_log_duration(pre_persist_index, &self.ctx.raft_metrics);
             self.peer
                 .report_commit_log_duration(pre_commit_index, &self.ctx.raft_metrics);
+            // The source's initial flush is durable. Let the local target try
+            // CommitMerge without waiting for the next Raft base tick.
+            if ready.check_merge_after_persist {
+                self.ctx
+                    .global
+                    .router
+                    .send_store(StoreMsg::CheckMerge(self.region_id()));
+            }
         }
 
         let store = self.peer.mut_store();
@@ -2828,7 +2836,9 @@ impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn on_check_merge(&mut self, store_meta: &mut StoreMeta) {
         if self.fsm.stopped
             || self.fsm.peer.pending_remove
-            || self.fsm.peer.pending_merge_state.is_none()
+            || self.fsm.peer.is_applying_snapshot()
+            || self.fsm.peer.has_pending_snapshot()
+            || !self.fsm.peer.ready_to_check_merge()
         {
             return;
         }

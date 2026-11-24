@@ -1952,8 +1952,10 @@ impl Peer {
 
         self.apply_reads(ctx, &ready);
 
+        let was_merge_ready = self.ready_to_check_merge();
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+        let check_merge_after_persist = !was_merge_ready && self.ready_to_check_merge();
 
         // Waterfall metrics: record the timestamp when raft entries are sent to
         // IoWorker's queue.
@@ -2017,11 +2019,16 @@ impl Peer {
         ctx.persist_readies.push(PersistReady {
             region_id: self.region_id,
             ready_number: ready.number(),
+            check_merge_after_persist,
             peer_id: self.peer_id(),
             _commit_idx: self.get_store().commit_index(),
             raft_messages: persist_messages,
         });
         self.raft_group.advance_append_async(ready)
+    }
+
+    pub(crate) fn ready_to_check_merge(&self) -> bool {
+        self.pending_merge_state.is_some() && self.get_store().initial_flushed()
     }
 
     pub(crate) fn handle_raft_committed_entries(
