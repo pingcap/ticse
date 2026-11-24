@@ -36,7 +36,9 @@ use file_system::IoType;
 use flate2::{Compression, write::GzEncoder};
 use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
-    self, Body, Method, Request, Response, Server, StatusCode, header,
+    self, Body, Method, Request, Response, Server, StatusCode,
+    body::HttpBody,
+    header,
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue},
     server::{Builder as HyperBuilder, accept::Accept, conn::AddrIncoming},
     service::{make_service_fn, service_fn},
@@ -122,7 +124,7 @@ use txn_types::{TimeStamp, TsSet};
 
 use self::authorization::is_authorized;
 use crate::{
-    config_reload,
+    config_reload::{self, ReloadOutcome},
     server::Result,
     status_server::metrics::{
         DFS_FILE_READ_ACTIVE, DFS_FILE_READ_IN_FLIGHT_BYTES, DFS_FILE_READ_REQUESTED_BYTES,
@@ -383,7 +385,7 @@ pub struct StatusServer {
     addr: Option<SocketAddr>,
     server_config: Arc<VersionTrack<ServerConfig>>,
     cfg_controller: ConfigController,
-    reload_context: Option<Arc<config_reload::ReloadContext>>,
+    reload_context: Arc<config_reload::ReloadContext>,
     router: RaftRouter,
     security_config: Arc<SecurityConfig>,
     kvengine: kvengine::Engine,
@@ -391,6 +393,36 @@ pub struct StatusServer {
     concurrency_manager: ConcurrencyManager,
     pd_client: Arc<dyn PdClient>,
     region_info_accessor: RegionInfoAccessor,
+}
+
+/// The largest `PUT /config/reload` request body; a valid one is under 100
+/// bytes.
+const MAX_RELOAD_REQUEST_BYTES: usize = 4096;
+
+/// The `PUT /config/reload` request body.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReloadRequest {
+    /// SHA-256 of the exact config file bytes, in lowercase hexadecimal.
+    expected_sha256: String,
+}
+
+/// Reads a `ReloadRequest`, or returns `None` for a body that is too large,
+/// is not a JSON object, or has missing or unknown fields.
+async fn read_reload_request(mut body: Body) -> hyper::Result<Option<ReloadRequest>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk?;
+        if bytes.len() + chunk.len() > MAX_RELOAD_REQUEST_BYTES {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    // Serde also accepts a struct as a JSON array of its fields.
+    let is_object = bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+    Ok(is_object
+        .then(|| serde_json::from_slice(&bytes).ok())
+        .flatten())
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -412,6 +444,7 @@ impl StatusServer {
         status_thread_pool_size: usize,
         server_config: Arc<VersionTrack<ServerConfig>>,
         cfg_controller: ConfigController,
+        reload_context: Arc<config_reload::ReloadContext>,
         security_config: Arc<SecurityConfig>,
         router: RaftRouter,
         kvengine: kvengine::Engine,
@@ -437,7 +470,7 @@ impl StatusServer {
             addr: None,
             server_config,
             cfg_controller,
-            reload_context: None,
+            reload_context,
             router,
             security_config,
             kvengine,
@@ -446,17 +479,6 @@ impl StatusServer {
             pd_client,
             region_info_accessor,
         })
-    }
-
-    /// Retains startup inputs without enabling a reload route.
-    pub fn set_reload_context(&mut self, context: Arc<config_reload::ReloadContext>) {
-        self.reload_context = Some(context);
-    }
-
-    /// Startup resolution evidence, absent for standalone status-server
-    /// callers.
-    pub fn reload_context(&self) -> Option<&config_reload::ReloadContext> {
-        self.reload_context.as_deref()
     }
 
     fn load_raft_state(rf: &RfEngine, peer_id: u64, ver: u64) -> Option<RaftState> {
@@ -767,23 +789,79 @@ impl StatusServer {
                 ok(())
             })
             .await?;
-        Ok(match decode_json(&body) {
-            Ok(change) => match cfg_controller.update(change) {
-                Err(e) => make_response(
+        let change = match decode_json(&body) {
+            Ok(change) => change,
+            Err(e) => {
+                return Ok(make_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to update, error: {:?}", e),
-                ),
-                Ok(_) => {
-                    let mut resp = Response::default();
-                    *resp.status_mut() = StatusCode::OK;
-                    resp
-                }
-            },
+                    format!("failed to decode, error: {:?}", e),
+                ));
+            }
+        };
+        // `update` waits for any reload, which reads files and dispatches.
+        let updated = tokio::task::spawn_blocking(move || {
+            cfg_controller
+                .update(change)
+                .map_err(|e| format!("{:?}", e))
+        })
+        .await
+        .unwrap_or_else(|_| Err("update task did not complete".to_owned()));
+        Ok(match updated {
             Err(e) => make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to decode, error: {:?}", e),
+                format!("failed to update, error: {}", e),
             ),
+            Ok(_) => {
+                let mut resp = Response::default();
+                *resp.status_mut() = StatusCode::OK;
+                resp
+            }
         })
+    }
+
+    /// Handles `PUT /config/reload`. See `ReloadContext::reload` for the
+    /// semantics; the response body is the serialized `ReloadOutcome`. The
+    /// request must be a JSON object of at most `MAX_RELOAD_REQUEST_BYTES`; its
+    /// content type is not checked.
+    async fn reload_config(
+        ctx: StatusContext,
+        req: Request<Body>,
+    ) -> hyper::Result<Response<Body>> {
+        let outcome = match read_reload_request(req.into_body()).await? {
+            None => ReloadOutcome::InvalidRequest,
+            Some(request) => {
+                let reload_context = ctx.reload_context.clone();
+                let cfg_controller = ctx.cfg_controller.clone();
+                // Reading the file, validation, and dispatch block.
+                ctx.thread_pool
+                    .spawn_blocking(move || {
+                        reload_context.reload(&cfg_controller, &request.expected_sha256)
+                    })
+                    .await
+                    // A panic may have stopped it while applying; a cancelled
+                    // task never ran, but cannot be told apart here.
+                    .unwrap_or_else(|_| {
+                        error!("config reload task did not complete");
+                        ReloadOutcome::RuntimeStateUncertain
+                    })
+            }
+        };
+        let status = match outcome {
+            ReloadOutcome::Reloaded { .. } | ReloadOutcome::Unchanged { .. } => StatusCode::OK,
+            ReloadOutcome::InvalidRequest | ReloadOutcome::InvalidConfig => StatusCode::BAD_REQUEST,
+            ReloadOutcome::RestartRequired { .. } | ReloadOutcome::RuntimeStateUncertain => {
+                StatusCode::CONFLICT
+            }
+            ReloadOutcome::ConfigContentMismatch { .. } => StatusCode::PRECONDITION_FAILED,
+            ReloadOutcome::ConfigReadFailed | ReloadOutcome::ApplyFailed => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        Ok(Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&outcome).unwrap()))
+            .unwrap())
     }
 
     /// Collects a CPU profile, rejecting durations that overflow the deadline.
@@ -4456,6 +4534,7 @@ impl StatusServer {
         let ctx_inner = StatusContextInner {
             security_config: self.security_config.clone(),
             cfg_controller: self.cfg_controller.clone(),
+            reload_context: self.reload_context.clone(),
             kvengine: self.kvengine.clone(),
             rfengine: self.rfengine.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
@@ -4551,6 +4630,9 @@ impl StatusServer {
                             }
                             (Method::POST, "/config") => {
                                 Self::update_config(ctx.cfg_controller.clone(), req).await
+                            }
+                            (Method::PUT, "/config/reload") => {
+                                Self::reload_config(ctx.clone(), req).await
                             }
                             (Method::GET, "/debug/pprof/profile") => {
                                 Self::dump_cpu_prof_to_resp(req).await
@@ -4771,6 +4853,7 @@ impl StatusServer {
 struct StatusContextInner {
     security_config: Arc<SecurityConfig>,
     cfg_controller: ConfigController,
+    reload_context: Arc<config_reload::ReloadContext>,
     kvengine: kvengine::Engine,
     rfengine: RfEngine,
     concurrency_manager: ConcurrencyManager,
