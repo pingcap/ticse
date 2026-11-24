@@ -831,6 +831,7 @@ pub enum KmsVendor {
     Tencentcloud,
     Volcengine,
     Gcp,
+    Azure,
     Test,
 }
 
@@ -942,12 +943,14 @@ impl MasterKeyConfig {
                 }
                 // Decrypt-only vendors. The master key is minted out of band and
                 // only ever unwrapped here, so there is no generate path to
-                // implement. Cloud KMS additionally has no data-key API at all -
-                // no GenerateDataKey, no GenerateDataKeyWithoutPlaintext - so for
-                // Gcp this is not a gap but the shape of the service.
+                // implement. Cloud KMS and Key Vault additionally have no
+                // data-key API at all - no GenerateDataKey, no
+                // GenerateDataKeyWithoutPlaintext - so for Gcp and Azure this is
+                // not a gap but the shape of the service.
                 Some(KmsVendor::Tencentcloud)
                 | Some(KmsVendor::Volcengine)
-                | Some(KmsVendor::Gcp) => {
+                | Some(KmsVendor::Gcp)
+                | Some(KmsVendor::Azure) => {
                     Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
                 }
                 #[cfg(any(test, feature = "testexport"))]
@@ -1090,6 +1093,20 @@ impl MasterKeyConfig {
                     Ok(MasterKey::new_with_kms_vendor(
                         &master_key_plain_text,
                         KmsVendor::Gcp,
+                    ))
+                }
+                Some(KmsVendor::Azure) => {
+                    // key_id is the versioned Key Vault key identifier and
+                    // carries the vault host, so region is unused here; endpoint
+                    // stays configurable to point at a different vault without
+                    // rewriting the key path.
+                    let master_key_plain_text =
+                        azure::decrypt_master_key(&self.cipher_text, &self.key_id, &self.endpoint)
+                            .await
+                            .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                    Ok(MasterKey::new_with_kms_vendor(
+                        &master_key_plain_text,
+                        KmsVendor::Azure,
                     ))
                 }
                 Some(KmsVendor::Test) => {
@@ -2646,6 +2663,9 @@ mod tests {
             ("gcp", KmsVendor::Gcp),
             ("Gcp", KmsVendor::Gcp),
             ("GCP", KmsVendor::Gcp),
+            ("azure", KmsVendor::Azure),
+            ("Azure", KmsVendor::Azure),
+            ("AZURE", KmsVendor::Azure),
             ("test", KmsVendor::Test),
         ];
 
