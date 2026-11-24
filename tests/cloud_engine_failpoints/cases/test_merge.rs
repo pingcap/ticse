@@ -10,19 +10,61 @@ use std::{
     time::Duration,
 };
 
-use kvproto::raft_serverpb::PeerState;
+use kvproto::raft_serverpb::{PeerState, RaftMessage};
 use pd_client::PdClient;
+use raft::eraftpb::MessageType;
 use rfstore::store::Callback;
 use test_cloud_server::{client::ClusterClient, ServerCluster};
 use test_raftstore::{configure_for_merge, new_peer, peer_on_store, sleep_ms};
 use test_rfstore::{
     load_region_local_state, must_get_equal, must_get_none, new_node_cluster, new_put_cmd,
-    new_write_request, IsolationFilterFactory,
+    new_write_request, Filter, IsolationFilterFactory,
 };
 use tikv_util::{config::ReadableSize, info, store::find_peer, time::Instant};
 use txn_types::Key;
 
 use crate::cases::{alloc_node_id_vec, i_to_key, i_to_val};
+
+#[test]
+fn test_merge_flush_commit_without_heartbeat() {
+    // Preserve heartbeat liveness but prevent the target leader's local source
+    // peer from learning the commit index through a periodic heartbeat.
+    struct HideHeartbeatCommit(u64);
+    impl Filter for HideHeartbeatCommit {
+        fn before(&self, msgs: &mut Vec<RaftMessage>) -> rfstore::Result<()> {
+            for msg in msgs {
+                if msg.region_id == self.0
+                    && msg.get_message().msg_type == MessageType::MsgHeartbeat
+                {
+                    msg.mut_message().commit = 0;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut cluster = new_node_cluster(0, 3);
+    configure_for_merge(&mut cluster.cfg);
+    cluster.pd_client.disable_default_operator();
+    cluster.run();
+    cluster.must_put(b"k1", b"before");
+    let region = cluster.get_region(b"k1");
+    cluster.must_split(&region, Key::from_raw(b"k2").as_encoded());
+    let source = cluster.get_region(b"k1");
+    let target = cluster.get_region(b"k3");
+    cluster.must_transfer_leader(source.id, find_peer(&source, 1).unwrap().clone());
+    cluster.must_transfer_leader(target.id, find_peer(&target, 2).unwrap().clone());
+    cluster.must_put(b"k1", b"merged");
+
+    cluster.add_recv_filter_on_node(2, Box::new(HideHeartbeatCommit(source.id)));
+    cluster.must_try_merge(source.id, target.id);
+    cluster
+        .pd_client
+        .check_merged_timeout(source.id, Duration::from_secs(5));
+    for store_id in 1..=3 {
+        must_get_equal(&cluster.get_engine(store_id), target.id, b"k1", b"merged");
+    }
+}
 
 // Test for the scenario that prepare merge & rollback merge have write conflict
 // on pending merge state.
