@@ -7,7 +7,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
 
-use super::SsTable;
+use super::{SsTable, cache_item::DataBlockHandle};
 use crate::table::{
     InnerKey, Iterator, LocalAddr, search,
     sstable::{BLOCK_FORMAT_V1, Index},
@@ -275,7 +275,7 @@ impl TableIterator {
         // request so it retries on another replica.
         let block = self
             .t
-            .load_block(
+            .load_current_data_block(
                 &self.idx,
                 self.b_pos as usize,
                 &mut self.block_buf,
@@ -283,6 +283,7 @@ impl TableIterator {
                 self.fill_cache,
             )
             .await
+            .and_then(DataBlockHandle::into_block_v1)
             .unwrap_or_else(|err| {
                 panic!(
                     "failed to load block: {:?}, file: {}, block: {:?}",
@@ -310,7 +311,7 @@ impl TableIterator {
         let old_block = self.get_old_idx();
         let block = match self
             .t
-            .load_old_block(
+            .load_old_data_block(
                 &old_block,
                 self.old_b_pos as usize,
                 &mut self.block_buf,
@@ -318,6 +319,7 @@ impl TableIterator {
                 self.fill_cache,
             )
             .await
+            .and_then(DataBlockHandle::into_block_v1)
         {
             Ok(b) => b,
             Err(e) => {

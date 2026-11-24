@@ -1906,6 +1906,13 @@ Temporary writers and independent IA eviction need separate protection. See
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
+- SST readers receive an owning `DataBlockHandle`; eviction cannot invalidate
+  an active reader. [CacheItem](src/table/sstable/cache_item.rs) owns the cached
+  representation and its payload accounting. BlockV1 retains `Bytes` without
+  another allocation or reference-counting layer. Shared file slices are
+  detached on cache insertion so a block cannot pin an entire SST; cache-bypass
+  reads retain the original backing. Current and old-version blocks use the
+  same loading path with their respective section boundaries.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
