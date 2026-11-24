@@ -178,6 +178,10 @@ pub struct Config {
     /// value.
     pub remote_coprocessor_num_ranges: usize,
 
+    /// Enable range-count-based offload. Otherwise, multi-range requests stay
+    /// local.
+    pub remote_coprocessor_num_ranges_enable: bool,
+
     /// The minimum duration for a coprocessor request to be run on remote.
     /// Currently, it is used by DAG that matches lazy remote pattern and
     /// dynamically determines whether to run on remote or local.
@@ -192,31 +196,21 @@ pub struct Config {
     /// signal is low, even if they match the existing remote offload rules.
     /// The current implementation depends on CPU signals collected through
     /// resource_control.
-    ///
-    /// TODO: Support online config for these load-aware knobs after #4964 is
-    /// merged. That follow-up needs to wire the remote-decision path to read
-    /// them dynamically from live kvengine config and preserve the coupled
-    /// threshold validations during updates.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware: bool,
 
     /// TiKV prefers local execution when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is below this threshold.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_idle_threshold: f64,
 
     /// TiKV allows remote offload when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is above this threshold.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_busy_threshold: f64,
 
-    /// Requests whose estimated blocks size exceeds this threshold still
-    /// offload even when the local CPU is currently idle.
+    /// Deprecated and ignored: an idle CPU keeps every request local.
     #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_blocks_size: usize,
 
-    /// Requests whose range count exceeds this higher threshold still offload
-    /// even when the local CPU is currently idle.
+    /// Deprecated and ignored: an idle CPU keeps every request local.
     #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_num_ranges: usize,
 
@@ -235,6 +229,10 @@ pub struct Config {
     /// Enable building columnar table. Default is false.
     #[online_config(skip)]
     pub build_columnar: bool,
+    /// Export per-keyspace row-to-columnar sync byte counters. Enable only
+    /// when the number of keyspaces is small enough. Requires restart.
+    #[online_config(skip)]
+    pub enable_columnar_sync_keyspace_metrics: bool,
     /// Enable building fts index. Default is false.
     #[online_config(skip)]
     pub build_fts_index: bool,
@@ -359,11 +357,12 @@ impl Default for Config {
             remote_worker_addr: "".to_string(),
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
-            remote_coprocessor_num_ranges: 2048,
-            remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
+            remote_coprocessor_num_ranges: 8192,
+            remote_coprocessor_num_ranges_enable: true,
+            remote_coprocessor_min_process_duration: ReadableDuration::millis(200),
             remote_coprocessor_topn_max_pushdown_rows:
                 DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS,
-            remote_coprocessor_load_aware: false,
+            remote_coprocessor_load_aware: true,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
@@ -392,6 +391,7 @@ impl Default for Config {
             fts_build_options: Default::default(),
             ignore_columnar_table_load: false,
             build_columnar: false,
+            enable_columnar_sync_keyspace_metrics: false,
             build_fts_index: false,
             read_columnar: false,
             gc_lock_extra_cf: true,
@@ -460,23 +460,6 @@ impl Config {
             return Err(
                 "remote-coprocessor-load-aware-idle-threshold must be smaller than \
                  remote-coprocessor-load-aware-busy-threshold"
-                    .into(),
-            );
-        }
-        if self.remote_coprocessor_load_aware_force_blocks_size
-            < self.remote_coprocessor_min_blocks_size
-        {
-            return Err(
-                "remote-coprocessor-load-aware-force-blocks-size must be greater than or equal to \
-                 remote-coprocessor-min-blocks-size"
-                    .into(),
-            );
-        }
-        if self.remote_coprocessor_load_aware_force_num_ranges < self.remote_coprocessor_num_ranges
-        {
-            return Err(
-                "remote-coprocessor-load-aware-force-num-ranges must be greater than or equal to \
-                 remote-coprocessor-num-ranges"
                     .into(),
             );
         }
@@ -589,22 +572,6 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_remote_coprocessor_force_offload_threshold() {
-        let mut config = Config::default();
-        config.remote_coprocessor_load_aware_force_blocks_size =
-            config.remote_coprocessor_min_blocks_size - 1;
-        assert!(config.validate().is_err());
-
-        config.remote_coprocessor_load_aware_force_blocks_size =
-            config.remote_coprocessor_min_blocks_size;
-        config.validate().unwrap();
-
-        config.remote_coprocessor_load_aware_force_num_ranges =
-            config.remote_coprocessor_num_ranges - 1;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
     fn test_crossbeam_memtable_is_enabled_and_startup_only() {
         let cfg = Config::default();
         assert!(cfg.enable_crossbeam_memtable);
@@ -624,10 +591,14 @@ mod tests {
         new_cfg.remote_coprocessor_addr = "x".to_string();
         new_cfg.remote_coprocessor_min_blocks_size = cfg.remote_coprocessor_min_blocks_size + 1;
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
+        new_cfg.remote_coprocessor_num_ranges_enable = !cfg.remote_coprocessor_num_ranges_enable;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.remote_coprocessor_topn_max_pushdown_rows =
             cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
+        new_cfg.remote_coprocessor_load_aware = !cfg.remote_coprocessor_load_aware;
+        new_cfg.remote_coprocessor_load_aware_idle_threshold = 0.2;
+        new_cfg.remote_coprocessor_load_aware_busy_threshold = 0.6;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
@@ -638,8 +609,12 @@ mod tests {
             "remote_coprocessor_addr",
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
+            "remote_coprocessor_num_ranges_enable",
             "remote_coprocessor_min_process_duration",
             "remote_coprocessor_topn_max_pushdown_rows",
+            "remote_coprocessor_load_aware",
+            "remote_coprocessor_load_aware_idle_threshold",
+            "remote_coprocessor_load_aware_busy_threshold",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",

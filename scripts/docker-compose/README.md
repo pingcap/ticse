@@ -12,7 +12,7 @@ cd scripts/docker-compose
 docker compose up -d
 ```
 
-Keep `COMPOSE_PROJECT_NAME` set for all commands below. It groups containers, networks, and volumes by Unix user and branch, so commits on that branch reuse the cluster. No ports are published to the host.
+Keep `COMPOSE_PROJECT_NAME` set for all commands below. It groups containers, networks, and volumes by Unix user and branch, so commits on that branch reuse the cluster. Prometheus and Grafana publish their ports on the host loopback interface.
 
 ## Resource Limits
 
@@ -89,10 +89,52 @@ INSERT INTO t VALUES (1, 'ok') ON DUPLICATE KEY UPDATE v = VALUES(v);
 SELECT * FROM t;
 ```
 
+## Monitoring
+
+Prometheus and Grafana start with the rest of the compose stack:
+
+```text
+Prometheus: http://127.0.0.1:9090
+Grafana:    http://127.0.0.1:3000
+```
+
+To run a second stack on the same host, use a distinct `COMPOSE_PROJECT_NAME`
+and set free host ports for both monitoring services:
+
+```bash
+export PROMETHEUS_PORT=9091 GRAFANA_PORT=3001
+docker compose up -d
+```
+
+Grafana allows anonymous read access. To make local dashboard changes, sign in
+with username `admin` and password `admin`. The provisioned `TiDB Compose`
+folder contains:
+
+- TiKV Details
+- PD
+- TiDB
+
+No manual datasource or dashboard import is required. Prometheus scrapes PD,
+all TiKV stores, both TiKV workers, and both TiDB frontends. It attaches the
+`k8s_cluster=local` and `tidb_cluster=compose` labels required by the dashboards.
+The TiKV scrape job disables HTTP compression because compressing the large
+metrics response is disproportionately expensive in local debug builds.
+
+TiKV Details is loaded from this checkout's
+`metrics/grafana/tikv_details.json`. Grafana 9.2.20 downloads `pd.json` and
+`tidb.json` from GitHub at startup using PingCAP monitoring commit
+[`0cc7e54e91a7c0493ada30c595f1bf9e67ce59a1`](https://github.com/pingcap/monitoring/tree/0cc7e54e91a7c0493ada30c595f1bf9e67ce59a1/monitor-snapshot/master/operator/dashboards).
+Grafana needs access to `raw.githubusercontent.com` at startup. It rewrites
+the datasource placeholder and `Test-Cluster` title prefix in the provisioned
+copies.
+
 ## Validation
 
 ```bash
 docker compose ps
+curl --noproxy '*' -fsS "http://127.0.0.1:${PROMETHEUS_PORT:-9090}/-/healthy"
+curl --noproxy '*' -fsS "http://127.0.0.1:${PROMETHEUS_PORT:-9090}/api/v1/targets"
+curl --noproxy '*' -fsS "http://127.0.0.1:${GRAFANA_PORT:-3000}/api/health"
 docker compose logs -f pd
 docker compose logs -f tikv-1
 docker compose logs -f tikv-worker

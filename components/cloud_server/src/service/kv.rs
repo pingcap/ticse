@@ -1306,77 +1306,6 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         );
     }
 
-    fn coprocessor_stream(
-        &mut self,
-        ctx: RpcContext<'_>,
-        req: Request,
-        mut sink: ServerStreamingSink<Response>,
-    ) {
-        let begin_instant = Instant::now_coarse();
-
-        let caller = CallerInfo::from(&ctx);
-        if let Some(error) = check_txn_protocol_admission(
-            req.get_context(),
-            caller,
-            TxnRpcCommand::coprocessor,
-            &self.txn_protocol_admission,
-        ) {
-            let mut response = Response::default();
-            response.set_region_error(error);
-            let future = async move {
-                match sink
-                    .send((response, WriteFlags::default().buffer_hint(true)))
-                    .await
-                {
-                    Ok(()) => {
-                        GRPC_MSG_HISTOGRAM_STATIC
-                            .coprocessor_stream
-                            .observe(begin_instant.saturating_elapsed().as_secs_f64());
-                        let _ = sink.close().await;
-                    }
-                    Err(e) => {
-                        debug!("kv rpc failed";
-                            "request" => "coprocessor_stream",
-                            "err" => ?e
-                        );
-                        GRPC_MSG_FAIL_COUNTER.coprocessor_stream.inc();
-                    }
-                }
-            };
-            ctx.spawn(future);
-            return;
-        }
-
-        let mut stream = self
-            .copr
-            .parse_and_handle_stream_request(req, Some(ctx.peer()))
-            .map(|resp| {
-                GrpcResult::<(Response, WriteFlags)>::Ok((
-                    resp,
-                    WriteFlags::default().buffer_hint(true),
-                ))
-            });
-        let future = async move {
-            match sink.send_all(&mut stream).await.map_err(Error::from) {
-                Ok(_) => {
-                    GRPC_MSG_HISTOGRAM_STATIC
-                        .coprocessor_stream
-                        .observe(begin_instant.saturating_elapsed().as_secs_f64());
-                    let _ = sink.close().await;
-                }
-                Err(e) => {
-                    debug!("kv rpc failed";
-                        "request" => "coprocessor_stream",
-                        "err" => ?e
-                    );
-                    GRPC_MSG_FAIL_COUNTER.coprocessor_stream.inc();
-                }
-            }
-        };
-
-        ctx.spawn(future);
-    }
-
     fn raft(
         &mut self,
         ctx: RpcContext<'_>,
@@ -1395,6 +1324,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                         my_store_id: store_id,
                     }))
                 } else {
+                    if msg.get_message().get_msg_type()
+                        == raft::eraftpb::MessageType::MsgAppendResponse
+                        && msg.get_message().get_reject()
+                    {
+                        RAFT_APPEND_REJECTS.inc();
+                    }
                     ch.send_raft_msg(msg);
                     future::ready(Ok(()))
                 }
@@ -1444,6 +1379,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                                 to_store_id,
                                 my_store_id: store_id,
                             }));
+                        }
+                        if msg.get_message().get_msg_type()
+                            == raft::eraftpb::MessageType::MsgAppendResponse
+                            && msg.get_message().get_reject()
+                        {
+                            RAFT_APPEND_REJECTS.inc();
                         }
                         ch.send_raft_msg(msg);
                     }

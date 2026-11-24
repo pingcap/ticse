@@ -564,6 +564,10 @@
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true
 
+## Export row-to-columnar sync bytes with a keyspace_id label. Enable only
+## when the number of keyspaces is small enough. Requires restart.
+# enable-columnar-sync-keyspace-metrics = false
+
 ## Restart-only, observation only: does not change compaction placement.
 ## See doc/features/local-compaction-admission.md before enabling.
 # [kvengine.local-compaction-admission]

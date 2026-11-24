@@ -59,6 +59,7 @@ use crate::{
         STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
         STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
         STORE_SEND_AUX_TASK_DURATION_HISTOGRAM, STORE_STORE_MSG_DURATION_HISTOGRAM,
+        STORE_SYNC_AUX_WORKER_DURATION_HISTOGRAM,
     },
 };
 
@@ -165,6 +166,7 @@ impl PeerInbox {
             return;
         }
         let msg_len = self.msgs.len();
+        ctx.raft_metrics.peer_msg_len.observe(msg_len as f64);
         let region_id = peer_fsm.region_id();
         let start = Instant::now_coarse();
         tikv_util::set_current_region_thread_local(region_id);
@@ -525,12 +527,17 @@ impl RaftWorker {
     }
 
     fn sync_aux_worker(&mut self) {
+        let mut start = None;
         for i in 0..self.sent_aux_task.len() {
             if self.sent_aux_task[i] {
+                start.get_or_insert_with(Instant::now_coarse);
                 let updates = self.aux_res_receivers[i].recv().unwrap();
                 self.ctx.peer_tick_schedule_updates.extend(updates);
                 self.sent_aux_task[i] = false;
             }
+        }
+        if let Some(start) = start {
+            STORE_SYNC_AUX_WORKER_DURATION_HISTOGRAM.observe(start.saturating_elapsed_secs());
         }
     }
 
@@ -4281,8 +4288,16 @@ impl std::future::Future for ApplyFuture {
                     timer.saturating_duration_since(batch.send_time),
                 ));
                 tikv_util::set_current_region(applier.region_id());
+                let mut trim_for_cold = false;
                 for msg in batch.msgs.drain(..) {
+                    trim_for_cold |= matches!(msg, ApplyMsg::TrimForCold);
                     applier.handle_msg(apply_ctx, msg);
+                }
+                if trim_for_cold {
+                    let mut pending_state = this.apply_task_state.lock().unwrap();
+                    if pending_state.pending_msgs.is_empty() {
+                        pending_state.pending_msgs.shrink_to_fit();
+                    }
                 }
 
                 applier.update_memory_trace(&mut Default::default());

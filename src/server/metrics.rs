@@ -14,9 +14,7 @@ use prometheus_static_metric::*;
 use tikv_util::time::Instant;
 
 use crate::storage::ErrorHeaderKind;
-pub use crate::storage::kv::metrics::{
-    GcKeysCF, GcKeysCounterVec, GcKeysCounterVecInner, GcKeysDetail,
-};
+pub use crate::storage::kv::metrics::{GcKeysCF, GcKeysDetail};
 
 make_auto_flush_static_metric! {
     pub label_enum GrpcTypeKind {
@@ -59,7 +57,6 @@ make_auto_flush_static_metric! {
         remove_lock_observer,
         coprocessor,
         delegate_coprocessor,
-        coprocessor_stream,
         raw_coprocessor,
         mvcc_get_by_key,
         mvcc_get_by_start_ts,
@@ -68,20 +65,6 @@ make_auto_flush_static_metric! {
         check_leader,
         batch_commands,
         get_health_feedback,
-    }
-
-    pub label_enum GcCommandKind {
-        gc,
-        gc_keys,
-        raw_gc_keys,
-        unsafe_destroy_range,
-        validate_config,
-        orphan_versions,
-    }
-
-    pub label_enum SnapTask {
-        send,
-        recv,
     }
 
     pub label_enum ResolveStore {
@@ -146,26 +129,6 @@ make_auto_flush_static_metric! {
         legacy_or_missing,
         valid,
         out_of_range,
-    }
-
-    pub struct GcCommandCounterVec: LocalIntCounter {
-        "type" => GcCommandKind,
-    }
-
-    pub struct SnapTaskCounterVec: LocalIntCounter {
-        "type" => SnapTask,
-    }
-
-    pub struct SnapLimitTransportBytesVec:LocalIntCounter{
-        "type" => SnapTask,
-    }
-
-    pub struct GcTaskCounterVec: LocalIntCounter {
-        "task" => GcCommandKind,
-    }
-
-    pub struct GcTaskFailCounterVec: LocalIntCounter {
-        "task" => GcCommandKind,
     }
 
     pub struct ResolveStoreCounterVec: LocalIntCounter {
@@ -256,30 +219,6 @@ pub fn grpc_msg_duration_buckets() -> Vec<f64> {
 }
 
 lazy_static! {
-    pub static ref GC_COMMAND_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "gc_command_total",
-        "Total number of GC commands received.",
-        &["type"]
-    )
-    .unwrap();
-    pub static ref SNAP_TASK_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "tikv_server_snapshot_task_total",
-        "Total number of snapshot task",
-        &["type"]
-    )
-    .unwrap();
-    pub static ref GC_GCTASK_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_gcworker_gc_tasks_vec",
-        "Counter of gc tasks processed by gc_worker",
-        &["task"]
-    )
-    .unwrap();
-    pub static ref GC_GCTASK_FAIL_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_gcworker_gc_task_fail_vec",
-        "Counter of gc tasks that is failed",
-        &["task"]
-    )
-    .unwrap();
     pub static ref RESOLVE_STORE_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_server_resolve_store_total",
         "Total number of resolving store",
@@ -305,16 +244,6 @@ lazy_static! {
             &["type", "pool"]
         )
         .unwrap();
-    pub static ref GC_KEYS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_gcworker_gc_keys",
-        "Counter of keys affected during gc",
-        &["key_mode", "cf", "tag"]
-    )
-    .unwrap();
-    pub static ref GC_KEY_FAILURES: IntCounter = register_int_counter!(
-        "tikv_gcworker_gc_key_failures",
-        "Counter of gc key failures"
-    ).unwrap();
     pub static ref GRPC_MSG_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_grpc_msg_duration_seconds",
         "Bucketed histogram of grpc server messages",
@@ -407,22 +336,12 @@ lazy_static! {
         auto_flush_from!(GRPC_MSG_HISTOGRAM_VEC, GrpcMsgHistogramVec);
     pub static ref GRPC_MSG_HISTOGRAM_GLOBAL: GrpcMsgHistogramGlobal =
         GrpcMsgHistogramGlobal::from(&GRPC_MSG_HISTOGRAM_VEC);
-    pub static ref GC_COMMAND_COUNTER_VEC_STATIC: GcCommandCounterVec =
-        auto_flush_from!(GC_COMMAND_COUNTER_VEC, GcCommandCounterVec);
-    pub static ref SNAP_TASK_COUNTER_STATIC: SnapTaskCounterVec =
-        auto_flush_from!(SNAP_TASK_COUNTER, SnapTaskCounterVec);
-    pub static ref GC_GCTASK_COUNTER_STATIC: GcTaskCounterVec =
-        auto_flush_from!(GC_GCTASK_COUNTER_VEC, GcTaskCounterVec);
-    pub static ref GC_GCTASK_FAIL_COUNTER_STATIC: GcTaskFailCounterVec =
-        auto_flush_from!(GC_GCTASK_FAIL_COUNTER_VEC, GcTaskFailCounterVec);
     pub static ref RESOLVE_STORE_COUNTER_STATIC: ResolveStoreCounterVec =
         auto_flush_from!(RESOLVE_STORE_COUNTER, ResolveStoreCounterVec);
     pub static ref GRPC_MSG_FAIL_COUNTER: GrpcMsgFailCounterVec =
         auto_flush_from!(GRPC_MSG_FAIL_COUNTER_VEC, GrpcMsgFailCounterVec);
     pub static ref GRPC_PROXY_MSG_COUNTER: GrpcProxyMsgCounterVec =
         auto_flush_from!(GRPC_PROXY_MSG_COUNTER_VEC, GrpcProxyMsgCounterVec);
-    pub static ref GC_KEYS_COUNTER_STATIC: GcKeysCounterVec =
-        auto_flush_from!(GC_KEYS_COUNTER_VEC, GcKeysCounterVec);
     pub static ref REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC_STATIC: ReplicaReadLockCheckHistogramVec = auto_flush_from!(
         REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC,
         ReplicaReadLockCheckHistogramVec
@@ -431,19 +350,9 @@ lazy_static! {
         TXN_PROTOCOL_CALLER_AUDIT_COUNTER_VEC,
         TxnRpcCallerAuditCounterVec
     );
-    pub static ref SNAP_LIMIT_TRANSPORT_BYTES_COUNTER_STATIC: SnapLimitTransportBytesVec = auto_flush_from!(
-        SNAP_LIMIT_TRANSPORT_BYTES_COUNTER,
-        SnapLimitTransportBytesVec
-    );
 }
 
 lazy_static! {
-    pub static ref SEND_SNAP_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_server_send_snapshot_duration_seconds",
-        "Bucketed histogram of server send snapshots duration",
-        exponential_buckets(0.05, 2.0, 20).unwrap()
-    )
-    .unwrap();
     pub static ref GRPC_REQ_BATCH_COMMANDS_SIZE: Histogram = register_histogram!(
         "tikv_server_grpc_req_batch_size",
         "grpc batch size of gRPC requests",
@@ -454,57 +363,6 @@ lazy_static! {
         "tikv_server_grpc_resp_batch_size",
         "grpc batch size of gRPC responses",
         exponential_buckets(1f64, 2f64, 10).unwrap()
-    )
-    .unwrap();
-    pub static ref GC_EMPTY_RANGE_COUNTER: IntCounter = register_int_counter!(
-        "tikv_storage_gc_empty_range_total",
-        "Total number of empty range found by gc"
-    )
-    .unwrap();
-    pub static ref GC_SKIPPED_COUNTER: IntCounter = register_int_counter!(
-        "tikv_storage_gc_skipped_counter",
-        "Total number of gc command skipped owing to optimization"
-    )
-    .unwrap();
-    pub static ref GC_TASK_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
-        "tikv_gcworker_gc_task_duration_vec",
-        "Duration of gc tasks execution",
-        &["task"],
-        exponential_buckets(0.00001, 2.0, 26).unwrap()
-    )
-    .unwrap();
-    pub static ref AUTO_GC_STATUS_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_gcworker_autogc_status",
-        "State of the auto gc manager",
-        &["state"]
-    )
-    .unwrap();
-    pub static ref AUTO_GC_PROCESSED_REGIONS_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_gcworker_autogc_processed_regions",
-        "Processed regions by auto gc",
-        &["type"]
-    )
-    .unwrap();
-    pub static ref TTL_CHECKER_PROCESSED_REGIONS_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_ttl_checker_processed_regions",
-        "Processed regions by ttl checker"
-    )
-    .unwrap();
-    pub static ref TTL_CHECKER_ACTIONS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_ttl_checker_actions",
-        "Actions of ttl checker",
-        &["type"]
-    )
-    .unwrap();
-    pub static ref TTL_CHECKER_COMPACT_DURATION_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_ttl_checker_compact_duration",
-        "Duration of ttl checker compact files execution",
-        exponential_buckets(0.00001, 2.0, 26).unwrap()
-    )
-    .unwrap();
-    pub static ref TTL_CHECKER_POLL_INTERVAL_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_ttl_checker_poll_interval",
-        "Interval of ttl checker poll"
     )
     .unwrap();
     pub static ref RAFT_MESSAGE_RECV_COUNTER: IntCounter = register_int_counter!(
@@ -573,13 +431,7 @@ lazy_static! {
     .unwrap();
     pub static ref RAFT_APPEND_REJECTS: IntCounter = register_int_counter!(
         "tikv_server_raft_append_rejects",
-        "Count for rejected Raft append messages"
-    )
-    .unwrap();
-    pub static ref SNAP_LIMIT_TRANSPORT_BYTES_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "tikv_snapshot_limit_transport_bytes",
-        "Total snapshot limit transport used",
-        &["type"],
+        "Received Raft append responses rejecting log replication"
     )
     .unwrap();
     pub static ref MEMORY_LIMIT_GAUGE: Gauge = register_gauge!(

@@ -1460,6 +1460,17 @@ Invariants:
   single-document preparer. The prepared document supplies both evaluator input
   and per-field token/term statistics, so the read path must not tokenize the
   source text independently.
+- Conditional fallback can reuse bounded, process-local prepared documents
+  through the optional cache in SnapCtx. Lookup occurs after MVCC and only for
+  NULL-score rows. Keys include keyspace/shard incarnation, table/index,
+  schema/restore generation, full physical analyzer/decode layout, required
+  fields, and exact handle/row version; snapshot write sequence and query text
+  are deliberately excluded. Query evaluators and BM25 state remain reader-local.
+  Entries own native Tantivy prepared documents and charge Tantivy's heap-usage
+  estimate without copying terms or positions. Charges survive eviction until the
+  last reader releases the entry; pressure bypasses retention without preparing
+  twice. Whole-table fallback does not populate this cache. See
+  [prepared cache](src/table/fts/prepared_doc_cache.rs).
 - When indexed shard statistics have been prepared, fallback rows use those
   aggregate BM25 statistics and remain score-compatible with indexed hits.
   Otherwise, the single-document evaluator uses valid empty BM25 statistics;
@@ -1797,6 +1808,9 @@ Why:
 
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
+- A storage name is not an account identity: Azure containers can share names
+  across accounts. Copy-source routes must prove equivalence to ordinary reads
+  before consumers reuse source files without copying.
 - S3-backed DFS supports storage class operations.
 - Each S3 runtime sizes its worker pool at construction as
   `max(2, floor(available CPU cores / 5))`, using `SysQuota` so CPU affinity,

@@ -130,6 +130,26 @@ pub use crate::{imp::*, trace::*};
 #[global_allocator]
 static ALLOC: imp::Allocator = imp::allocator();
 
+/// Returns the usable bytes of this Vec's live backing allocation when jemalloc
+/// is active.
+#[cfg(feature = "testexport")]
+pub fn vec_allocated_bytes<T>(buf: &Vec<T>) -> Option<usize> {
+    #[cfg(all(unix, not(fuzzing), feature = "jemalloc"))]
+    {
+        if buf.capacity() == 0 || std::mem::size_of::<T>() == 0 {
+            return Some(0);
+        }
+        // SAFETY: ALLOC is Jemalloc in this build. The borrowed global-allocator Vec
+        // owns a live, nonzero allocation, and as_ptr() points to its base.
+        Some(unsafe { tikv_jemallocator::usable_size(buf.as_ptr()) })
+    }
+    #[cfg(not(all(unix, not(fuzzing), feature = "jemalloc")))]
+    {
+        let _ = buf;
+        None
+    }
+}
+
 #[cfg(test)]
 mod runner {
     extern crate test;
