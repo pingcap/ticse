@@ -581,7 +581,7 @@ pre-test:
 # Keep tidb_query_datatype and tidb_query_expr unit tests excluded until their
 # JSON numeric parsing and formatting compatibility failures are resolved.
 UNIT_TEST_PACKAGES := \
-	tikv tikv_util file_system kvengine rfstore rfengine \
+	tikv tikv_util file_system kvengine rfstore rfengine raftstore \
 	cse-ctl tikv-worker cloud_worker \
 	test_cloud_server test_pd_client \
 	native_br load_data cloud_encryption \
@@ -594,9 +594,9 @@ UNIT_TEST_PACKAGES := \
 	tidb_query_aggr tidb_query_common tidb_query_codegen \
 	codec keys clara_fts schema legacy_sst \
 	builtin_dfs cloud encryption engine_traits error_code \
-	external_storage external_storage_export file_system health_controller \
+	external_storage external_storage_export health_controller \
 	log_wrappers memory_profile online_config sst_importer tikv_alloc tikv_kv tracker \
-	aliyun azure tencentcloud volcengine \
+	aliyun aws azure tencentcloud volcengine \
 	backup resource_metering
 UNIT_TEST_PACKAGES_STR := $(foreach p,$(UNIT_TEST_PACKAGES),-p $(p))
 
