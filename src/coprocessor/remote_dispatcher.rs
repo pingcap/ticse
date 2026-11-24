@@ -1116,6 +1116,23 @@ fn set_remote_cache_metadata(
     }
 }
 
+/// Moves the pool task that a worker older than this TiKV reports in the
+/// top-level `read_pool_task_details` to `worker_pool_task_details`.
+///
+/// The top-level field describes this TiKV's own read-pool task, and the
+/// endpoint overwrites it only when this TiKV has a sample of its own. Without
+/// the move, a slow log would attribute the worker's sample to this TiKV.
+fn move_legacy_worker_pool_details(details: &mut ExecDetailsV2) {
+    if !details.has_read_pool_task_details() {
+        return;
+    }
+    let worker_pool = details.take_read_pool_task_details();
+    let remote_details = details.mut_remote_coprocessor_details();
+    if !remote_details.has_worker_pool_task_details() {
+        remote_details.set_worker_pool_task_details(worker_pool);
+    }
+}
+
 /// A codec output and the wall time spent producing it.
 struct Timed<T> {
     value: T,
@@ -1374,7 +1391,9 @@ impl RequestHandler for RemoteDagDispatcher {
                     met_uncacheable_lock || met_newer_ts,
                 );
                 // The worker fills its own `worker_*` fields; add the dispatch side.
-                let remote_details = resp.mut_exec_details_v2().mut_remote_coprocessor_details();
+                let exec_details = resp.mut_exec_details_v2();
+                move_legacy_worker_pool_details(exec_details);
+                let remote_details = exec_details.mut_remote_coprocessor_details();
                 remote_details.set_request_bytes(request_bytes);
                 remote_details.set_response_bytes(response_bytes);
                 remote_details.set_prepare_wall_nanos(duration_to_ns(prepare_duration));
@@ -3337,6 +3356,34 @@ mod tests {
 
         set_remote_cache_metadata(&mut resp, false, 233, false);
         assert_eq!(resp.get_cache_last_version(), 144);
+    }
+
+    #[test]
+    fn test_legacy_worker_pool_details_move_to_worker_field() {
+        let mut pool = kvproto::kvrpcpb::PoolTaskDetails::default();
+        pool.set_poll_count(3);
+
+        // An older worker reports its pool task in the top-level field.
+        let mut details = ExecDetailsV2::default();
+        details.set_read_pool_task_details(pool.clone());
+        move_legacy_worker_pool_details(&mut details);
+        assert!(!details.has_read_pool_task_details());
+        assert_eq!(
+            details
+                .get_remote_coprocessor_details()
+                .get_worker_pool_task_details(),
+            &pool
+        );
+
+        // A current worker reports it in its own field and leaves the
+        // top-level field empty.
+        let mut details = ExecDetailsV2::default();
+        details
+            .mut_remote_coprocessor_details()
+            .set_worker_pool_task_details(pool.clone());
+        let expected = details.clone();
+        move_legacy_worker_pool_details(&mut details);
+        assert_eq!(details, expected);
     }
 
     #[test]

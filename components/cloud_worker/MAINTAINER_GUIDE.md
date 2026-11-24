@@ -502,7 +502,9 @@ The response reports the worker's pool task and stage durations in
 dispatch measurements (sizes, prepare and dispatch time, attempts) there. The
 node also reports how long it encoded the request, and splits its response
 decoding into wait and run time, because the decoding may be offloaded to an
-RPC worker and run outside its read-pool task.
+RPC worker and run outside its read-pool task. A pool task that an older worker
+still reports in the top-level field is moved to `worker_pool_task_details`, so
+the top-level field never describes the worker during a rolling upgrade.
 
 ### Timeouts, response size, and DFS cache
 
