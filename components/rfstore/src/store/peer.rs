@@ -4036,6 +4036,21 @@ impl Peer {
             // or transferring leader. Both cases can be considered as NotLeader error.
             return Err(Error::NotLeader(self.region_id, None));
         }
+        if req.has_admin_request()
+            && req.get_admin_request().get_cmd_type() == AdminCmdType::CommitMerge
+        {
+            let merge = req.get_admin_request().get_commit_merge();
+            info!(
+                "proposed commit merge";
+                "store_id" => self.peer.get_store_id(),
+                "region_id" => self.region_id,
+                "peer_id" => self.peer_id(),
+                "term" => self.term(),
+                "index" => propose_index,
+                "source_region_id" => merge.get_source().get_id(),
+                "source_prepare_index" => merge.get_commit(),
+            );
+        }
         Ok(Either::Left(propose_index))
     }
 
