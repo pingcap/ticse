@@ -98,6 +98,13 @@ impl Debug for Engine {
 }
 
 impl Engine {
+    /// Returns the limiter used for local file writes so tests can inspect its
+    /// runtime state.
+    #[cfg(feature = "testexport")]
+    pub fn io_rate_limiter(&self) -> &IoRateLimiter {
+        &self.core.rate_limiter
+    }
+
     #[inline]
     pub fn db_dirs(&self) -> &[PathBuf] {
         &self.core.opts.local_dirs

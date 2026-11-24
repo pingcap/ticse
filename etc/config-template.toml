@@ -528,9 +528,12 @@
 
 [storage.io-rate-limit]
 ## Maximum I/O bytes that this server can write to or read from disk (determined by mode)
-## in one second. Internally it prefers throttling background operations over foreground
-## ones. This value should be set to the disk's optimal IO bandwidth, e.g. maximum IO
-## bandwidth specified by cloud disk vendors.
+## in one second. Set the limit to the disk's optimal I/O bandwidth, e.g. the maximum
+## bandwidth specified by the cloud disk vendor.
+##
+## All I/O types default to high priority. The KV engine charges every local file it
+## materializes, including for flush, import and replication, as compaction I/O, so
+## `compaction-priority` applies to all of them.
 ##
 ## When set to zero, disk IO operations are not limited.
 # max-bytes-per-sec = "0MB"

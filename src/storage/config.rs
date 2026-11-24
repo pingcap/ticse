@@ -936,13 +936,13 @@ impl Default for IoRateLimitConfig {
             foreground_read_priority: IoPriority::High,
             foreground_write_priority: IoPriority::High,
             flush_priority: IoPriority::High,
-            level_zero_compaction_priority: IoPriority::Medium,
-            compaction_priority: IoPriority::Low,
+            level_zero_compaction_priority: IoPriority::High,
+            compaction_priority: IoPriority::High,
             replication_priority: IoPriority::High,
             load_balance_priority: IoPriority::High,
             gc_priority: IoPriority::High,
-            import_priority: IoPriority::Medium,
-            export_priority: IoPriority::Medium,
+            import_priority: IoPriority::High,
+            export_priority: IoPriority::High,
             other_priority: IoPriority::High,
         }
     }

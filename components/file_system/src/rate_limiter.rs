@@ -497,6 +497,11 @@ impl IoRateLimiter {
         self.priority_map[io_type as usize].store(io_priority as u32, Ordering::Relaxed);
     }
 
+    /// Returns the priority used for requests of this I/O type.
+    pub fn io_priority(&self, io_type: IoType) -> IoPriority {
+        IoPriority::unsafe_from_u32(self.priority_map[io_type as usize].load(Ordering::Relaxed))
+    }
+
     pub fn set_low_priority_io_adjustor_if_needed(
         &self,
         adjustor: Option<Arc<dyn IoBudgetAdjustor>>,
@@ -512,12 +517,9 @@ impl IoRateLimiter {
     /// less than the requested bytes, but must be greater than zero.
     pub fn request(&self, io_type: IoType, io_op: IoOp, mut bytes: usize) -> usize {
         if self.mode.contains(io_op) {
-            bytes = self.throughput_limiter.request(
-                IoPriority::unsafe_from_u32(
-                    self.priority_map[io_type as usize].load(Ordering::Relaxed),
-                ),
-                bytes,
-            );
+            bytes = self
+                .throughput_limiter
+                .request(self.io_priority(io_type), bytes);
         }
         if let Some(stats) = &self.stats {
             stats.record(io_type, io_op, bytes);
@@ -533,12 +535,7 @@ impl IoRateLimiter {
         if self.mode.contains(io_op) {
             bytes = self
                 .throughput_limiter
-                .async_request(
-                    IoPriority::unsafe_from_u32(
-                        self.priority_map[io_type as usize].load(Ordering::Relaxed),
-                    ),
-                    bytes,
-                )
+                .async_request(self.io_priority(io_type), bytes)
                 .await;
         }
         if let Some(stats) = &self.stats {
@@ -550,12 +547,9 @@ impl IoRateLimiter {
     #[cfg(test)]
     fn request_with_skewed_clock(&self, io_type: IoType, io_op: IoOp, mut bytes: usize) -> usize {
         if self.mode.contains(io_op) {
-            bytes = self.throughput_limiter.request_with_skewed_clock(
-                IoPriority::unsafe_from_u32(
-                    self.priority_map[io_type as usize].load(Ordering::Relaxed),
-                ),
-                bytes,
-            );
+            bytes = self
+                .throughput_limiter
+                .request_with_skewed_clock(self.io_priority(io_type), bytes);
         }
         if let Some(stats) = &self.stats {
             stats.record(io_type, io_op, bytes);
