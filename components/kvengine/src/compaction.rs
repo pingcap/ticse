@@ -1706,8 +1706,54 @@ impl Engine {
         }
     }
 
-    /// Returns the cached scope count; Watch's shard counts are not one atomic
-    /// snapshot.
+    /// Copies raw scope safe points for metrics, stopping with `None` as soon
+    /// as more than `max_keyspaces` non-NULL scopes are observed. Zero values
+    /// count. Watch may refill during this read, after the caller's count
+    /// check.
+    pub fn try_collect_gc_safe_points(&self, max_keyspaces: usize) -> Option<Vec<(u32, u64)>> {
+        let mut remaining = max_keyspaces;
+        let mut take_point = |id, point: TimeStamp| {
+            if id != txn_types::NULL_KEYSPACE_ID {
+                remaining = remaining.checked_sub(1)?;
+            }
+            Some((id, point.into_inner()))
+        };
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => states
+                .iter()
+                .map(|state| take_point(*state.key(), state.gc_safe_point))
+                .collect(),
+            GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
+                snapshot
+                    .keyspace_gc_states
+                    .iter()
+                    .map(|(&id, state)| take_point(id, state.gc_safe_point))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Counts cached GC keyspaces, excluding NULL only when present. Zero safe
+    /// points still count. Watch's shard counts and NULL lookup are not atomic;
+    /// this approximation is for selecting the metric reporting policy only.
+    pub fn gc_keyspace_count(&self) -> usize {
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => states.len().saturating_sub(usize::from(
+                states.contains_key(&txn_types::NULL_KEYSPACE_ID),
+            )),
+            GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
+                snapshot.keyspace_gc_states.len()
+                    - usize::from(
+                        snapshot
+                            .keyspace_gc_states
+                            .contains_key(&txn_types::NULL_KEYSPACE_ID),
+                    )
+            }),
+        }
+    }
+
+    /// Returns the cached scope count, including NULL; Watch's shard counts are
+    /// not one atomic snapshot.
     pub fn gc_states_cache_len(&self) -> usize {
         match &self.cluster_gc_states {
             GcStatesCache::Watch(states) => states.len(),
