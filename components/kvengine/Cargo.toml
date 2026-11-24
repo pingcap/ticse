@@ -148,5 +148,10 @@ path = "benches/memtable.rs"
 harness = false
 required-features = ["testexport"]
 
+[[bench]]
+name = "fts_reader"
+path = "benches/fts_reader.rs"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assertion)'] }
