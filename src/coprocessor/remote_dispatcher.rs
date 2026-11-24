@@ -1185,7 +1185,7 @@ pub struct RemoteDagDispatcher {
     exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
     /// The tag of the read-pool task running this request, which RPC workers
-    /// attach while they run its codecs. Set by the endpoint before handling.
+    /// attach while decoding the response. Set by the endpoint before handling.
     codec_resource_tag: Option<ResourceMeteringTag>,
 }
 
@@ -1346,16 +1346,9 @@ impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let prepare_start = Instant::now();
         let met_uncacheable_lock = self.check_locks()?;
-        // Exporting the memtable rows reads the snapshot, so it yields at
-        // cooperative checkpoints. Encoding then only copies the exported
-        // parts, so it runs inline rather than holding them while queued for
-        // a codec worker. The parts are dropped with this block, before the
-        // body is sent.
         let (req_body, met_newer_ts, encode_duration) = {
-            let (mem_data, met_newer_ts) = self
-                .snap
-                .build_mem_data_async(&self.ranges, self.req.start_ts)
-                .await;
+            let (mem_data, met_newer_ts) =
+                self.snap.build_mem_data(&self.ranges, self.req.start_ts);
             let encode_start = Instant::now();
             let (_, snap_data) = self.snap.marshal(&self.ranges, true, false);
             let cop_req = self.req.write_to_bytes().unwrap();
