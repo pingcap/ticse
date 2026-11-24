@@ -45,13 +45,17 @@ use raft_proto::eraftpb;
 use raftstore::{
     coprocessor::RegionChangeEvent,
     store::{
-        LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT, util,
+        LocksStatus,
+        fsm::ChangeObserver,
+        metrics::{LOAD_BASE_SPLIT_EVENT, PEER_GC_RAFT_LOG_COUNTER},
+        util,
         worker_metrics::CHECK_SPLIT_COUNTER,
     },
 };
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
+    config::ReadableDuration,
     debug, error, info,
     metrics::{ServerIsBusyType, new_server_is_busy},
     spawn_anonymous_thread_with,
@@ -76,10 +80,10 @@ use crate::{
         ColdRegionPolicy, ColdStoreLiveness, Config, CustomBuilder, CustomRaftLogType, Engines,
         MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_FILE_GC_COMPACTION_CHECK,
         PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
-        PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
-        RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
-        SignificantMsg, SnapState, SplitCheckScheduleOutcome, SplitCheckTask, SplitSource,
-        StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
+        PEER_TICK_REACTIVATE_MEMORY_LOCK, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg,
+        PeerTickScheduleUpdate, PersistReady, RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand,
+        RaftContext, ReadIndexContext, SignificantMsg, SnapState, SplitCheckScheduleOutcome,
+        SplitCheckTask, SplitSource, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -337,20 +341,19 @@ fn record_cold_campaign_attempt(reason: ColdCampaignReason) {
     counters.inc();
 }
 
-fn should_send_cold_leader_heartbeat(ctx: &RaftContext, region_id: u64, sweep_id: u64) -> bool {
+fn cold_sweep_due(
+    ctx: &RaftContext,
+    region_id: u64,
+    sweep_id: u64,
+    interval: ReadableDuration,
+) -> bool {
     let cold_tick_interval_ms = ctx
         .cfg
         .cold_region
         .region_heartbeat_interval
         .as_millis()
         .max(1);
-    let phase_count = ctx
-        .cfg
-        .cold_region
-        .leader_heartbeat_interval
-        .as_millis()
-        .div_ceil(cold_tick_interval_ms)
-        .max(1);
+    let phase_count = interval.as_millis().div_ceil(cold_tick_interval_ms).max(1);
     crc32c::crc32c(&region_id.to_be_bytes()) as u64 % phase_count == sweep_id % phase_count
 }
 
@@ -782,7 +785,14 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    self.propose_raft_command(cmd.request, cmd.trace_ctx, cmd.callback, None);
+                    let inline_mvcc = cmd.is_inline_mvcc();
+                    self.propose_raft_command_impl(
+                        cmd.request,
+                        cmd.trace_ctx,
+                        cmd.callback,
+                        None,
+                        inline_mvcc,
+                    );
                 }
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ColdRegionTick(sweep_id) => self.on_cold_region_tick(sweep_id),
@@ -935,7 +945,21 @@ impl<'a> PeerMsgHandler<'a> {
         self.fsm.peer.adjust_cfg_if_changed(self.ctx);
         self.fsm.refresh_cold_state(self.ctx);
         if !self.fsm.peer.is_cold() {
+            // Heal a stale cold registration after a wake outside PeerInbox.
+            self.ctx
+                .peer_tick_schedule_updates
+                .push(PeerTickScheduleUpdate {
+                    region_id: self.fsm.region_id(),
+                    cold: false,
+                    cold_read_timeout_after: None,
+                    cold_leader_probe_task: None,
+                });
             return;
+        }
+        let region_id = self.fsm.region_id();
+        if cold_sweep_due(self.ctx, region_id, sweep_id, ReadableDuration::hours(1)) {
+            self.fsm.peer.trim_for_cold();
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::TrimForCold);
         }
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
@@ -945,7 +969,12 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm.peer.heartbeat_pd(self.ctx, true);
             let has_lagging_replica = self.fsm.peer.has_lagging_replica();
             if has_lagging_replica
-                || should_send_cold_leader_heartbeat(self.ctx, self.fsm.region_id(), sweep_id)
+                || cold_sweep_due(
+                    self.ctx,
+                    region_id,
+                    sweep_id,
+                    self.ctx.cfg.cold_region.leader_heartbeat_interval,
+                )
             {
                 self.fsm.peer.raft_group.raft.ping();
                 debug!(
@@ -2229,6 +2258,17 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
+        self.propose_raft_command_impl(msg, trace_ctx, cb, store_meta, false);
+    }
+
+    fn propose_raft_command_impl(
+        &mut self,
+        msg: RaftCmdRequest,
+        trace_ctx: TraceContext,
+        cb: Callback,
+        store_meta: Option<&mut StoreMeta>,
+        inline_mvcc: bool,
+    ) {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
             return;
@@ -2314,7 +2354,9 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm.peer.propose(self.ctx, trace_ctx, cb, msg, resp);
+        self.fsm
+            .peer
+            .propose(self.ctx, trace_ctx, cb, msg, resp, inline_mvcc);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
@@ -3121,6 +3163,14 @@ impl<'a> PeerMsgHandler<'a> {
             epoch_not_match
                 .mut_current_regions()
                 .push(self.region().clone());
+        } else if self.peer.inspect_lease() != util::LeaseState::Valid {
+            // A local leader role is insufficient once the lease is no longer valid.
+            // Reuse read index to confirm leadership with a quorum and recheck epoch.
+            self.on_leader_callback(Callback::read(Box::new(move |mut res| {
+                res.response.clear_responses();
+                callback.invoke_with_response(res.response);
+            })));
+            return;
         }
         callback.invoke_with_response(resp);
     }
@@ -3717,14 +3767,18 @@ impl<'a> PeerMsgHandler<'a> {
                     if self.ctx.cfg.enable_kv_engine_meta_diff {
                         write_engine_meta_diff(
                             &self.ctx.global.engines.raft,
-                            &mut self.ctx.raft_wb,
+                            self.ctx.persist.unclassified_writes(),
                             peer_id,
                             &shard_meta,
                             None,
                             self.ctx.cfg.kv_engine_meta_diff_rewrite_percent,
                         );
                     } else {
-                        write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);
+                        write_engine_meta(
+                            self.ctx.persist.unclassified_writes(),
+                            peer_id,
+                            &shard_meta,
+                        );
                     }
                     self.peer.mut_store().shard_meta = Some(shard_meta);
                     persisted_log_idx = to_truncate_idx;
@@ -3750,13 +3804,14 @@ impl<'a> PeerMsgHandler<'a> {
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             // mem::take and mem::replace is a workaround for borrow checker.
-            let mut raft_wb = std::mem::take(&mut self.ctx.raft_wb);
+            let mut raft_wb = std::mem::take(self.ctx.persist.unclassified_writes());
             self.peer.mut_store().truncate_raft_log(
                 &mut raft_wb,
                 to_truncate_idx,
                 to_truncate_term,
             );
-            let _ = std::mem::replace(&mut self.ctx.raft_wb, raft_wb);
+            let _ = std::mem::replace(self.ctx.persist.unclassified_writes(), raft_wb);
+            PEER_GC_RAFT_LOG_COUNTER.inc_by(to_truncate_idx - truncated_idx);
             info!(
                 "{} truncate raft logs to {}, term {}",
                 self.peer.tag(),
@@ -3887,7 +3942,7 @@ impl<'a> PeerMsgHandler<'a> {
                 rfengine::raft_state_key(version),
                 rfengine::region_state_key(version),
             ] {
-                self.ctx.raft_wb.set_state_bytes(
+                self.ctx.persist.unclassified_writes().set_state_bytes(
                     peer_id,
                     region_id,
                     keyspace_id,

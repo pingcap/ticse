@@ -73,6 +73,14 @@ uv add <package-name>
 
 ## Files
 
+The **Raft IO Keyspace Fairness** row in TiKV Details also appears in the
+serverless wrapper. It keeps Store and keyspace dimensions separate, distinguishes
+channel messages from fair pending units, and shows scheduling charges, sampled
+queue/persist latency, barrier impact, and estimated unit/batch sizes. Panel
+descriptions define each population and its sampling or mode restrictions. See
+the [Raft IO fairness metrics contract](../../doc/features/raft-io-keyspace-fairness.md#metrics)
+before interpreting the scheduling charge as throughput or comparing percentiles.
+
 | File | Description |
 |------|-------------|
 | `common.py` | Shared helpers: `graph_panel`, `target`, `expr_sum_rate`, `Layout`, etc. |

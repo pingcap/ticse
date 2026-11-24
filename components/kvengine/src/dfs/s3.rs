@@ -20,7 +20,7 @@ use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, Ob
 use fail::fail_point;
 use futures::StreamExt;
 use http::StatusCode;
-use hyper_tls::HttpsConnector;
+use hyper_rustls::ConfigBuilderExt;
 use rusoto_core::{
     HttpClient, HttpDispatchError, Region, RusotoError,
     param::{Params, ServiceParams},
@@ -36,7 +36,7 @@ use tikv_util::{
     box_join_err,
     config::ReadableSize,
     errors::BoxError,
-    sys::thread::ThreadBuildWrapper,
+    sys::{SysQuota, thread::ThreadBuildWrapper},
     time::{Instant, Limiter},
 };
 use tokio::runtime::Runtime;
@@ -77,6 +77,12 @@ pub const COS_STORAGE_CLASS_ARCHIVE: &str = "MAZ_ARCHIVE";
 pub const COS_STORAGE_CLASS_INTELLIGENT_TIERING: &str = "MAZ_INTELLIGENT_TIERING";
 
 const AWS_DOMAIN_STRING: &str = "amazonaws.com";
+
+/// Assigns one S3 runtime worker per five available CPU cores, with a minimum
+/// of two.
+fn s3_runtime_worker_threads(cpu_cores: f64) -> usize {
+    (cpu_cores as usize / 5).max(2)
+}
 const GCS_DOMAIN_STRING: &str = "storage.googleapis.com";
 const GCS_DELETED_METADATA_HEADER: &str = "x-goog-meta-deleted";
 const S3_CHECKSUM_ALGORITHM_CRC32: &str = "CRC32";
@@ -396,8 +402,7 @@ pub struct S3FsCore {
     runtime: Option<tokio::runtime::Runtime>,
     provider: CloudProvider,
     virtual_host: bool,
-    // `rusoto` uses https by default, but cse uses http as default protocol.
-    // This marker indicates the original endpoint has no protocol hence http should be used.
+    // Override rusoto's HTTPS default for explicit HTTP or schemeless endpoints.
     use_http: bool,
     opts: ConnOptions,
     read_only: bool, // For safety when used for recovery.
@@ -425,22 +430,34 @@ impl S3FsCore {
         config.read_buf_size(256 * 1024);
         config.pool_idle_timeout(Some(options.pool_idle_timeout.0));
         let endpoint = if endpoint.is_empty() {
-            format!("http://s3.{}.amazonaws.com", region.as_str())
+            format!("https://s3.{}.amazonaws.com", region.as_str())
         } else {
             endpoint
         };
-        let use_tls = endpoint.starts_with("https");
+        let use_tls = endpoint.starts_with("https://");
         let use_gcs_oauth = use_gcs_oauth(&endpoint, &key_id, &gcs_auth_mode);
         let gcs_token_provider = use_gcs_oauth.then(gcp::DefaultAccessTokenProvider::shared);
         let default_provider = aws::new_credentials_provider_rusoto_wrapper();
         let static_provider =
             rusoto_credential::StaticProvider::new(key_id.clone(), secret_key, None, None);
-        let mut http_connector = hyper::client::connect::HttpConnector::new();
+        let mut http_connector = hyper_util::client::legacy::connect::HttpConnector::new();
         http_connector.set_connect_timeout(Some(options.conn_timeout.0));
         http_connector.set_keepalive(Some(options.keep_alive_duration.0));
         let s3c = if use_tls {
             http_connector.enforce_http(false);
-            let https_connector = HttpsConnector::new_with_connector(http_connector);
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("invalid S3 TLS protocol configuration")
+            .with_native_roots()
+            .expect("failed to load trusted CA certificates for S3")
+            .with_no_client_auth();
+            let https_connector = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config(tls)
+                .https_only()
+                .enable_http1()
+                .wrap_connector(http_connector);
             let http_client = HttpClient::from_connector_with_config(https_connector, config);
             if key_id.is_empty() {
                 if endpoint.contains(aliyun::DOMAIN_STRING) {
@@ -508,7 +525,7 @@ impl S3FsCore {
         read_only: bool,
     ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(s3_runtime_worker_threads(SysQuota::cpu_cores_quota()))
             .enable_all()
             .thread_name("s3-client")
             .with_sys_hooks()
@@ -532,7 +549,10 @@ impl S3FsCore {
         // addressing, it always has a port defined at the end.
         // GCS also supports path-style addressing, which is required for
         // domain-named buckets.
-        let virtual_host = provider != CloudProvider::Gcs && !no_schema_endpoint.contains(':');
+        // S3's wildcard TLS certificate does not cover dotted bucket names.
+        let virtual_host = provider != CloudProvider::Gcs
+            && !no_schema_endpoint.contains(':')
+            && !(provider == CloudProvider::Aws && !use_http && bucket.contains('.'));
         let hostname = if virtual_host {
             format!("{}.{}", &bucket, no_schema_endpoint)
         } else {
@@ -2607,6 +2627,10 @@ impl Dfs for S3Fs {
         self.prefix.clone()
     }
 
+    fn copy_source_is_local(&self) -> bool {
+        true
+    }
+
     fn get_storage_name(&self) -> String {
         self.get_bucket()
     }
@@ -3076,6 +3100,84 @@ mod tests {
             sstable::new_filename,
         },
     };
+
+    #[test]
+    fn test_s3_runtime_workers_scale_with_available_cpu_cores() {
+        for (cpu_cores, expected_threads) in [
+            (0.5, 2),
+            (1.0, 2),
+            (8.0, 2),
+            (10.0, 2),
+            (14.9, 2),
+            (15.0, 3),
+            (16.0, 3),
+            (31.9, 6),
+            (32.0, 6),
+            (64.0, 12),
+        ] {
+            assert_eq!(s3_runtime_worker_threads(cpu_cores), expected_threads);
+        }
+    }
+
+    #[test]
+    fn test_s3_endpoint_defaults_to_https_and_preserves_custom_endpoints() {
+        for (endpoint, expected_endpoint, expected_scheme) in [
+            ("", "https://s3.us-west-2.amazonaws.com", "https"),
+            ("https://s3.example.com", "https://s3.example.com", "https"),
+            ("http://127.0.0.1:9000", "http://127.0.0.1:9000", "http"),
+            ("127.0.0.1:9000", "127.0.0.1:9000", "http"),
+        ] {
+            let fs = S3Fs::new_from_config(Config {
+                s3_endpoint: endpoint.to_owned(),
+                s3_region: "us-west-2".to_owned(),
+                s3_bucket: "test-bucket".to_owned(),
+                s3_key_id: "test-key".to_owned(),
+                s3_secret_key: "test-secret".to_owned(),
+                ..Default::default()
+            });
+            assert!(matches!(
+                &fs.region,
+                Region::Custom { endpoint, .. } if endpoint == expected_endpoint
+            ));
+            assert_eq!(fs.new_request("GET", "object").scheme(), expected_scheme);
+            assert_eq!(fs.use_http, expected_scheme == "http");
+        }
+    }
+
+    #[test]
+    fn test_s3_https_uses_path_style_for_dotted_bucket_names() {
+        for (endpoint, bucket, expected_host, expected_path) in [
+            (
+                "",
+                "bucket.with.dots",
+                "s3.us-west-2.amazonaws.com",
+                "/bucket.with.dots/object",
+            ),
+            (
+                "",
+                "bucket-without-dots",
+                "bucket-without-dots.s3.us-west-2.amazonaws.com",
+                "/object",
+            ),
+            (
+                "http://s3.us-west-2.amazonaws.com",
+                "bucket.with.dots",
+                "bucket.with.dots.s3.us-west-2.amazonaws.com",
+                "/object",
+            ),
+        ] {
+            let fs = S3Fs::new_from_config(Config {
+                s3_endpoint: endpoint.to_owned(),
+                s3_region: "us-west-2".to_owned(),
+                s3_bucket: bucket.to_owned(),
+                s3_key_id: "test-key".to_owned(),
+                s3_secret_key: "test-secret".to_owned(),
+                ..Default::default()
+            });
+            assert_eq!(fs.hostname, expected_host);
+            assert_eq!(fs.new_request("GET", "object").path, expected_path);
+        }
+    }
 
     #[test]
     fn test_s3() {

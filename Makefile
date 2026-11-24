@@ -581,7 +581,7 @@ pre-test:
 # Keep tidb_query_datatype and tidb_query_expr unit tests excluded until their
 # JSON numeric parsing and formatting compatibility failures are resolved.
 UNIT_TEST_PACKAGES := \
-	tikv tikv_util kvengine rfstore rfengine \
+	tikv tikv_util file_system kvengine rfstore rfengine \
 	cse-ctl tikv-worker cloud_worker \
 	test_cloud_server test_pd_client \
 	native_br load_data cloud_encryption \

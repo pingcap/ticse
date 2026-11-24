@@ -183,11 +183,6 @@ lazy_static! {
         "Number of elements in old value cache"
     )
     .unwrap();
-    pub static ref CDC_OLD_VALUE_CACHE_CAP: IntGauge = register_int_gauge!(
-        "tikv_cdc_old_value_cache_capacity",
-        "Capacity of old value cache"
-    )
-    .unwrap();
     pub static ref CDC_SINK_BYTES: IntGauge = register_int_gauge!(
         "tikv_cdc_sink_memory_bytes",
         "Total bytes of memory used in CDC sink"

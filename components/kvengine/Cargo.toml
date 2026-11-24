@@ -63,8 +63,8 @@ gcp = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
-hyper-rustls = { workspace = true }
-hyper-tls = { workspace = true }
+hyper-rustls = { workspace = true, features = ["native-tokio"] }
+hyper-util = { workspace = true }
 itertools = { workspace = true }
 keys = { workspace = true }
 kvenginepb = { workspace = true }
@@ -92,6 +92,7 @@ rusoto_core = { workspace = true }
 rusoto_credential = { workspace = true }
 rusoto_mock = { workspace = true }
 rusoto_s3 = { workspace = true }
+rustls = { workspace = true }
 schema = { workspace = true }
 security = { workspace = true }
 seize = { workspace = true }
@@ -112,6 +113,7 @@ tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
 tipb = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
@@ -125,8 +127,10 @@ zstd-sys = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+cloud_encryption = { workspace = true, features = ["testexport"] }
 criterion = "0.3"
 proptest = { workspace = true }
+rcgen = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
 test_util = { workspace = true }
@@ -143,6 +147,11 @@ name = "memtable"
 path = "benches/memtable.rs"
 harness = false
 required-features = ["testexport"]
+
+[[bench]]
+name = "fts_reader"
+path = "benches/fts_reader.rs"
+harness = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assertion)'] }

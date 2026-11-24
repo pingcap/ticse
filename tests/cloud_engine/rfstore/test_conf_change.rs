@@ -443,19 +443,20 @@ fn test_split_brain() {
     must_get_equal(&cluster.get_engine(2), r1, b"kk0", b"vv0");
     must_get_equal(&cluster.get_engine(3), r1, b"kk0", b"vv0");
 
-    // leader isolation
+    // Isolate an old voter while the other two retain quorum.
     cluster.add_send_filter(IsolationFilterFactory::new(1));
 
     // refresh region info, maybe no need
     cluster.must_put(b"k1", b"v1");
 
-    // add [4,5,6] and remove [2,3]
-    pd_client.must_add_peer(r1, new_peer(4, 4));
-    must_get_equal(&cluster.get_engine(4), r1, b"k1", b"v1");
-    pd_client.must_add_peer(r1, new_peer(5, 5));
-    must_get_equal(&cluster.get_engine(5), r1, b"k1", b"v1");
-    pd_client.must_add_peer(r1, new_peer(6, 6));
-    must_get_equal(&cluster.get_engine(6), r1, b"k1", b"v1");
+    // Catch up new members before enlarging the voting quorum. A new leader
+    // cannot know the isolated voter's progress, so directly adding a voter
+    // can correctly fail the unsafe-conf-change check.
+    for id in [4, 5, 6] {
+        pd_client.must_add_peer(r1, new_learner_peer(id, id));
+        must_get_equal(&cluster.get_engine(id), r1, b"k1", b"v1");
+        pd_client.must_add_peer(r1, new_peer(id, id));
+    }
     cluster.must_transfer_leader(r1, new_peer(6, 6));
     pd_client.must_remove_peer(r1, new_peer(2, 2));
     pd_client.must_remove_peer(r1, new_peer(3, 3));
@@ -740,17 +741,29 @@ fn test_learner_with_slow_snapshot() {
     filter.store(false, Ordering::SeqCst);
     must_get_equal(&cluster.get_engine(2), r1, b"k1", b"v1");
     pd_client.must_add_peer(r1, new_peer(2, 2));
+    cluster.add_send_filter_on_node(
+        2,
+        Box::new(SnapshotFilter {
+            count: Arc::clone(&count),
+            filter: Arc::clone(&filter),
+        }),
+    );
 
     // Add a learner peer and test promoting it with snapshot instead of proposal.
     pd_client.must_add_peer(r1, new_learner_peer(3, 3));
     must_get_equal(&cluster.get_engine(3), r1, b"k1", b"v1");
 
     cluster.stop_node(3);
+    let stopped_last_index = cluster.raft_state(3, 3).unwrap().get_last_index();
     pd_client.must_add_peer(r1, new_peer(3, 3));
     // Ensure raftstore will gc all applied raft logs.
     // We must write more than `RAFT_LOG_BLOCK_CAP` (255) entries to ensure
     // raft log GC makes the stopped peer require a snapshot.
     (0..300).for_each(|_| cluster.must_put(b"k2", b"v2"));
+    // Log GC runs asynchronously. Require the stopped peer's next entry to be
+    // compacted on both possible leaders before allowing it to catch up.
+    cluster.wait_log_truncated(1, 1, stopped_last_index + 1);
+    cluster.wait_log_truncated(2, 2, stopped_last_index + 1);
 
     // peer 3 will be promoted by snapshot instead of normal proposal.
     count.store(0, Ordering::SeqCst);

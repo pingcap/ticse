@@ -303,8 +303,7 @@ pub mod tests {
                 TimeStamp::zero(),
             ))
             .unwrap();
-        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
-            engine_traits::CF_LOCK,
+        let mut data = tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::PutLock(
             Key::from_raw(key),
             shared_locks.to_bytes(),
         )]);
@@ -557,7 +556,7 @@ pub mod tests {
                 |s| s == TtlExpire,
             );
             must_unlocked(&mut engine, b"k1");
-            must_get_rollback_protected(&mut engine, b"k1", 1, true);
+            must_get_rollback_ts(&mut engine, b"k1", 1);
 
             // case 2: primary is prewritten (pessimistic)
             must_acquire_pessimistic_lock(&mut engine, b"k2", b"k2", 15, 15);
@@ -658,7 +657,7 @@ pub mod tests {
                 |s| s == TtlExpire,
             );
             must_unlocked(&mut engine, b"k2");
-            must_get_rollback_protected(&mut engine, b"k2", 15, true);
+            must_get_rollback_ts(&mut engine, b"k2", 15);
 
             // case 3: pessimistic transaction with two keys (large txn), secondary is
             // prewritten first
@@ -746,7 +745,7 @@ pub mod tests {
                 |s| s == LockNotExist,
             );
             // A protected rollback record will be written.
-            must_get_rollback_protected(&mut engine, k, ts(3, 0), true);
+            must_get_rollback_ts(&mut engine, k, ts(3, 0));
         } else {
             must_err(
                 &mut engine,
@@ -915,14 +914,7 @@ pub mod tests {
                 |s| s == LockNotExist,
             );
             // And a rollback record will be written.
-            must_seek_write(
-                &mut engine,
-                k,
-                ts(6, 0),
-                ts(6, 0),
-                ts(6, 0),
-                WriteType::Rollback,
-            );
+            must_written(&mut engine, k, ts(6, 0), ts(6, 0), WriteType::Rollback);
         } else {
             must_err(
                 &mut engine,
@@ -964,15 +956,8 @@ pub mod tests {
             |s| s == TtlExpire,
         );
         must_unlocked(&mut engine, k);
-        must_seek_write(
-            &mut engine,
-            k,
-            TimeStamp::max(),
-            ts(20, 0),
-            ts(20, 0),
-            WriteType::Rollback,
-        );
-        must_get_rollback_protected(&mut engine, k, ts(20, 0), true);
+        must_written(&mut engine, k, ts(20, 0), ts(20, 0), WriteType::Rollback);
+        must_get_rollback_ts(&mut engine, k, ts(20, 0));
 
         // Push the min_commit_ts of pessimistic locks.
         must_acquire_pessimistic_lock_for_large_txn(&mut engine, k, k, ts(4, 0), ts(130, 0), 200);
@@ -1069,14 +1054,7 @@ pub mod tests {
         );
         must_unlocked(&mut engine, k);
         // Rolling back a pessimistic lock should leave Rollback mark.
-        must_seek_write(
-            &mut engine,
-            k,
-            TimeStamp::max(),
-            ts(150, 0),
-            ts(150, 0),
-            WriteType::Rollback,
-        );
+        must_written(&mut engine, k, ts(150, 0), ts(150, 0), WriteType::Rollback);
 
         // Rollback when current_ts is u64::max_value()
         must_prewrite_put_for_large_txn(&mut engine, k, v, k, ts(270, 0), 100, 0);
@@ -1093,14 +1071,7 @@ pub mod tests {
             |s| s == TtlExpire,
         );
         must_unlocked(&mut engine, k);
-        must_seek_write(
-            &mut engine,
-            k,
-            TimeStamp::max(),
-            ts(270, 0),
-            ts(270, 0),
-            WriteType::Rollback,
-        );
+        must_written(&mut engine, k, ts(270, 0), ts(270, 0), WriteType::Rollback);
 
         must_acquire_pessimistic_lock_for_large_txn(&mut engine, k, k, ts(280, 0), ts(280, 0), 100);
         must_large_txn_locked(&mut engine, k, ts(280, 0), 100, ts(280, 1), true);
@@ -1116,14 +1087,7 @@ pub mod tests {
             |s| s == TtlExpire,
         );
         must_unlocked(&mut engine, k);
-        must_seek_write(
-            &mut engine,
-            k,
-            TimeStamp::max(),
-            ts(280, 0),
-            ts(280, 0),
-            WriteType::Rollback,
-        );
+        must_written(&mut engine, k, ts(280, 0), ts(280, 0), WriteType::Rollback);
 
         // Don't push forward the min_commit_ts if the min_commit_ts of the lock is 0.
         must_acquire_pessimistic_lock_with_ttl(&mut engine, k, k, ts(290, 0), ts(290, 0), 100);
@@ -1351,30 +1315,6 @@ pub mod tests {
 
     #[test]
     #[ignore = "CSE incompatibility; see #6158"]
-    fn test_rollback_calculate_last_change_info() {
-        let mut engine = crate::storage::TestEngineBuilder::new().build().unwrap();
-        let k = b"k";
-
-        // Below is a case explaining why we don't calculate last_change_ts for
-        // rollback.
-
-        must_prewrite_put(&mut engine, k, b"v1", k, 5);
-        must_commit(&mut engine, k, 5, 6);
-
-        must_prewrite_put(&mut engine, k, b"v2", k, 7);
-        // When we calculate last_change_ts here, we will get 6.
-        must_rollback(&mut engine, k, 10, true);
-        // But we can still commit with ts 8, then the last_change_ts of the rollback
-        // will be incorrect.
-        must_commit(&mut engine, k, 7, 8);
-
-        let rollback = must_written(&mut engine, k, 10, 10, WriteType::Rollback);
-        assert!(rollback.last_change_ts.is_zero());
-        assert_eq!(rollback.versions_to_last_change, 0);
-    }
-
-    #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
     fn test_check_txn_status_rollback_optimistic() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let k = b"k1";
@@ -1386,7 +1326,7 @@ pub mod tests {
         must_commit(&mut engine, k, ts(1, 0), ts(2, 0));
 
         must_prewrite_put(&mut engine, k, v2, k, ts(2, 0));
-        assert!(!must_have_write(&mut engine, k, ts(2, 0)).has_overlapped_rollback);
+        must_get_rollback_ts_none(&mut engine, k, ts(2, 0));
 
         must_success(
             &mut engine,
@@ -1399,14 +1339,8 @@ pub mod tests {
             false,
             |s| s == TtlExpire,
         );
-        must_get_overlapped_rollback(
-            &mut engine,
-            k,
-            ts(2, 0),
-            ts(1, 0),
-            WriteType::Put,
-            Some(0.into()),
-        );
+        must_get_rollback_ts(&mut engine, k, ts(2, 0));
+        must_get_commit_ts(&mut engine, k, ts(1, 0), ts(2, 0));
 
         let e = must_prewrite_put_err(&mut engine, k, v2, k, ts(2, 0));
         match &*e.0 {

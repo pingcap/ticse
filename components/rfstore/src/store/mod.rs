@@ -23,6 +23,7 @@ pub mod preprocess;
 pub mod read;
 pub mod read_queue;
 pub mod recover;
+mod recovery_dependency;
 pub mod rlog;
 pub mod snapshot;
 pub mod state;

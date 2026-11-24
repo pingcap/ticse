@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use codec::prelude::NumberEncoder;
-use futures::executor::block_on;
+use futures::{StreamExt, executor::block_on};
 use kvengine::{
     STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
@@ -15,7 +15,7 @@ use kvengine::{
     },
     table::{
         columnar::ColumnarMetaCache,
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         sstable::{BlockCache, BlockCacheType},
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
@@ -34,6 +34,7 @@ use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
     client::{ClusterClient, ClusterClientOptions, TxnMutations, TxnWriteMethod},
     oss::{ObjectStorageService, prepare_dfs},
+    tikv_worker_cop_url,
     util::{Mutation, request_major_compaction},
 };
 use test_coprocessor::{
@@ -62,6 +63,24 @@ const FLAG_IGNORE_TRUNCATE: u64 = 1;
 const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
 const MAX_INSERT_BATCH_SIZE: i64 = 200;
 const MAJOR_COMPACTION_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[test]
+fn test_coprocessor_stream_rpc_returns_unimplemented() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, _| {}).build();
+    let client = cluster
+        .new_client()
+        .get_kv_client(cluster.get_store_id(node_id));
+    let mut stream = client.coprocessor_stream(&Request::default()).unwrap();
+    let error = block_on(stream.next()).unwrap().unwrap_err();
+    assert!(
+        matches!(error, grpcio::Error::RpcFailure(ref status)
+        if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED),
+        "unexpected gRPC error: {:?}",
+        error
+    );
+    cluster.stop();
+}
 
 // sort_by sorts the `$v`(a vector of `Vec<Datum>`) by the $index elements in
 // `Vec<Datum>`
@@ -375,6 +394,51 @@ fn test_analyze(#[case] enable_ia: bool) {
     assert_eq!(collector.get_samples().len(), 11);
     assert_eq!(collector.get_total_size()[0], 88);
     dag_test.check_ia();
+}
+
+// The tests above build the worker request themselves. This one sends Analyze
+// to the store, which builds the request for its worker. The snapshot in that
+// request lists only the shard's files, so the request must also carry the
+// memtable rows, or a table that is not flushed yet has no rows (#4854).
+#[test]
+fn test_remote_analyze_counts_unflushed_rows() {
+    let worker_ids = alloc_node_id_vec(1);
+    let worker_url = tikv_worker_cop_url(worker_ids[0]);
+    // With the default write buffer, the rows below stay in the memtable.
+    let mut cluster = ServerClusterBuilder::new(vec![alloc_node_id()], |_, conf| {
+        conf.kvengine.remote_worker_addr = worker_url.clone();
+    })
+    .pd_server_cnt(1)
+    .build_ext();
+    cluster.start_tikv_workers(worker_ids, TikvWorkerOptions::default());
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    let table = ProductTable::new();
+    let mut row_cache = RowCache::new(&table);
+    row_cache.add_rows(&[(1, Some("a"), 1), (2, Some("b"), 2), (3, Some("c"), 3)]);
+    Insert::new(&mut client, false).execute(row_cache);
+
+    let mut col_req = tipb::AnalyzeColumnsReq::default();
+    col_req.set_columns_info(table.columns_info().into());
+    let mut analyze = tipb::AnalyzeReq::default();
+    analyze.set_tp(tipb::AnalyzeType::TypeFullSampling);
+    analyze.set_col_req(col_req);
+    let mut range = table.get_record_range_all();
+    encode_key_range(&mut range);
+    let mut req = Request::default();
+    req.set_tp(REQ_TYPE_ANALYZE);
+    // TiDB analyzes at the maximum timestamp unless
+    // `tidb_enable_analyze_snapshot` is on.
+    req.set_start_ts(u64::MAX);
+    req.set_ranges(vec![range].into());
+    req.set_data(analyze.write_to_bytes().unwrap());
+    let resp = client.simple_cop_request(req);
+    assert!(!resp.has_region_error(), "{:?}", resp);
+    assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+    let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
+    analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
+    assert_eq!(analyze_resp.get_row_collector().get_count(), 3);
 }
 
 #[rstest]
@@ -2833,6 +2897,7 @@ impl<'a> DagTest<'a> {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled(cluster.get_kvengine(node_id).transition_limiter()),

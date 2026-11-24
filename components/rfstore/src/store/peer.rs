@@ -77,7 +77,10 @@ use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 use uuid::Uuid;
 
-use super::*;
+use super::{
+    recovery_dependency::{DependencyRelease, RecoveryDependency, RegionTrace, log_merge},
+    *,
+};
 use crate::{
     RaftRouter,
     errors::*,
@@ -253,10 +256,28 @@ bitflags! {
         const PREPARE_MERGE  = 0b0000_0100;
         const PRE_PROCESS    = 0b0000_1000;
         const ENCRYPTED      = 0b0001_0000;
+        /// Allows cross-peer persistence reordering; same-peer FIFO still applies.
+        const INDEPENDENT_PEER_PERSIST = 0b0010_0000;
     }
 }
 
 impl ProposalContext {
+    /// Whether raw entry context explicitly permits cross-peer persistence
+    /// reordering.
+    ///
+    /// Only the audited marker, optionally combined with encryption, is
+    /// accepted. Missing/malformed contexts, unknown bits, and control
+    /// flags remain barriers. Inspect raw bytes because `from_bytes`
+    /// intentionally discards unknown bits.
+    pub fn allows_independent_peer_persist(context: &[u8]) -> bool {
+        if context.len() != 1 {
+            return false;
+        }
+        let flags = context[0];
+        flags == Self::INDEPENDENT_PEER_PERSIST.bits()
+            || flags == (Self::INDEPENDENT_PEER_PERSIST | Self::ENCRYPTED).bits()
+    }
+
     /// Converts itself to a vector.
     pub fn to_vec(self) -> Vec<u8> {
         if self.is_empty() {
@@ -584,6 +605,9 @@ pub(crate) struct Peer {
     reported_leader_id: u64,
     leader_missing_time: Option<Instant>,
     leader_lease: Lease,
+    /// Role observed by the last processed Ready, before any batched
+    /// transitions.
+    last_ready_role: StateRole,
     /// Runtime-only state used by the cold-region scheduling policy.
     cold_state: ColdPeerState,
     /// Whether current Region metadata needs one more PD heartbeat attempt
@@ -738,6 +762,7 @@ impl Peer {
             delay_destroy: false,
             delay_destroy_merged_target: None,
             reported_leader_id: 0,
+            last_ready_role: StateRole::Follower,
             leader_missing_time: Some(Instant::now()),
             cold_state: ColdPeerState::Regular,
             region_meta_heartbeat_pending: false,
@@ -1104,6 +1129,45 @@ impl Peer {
             "state" => ?state,
             "reason" => reason,
         );
+    }
+
+    /// Releases idle capacity on a Cold sweep, preserving pending reads and
+    /// replication progress.
+    pub(crate) fn trim_for_cold(&mut self) {
+        self.raft_group.raft.maybe_free_inflight_buffers();
+        self.encryption_buf = Vec::new();
+        if self.proposals.queue.is_empty() {
+            self.proposals.queue.shrink_to_fit();
+        }
+        self.pending_reads.trim_for_cold();
+        if self.pending_apply_results.is_empty() {
+            self.pending_apply_results.shrink_to_fit();
+        }
+        if self.cmd_epoch_checker.proposed_admin_cmd.is_empty() {
+            self.cmd_epoch_checker.proposed_admin_cmd.shrink_to_fit();
+        }
+        if self.peers_start_pending_time.is_empty() {
+            self.peers_start_pending_time.shrink_to_fit();
+        }
+        if self.down_peer_ids.is_empty() {
+            self.down_peer_ids.shrink_to_fit();
+        }
+        if self.check_stale_peers.is_empty() {
+            self.check_stale_peers.shrink_to_fit();
+        }
+    }
+
+    /// Usable jemalloc bytes in the five Vecs targeted by the Cold sweep.
+    #[cfg(feature = "testexport")]
+    pub(crate) fn vec_allocated_bytes(&self) -> Option<usize> {
+        use tikv_alloc::vec_allocated_bytes;
+        Some(
+            vec_allocated_bytes(&self.encryption_buf)?
+                + vec_allocated_bytes(&self.pending_apply_results)?
+                + vec_allocated_bytes(&self.peers_start_pending_time)?
+                + vec_allocated_bytes(&self.down_peer_ids)?
+                + vec_allocated_bytes(&self.check_stale_peers)?,
+        )
     }
 
     /// Stops tracking this peer as cold without recording a runtime state
@@ -1955,8 +2019,21 @@ impl Peer {
 
     pub(crate) fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
         let start = tikv_util::time::Instant::now_coarse();
-        // Update leader lease when the Raft state changes.
-        if let Some(ss) = ready.ss() {
+        // A complete re-election in one batch can leave SoftState unchanged.
+        // Treat a new leader term as a role change so initialization still runs.
+        let leader_term_changed = self.is_leader()
+            && ready
+                .hs()
+                .is_some_and(|hs| hs.get_term() != self.get_store().raft_state.term);
+        let new_leader_state = leader_term_changed.then(|| self.raft_group.raft.soft_state());
+        if let Some(ss) = ready.ss().or(new_leader_state.as_ref()) {
+            // A batch may hide the intermediate Follower state. Revoke old
+            // leadership, but preserve split-inherited locks on first election.
+            if self.last_ready_role == StateRole::Leader || ss.raft_state == StateRole::Follower {
+                self.leader_lease.expire();
+                self.clear_in_memory_pessimistic_locks();
+            }
+            self.last_ready_role = ss.raft_state;
             match ss.raft_state {
                 StateRole::Leader => {
                     // The local read can only be performed after a new leader has applied
@@ -2003,10 +2080,6 @@ impl Peer {
                         }
                     }
                     self.reset_last_leader_committed_idx_tracking();
-                    self.leader_lease.expire();
-                    // Clear in-memory pessimistic locks when losing leadership to prevent
-                    // stale locks from being retained.
-                    self.clear_in_memory_pessimistic_locks();
                 }
                 _ => {}
             }
@@ -2408,7 +2481,6 @@ impl Peer {
                 return;
             }
         }
-        ctx.raft_wb_entry_trackers.push(trackers);
 
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
@@ -2419,13 +2491,17 @@ impl Peer {
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
         }
-        ctx.persist_readies.push(PersistReady {
-            region_id: self.region_id,
-            ready_number: ready.number(),
-            peer_id: self.peer_id(),
-            _commit_idx: self.get_store().commit_index(),
-            raft_messages: persist_messages,
-        });
+        ctx.persist.record_ready(
+            PersistReady {
+                region_id: self.region_id,
+                ready_number: ready.number(),
+                peer_id: self.peer_id(),
+                keyspace_id: self.keyspace_id,
+                _commit_idx: self.get_store().commit_index(),
+                raft_messages: persist_messages,
+            },
+            trackers,
+        );
         self.raft_group.advance_append_async(ready);
         let handle_end = tikv_util::time::Instant::now_coarse();
         let handle_duration = handle_end.saturating_duration_since(handle_start);
@@ -2680,6 +2756,17 @@ impl PreprocessRef<'_> {
         entry: &Entry,
     ) -> PreprocessResult {
         debug_assert!(entry.index > 0, "{} invalid entry: {:?}", self.tag(), entry);
+        // A committed Ready may produce metadata without appending any entries.
+        // Keep the veto monotonic, including when this entry was preprocessed
+        // already and the duplicate check below skips its semantic effects.
+        let barrier_reason = if ctx.cfg.io_worker_keyspace_fairness {
+            BarrierReason::for_entry(entry)
+        } else {
+            None
+        };
+        if let Some(reason) = barrier_reason {
+            ctx.writes.require_barrier(reason);
+        }
         if *self.preprocessed_index > 0 && entry.index <= *self.preprocessed_index {
             return PreprocessResult::Rejected {
                 reason: RejectedReason::Duplicated,
@@ -2696,6 +2783,9 @@ impl PreprocessRef<'_> {
                         return preprocess_result;
                     }
                 } else if is_txn_file_ref(custom_req.get_data()) {
+                    if barrier_reason.is_some() {
+                        ctx.writes.require_barrier(BarrierReason::TxnFile);
+                    }
                     if let Err(err) = self.preprocess_txn_file_ref(ctx, entry, custom_req) {
                         return PreprocessResult::Rejected {
                             reason: RejectedReason::PreprocessError,
@@ -2720,8 +2810,14 @@ impl PreprocessRef<'_> {
                         };
                     }
                 } else if admin.has_prepare_merge() {
+                    if barrier_reason.is_some() {
+                        ctx.writes.require_barrier(BarrierReason::Merge);
+                    }
                     self.preprocess_prepare_merge(ctx, entry, &cmd);
                 } else if admin.has_rollback_merge() {
+                    if barrier_reason.is_some() {
+                        ctx.writes.require_barrier(BarrierReason::Merge);
+                    }
                     self.preprocess_rollback_merge(ctx, entry, &cmd);
                 } else if admin.has_commit_merge() {
                     self.preprocess_commit_merge(ctx, entry, &cmd);
@@ -2741,12 +2837,25 @@ impl PreprocessRef<'_> {
     ) -> PreprocessResult {
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
         let mut cs = custom_log.get_change_set().unwrap();
+        if ctx.cfg.io_worker_keyspace_fairness && BarrierReason::for_entry(entry).is_some() {
+            let reason = if cs.has_initial_flush() || cs.has_flush() {
+                BarrierReason::Flush
+            } else if cs.has_compaction()
+                || cs.has_major_compaction()
+                || cs.has_columnar_compaction()
+            {
+                BarrierReason::Compaction
+            } else {
+                BarrierReason::EngineMeta
+            };
+            ctx.writes.require_barrier(reason);
+        }
         cs.set_sequence(entry.get_index());
         let peer_id = self.peer_id();
         let region_id = self.region_id();
         let tag = self.tag();
-        let opt_parent_id = self.parent_id();
         let shard_meta = self.shard_meta();
+        let recovery_dependency = RecoveryDependency::from_meta(shard_meta, region_id);
         let mut rejected = None;
         if shard_meta.ver != cs.get_shard_ver() {
             rejected = Some(PreprocessResult::Rejected {
@@ -2934,14 +3043,14 @@ impl PreprocessRef<'_> {
             if ctx.cfg.enable_kv_engine_meta_diff {
                 write_engine_meta_diff(
                     ctx.raft,
-                    ctx.raft_wb,
+                    &mut ctx.writes,
                     peer_id,
                     shard_meta,
                     Some(&cs),
                     ctx.cfg.kv_engine_meta_diff_rewrite_percent,
                 );
             } else {
-                write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
+                write_engine_meta(&mut ctx.writes, peer_id, shard_meta);
             }
             (reload_snap, prepare_type)
         };
@@ -2970,10 +3079,18 @@ impl PreprocessRef<'_> {
                 );
             }
         }
-        if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
-            if let Some(parent_id) = opt_parent_id {
-                ctx.add_remove_dependent(parent_id, self.region_id());
-            }
+        let release_cause = if cs.has_initial_flush() {
+            Some("initial_flush")
+        } else if cs.has_restore_shard() {
+            Some("restore_shard")
+        } else if cs.has_snapshot() {
+            Some("change_set_snapshot")
+        } else {
+            None
+        };
+        if let (Some(edge), Some(cause)) = (recovery_dependency, release_cause) {
+            ctx.writes
+                .defer_remove_dependent(DependencyRelease::new(edge, cause));
         }
 
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
@@ -3009,7 +3126,13 @@ impl PreprocessRef<'_> {
             "{} preprocess_restore_shard: new_region: {:?}",
             tag, new_region
         );
-        write_peer_state(ctx.raft_wb, peer_id, &new_region, PeerState::Normal, None);
+        write_peer_state(
+            &mut ctx.writes,
+            peer_id,
+            &new_region,
+            PeerState::Normal,
+            None,
+        );
         *self.preprocessed_region = Some(new_region);
 
         // Set raft term & index.
@@ -3127,8 +3250,18 @@ impl PreprocessRef<'_> {
             shard_meta.get_property(ENCRYPTION_META_KEY),
             &properties_helper,
         );
+        // A split writes the parent and its new children as one atomic Raft
+        // engine batch. Keep it as an ordering barrier for fair scheduling.
+        ctx.writes.require_barrier(BarrierReason::Split);
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
         let new_metas = shard_meta.apply_split(&split, entry.index, RAFT_INIT_LOG_INDEX);
+        info!("raft region split preprocessed";
+            "store_id" => ctx.store_id,
+            "raft_index" => entry.index,
+            "cause" => "split",
+            "source" => ?RegionTrace::from_meta(shard_meta),
+            "results" => ?new_metas.iter().map(RegionTrace::from_meta).collect::<Vec<_>>(),
+        );
         let mut cs = shard_meta.to_change_set();
         cs.set_split(split);
         cs.set_sequence(entry.index);
@@ -3145,7 +3278,7 @@ impl PreprocessRef<'_> {
                     // The new region may restore snapshot in the same batch, so we should check
                     // raft_wb too.
                     || ctx
-                        .raft_wb
+                        .writes
                         .get_state(new_peer_id, KV_ENGINE_META_KEY)
                         .is_some()
                 {
@@ -3160,26 +3293,32 @@ impl PreprocessRef<'_> {
                     continue;
                 }
                 write_peer_state(
-                    ctx.raft_wb,
+                    &mut ctx.writes,
                     new_peer_id,
                     new_region,
                     PeerState::Normal,
                     None,
                 );
-                write_engine_meta(ctx.raft_wb, new_peer_id, new_meta);
+                write_engine_meta(&mut ctx.writes, new_peer_id, new_meta);
                 let region_version = new_region.get_region_epoch().get_version();
                 let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(new_region.get_start_key())
                     .unwrap_or_default();
                 write_initial_raft_state(
-                    ctx.raft_wb,
+                    &mut ctx.writes,
                     new_peer_id,
                     new_region.get_id(),
                     region_version,
                     keyspace_id,
                 );
             }
-            ctx.raft
-                .add_dependent(self.region_id(), new_region.get_id());
+            if ctx
+                .raft
+                .add_dependent(self.region_id(), new_region.get_id())
+            {
+                if let Some(edge) = RecoveryDependency::from_meta(new_meta, new_region.get_id()) {
+                    edge.log(ctx.store_id, "established", "split");
+                }
+            }
         }
         ctx.apply_msgs
             .msgs
@@ -3203,14 +3342,14 @@ impl PreprocessRef<'_> {
             PeerState::Normal
         };
         write_peer_state(
-            ctx.raft_wb,
+            &mut ctx.writes,
             self.peer_id(),
             new_region,
             peer_state,
             merge_state,
         );
         // NOTE: We write the whole meta here in case of corner case.
-        write_engine_meta(ctx.raft_wb, self.peer_id(), new_meta);
+        write_engine_meta(&mut ctx.writes, self.peer_id(), new_meta);
         // The raft state key changed when region version change, we need to set it
         // here. We handle committed entries before update peer storage's raft
         // state, so the peer storage's raft state may not be update to date, we
@@ -3302,9 +3441,17 @@ impl PreprocessRef<'_> {
         merge_state.set_target(prepare_merge.get_target().to_owned());
         merge_state.set_commit(entry.index);
         merge_state.set_min_index(prepare_merge.get_min_index());
-        let parent_meta = self.shard_meta().clone();
-        let mut new_meta = parent_meta;
+        let mut new_meta = self.shard_meta().clone();
+        let source = RegionTrace::from_meta(&new_meta);
         new_meta.prepare_merge(entry.index);
+        log_merge(
+            ctx.store_id,
+            entry.index,
+            "prepare_merge",
+            source,
+            RegionTrace::from_region(prepare_merge.get_target()),
+            &new_meta,
+        );
         new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         self.update_meta_on_version_change(ctx, &new_meta, &region, Some(merge_state.clone()));
         *self.pending_merge_state = Some(merge_state);
@@ -3321,7 +3468,8 @@ impl PreprocessRef<'_> {
         if self.pending_merge_state.is_none() {
             panic!("{} pending merge state is none", self.tag());
         }
-        let pending_commit = self.pending_merge_state.as_ref().unwrap().get_commit();
+        let pending_merge = self.pending_merge_state.as_ref().unwrap();
+        let pending_commit = pending_merge.get_commit();
         if commit != 0 && pending_commit != commit {
             panic!(
                 "{} rollbacks a wrong merge: {} != {}",
@@ -3330,6 +3478,7 @@ impl PreprocessRef<'_> {
                 commit
             );
         }
+        let target = RegionTrace::from_region(pending_merge.get_target());
         self.clear_merge_in_mem_data();
 
         let mut region = self.get_preprocessed_region().clone();
@@ -3344,7 +3493,16 @@ impl PreprocessRef<'_> {
         // to kvengine.
         let initial_flush_seq = new_meta.seq;
 
+        let source = RegionTrace::from_meta(&new_meta);
         new_meta.rollback_merge(entry.index);
+        log_merge(
+            ctx.store_id,
+            entry.index,
+            "rollback_merge",
+            source,
+            target,
+            &new_meta,
+        );
         self.update_meta_on_version_change(ctx, &new_meta, &region, None);
         ctx.apply_msgs
             .msgs
@@ -3357,6 +3515,9 @@ impl PreprocessRef<'_> {
         entry: &Entry,
         req: &RaftCmdRequest,
     ) {
+        // Commit-merge persists the target update and source tombstone
+        // atomically, potentially across keyspaces while metadata converges.
+        ctx.writes.require_barrier(BarrierReason::Merge);
         let commit_merge = req.get_admin_request().get_commit_merge();
         let source_region = commit_merge.get_source();
         let source_peer_id = get_peer_id_by_store_id(source_region, self.peer.store_id).unwrap();
@@ -3365,7 +3526,16 @@ impl PreprocessRef<'_> {
         let source_meta_bytes = commit_merge.get_source_meta();
         source.merge_from_bytes(source_meta_bytes).unwrap();
         let source_meta = ShardMeta::new(self.peer.store_id, &source);
+        let target = RegionTrace::from_meta(&new_meta);
         new_meta.commit_merge(&source_meta, entry.index);
+        log_merge(
+            ctx.store_id,
+            entry.index,
+            "commit_merge",
+            RegionTrace::from_meta(&source_meta),
+            target,
+            &new_meta,
+        );
         new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         let merged_region = new_merged_region(source_region, self.get_preprocessed_region());
         self.update_meta_on_version_change(ctx, &new_meta, &merged_region, None);
@@ -3376,7 +3546,7 @@ impl PreprocessRef<'_> {
         merge_state.set_commit(commit_merge.commit);
         merge_state.set_target(self.region.clone());
         write_peer_state(
-            ctx.raft_wb,
+            &mut ctx.writes,
             source_peer_id,
             source_region,
             PeerState::Tombstone,
@@ -3433,7 +3603,7 @@ impl PreprocessRef<'_> {
         ) {
             if region_has_peer(&region, self.peer_id()) {
                 write_peer_state(
-                    ctx.raft_wb,
+                    &mut ctx.writes,
                     self.peer_id(),
                     &region,
                     PeerState::Normal,
@@ -3507,8 +3677,9 @@ impl Peer {
         }
 
         if self.get_store().truncated_index() < idx && idx <= applied_index {
+            ctx.persist.require_barrier(BarrierReason::LogTruncate);
             self.mut_store()
-                .truncate_raft_log(&mut ctx.raft_wb, idx, term);
+                .truncate_raft_log(ctx.persist.unclassified_writes(), idx, term);
             self.pending_truncate = None;
             info!(
                 "{} truncate pending raft log, term {} index {}",
@@ -3939,13 +4110,14 @@ impl Peer {
     /// Propose a request.
     ///
     /// Return true means the request has been proposed successfully.
-    pub fn propose(
+    pub(super) fn propose(
         &mut self,
         ctx: &mut RaftContext,
         trace_ctx: TraceContext,
         mut cb: Callback,
         req: RaftCmdRequest,
         mut err_resp: RaftCmdResponse,
+        inline_mvcc: bool,
     ) -> bool {
         if self.pending_remove {
             return false;
@@ -3972,7 +4144,7 @@ impl Peer {
             }
             RequestPolicy::ProposeNormal => {
                 // TODO: check disk usage.
-                self.propose_normal(ctx, req)
+                self.propose_normal(ctx, req, inline_mvcc)
             }
             RequestPolicy::ProposeTransferLeader => {
                 return self.propose_transfer_leader(ctx, req, cb);
@@ -4488,7 +4660,7 @@ impl Peer {
         // update leader lease.
         if self.leader_lease.inspect(Some(now)) == LeaseState::Suspect {
             let req = RaftCmdRequest::default();
-            if let Ok(Either::Left(index)) = self.propose_normal(ctx, req) {
+            if let Ok(Either::Left(index)) = self.propose_normal(ctx, req, false) {
                 let p = Proposal {
                     is_conf_change: false,
                     index,
@@ -4631,6 +4803,7 @@ impl Peer {
         &mut self,
         raft_ctx: &mut RaftContext,
         req: &mut RaftCmdRequest,
+        inline_mvcc: bool,
     ) -> Result<ProposalContext> {
         raft_ctx
             .global
@@ -4647,6 +4820,24 @@ impl Peer {
             } else if self.has_encryption_key() {
                 // only encrypt entry with user data.
                 ctx.insert(ProposalContext::ENCRYPTED);
+            }
+            // The ordinary transaction encoder grants permission. Check the
+            // final envelope after proposal hooks before recording it in Raft.
+            if inline_mvcc
+                && !ctx.contains(ProposalContext::PRE_PROCESS)
+                && !req.has_admin_request()
+                && req.get_requests().is_empty()
+                && req.get_header().get_flags() & !WriteBatchFlags::ONE_PC.bits() == 0
+                && req.get_unknown_fields().iter().next().is_none()
+                && req
+                    .get_custom_request()
+                    .get_unknown_fields()
+                    .iter()
+                    .next()
+                    .is_none()
+                && matches!(data, [_, 0, ..])
+            {
+                ctx.insert(ProposalContext::INDEPENDENT_PEER_PERSIST);
             }
         } else if req.has_admin_request() {
             match req.get_admin_request().get_cmd_type() {
@@ -4687,6 +4878,7 @@ impl Peer {
         &mut self,
         raft_ctx: &mut RaftContext,
         mut req: RaftCmdRequest,
+        inline_mvcc: bool,
     ) -> Result<Either<u64, u64>> {
         if Self::is_encryption_meta_change_request(&req) {
             if !self.has_applied_to_current_term() {
@@ -4789,7 +4981,7 @@ impl Peer {
         }
 
         // TODO: validate request for unexpected changes.
-        let ctx = match self.pre_propose(raft_ctx, &mut req) {
+        let ctx = match self.pre_propose(raft_ctx, &mut req, inline_mvcc) {
             Ok(ctx) => ctx,
             Err(e) => {
                 if !matches!(e, Error::PendingPrepareMerge(_)) {
@@ -4844,12 +5036,17 @@ impl Peer {
             self.region_id,
             None
         )));
+        let data_len = data.len();
         self.raft_group.propose(ctx.to_vec(), data)?;
         if self.next_proposal_index() == propose_index {
             // The message is dropped silently, this usually due to leader absence
             // or transferring leader. Both cases can be considered as NotLeader error.
             return Err(Error::NotLeader(self.region_id, None));
         }
+        raft_ctx
+            .raft_metrics
+            .propose_log_size
+            .observe(data_len as f64);
         Ok(Either::Left(propose_index))
     }
 
@@ -5025,6 +5222,10 @@ impl Peer {
         );
 
         let propose_index = self.next_proposal_index();
+        let data_len = match cc.as_v1() {
+            Some(cc) => cc.compute_size(),
+            None => cc.as_v2().compute_size(),
+        };
         self.raft_group
             .propose_conf_change(ProposalContext::SYNC_LOG.to_vec(), cc)?;
         if self.next_proposal_index() == propose_index {
@@ -5033,6 +5234,7 @@ impl Peer {
             return Err(Error::NotLeader(self.region_id, None));
         }
 
+        ctx.raft_metrics.propose_log_size.observe(data_len as f64);
         Ok(propose_index)
     }
 
@@ -5263,7 +5465,7 @@ impl Peer {
 
         // Propose the locks - errors will be handled by the caller which will
         // call post_propose_fail to reset the status.
-        self.propose_normal(raft_ctx, cmd)?;
+        self.propose_normal(raft_ctx, cmd, false)?;
         Ok(())
     }
 
@@ -5701,13 +5903,6 @@ impl<'a> PreprocessRef<'a> {
         PeerTag::new(self.store_id(), RegionIdVer::from_region(self.region))
     }
 
-    fn parent_id(&self) -> Option<u64> {
-        self.shard_meta
-            .as_ref()
-            .and_then(|m| m.parent.as_ref())
-            .map(|p| p.id)
-    }
-
     fn shard_meta(&self) -> &ShardMeta {
         self.shard_meta.as_ref().unwrap()
     }
@@ -5718,12 +5913,8 @@ impl<'a> PreprocessRef<'a> {
 
     pub fn write_raft_state(&mut self, ctx: &mut PreprocessContext<'_>) {
         debug!("{} write raft state {:?}", self.tag(), self.raft_state);
-        write_raft_state(
-            ctx.raft_wb,
-            self.peer_id(),
-            self.shard_meta(),
-            self.raft_state,
-        );
+        ctx.writes
+            .write_raft_state(self.peer_id(), self.shard_meta(), self.raft_state);
     }
 
     // Keep consistent with Peer::clear_merge_in_mem_data.
@@ -5733,11 +5924,103 @@ impl<'a> PreprocessRef<'a> {
     }
 }
 
+/// Write access shared by online preprocessing and offline replay.
+///
+/// Online generic mutations automatically veto independent persistence. Offline
+/// replay keeps its existing raw write batch and does not enter the live queue.
+pub struct PreprocessWrites<'a> {
+    target: PreprocessWriteTarget<'a>,
+}
+
+enum PreprocessWriteTarget<'a> {
+    Online(&'a mut PersistBatch),
+    Offline {
+        batch: &'a mut rfengine::WriteBatch,
+        remove_dependents: &'a mut Vec<(u64, u64)>,
+    },
+}
+
+impl<'a> PreprocessWrites<'a> {
+    fn online(batch: &'a mut PersistBatch) -> Self {
+        Self {
+            target: PreprocessWriteTarget::Online(batch),
+        }
+    }
+
+    /// Borrows an offline replay batch; it cannot authorize live reordering.
+    pub fn offline(
+        batch: &'a mut rfengine::WriteBatch,
+        remove_dependents: &'a mut Vec<(u64, u64)>,
+    ) -> Self {
+        Self {
+            target: PreprocessWriteTarget::Offline {
+                batch,
+                remove_dependents,
+            },
+        }
+    }
+
+    fn require_barrier(&mut self, reason: BarrierReason) {
+        if let PreprocessWriteTarget::Online(batch) = &mut self.target {
+            batch.require_barrier(reason);
+        }
+    }
+
+    fn defer_remove_dependent(&mut self, release: DependencyRelease) {
+        match &mut self.target {
+            PreprocessWriteTarget::Online(batch) => batch.defer_remove_dependent(release),
+            PreprocessWriteTarget::Offline {
+                remove_dependents, ..
+            } => remove_dependents.push((release.edge.parent.id, release.edge.dependent.id)),
+        }
+    }
+
+    fn write_raft_state(&mut self, peer_id: u64, meta: &ShardMeta, state: &RaftState) {
+        match &mut self.target {
+            PreprocessWriteTarget::Online(batch) => batch.write_raft_state(peer_id, meta, state),
+            PreprocessWriteTarget::Offline { batch, .. } => {
+                write_raft_state(batch, peer_id, meta, state)
+            }
+        }
+    }
+
+    /// Takes dependency cleanup produced by offline replay.
+    ///
+    /// Live cleanup is owned by the IO worker and cannot be removed here.
+    pub fn take_offline_remove_dependents(&mut self) -> Vec<(u64, u64)> {
+        match &mut self.target {
+            PreprocessWriteTarget::Offline {
+                remove_dependents, ..
+            } => mem::take(*remove_dependents),
+            PreprocessWriteTarget::Online(_) => panic!("live dependencies must follow persistence"),
+        }
+    }
+}
+
+impl std::ops::Deref for PreprocessWrites<'_> {
+    type Target = rfengine::WriteBatch;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.target {
+            PreprocessWriteTarget::Online(batch) => batch,
+            PreprocessWriteTarget::Offline { batch, .. } => batch,
+        }
+    }
+}
+
+impl std::ops::DerefMut for PreprocessWrites<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.target {
+            PreprocessWriteTarget::Online(batch) => batch.unclassified_writes(),
+            PreprocessWriteTarget::Offline { batch, .. } => batch,
+        }
+    }
+}
+
 pub struct PreprocessContext<'a> {
     pub store_id: u64,
     pub raft: &'a rfengine::RfEngine,
-    pub raft_wb: &'a mut rfengine::WriteBatch,
-    pub remove_dependents: &'a mut Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+    pub writes: PreprocessWrites<'a>,
     pub apply_msgs: &'a mut ApplyMsgs,
     pub cfg: &'a Config,
     pub destroying: &'a mut std::collections::HashSet<u64>,
@@ -5749,8 +6032,7 @@ impl<'a> PreprocessContext<'a> {
         PreprocessContext {
             store_id: raft_ctx.store_id(),
             raft: &raft_ctx.global.engines.raft,
-            raft_wb: &mut raft_ctx.raft_wb,
-            remove_dependents: &mut raft_ctx.remove_dependents,
+            writes: PreprocessWrites::online(&mut raft_ctx.persist),
             apply_msgs: &mut raft_ctx.apply_msgs,
             cfg: &raft_ctx.cfg,
             destroying: &mut raft_ctx.global.destroying,
@@ -5776,13 +6058,6 @@ impl<'a> PreprocessContext<'a> {
             PreprocessScene::Restore => None,
             PreprocessScene::MergedEngine { router } => *router,
         }
-    }
-
-    // Region(dependent_id) depends on Region(parent_id).
-    // Remove dependent will be done after preprocess is persisted.
-    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1540.
-    pub fn add_remove_dependent(&mut self, parent_id: u64, dependent_id: u64) {
-        self.remove_dependents.push((parent_id, dependent_id));
     }
 
     pub fn build_apply_msg_for_replication(&mut self, entries: Vec<Entry>) {
@@ -5862,6 +6137,148 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn test_independent_peer_persist_context_rejects_missing_and_control_flags() {
+        // Check all flag combinations, including future/unknown bits. Encryption
+        // is the only additional flag allowed alongside the explicit marker.
+        for flags in 0..=u8::MAX {
+            let expected = flags == 0x20 || flags == 0x30;
+            assert_eq!(
+                ProposalContext::allows_independent_peer_persist(&[flags]),
+                expected,
+                "flags={flags:#04x}"
+            );
+        }
+        for malformed in [vec![], vec![0x20, 0], vec![0x30, 0, 0]] {
+            assert!(!ProposalContext::allows_independent_peer_persist(
+                &malformed
+            ));
+        }
+    }
+
+    #[test]
+    fn test_cold_trim_releases_empty_peer_queues() {
+        use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm};
+
+        set_properties(Some(GroupProperties::default()));
+        let (engines, _dir) = new_test_engines();
+        let mut fsm = new_test_peer_fsm(engines, &initial_region(1, 1, 1)).unwrap();
+        let peer = &mut fsm.peer;
+        peer.proposals.queue.reserve(8);
+        peer.cmd_epoch_checker.proposed_admin_cmd.reserve(8);
+        peer.peers_start_pending_time.reserve(8);
+        peer.down_peer_ids.reserve(8);
+        peer.check_stale_peers.reserve(8);
+
+        peer.trim_for_cold();
+        assert_eq!(peer.proposals.queue.capacity(), 0);
+        assert_eq!(peer.cmd_epoch_checker.proposed_admin_cmd.capacity(), 0);
+        assert_eq!(peer.peers_start_pending_time.capacity(), 0);
+        assert_eq!(peer.down_peer_ids.capacity(), 0);
+        assert_eq!(peer.check_stale_peers.capacity(), 0);
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_pre_propose_marks_only_inline_mvcc_independently_of_local_fairness() {
+        use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};
+
+        set_properties(Some(GroupProperties::default()));
+        let (engines, _tmp_dir) = new_test_engines();
+        let mut fsm = new_test_peer_fsm(engines.clone(), &initial_region(1, 1, 1)).unwrap();
+        let mut raft_ctx = new_test_raft_ctx(engines, None);
+
+        let mut builder = CustomBuilder::new();
+        builder.set_type(CustomRaftLogType::PessimisticLock);
+        builder.append_lock(b"key", b"value");
+        let mut write = RaftCmdRequest::default();
+        write.set_custom_request(builder.build());
+
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&kvenginepb::ChangeSet::default());
+        let mut metadata = RaftCmdRequest::default();
+        metadata.set_custom_request(builder.build());
+
+        let mut builder = CustomBuilder::new();
+        builder.set_txn_file(&kvenginepb::TxnFileRef::default());
+        let mut txn_file = RaftCmdRequest::default();
+        txn_file.set_custom_request(builder.build());
+
+        let mut malformed = write.clone();
+        malformed.mut_custom_request().mut_data()[1] = 1;
+        let mut one_pc = write.clone();
+        one_pc
+            .mut_header()
+            .set_flags(WriteBatchFlags::ONE_PC.bits());
+        let mut control = write.clone();
+        control
+            .mut_header()
+            .set_flags(WriteBatchFlags::FLASHBACK.bits());
+        let mut mixed_admin = write.clone();
+        mixed_admin
+            .mut_admin_request()
+            .set_cmd_type(AdminCmdType::CompactLog);
+        let mut mixed_request = write.clone();
+        mixed_request.mut_requests().push(Default::default());
+        let mut unknown_field = write.clone();
+        unknown_field.mut_unknown_fields().add_varint(1000, 1);
+        let mut unknown_custom_field = write.clone();
+        unknown_custom_field
+            .mut_custom_request()
+            .mut_unknown_fields()
+            .add_varint(1000, 1);
+
+        for fairness in [false, true] {
+            raft_ctx.cfg.io_worker_keyspace_fairness = fairness;
+            for encrypted in [false, true] {
+                fsm.peer.encryption_state = if encrypted {
+                    EncryptionState::Ready(EncryptionKey::new(
+                        vec![],
+                        vec![0; 32],
+                        cloud_encryption::KEY_TYPE_AES_256_CTR,
+                    ))
+                } else {
+                    EncryptionState::Disabled
+                };
+                for (mut req, inline_mvcc, allowed) in [
+                    (write.clone(), true, true),
+                    (write.clone(), false, false),
+                    (one_pc.clone(), true, true),
+                    (control.clone(), true, false),
+                    (metadata.clone(), true, false),
+                    (txn_file.clone(), true, false),
+                    (malformed.clone(), true, false),
+                    (mixed_admin.clone(), true, false),
+                    (mixed_request.clone(), true, false),
+                    (unknown_field.clone(), true, false),
+                    (unknown_custom_field.clone(), true, false),
+                ] {
+                    let context = fsm
+                        .peer
+                        .pre_propose(&mut raft_ctx, &mut req, inline_mvcc)
+                        .unwrap();
+                    assert_eq!(
+                        context.contains(ProposalContext::INDEPENDENT_PEER_PERSIST),
+                        allowed,
+                        "fairness={fairness}, encrypted={encrypted}, req={req:?}"
+                    );
+                    assert_eq!(
+                        ProposalContext::allows_independent_peer_persist(&context.to_vec()),
+                        allowed
+                    );
+                    if allowed {
+                        assert_eq!(context.contains(ProposalContext::ENCRYPTED), encrypted);
+                    }
+                }
+            }
+        }
+        mark_shutdown();
+    }
+
     fn region_with_range(start: &[u8], end: &[u8]) -> Region {
         let mut region = Region::default();
         region.set_start_key(start.to_vec());
@@ -5912,6 +6329,29 @@ mod tests {
     }
 
     #[test]
+    fn test_online_preprocess_generic_write_preserves_barrier_after_reset() {
+        let mut batch = PersistBatch::new();
+        {
+            let mut writes = PreprocessWrites::online(&mut batch);
+            assert!(writes.get_state(1, b"metadata").is_none());
+            writes.set_state(1, 10, 42, b"metadata", b"value");
+            // Removing the final raw write cannot remove the operation's veto.
+            writes.reset();
+        }
+        assert!(batch.is_barrier());
+        assert!(batch.has_work());
+    }
+
+    #[test]
+    fn test_online_preprocess_read_does_not_restrict_independent_work() {
+        let mut batch = PersistBatch::new();
+        let writes = PreprocessWrites::online(&mut batch);
+        assert!(writes.get_state(1, b"metadata").is_none());
+        assert!(!batch.is_barrier());
+        assert!(!batch.has_work());
+    }
+
+    #[test]
     fn test_build_prepared_msg_for_replication_preserves_apply_generation() {
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
         let mut raft_wb = rfengine::WriteBatch::new();
@@ -5924,8 +6364,7 @@ mod tests {
         let mut ctx = PreprocessContext {
             store_id: 1,
             raft: &engines.raft,
-            raft_wb: &mut raft_wb,
-            remove_dependents: &mut remove_dependents,
+            writes: PreprocessWrites::offline(&mut raft_wb, &mut remove_dependents),
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
             destroying: &mut destroying,

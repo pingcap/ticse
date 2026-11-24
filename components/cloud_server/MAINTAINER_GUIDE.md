@@ -228,7 +228,8 @@ Key steps.
 - Initialize logging (`setup::initial_logger`).
 - Print build version and resource quota.
 - Check critical environment variables and set panic hooks.
-- Build `SecurityManager` for TLS and certificate validation.
+- Apply environment overrides before building `SecurityManager`, so TLS consumers
+  and the effective security config use the same certificate paths.
 - Build gRPC environment with thread count from CPU quota.
 - Connect to PD and fetch the cluster id.
 - Choose DFS implementation based on config.
@@ -312,6 +313,24 @@ Important invariant.
 ## Config controller and online config
 cloud_server uses ConfigController to manage runtime configuration changes.
 It is created during init_config and passed to status server and modules.
+
+Candidate resolution lives in `src/config_reload.rs`: reuse startup parsing,
+overrides, and validation, never `prepare` or `init_config` (which initialize and
+persist). File-based reload requires an original startup config path; never adopt
+validation's generated `last_tikv.toml` fallback. Retain parsed CLI defaults and
+the pre-validation memory throttling threshold alongside the validated config.
+TLS uses the environment-overridden security config and is compared through the
+validated config.
+Validation never publishes compression metrics; startup publishes the active
+settings after the persisted-config compatibility check, not while validating
+candidates or historical settings. Serde-visible comparison
+(`tikv::config::reload`) must precede the partial online diff. Serde alone controls
+field visibility and precision: omitted fields, even runtime-affecting ones, are
+not compared, and no round-trip or typed-equality coverage check is performed.
+Candidate validation remains separate; diagnostics expose field paths, never
+comparison values. Override diagnostics match names literally rather than
+duplicating compatibility migrations, so legacy names may be missing or retain
+their old spelling; effective config resolution still applies compatibility.
 
 Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
@@ -466,6 +485,10 @@ Why two layers.
 
 IO metrics flusher.
 - IO stats are collected from either the OS collector or the rate limiter.
+- Proc accounting derives `Other` from process I/O minus classified thread I/O.
+  Only threads that change I/O type need TLS registration. Process sampling must
+  precede the thread snapshot and flush; incomplete samples keep `Other` unchanged.
+  Sampling skew can delay `Other` increments until a later collection.
 - A background task periodically flushes IO metrics to Prometheus.
 
 ### Kubernetes disk capacity check
@@ -541,7 +564,12 @@ Key usage points.
 It bridges storage requests to rfstore via Raft commands.
 
 ### Purpose
-- Convert Storage write and read calls into Raft commands.
+- Convert Storage write and read calls into Raft commands. MVCC modifications
+  carry an unversioned `Key` and a separate timestamp (`PutVersion` / `DeleteVersion`);
+  lock records use `PutLock` / `DeleteLock` with no CF argument. Generic fixture
+  KV writes live only on BTreeEngine. All point modifications reject timestamp
+  suffixes. Generic Raft requests own timestamp encoding/decoding; BTreeEngine
+  writes never infer versions from keys.
 - Provide async write and snapshot APIs for Storage.
 - Track write progress and provide proposed and committed events.
 
@@ -555,6 +583,8 @@ Key stages.
 2. Convert `WriteData` into a custom raft log request.
 3. Build request header and set flags (one_pc, stale read, etc).
 4. Send to rfstore with a callback that completes the WriteRes stream.
+   Only ordinary inline MVCC encoding grants Raft IO reorder permission.
+   The generic command path, file-backed transactions, and flashback stay ordered.
 5. Update metrics based on result and duration.
 
 Why a stream.
@@ -893,7 +923,7 @@ Thread load tracking.
 - The load signal is used to report system pressure and guide batching.
 
 ### Streaming request pattern
-Streaming RPCs (coprocessor_stream, batch_commands, raft) use streams.
+Coprocessor requests use unary responses. BatchCommands and Raft use streams.
 They use async tasks and channels to decouple request handling.
 
 Design rationale.
@@ -905,7 +935,92 @@ batch_commands is a duplex stream for heterogeneous requests.
 It accepts a stream of requests and returns a stream of responses.
 
 Key behaviors.
-- Request handlers are spawned on the tokio runtime.
+- Register through `KvService::register_services`: its raw BatchCommands handler
+  must follow the generated service registration to replace that method path.
+- The raw handler uses `MessageReader` and `GrpcSlice`; protobuf adapters run
+  when the request and response tasks are polled.
+  `server.rpc-worker.tasks` is a comma-separated string selecting which tasks
+  run on the unified read pool, for example `"stream-recv,stream-send"`:
+  `stream-recv` receives and decodes requests; `stream-send` encodes and sends
+  responses. An empty string disables offloading. Whitespace around each name
+  and duplicate names are ignored. `all` selects all current and future
+  categories, including when mixed with other valid names. Unknown names and
+  empty comma-separated entries, such as `"stream-recv,"`, are rejected even
+  alongside `all`. The selection is represented by a bitset and atomically
+  replaced on online updates.
+  Stream placement is selected at creation, so changes apply to new streams.
+  `handle_batch_commands` accepts request and response `CodecMethod` strategies
+  and routes both directions through `CodecHandle::codec_stream`. The dispatcher
+  uses the `RpcWorkerPool` submission/metrics interface, with `ReadPoolHandle` as
+  its default backend. Codec handles retain submission state weakly and upgrade
+  only around submission; single
+  calls release the upgraded handle before awaiting results. If submission
+  state has expired, selected offloads run inline instead.
+  The raw handler decodes `MessageReader` and encodes `GrpcSlice`; the generated
+  protobuf handler uses inline passthrough strategies because its marshallers
+  perform serialization. Both preserve gRPC errors and response write flags.
+  With a keyspace and `heavy-codec` enabled, each raw message's estimated size
+  is compared with the current `heavy-codec-threshold`. Other messages run inline.
+  Requests use raw body length; responses reuse the batch's payload estimate.
+  The codec returns actual processed bytes for scheduling: raw input length for
+  decoding and serialized output length for encoding. Only inline work counts
+  toward the accumulated 256 KiB checkpoint in each direction.
+
+  All streams and both codec directions for a keyspace share a semaphore
+  controlled by `heavy-codec-backlog-limit-per-keyspace` (default 64).
+  The registry holds only weak references to keyspace contexts. A stream with a
+  keyspace ID holds a strong reference from creation until input EOF or stream
+  drop, even if it processes every message inline. Successive single-call heavy
+  codec offloads for that keyspace can then reuse the context and its limiters,
+  avoiding repeated allocation between calls. Pending offloads also hold a
+  reference until execution admission. Dropping the last strong reference
+  removes the matching registry entry.
+  A slot is acquired before submission and held through queueing and the global
+  concurrency wait, then released before codec execution. When slots are
+  exhausted, further input polling pauses while completed results can still
+  drain. Tasks waiting for admission are not bounded by this limit, so total
+  backlog can exceed it. Workers acquire the shared
+  `heavy-codec-max-concurrency` execution permit before running synchronous
+  codec work. Its default is half the read pool worker count at startup, rounded
+  down with a minimum of 1; the default offload threshold is 8 MiB. Explicit
+  concurrency and backlog limits must be in `1..=65535`. Both limiters
+  observe shared atomic settings on acquisition and
+  resize the existing `ResizableSemaphore`. Shrinking retires permit IDs without
+  cancelling their holders, so outstanding work may temporarily exceed the new
+  capacity. Configuration writes alone do not wake pending acquisitions.
+
+  Worker results use an unbounded channel and can arrive out of order relative
+  to inline results or other workers. Completed results no longer consume a
+  keyspace slot, which was released before execution. Request IDs and write flags
+  stay with each body. Input EOF explicitly releases the producer's sender;
+  output drains until all worker senders are dropped. The local response task
+  monitors receive completion while sending. It drains responses on success
+  and fails the RPC without waiting for pending responses on receive failure.
+  Closing the result receiver lets polled workers exit their concurrency waits.
+  Synchronous codec work already started is not interrupted. Single-call
+  dispatch delivers results through a oneshot collector, while stream workers
+  use an unbounded mpsc collector. Dropping a single-call result future closes
+  its receiver, cancelling queued work and execution-permit waits when polled.
+  A rejected submission falls back to the polling task after releasing the pool
+  handle. It keeps its backlog slot until acquiring execution capacity, then
+  returns the result directly in both modes.
+  Accepted work dropped before execution reports cancellation through the
+  collector. Executor shutdown may leave pending futures alive.
+
+  Local batching uses a 128-response cap and a 1 MiB estimated-byte threshold;
+  an individually oversized response is kept separate. Estimates count payload
+  data rather than protobuf wire sizes, including Get values, coprocessor data,
+  BatchGet/Scan key-value bytes, and ScanLock key data. Forwarded batches use the
+  same estimator without fabricating local duration measurements.
+  Codec workers use `FairCpuTaskType::Codec` and separate `server_decode` /
+  `server_encode` CPU metrics. RPC tasks bypass ordinary read-task admission
+  slots while retaining keyspace fairness and configured CPU admission.
+  A stream without `tikv-keyspace-id` remains on the gRPC executor. Proxy
+  forwarding preserves the header and generated client wire format; its response
+  bridge uses the same caller-provided codec strategy as local responses.
+  If `resource-control.max-read-cpu-ratio` is omitted, startup resolves it to 0.8
+  when `stream-recv` or `stream-send` is selected, and 0.6 otherwise. Explicit
+  values take precedence; online task changes do not resize the startup budget.
 - Responses are multiplexed by request id.
 - A batcher may coalesce get requests into batch_get.
 
@@ -1143,13 +1258,17 @@ can replace the changed generation with a new one whose watermark is zero.
 `SnapAccess` also resamples the write sequence after acquiring `ShardData` so
 snapshot construction cannot pair an old sequence with that new generation.
 Legacy maximum-timestamp requests retain their upgrade-compatible behavior.
+Snapshot endpoints return `NotLeader` and `EpochNotMatch` in an HTTP 200
+`DelegateResponse`. Other Raft errors use a non-success status with a bare
+`errorpb::Error` so older clients stop before decoding a snapshot payload.
 
 Some endpoints limit concurrency explicitly.
 The DFS file read path combines a configurable in-flight request limit with
 kvengine's non-blocking cache-read memory admission.
 Online `capture` and `file_refs` dumps share a separate per-Store semaphore
 sized to half of the Store's CPU quota, rounded down with a minimum concurrency
-of one, and a 512 MiB response limit. Capture also uses a 1 GiB weighted memory
+of one, and a 512 MiB response limit. A leadership check timeout returns HTTP
+503 and releases the dump permit. Capture also uses a 1 GiB weighted memory
 budget, charging twice the captured memtable skiplist KV bytes in 16 MiB units.
 The memory permit remains attached to the response body until it is consumed
 or dropped. These endpoints do not consume the legacy snapshot-cache
@@ -1168,6 +1287,14 @@ Online snapshot control endpoints:
   observation.
 - `GET /kvengine/online-snapshot/file-refs/<region>` returns typed references
   from one stable `SnapAccess` without entering the snapshot dump path.
+- `POST /kvengine/online-snapshot/capture-batch` accepts a bounded JSON list of
+  Region IDs and expected versions at one branch timestamp. It streams V1
+  frames for each Region independently, including its HTTP status and an
+  explicit completion marker. A failed Region does not discard other results.
+  Each batch prefetches under the Store's CPU and memory admission bounds and
+  retains memory permits through body consumption. Responses may arrive in
+  any order; HTTP backpressure bounds prefetch rather than collecting all
+  responses before sending the first one.
 - Online `POST /restore-shard` requests carry `expected_conf_ver`; the status
   server preserves it when routing to the Region leader, while legacy restore
   requests omit it and retain their existing version-only behavior.

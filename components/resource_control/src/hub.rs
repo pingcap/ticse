@@ -25,8 +25,9 @@ use std::{
 use tikv_util::info;
 
 use crate::{
-    AtomicDuration, Config, GlobalInstantUsages, Metric, ResourceEvent, ResourceSubscriber,
-    ResourceType, ResourceUsage, Scope, TimeUnit, Usages, metrics::RESOURCE_CONTROL_TICKS_TOTAL,
+    AtomicDuration, Config, CpuType, GlobalInstantUsages, Metric, Resource, ResourceEvent,
+    ResourceSubscriber, ResourceType, ResourceUsage, Scope, TimeUnit, Usages,
+    metrics::RESOURCE_CONTROL_TICKS_TOTAL,
 };
 
 #[async_trait::async_trait]
@@ -283,7 +284,16 @@ impl EventHub {
     ) -> bool /* stop */ {
         match event {
             ResourceEvent::CollectMetric(metric) => {
-                if !self.enabled.load(Relaxed) {
+                // Load-aware remote coprocessor reads the total CPU even when
+                // resource control is disabled.
+                let is_total_cpu = matches!(
+                    metric.resource,
+                    Resource::Cpu {
+                        cpu_type: CpuType::Total,
+                        ..
+                    }
+                );
+                if !self.enabled.load(Relaxed) && !is_total_cpu {
                     return false;
                 }
                 metrics.push(*metric);

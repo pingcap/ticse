@@ -258,7 +258,7 @@ def Templates() -> Templating:
             template(
                 name="keyspace_id",
                 type="query",
-                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count|rfstore_io_keyspace_persist_stage_seconds_count|rfstore_io_fair_keyspace_pending_units", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
                 data_source=DATASOURCE,
                 hide=SHOW,
                 multi=True,
@@ -279,15 +279,6 @@ def Duration() -> RowPanel:
                 lines=False,
                 stack=True,
                 targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "tikv_raftstore_append_log_duration_seconds",
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="Write Raft Log-" + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
                     target(
                         expr=expr_histogram_quantile(
                             0.99,
@@ -767,12 +758,6 @@ that can make a TiKV instance temporarily unavailable.""",
                         legend_format=r"stall-{{instance}}-{{db}}",
                     ),
                     target(
-                        expr=expr_sum_rate(
-                            "tikv_raftstore_store_write_msg_block_wait_duration_seconds_count",
-                        ),
-                        legend_format=r"store-write-channelfull-{{instance}}",
-                    ),
-                    target(
                         expr=expr_sum(
                             "tikv_raftstore_process_busy",
                             by_labels=["instance", "type"],
@@ -900,7 +885,10 @@ that can make a TiKV instance temporarily unavailable.""",
             ),
             graph_panel(
                 title="Log Replication Rejected",
-                description="The count of Log Replication Reject caused by follower memory insufficient",
+                description=(
+                    "Rate of received Raft append responses rejecting log replication. "
+                    "Includes log index/term conflicts; does not identify the rejection cause."
+                ),
                 targets=[
                     target(
                         expr=expr_sum_rate(
@@ -1063,18 +1051,6 @@ def Server() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Hibernate Peers",
-                description="The number of peers in hibernated state",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_hibernated_peer_state",
-                            by_labels=["instance", "state"],
-                        ),
-                    ),
-                ],
-            ),
-            graph_panel(
                 title="Memory trace",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
@@ -1097,17 +1073,6 @@ def Server() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel(
-                title="Raft Entry Cache Evicts",
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_raft_entries_evict_bytes",
-                        ),
-                    ),
-                ],
-            ),
             graph_panel(
                 title="Resolve address duration",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
@@ -1730,64 +1695,6 @@ def TTL() -> RowPanel:
             ),
         ]
     )
-    layout.row(
-        [
-            graph_panel(
-                title="TTL check progress",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_operator(
-                            expr_sum_rate(
-                                "tikv_ttl_checker_processed_regions",
-                            ),
-                            "/",
-                            expr_sum_rate(
-                                "tikv_raftstore_region_count",
-                                label_selectors=['type="region"'],
-                            ),
-                        ),
-                        legend_format="{{instance}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="TTL checker actions",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_ttl_checker_actions", by_labels=["type"]
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel_histogram_quantiles(
-                title="TTL checker compact duration",
-                description="The time consumed when executing GC tasks",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_ttl_checker_compact_duration",
-            ),
-            stat_panel(
-                title="TTL checker poll interval",
-                format=UNITS.MILLI_SECONDS,
-                targets=[
-                    target(
-                        expr=expr_max(
-                            "tikv_ttl_checker_poll_interval",
-                            label_selectors=['type="tikv_gc_run_interval"'],
-                            by_labels=[],  # override default by instance.
-                        ),
-                    ),
-                ],
-            ),
-        ]
-    )
     return layout.row_panel
 
 
@@ -2187,6 +2094,350 @@ def RaftIO() -> RowPanel:
     return layout.row_panel
 
 
+def RaftIOKeyspaceFairness() -> RowPanel:
+    layout = Layout(title="Raft IO Keyspace Fairness")
+    tenant_selectors = ['keyspace_id=~"$keyspace_id"']
+    store_selectors = ['instance=~"${instance:regex}"']
+
+    def store_gauge(metric, label_selectors=(), by_labels=("instance",)):
+        return expr_max(
+            metric,
+            label_selectors=store_selectors + list(label_selectors),
+            by_labels=list(by_labels),
+            skip_default_instance=True,
+        )
+
+    def store_rate(metric, label_selectors=(), by_labels=("instance",)):
+        return expr_sum_rate(
+            metric,
+            label_selectors=store_selectors + list(label_selectors),
+            by_labels=list(by_labels),
+            skip_default_instance=True,
+        )
+
+    tenant_labels = ["instance", "keyspace_id"]
+    tenant_legend = "{{instance}} / KS{{keyspace_id}}"
+    enabled = expr_operator(
+        store_gauge("rfstore_io_fair_enabled", by_labels=["instance"]), "==", "1"
+    )
+    fair_only_note = (
+        "Available only while Raft IO fairness is enabled. Missing data can also mean "
+        "an older TiKV version, idle workload, or expired keyspace labels. "
+    )
+    tenant_note = (
+        "Each series keeps the Store and keyspace separate. At most 64 explicit "
+        "keyspace IDs are retained per Store; excess IDs share 'other'. Idle labels "
+        "expire after 5 minutes on a subsequent observation. "
+    )
+    snapshot_note = (
+        "Snapshots at worker batch boundaries exclude the selected batch and "
+        "in-flight persist; they are not instantaneous high-water marks. "
+    )
+
+    def fair_only(expression):
+        return expr_operator(expression, "and on(instance)", enabled)
+
+    def panel(title, description, targets, unit=UNITS.SHORT):
+        return graph_panel(
+            title=title,
+            description=description,
+            targets=targets,
+            yaxes=yaxes(left_format=unit),
+            null_point_mode=NULL_AS_NULL,
+        )
+
+    def quantiles(
+        title,
+        metric,
+        description,
+        selectors,
+        labels,
+        legend,
+        fair=False,
+        unit=UNITS.SECONDS,
+        extra_targets=(),
+    ):
+        targets = []
+        for quantile in (0.95, 0.99):
+            expression = expr_histogram_quantile(
+                quantile,
+                metric,
+                label_selectors=store_selectors + selectors,
+                by_labels=labels,
+                skip_default_instance=True,
+            )
+            targets.append(
+                target(
+                    expr=fair_only(expression) if fair else expression,
+                    legend_format=f"P{quantile * 100:.0f} {legend}",
+                )
+            )
+        return panel(title, description, targets + list(extra_targets), unit)
+
+    layout.row(
+        [
+            panel(
+                "Fairness Mode",
+                "Actual IO worker mode: 0 = FIFO, 1 = keyspace fairness. The switch is "
+                "startup-only; this is the running mode, not a pending configuration.",
+                [
+                    target(
+                        expr=store_gauge(
+                            "rfstore_io_fair_enabled", by_labels=["instance"]
+                        )
+                    )
+                ],
+            ),
+            panel(
+                "Queued Work",
+                snapshot_note
+                + "Channel messages include configuration/control messages "
+                "and can expand into multiple persistence units. Fair pending units also "
+                "include barriers. These are different populations: do not add them.",
+                [
+                    target(
+                        expr=store_gauge(
+                            "rfstore_io_channel_pending_tasks", by_labels=["instance"]
+                        ),
+                        legend_format="channel tasks {{instance}}",
+                    ),
+                    target(
+                        expr=fair_only(
+                            store_gauge(
+                                "rfstore_io_fair_pending_units", by_labels=["instance"]
+                            )
+                        ),
+                        legend_format="fair units {{instance}}",
+                    ),
+                ],
+            ),
+            panel(
+                "Active Keyspaces",
+                fair_only_note + snapshot_note + "Counts nonempty keyspace queues, "
+                "excluding idle ledgers and Store-wide barriers. Unaffected by the keyspace filter.",
+                [
+                    target(
+                        expr=fair_only(
+                            store_gauge(
+                                "rfstore_io_fair_active_keyspaces",
+                                by_labels=["instance"],
+                            )
+                        ),
+                        legend_format="{{instance}}",
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            panel(
+                "Keyspace Charged Throughput",
+                fair_only_note
+                + tenant_note
+                + "Selected independently schedulable units "
+                "are charged their estimated bytes with a 4 KiB minimum. Excludes barriers. "
+                "This is scheduling cost, not completed throughput or physical disk bandwidth; "
+                "the sum does not equal the Store counter that also charges barriers.",
+                [
+                    target(
+                        expr=fair_only(
+                            store_rate(
+                                "rfstore_io_fair_keyspace_charged_bytes_total",
+                                label_selectors=tenant_selectors,
+                                by_labels=tenant_labels,
+                            )
+                        ),
+                        legend_format=tenant_legend,
+                    )
+                ],
+                UNITS.BYTES_SEC_IEC,
+            ),
+            panel(
+                "Keyspace Pending Units",
+                fair_only_note
+                + tenant_note
+                + snapshot_note
+                + "Empty queues publish zero; "
+                "Store-wide barriers are not assigned to a keyspace queue.",
+                [
+                    target(
+                        expr=fair_only(
+                            store_gauge(
+                                "rfstore_io_fair_keyspace_pending_units",
+                                label_selectors=tenant_selectors,
+                                by_labels=tenant_labels,
+                            )
+                        ),
+                        legend_format=tenant_legend,
+                    )
+                ],
+            ),
+        ]
+    )
+    sampled_note = (
+        tenant_note
+        + "Available in FIFO and fair modes. Samples one in eight IO batches, "
+        "with one observation per marked-write Ready. No marked writes or low sample "
+        "counts can produce no data. Do not add or subtract stage percentiles. "
+    )
+    layout.row(
+        [
+            quantiles(
+                "Keyspace IO Queue Wait",
+                "rfstore_io_keyspace_persist_stage_seconds",
+                sampled_note + "From producer enqueue/seal to batch merge; excludes "
+                "scheduler and Peer Worker channel time before the IO handoff.",
+                tenant_selectors + ['stage="queue"'],
+                tenant_labels,
+                tenant_legend,
+            ),
+            quantiles(
+                "Keyspace Shared Persist Duration",
+                "rfstore_io_keyspace_persist_stage_seconds",
+                sampled_note
+                + "Engine persist wall time shared by every sampled marked-write "
+                "Ready in the batch. Repeated across keyspaces; the histogram sum cannot "
+                "attribute disk utilization. See Raft IO for physical persist statistics.",
+                tenant_selectors + ['stage="persist"'],
+                tenant_labels,
+                tenant_legend,
+            ),
+        ]
+    )
+    total_entries = store_rate(
+        "rfstore_io_fair_keyspace_mvcc_entries_total",
+        label_selectors=tenant_selectors,
+        by_labels=tenant_labels,
+    )
+    blocked_entries = store_rate(
+        "rfstore_io_fair_keyspace_mvcc_entries_total",
+        label_selectors=tenant_selectors + ['blocked="true"'],
+        by_labels=tenant_labels,
+    )
+    layout.row(
+        [
+            panel(
+                "Barrier Blocked Entry Ratio",
+                fair_only_note
+                + tenant_note
+                + "Blocked / all selected independently schedulable "
+                "marked MVCC entries. Excludes ordinary writes carried inside barriers; not "
+                "a SQL request ratio. Zero denominator is no data, not zero blocking.",
+                [
+                    target(
+                        expr=fair_only(
+                            expr_operator(
+                                expr_operator(blocked_entries, "/", total_entries),
+                                "and",
+                                expr_operator(total_entries, ">", "0"),
+                            )
+                        ),
+                        legend_format=tenant_legend,
+                    )
+                ],
+                UNITS.PERCENT_UNIT,
+            ),
+            quantiles(
+                "Barrier Wait Duration",
+                "rfstore_io_fair_keyspace_barrier_wait_seconds",
+                fair_only_note
+                + tenant_note
+                + "From the first preferred selection blocked "
+                "by a preceding barrier until the last preceding barrier completes. Includes "
+                "draining older work and persisting barriers; not pure barrier CPU or persist "
+                "time. One observation per blocked MVCC unit, not per request.",
+                tenant_selectors,
+                tenant_labels,
+                tenant_legend,
+                fair=True,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            panel(
+                "Barrier Selections by Reason",
+                fair_only_note
+                + "Store-wide selected barriers by primary reason, not counts "
+                "of every log opcode. Unaffected by the keyspace filter.",
+                [
+                    target(
+                        expr=fair_only(
+                            store_rate(
+                                "rfstore_io_fair_barriers_by_reason_total",
+                                by_labels=["instance", "reason"],
+                            )
+                        ),
+                        legend_format="{{instance}} / {{reason}}",
+                    )
+                ],
+                UNITS.OPS_PER_SEC,
+            ),
+            panel(
+                "MVCC Bytes Carried by Barriers",
+                fair_only_note
+                + "Retained marked MVCC payload bytes carried inside selected "
+                "Store-wide barriers, by their primary reason. Not physical WAL bytes or "
+                "fairness charges. Unaffected by the keyspace filter.",
+                [
+                    target(
+                        expr=fair_only(
+                            store_rate(
+                                "rfstore_io_fair_barrier_mvcc_bytes_total",
+                                by_labels=["instance", "reason"],
+                            )
+                        ),
+                        legend_format="{{instance}} / {{reason}}",
+                    )
+                ],
+                UNITS.BYTES_SEC_IEC,
+            ),
+        ]
+    )
+    size_note = (
+        "Estimated write-batch bytes, not physical WAL bytes. FIFO, fair, and barrier "
+        "populations stay separate per Store. An indivisible unit or barrier can exceed "
+        "the batch target without violating ordering or the batching rule. "
+    )
+    layout.row(
+        [
+            quantiles(
+                "Persistence Unit Size",
+                "rfstore_io_persist_unit_estimated_bytes",
+                size_note
+                + "One observation per selected persistence unit, before the 4 KiB charge floor.",
+                [],
+                ["instance", "kind"],
+                "{{instance}} / {{kind}}",
+                unit=UNITS.BYTES_IEC,
+            ),
+            quantiles(
+                "Persist Batch Size",
+                "rfstore_io_persist_batch_estimated_bytes",
+                size_note
+                + "One observation per nonempty physical persist at selection "
+                "and after merging. The target is the actual running worker configuration, "
+                "applied during selection; it is not a physical write size limit.",
+                [],
+                ["instance", "kind", "stage"],
+                "{{instance}} / {{kind}} / {{stage}}",
+                unit=UNITS.BYTES_IEC,
+                extra_targets=[
+                    target(
+                        expr=store_gauge(
+                            "rfstore_io_persist_batch_target_bytes",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="target {{instance}}",
+                    )
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
 def RaftPropose() -> RowPanel:
     layout = Layout(title="Raft Propose")
     layout.row(
@@ -2351,12 +2602,6 @@ def RaftPropose() -> RowPanel:
     )
     layout.row(
         [
-            heatmap_panel(
-                title="Store write handle msg duration",
-                description="The handle duration of each store write task msg",
-                y_axis=yaxis(format=UNITS.SECONDS, decimals=1),
-                metric="tikv_raftstore_store_write_handle_msg_duration_secs_bucket",
-            ),
             heatmap_panel(
                 title="Store write trigger size",
                 description="The distribution of write trigger size",
@@ -3097,12 +3342,6 @@ def LocalReader() -> RowPanel:
                         ),
                         legend_format="{{instance}}-total",
                     ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_raftstore_local_read_executed_stale_read_requests",
-                        ),
-                        legend_format="{{instance}}-stale-read",
-                    ),
                 ],
                 series_overrides=[
                     series_override(
@@ -3749,12 +3988,6 @@ def FlowControl() -> RowPanel:
                         ),
                         legend_format="write-{{instance}}",
                     ),
-                    target(
-                        expr=expr_sum(
-                            "tikv_scheduler_throttle_flow",
-                        ).extra(" != 0"),
-                        legend_format="throttle-{{instance}}",
-                    ),
                 ],
             ),
             heatmap_panel(
@@ -4255,48 +4488,6 @@ def GC() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="GC tasks",
-                description="The count of GC tasks processed by gc_worker",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_gcworker_gc_tasks_vec",
-                            by_labels=["task"],
-                        ),
-                        legend_format="total-{{task}}",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_storage_gc_skipped_counter",
-                            by_labels=["task"],
-                        ),
-                        legend_format="skipped-{{task}}",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_gcworker_gc_task_fail_vec",
-                            by_labels=["task"],
-                        ),
-                        legend_format="failed-{{task}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel_histogram_quantiles(
-                title="GC tasks duration",
-                description="The time consumed when executing GC tasks",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_gcworker_gc_task_duration_vec",
-                label_selectors=['type="$command"'],
-                hide_count=True,
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
                 title="TiDB GC seconds",
                 description="The GC duration",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
@@ -4351,27 +4542,6 @@ def GC() -> RowPanel:
                         .use_shared_pool_selector(),
                         additional_groupby=True,
                         legend_format="{{keyspace_name}} {{type}} {{result}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="TiKV Auto GC Progress",
-                description="Progress of TiKV's GC",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_operator(
-                            expr_sum(
-                                "tikv_gcworker_autogc_processed_regions",
-                                label_selectors=['type="scan"'],
-                            ),
-                            "/",
-                            expr_sum(
-                                "tikv_raftstore_region_count",
-                                label_selectors=['type="region"'],
-                            ),
-                        ),
-                        legend_format="{{instance}}",
                     ),
                 ],
             ),
@@ -4551,38 +4721,6 @@ def GC() -> RowPanel:
             ),
         ]
     )
-    layout.row(
-        [
-            graph_panel(
-                title="GC scan write details",
-                description="GC scan write details",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_gcworker_gc_keys",
-                            label_selectors=['cf="write"'],
-                            by_labels=["key_mode", "tag"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="GC scan default details",
-                description="GC scan default details",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_gcworker_gc_keys",
-                            label_selectors=['cf="default"'],
-                            by_labels=["key_mode", "tag"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-        ]
-    )
     return layout.row_panel
 
 
@@ -4601,19 +4739,6 @@ def Snapshot() -> RowPanel:
                             range_selector="1m",
                             label_selectors=['type="snapshot"'],
                         ),
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Snapshot state count",
-                description="The number of snapshots in different states",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "tikv_raftstore_snapshot_traffic_total",
-                            by_labels=["type"],
-                        ),
-                        additional_groupby=True,
                     ),
                 ],
             ),
@@ -4645,132 +4770,6 @@ def Snapshot() -> RowPanel:
                             is_optional_quantile=True,
                         ),
                         legend_format="{{instance}}-apply-" + OPTIONAL_QUANTILE_INPUT,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="99% Handle snapshot duration",
-                description="The time consumed when handling snapshots",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "tikv_server_send_snapshot_duration_seconds",
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="send-" + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "tikv_raftstore_snapshot_duration_seconds",
-                            label_selectors=['type="apply"'],
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="apply-" + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.99,
-                            "tikv_raftstore_snapshot_duration_seconds",
-                            label_selectors=['type="generate"'],
-                            is_optional_quantile=True,
-                        ),
-                        legend_format="generate-" + OPTIONAL_QUANTILE_INPUT,
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="99.99% Snapshot size",
-                description="The snapshot size (P99.99).9999",
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.9999,
-                            "tikv_snapshot_size",
-                        ),
-                        legend_format="size",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="99.99% Snapshot KV count",
-                description="The number of KV within a snapshot in .9999",
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.9999,
-                            "tikv_snapshot_kv_count",
-                        ),
-                        legend_format="count",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Snapshot Actions",
-                description="Action stats for snapshot generating and applying",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_MIN),
-                targets=[
-                    target(
-                        expr=expr_sum_delta(
-                            "tikv_raftstore_snapshot_total",
-                            range_selector="1m",
-                            by_labels=["type", "status"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_delta(
-                            "tikv_raftstore_clean_region_count",
-                            range_selector="1m",
-                            by_labels=["type", "status"],
-                        ),
-                        legend_format="clean-region-by-{{type}}",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_sum_delta(
-                            "tikv_server_snapshot_task_total",
-                            range_selector="1m",
-                            by_labels=["type"],
-                        ),
-                        legend_format="{{type}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="Snapshot transport speed",
-                description="The speed of sending or receiving snapshot",
-                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_snapshot_limit_transport_bytes",
-                            by_labels=["instance", "type"],
-                        )
-                    ),
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_snapshot_limit_generate_bytes",
-                            by_labels=["instance", "type"],
-                        ),
-                        legend_format="{{instance}}-generate-{{type}}",
                     ),
                 ],
             ),
@@ -6428,7 +6427,10 @@ def KvEngine() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_prepare_load_remote_file",
+                            "kv_engine_prepare_counter",
+                            label_selectors=[
+                                'metric=~"remote_files|remote_ia_files|remote_auto_ia_files"'
+                            ],
                             by_labels=[],
                         ),
                         legend_format="s3",
@@ -6436,7 +6438,10 @@ def KvEngine() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_prepare_use_local_file",
+                            "kv_engine_prepare_counter",
+                            label_selectors=[
+                                'metric=~"local_files|local_ia_files|local_auto_ia_files"'
+                            ],
                             by_labels=[],
                         ),
                         legend_format="local",
@@ -6448,43 +6453,6 @@ def KvEngine() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel(
-                title="CacheFS Hit",
-                description="Count of CacheFS hit",
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "kv_engine_cachefs_req_count",
-                            label_selectors=['type="hit"'],
-                            by_labels=["instance"],
-                        ),
-                        legend_format="count-{{instance}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="CacheFS Hit Rate",
-                description="CacheFS hit rate",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_operator(
-                            expr_sum_rate(
-                                "kv_engine_cachefs_req_count",
-                                label_selectors=['type="hit"'],
-                                by_labels=["instance"],
-                            ),
-                            "/",
-                            expr_sum_rate(
-                                "kv_engine_cachefs_req_count",
-                                by_labels=["instance"],
-                            ),
-                        ),
-                        legend_format="rate-{{instance}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
             graph_panel(
                 title="Duplicated ChangeSet Rate",
                 description="The rate of duplicated changesets detected by KvEngine",
@@ -7042,28 +7010,36 @@ def RaftEngine() -> RowPanel:
                 hide_count=True,
             ),
             graph_panel(
-                title="Duration of WAL Operation - " + OPTIONAL_QUANTILE_INPUT,
-                description=OPTIONAL_QUANTILE_INPUT
-                + " duration breakdown of WAL write operation",
+                title="Raft Engine Maintenance Duration - " + OPTIONAL_QUANTILE_INPUT,
+                description=(
+                    "Duration of in-memory Raft log truncation during apply and WAL "
+                    "rotation/compaction. In-memory truncation excludes WAL persistence."
+                ),
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_histogram_quantile(
-                            0.999, "raft_engine_truncate_duration_seconds"
+                            0.999,
+                            "raft_engine_truncate_duration_seconds",
+                            is_optional_quantile=True,
                         ),
-                        legend_format="truncate - " + OPTIONAL_QUANTILE_INPUT,
+                        legend_format="in-memory truncate - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_histogram_quantile(
-                            0.999, "raft_engine_rotate_duration_seconds"
+                            0.999,
+                            "raft_engine_rotate_duration_seconds",
+                            is_optional_quantile=True,
                         ),
                         legend_format="rotate - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
                     ),
                     target(
                         expr=expr_histogram_quantile(
-                            0.999, "raft_engine_compact_wal_duration_seconds"
+                            0.999,
+                            "raft_engine_compact_wal_duration_seconds",
+                            is_optional_quantile=True,
                         ),
                         legend_format="compact_wal - " + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
@@ -9422,18 +9398,18 @@ def BackupImport() -> RowPanel:
                 title="Import Ingest RPC Duration",
                 y_axis=yaxis(format=UNITS.SECONDS, decimals=1),
                 metric="tikv_import_rpc_duration_bucket",
-                label_selectors=['request=~"ingest"'],
+                label_selectors=['request=~"ingest|multi-ingest"'],
             ),
             heatmap_panel(
                 title="Import Ingest SST Duration",
                 y_axis=yaxis(format=UNITS.SECONDS, decimals=1),
                 metric="tikv_import_ingest_duration_bucket",
-                label_selectors=['type=~"ingest"'],
+                label_selectors=['type=~"ingest|multi-ingest"'],
             ),
             heatmap_panel(
                 title="Import Ingest SST Bytes",
-                y_axis=yaxis(format=UNITS.SECONDS, decimals=1),
-                metric="tikv_import_ingest_byte_bucket",
+                y_axis=yaxis(format=UNITS.BYTES_IEC, decimals=1),
+                metric="tikv_import_ingest_bytes_bucket",
             ),
             graph_panel(
                 title="Import Download SST Throughput",
@@ -11082,6 +11058,7 @@ dashboard = Dashboard(
         # Raftstore
         RaftWaterfall(),
         RaftIO(),
+        RaftIOKeyspaceFairness(),
         RaftPropose(),
         RaftProcess(),
         RaftMessage(),
