@@ -29,7 +29,7 @@ use rfstore::store::{peer_storage::decode_snap_data, raft_log_backup::format::Se
 use super::{
     BACKUP_DIR, SHARD_META_ENGINE_ID, decode_error_source,
     manifest::decode_backup_meta,
-    source::{BackupStorageExt, ReplayRanges, replay_interval},
+    source::{BackupStorageExt, ReplayRanges},
 };
 use crate::error::{RaftLogBackupError, Result};
 
@@ -130,7 +130,7 @@ pub async fn collect_storage_stats(
     let mut region_epochs = HashSet::new();
     let mut initial_snapshots = HashSet::new();
     let mut sst_ids = HashSet::new();
-    let mut intervals = Vec::new();
+    let mut ranges = ReplayRanges::default();
     let mut snapshots = SnapshotReferences::default();
     while let Some(backup) = manifests.try_next().await? {
         stats.backup_manifest_count += 1;
@@ -147,12 +147,11 @@ pub async fn collect_storage_stats(
                         .filter_map(|(kind, id)| (kind == FileType::Sst).then_some(id)),
                 );
             }
-            intervals.extend(replay_interval(region));
+            ranges.add_region(region)?;
         }
     }
     stats.distinct_region_epoch_count = region_epochs.len() as u64;
     stats.referenced_initial_snapshot_count = initial_snapshots.len() as u64;
-    let ranges = ReplayRanges::new(intervals);
     let mut segment_ids = HashSet::new();
     if ranges.is_empty() {
         stats.generated_segment_meta_count = dfs
@@ -226,8 +225,10 @@ pub async fn collect_backup_references(
 ) -> Result<HashSet<(FileType, u64)>> {
     let mut references = HashSet::new();
     let mut snapshots = SnapshotReferences::default();
+    let mut ranges = ReplayRanges::default();
     for backup in backups {
         for region in &backup.regions {
+            ranges.add_region(region)?;
             let snapshot = region.get_state().get_initial_snapshot();
             if let Some(meta) = snapshots.insert(snapshot)? {
                 references.extend(snapshot_files(&meta));
@@ -253,11 +254,6 @@ pub async fn collect_backup_references(
             }
         }
     }
-    let ranges = ReplayRanges::new(
-        backups
-            .iter()
-            .flat_map(|backup| backup.regions.iter().filter_map(replay_interval)),
-    );
     if ranges.is_empty() && snapshots.0.is_empty() {
         return Ok(references);
     }
