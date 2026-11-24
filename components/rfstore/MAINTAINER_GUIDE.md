@@ -484,8 +484,11 @@ Per-peer memory.
   per-peer fixed cost and retained capacity dominate process memory.
 - Per-peer buffers and queues must not keep their high-water capacity: reused
   encryption/decryption buffers are dropped after large entries, rarely used
-  change-set maps are freed once empty, and raft-rs inflight buffers are freed
-  on the maintenance tick.
+  change-set maps are freed once empty, and idle raft-rs inflight buffers are
+  freed on maintenance ticks. While regular ticks are suspended, the segmented
+  Cold sweep trims idle inflights, crypt scratch and empty queues about once
+  an hour per replica. Apply trims in message order and shrinks the lock cache
+  around live locks. Busy buffers remain eligible on subsequent sweeps.
 - Rarely set large fields are boxed to keep `PeerFsm` within its allocation
   size class.
 - `tests/cloud_engine/small_keyspace_memory.rs` measures per-peer cost and
@@ -1186,6 +1189,9 @@ GC worker behavior.
   changing, the current GC tick fails instead of looping forever.
 - It removes unused SST, blob, columnar, vector, fts and schema files.
 - It also cleans up importer files and txn chunk files.
+- Retirement notifications expire old ID batches after collection; full GC
+  also expires them before fallible scans. Full GC must collect live references
+  before draining retirements to cover concurrent shard removal.
 
 IA GC behavior.
 - When IA is enabled, `IaGcRunner` removes expired IA metadata.
@@ -1331,6 +1337,10 @@ Flow stats reporting.
   their resource-metering tags, and the load-split CPU collector ignores records
   without ranges. Dispatch failures before current-Peer split validation are
   counted separately from final Raft split failures.
+- CPU fallback dispatch starts a cooldown of `2 * detect_times` seconds for each local peer and
+  key range. A suppressed candidate yields to the next eligible candidate. Cooldowns survive
+  dropped recorders and reset when load split is disabled, its configuration changes, or the
+  Unified Read Pool is resized.
 - Unified Read Pool "busy" is `thread_count * unified_read_pool_thread_cpu_overload_threshold_ratio`
   (default 0.4). It does not use the effective global read CPU budget
   (`max_read_cpu_ratio`). A store whose reads are quota-capped can stay below

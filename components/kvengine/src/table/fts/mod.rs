@@ -20,6 +20,7 @@ mod iter;
 mod level;
 mod options;
 mod packed_file;
+mod prepared_doc_cache;
 mod reader;
 mod util;
 
@@ -35,4 +36,5 @@ pub use iter::*;
 pub use level::*;
 pub use options::*;
 pub use packed_file::*;
+pub use prepared_doc_cache::*;
 pub use reader::*;

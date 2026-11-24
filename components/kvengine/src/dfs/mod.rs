@@ -136,6 +136,15 @@ pub trait Dfs: Any + Sync + Send {
         String::new()
     }
 
+    /// Whether copies from `get_storage_name()` read the same account and
+    /// endpoint as ordinary file reads. Returning false prevents callers from
+    /// skipping copies based only on matching storage names and object keys.
+    /// Backends must explicitly establish this identity; external copy-source
+    /// routes must return false unless proven equivalent to local reads.
+    fn copy_source_is_local(&self) -> bool {
+        false
+    }
+
     /// Copy object from `source_key` to `target_key`.
     ///
     /// "raw" means the source key will be directly put to `x-amz-copy-source`.
@@ -502,6 +511,10 @@ impl Dfs for InMemFs {
         &self.runtime
     }
 
+    fn copy_source_is_local(&self) -> bool {
+        true
+    }
+
     fn get_prefix(&self) -> String {
         "in_mem_fs".to_string()
     }
@@ -806,6 +819,10 @@ impl Dfs for LocalFs {
         let local_file_name = self.local_file_path(file_id, opts.file_type);
         let meta = std::fs::metadata(local_file_name)?;
         Ok(meta.len())
+    }
+
+    fn copy_source_is_local(&self) -> bool {
+        true
     }
 
     fn get_prefix(&self) -> String {
