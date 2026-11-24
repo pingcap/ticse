@@ -58,6 +58,7 @@ use protobuf::Message;
 use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
 use resource_control::CpuTokenHandle;
+use resource_metering::ResourceMeteringTag;
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
@@ -227,6 +228,10 @@ pub trait RequestHandler: Send {
         _observer: Box<dyn FnOnce(Arc<CpuTokenHandle>) + Send>,
     ) {
     }
+
+    /// Installs the resource metering tag of the read-pool task that runs this
+    /// handler, for work that the handler runs on other tasks.
+    fn set_resource_tag(&mut self, _tag: ResourceMeteringTag) {}
 
     /// Collects executor inputs for RUV2 billing.
     fn collect_executor_inputs(&self, _dest: &mut kvproto::kvrpcpb::ExecutorInputs) {

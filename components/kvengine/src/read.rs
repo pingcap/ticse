@@ -88,6 +88,11 @@ const MEM_DATA_FORMAT_V1: u32 = 1;
 /// Mem data format V2:
 /// format_ver,skls_length,skls_data,txn_file_refs_length,txn_file_refs_data
 const MEM_DATA_FORMAT_V2: u32 = 2;
+
+/// Memtable entries, counting each range seek as one, that a cooperative
+/// memtable data export processes between checkpoints. It matches the default
+/// checkpoint cadence of CloudStore scans.
+const MEM_DATA_CHECKPOINT_ENTRIES: usize = 512;
 /// Mem data format V3:
 /// format_ver,cf_count,(cf,skls_length,skls_data)*,txn_file_refs_length,
 /// txn_file_refs_data.
@@ -205,6 +210,56 @@ impl TsFilteredCfIters {
 #[derive(Clone)]
 pub struct SnapAccess {
     pub core: Arc<SnapAccessCore>,
+}
+
+/// Collects the WRITE_CF memtable rows sent with a remote request: keys in
+/// ascending order, and the versions of one key from oldest to newest.
+#[derive(Default)]
+struct MemDataRows {
+    rows: Vec<table::Row>,
+    /// Versions of `last_key` in iteration order, newest first.
+    mvcc_rows: Vec<table::Row>,
+    last_key: Vec<u8>,
+}
+
+impl MemDataRows {
+    /// Adds the current entry of `iter` if it is valid and before `range_end`.
+    /// Returns whether the entry was added.
+    fn push_in_range(&mut self, iter: &mut Iterator, range_end: &Bytes) -> bool {
+        if !iter.valid() {
+            return false;
+        }
+        let key = iter.key().to_vec();
+        if key.as_slice() >= range_end.chunk() {
+            return false;
+        }
+        if key != self.last_key {
+            self.flush_versions();
+        }
+        self.mvcc_rows.push(table::Row {
+            key: key.clone(),
+            user_meta: UserMeta::from_slice(iter.user_meta()),
+            value: iter.val().to_vec(),
+        });
+        self.last_key = key;
+        true
+    }
+
+    /// Moves the buffered versions of the last key to `rows`, oldest first.
+    fn flush_versions(&mut self) {
+        self.rows.extend(self.mvcc_rows.drain(..).rev());
+    }
+
+    /// Serializes the collected rows to `mem_data`.
+    fn finish(mut self, mem_data: &mut Vec<u8>) {
+        self.flush_versions();
+        let mem_size = bincode::serialized_size(&self.rows)
+            .map_err(|e| Error::Other(e))
+            .unwrap();
+        mem_data.reserve(U64_SIZE /* mem_size */ + mem_size as usize);
+        mem_data.put_u64_le(mem_size);
+        bincode::serialize_into(mem_data, &self.rows).unwrap();
+    }
 }
 
 impl SnapAccess {
@@ -1680,6 +1735,34 @@ impl SnapAccessCore {
         outer_ranges: &[(Bytes, Bytes)],
         start_ts: u64,
     ) -> (Vec<u8>, bool) {
+        let (mut mem_data, skls, txn_file_refs) = self.start_mem_data(outer_ranges);
+        let met_newer_ts = self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data);
+        self.build_txn_file_data(txn_file_refs, &mut mem_data);
+        (mem_data, met_newer_ts)
+    }
+
+    /// Like [`Self::build_mem_data`], but reaches a cooperative checkpoint
+    /// every [`MEM_DATA_CHECKPOINT_ENTRIES`] memtable entries, so that a large
+    /// export run by a read-pool task does not hold its thread.
+    pub async fn build_mem_data_async(
+        &self,
+        outer_ranges: &[(Bytes, Bytes)],
+        start_ts: u64,
+    ) -> (Vec<u8>, bool) {
+        let (mut mem_data, skls, txn_file_refs) = self.start_mem_data(outer_ranges);
+        let met_newer_ts = self
+            .build_skl_data_async(outer_ranges, start_ts, skls, &mut mem_data)
+            .await;
+        self.build_txn_file_data(txn_file_refs, &mut mem_data);
+        (mem_data, met_newer_ts)
+    }
+
+    /// Writes the memtable data header, and returns the WRITE_CF memtables and
+    /// the transaction files that the data for `outer_ranges` comes from.
+    fn start_mem_data(
+        &self,
+        outer_ranges: &[(Bytes, Bytes)],
+    ) -> (Vec<u8>, Vec<SkipList>, TxnFileRefs) {
         let data_bounds: Vec<DataBound<'_>> = outer_ranges
             .iter()
             .map(|range| {
@@ -1694,9 +1777,7 @@ impl SnapAccessCore {
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */);
         let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &data_bounds);
         mem_data.put_u32_le(MEM_DATA_FORMAT_V2);
-        let met_newer_ts = self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data);
-        self.build_txn_file_data(txn_file_refs, &mut mem_data);
-        (mem_data, met_newer_ts)
+        (mem_data, skls, txn_file_refs)
     }
 
     /// Serializes a coherent full-shard, full-CF memtable snapshot for online
@@ -1797,6 +1878,53 @@ impl SnapAccessCore {
         skls: Vec<SkipList>,
         mem_data: &mut Vec<u8>,
     ) -> bool {
+        let mut mem_iterator = self.new_mem_data_iterator(start_ts, skls);
+        let mut rows = MemDataRows::default();
+        for (range_start, range_end) in ranges {
+            mem_iterator.set_range(range_start.clone(), range_end.clone());
+            while rows.push_in_range(&mut mem_iterator, range_end) {
+                mem_iterator.next();
+            }
+        }
+        rows.finish(mem_data);
+        mem_iterator.met_newer_ts()
+    }
+
+    /// Like [`Self::build_skl_data`], with a cooperative checkpoint every
+    /// [`MEM_DATA_CHECKPOINT_ENTRIES`] entries.
+    async fn build_skl_data_async(
+        &self,
+        ranges: &[(Bytes, Bytes)],
+        start_ts: u64,
+        skls: Vec<SkipList>,
+        mem_data: &mut Vec<u8>,
+    ) -> bool {
+        let mut mem_iterator = self.new_mem_data_iterator(start_ts, skls);
+        let mut rows = MemDataRows::default();
+        let mut entries = 0;
+        for (range_start, range_end) in ranges {
+            mem_iterator.set_range(range_start.clone(), range_end.clone());
+            loop {
+                // Count the seek too, so that many small ranges reach checkpoints.
+                entries += 1;
+                if entries == MEM_DATA_CHECKPOINT_ENTRIES {
+                    entries = 0;
+                    tikv_util::cooperative_checkpoint().await;
+                }
+                if !rows.push_in_range(&mut mem_iterator, range_end) {
+                    break;
+                }
+                mem_iterator.next();
+            }
+        }
+        rows.finish(mem_data);
+        mem_iterator.met_newer_ts()
+    }
+
+    /// Returns an iterator over the WRITE_CF memtables `skls` that yields the
+    /// version of each key visible at `start_ts`, or all versions when
+    /// `start_ts` is `u64::MAX`.
+    fn new_mem_data_iterator(&self, start_ts: u64, skls: Vec<SkipList>) -> Iterator {
         let skl_iters = skls.iter().map(|skl| skl.new_iterator(false)).collect();
         let merge_iter = table::new_merge_iterator(skl_iters, false);
 
@@ -1805,7 +1933,7 @@ impl SnapAccessCore {
         key.extend_from_slice(data.keyspace_prefix());
         // If start_ts is u64::MAX, it means all versions are needed.
         let all_versions = start_ts == u64::MAX;
-        let mut mem_iterator = Iterator {
+        Iterator {
             seek_version: SnapVersion::zero(),
             all_versions,
             reversed: false,
@@ -1823,44 +1951,7 @@ impl SnapAccessCore {
             skip_blob: true,
             data,
             range: None,
-        };
-
-        let mut rows = vec![];
-        // Save mvcc versions of the same key temporarily, and append to rows with
-        // reverse order.
-        let mut mvcc_rows = vec![];
-        let mut last_key = vec![];
-        for (range_start, range_end) in ranges {
-            mem_iterator.set_range(range_start.clone(), range_end.clone());
-            while mem_iterator.valid() {
-                let key = mem_iterator.key().to_vec();
-                if key.as_slice() >= range_end.chunk() {
-                    break;
-                }
-                if key != last_key {
-                    for _ in 0..mvcc_rows.len() {
-                        rows.push(mvcc_rows.pop().unwrap());
-                    }
-                }
-                mvcc_rows.push(table::Row {
-                    key: key.clone(),
-                    user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
-                    value: mem_iterator.val().to_vec(),
-                });
-                mem_iterator.next();
-                last_key = key;
-            }
         }
-        for _ in 0..mvcc_rows.len() {
-            rows.push(mvcc_rows.pop().unwrap());
-        }
-        let mem_size = bincode::serialized_size(&rows)
-            .map_err(|e| Error::Other(e))
-            .unwrap();
-        mem_data.reserve(U64_SIZE /* mem_size */ + mem_size as usize);
-        mem_data.put_u64_le(mem_size);
-        bincode::serialize_into(mem_data, &rows).unwrap();
-        mem_iterator.met_newer_ts()
     }
 
     fn build_txn_file_data(&self, txn_file_refs: TxnFileRefs, mem_data: &mut Vec<u8>) {
@@ -7332,17 +7423,8 @@ mod tests {
         (mem_tbls, ref_store)
     }
 
-    #[test]
-    fn test_build_mem_data_reports_filtered_newer_write() {
-        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
-        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-        let (mem_tbls, _) = make_mem_tables(
-            vec![MemTableOp::WriteBatch(vec![0], false, 0)],
-            &kb,
-            dfs,
-            None,
-        );
-
+    /// Returns a snapshot of a keyspace-wide shard that holds only `mem_tbls`.
+    fn new_mem_table_snap(mem_tbls: Vec<CfTable>) -> SnapAccess {
         let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
         let range = ShardRange::new(&outer_start, &outer_end);
         let props = kvenginepb::Properties {
@@ -7362,7 +7444,20 @@ mod tests {
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
         shard.set_data(builder.build());
-        let snap = shard.new_snap_access();
+        shard.new_snap_access()
+    }
+
+    #[test]
+    fn test_build_mem_data_reports_filtered_newer_write() {
+        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let (mem_tbls, _) = make_mem_tables(
+            vec![MemTableOp::WriteBatch(vec![0], false, 0)],
+            &kb,
+            dfs,
+            None,
+        );
+        let snap = new_mem_table_snap(mem_tbls);
         let ranges = [(
             Bytes::from(kb.i_to_outer_key(0)),
             Bytes::from(kb.i_to_outer_key(1)),
@@ -7373,6 +7468,40 @@ mod tests {
 
         let (_, met_newer_ts) = snap.build_mem_data(&ranges, 100);
         assert!(!met_newer_ts);
+    }
+
+    #[test]
+    fn test_build_mem_data_async_matches_sync() {
+        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        // Two memtables with overlapping keys and multiple versions, plus a
+        // transaction file, so the export crosses several checkpoints.
+        let (mem_tbls, _) = make_mem_tables(
+            vec![
+                MemTableOp::WriteBatch((0..600).collect(), true, 2),
+                MemTableOp::WriteBatch((300..900).collect(), false, 0),
+                MemTableOp::WriteTxnFile(vec![950, 960], false),
+            ],
+            &kb,
+            dfs,
+            None,
+        );
+        let snap = new_mem_table_snap(mem_tbls);
+        let ranges = [(0, 100), (250, 700), (800, 1000)].map(|(start, end)| {
+            (
+                Bytes::from(kb.i_to_outer_key(start)),
+                Bytes::from(kb.i_to_outer_key(end)),
+            )
+        });
+
+        // Read before the second batch, after all writes, and with all versions.
+        for start_ts in [150, 250, u64::MAX] {
+            assert_eq!(
+                block_on(snap.build_mem_data_async(&ranges, start_ts)),
+                snap.build_mem_data(&ranges, start_ts),
+                "start_ts {start_ts}"
+            );
+        }
     }
 
     fn verify_mem_tables(

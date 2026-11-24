@@ -274,21 +274,6 @@ pub struct RemoteContext {
 struct RemoteCopRpcCodec {
     handle: CodecHandle,
     config: RpcWorkerRuntimeConfig,
-    resource_tag_factory: ResourceTagFactory,
-}
-
-impl RemoteCopRpcCodec {
-    /// Creates the tag that charges offloaded codec CPU to `req`. It has the
-    /// same contents as the tag of the request's read-pool task, so both are
-    /// recorded as one request.
-    fn new_resource_tag(&self, req: &Request, ranges: &[(Bytes, Bytes)]) -> ResourceMeteringTag {
-        let ranges = ranges
-            .iter()
-            .map(|(start, end)| (start.to_vec(), end.to_vec()))
-            .collect();
-        self.resource_tag_factory
-            .new_tag_with_key_ranges(req.get_context(), ranges)
-    }
 }
 
 impl Deref for RemoteContext {
@@ -386,17 +371,8 @@ impl RemoteContext {
         }
     }
 
-    pub(super) fn set_rpc_codec(
-        &mut self,
-        handle: CodecHandle,
-        config: RpcWorkerRuntimeConfig,
-        resource_tag_factory: ResourceTagFactory,
-    ) {
-        self.rpc_codec = Some(Arc::new(RemoteCopRpcCodec {
-            handle,
-            config,
-            resource_tag_factory,
-        }));
+    pub(super) fn set_rpc_codec(&mut self, handle: CodecHandle, config: RpcWorkerRuntimeConfig) {
+        self.rpc_codec = Some(Arc::new(RemoteCopRpcCodec { handle, config }));
     }
 
     pub fn active_worker_addr(&self) -> Option<String> {
@@ -1068,6 +1044,10 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
         self.fallback_cpu_token_observer = Some(observer);
     }
 
+    fn set_resource_tag(&mut self, tag: ResourceMeteringTag) {
+        self.remote.set_resource_tag(tag);
+    }
+
     fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
         if let Some(local) = self.local.as_mut() {
             return local.set_copr_runtime_budget(budget);
@@ -1136,33 +1116,27 @@ fn set_remote_cache_metadata(
     }
 }
 
-struct RemoteDagRequest {
+/// The parts of a remote DAG request body. The request task reads them from
+/// the snapshot, so the codec only serializes and copies them.
+struct RemoteDagRequestParts {
     req: Request,
-    snap: SnapAccess,
-    ranges: Vec<(Bytes, Bytes)>,
+    mem_data: Vec<u8>,
+    snap_data: Vec<u8>,
 }
 
 struct RemoteCopCodec(RpcWorkerRuntimeConfig);
 
-impl CodecMethod<RemoteDagRequest, (Bytes, bool)> for RemoteCopCodec {
-    fn codec(input: RemoteDagRequest) -> ((Bytes, bool), usize) {
+impl CodecMethod<RemoteDagRequestParts, Bytes> for RemoteCopCodec {
+    fn codec(input: RemoteDagRequestParts) -> (Bytes, usize) {
         let cop_req = input.req.write_to_bytes().unwrap();
-        let (_, body, met_newer_ts) = encode_remote_request_body(
-            &cop_req,
-            &input.ranges,
-            input.req.start_ts,
-            &input.snap,
-            false,
-        );
+        let body = encode_remote_cop_request(&cop_req, &input.mem_data, &input.snap_data);
         let size = body.len();
-        ((Bytes::from(body), met_newer_ts), size)
+        (Bytes::from(body), size)
     }
 
-    fn estimate_offload(&self, input: &RemoteDagRequest) -> bool {
-        // Use the shard's memtable size as a proxy for the portion sent in the
-        // requested ranges. Getting the exact envelope size would require
-        // building it on the caller.
-        let size = input.req.compute_size() as usize + input.snap.full_mem_table_kv_size();
+    fn estimate_offload(&self, input: &RemoteDagRequestParts) -> bool {
+        // The body is these parts plus a fixed-size header.
+        let size = input.req.compute_size() as usize + input.mem_data.len() + input.snap_data.len();
         self.0.should_offload_codec(size)
     }
 }
@@ -1189,8 +1163,8 @@ pub struct RemoteDagDispatcher {
     tag: String,
     exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
-    /// Attached by RPC workers while they run this request's codecs. Present
-    /// only if codec offload was enabled when the request was dispatched.
+    /// The tag of the read-pool task running this request, which RPC workers
+    /// attach while they run its codecs. Set by the endpoint before handling.
     codec_resource_tag: Option<ResourceMeteringTag>,
 }
 
@@ -1205,12 +1179,6 @@ impl RemoteDagDispatcher {
         tag: String,
         deadline: Deadline,
     ) -> Self {
-        // The tag copies the ranges, so build it only when codecs may be offloaded.
-        let codec_resource_tag = remote_ctx
-            .rpc_codec
-            .as_ref()
-            .filter(|codec| codec.config.heavy_codec_enabled())
-            .map(|codec| codec.new_resource_tag(&req, &ranges));
         Self {
             req,
             snap,
@@ -1221,7 +1189,7 @@ impl RemoteDagDispatcher {
             tag,
             exec_details: None,
             deadline,
-            codec_resource_tag,
+            codec_resource_tag: None,
         }
     }
 
@@ -1343,14 +1311,22 @@ impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let met_uncacheable_lock = self.check_locks()?;
         let cache_enabled = self.req.get_is_cache_enabled();
+        // Exporting the memtable rows reads the snapshot, so it stays on this
+        // read-pool task and yields at cooperative checkpoints. Only
+        // serializing the exported parts can be offloaded.
+        let (mem_data, met_newer_ts) = self
+            .snap
+            .build_mem_data_async(&self.ranges, self.req.start_ts)
+            .await;
+        let (_, snap_data) = self.snap.marshal(&self.ranges, true, false);
         // The HTTP retry loop reuses the encoded body, so the codec can own
-        // the unary request and its ranges without cloning them.
-        let input = RemoteDagRequest {
+        // the unary request without cloning it.
+        let input = RemoteDagRequestParts {
             req: mem::take(&mut self.req),
-            snap: self.snap.clone(),
-            ranges: mem::take(&mut self.ranges),
+            mem_data,
+            snap_data,
         };
-        let (req_body, met_newer_ts) = self.run_codec(RpcTaskType::ClientEncode, input).await?;
+        let req_body = self.run_codec(RpcTaskType::ClientEncode, input).await?;
         let ret = self.dispatch(req_body, self.deadline).await;
         match ret {
             Ok(data) => {
@@ -1391,6 +1367,10 @@ impl RequestHandler for RemoteDagDispatcher {
                 Err(e)
             }
         }
+    }
+
+    fn set_resource_tag(&mut self, tag: ResourceMeteringTag) {
+        self.codec_resource_tag = Some(tag);
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {

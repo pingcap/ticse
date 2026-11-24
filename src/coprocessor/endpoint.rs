@@ -858,7 +858,7 @@ impl<E: Engine> Endpoint<E> {
         config: RpcWorkerRuntimeConfig,
     ) {
         if let Some(remote_ctx) = &mut self.remote_ctx {
-            remote_ctx.set_rpc_codec(handle, config, self.resource_tag_factory.clone());
+            remote_ctx.set_rpc_codec(handle, config);
         }
     }
 
@@ -3026,6 +3026,7 @@ mod tests {
             None,
             copr.remote_ctx.clone(),
             tracker_token,
+            resource_metering::ResourceTagFactory::new_for_test().new_tag(&Default::default()),
             copr.resource_publisher.clone(),
             poll_cpu_recorder,
             fair_global_cpu_gate_active,

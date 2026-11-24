@@ -72,6 +72,7 @@ impl<E: Engine> Endpoint<E> {
             Some(Arc::clone(&submission.memory_quota_guard)),
             self.remote_ctx.clone(),
             submission.tracker_token,
+            submission.resource_tag.clone(),
             resource_publisher,
             poll_cpu_recorder.clone(),
             fair_global_cpu_gate_active,
@@ -110,6 +111,7 @@ impl<E: Engine> Endpoint<E> {
         request_memory_quota_guard: Option<SharedOwnedAllocated>,
         remote_ctx: Option<RemoteContext>,
         tracker_token: TrackerToken,
+        resource_tag: ResourceMeteringTag,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
         fair_global_cpu_gate_active: bool,
@@ -136,6 +138,9 @@ impl<E: Engine> Endpoint<E> {
             is_remote = tracker.req_info.is_remote;
         });
         if is_remote {
+            // A remote handler may offload its codecs to RPC workers, which then
+            // charge their CPU to this task's tag.
+            handler.set_resource_tag(resource_tag);
             if let Some(recorder) = &poll_cpu_recorder {
                 let recorder = recorder.clone();
                 handler.set_fallback_cpu_token_observer(Box::new(move |handle| {
