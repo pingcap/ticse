@@ -310,6 +310,9 @@ impl RaftBatchSystem {
             let mut store_meta_guard = store_meta.lock().unwrap();
             self.load_peers(&ctx, &mut store_meta_guard)?
         };
+        // Restore cache hints off-thread before accepting voluntary leader
+        // transfers. Raft recovery, replication and elections remain independent.
+        engines.kv.start_cache_warmup();
         let startup_batch_state = StartupBatchState::new(
             &ctx.cfg.value(),
             region_peers.iter().map(PeerFsm::region_id),

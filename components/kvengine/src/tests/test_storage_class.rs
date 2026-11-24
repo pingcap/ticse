@@ -190,9 +190,13 @@ fn test_stats_and_gc() {
         );
         assert_eq!(shard.get_all_sst_files(), all_file_ids);
 
-        // Transit to IA.
+        // A running warmup keeps its local backing when the table switches to IA.
+        let pinned = auto11.warmup_local_file().unwrap();
         auto11.try_get_auto_ia_file().unwrap().transit_to_ia();
         auto13.try_get_auto_ia_file().unwrap().transit_to_ia();
+
+        assert!(auto11.warmup_local_file().is_none());
+        assert_eq!(pinned.read(0, 16).unwrap(), t11.file().read(0, 16).unwrap());
 
         let ia_kv_size = auto11.kv_size + auto13.kv_size;
 

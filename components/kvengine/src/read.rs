@@ -5783,8 +5783,7 @@ mod tests {
     use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
     use cloud_encryption::{
-        EncryptionKey, EncryptionKeyManager, EncryptionState, MasterKey, MasterKeyConfig,
-        ToEncryptionState,
+        EncryptionKey, EncryptionKeyManager, EncryptionState, MasterKey, ToEncryptionState,
     };
     use futures::executor::block_on;
     use kvenginepb::{TableCreate, TxnFileRefs};
@@ -6352,36 +6351,6 @@ mod tests {
         assert_eq!(restored_txn_file.start_ts(), start_ts);
         assert_eq!(restored_txn_file.chunk_ids(), vec![chunk_id]);
         assert_eq!(restored_txn_file.get_lock_val_prefix(), lock_value);
-    }
-
-    fn build_encryption_meta_for_test(
-        runtime: &tokio::runtime::Runtime,
-        keyspace_id: u32,
-    ) -> kvenginepb::EncryptionMeta {
-        let mut config = MasterKeyConfig::default();
-        config.vendor = "test".to_owned();
-        let (master_key, master_key_ciphertext) =
-            runtime.block_on(config.generate_new_master_key()).unwrap();
-
-        let data_key_id = cloud_encryption::generate_data_key_id();
-        let data_key = master_key
-            .generate_encryption_key_v2()
-            .with_key_id(data_key_id)
-            .unwrap();
-
-        let mut meta = kvenginepb::EncryptionMeta::default();
-        meta.set_keyspace_id(keyspace_id);
-        let mut mk = kvenginepb::MasterKey::default();
-        mk.vendor = config.vendor;
-        mk.ciphertext = master_key_ciphertext.to_vec();
-        cloud_encryption::set_master_key_encryption_context(&mut mk, &config.encryption_context);
-        meta.set_master_key(mk);
-        meta.mut_current().set_data_key_id(data_key_id);
-
-        let mut dk = kvenginepb::DataKey::new();
-        dk.set_ciphertext(data_key.export());
-        meta.mut_data_keys().insert(data_key_id, dk);
-        meta
     }
 
     #[test]
@@ -7066,7 +7035,7 @@ mod tests {
 
             let master_key = MasterKey::new(&[1u8; 32]);
             let enc_key_mgr = Arc::new(EncryptionKeyManager::new());
-            let enc_meta = enable_enc.then(|| build_encryption_meta_for_test(&runtime, KEYSPACE_ID));
+            let enc_meta = enable_enc.then(|| runtime.block_on(cloud_encryption::build_test_encryption_meta(KEYSPACE_ID)).0);
             let enc_key = enc_meta.clone().and_then(|m| {
                 cloud_encryption::current_data_key_from_encryption_meta_bytes(
                     enc_key_mgr.clone(),

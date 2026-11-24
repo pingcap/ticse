@@ -537,11 +537,112 @@ impl SsTableCore {
         )))
     }
 
+    /// Pins a concrete local backing so a concurrent Auto-IA transition cannot
+    /// redirect a warmup read to remote storage.
+    pub(crate) fn warmup_local_file(&self) -> Option<Arc<dyn File>> {
+        use crate::table::file::{InMemFile, LocalFile};
+        let mut file = self.file.clone();
+        if let Ok(auto) = file.clone().as_any().downcast::<IaAutoFile>() {
+            file = auto.local_file.lock().clone()?;
+        }
+        let any = file.clone().as_any();
+        if self.start_off == 0 && (any.is::<LocalFile>() || any.is::<InMemFile>()) {
+            Some(file)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn warmup_cached_index(&self) -> Option<Arc<Index>> {
+        match self.cache.peek_warmup(&self.index_cache_key())? {
+            CacheItem::Index(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Validates current-version block addresses before using an index offset.
+    pub(crate) fn warmup_block_location(
+        &self,
+        index: &Index,
+        position: u32,
+    ) -> Result<(BlockCacheKey, u32, usize)> {
+        let position = position as usize;
+        if position >= index.num_blocks() || self.start_off != 0 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        let addr = index.get_block_addr(position);
+        let data_end = self.footer.data_len() as u32;
+        let end = if position + 1 < index.num_blocks() {
+            index.get_block_addr(position + 1).curr_off
+        } else {
+            data_end
+        };
+        let length = end
+            .checked_sub(addr.curr_off)
+            .filter(|n| *n >= 4)
+            .ok_or(table::Error::InvalidFileSize)?;
+        if end > data_end {
+            return Err(table::Error::InvalidFileSize);
+        }
+        Ok((
+            BlockCacheKey::new(addr.origin_fid, addr.origin_off),
+            addr.curr_off,
+            length as usize,
+        ))
+    }
+
+    pub(crate) fn warmup_decode_index(&self, raw: Bytes) -> Result<Arc<Index>> {
+        validate_checksum_impl(self.id(), &raw, &self.footer, false)?;
+        let index = Index::new(raw)?;
+        for position in 0..index.num_blocks() {
+            self.warmup_block_location(&index, position as u32)?;
+        }
+        Ok(Arc::new(index))
+    }
+
+    /// Decodes a privately read filter without repairing files or claiming the
+    /// foreground cache initializer. Filter metadata is stored unencrypted.
+    pub(crate) fn warmup_decode_filter(&self, raw: Bytes) -> Result<CacheItem> {
+        validate_checksum_impl(self.id(), &raw, &self.footer, false)?;
+        self.decode_filter(&Self::filter_payload(raw)?)
+            .map(|filter| CacheItem::Filter(Arc::new(filter)))
+    }
+
+    pub(crate) fn warmup_encryption_key(&self) -> cloud_encryption::Result<Option<EncryptionKey>> {
+        self.encryption_state
+            .cached_key_for_header(self.encryption_ver)
+    }
+
+    /// Pure, bounded decoding: a failed warmup never repairs or deletes files.
+    pub(crate) fn warmup_decode_block(
+        &self,
+        mut raw: Bytes,
+        key: BlockCacheKey,
+        offset: u32,
+        decoded_len: usize,
+        encryption_key: Option<&EncryptionKey>,
+    ) -> Result<Bytes> {
+        if let Some(encryption_key) = encryption_key {
+            let mut plaintext =
+                Vec::with_capacity(raw.len() + encryption_key.encryption_block_size());
+            encryption_key
+                .try_decrypt(&raw, key.origin_id, offset, &mut plaintext)
+                .map_err(|err| table::Error::Other(err.to_string()))?;
+            raw = Bytes::from(plaintext);
+        }
+        validate_checksum_impl(self.id(), &raw, &self.footer, false)?;
+        if self.footer.compression_type == NO_COMPRESSION {
+            Ok(raw.slice(4..))
+        } else {
+            decode_block_content(&raw[4..], self.footer.compression_type, decoded_len)
+        }
+    }
+
     pub fn footer(&self) -> Footer {
         self.footer
     }
 
-    fn index_cache_key(&self) -> BlockCacheKey {
+    pub(crate) fn index_cache_key(&self) -> BlockCacheKey {
         // Index sections do not have BlockAddress entries. Use the physical
         // file id plus the absolute index-section offset so normal SSTs, L0
         // per-CF SST segments, and current/old indexes never collide.
@@ -638,23 +739,46 @@ impl SsTableCore {
         } else {
             self.start_off as usize + self.footer.data_len() - addr.curr_off as usize
         };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
-            .await
+        self.load_block_by_addr_len(
+            addr,
+            length,
+            Some(pos as u32),
+            buf,
+            decryption_buf,
+            fill_cache,
+        )
+        .await
+    }
+
+    /// Records the ordinal only for the current-version index at base offset
+    /// zero. Shutdown resolves the physical file against the live WRITE_CF
+    /// levels.
+    fn cached_block(&self, bytes: Bytes, position: Option<u32>) -> CacheItem {
+        match position {
+            Some(position) if self.start_off == 0 => CacheItem::SstBlock {
+                bytes,
+                file: self.id(),
+                position,
+            },
+            _ => CacheItem::Block(bytes),
+        }
     }
 
     fn load_block_by_addr_len(
         &self,
         addr: BlockAddress,
         length: usize,
+        position: Option<u32>,
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
-        self.cache.try_get_with_ext(
+        self.cache.get_or_load_block(
             cache_key,
-            || self.read_block_from_file(addr, length, buf, decryption_buf),
             fill_cache,
+            || self.read_block_from_file(addr, length, buf, decryption_buf),
+            |bytes| self.cached_block(bytes, position),
         )
     }
 
@@ -662,6 +786,7 @@ impl SsTableCore {
         &self,
         addr: BlockAddress,
         length: usize,
+        position: Option<u32>,
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
@@ -670,14 +795,22 @@ impl SsTableCore {
         // here lets one async iterator walk mixed inputs — a streamed L1
         // beside a whole-file L0 — which async seek and rewind need.
         if self.file.is_sync() {
-            return self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache);
+            return self.load_block_by_addr_len(
+                addr,
+                length,
+                position,
+                buf,
+                decryption_buf,
+                fill_cache,
+            );
         }
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
         self.cache
-            .try_get_with_ext_async(
+            .get_or_load_block_async(
                 cache_key,
-                self.read_block_from_file_async(addr, length, buf, decryption_buf),
                 fill_cache,
+                self.read_block_from_file_async(addr, length, buf, decryption_buf),
+                |bytes| self.cached_block(bytes, position),
             )
             .await
     }
@@ -731,34 +864,7 @@ impl SsTableCore {
         }
         self.validate_checksum_with_fix(buf)?;
         let content = &buf[4..];
-        match compression_type {
-            LZ4_COMPRESSION => {
-                let block = lz4::block::decompress(content, None)
-                    .table_ctx(self.file.id(), "sst.read_block.lz4_decompress")?;
-                Ok(Bytes::from(block))
-            }
-            ZSTD_COMPRESSION => {
-                let capacity = unsafe {
-                    zstd_sys::ZSTD_getFrameContentSize(
-                        content.as_ptr() as *const libc::c_void,
-                        content.len(),
-                    ) as usize
-                };
-                let mut block = Vec::<u8>::with_capacity(capacity);
-                unsafe {
-                    let result = zstd_sys::ZSTD_decompress(
-                        block.as_mut_ptr() as *mut libc::c_void,
-                        capacity,
-                        content.as_ptr() as *const libc::c_void,
-                        content.len(),
-                    );
-                    assert_eq!(zstd_sys::ZSTD_isError(result), 0u32);
-                    block.set_len(capacity);
-                }
-                Ok(Bytes::from(block))
-            }
-            _ => panic!("unknown compression type {}", compression_type),
-        }
+        decode_block_content(content, compression_type, usize::MAX)
     }
 
     fn ready_encryption_key(&self) -> Result<Option<EncryptionKey>> {
@@ -791,11 +897,11 @@ impl SsTableCore {
         } else {
             self.start_off as usize + self.footer.index_offset as usize - addr.curr_off as usize
         };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
+        self.load_block_by_addr_len(addr, length, None, buf, decryption_buf, fill_cache)
             .await
     }
 
-    fn get_filter(&self) -> Arc<BinaryFuse8> {
+    pub(crate) fn get_filter(&self) -> Arc<BinaryFuse8> {
         self.cache
             .try_get_filter_with(self.filter_cache_key(), || {
                 let filter_data = self.read_filter_data_from_file()?;
@@ -814,7 +920,7 @@ impl SsTableCore {
             .expect("load filter")
     }
 
-    fn filter_cache_key(&self) -> BlockCacheKey {
+    pub(crate) fn filter_cache_key(&self) -> BlockCacheKey {
         // The filter section does not have a BlockAddress in the SST index.
         // The physical file id plus absolute filter-section offset is stable
         // for both normal SSTs and L0 files that concatenate per-CF SSTs.
@@ -822,14 +928,21 @@ impl SsTableCore {
     }
 
     fn read_filter_data_from_file(&self) -> Result<Bytes> {
-        let mut data = self
+        let data = self
             .file
             .read_table_meta(self.filter_offset() as u64, self.filter_size() as usize)?;
         self.validate_checksum_with_fix(data.chunk())?;
-        data.get_u32_le();
-        assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
-        let len = data.get_u32_le();
-        assert_eq!(len as usize, data.len());
+        Self::filter_payload(data)
+    }
+
+    fn filter_payload(mut data: Bytes) -> Result<Bytes> {
+        if data.len() < 12 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        data.advance(4); // checksum
+        if data.get_u32_le() != AUX_INDEX_BINARY_FUSE8 || data.get_u32_le() as usize != data.len() {
+            return Err(table::Error::InvalidFileSize);
+        }
         Ok(data)
     }
 
@@ -897,7 +1010,7 @@ impl SsTableCore {
         self.start_off as u32 + self.footer.old_index_offset
     }
 
-    fn filter_offset(&self) -> u32 {
+    pub(crate) fn filter_offset(&self) -> u32 {
         self.start_off as u32 + self.footer.aux_index_offset
     }
 
@@ -1152,7 +1265,7 @@ impl Index {
     }
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct BlockCacheKey {
     origin_id: u64,
     origin_off: u32,
@@ -1189,16 +1302,29 @@ pub enum BlockCacheType {
 }
 
 #[derive(Clone)]
-enum CacheItem {
+pub(crate) enum CacheItem {
     Block(Bytes),
+    // Physical source at fill time. Cache lookup always uses the origin key.
+    SstBlock {
+        bytes: Bytes,
+        file: u64,
+        position: u32,
+    },
     Filter(Arc<BinaryFuse8>),
     Index(Arc<Index>),
 }
 
 impl CacheItem {
-    fn size(&self) -> usize {
+    pub(crate) fn into_block(self) -> Option<Bytes> {
         match self {
-            CacheItem::Block(bytes) => bytes.len(),
+            Self::Block(bytes) | Self::SstBlock { bytes, .. } => Some(bytes),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        match self {
+            CacheItem::Block(bytes) | CacheItem::SstBlock { bytes, .. } => bytes.len(),
             CacheItem::Filter(filter) => {
                 std::mem::size_of::<BinaryFuse8>() + filter.fingerprints.len()
             }
@@ -1223,7 +1349,26 @@ fn detach_from_shared_buffer(block: Bytes) -> Bytes {
     }
 }
 
-type QuickBlockCacheInner = quick_cache::sync::Cache<BlockCacheKey, CacheItem, BlockWeighter>;
+// Keep QuickCache's default hot allocation explicit: this is also its limit
+// for a single resident item within a shard.
+const HOT_ALLOCATION: f64 = 0.97;
+
+struct QuickBlockCacheInner {
+    entries: quick_cache::sync::Cache<BlockCacheKey, CacheItem, BlockWeighter>,
+    max_entry_weight: parking_lot::Mutex<u64>,
+}
+
+impl std::ops::Deref for QuickBlockCacheInner {
+    type Target = quick_cache::sync::Cache<BlockCacheKey, CacheItem, BlockWeighter>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+fn hot_capacity(capacity: u64, ratio: f64) -> u64 {
+    ((capacity as f64 * ratio) as u64).clamp(capacity.min(1), capacity)
+}
 
 /// Opaque handle for the quick-cache backed block cache.
 #[derive(Clone)]
@@ -1249,6 +1394,7 @@ impl BlockCache {
             BlockCacheType::Quick => {
                 let opts = quick_cache::OptionsBuilder::new()
                     .shards(block_cache_shards)
+                    .hot_allocation(HOT_ALLOCATION)
                     .weight_capacity(max_capacity)
                     .estimated_items_capacity(
                         max_capacity as usize
@@ -1262,19 +1408,86 @@ impl BlockCache {
                     quick_cache::DefaultHashBuilder::default(),
                     quick_cache::sync::DefaultLifecycle::default(),
                 );
-                Self::Quick(QuickBlockCache(Arc::new(cache)))
+                let max_entry_weight = hot_capacity(cache.shard_capacity(), HOT_ALLOCATION);
+                Self::Quick(QuickBlockCache(Arc::new(QuickBlockCacheInner {
+                    entries: cache,
+                    max_entry_weight: parking_lot::Mutex::new(max_entry_weight),
+                })))
             }
             BlockCacheType::None => Self::None,
+        }
+    }
+
+    /// Skips contended shards without changing access frequency or lookup
+    /// metrics.
+    pub(crate) fn peek_warmup(&self, key: &BlockCacheKey) -> Option<CacheItem> {
+        match self {
+            Self::Quick(cache) => cache.0.try_peek(key).ok().flatten(),
+            Self::None => None,
+        }
+    }
+
+    pub(crate) fn warmup_payload_weight(payload: usize) -> u64 {
+        (BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE).saturating_add(payload) as u64
+    }
+
+    /// Visits resident current-version blocks and filters without refreshing
+    /// their access frequency or retaining payloads beyond each callback.
+    pub(crate) fn visit_warmup_items(
+        &self,
+        mut visit: impl FnMut(u64, Option<u32>, BlockCacheKey, usize),
+    ) {
+        let Self::Quick(cache) = self else { return };
+        for (key, item) in cache.0.iter() {
+            match item {
+                CacheItem::SstBlock {
+                    file,
+                    position,
+                    bytes,
+                } => visit(file, Some(position), key, bytes.len()),
+                CacheItem::Filter(_) => visit(key.origin_id, None, key, item.size()),
+                _ => {}
+            }
+        }
+    }
+
+    /// Total cache budget and the largest item QuickCache admits into one
+    /// shard.
+    pub(crate) fn warmup_limits(&self) -> (u64, u64) {
+        match self {
+            Self::Quick(cache) => {
+                let limit = cache.0.max_entry_weight.lock();
+                let entries = &cache.0;
+                (
+                    entries.shard_capacity() * entries.num_shards() as u64,
+                    *limit,
+                )
+            }
+            Self::None => (0, 0),
+        }
+    }
+
+    /// Publishes an already decoded value only if foreground reads have not
+    /// populated the key or claimed its initialization placeholder.
+    pub(crate) fn publish_warmup(&self, key: BlockCacheKey, item: CacheItem) {
+        let Self::Quick(cache) = self else {
+            return;
+        };
+        if let quick_cache::sync::EntryResult::Vacant(entry) =
+            cache
+                .0
+                .entry(&key, Some(std::time::Duration::ZERO), |_, _| {
+                    quick_cache::sync::EntryAction::Retain(())
+                })
+        {
+            let _ = entry.insert(item);
         }
     }
 
     pub fn get(&self, key: &BlockCacheKey) -> Option<Bytes> {
         self.report_cache_lookup();
         match self {
-            Self::Quick(cache) => match cache.0.get(key) {
-                Some(CacheItem::Block(bytes)) => Some(bytes),
-                _ => None,
-            },
+            Self::Quick(cache) => cache.0.get(key).and_then(CacheItem::into_block),
             Self::None => None,
         }
     }
@@ -1353,21 +1566,7 @@ impl BlockCache {
         key: BlockCacheKey,
         init: impl FnOnce() -> Result<Bytes>,
     ) -> Result<Bytes> {
-        let init = || {
-            self.report_cache_miss();
-            init()
-        };
-        self.report_cache_lookup();
-        let res = match self {
-            Self::Quick(cache) => cache.0.get_or_insert_with(&key, || {
-                init().map(|block| CacheItem::Block(detach_from_shared_buffer(block)))
-            }),
-            Self::None => return init(),
-        };
-        match res? {
-            CacheItem::Block(bytes) => Ok(bytes),
-            _ => unreachable!(),
-        }
+        self.try_get_with_ext(key, init, true)
     }
 
     pub fn try_get_with_ext(
@@ -1376,13 +1575,32 @@ impl BlockCache {
         init: impl FnOnce() -> Result<Bytes>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        if fill_cache {
-            self.try_get_with(key, init)
-        } else if let Some(block) = self.get(&key) {
-            Ok(block)
-        } else {
+        self.get_or_load_block(key, fill_cache, init, CacheItem::Block)
+    }
+
+    fn get_or_load_block(
+        &self,
+        key: BlockCacheKey,
+        fill_cache: bool,
+        load: impl FnOnce() -> Result<Bytes>,
+        cache_item: impl FnOnce(Bytes) -> CacheItem,
+    ) -> Result<Bytes> {
+        let load = || {
             self.report_cache_miss();
-            init()
+            load()
+        };
+        if !fill_cache {
+            return self.get(&key).map_or_else(load, Ok);
+        }
+        self.report_cache_lookup();
+        match self {
+            Self::Quick(cache) => cache
+                .0
+                .get_or_insert_with(&key, || {
+                    load().map(detach_from_shared_buffer).map(cache_item)
+                })
+                .map(|item| item.into_block().expect("expected data block in cache")),
+            Self::None => load(),
         }
     }
 
@@ -1391,25 +1609,7 @@ impl BlockCache {
         key: BlockCacheKey,
         init: impl Future<Output = Result<Bytes>>,
     ) -> Result<Bytes> {
-        let init = async {
-            self.report_cache_miss();
-            init.await
-        };
-        self.report_cache_lookup();
-        let res = match self {
-            Self::None => return init.await,
-            Self::Quick(cache) => {
-                let init = async {
-                    init.await
-                        .map(|block| CacheItem::Block(detach_from_shared_buffer(block)))
-                };
-                cache.0.get_or_insert_async(&key, init).await
-            }
-        };
-        match res? {
-            CacheItem::Block(bytes) => Ok(bytes),
-            _ => unreachable!(),
-        }
+        self.try_get_with_ext_async(key, init, true).await
     }
 
     pub async fn try_get_with_ext_async(
@@ -1418,13 +1618,37 @@ impl BlockCache {
         init: impl Future<Output = Result<Bytes>>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        if fill_cache {
-            self.try_get_with_async(key, init).await
-        } else if let Some(block) = self.get(&key) {
-            Ok(block)
-        } else {
+        self.get_or_load_block_async(key, fill_cache, init, CacheItem::Block)
+            .await
+    }
+
+    async fn get_or_load_block_async(
+        &self,
+        key: BlockCacheKey,
+        fill_cache: bool,
+        load: impl Future<Output = Result<Bytes>>,
+        cache_item: impl FnOnce(Bytes) -> CacheItem,
+    ) -> Result<Bytes> {
+        let load = async {
             self.report_cache_miss();
-            init.await
+            load.await
+        };
+        if !fill_cache {
+            return match self.get(&key) {
+                Some(block) => Ok(block),
+                None => load.await,
+            };
+        }
+        self.report_cache_lookup();
+        match self {
+            Self::Quick(cache) => cache
+                .0
+                .get_or_insert_async(&key, async {
+                    load.await.map(detach_from_shared_buffer).map(cache_item)
+                })
+                .await
+                .map(|item| item.into_block().expect("expected data block in cache")),
+            Self::None => load.await,
         }
     }
 
@@ -1445,7 +1669,17 @@ impl BlockCache {
     pub fn set_capacity(&self, max_capacity: u64) -> std::result::Result<(), &'static str> {
         match self {
             Self::Quick(cache) => {
-                cache.0.set_capacity(max_capacity);
+                let mut limit = cache.0.max_entry_weight.lock();
+                let entries = &cache.0;
+                let old = entries.shard_capacity();
+                // QuickCache preserves the previous (already rounded) hot ratio on resize.
+                let ratio = if old == 0 {
+                    HOT_ALLOCATION
+                } else {
+                    *limit as f64 / old as f64
+                };
+                entries.set_capacity(max_capacity);
+                *limit = hot_capacity(entries.shard_capacity(), ratio);
                 Ok(())
             }
             Self::None => Err("block cache is disabled"),
@@ -1479,7 +1713,53 @@ impl quick_cache::Weighter<BlockCacheKey, CacheItem> for BlockWeighter {
     }
 }
 
+/// Decodes a checksummed block payload, checking its output size before
+/// allocation.
+fn decode_block_content(content: &[u8], compression: u8, max_output: usize) -> Result<Bytes> {
+    let invalid = || table::Error::InvalidFileSize;
+    match compression {
+        LZ4_COMPRESSION => {
+            if content.len() < 4 {
+                return Err(invalid());
+            }
+            let length = LittleEndian::read_i32(content);
+            if length < 0 || length as usize > max_output {
+                return Err(invalid());
+            }
+            lz4::block::decompress(content, None)
+                .map(Bytes::from)
+                .map_err(|e| table::Error::Other(e.to_string()))
+        }
+        ZSTD_COMPRESSION => {
+            use zstd::zstd_safe::{decompress, get_frame_content_size};
+            let length = get_frame_content_size(content)
+                .ok()
+                .flatten()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n <= max_output)
+                .ok_or_else(invalid)?;
+            let mut block = Vec::with_capacity(length);
+            if decompress(&mut block, content) != Ok(length) {
+                return Err(invalid());
+            }
+            Ok(Bytes::from(block))
+        }
+        _ => Err(table::Error::Other(format!(
+            "unknown compression type {compression}"
+        ))),
+    }
+}
+
 pub(crate) fn validate_checksum(file_id: u64, data: &[u8], footer: &Footer) -> Result<()> {
+    validate_checksum_impl(file_id, data, footer, true)
+}
+
+fn validate_checksum_impl(
+    file_id: u64,
+    data: &[u8],
+    footer: &Footer,
+    log_error: bool,
+) -> Result<()> {
     if data.len() < 4 {
         return Err(table::Error::InvalidChecksum(String::from(
             "data is too short",
@@ -1490,12 +1770,14 @@ pub(crate) fn validate_checksum(file_id: u64, data: &[u8], footer: &Footer) -> R
     let content = &data[4..];
     let got_checksum = checksum_type.checksum(content);
     if checksum != got_checksum {
-        error!("checksum mismatch";
-            "file" => file_id,
-            "expect" => checksum,
-            "got" => got_checksum,
-            "footer" => ?footer,
-        );
+        if log_error {
+            error!("checksum mismatch";
+                "file" => file_id,
+                "expect" => checksum,
+                "got" => got_checksum,
+                "footer" => ?footer,
+            );
+        }
         return Err(table::Error::InvalidChecksum(format!(
             "{:?} checksum mismatch expect {} got {}",
             checksum_type, checksum, got_checksum
@@ -2220,14 +2502,31 @@ mod tests {
 
     #[test]
     fn test_quick_block_cache_set_capacity() {
-        let cache = BlockCache::new(BlockCacheType::Quick, 1024, 16);
-        assert_eq!(cache.capacity(), Some(1024));
-
-        cache.set_capacity(2048).unwrap();
-        assert_eq!(cache.capacity(), Some(2048));
-
-        cache.set_capacity(512).unwrap();
-        assert_eq!(cache.capacity(), Some(512));
+        // A single shard lets us exercise the exact admission boundary, including
+        // rounding across resizes and resetting the cache to zero.
+        let cache = BlockCache::new(BlockCacheType::Quick, 1024, 4096);
+        for capacity in [1024, 2048, 513, 1, 1024, 0, 1024] {
+            cache.set_capacity(capacity).unwrap();
+            let (total, limit) = cache.warmup_limits();
+            assert_eq!(cache.capacity(), Some(total));
+            assert_eq!(total, capacity);
+            if let Some(size) = limit.checked_sub(BlockCache::warmup_payload_weight(0)) {
+                let BlockCache::Quick(inner) = &cache else {
+                    unreachable!()
+                };
+                for extra in [0, 1] {
+                    inner.0.clear();
+                    let key = BlockCacheKey::new(limit, extra);
+                    let value = Bytes::from(vec![0; size as usize + extra as usize]);
+                    cache.publish_warmup(key, CacheItem::Block(value));
+                    assert_eq!(
+                        cache.peek_warmup(&key).is_some(),
+                        extra == 0,
+                        "capacity={capacity}, limit={limit}, extra={extra}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2368,6 +2667,41 @@ mod tests {
 
         assert!(!Arc::ptr_eq(&first_filter, &second_filter));
         assert!(first_filter.contains(&farmhash::fingerprint64(b"key0000")));
+    }
+
+    #[maybe_async::test]
+    async fn test_warmup_enumerates_only_current_version_cache_fills() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1 << 20, 4096);
+        let file = build_test_multi_version_table_file("key", 200).await;
+        let table = SsTable::new(file, cache.clone(), EncryptionState::Disabled).unwrap();
+        let current = table.load_index(false);
+        let old = table.load_old_index(false);
+        let mut buf = Vec::new();
+        let mut decryption = Vec::new();
+        table
+            .load_old_block(&old, 0, &mut buf, &mut decryption, true)
+            .await
+            .unwrap();
+        let addr = old.get_block_addr(0);
+        assert!(
+            cache
+                .get(&BlockCacheKey::new(addr.origin_fid, addr.origin_off))
+                .is_some()
+        );
+        table
+            .load_block(&current, 0, &mut buf, &mut decryption, false)
+            .await
+            .unwrap();
+        cache.visit_warmup_items(|_, _, _, _| panic!("unexpected warmup item"));
+
+        let bytes = table
+            .load_block(&current, 0, &mut buf, &mut decryption, true)
+            .await
+            .unwrap();
+        let (key, ..) = table.warmup_block_location(&current, 0).unwrap();
+        let mut items = Vec::new();
+        cache.visit_warmup_items(|file, position, key, len| items.push((file, position, key, len)));
+        assert_eq!(items, [(table.id(), Some(0), key, bytes.len())]);
     }
 
     #[maybe_async::test]
@@ -3141,6 +3475,48 @@ mod tests {
 
         SsTable::get_meta_data(&[]).unwrap_err();
         SsTable::get_meta_data(&[0xff; SsTable::footer_size()]).unwrap_err();
+    }
+
+    #[test]
+    fn test_warmup_decode_rejects_bad_or_oversized_frames() {
+        for compression in [LZ4_COMPRESSION, ZSTD_COMPRESSION, 255] {
+            for data in [&[][..], &[0xff; 4], &[0; 16]] {
+                decode_block_content(data, compression, 1024).unwrap_err();
+            }
+        }
+        let input = vec![42; 1024];
+        let compressed = lz4::block::compress(&input, None, true).unwrap();
+        decode_block_content(&compressed, LZ4_COMPRESSION, 1023).unwrap_err();
+        assert_eq!(
+            &decode_block_content(&compressed, LZ4_COMPRESSION, 1024).unwrap()[..],
+            &input
+        );
+    }
+
+    #[test]
+    fn test_warmup_publication_yields_to_foreground_initialization() {
+        let cache = BlockCache::new(BlockCacheType::Quick, 1 << 20, 4096);
+        let BlockCache::Quick(inner) = &cache else {
+            unreachable!()
+        };
+        let key = BlockCacheKey::new(42, 123);
+        let guard =
+            match inner.0.entry(
+                &key,
+                None,
+                |_, _| quick_cache::sync::EntryAction::Retain(()),
+            ) {
+                quick_cache::sync::EntryResult::Vacant(guard) => guard,
+                _ => unreachable!(),
+            };
+        cache.publish_warmup(key, CacheItem::Block(Bytes::from_static(b"background")));
+        assert!(
+            guard
+                .insert(CacheItem::Block(Bytes::from_static(b"foreground")))
+                .is_ok()
+        );
+        cache.publish_warmup(key, CacheItem::Block(Bytes::from_static(b"background")));
+        assert_eq!(cache.get(&key).unwrap(), Bytes::from_static(b"foreground"));
     }
 
     #[test]

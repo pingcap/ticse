@@ -225,6 +225,8 @@ impl Engine {
             file_locks,
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
+            startup_cache_warmup: OnceLock::new(),
+            cache_warmup_concurrency: config.cache_warmup_concurrency,
             ks_safepoint_v2: ks_gc_sp_map,
             cluster_gc_states: GcStatesCache::new(opts.enable_watch_gc_states),
             master_key,
@@ -455,6 +457,9 @@ impl Engine {
             Arc::strong_count(&self.core)
         );
         self.shutting_down.store(true, Ordering::Release);
+        if let Err(err) = self.save_cache_warmup() {
+            warn!("save restart cache warmup failed"; "engine" => self.get_engine_id(), "error" => %err);
+        }
         if !self.opts.for_restore {
             self.compact_tx.send(CompactMsg::Stop).unwrap();
         }
@@ -523,6 +528,8 @@ pub struct EngineCore {
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
     pub(crate) shutting_down: AtomicBool,
+    pub(crate) startup_cache_warmup: OnceLock<crate::cache_warmup::StartupWarmup>,
+    pub(crate) cache_warmup_concurrency: usize,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
     pub(crate) cluster_gc_states: GcStatesCache,

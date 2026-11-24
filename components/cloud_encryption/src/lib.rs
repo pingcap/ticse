@@ -459,6 +459,40 @@ impl EncryptionState {
         }
     }
 
+    /// Looks up the SST data key without decrypting keys or contacting KMS.
+    /// A matching legacy key takes precedence over the plaintext header (both
+    /// use zero).
+    pub fn cached_key_for_header(&self, header: u32) -> Result<Option<EncryptionKey>> {
+        let missing =
+            || EncryptionKeyError::InvalidEncryptionState("SST data key is not cached".into());
+        let (manager, keyspace, meta) = match self {
+            Self::Ready(key) if key.encryption_header() == header => return Ok(Some(key.clone())),
+            Self::Invalid { err, .. } => {
+                return Err(EncryptionKeyError::InvalidEncryptionState(err.clone()));
+            }
+            _ if header == 0 => return Ok(None),
+            _ if header >> 24 != u32::from(ENCRYPTION_DATA_FORMAT) => return Err(missing()),
+            Self::Pending {
+                key_manager,
+                keyspace_id,
+                encryption_meta,
+                ..
+            } => (key_manager, *keyspace_id, Some(encryption_meta)),
+            Self::Ready(key) => (
+                key.key_manager.as_ref().ok_or_else(missing)?,
+                key.keyspace_id.ok_or_else(missing)?,
+                None,
+            ),
+            Self::Disabled => return Err(missing()),
+        };
+        manager
+            .keyspace_to_encryption_entry
+            .get(&keyspace)
+            .and_then(|entry| entry.cached_data_key(meta, header & MAX_DATA_KEY_ID))
+            .map(Some)
+            .ok_or_else(missing)
+    }
+
     /// Returns a ready key matching `encryption_header`.
     pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<EncryptionKey> {
         match self {
@@ -663,26 +697,44 @@ impl EncryptionKeyCore {
     }
 
     pub fn decrypt(&self, ciphertext: &[u8], iv_high: u64, iv_low: u32, buf: &mut Vec<u8>) {
+        self.try_decrypt(ciphertext, iv_high, iv_low, buf)
+            .expect("decrypt data");
+    }
+
+    /// Appends decrypted bytes to `buf`. Discard the buffer on failure.
+    /// Uses the same CTR data format for legacy and wrapped data keys.
+    pub fn try_decrypt(
+        &self,
+        ciphertext: &[u8],
+        iv_high: u64,
+        iv_low: u32,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
         if self.key_type == KEY_TYPE_UNENCRYPTED {
             buf.extend_from_slice(ciphertext);
-            return;
+            return Ok(());
         }
-        assert!(
-            !self.plain_text.is_empty(),
-            "encryption key is missing plaintext while decrypting"
-        );
+        let invalid = |message: String| EncryptionKeyError::InvalidEncryptionState(message);
+        if self.plain_text.is_empty() {
+            return Err(invalid("decryption key is missing plaintext".to_owned()));
+        }
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
         let cipher = Cipher::aes_256_ctr();
-        let mut crypter = Crypter::new(cipher, Mode::Decrypt, &self.plain_text, Some(&iv)).unwrap();
+        let mut crypter = Crypter::new(cipher, Mode::Decrypt, &self.plain_text, Some(&iv))
+            .map_err(|e| invalid(e.to_string()))?;
         let origin_len = buf.len();
-        let additional_len = ciphertext.len() + cipher.block_size();
-        buf.resize(origin_len + additional_len, 0);
+        buf.resize(origin_len + ciphertext.len() + cipher.block_size(), 0);
         let dst = &mut buf[origin_len..];
-        let count = crypter.update(ciphertext, dst).unwrap();
-        let rest = crypter.finalize(&mut dst[count..]).unwrap();
+        let count = crypter
+            .update(ciphertext, dst)
+            .map_err(|e| invalid(e.to_string()))?;
+        let rest = crypter
+            .finalize(&mut dst[count..])
+            .map_err(|e| invalid(e.to_string()))?;
         buf.truncate(origin_len + count + rest);
+        Ok(())
     }
 
     pub fn export(&self) -> Vec<u8> {
@@ -2215,17 +2267,27 @@ impl KeyspaceEncryptionEntry {
         encryption_meta: &Arc<EncryptionMeta>,
         data_key_id: u32,
     ) -> Result<EncryptionKey> {
-        let cached_meta = self
+        if let Some(key) = self.cached_data_key(Some(encryption_meta), data_key_id) {
+            return Ok(key);
+        }
+        self.resolve_data_key_from_meta(encryption_meta, data_key_id)
+    }
+
+    // Hold the metadata guard through the lookup: restore can replace the
+    // key material for an existing ID while clearing the old cache.
+    fn cached_data_key(
+        &self,
+        expected: Option<&Arc<EncryptionMeta>>,
+        id: u32,
+    ) -> Option<EncryptionKey> {
+        let current = self
             .meta
             .read()
             .expect("RwLock on encryption meta is poisoned");
-        if Arc::ptr_eq(encryption_meta, &cached_meta) {
-            if let Some(key) = self.data_key_cache.get(&data_key_id) {
-                return Ok(key.value().clone());
-            }
+        if expected.is_some_and(|meta| !Arc::ptr_eq(meta, &current)) {
+            return None;
         }
-        drop(cached_meta);
-        self.resolve_data_key_from_meta(encryption_meta, data_key_id)
+        self.data_key_cache.get(&id).map(|key| key.clone())
     }
 
     /// Resolves the requested data key from the provided metadata.
@@ -2504,6 +2566,30 @@ impl KeyspaceEncryptionEntry {
     }
 }
 
+/// Builds matching V2 metadata and a data key using the in-process test KMS.
+#[cfg(any(test, feature = "testexport"))]
+pub async fn build_test_encryption_meta(
+    keyspace_id: u32,
+) -> (kvenginepb::EncryptionMeta, EncryptionKey) {
+    let config = MasterKeyConfig {
+        vendor: "test".to_owned(),
+        ..Default::default()
+    };
+    let (master, ciphertext) = config.generate_new_master_key().await.unwrap();
+    let id = generate_data_key_id();
+    let key = master.generate_encryption_key_v2().with_key_id(id).unwrap();
+    let mut meta = kvenginepb::EncryptionMeta::default();
+    meta.set_keyspace_id(keyspace_id);
+    meta.mut_master_key().set_vendor(config.vendor);
+    meta.mut_master_key().set_ciphertext(ciphertext.to_vec());
+    meta.mut_current().set_data_key_id(id);
+    meta.mut_data_keys()
+        .entry(id)
+        .or_default()
+        .set_ciphertext(key.export());
+    (meta, key)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Barrier, Mutex as StdMutex};
@@ -2670,6 +2756,11 @@ mod tests {
 
     #[test]
     fn test_encryption() {
+        for plaintext in [vec![], vec![1; 3]] {
+            EncryptionKey::new(vec![], plaintext, KEY_TYPE_AES_256_CTR)
+                .try_decrypt(b"ciphertext", 1, 2, &mut Vec::new())
+                .unwrap_err();
+        }
         let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
         for encryption_key in [
@@ -2702,34 +2793,7 @@ mod tests {
     }
 
     fn build_test_encryption_meta(keyspace_id: u32) -> (kvenginepb::EncryptionMeta, EncryptionKey) {
-        let mut config = MasterKeyConfig::default();
-        config.vendor = "test".to_owned();
-        let (master_key, master_key_ciphertext) = new_test_runtime()
-            .block_on(config.generate_new_master_key())
-            .unwrap();
-
-        let data_key_id = generate_data_key_id();
-        let data_key = master_key
-            .generate_encryption_key_v2()
-            .with_key_id(data_key_id)
-            .unwrap();
-        let mut meta = kvenginepb::EncryptionMeta::default();
-        meta.set_keyspace_id(keyspace_id);
-
-        let mut mk = kvenginepb::MasterKey::default();
-        mk.vendor = config.vendor;
-        mk.cmek_id = config.key_id;
-        mk.region = config.region;
-        mk.endpoint = config.endpoint;
-        mk.ciphertext = master_key_ciphertext.to_vec();
-        set_master_key_encryption_context(&mut mk, &config.encryption_context);
-        meta.set_master_key(mk);
-
-        meta.mut_current().set_data_key_id(data_key_id);
-        let mut dk = kvenginepb::DataKey::new();
-        dk.set_ciphertext(data_key.export());
-        meta.mut_data_keys().insert(data_key_id, dk);
-        (meta, data_key)
+        new_test_runtime().block_on(super::build_test_encryption_meta(keyspace_id))
     }
 
     fn add_test_data_key(meta: &mut kvenginepb::EncryptionMeta) -> EncryptionKey {
@@ -3329,6 +3393,18 @@ mod tests {
             .resolve_ready_key()
             .expect("failed to resolve current key from incoming restore meta")
             .expect("restore meta should contain an encryption key");
+        let header = restored_key.encryption_header();
+        target_pending_key
+            .cached_key_for_header(header)
+            .unwrap_err();
+        assert_eq!(
+            restored_pending_key
+                .cached_key_for_header(header)
+                .unwrap()
+                .unwrap()
+                .plain_text,
+            restored_key.plain_text
+        );
         assert_eq!(
             mgr.keyspace_to_encryption_entry
                 .get(&target_keyspace_id)
