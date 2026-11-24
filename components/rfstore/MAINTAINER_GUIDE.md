@@ -1145,6 +1145,9 @@ GC worker behavior.
   changing, the current GC tick fails instead of looping forever.
 - It removes unused SST, blob, columnar, vector, fts and schema files.
 - It also cleans up importer files and txn chunk files.
+- Retirement notifications expire old ID batches after collection; full GC
+  also expires them before fallible scans. Full GC must collect live references
+  before draining retirements to cover concurrent shard removal.
 
 IA GC behavior.
 - When IA is enabled, `IaGcRunner` removes expired IA metadata.
