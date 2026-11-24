@@ -128,11 +128,9 @@ pub enum ApproxSplitKey {
     Block(Key),
 }
 
-/// The input-density exception is valid only for the exact files evaluated.
+/// Eligibility of a candidate within the evaluated file layout.
 pub(crate) struct FileGcCandidate {
     pub reclaim_ratio: f64,
-    pub overlapping_table_indices: std::ops::Range<usize>,
-    pub overlap_bytes: u64,
     pub expand_neighbors: bool,
     min_safe_point: u64,
 }
@@ -169,12 +167,6 @@ pub struct Shard {
     pub(crate) store_usage_stats: RwLock<ShardStoreUsageStats>,
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
-
-    // Used for GC major compaction. Stats are collected from WRITE_CF & level 2+ only.
-    pub(crate) lv2plus_data_size: AtomicU64,
-    pub(crate) lv2plus_old_data_size: AtomicU64,
-    // File GC also scans deep levels for historical data in legacy SSTs.
-    pub(crate) lv2plus_has_obsolete_entries: AtomicBool,
 
     // Earliest safe point for a file-GC candidate under the current layout and
     // configuration. For L1 this can depend on when overlapping L2 history matures.
@@ -435,9 +427,6 @@ impl Shard {
             estimated_columnar_kv_size: Default::default(),
             store_usage_stats: RwLock::new(ShardStoreUsageStats::default()),
             sst_max_ts: Default::default(),
-            lv2plus_data_size: Default::default(),
-            lv2plus_old_data_size: Default::default(),
-            lv2plus_has_obsolete_entries: Default::default(),
             file_gc_candidate_min_max_ts: AtomicU64::new(u64::MAX),
             lv1plus_min_lock_file_max_ts: Default::default(),
             lv1_min_max_extra_ts: Default::default(),
@@ -1034,12 +1023,6 @@ impl Shard {
 
         data.lv2plus_gc_stats
             .get_or_init(|| lv_stats.lv2plus_gc_stats());
-        store_u64(&self.lv2plus_data_size, lv_stats.lv2plus_data_size);
-        store_u64(&self.lv2plus_old_data_size, lv_stats.lv2plus_old_data_size);
-        self.lv2plus_has_obsolete_entries.store(
-            lv_stats.lv2plus_tombs != 0 || lv_stats.lv2plus_old_entries != 0,
-            Ordering::Relaxed,
-        );
         store_u64(
             &self.lv1plus_min_lock_file_max_ts,
             lv_stats.lv1plus_min_max_lock_ts,
@@ -2694,7 +2677,8 @@ impl Shard {
             return true;
         }
         let data = self.get_data();
-        let (lv2plus_max_ts, ..) = data.lv2plus_gc_stats();
+        let stats = data.lv2plus_gc_stats();
+        let lv2plus_max_ts = stats.max_ts;
         if lv2plus_max_ts > gc_safe_point || data.has_unconverted_l0s() {
             return false;
         }
@@ -2723,11 +2707,11 @@ impl Shard {
         if old_data_size_threshold == 0 {
             return false;
         }
-        let old_data_size = self.lv2plus_old_data_size.load(Ordering::Relaxed);
+        let old_data_size = stats.old_bytes;
         if old_data_size < old_data_size_threshold {
             return false;
         }
-        let data_size = self.lv2plus_data_size.load(Ordering::Relaxed);
+        let data_size = stats.bytes;
         if data_size == 0 || old_data_size > data_size {
             return false;
         }
@@ -2758,10 +2742,11 @@ impl Shard {
     /// contribute estimated entries but no deletions attributable to this
     /// shard.
     fn mature_tombstone_counts(&self, data: &ShardData, gc_safe_point: u64) -> (u64, u64) {
-        let (lv2plus_max_ts, mut tombs, mut write_entries) = data.lv2plus_gc_stats();
-        if lv2plus_max_ts >= gc_safe_point {
+        let stats = data.lv2plus_gc_stats();
+        if stats.max_ts >= gc_safe_point {
             return (0, 0);
         }
+        let (mut tombs, mut write_entries) = (stats.latest_tombs, stats.entries);
         let l1 = data.get_cf(WRITE_CF).get_level(1);
         for tbl in l1.tables.iter().filter(|tbl| tbl.max_ts < gc_safe_point) {
             if self.contains_bound(tbl.data_bound()) {
@@ -2775,7 +2760,6 @@ impl Shard {
     }
 
     /// Pick the first mature SST with the highest eligible reclaim ratio.
-    /// Both indices refer to the supplied column family's level layout.
     pub(crate) fn pick_file_gc_candidate(
         &self,
         scf: &ShardCf,
@@ -2799,13 +2783,9 @@ impl Shard {
         best
     }
 
-    /// The reclaim ratio of an L1+ WRITE_CF file at `level` if it is a static
-    /// file-GC candidate: ratio passes and, above the bottommost level, its
-    /// lower-level overlap fits its byte budget or its L1 input passes the
-    /// reclaimable-record threshold. The result includes the
-    /// earliest eligible safe point. The bottommost-level allow_l3 gate
-    /// remains the caller's. `find_file_gc_candidate_level` and the wakeup
-    /// hint share this so their per-file gates cannot drift.
+    /// Evaluate the same byte or density gate for the wakeup hint and the
+    /// picker. Density qualifies only the evaluated L1+L2 input and forbids
+    /// expansion.
     fn evaluate_file_gc_l1plus_ratio(
         &self,
         scf: &ShardCf,
@@ -2831,8 +2811,6 @@ impl Shard {
         };
         Some(FileGcCandidate {
             reclaim_ratio: ratio,
-            overlapping_table_indices: left..right,
-            overlap_bytes,
             expand_neighbors: within_byte_limit,
             min_safe_point,
         })
@@ -2925,7 +2903,7 @@ impl Shard {
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
         // Reclaim deeper levels first: size-driven compaction rarely reaches them.
-        for level in self.file_gc_levels(scf).iter().rev() {
+        for level in self.file_gc_levels(&data).iter().rev() {
             if let Some((_, candidate)) =
                 self.pick_file_gc_candidate(scf, level.level, gc_safe_point)
             {
@@ -2938,12 +2916,13 @@ impl Shard {
     /// L2+ only needs a scan when it has tombstones or old versions. The
     /// bottommost rewrite must stay gated during rolling upgrades: older peers
     /// cannot apply its empty change set when all records are dropped.
-    fn file_gc_levels<'a>(&self, scf: &'a ShardCf) -> &'a [LevelHandler] {
+    fn file_gc_levels<'a>(&self, data: &'a ShardData) -> &'a [LevelHandler] {
+        let scf = data.get_cf(WRITE_CF);
         let mut end = scf.levels.len();
         if !self.opt.file_gc_compaction_allow_l3() {
             end = end.saturating_sub(1);
         }
-        if !self.lv2plus_has_obsolete_entries.load(Ordering::Relaxed) {
+        if !data.lv2plus_gc_stats().has_obsolete_entries {
             end = end.min(1);
         }
         &scf.levels[..end]
@@ -3137,7 +3116,7 @@ impl Shard {
         let mut min_max_ts = u64::MAX;
 
         let scf = data.get_cf(WRITE_CF);
-        for level in self.file_gc_levels(scf) {
+        for level in self.file_gc_levels(data) {
             for tbl in level.tables.iter() {
                 if let Some(candidate) = self.evaluate_file_gc_l1plus_ratio(scf, tbl, level.level) {
                     min_max_ts = min_max_ts.min(candidate.min_safe_point);
@@ -4035,8 +4014,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
     pub limiter: RegionLimiter,
     pub update_counter: u64,
-    // Maximum timestamp, latest deletions and main entries for this WRITE_CF L2+ layout.
-    lv2plus_gc_stats: OnceLock<(u64, u64, u64)>,
+    lv2plus_gc_stats: OnceLock<LevelGcStats>,
     /// `schema_version` is used to indicate the schema version even if the
     /// `schema_file` is None.
     pub(crate) schema_version: i64,
@@ -4357,9 +4335,9 @@ impl ShardDataCore {
             .sum()
     }
 
-    pub(crate) fn lv2plus_gc_stats(&self) -> (u64, u64, u64) {
+    pub(crate) fn lv2plus_gc_stats(&self) -> &LevelGcStats {
         // A GC tick can reach a new layout before its stats refresh.
-        *self.lv2plus_gc_stats.get_or_init(|| {
+        self.lv2plus_gc_stats.get_or_init(|| {
             let mut stats = LevelStatsLite::default();
             for level in &self.get_cf(WRITE_CF).levels[1..] {
                 stats.add(

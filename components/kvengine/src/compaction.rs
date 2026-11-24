@@ -2946,16 +2946,18 @@ impl Engine {
 
         // Fork on trigger source so the size-driven pick keeps its
         // max-ratio semantics.
-        let mut pick = if file_gc {
+        let (mut pick, expand_neighbors) = if file_gc {
             self.pick_file_gc_l1_plus_input(shard, scf, tag, cf, level)?
         } else {
-            Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?
+            let pick =
+                Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?;
+            (pick, true)
         };
         let trigger_kind = if file_gc { "file_gc" } else { "size" };
         // Skip the expansion for the in-place pick: with no lower tables its
         // ratio test degenerates and would swallow the whole level. One
         // reclaimable candidate per trigger is enough — the tick re-triggers.
-        if !is_bottommost_level && pick.expand_neighbors {
+        if !is_bottommost_level && expand_neighbors {
             Self::expand_l1_plus_input(
                 &mut pick,
                 &upper_level_candidates,
@@ -3104,9 +3106,10 @@ impl Engine {
         tag: ShardTag,
         cf: isize,
         level: usize,
-    ) -> Option<L1PlusInputPick> {
+    ) -> Option<(L1PlusInputPick, bool)> {
         let candidates = &scf.get_level(level).tables;
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
+        let lower_tables = scf.next_level_tables(level);
         let Some((candidate_idx, candidate)) =
             shard.pick_file_gc_candidate(scf, level, gc_safe_point)
         else {
@@ -3118,24 +3121,25 @@ impl Engine {
             return None;
         };
         let tbl = &candidates[candidate_idx];
+        let (left, right) = tbl.data_bound().get_overlap_data_sets(lower_tables);
         let upper_size = tbl.size();
-        let lower_size = candidate.overlap_bytes;
+        let lower_size = Self::sum_tbl_size(&lower_tables[left..right]);
         debug!(
             "{} pick file-gc candidate L{} CF{}",
             tag, level, cf;
             "candidate_id" => tbl.id(),
             "ratio" => candidate.reclaim_ratio,
         );
-        Some(L1PlusInputPick {
+        let pick = L1PlusInputPick {
             upper_left_idx: candidate_idx,
             upper_right_idx: candidate_idx + 1,
             upper_size,
-            lower_left_idx: candidate.overlapping_table_indices.start,
-            lower_right_idx: candidate.overlapping_table_indices.end,
+            lower_left_idx: left,
+            lower_right_idx: right,
             lower_size,
             ratio: Self::calc_ratio(upper_size, lower_size),
-            expand_neighbors: candidate.expand_neighbors,
-        })
+        };
+        Some((pick, candidate.expand_neighbors))
     }
 
     /// Size-driven seed pick for L1Plus: the upper-level table with max
@@ -3161,7 +3165,6 @@ impl Engine {
                     lower_right_idx: right,
                     lower_size: new_lower_size,
                     ratio,
-                    expand_neighbors: true,
                 });
             }
         }
@@ -4588,7 +4591,6 @@ struct L1PlusInputPick {
     lower_right_idx: usize,
     lower_size: u64,
     ratio: f64,
-    expand_neighbors: bool,
 }
 
 /// Overlap ratio of a file-GC candidate against `lower_tables`:
@@ -9790,7 +9792,6 @@ mod tests {
             lower_right_idx: 0,
             lower_size: 0,
             ratio: Engine::calc_ratio(s2, 0),
-            expand_neighbors: true,
         };
         // Cap admits c1 (s2 + s1) but not c0 (s2 + s1 + s0): stop after one step.
         let cap = s2 + s1 + s0 / 2;

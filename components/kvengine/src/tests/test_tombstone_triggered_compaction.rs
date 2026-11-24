@@ -439,33 +439,13 @@ fn new_engine_with_major_thresholds(count: u64, ratio: f64) -> TestEngine {
 }
 
 #[rstest::rstest]
-#[case::current(0.18, false)]
-#[case::legacy(0.16, true)]
-fn test_major_counts_deletions_across_mature_write_files(#[case] ratio: f64, #[case] legacy: bool) {
+#[case(false, 0.18)]
+#[case(true, 0.16)]
+fn test_major_counts_deletions_across_mature_write_files(#[case] legacy: bool, #[case] ratio: f64) {
     let engine = new_engine_with_major_thresholds(10, ratio);
-    // Ten latest deletes and ten historical deletes. The legacy writer
-    // counted all twenty, the same as the number of main entries.
-    let mut builder = sst_builder(&engine, 1010);
-    for i in 0..20 {
-        let key = engine.key_builder.i_to_inner_key(i);
-        let put = table::Value::new_with_meta_version(0, 50, 0, b"value");
-        let delete = table::Value::new_tombstone(50);
-        let (latest, mut old) = if i % 2 == 0 {
-            (delete, put)
-        } else {
-            (put, delete)
-        };
-        old.version = 40;
-        builder.add(key.as_ref(), &latest, None).unwrap();
-        builder.add(key.as_ref(), &old, None).unwrap();
-    }
-    if legacy {
-        builder.set_legacy_tombstone_count(20);
-    }
-    let lower = finish_sst(&engine, 1010, builder);
-    assert_eq!(lower.latest_tombs, if legacy { 0 } else { 10 });
-    let live = build_sst_with_tombs(&engine, 1011, 0, 80, 55, 0);
-    let mixed = build_sst_mixed_tombs_and_old(&engine, 1012, 80, 480, 60);
+    let lower = build_sst_mixed_tombs_and_old(&engine, 1010, 0, 50, 50, legacy);
+    let live = build_sst_with_tombs(&engine, 1011, 0, 50, 55, 0);
+    let mixed = build_sst_mixed_tombs_and_old(&engine, 1012, 80, 480, 60, false);
     let fresh = build_sst_with_tombs(&engine, 1013, 480, 580, 100, 0);
     let shard = install_layout(
         &engine,
@@ -474,8 +454,11 @@ fn test_major_counts_deletions_across_mature_write_files(#[case] ratio: f64, #[c
     );
     assert!(!shard.check_need_gc_compaction(50, false));
     assert!(!shard.check_need_gc_compaction(60, false));
-    // At 61 the mixed L1 adds 80 latest deletions, independently of its 80 old
-    // versions. The current and legacy totals are exactly 90/500 and 80/500.
+    // L1 adds 80 latest deletes to the current or conservative legacy L2 count.
+    assert_eq!(
+        shard.get_data().lv2plus_gc_stats().latest_tombs,
+        if legacy { 0 } else { 10 }
+    );
     assert!(shard.check_need_gc_compaction(61, false));
     set_gc_safe_point(&engine, 61);
     let changes = run_compact(&engine, &shard).unwrap().unwrap();
@@ -1318,52 +1301,39 @@ fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
     );
 }
 
-#[rstest::rstest]
-#[case::no_deeper_overlap(false)]
-#[case::deeper_overlap(true)]
-fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites(#[case] deeper_overlap: bool) {
+#[test]
+fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
     let engine = new_engine_with_major_thresholds(60, 0.1);
-    let opts = &engine.opts;
     let mut builder = sst_builder(&engine, 611);
     let meta = crate::UserMeta::new(49, 50).to_array();
     let delete = table::Value::new_with_meta_version(0, 50, meta.len() as u8, &meta);
     for i in 0..120 {
-        let key = engine.key_builder.i_to_inner_key(i);
-        builder.add(key.as_ref(), &delete, None).unwrap();
+        builder
+            .add(engine.key_builder.i_to_inner_key(i).as_ref(), &delete, None)
+            .unwrap();
     }
     let deletes = finish_sst(&engine, 611, builder);
-    let neighbor = build_sst_with_tombs(&engine, 613, 120, 130, 50, 0);
     let lower = build_sst_with_tombs(&engine, 612, 0, 280, 40, 0);
-    let byte_ratio = lower.size() as f64 / deletes.size() as f64;
-    let mut levels = vec![(1, vec![deletes, neighbor]), (2, vec![lower])];
-    if deeper_overlap {
-        // Only the L2 tail reaches L3. The writer protects the whole merge range.
-        levels.push((3, vec![build_sst_with_tombs(&engine, 614, 275, 280, 30, 0)]));
-    }
+    let neighbor = build_sst_with_tombs(&engine, 613, 120, 130, 50, 0);
+    engine
+        .opts
+        .set_file_gc_compaction_max_overlap_ratio(lower.size() as f64 / deletes.size() as f64);
+    let levels = vec![(1, vec![deletes, neighbor]), (2, vec![lower])];
     let child = new_narrow_range_shard(&engine, 119, 120);
     install_write_cf_levels(&child, levels.clone());
     let shard = install_layout(&engine, vec![], levels);
-    let eligible = || shard.find_file_gc_candidate_level(51).is_some();
-
-    // The normal byte path ignores density. The exception counts 120 L1
-    // deletions over 120 L1 and 280 clean L2 records (30%).
-    opts.set_file_gc_compaction_max_overlap_ratio(byte_ratio);
-    assert!(eligible());
-    opts.set_file_gc_compaction_max_overlap_ratio(f64::MIN_POSITIVE);
-    assert!(!eligible()); // Exactly 30% only passes on the normal byte path.
-    opts.set_file_gc_l1_input_reclaim_ratio(0.29);
-
-    // Full-file credit for the child's one deletion would trigger both pickers.
+    assert!(shard.find_file_gc_candidate_level(51).is_some());
+    engine
+        .opts
+        .set_file_gc_compaction_max_overlap_ratio(f64::MIN_POSITIVE);
+    assert!(shard.find_file_gc_candidate_level(51).is_none()); // Exactly 120 / 400.
+    engine.opts.set_file_gc_l1_input_reclaim_ratio(0.29);
+    assert!(shard.find_file_gc_candidate_level(50).is_none()); // SQL delete at the safe point.
     assert!(child.find_file_gc_candidate_level(100).is_none());
     assert!(!child.check_need_gc_compaction(100, false));
-    assert!(shard.find_file_gc_candidate_level(50).is_none());
-    assert_eq!(eligible(), !deeper_overlap);
-    if deeper_overlap {
-        opts.set_file_gc_compaction_max_overlap_ratio(byte_ratio);
-    }
-    set_gc_safe_point(&engine, 51);
+    set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
-        .find_file_gc_candidate_level(51)
+        .find_file_gc_candidate_level(100)
         .expect("expected L1 hit");
     assert_eq!(level, 1);
     assert!(shard.try_set_file_gc_triggered_l1_plus_priority(level, tombs_ratio));
@@ -1371,17 +1341,67 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites(#[case] deeper_ov
         .expect("compaction picked")
         .expect("compaction succeeded");
     let comp = cs.get_compaction();
-    if !deeper_overlap {
-        assert_eq!(comp.get_top_deletes(), &[611]); // The over-budget pick excludes the neighbor.
-    }
+    assert_eq!(comp.get_top_deletes(), &[611]); // Density-qualified input excludes the neighbor.
     assert!(comp.get_bottom_deletes().contains(&612));
-    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
-    let output_tombs: u32 = prepared
-        .ln_tables
-        .values()
-        .map(|tbl| tbl.latest_tombs)
-        .sum();
-    assert_eq!(output_tombs, if deeper_overlap { 120 } else { 0 });
+    // Rewritten, not moved down: no output table reuses the candidate id.
+    assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 611));
+}
+
+// The crown-jewel correctness pair: a file-gc merge must KEEP the latest
+// obsolete tombstone while a deeper level still overlaps the input (dropping
+// it would resurrect any older value the deeper level shadows), and may only
+// DROP it once nothing deeper overlaps. Both inputs are all-tombstone and
+// gc-able, so the keep/drop decision shows up as output emptiness, and the only
+// difference between the two tests is whether a deeper (L3) file overlaps.
+
+#[test]
+fn test_compact_dispatch_tombstone_keeps_tombstones_when_deeper_level_overlaps() {
+    let engine = new_engine_with_ratio(0.3);
+    // L1 all-tombstone candidate, overlapping all-tombstone L2 (forces a merge,
+    // not a move-down), and an overlapping L3. The L1->L2 merge sees a deeper
+    // (L3) overlap, so keep_latest_obsolete_tombstone must be set: the latest
+    // tombstones survive into the output rather than being dropped.
+    let candidate = build_sst_with_tombs(&engine, 941, 0, 200, 50, 1);
+    let l2 = build_sst_with_tombs(&engine, 942, 0, 240, 40, 1);
+    let l3 = build_sst_with_tombs(&engine, 943, 220, 240, 30, 1);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(1, vec![candidate]), (2, vec![l2]), (3, vec![l3])],
+    );
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(1, 1.0));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&941));
+    assert!(
+        !comp.get_table_creates().is_empty(),
+        "tombstones must be kept while a deeper level overlaps"
+    );
+}
+
+#[test]
+fn test_compact_dispatch_tombstone_drops_tombstones_when_no_deeper_overlap() {
+    let engine = new_engine_with_ratio(0.3);
+    // Same all-tombstone L1+L2 merge but with no L3: nothing deeper overlaps,
+    // so the obsolete tombstones are dropped and the all-tombstone input
+    // produces no output. This isolates the keep flag against the test above.
+    let candidate = build_sst_with_tombs(&engine, 951, 0, 200, 50, 1);
+    let l2 = build_sst_with_tombs(&engine, 952, 0, 200, 40, 1);
+    let shard = install_layout(&engine, vec![], vec![(1, vec![candidate]), (2, vec![l2])]);
+    set_gc_safe_point(&engine, 100);
+    assert!(shard.try_set_file_gc_triggered_l1_plus_priority(1, 1.0));
+    let cs = run_compact(&engine, &shard)
+        .expect("compaction picked")
+        .expect("compaction succeeded");
+    let comp = cs.get_compaction();
+    assert!(comp.get_top_deletes().contains(&951));
+    assert!(
+        comp.get_table_creates().is_empty(),
+        "obsolete tombstones must drop when nothing deeper overlaps"
+    );
 }
 
 #[test]
@@ -2198,6 +2218,7 @@ fn build_sst_mixed_tombs_and_old(
     begin: usize,
     end: usize,
     max_ts: u64,
+    legacy: bool,
 ) -> SsTable {
     let mut builder = sst_builder(engine, id);
     for i in begin..end {
@@ -2217,6 +2238,9 @@ fn build_sst_mixed_tombs_and_old(
             let put = table::Value::new_with_meta_version(0, max_ts, 0, &payload);
             builder.add(key.as_ref(), &put, None).unwrap();
         }
+    }
+    if legacy {
+        builder.skip_old_kv_size(); // This fixture has only PUTs among its old versions.
     }
     finish_sst(engine, id, builder)
 }
@@ -2264,7 +2288,7 @@ fn test_mixed_file_triggers_under_unified_ratio() {
     // threshold would have fired, but the unified
     // (tombs + old_entries) / (entries + old_entries) = 0.33 does.
     let engine = new_engine_with_ratio(0.3);
-    let mixed = build_sst_mixed_tombs_and_old(&engine, 1100, 0, 500, 50);
+    let mixed = build_sst_mixed_tombs_and_old(&engine, 1100, 0, 500, 50, false);
     let lower = build_sst_with_tombs(&engine, 1101, 0, 20, 40, 0);
     install_layout(&engine, vec![], vec![(2, vec![mixed]), (3, vec![lower])]);
     let (level, ratio) = engine
@@ -2409,8 +2433,6 @@ fn test_file_gc_hint_matches_finder_for_l2_old_version_file() {
     let l2 = build_sst_with_old_versions(&engine, 1240, 0, 200, 60);
     let lower = build_sst_with_tombs(&engine, 1241, 0, 20, 40, 0);
     let shard = install_layout(&engine, vec![], vec![(2, vec![l2]), (3, vec![lower])]);
-    // The narrowing counter is driven by old entries here, not tombstones.
-    assert!(shard.lv2plus_has_obsolete_entries.load(Ordering::Relaxed));
     let (level, ratio) = shard
         .find_file_gc_candidate_level(100)
         .expect("L2 old-version file must be found");
@@ -2443,11 +2465,6 @@ fn test_file_gc_hint_mirrors_allow_l3_gate() {
         });
     let off_file = build_sst_with_tombs(&engine_off, 814, 0, 200, 60, 1);
     let shard_off = install_layout(&engine_off, vec![], vec![(3, vec![off_file])]);
-    assert!(
-        shard_off
-            .lv2plus_has_obsolete_entries
-            .load(Ordering::Relaxed)
-    );
     assert_eq!(shard_off.file_gc_candidate_min_max_ts(), u64::MAX);
     assert!(shard_off.find_file_gc_candidate_level(100).is_none());
 }
@@ -3186,7 +3203,7 @@ fn test_compact_dispatch_old_version_l0_rewrites_candidate() {
 #[test]
 fn test_compact_dispatch_unified_l1_plus_rewrites_candidate() {
     let engine = new_engine_with_ratio(0.3);
-    let mixed = build_sst_mixed_tombs_and_old(&engine, 8411, 0, 500, 50);
+    let mixed = build_sst_mixed_tombs_and_old(&engine, 8411, 0, 500, 50, false);
     let lower = build_sst_with_tombs(&engine, 8412, 0, 20, 40, 0);
     let shard = install_layout(&engine, vec![], vec![(2, vec![mixed]), (3, vec![lower])]);
     set_gc_safe_point(&engine, 100);
