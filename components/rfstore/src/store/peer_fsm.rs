@@ -4405,8 +4405,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-            let file_gc_tick = self.ctx.cfg.file_gc_compaction_check_tick_interval;
-            if shard.check_need_gc_compaction(gc_safe_point, file_gc_tick.as_millis() > 0) {
+            if shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf) {
                 kv.trigger_compact(shard.id_ver());
             }
         }

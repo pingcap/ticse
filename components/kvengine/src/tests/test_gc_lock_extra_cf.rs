@@ -106,7 +106,7 @@ fn test_compaction_old_data_triggers_when_thresholds_pass() {
     let stats = shard.get_stats();
 
     assert_eq!(stats.old_data_size, table_old_data_size);
-    assert!(shard.check_need_gc_compaction(100, true));
+    assert!(shard.check_need_gc_compaction(100, false));
 }
 
 #[test]
@@ -120,7 +120,7 @@ fn test_compaction_old_data_does_not_trigger_before_safe_ts() {
     install_write_cf_table(&engine, table, 2);
     let shard = engine.get_shard(1).unwrap();
 
-    assert!(!shard.check_need_gc_compaction(99, true));
+    assert!(!shard.check_need_gc_compaction(99, false));
 }
 
 #[test]
@@ -134,7 +134,7 @@ fn test_compaction_old_data_does_not_trigger_below_size_threshold() {
     install_write_cf_table(&engine, table, 2);
     let shard = engine.get_shard(1).unwrap();
 
-    assert!(!shard.check_need_gc_compaction(100, true));
+    assert!(!shard.check_need_gc_compaction(100, false));
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn test_compaction_old_data_does_not_trigger_below_ratio_threshold() {
     install_write_cf_table(&engine, table, 2);
     let shard = engine.get_shard(1).unwrap();
 
-    assert!(!shard.check_need_gc_compaction(100, true));
+    assert!(!shard.check_need_gc_compaction(100, false));
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn test_compaction_old_data_keeps_tombstone_trigger_effective() {
     install_write_cf_table(&engine, table, 2);
     let shard = engine.get_shard(1).unwrap();
 
-    assert!(shard.check_need_gc_compaction(100, true));
+    assert!(shard.check_need_gc_compaction(101, false));
 }
 
 #[test]

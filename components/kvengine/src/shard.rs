@@ -2678,15 +2678,13 @@ impl Shard {
     /// Row-store (SST) obsolete data -- tombstones and old versions -- is
     /// normally reclaimed per file by file-level GC compaction
     /// (`find_file_gc_candidate_level` / `find_file_gc_candidate_l0`). So for
-    /// row-store this shard-aggregate major chiefly acts as the fallback for
-    /// what file-level GC leaves behind: a file whose lower-level overlap
-    /// fails the `file_gc_compaction_max_overlap_ratio` check (skipped to bound
-    /// write amplification), and bottommost-level data while
-    /// `file_gc_compaction_allow_l3` is off (usually only during a rolling
-    /// upgrade). Blob bytes, which file-level GC never reclaims, are also
-    /// freed by any major, but their trigger lives in
+    /// row-store this shard-wide major can also reclaim files skipped by
+    /// `file_gc_compaction_max_overlap_ratio` to bound write amplification,
+    /// and bottommost-level data while `file_gc_compaction_allow_l3` is off
+    /// (usually during a rolling upgrade). Blob bytes, which file-level GC
+    /// never reclaims, are also freed by any major, but their trigger lives in
     /// `refresh_compaction_priority`, not here.
-    pub fn check_need_gc_compaction(&self, gc_safe_point: u64, file_gc_enabled: bool) -> bool {
+    pub fn check_need_gc_compaction(&self, gc_safe_point: u64, gc_lock_extra: bool) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
             || self.pending_ops.read().unwrap().manual_major_compaction
@@ -2694,7 +2692,7 @@ impl Shard {
         {
             return false;
         }
-        if self.opt.gc_lock_extra_cf
+        if gc_lock_extra
             && (self.check_need_gc_extra_file(gc_safe_point)
                 || self.check_need_gc_lock_file(gc_safe_point))
         {
@@ -2710,21 +2708,23 @@ impl Shard {
             return false;
         }
 
-        if let Some((tombs, write_entries, tombs_ratio)) =
-            self.check_tombstones_for_major_compaction(&data, gc_safe_point, file_gc_enabled)
-        {
-            let mut priority = self.compaction_priority.write().unwrap();
-            if priority.is_none() {
-                info!("{} trigger major compaction for tombstones", self.tag();
-                    "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio,
-                    "max_ts" => lv2plus_max_ts, "gc_safe_point" => gc_safe_point);
-                *priority = Some(CompactionPriority::Major {
-                    score: tombs_ratio,
-                    is_manual: false,
-                });
-                return true;
+        if lv2plus_max_ts < gc_safe_point {
+            if let Some((tombs, write_entries, tombs_ratio)) =
+                self.check_tombstones_for_major_compaction(&data, gc_safe_point)
+            {
+                let mut priority = self.compaction_priority.write().unwrap();
+                if priority.is_none() {
+                    info!("{} trigger major compaction for tombstones", self.tag();
+                        "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio,
+                        "max_ts" => lv2plus_max_ts, "gc_safe_point" => gc_safe_point);
+                    *priority = Some(CompactionPriority::Major {
+                        score: tombs_ratio,
+                        is_manual: false,
+                    });
+                    return true;
+                }
+                return false;
             }
-            return false;
         }
 
         let old_data_size_threshold = self.opt.compaction_old_data_size();
@@ -2772,68 +2772,33 @@ impl Shard {
         file_gc_overlap_byte_ratio(candidate_size, overlap_bytes) <= limit
     }
 
-    /// Return the tombstone count, write-entry count and ratio when both
-    /// tombstone thresholds for major compaction are met.
-    /// Check L2+ independently so L1 writes cannot dilute its ratio. The
-    /// fallback adds all L1 keys to the denominator. Only shard-owned SSTs
-    /// with `max_ts < gc_safe_point` contribute deletions, and only when
-    /// file GC is disabled or its picker skips them.
+    /// Combine cached L2+ counts with mature L1 files. Shared L1 files
+    /// contribute estimated entries but no deletions attributable to this
+    /// shard.
     fn check_tombstones_for_major_compaction(
         &self,
         data: &ShardData,
         gc_safe_point: u64,
-        file_gc_enabled: bool,
     ) -> Option<(u64, u64, f64)> {
-        let qualifying_counts = |tombs: u64, write_entries: u64| {
-            if write_entries == 0 || tombs < self.opt.compaction_tombs_count {
-                return None;
-            }
-            let tombs_ratio = tombs as f64 / write_entries as f64;
-            (tombs_ratio >= self.opt.compaction_tombs_ratio).then_some((
-                tombs,
-                write_entries,
-                tombs_ratio,
-            ))
-        };
-        let tombs = self.lv2plus_tombs.load(Ordering::Relaxed);
+        let mut tombs = self.lv2plus_tombs.load(Ordering::Relaxed);
         let mut write_entries = self.lv2plus_entries_write_cf.load(Ordering::Relaxed);
         if tombs > write_entries {
             return None;
         }
-        if let Some(counts) = qualifying_counts(tombs, write_entries) {
-            return Some(counts);
-        }
-
-        let cf = data.get_cf(WRITE_CF);
-        let l1 = cf.get_level(1);
-        // The raw count bounds the eligible count without looking up any L2 overlaps.
-        let all_l1_tombs: u64 = l1.tables.iter().map(|tbl| u64::from(tbl.tombs)).sum();
-        if all_l1_tombs == 0 || tombs + all_l1_tombs < self.opt.compaction_tombs_count {
-            return None;
-        }
-        let l2_tables = cf.next_level_tables(1);
-        let mut l1_tombs = 0;
+        let l1 = data.get_cf(WRITE_CF).get_level(1);
         for (i, tbl) in l1.tables.iter().enumerate() {
-            // Match the L2+ estimate for a shared file after a shard split.
-            let shared = data.is_over_bound_table(l1, i, tbl);
-            write_entries += u64::from(tbl.entries) / if shared { 2 } else { 1 };
             if tbl.max_ts >= gc_safe_point {
                 continue;
             }
-            let deletes = self.l1_tombstone_lower_bound(tbl);
-            if deletes > 0
-                && (!file_gc_enabled
-                    || self
-                        .evaluate_file_gc_l1plus_ratio(tbl, 1, l2_tables)
-                        .is_none())
-            {
-                l1_tombs += u64::from(deletes);
-            }
+            let shared = data.is_over_bound_table(l1, i, tbl);
+            write_entries += u64::from(tbl.entries) / if shared { 2 } else { 1 };
+            tombs += u64::from(self.l1_tombstone_lower_bound(tbl));
         }
-        if l1_tombs == 0 {
+        if write_entries == 0 || tombs < self.opt.compaction_tombs_count {
             return None;
         }
-        qualifying_counts(tombs + l1_tombs, write_entries)
+        let ratio = tombs as f64 / write_entries as f64;
+        (ratio >= self.opt.compaction_tombs_ratio).then_some((tombs, write_entries, ratio))
     }
 
     /// Lower bound on latest-version deletions owned by this shard. A shared

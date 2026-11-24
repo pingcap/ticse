@@ -469,42 +469,26 @@ fn new_engine_with_major_thresholds(count: u64, ratio: f64) -> TestEngine {
 }
 
 #[test]
-fn test_major_counts_only_mature_l1_tombstones_left_by_file_gc() {
-    let engine = new_engine_with_major_thresholds(5, 0.35);
-    let lower = build_sst_with_tombs(&engine, 1010, 0, 100, 20, 0);
-    let first = build_sst_with_tombs(&engine, 1011, 0, 65, 40, 1);
-    let second = build_sst_with_tombs(&engine, 1012, 65, 70, 50, 1);
-    let fresh = build_sst_with_tombs(&engine, 1013, 70, 100, 200, 1);
-    // Five mature L3 deletions alone qualify even with 30 fresh L1 entries.
-    let deep = new_narrow_range_shard(&engine, 0, 100);
-    install_shard_layout(
-        &deep,
+fn test_major_counts_deletions_across_mature_write_files() {
+    let engine = new_engine_with_major_thresholds(10, 0.5);
+    let lower = build_sst_with_tombs(&engine, 1010, 0, 20, 50, 2);
+    let live = build_sst_with_tombs(&engine, 1011, 0, 20, 55, 0);
+    let deletes = build_sst_with_tombs(&engine, 1012, 20, 40, 60, 1);
+    let fresh = build_sst_with_tombs(&engine, 1013, 40, 60, 100, 0);
+    let shard = install_layout(
+        &engine,
         vec![],
-        vec![(1, vec![fresh.clone()]), (3, vec![second.clone()])],
+        vec![(1, vec![live, deletes, fresh]), (2, vec![lower])],
     );
-    assert!(!deep.check_need_gc_compaction(49, true));
-    assert!(deep.check_need_gc_compaction(50, true));
 
-    let levels = vec![(1, vec![first, second, fresh]), (2, vec![lower])];
-    let eligible = new_narrow_range_shard(&engine, 0, 100);
-    install_shard_layout(&eligible, vec![], levels.clone());
-    engine.opts.set_file_gc_compaction_max_overlap_ratio(100.0);
-    // File GC can take both mature files, so major leaves them to the local tick.
-    assert!(!eligible.check_need_gc_compaction(51, true));
-    // With the tick off, the fresh file still counts in the denominator.
-    // Advancing the safe point from 50 to 51 raises the ratio from 65/200 to
-    // 70/200.
-    assert!(!eligible.check_need_gc_compaction(50, false));
-    assert!(eligible.check_need_gc_compaction(51, false));
-
-    let shard = install_layout(&engine, vec![], levels);
-    // Keeping the local tick enabled but ruling out both files by overlap
-    // must schedule the same automatic major.
-    engine.opts.set_file_gc_compaction_max_overlap_ratio(1.0);
-    engine.opts.set_file_gc_l1_input_tombstone_ratio(1.0);
-    assert!(!shard.check_need_gc_compaction(50, true));
-    assert!(shard.check_need_gc_compaction(51, true));
-    set_gc_safe_point(&engine, 51);
+    // L2 alone meets 10/20, but equality defers it. At 60 the mature
+    // live L1 file dilutes that ratio to 10/40.
+    assert!(!shard.check_need_gc_compaction(50, false));
+    assert!(!shard.check_need_gc_compaction(60, false));
+    // The locally collectible deletes now count. The fresh L1 file still
+    // contributes nothing, leaving exactly 30/60.
+    assert!(shard.check_need_gc_compaction(61, false));
+    set_gc_safe_point(&engine, 61);
     let cs = run_compact(&engine, &shard).unwrap().unwrap();
     assert!(cs.has_major_compaction());
 }
