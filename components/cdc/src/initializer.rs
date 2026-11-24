@@ -21,7 +21,7 @@ use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use rfstore::{
     router::CdcHandle,
     store::{
-        RegionSnapshot,
+        LocalFileGcLifetime, RegionSnapshot,
         msg::{Callback, ReadResponse},
     },
 };
@@ -86,11 +86,21 @@ pub(crate) struct Initializer {
 
     pub(crate) max_scan_batch_bytes: usize,
     pub(crate) max_scan_batch_size: usize,
-    pub(crate) incremental_scan_timeout: Duration,
+    /// The local file lifetime enforced by the GC worker. It bounds how long
+    /// the scan may keep reading its snapshot.
+    pub(crate) local_file_gc_lifetime: Arc<LocalFileGcLifetime>,
 
     #[allow(dead_code)]
     pub(crate) ts_filter_ratio: f64,
     pub(crate) filter_loop: bool,
+}
+
+/// Returns the incremental scan timeout for a local file GC lifetime.
+///
+/// Compaction refreshes the mtime of retired local files, so a scan that stops
+/// at two thirds of the lifetime leaves one third for its in-flight batch.
+pub(crate) fn incremental_scan_timeout(local_file_gc_lifetime: Duration) -> Duration {
+    local_file_gc_lifetime * 2 / 3
 }
 
 impl Initializer {
@@ -112,7 +122,7 @@ impl Initializer {
                 "conn_id" => ?self.conn_id);
             return Err(Error::Other(box_err!("scan canceled")));
         }
-        let deadline = self.new_incremental_scan_deadline();
+        let scan_start = StdInstant::now();
 
         // The endpoint grants a scan slot before spawning the initializer. Taking
         // the snapshot here therefore bounds both scan concurrency and snapshot
@@ -161,7 +171,7 @@ impl Initializer {
         }
 
         match fut.await {
-            Ok(resp) => self.on_change_cmd_response(resp, deadline).await,
+            Ok(resp) => self.on_change_cmd_response(resp, scan_start).await,
             Err(e) => Err(Error::Other(box_err!(e))),
         }
     }
@@ -169,12 +179,12 @@ impl Initializer {
     pub(crate) async fn on_change_cmd_response(
         &mut self,
         mut resp: ReadResponse,
-        deadline: StdInstant,
+        scan_start: StdInstant,
     ) -> Result<()> {
         if let Some(region_snapshot) = resp.snapshot {
             let region = region_snapshot.region.as_deref().unwrap().clone();
             assert_eq!(self.region_id, region.get_id());
-            self.async_incremental_scan(region_snapshot, region, deadline)
+            self.async_incremental_scan(region_snapshot, region, scan_start)
                 .await
                 .map(|_| ())
         } else {
@@ -192,7 +202,7 @@ impl Initializer {
         &mut self,
         snap: RegionSnapshot,
         region: Region,
-        deadline: StdInstant,
+        scan_start: StdInstant,
     ) -> Result<ScanStat> {
         CDC_SCAN_TASKS.with_label_values(&["ongoing"]).inc();
         defer!(CDC_SCAN_TASKS.with_label_values(&["ongoing"]).dec());
@@ -212,7 +222,7 @@ impl Initializer {
             Err(box_err!("scan canceled"))
         };
 
-        self.check_incremental_scan_deadline(deadline)?;
+        self.check_incremental_scan_deadline(scan_start)?;
         if self.downstream_state.load() == DownstreamState::Stopped {
             return on_cancel();
         }
@@ -332,7 +342,7 @@ impl Initializer {
             // The deadline is checked between scan batches. This bounds how
             // long a snapshot can continue opening local files without
             // requiring a separate timeout task to be scheduled.
-            self.check_incremental_scan_deadline(deadline)?;
+            self.check_incremental_scan_deadline(scan_start)?;
             if self.downstream_state.load() == DownstreamState::Stopped {
                 return on_cancel();
             }
@@ -508,23 +518,26 @@ impl Initializer {
         }
     }
 
-    fn check_incremental_scan_deadline(&self, deadline: StdInstant) -> Result<()> {
-        if StdInstant::now() < deadline {
+    /// Fails the scan with `Congested` once it has run for its timeout.
+    ///
+    /// The timeout derives from the shortest lifetime the GC worker has
+    /// published since the scan started. Files retired after `scan_start`
+    /// cannot be removed earlier than that lifetime after `scan_start`, even
+    /// if the lifetime was decreased and increased again in between.
+    fn check_incremental_scan_deadline(&self, scan_start: StdInstant) -> Result<()> {
+        let timeout = incremental_scan_timeout(self.local_file_gc_lifetime.min_since(scan_start));
+        if scan_start.elapsed() < timeout {
             return Ok(());
         }
 
         warn!("cdc incremental scan timed out";
-            "timeout" => ?self.incremental_scan_timeout,
+            "timeout" => ?timeout,
             "downstream_id" => ?self.downstream_id,
             "request_id" => ?self.request_id,
             "region_id" => self.region_id,
             "conn_id" => ?self.conn_id);
         self.scan_truncated.store(true, Ordering::Release);
         Err(Error::Sink(SendError::Congested))
-    }
-
-    fn new_incremental_scan_deadline(&self) -> StdInstant {
-        StdInstant::now() + self.incremental_scan_timeout
     }
 
     fn ts_filter_is_helpful(&self, snap: &SnapAccess, start_key: &Key, end_key: &Key) -> bool {
@@ -687,7 +700,7 @@ mod tests {
             fetch_speed_limiter: Limiter::new(fetch_limit as _),
             max_scan_batch_bytes: 1024 * 1024,
             max_scan_batch_size: 1024,
-            incremental_scan_timeout: Duration::from_secs(30 * 60) * 2 / 3,
+            local_file_gc_lifetime: Arc::new(LocalFileGcLifetime::new(GC_LIFETIME)),
 
             ts_filter_ratio: 1.0, // always enable it.
             filter_loop,
@@ -696,8 +709,39 @@ mod tests {
         (receiver_worker, pool, initializer, rx, drain)
     }
 
+    const GC_LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+    #[test]
+    fn test_incremental_scan_timeout_uses_two_thirds_of_local_file_gc_lifetime() {
+        assert_eq!(
+            incremental_scan_timeout(Duration::from_secs(30)),
+            Duration::from_secs(20)
+        );
+    }
+
     #[test]
     fn test_incremental_scan_deadline_returns_congested() {
+        let (mut worker, _pool, mut initializer, _rx, _drain) = mock_initializer(
+            usize::MAX,
+            usize::MAX,
+            1,
+            None,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+        );
+        initializer.local_file_gc_lifetime = Arc::new(LocalFileGcLifetime::new(Duration::ZERO));
+
+        let err = initializer
+            .check_incremental_scan_deadline(StdInstant::now())
+            .unwrap_err();
+
+        assert!(matches!(err, Error::Sink(SendError::Congested)));
+        assert!(initializer.scan_truncated.load(Ordering::Acquire));
+        worker.stop();
+    }
+
+    #[test]
+    fn test_incremental_scan_deadline_keeps_decrease_after_reincrease() {
         let (mut worker, _pool, initializer, _rx, _drain) = mock_initializer(
             usize::MAX,
             usize::MAX,
@@ -706,14 +750,47 @@ mod tests {
             ChangeDataRequestKvApi::TiDb,
             false,
         );
-        let deadline = StdInstant::now() - Duration::from_millis(1);
+        let scan_start = StdInstant::now();
+        std::thread::sleep(Duration::from_millis(1));
+
+        // GC published a much shorter lifetime and may have removed files
+        // with it before the lifetime was increased again.
+        initializer
+            .local_file_gc_lifetime
+            .publish(Duration::from_millis(3));
+        initializer.local_file_gc_lifetime.publish(GC_LIFETIME);
+        std::thread::sleep(Duration::from_millis(3));
 
         let err = initializer
-            .check_incremental_scan_deadline(deadline)
+            .check_incremental_scan_deadline(scan_start)
             .unwrap_err();
-
         assert!(matches!(err, Error::Sink(SendError::Congested)));
-        assert!(initializer.scan_truncated.load(Ordering::Acquire));
+        worker.stop();
+    }
+
+    #[test]
+    fn test_incremental_scan_deadline_follows_published_increase() {
+        let (mut worker, _pool, mut initializer, _rx, _drain) = mock_initializer(
+            usize::MAX,
+            usize::MAX,
+            1,
+            None,
+            ChangeDataRequestKvApi::TiDb,
+            false,
+        );
+        let startup_lifetime = Duration::from_millis(3);
+        initializer.local_file_gc_lifetime = Arc::new(LocalFileGcLifetime::new(startup_lifetime));
+        initializer.local_file_gc_lifetime.publish(GC_LIFETIME);
+        std::thread::sleep(Duration::from_millis(1));
+
+        // A scan that starts after the increase was published uses the new
+        // lifetime, as it would after a restart with it.
+        let scan_start = StdInstant::now();
+        std::thread::sleep(startup_lifetime * 2);
+
+        initializer
+            .check_incremental_scan_deadline(scan_start)
+            .unwrap();
         worker.stop();
     }
 
@@ -780,8 +857,8 @@ mod tests {
             }
         });
 
-        let deadline = initializer.new_incremental_scan_deadline();
-        block_on(initializer.async_incremental_scan(snap.clone(), region.clone(), deadline))
+        let scan_start = StdInstant::now();
+        block_on(initializer.async_incremental_scan(snap.clone(), region.clone(), scan_start))
             .unwrap();
         check_result();
 
@@ -789,8 +866,8 @@ mod tests {
         initializer
             .downstream_state
             .store(DownstreamState::Initializing);
-        let deadline = initializer.new_incremental_scan_deadline();
-        block_on(initializer.async_incremental_scan(snap.clone(), region.clone(), deadline))
+        let scan_start = StdInstant::now();
+        block_on(initializer.async_incremental_scan(snap.clone(), region.clone(), scan_start))
             .unwrap();
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(t) => panic!("unexpected task {} received", t),
@@ -800,8 +877,8 @@ mod tests {
 
         // Test cancellation.
         initializer.downstream_state.store(DownstreamState::Stopped);
-        let deadline = initializer.new_incremental_scan_deadline();
-        block_on(initializer.async_incremental_scan(snap.clone(), region.clone(), deadline))
+        let scan_start = StdInstant::now();
+        block_on(initializer.async_incremental_scan(snap.clone(), region.clone(), scan_start))
             .unwrap_err();
 
         // Disconnect sink by dropping runtime (it also drops drain).
@@ -809,8 +886,8 @@ mod tests {
             .downstream_state
             .store(DownstreamState::Initializing);
         drop(pool);
-        let deadline = initializer.new_incremental_scan_deadline();
-        block_on(initializer.async_incremental_scan(snap, region, deadline)).unwrap_err();
+        let scan_start = StdInstant::now();
+        block_on(initializer.async_incremental_scan(snap, region, scan_start)).unwrap_err();
 
         worker.stop();
     }
@@ -838,10 +915,10 @@ mod tests {
             ChangeDataRequestKvApi::TiDb,
             filter_loop,
         );
-        let deadline = initializer.new_incremental_scan_deadline();
+        let scan_start = StdInstant::now();
         let th = pool.spawn(async move {
             initializer
-                .async_incremental_scan(snap, Region::default(), deadline)
+                .async_incremental_scan(snap, Region::default(), scan_start)
                 .await
                 .unwrap();
         });
@@ -931,10 +1008,10 @@ mod tests {
                 let mut drain = drain.drain();
 
                 let snap = engine.snapshot(Default::default()).unwrap();
-                let deadline = initializer.new_incremental_scan_deadline();
+                let scan_start = StdInstant::now();
                 let th = pool.spawn(async move {
                     initializer
-                        .async_incremental_scan(snap, Region::default(), deadline)
+                        .async_incremental_scan(snap, Region::default(), scan_start)
                         .await
                         .unwrap();
                 });
@@ -1086,13 +1163,13 @@ mod tests {
 
         initializer.observed_range = ObservedRange::new(km, kz).unwrap();
         initializer.checkpoint_ts = 150.into();
-        let deadline = initializer.new_incremental_scan_deadline();
+        let scan_start = StdInstant::now();
 
         let th = pool.spawn(async move {
             let snap = engine.snapshot(Default::default()).unwrap();
             let region = Region::default();
             let scan_stat = initializer
-                .async_incremental_scan(snap, region, deadline)
+                .async_incremental_scan(snap, region, scan_start)
                 .await
                 .unwrap();
             // FIXME: update ScanStat to fix kvengine better.
