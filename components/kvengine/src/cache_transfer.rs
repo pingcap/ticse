@@ -45,7 +45,47 @@ const SAMPLE_AGE: Duration = Duration::from_secs(10);
 pub const HANDOFF_WINDOW: Duration = Duration::from_millis(500);
 pub(crate) const MAX_ITEM_BYTES: usize = 1 << 20;
 
-type RecentKeys = Vec<(Instant, Vec<u8>)>;
+#[derive(Default)]
+struct RecentKeys {
+    keys: Vec<(Instant, Vec<u8>)>,
+    // Older timestamp of a consecutive pair ending at the latest or previous sample.
+    latest_pair: Option<Instant>,
+    previous_pair: Option<Instant>,
+}
+
+impl RecentKeys {
+    fn record(&mut self, key: &[u8], now: Instant) {
+        let owned = if let Some(i) = self.keys.iter().rposition(|(_, k)| k == key) {
+            if i + 1 == self.keys.len() {
+                self.previous_pair = None;
+                self.latest_pair = Some(self.keys[i].0);
+                self.keys[i].0 = now;
+                return;
+            }
+            self.keys.remove(i).1
+        } else {
+            // The next heartbeat may promote this Region before another Get.
+            if self.keys.len() == HOT_KEYS_PER_REGION {
+                self.keys.remove(0);
+            }
+            key.to_vec()
+        };
+        self.previous_pair = self.latest_pair.take();
+        self.keys.push((now, owned));
+    }
+
+    fn ranked(&self, now: Instant) -> impl Iterator<Item = &(Instant, Vec<u8>)> {
+        let mut newest_first = self.keys.iter().rev();
+        let mut first = newest_first.next();
+        let mut second = newest_first.next();
+        // Only A,A,B changes order. Both records fit together in every envelope,
+        // so swapping them cannot displace another eligible key.
+        if self.previous_pair.is_some_and(|at| now - at < SAMPLE_AGE) {
+            std::mem::swap(&mut first, &mut second);
+        }
+        first.into_iter().chain(second).chain(newest_first)
+    }
+}
 
 /// Store-local, bounded samples of successful point reads. Encoded keys are
 /// copied only on a sample and decoded off the foreground path.
@@ -105,26 +145,22 @@ impl PointSamples {
             return;
         };
         let now = Instant::now();
-        if let Some(keys) = state.regions.get_mut(&region) {
-            if let Some(i) = keys.iter().position(|(_, k)| k == key.as_encoded()) {
-                let (_, existing) = keys.remove(i);
-                keys.push((now, existing));
-            } else {
-                // The next heartbeat may promote this Region before another Get.
-                if keys.len() == HOT_KEYS_PER_REGION {
-                    keys.remove(0);
-                }
-                keys.push((now, key.as_encoded().clone()));
-            }
+        if let Some(recent) = state.regions.get_mut(&region) {
+            recent.record(key.as_encoded(), now);
         } else {
-            state
-                .regions
-                .insert(region, vec![(now, key.as_encoded().clone())]);
+            state.regions.insert(
+                region,
+                RecentKeys {
+                    keys: vec![(now, key.as_encoded().clone())],
+                    ..Default::default()
+                },
+            );
         }
     }
 
-    /// Encode fresh, in-range samples, newest first. Use the current heartbeat
-    /// interval so online changes also apply to the most recent report.
+    /// Encode fresh, in-range samples in prefetch order. Use the current
+    /// heartbeat interval so online changes also apply to the most recent
+    /// report.
     pub fn hints(&self, region: &Region, heartbeat_interval: Duration) -> Vec<u8> {
         let Some(state) = self.0.try_lock() else {
             return Vec::new();
@@ -133,8 +169,7 @@ impl PointSamples {
         let now = Instant::now();
         if let Some(keys) = state.regions.get_no_promote(&region.id) {
             for (_, key) in keys
-                .iter()
-                .rev()
+                .ranked(now)
                 .take_while(|(t, _)| now.duration_since(*t) < SAMPLE_AGE)
                 .filter(|(_, key)| check_key_in_region(key, region))
                 .take(state.key_limit(region.id, now, heartbeat_interval))
@@ -316,6 +351,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_handoff_hint_order_uses_only_three_fresh_samples() {
+        let now = Instant::now();
+        let mut recent = RecentKeys::default();
+        recent.record(b"a", now - SAMPLE_AGE);
+        recent.record(b"a", now);
+        for (key, expected) in [
+            (b'b', &b"ba"[..]), // The older A has expired.
+            (b'b', b"ba"),
+            (b'a', b"ba"), // B,B,A
+            (b'a', b"ab"),
+            (b'c', b"acb"), // A,A,C
+            (b'b', b"bca"), // A,C,B
+        ] {
+            recent.record(&[key], now);
+            let order: Vec<_> = recent.ranked(now).map(|(_, key)| key[0]).collect();
+            assert_eq!(order, expected);
+        }
+    }
+
+    #[test]
     fn handoff_hints_expand_only_for_current_read_hot_peers() {
         let transfer = CacheTransfer::new(1);
         let samples = transfer.samples.as_ref().unwrap();
@@ -353,6 +408,9 @@ mod tests {
         samples.update_reported_read_peers(std::iter::once(region.id));
         populate(216);
         check(216, 4, interval);
+        samples.record(region.id, &Key::from_raw(&[9; 216]));
+        samples.record(region.id, &Key::from_raw(&[8; 216]));
+        check(216, 4, interval);
     }
 
     #[test]
@@ -366,7 +424,7 @@ mod tests {
         let interval = Duration::from_secs(10);
         let retained_hint = samples.hints(&region, interval);
         assert!(!retained_hint.is_empty());
-        for raw in [b"a", b"z"] {
+        for raw in [b"a", b"a", b"z"] {
             samples.record(region.id, &Key::from_raw(raw));
         }
 
