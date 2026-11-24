@@ -1721,9 +1721,9 @@ pub mod v1x {
         packing::{
             CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
             PackedRestoreSource, ReportCopyStepTrait, ReportPackBackupStepTrait,
-            ReportUnpackStepTrait, RestorePackEnv, UnpackRun, UnpackStep, offline_pd::OfflinePd,
+            ReportUnpackStepTrait, UnpackRun, UnpackStep, offline_pd::OfflinePd,
         },
-        restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
+        restore_keyspace::{self, ReportRestoreStepTrait, RestoreSource, RestoreStep},
     };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
@@ -2250,11 +2250,13 @@ pub mod v1x {
                 let source = spawn_blocking(move || mig_env.prepare_restore(cluster_id))
                     .await
                     .unwrap();
-                let (target, packed) = match source {
-                    PackedRestoreSource::Direct(packed) => (String::new(), Some(packed)),
+                let source = match source {
+                    PackedRestoreSource::Direct(packed) => {
+                        RestoreSource::DirectPacked(Box::new(packed))
+                    }
                     PackedRestoreSource::Unpack(env) => {
                         let mut run = UnpackRun::new(env, pd_cli.clone(), reporter.clone());
-                        (run.execute().await?, None)
+                        RestoreSource::BackupName(run.execute().await?)
                     }
                 };
                 let mut restore_cfg = cfg.to_restore_config();
@@ -2276,24 +2278,10 @@ pub mod v1x {
                         .await?;
                 }
                 let restored = spawn_blocking(move || {
-                    if let Some(packed) = packed {
-                        return RestorePackEnv {
-                            dfs,
-                            pd_client: pd_cli,
-                            pd_control: Some(pd_control),
-                            target_keyspace: target_keyspace.id,
-                            reporter,
-                            restore_config: restore_cfg,
-                            data_dir: &working_path,
-                            truncate_ts: truncate_ts.map(|ts| ts.into_inner()),
-                            master_key: Some(br_cx.master_key.clone()),
-                        }
-                        .execute_direct(packed);
-                    }
                     restore_keyspace::restore_keyspace(
                         packed_keyspace_id,
                         target_keyspace.id,
-                        &target,
+                        source,
                         Some(working_path),
                         dfs,
                         restore_cfg,
@@ -3264,6 +3252,10 @@ pub mod v1x {
             keyspaces: Vec<String>,
         }
 
+        // This internal API receives only a small list of keyspace names from trusted
+        // callers, which send the body promptly. Under that contract, buffering it
+        // without a size limit or shutdown cancellation is not expected to cause OOM
+        // or delay graceful shutdown.
         let data = hyper::body::to_bytes(body)
             .await
             .map_err(|err| Error::CheckError(format!("failed to read pack backup body: {err}")))?;
