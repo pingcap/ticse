@@ -1141,7 +1141,7 @@ pub struct RemoteDagDispatcher {
     exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
     /// The tag of the read-pool task running this request, which RPC workers
-    /// attach while they run its codecs. Set by the endpoint before handling.
+    /// attach while decoding the response. Set by the endpoint before handling.
     codec_resource_tag: Option<ResourceMeteringTag>,
 }
 
@@ -1222,7 +1222,17 @@ impl RemoteDagDispatcher {
         Ok(output)
     }
 
-    async fn dispatch(&self, req_body: Bytes, deadline: Deadline) -> Result<Vec<u8>> {
+    async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
+        let cop_req: Vec<u8> = self.req.write_to_bytes().unwrap();
+        let (_, req_body, met_newer_ts) = encode_remote_request_body(
+            &cop_req,
+            &self.ranges,
+            self.req.start_ts,
+            &self.snap,
+            false,
+        );
+        let req_body = Bytes::from(req_body);
+
         let mut remote_service_unavailable_backoff =
             ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
         // Remote network failures use a shorter backoff so TiKV can quickly
@@ -1243,7 +1253,7 @@ impl RemoteDagDispatcher {
             )
             .await
             {
-                Ok(data) => return Ok(data),
+                Ok(data) => return Ok((data, met_newer_ts)),
                 Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                     retry_state.record_retryable_error(&err);
                     let dur_left: Duration =
@@ -1287,24 +1297,9 @@ impl RemoteDagDispatcher {
 impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let met_uncacheable_lock = self.check_locks()?;
-        // Exporting the memtable rows reads the snapshot, so it yields at
-        // cooperative checkpoints. Encoding then only copies the exported
-        // parts, so it runs inline rather than holding them while queued for
-        // a codec worker. The parts are dropped with this block, before the
-        // body is sent.
-        let (req_body, met_newer_ts) = {
-            let (mem_data, met_newer_ts) = self
-                .snap
-                .build_mem_data_async(&self.ranges, self.req.start_ts)
-                .await;
-            let (_, snap_data) = self.snap.marshal(&self.ranges, true, false);
-            let cop_req = self.req.write_to_bytes().unwrap();
-            let body = encode_remote_cop_request(&cop_req, &mem_data, &snap_data);
-            (Bytes::from(body), met_newer_ts)
-        };
-        let ret = self.dispatch(req_body, self.deadline).await;
+        let ret = self.dispatch(self.deadline).await;
         match ret {
-            Ok(data) => {
+            Ok((data, met_newer_ts)) => {
                 let memory_size = data.capacity();
                 let mut resp = self
                     .run_codec(RpcTaskType::ClientDecode, data)
