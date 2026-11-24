@@ -5,6 +5,7 @@ mod check_leader;
 mod disk_checker;
 mod gc;
 mod gc_states;
+mod local_file_gc_lifetime;
 mod metrics;
 mod pd;
 mod read;
@@ -18,6 +19,7 @@ pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
     disk_checker::{Runner as DiskCheckRunner, Task as DiskCheckTask},
     gc::{GcRunner, GcTask},
+    local_file_gc_lifetime::LocalFileGcLifetime,
     pd::{
         FlowStatsReporter, HeartbeatTask, PdRunner, PdTask, build_encryption_meta,
         prepare_and_persist_encryption_metas,

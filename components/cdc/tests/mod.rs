@@ -519,7 +519,9 @@ impl TestSuiteBuilder {
                 env,
                 sim.security_mgr.clone(),
                 quotas[id].clone(),
-                cluster.cfg.raft_store.local_file_gc_timeout.0,
+                Arc::new(rfstore::store::LocalFileGcLifetime::new(
+                    cluster.cfg.raft_store.local_file_gc_timeout.0,
+                )),
             );
             let mut updated_cfg = cfg.clone();
             updated_cfg.min_ts_interval = ReadableDuration::millis(100);

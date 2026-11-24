@@ -1501,9 +1501,23 @@ Log GC.
 GC and file cleanup.
 - `local_file_gc_timeout` and `local_file_gc_tick_interval` control file GC.
 - `local_file_gc_timeout` may be increased online and later decreased, but it
-  cannot be reduced below the value configured at process startup. CDC derives
-  its incremental-scan deadline from that startup value, so this floor keeps
-  the deadline conservative for every accepted online update.
+  cannot be reduced below the value configured at process startup.
+- Readers that use retired local files without pinning them, such as CDC
+  incremental scans, must finish within the lifetime GC enforces. The GC
+  worker publishes that lifetime through `LocalFileGcLifetime`, and a reader
+  uses the shortest value published since it started. A config change reaches
+  readers only when the GC worker observes it at the start of a pass, which
+  may be several ticks later if a pass is slow. The GC worker publishes an
+  increase from the first pass that enforces it, after every pass that used
+  the shorter lifetime has finished. It publishes a decrease from the pass
+  that observes it, but enforces it only from a pass that starts at least a
+  third of the new lifetime after the publication. Reader batches that passed
+  their deadline check under the longer lifetime thus keep the same allowance
+  they would have under the shorter one; a reader stalled beyond it is not
+  protected.
+- Every use of the lifetime, including retired-ID expiry, follows the enforced
+  value. Only full GC passes observe config changes; retired-file collection
+  between passes keeps the lifetime the last full pass enforced.
 
 Why some defaults differ from upstream raftstore.
 - rfstore optimizes for cloud storage and larger shard sizes.
