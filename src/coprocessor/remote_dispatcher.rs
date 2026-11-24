@@ -1290,14 +1290,18 @@ impl RequestHandler for RemoteDagDispatcher {
         // Exporting the memtable rows reads the snapshot, so it yields at
         // cooperative checkpoints. Encoding then only copies the exported
         // parts, so it runs inline rather than holding them while queued for
-        // a codec worker.
-        let (mem_data, met_newer_ts) = self
-            .snap
-            .build_mem_data_async(&self.ranges, self.req.start_ts)
-            .await;
-        let (_, snap_data) = self.snap.marshal(&self.ranges, true, false);
-        let cop_req = self.req.write_to_bytes().unwrap();
-        let req_body = Bytes::from(encode_remote_cop_request(&cop_req, &mem_data, &snap_data));
+        // a codec worker. The parts are dropped with this block, before the
+        // body is sent.
+        let (req_body, met_newer_ts) = {
+            let (mem_data, met_newer_ts) = self
+                .snap
+                .build_mem_data_async(&self.ranges, self.req.start_ts)
+                .await;
+            let (_, snap_data) = self.snap.marshal(&self.ranges, true, false);
+            let cop_req = self.req.write_to_bytes().unwrap();
+            let body = encode_remote_cop_request(&cop_req, &mem_data, &snap_data);
+            (Bytes::from(body), met_newer_ts)
+        };
         let ret = self.dispatch(req_body, self.deadline).await;
         match ret {
             Ok(data) => {
