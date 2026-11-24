@@ -893,22 +893,6 @@ They involve preprocess, apply, store FSM updates, and PD coordination.
 
 Split flow (high level).
 - A split is scheduled by PD or by local key count checks.
-- PD half splits prefer bucket keys strictly inside the live Region. Scan then
-  samples WRITE/LOCK SST starts and block indexes at all levels, without the
-  Approximate policy's file-size threshold. Sampling steps use only the blocks
-  overlapping the live Region, even for a large shared parent SST.
-- Scan's last resort scans synchronous WRITE_CF only, within the live Region
-  and Shard intersection. Intersect outer-key ranges and keyspace bounds before
-  converting to InnerKey. Disjoint SSTs consume neither the 4 MiB WRITE_CF budget
-  nor iterator work; memtables count toward that budget. The scan stops above
-  1024 physical keys including tombstones, and never reads blob payloads or
-  remote IA data blocks. See [Shard sampling](../kvengine/src/shard.rs).
-- PD half splits retain the Admin reason. Automatic size checks, load-split
-  detection, load-range fallback, and PD split dispatch share one SplitValidator.
-  Disabled size checks still refresh statistics and buckets and send bucket
-  heartbeats before skipping split calculations; disabled load-range requests
-  record a split failure before scheduling SST work. SplitSource retains its
-  Schema/Pd/Peer-to-Admin and Load-to-Load mapping.
 - `validate_split_region` verifies leader role and epoch match.
 - Initial flush is required to avoid deadlocks during snapshot creation.
 - Txn file locks are checked to prevent unsafe splitting.

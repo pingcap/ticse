@@ -717,14 +717,6 @@ Why this matters:
 ### 10.2 Split and merge safety
 
 Splits and merges are coordinated through Raft proposals.
-PD half splits use the Admin reason and prefer valid live-region bucket keys.
-Scan requests then sample WRITE/LOCK SST indexes within the live Region, with
-a bounded synchronous WRITE_CF scan as the last resort. Intersect outer-key
-ranges before stripping keyspace prefixes; shared parent SSTs can span more
-than the current Region. See the [split invariants](components/rfstore/MAINTAINER_GUIDE.md#split-merge-and-conf-change).
-Automatic size and load splits share one SplitValidator across the peer FSM,
-PD worker, and load monitor. Disabled size checks still refresh statistics and
-buckets so PD can decide when to re-enable splitting.
 rfstore tracks dependents to prevent unsafe truncation or destruction.
 merged_engine must also respect split ordering during replay: a split-created
 child may not enter replay from origin WAL alone and must wait until parent

@@ -1560,18 +1560,6 @@ Why:
 - Sharing files avoids expensive re-compaction during split;
 - Initial flush ensures future compactions are shard-local.
 
-For administrative `CheckPolicy::Scan` half splits,
-[`Shard::get_scan_split_keys`](src/shard.rs) samples local SST index metadata
-from WRITE_CF and LOCK_CF at every level, including small L0 files. Sampling
-uses the live region's block interval in each shared parent SST. Candidates
-are sorted and distinct; the earliest in-range index key proves data to the
-left of later candidates. This path reads no data blocks or blob payloads,
-including for IA files. `ShardRange::intersect_inner_range` intersects decoded
-outer bounds with the shard and its keyspace before stripping prefixes, so
-cross-keyspace live ranges retain their ordering. rfstore shares that helper
-for its bounded synchronous WRITE_CF fallback. Approximate split callers keep
-`get_suggest_split_key`; the load-based `approx_split` budget is independent.
-
 ### 22.2 Merge Preconditions
 
 `check_merge` enforces constraints before merge:

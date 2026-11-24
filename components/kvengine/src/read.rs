@@ -1232,7 +1232,8 @@ impl SnapAccessCore {
         iters
     }
 
-    pub fn iter_tables(&self, cf: usize, mut f: impl FnMut(TableRef<'_>)) {
+    /// Visits the nonempty tables for a column family, in read order.
+    pub fn iter_tables<'a>(&'a self, cf: usize, mut f: impl FnMut(TableRef<'a>)) {
         self.check_sync(cf);
 
         for mem_tbl in &self.data.mem_tbls {

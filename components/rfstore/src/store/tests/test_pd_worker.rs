@@ -186,26 +186,11 @@ impl Drop for TestPdRunnerSuite {
 
 #[test]
 fn test_change_split_updates_shared_split_validator() {
-    struct MockPdClient {
-        handler_tx: std::sync::mpsc::Sender<Box<dyn Fn(RegionHeartbeatResponse) + Send>>,
-    }
-    impl GetSecurityManager for MockPdClient {}
-    impl PdClient for MockPdClient {
-        fn get_cluster_id(&self) -> pd_client::Result<u64> {
-            Ok(1)
-        }
-
-        fn handle_region_heartbeat_response(
-            &self,
-            _store_id: u64,
-            handler: Box<dyn Fn(RegionHeartbeatResponse) + Send + 'static>,
-        ) -> PdFuture<()> {
-            self.handler_tx.send(handler).unwrap();
-            Box::pin(async { Ok(()) })
-        }
-    }
     let (handler_tx, handler_rx) = std::sync::mpsc::channel();
-    let suite = TestPdRunnerSuite::with_pd_client(Arc::new(MockPdClient { handler_tx }));
+    let suite = TestPdRunnerSuite::with_pd_client(Arc::new(WatchPdClient {
+        heartbeat_handler_tx: Some(handler_tx),
+        ..WatchPdClient::new()
+    }));
     let validator = suite.split_validator.clone();
     suite
         .pd_worker
@@ -331,7 +316,10 @@ fn test_update_gc_safe_point_avoiding_concurrent_running() {
     assert_eq!(pd.call_count.load(Ordering::SeqCst), 1);
 }
 
+type HeartbeatHandler = Box<dyn Fn(RegionHeartbeatResponse) + Send>;
+
 struct WatchPdClient {
+    heartbeat_handler_tx: Option<std::sync::mpsc::Sender<HeartbeatHandler>>,
     watch_results:
         std::sync::Mutex<std::collections::VecDeque<pd_client::Result<pd_client::GcStatesStream>>>,
     watch_calls: AtomicUsize,
@@ -345,6 +333,7 @@ struct WatchPdClient {
 impl WatchPdClient {
     fn new() -> Self {
         Self {
+            heartbeat_handler_tx: None,
             watch_results: Default::default(),
             watch_calls: AtomicUsize::new(0),
             poll_calls: AtomicUsize::new(0),
@@ -374,11 +363,10 @@ impl PdClient for WatchPdClient {
     fn get_cluster_id(&self) -> pd_client::Result<u64> {
         Ok(1)
     }
-    fn handle_region_heartbeat_response(
-        &self,
-        _: u64,
-        _: Box<dyn Fn(RegionHeartbeatResponse) + Send + 'static>,
-    ) -> PdFuture<()> {
+    fn handle_region_heartbeat_response(&self, _: u64, handler: HeartbeatHandler) -> PdFuture<()> {
+        if let Some(tx) = &self.heartbeat_handler_tx {
+            tx.send(handler).unwrap();
+        }
         Box::pin(async { Ok(()) })
     }
     fn watch_gc_states(&self) -> PdFuture<pd_client::GcStatesStream> {

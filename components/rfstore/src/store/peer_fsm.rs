@@ -2434,40 +2434,28 @@ impl<'a> PeerMsgHandler<'a> {
                     .unwrap_or_default()
             })
             .unwrap_or_default();
-        if split_key.is_empty() {
+        if split_key.is_empty() && policy == CheckPolicy::Scan {
             if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
-                if policy == CheckPolicy::Scan {
-                    let region_range = ShardRange::new(
-                        &_util::raw_start_key(self.region()),
-                        &_util::raw_end_key(self.region()),
-                    );
-                    let keys = match shard.get_scan_split_keys(&region_range) {
-                        Ok(keys) => keys,
-                        Err(err) => {
-                            warn!(
-                                "defer scan half split after SST index read failure";
-                                "tag" => self.peer.tag(),
-                                "peer_id" => self.fsm.peer_id(),
-                                "err" => ?err,
-                            );
-                            return;
-                        }
-                    };
-                    let candidates: Vec<_> = keys
-                        .into_iter()
-                        .map(|key| Key::from_raw(&key).into_encoded())
-                        .filter(|key| {
-                            util::check_key_in_region_exclusive(key, self.region()).is_ok()
-                        })
-                        .collect();
-                    split_key = candidates
-                        .get(candidates.len() / 2)
-                        .cloned()
-                        .unwrap_or_default();
-                }
-                if split_key.is_empty() && policy == CheckPolicy::Scan {
-                    split_key = self.scan_half_split_key(&shard).unwrap_or_default();
-                }
+                let range =
+                    ShardRange::new(&_util::raw_start_key(region), &_util::raw_end_key(region));
+                let keys = match shard.get_scan_split_keys(&range) {
+                    Ok(keys) => keys,
+                    Err(err) => {
+                        warn!(
+                            "defer scan half split after SST index read failure";
+                            "tag" => self.peer.tag(),
+                            "peer_id" => self.fsm.peer_id(),
+                            "err" => ?err,
+                        );
+                        return;
+                    }
+                };
+                split_key = keys
+                    .get(keys.len() / 2)
+                    .map(|key| Key::from_raw(key).into_encoded())
+                    .filter(|key| util::check_key_in_region_exclusive(key, region).is_ok())
+                    .or_else(|| self.scan_half_split_key(&shard, &range))
+                    .unwrap_or_default();
             }
         }
         if !split_key.is_empty()
@@ -2573,61 +2561,49 @@ impl<'a> PeerMsgHandler<'a> {
 
     // Small WRITE_CFs may have no SST boundary or block index candidate even
     // when referenced blobs are large. Bound only the data we actually scan.
-    fn scan_half_split_key(&self, shard: &Shard) -> Option<Vec<u8>> {
+    fn scan_half_split_key(&self, shard: &Shard, range: &ShardRange) -> Option<Vec<u8>> {
         const MAX_SCAN_KEYS: usize = 1024;
+        const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
         let snap = shard.try_new_snap_access().ok()?;
-        let region_range = ShardRange::new(
-            &_util::raw_start_key(self.region()),
-            &_util::raw_end_key(self.region()),
-        );
-        let (start, end) = shard.intersect_inner_range(&region_range)?;
+        let (start, end) = shard.intersect_inner_range(range)?;
         if !snap.is_cf_sync(kvengine::WRITE_CF) {
             return None;
         }
         let mut write_cf_size = 0u64;
+        let mut memtables = Vec::new();
+        let mut ssts = Vec::new();
         snap.iter_tables(kvengine::WRITE_CF, |table| {
-            let size = match table {
-                TableRef::Memtable(table) => table.get_cf(kvengine::WRITE_CF).size() as u64,
-                TableRef::L0(table) => {
-                    let table = table.get_cf(kvengine::WRITE_CF).as_ref().unwrap();
-                    if table.biggest() < start || table.smallest() >= end {
-                        return;
-                    }
-                    table.size()
+            if write_cf_size > MAX_SCAN_BYTES {
+                return;
+            }
+            let table = match table {
+                TableRef::Memtable(table) => {
+                    let table = table.get_cf(kvengine::WRITE_CF);
+                    write_cf_size = write_cf_size.saturating_add(table.size() as u64);
+                    memtables.push(table);
+                    return;
                 }
-                TableRef::SsTable(table) => {
-                    if table.biggest() < start || table.smallest() >= end {
-                        return;
-                    }
-                    table.size()
-                }
+                TableRef::L0(table) => table.get_cf(kvengine::WRITE_CF).as_ref().unwrap(),
+                TableRef::SsTable(table) => table,
             };
-            write_cf_size = write_cf_size.saturating_add(size);
+            if table.biggest() >= start && table.smallest() < end {
+                write_cf_size = write_cf_size.saturating_add(table.size());
+                ssts.push(table);
+            }
         });
-        if write_cf_size > 4 * 1024 * 1024 {
+        if write_cf_size > MAX_SCAN_BYTES {
             return None;
         }
-        // Use physical keys so tombstone skipping cannot bypass the scan limit.
-        let mut iters = Vec::new();
-        snap.iter_tables(kvengine::WRITE_CF, |table| {
-            iters.push(match table {
-                TableRef::Memtable(table) => table.get_cf(kvengine::WRITE_CF).new_iterator(false),
-                TableRef::L0(table) => {
-                    let table = table.get_cf(kvengine::WRITE_CF).as_ref().unwrap();
-                    if table.biggest() < start || table.smallest() >= end {
-                        return;
-                    }
-                    table.new_iterator(false, false)
-                }
-                TableRef::SsTable(table) => {
-                    if table.biggest() < start || table.smallest() >= end {
-                        return;
-                    }
-                    table.new_iterator(false, false)
-                }
-            });
-        });
-        let mut iter = kvengine::table::new_merge_iterator(iters, false);
+        // Open SST iterators after the budget check. Count physical keys so
+        // tombstone skipping cannot bypass the scan limit.
+        let iters = memtables
+            .into_iter()
+            .map(|table| table.new_iterator(false))
+            .chain(
+                ssts.into_iter()
+                    .map(|table| table.new_iterator(false, false) as _),
+            );
+        let mut iter = kvengine::table::new_merge_iterator(iters.collect(), false);
         iter.seek(start);
         let mut keys = Vec::new();
         while iter.valid() && iter.key() < end {
