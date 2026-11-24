@@ -1619,36 +1619,54 @@ fn pause_after_maintenance_setup(
     victim_peer: u64,
     pause: Arc<Pause>,
 ) -> (kvenginepb::ChangeSet, Option<(u64, u64)>) {
+    const FAIR_REJOIN_CREDIT: usize = 1024 * 1024;
+
     let raft = cluster.get_raft_engine(STORE_ID);
-    let offender_peer = offender.peers[0].id;
-    let setup_seq = load_raft_engine_meta(&raft, offender_peer)
+    let leader = &offender.peers[0];
+    let leader_raft = cluster.get_raft_engine(leader.store_id);
+    let offender_peer = offender
+        .peers
+        .iter()
+        .find(|p| p.store_id == STORE_ID)
+        .unwrap()
+        .id;
+    let setup_seq = load_raft_engine_meta(&leader_raft, leader.id)
         .unwrap()
         .sequence;
-    let charge_index = raft.get_peer_stats(offender_peer).last_idx + 1;
+    let charge_index = leader_raft.get_peer_stats(leader.id).last_idx + 1;
     let victim_index = raft.get_peer_stats(victim_peer).last_idx;
     let (_images, guard, captured) =
         capture_crash_images_with(cluster, pause, copy_raft_image, move |disk| {
             let manifest = load_raft_engine_meta(disk, offender_peer)?;
+            let charge = disk.get_raft_entry(offender_peer, charge_index)?;
             (manifest.sequence == setup_seq
-                && disk.get_raft_entry(offender_peer, charge_index).is_some()
                 && disk.get_peer_stats(victim_peer).last_idx >= victim_index)
-                .then(|| (manifest, truncated_prefix(disk, offender_peer)))
+                .then(|| {
+                    (
+                        manifest,
+                        truncated_prefix(disk, offender_peer),
+                        charge.context,
+                        charge.data.len(),
+                    )
+                })
         });
 
-    // Charge the contender that should go second. The capture pauses IO only
-    // after this write and the setup manifest are present in the leader's WAL.
+    // An idle keyspace can start at most one rejoin credit behind the maximum.
+    // A larger fair write puts the offender above the victim before both queue.
     let key = [row_key(42).as_slice(), b"charge"].concat();
     must_write(put_version(
         router,
         offender,
         &key,
-        &vec![b'c'; 512 * 1024],
+        &vec![b'c'; 2 * FAIR_REJOIN_CREDIT],
         25,
         false,
     ));
-    let baseline = captured.recv_timeout(TIMEOUT).unwrap();
+    let (manifest, truncated, context, bytes) = captured.recv_timeout(TIMEOUT).unwrap();
     drop(guard);
-    baseline
+    assert_eq!(context.as_ref(), &[0x20]);
+    assert!(bytes > FAIR_REJOIN_CREDIT);
+    (manifest, truncated)
 }
 
 fn check_maintenance_crash(
@@ -1658,7 +1676,15 @@ fn check_maintenance_crash(
     ack_before_local_persist: bool,
 ) {
     let mut cluster = maintenance_cluster(if ack_before_local_persist { 3 } else { 1 });
+    let cfg = &cluster.cfg.raft_store;
+    let normal_election_ticks = (
+        cfg.raft_election_timeout_ticks,
+        cfg.raft_min_election_timeout_ticks,
+        cfg.raft_max_election_timeout_ticks,
+    );
     if ack_before_local_persist {
+        // Filtering campaigns alone cannot stop the leader's CheckQuorum tick.
+        cluster.cfg.raft_store.raft_election_timeout_ticks = 80;
         cluster.cfg.raft_store.max_apply_unpersisted_log_limit =
             rfstore::store::Config::default().max_apply_unpersisted_log_limit;
         assert_eq!(
@@ -1842,8 +1868,18 @@ fn check_maintenance_crash(
         return;
     }
     cluster.stop_node(STORE_ID);
+    let followers = cluster.get_node_ids();
     if ack_before_local_persist {
         cluster.clear_send_filters();
+        for &store in &followers {
+            cluster.stop_node(store);
+        }
+        let cfg = &mut cluster.cfg.raft_store;
+        (
+            cfg.raft_election_timeout_ticks,
+            cfg.raft_min_election_timeout_ticks,
+            cfg.raft_max_election_timeout_ticks,
+        ) = normal_election_ticks;
     }
 
     // Inspect the physical prefix before starting background workers. Recovery
@@ -1906,6 +1942,9 @@ fn check_maintenance_crash(
         cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
     }
     cluster.run_node(STORE_ID).unwrap();
+    for store in followers {
+        cluster.run_node(store).unwrap();
+    }
     let eng = cluster.get_engine(STORE_ID);
     wait_until(
         || {
@@ -2037,24 +2076,22 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
         false,
     ));
 
-    // Give the whole offender keyspace a lead in charged bytes on the target
-    // Store before the held maintenance. This write also seeds its first L0.
-    let charge_key = [ApiV2::get_txn_keyspace_prefix(42).as_slice(), b"charge"].concat();
-    must_write(put_version(
-        &leader_router,
-        &offender,
-        &charge_key,
-        &vec![b'c'; 256 * 1024],
-        10,
-        false,
-    ));
-
     // Build real SSTs on the leader. Let the follower append the maintenance log
     // without applying its ChangeSet, then take a physical WAL cut.
     let publish = Arc::new(Pause::default());
     tikv_util::defer!(publish.release());
     let (publish_guard, _) =
         prepare_maintenance(op, &leader_router, &offender, &leader_raft, publish.clone());
+    let setup_pause = Arc::new(Pause::default());
+    tikv_util::defer!(setup_pause.release());
+    pause_after_maintenance_setup(
+        &cluster,
+        &leader_router,
+        &offender,
+        victim_peer,
+        setup_pause.clone(),
+    );
+    setup_pause.release();
     let maintenance_index = leader_raft.get_peer_stats(offender.peers[0].id).last_idx + 1;
     cluster.add_recv_filter_on_node(
         STORE_ID,
