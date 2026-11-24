@@ -1052,17 +1052,19 @@ Coprocessor requests are handled by the Endpoint.
 The endpoint can be configured for remote execution.
 
 With `server.rpc-worker.tasks` selecting `heavy-codec`, TiKV's HTTP DAG and
-DB9 dispatch use the same keyspace-fair codec pool, per-keyspace backlog and
-execution capacity as BatchCommands. Building the request body first reads the
-snapshot: exporting the memtable rows costs CPU that a size estimate cannot
-predict, so it stays on the request's read-pool task and yields at cooperative
-checkpoints. Only serializing the exported parts is a codec, and its
-eligibility uses their exact size. Response eligibility uses the received body
-length. Codec waits share the request deadline, and HTTP retries reuse the
-encoded request. The codec metrics label these two directions as
-`client_encode` and `client_decode`. An offloaded codec runs under the tag of
-the request's read-pool task, so TopSQL and load-based split still charge its
-CPU to the request.
+DB9 dispatch decode large worker responses in the same keyspace-fair codec
+pool, with the same per-keyspace backlog and execution capacity, as
+BatchCommands. Eligibility uses the received body length, the wait shares the
+request deadline, and the codec metrics label it `client_decode`. An offloaded
+decode runs under the tag of the request's read-pool task, so TopSQL and
+load-based split still charge its CPU to the request.
+
+The request body is not offloaded. Building it first reads the snapshot:
+exporting the memtable rows costs CPU that no size estimate predicts, so it
+runs on the request's read-pool task and yields at cooperative checkpoints.
+What remains only copies the exported parts, so it runs inline instead of
+holding them while queued for a codec worker. HTTP retries reuse the encoded
+body.
 
 Why remote coprocessor.
 - Cloud deployments may offload heavy scans to remote workers.

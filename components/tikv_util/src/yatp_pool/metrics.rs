@@ -51,15 +51,13 @@ pub enum RpcTaskMetricType {
     ServerDecode = 2,
     /// Encodes a response body in a separate task selected by `heavy-codec`.
     ServerEncode = 3,
-    /// Encodes a request to a remote coprocessor worker.
-    ClientEncode = 4,
     /// Decodes a response from a remote coprocessor worker.
-    ClientDecode = 5,
+    ClientDecode = 4,
 }
 
 impl RpcTaskMetricType {
     /// Number of RPC task metric types.
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 5;
 
     /// All RPC task metric types, in numeric order.
     pub const ALL: [RpcTaskMetricType; Self::COUNT] = [
@@ -67,7 +65,6 @@ impl RpcTaskMetricType {
         RpcTaskMetricType::StreamSend,
         RpcTaskMetricType::ServerDecode,
         RpcTaskMetricType::ServerEncode,
-        RpcTaskMetricType::ClientEncode,
         RpcTaskMetricType::ClientDecode,
     ];
 
@@ -83,7 +80,6 @@ impl RpcTaskMetricType {
             RpcTaskMetricType::StreamSend => "stream_send",
             RpcTaskMetricType::ServerDecode => "server_decode",
             RpcTaskMetricType::ServerEncode => "server_encode",
-            RpcTaskMetricType::ClientEncode => "client_encode",
             RpcTaskMetricType::ClientDecode => "client_decode",
         }
     }

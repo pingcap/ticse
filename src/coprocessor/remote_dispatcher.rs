@@ -1116,30 +1116,7 @@ fn set_remote_cache_metadata(
     }
 }
 
-/// The parts of a remote DAG request body. The request task reads them from
-/// the snapshot, so the codec only serializes and copies them.
-struct RemoteDagRequestParts {
-    req: Request,
-    mem_data: Vec<u8>,
-    snap_data: Vec<u8>,
-}
-
 struct RemoteCopCodec(RpcWorkerRuntimeConfig);
-
-impl CodecMethod<RemoteDagRequestParts, Bytes> for RemoteCopCodec {
-    fn codec(input: RemoteDagRequestParts) -> (Bytes, usize) {
-        let cop_req = input.req.write_to_bytes().unwrap();
-        let body = encode_remote_cop_request(&cop_req, &input.mem_data, &input.snap_data);
-        let size = body.len();
-        (Bytes::from(body), size)
-    }
-
-    fn estimate_offload(&self, input: &RemoteDagRequestParts) -> bool {
-        // The body is these parts plus a fixed-size header.
-        let size = input.req.compute_size() as usize + input.mem_data.len() + input.snap_data.len();
-        self.0.should_offload_codec(size)
-    }
-}
 
 impl CodecMethod<Vec<u8>, ProtobufResult<Response>> for RemoteCopCodec {
     fn codec(body: Vec<u8>) -> (ProtobufResult<Response>, usize) {
@@ -1310,23 +1287,17 @@ impl RemoteDagDispatcher {
 impl RequestHandler for RemoteDagDispatcher {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let met_uncacheable_lock = self.check_locks()?;
-        let cache_enabled = self.req.get_is_cache_enabled();
-        // Exporting the memtable rows reads the snapshot, so it stays on this
-        // read-pool task and yields at cooperative checkpoints. Only
-        // serializing the exported parts can be offloaded.
+        // Exporting the memtable rows reads the snapshot, so it yields at
+        // cooperative checkpoints. Encoding then only copies the exported
+        // parts, so it runs inline rather than holding them while queued for
+        // a codec worker.
         let (mem_data, met_newer_ts) = self
             .snap
             .build_mem_data_async(&self.ranges, self.req.start_ts)
             .await;
         let (_, snap_data) = self.snap.marshal(&self.ranges, true, false);
-        // The HTTP retry loop reuses the encoded body, so the codec can own
-        // the unary request without cloning it.
-        let input = RemoteDagRequestParts {
-            req: mem::take(&mut self.req),
-            mem_data,
-            snap_data,
-        };
-        let req_body = self.run_codec(RpcTaskType::ClientEncode, input).await?;
+        let cop_req = self.req.write_to_bytes().unwrap();
+        let req_body = Bytes::from(encode_remote_cop_request(&cop_req, &mem_data, &snap_data));
         let ret = self.dispatch(req_body, self.deadline).await;
         match ret {
             Ok(data) => {
@@ -1344,7 +1315,7 @@ impl RequestHandler for RemoteDagDispatcher {
                 // used to build this request.
                 set_remote_cache_metadata(
                     &mut resp,
-                    cache_enabled,
+                    self.req.get_is_cache_enabled(),
                     self.snap.get_write_sequence(),
                     met_uncacheable_lock || met_newer_ts,
                 );

@@ -199,8 +199,8 @@ fn update_server_config(status_addr: String, key: &str, value: &str) {
 
 const SERVER_CODEC_TYPES: [&str; 2] = ["server_decode", "server_encode"];
 
-pub(super) fn heavy_codec_samples(types: [&str; 2]) -> [u64; 2] {
-    let mut counts = [0; 2];
+pub(super) fn heavy_codec_samples<const N: usize>(types: [&str; N]) -> [u64; N] {
+    let mut counts = [0; N];
     for family in prometheus::gather() {
         if family.get_name() != "tikv_rpc_worker_heavy_codec_bytes" {
             continue;

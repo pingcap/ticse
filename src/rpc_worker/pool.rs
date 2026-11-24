@@ -49,8 +49,6 @@ pub enum RpcTaskType {
     ServerDecode,
     /// Classifies server-side encoding submitted as a separate task.
     ServerEncode,
-    /// Encodes a request to a remote coprocessor worker.
-    ClientEncode,
     /// Decodes a response from a remote coprocessor worker.
     ClientDecode,
 }
@@ -63,7 +61,6 @@ impl RpcTaskType {
             Self::StreamSend => RpcTaskMetricType::StreamSend,
             Self::ServerDecode => RpcTaskMetricType::ServerDecode,
             Self::ServerEncode => RpcTaskMetricType::ServerEncode,
-            Self::ClientEncode => RpcTaskMetricType::ClientEncode,
             Self::ClientDecode => RpcTaskMetricType::ClientDecode,
         }
     }
@@ -72,9 +69,7 @@ impl RpcTaskType {
     fn fair_cpu_task_type(self) -> FairCpuTaskType {
         match self {
             Self::StreamRecv | Self::StreamSend => FairCpuTaskType::RpcBatchCommandsStream,
-            Self::ServerDecode | Self::ServerEncode | Self::ClientEncode | Self::ClientDecode => {
-                FairCpuTaskType::Codec
-            }
+            Self::ServerDecode | Self::ServerEncode | Self::ClientDecode => FairCpuTaskType::Codec,
         }
     }
 

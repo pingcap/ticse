@@ -89,9 +89,9 @@ const MEM_DATA_FORMAT_V1: u32 = 1;
 /// format_ver,skls_length,skls_data,txn_file_refs_length,txn_file_refs_data
 const MEM_DATA_FORMAT_V2: u32 = 2;
 
-/// Memtable entries, counting each range seek as one, that a cooperative
-/// memtable data export processes between checkpoints. It matches the default
-/// checkpoint cadence of CloudStore scans.
+/// Memtable entries that a cooperative memtable data export visits between
+/// checkpoints, counting skipped versions and keys and one per range seek. It
+/// matches the default checkpoint cadence of CloudStore scans.
 const MEM_DATA_CHECKPOINT_ENTRIES: usize = 512;
 /// Mem data format V3:
 /// format_ver,cf_count,(cf,skls_length,skls_data)*,txn_file_refs_length,
@@ -1901,14 +1901,19 @@ impl SnapAccessCore {
     ) -> bool {
         let mut mem_iterator = self.new_mem_data_iterator(start_ts, skls);
         let mut rows = MemDataRows::default();
-        let mut entries = 0;
+        let mut seeks = 0;
+        let mut checkpointed_entries = 0;
         for (range_start, range_end) in ranges {
             mem_iterator.set_range(range_start.clone(), range_end.clone());
+            // A seek that finds no entry still costs CPU, so count each one.
+            seeks += 1;
             loop {
-                // Count the seek too, so that many small ranges reach checkpoints.
-                entries += 1;
-                if entries == MEM_DATA_CHECKPOINT_ENTRIES {
-                    entries = 0;
+                // The iterator counts the entries it skips too, such as
+                // versions newer than `start_ts`, so skipping reaches
+                // checkpoints. One iterator call stays non-preemptible.
+                let entries = mem_iterator.iter_stats().keys + seeks;
+                if entries - checkpointed_entries >= MEM_DATA_CHECKPOINT_ENTRIES {
+                    checkpointed_entries = entries;
                     tikv_util::cooperative_checkpoint().await;
                 }
                 if !rows.push_in_range(&mut mem_iterator, range_end) {

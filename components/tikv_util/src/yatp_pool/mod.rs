@@ -3851,7 +3851,7 @@ mod tests {
 
     #[test]
     fn test_rpc_task_metric_type_labels_and_enumeration() {
-        assert_eq!(RpcTaskMetricType::COUNT, 6);
+        assert_eq!(RpcTaskMetricType::COUNT, 5);
         assert_eq!(
             RpcTaskMetricType::ALL,
             [
@@ -3859,7 +3859,6 @@ mod tests {
                 RpcTaskMetricType::StreamSend,
                 RpcTaskMetricType::ServerDecode,
                 RpcTaskMetricType::ServerEncode,
-                RpcTaskMetricType::ClientEncode,
                 RpcTaskMetricType::ClientDecode,
             ]
         );
