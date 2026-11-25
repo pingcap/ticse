@@ -59873,7 +59873,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "YATP enqueue-to-dispatch wait across all dispatches, and Tokio spawn-to-first-poll delay.",
+          "description": "Time from task spawn to first poll",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -60021,7 +60021,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Tracked tasks accepted by the pool and still unfinished, including queued, pending, and executing tasks.",
+          "description": "Number of concurrently running tasks",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -60108,7 +60108,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "In-flight Tasks",
+          "title": "Running Tasks",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -60148,1134 +60148,6 @@
             "align": false,
             "alignLevel": 0
           }
-        },
-        {
-          "aliasColors": {},
-          "bars": false,
-          "cacheTimeout": null,
-          "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Workers inside a YATP dispatch and tracked in-flight tasks at the same sampling boundary. A worker stays occupied during synchronous waits.",
-          "editable": true,
-          "error": false,
-          "fieldConfig": {
-            "defaults": {
-              "thresholds": {
-                "mode": "absolute",
-                "steps": []
-              },
-              "unit": ""
-            }
-          },
-          "fill": 0,
-          "grid": {
-            "threshold1": null,
-            "threshold1Color": "rgba(216, 200, 27, 0.27)",
-            "threshold2": null,
-            "threshold2Color": "rgba(234, 112, 112, 0.22)"
-          },
-          "gridPos": {
-            "h": 7,
-            "w": 12,
-            "x": 0,
-            "y": 7
-          },
-          "height": null,
-          "hideTimeOverride": false,
-          "id": 429,
-          "interval": null,
-          "isNew": true,
-          "legend": {
-            "alignAsTable": true,
-            "avg": false,
-            "current": true,
-            "hideEmpty": true,
-            "hideZero": true,
-            "max": true,
-            "min": false,
-            "rightSide": true,
-            "show": true,
-            "sideWidth": null,
-            "sort": "max",
-            "sortDesc": true,
-            "total": false,
-            "values": true
-          },
-          "lines": true,
-          "linewidth": 1,
-          "links": [],
-          "maxDataPoints": null,
-          "maxPerRow": null,
-          "minSpan": null,
-          "nullPointMode": "null as zero",
-          "options": {
-            "alertThreshold": true,
-            "dataLinks": []
-          },
-          "percentage": false,
-          "pointradius": 5,
-          "points": false,
-          "renderer": "flot",
-          "repeat": null,
-          "repeatDirection": null,
-          "seriesOverrides": [],
-          "span": null,
-          "stack": false,
-          "steppedLine": false,
-          "targets": [
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_read_pool_dispatching_workers\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
-              "format": "time_series",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{instance}} dispatching workers",
-              "metric": "",
-              "query": "((\n    tikv_read_pool_dispatching_workers\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            },
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_read_pool_sample_in_flight_tasks\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
-              "format": "time_series",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{instance}} tracked tasks",
-              "metric": "",
-              "query": "((\n    tikv_read_pool_sample_in_flight_tasks\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            }
-          ],
-          "thresholds": [],
-          "timeFrom": null,
-          "timeShift": null,
-          "title": "Sampled Read Pool Worker Occupancy",
-          "tooltip": {
-            "msResolution": true,
-            "shared": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "transformations": [],
-          "transparent": false,
-          "type": "graph",
-          "xaxis": {
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "yaxes": [
-            {
-              "decimals": null,
-              "format": "none",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            },
-            {
-              "decimals": null,
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            }
-          ],
-          "yaxis": {
-            "align": false,
-            "alignLevel": 0
-          }
-        },
-        {
-          "aliasColors": {},
-          "bars": false,
-          "cacheTimeout": null,
-          "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Largest measured enqueue-to-dispatch wait in the last 60 seconds, split by first and resumed dispatch.",
-          "editable": true,
-          "error": false,
-          "fieldConfig": {
-            "defaults": {
-              "thresholds": {
-                "mode": "absolute",
-                "steps": []
-              },
-              "unit": ""
-            }
-          },
-          "fill": 0,
-          "grid": {
-            "threshold1": null,
-            "threshold1Color": "rgba(216, 200, 27, 0.27)",
-            "threshold2": null,
-            "threshold2Color": "rgba(234, 112, 112, 0.22)"
-          },
-          "gridPos": {
-            "h": 7,
-            "w": 12,
-            "x": 12,
-            "y": 7
-          },
-          "height": null,
-          "hideTimeOverride": false,
-          "id": 430,
-          "interval": null,
-          "isNew": true,
-          "legend": {
-            "alignAsTable": true,
-            "avg": false,
-            "current": true,
-            "hideEmpty": true,
-            "hideZero": true,
-            "max": true,
-            "min": false,
-            "rightSide": true,
-            "show": true,
-            "sideWidth": null,
-            "sort": "max",
-            "sortDesc": true,
-            "total": false,
-            "values": true
-          },
-          "lines": true,
-          "linewidth": 1,
-          "links": [],
-          "maxDataPoints": null,
-          "maxPerRow": null,
-          "minSpan": null,
-          "nullPointMode": "null as zero",
-          "options": {
-            "alertThreshold": true,
-            "dataLinks": []
-          },
-          "percentage": false,
-          "pointradius": 5,
-          "points": false,
-          "renderer": "flot",
-          "repeat": null,
-          "repeatDirection": null,
-          "seriesOverrides": [],
-          "span": null,
-          "stack": false,
-          "steppedLine": false,
-          "targets": [
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_read_pool_dispatch_wait_peak_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
-              "format": "time_series",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{instance}} {{phase}}",
-              "metric": "",
-              "query": "((\n    tikv_read_pool_dispatch_wait_peak_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            }
-          ],
-          "thresholds": [],
-          "timeFrom": null,
-          "timeShift": null,
-          "title": "Read Pool Peak Dispatch Wait",
-          "tooltip": {
-            "msResolution": true,
-            "shared": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "transformations": [],
-          "transparent": false,
-          "type": "graph",
-          "xaxis": {
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "yaxes": [
-            {
-              "decimals": null,
-              "format": "s",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            },
-            {
-              "decimals": null,
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            }
-          ],
-          "yaxis": {
-            "align": false,
-            "alignLevel": 0
-          }
-        },
-        {
-          "aliasColors": {},
-          "bars": false,
-          "cacheTimeout": null,
-          "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Maximum sampled CPU cores over valid intervals, retained independently of the scrape interval.",
-          "editable": true,
-          "error": false,
-          "fieldConfig": {
-            "defaults": {
-              "thresholds": {
-                "mode": "absolute",
-                "steps": []
-              },
-              "unit": ""
-            }
-          },
-          "fill": 0,
-          "grid": {
-            "threshold1": null,
-            "threshold1Color": "rgba(216, 200, 27, 0.27)",
-            "threshold2": null,
-            "threshold2Color": "rgba(234, 112, 112, 0.22)"
-          },
-          "gridPos": {
-            "h": 7,
-            "w": 12,
-            "x": 0,
-            "y": 14
-          },
-          "height": null,
-          "hideTimeOverride": false,
-          "id": 431,
-          "interval": null,
-          "isNew": true,
-          "legend": {
-            "alignAsTable": true,
-            "avg": false,
-            "current": true,
-            "hideEmpty": true,
-            "hideZero": true,
-            "max": true,
-            "min": false,
-            "rightSide": true,
-            "show": true,
-            "sideWidth": null,
-            "sort": "max",
-            "sortDesc": true,
-            "total": false,
-            "values": true
-          },
-          "lines": true,
-          "linewidth": 1,
-          "links": [],
-          "maxDataPoints": null,
-          "maxPerRow": null,
-          "minSpan": null,
-          "nullPointMode": "null as zero",
-          "options": {
-            "alertThreshold": true,
-            "dataLinks": []
-          },
-          "percentage": false,
-          "pointradius": 5,
-          "points": false,
-          "renderer": "flot",
-          "repeat": null,
-          "repeatDirection": null,
-          "seriesOverrides": [],
-          "span": null,
-          "stack": false,
-          "steppedLine": false,
-          "targets": [
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((\n    tikv_cpu_peak_cores\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
-              "format": "time_series",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{instance}} {{pool}}",
-              "metric": "",
-              "query": "((\n    tikv_cpu_peak_cores\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            }
-          ],
-          "thresholds": [],
-          "timeFrom": null,
-          "timeShift": null,
-          "title": "CPU Peak in the Last 60 Seconds",
-          "tooltip": {
-            "msResolution": true,
-            "shared": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "transformations": [],
-          "transparent": false,
-          "type": "graph",
-          "xaxis": {
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "yaxes": [
-            {
-              "decimals": null,
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            },
-            {
-              "decimals": null,
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            }
-          ],
-          "yaxis": {
-            "align": false,
-            "alignLevel": 0
-          }
-        },
-        {
-          "aliasColors": {},
-          "bars": false,
-          "cacheTimeout": null,
-          "datasource": "${DS_TEST-CLUSTER}",
-          "description": "End time of the sample that produced the 60-second peak.",
-          "editable": true,
-          "error": false,
-          "fieldConfig": {
-            "defaults": {
-              "thresholds": {
-                "mode": "absolute",
-                "steps": []
-              },
-              "unit": ""
-            }
-          },
-          "fill": 0,
-          "grid": {
-            "threshold1": null,
-            "threshold1Color": "rgba(216, 200, 27, 0.27)",
-            "threshold2": null,
-            "threshold2Color": "rgba(234, 112, 112, 0.22)"
-          },
-          "gridPos": {
-            "h": 7,
-            "w": 12,
-            "x": 12,
-            "y": 14
-          },
-          "height": null,
-          "hideTimeOverride": false,
-          "id": 432,
-          "interval": null,
-          "isNew": true,
-          "legend": {
-            "alignAsTable": true,
-            "avg": false,
-            "current": true,
-            "hideEmpty": true,
-            "hideZero": true,
-            "max": true,
-            "min": false,
-            "rightSide": true,
-            "show": true,
-            "sideWidth": null,
-            "sort": "max",
-            "sortDesc": true,
-            "total": false,
-            "values": true
-          },
-          "lines": true,
-          "linewidth": 1,
-          "links": [],
-          "maxDataPoints": null,
-          "maxPerRow": null,
-          "minSpan": null,
-          "nullPointMode": "null as zero",
-          "options": {
-            "alertThreshold": true,
-            "dataLinks": []
-          },
-          "percentage": false,
-          "pointradius": 5,
-          "points": false,
-          "renderer": "flot",
-          "repeat": null,
-          "repeatDirection": null,
-          "seriesOverrides": [],
-          "span": null,
-          "stack": false,
-          "steppedLine": false,
-          "targets": [
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(((\n    tikv_cpu_peak_timestamp_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))   * 1000)",
-              "format": "time_series",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{instance}} {{pool}}",
-              "metric": "",
-              "query": "(((\n    tikv_cpu_peak_timestamp_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))   * 1000)",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            }
-          ],
-          "thresholds": [],
-          "timeFrom": null,
-          "timeShift": null,
-          "title": "CPU Peak Sample Time",
-          "tooltip": {
-            "msResolution": true,
-            "shared": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "transformations": [],
-          "transparent": false,
-          "type": "graph",
-          "xaxis": {
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "yaxes": [
-            {
-              "decimals": null,
-              "format": "dateTimeAsIso",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            },
-            {
-              "decimals": null,
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            }
-          ],
-          "yaxis": {
-            "align": false,
-            "alignLevel": 0
-          }
-        },
-        {
-          "aliasColors": {},
-          "bars": false,
-          "cacheTimeout": null,
-          "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Share of valid one-second worker observations above 90% over $__rate_interval, including idle workers in the denominator.",
-          "editable": true,
-          "error": false,
-          "fieldConfig": {
-            "defaults": {
-              "thresholds": {
-                "mode": "absolute",
-                "steps": []
-              },
-              "unit": ""
-            }
-          },
-          "fill": 0,
-          "grid": {
-            "threshold1": null,
-            "threshold1Color": "rgba(216, 200, 27, 0.27)",
-            "threshold2": null,
-            "threshold2Color": "rgba(234, 112, 112, 0.22)"
-          },
-          "gridPos": {
-            "h": 7,
-            "w": 12,
-            "x": 0,
-            "y": 21
-          },
-          "height": null,
-          "hideTimeOverride": false,
-          "id": 433,
-          "interval": null,
-          "isNew": true,
-          "legend": {
-            "alignAsTable": true,
-            "avg": false,
-            "current": true,
-            "hideEmpty": true,
-            "hideZero": true,
-            "max": true,
-            "min": false,
-            "rightSide": true,
-            "show": true,
-            "sideWidth": null,
-            "sort": "max",
-            "sortDesc": true,
-            "total": false,
-            "values": true
-          },
-          "lines": true,
-          "linewidth": 1,
-          "links": [],
-          "maxDataPoints": null,
-          "maxPerRow": null,
-          "minSpan": null,
-          "nullPointMode": "null as zero",
-          "options": {
-            "alertThreshold": true,
-            "dataLinks": []
-          },
-          "percentage": false,
-          "pointradius": 5,
-          "points": false,
-          "renderer": "flot",
-          "repeat": null,
-          "repeatDirection": null,
-          "seriesOverrides": [],
-          "span": null,
-          "stack": false,
-          "steppedLine": false,
-          "targets": [
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "((sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool)  - sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",le=\"0.9\"}\n    [$__rate_interval]\n)) by (instance, pool) ) / sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool) )",
-              "format": "time_series",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{instance}} {{pool}}",
-              "metric": "",
-              "query": "((sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool)  - sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",le=\"0.9\"}\n    [$__rate_interval]\n)) by (instance, pool) ) / sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool) )",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            }
-          ],
-          "thresholds": [],
-          "timeFrom": null,
-          "timeShift": null,
-          "title": "Worker CPU Samples Above 90%",
-          "tooltip": {
-            "msResolution": true,
-            "shared": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "transformations": [],
-          "transparent": false,
-          "type": "graph",
-          "xaxis": {
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "yaxes": [
-            {
-              "decimals": null,
-              "format": "percentunit",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            },
-            {
-              "decimals": null,
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            }
-          ],
-          "yaxis": {
-            "align": false,
-            "alignLevel": 0
-          }
-        },
-        {
-          "aliasColors": {},
-          "bars": false,
-          "cacheTimeout": null,
-          "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Valid one-second worker observations over $__rate_interval.",
-          "editable": true,
-          "error": false,
-          "fieldConfig": {
-            "defaults": {
-              "thresholds": {
-                "mode": "absolute",
-                "steps": []
-              },
-              "unit": ""
-            }
-          },
-          "fill": 0,
-          "grid": {
-            "threshold1": null,
-            "threshold1Color": "rgba(216, 200, 27, 0.27)",
-            "threshold2": null,
-            "threshold2Color": "rgba(234, 112, 112, 0.22)"
-          },
-          "gridPos": {
-            "h": 7,
-            "w": 12,
-            "x": 12,
-            "y": 21
-          },
-          "height": null,
-          "hideTimeOverride": false,
-          "id": 434,
-          "interval": null,
-          "isNew": true,
-          "legend": {
-            "alignAsTable": true,
-            "avg": false,
-            "current": true,
-            "hideEmpty": true,
-            "hideZero": true,
-            "max": true,
-            "min": false,
-            "rightSide": true,
-            "show": true,
-            "sideWidth": null,
-            "sort": "max",
-            "sortDesc": true,
-            "total": false,
-            "values": true
-          },
-          "lines": true,
-          "linewidth": 1,
-          "links": [],
-          "maxDataPoints": null,
-          "maxPerRow": null,
-          "minSpan": null,
-          "nullPointMode": "null as zero",
-          "options": {
-            "alertThreshold": true,
-            "dataLinks": []
-          },
-          "percentage": false,
-          "pointradius": 5,
-          "points": false,
-          "renderer": "flot",
-          "repeat": null,
-          "repeatDirection": null,
-          "seriesOverrides": [],
-          "span": null,
-          "stack": false,
-          "steppedLine": false,
-          "targets": [
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool) ",
-              "format": "time_series",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{instance}} {{pool}}",
-              "metric": "",
-              "query": "sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool) ",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            }
-          ],
-          "thresholds": [],
-          "timeFrom": null,
-          "timeShift": null,
-          "title": "Worker CPU Sample Count",
-          "tooltip": {
-            "msResolution": true,
-            "shared": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "transformations": [],
-          "transparent": false,
-          "type": "graph",
-          "xaxis": {
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "yaxes": [
-            {
-              "decimals": null,
-              "format": "none",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            },
-            {
-              "decimals": null,
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            }
-          ],
-          "yaxis": {
-            "align": false,
-            "alignLevel": 0
-          }
-        },
-        {
-          "cacheTimeout": null,
-          "cards": {
-            "cardPadding": null,
-            "cardRound": null
-          },
-          "color": {
-            "cardColor": "#b4ff00",
-            "colorScale": "sqrt",
-            "colorScheme": "interpolateSpectral",
-            "exponent": 0.5,
-            "max": null,
-            "min": null,
-            "mode": "spectrum"
-          },
-          "dataFormat": "tsbuckets",
-          "datasource": "${DS_TEST-CLUSTER}",
-          "description": "One observation per worker per second. Counts over $__rate_interval for the selected instances.",
-          "editable": true,
-          "error": false,
-          "fieldConfig": {
-            "defaults": {
-              "thresholds": {
-                "mode": "absolute",
-                "steps": []
-              }
-            }
-          },
-          "gridPos": {
-            "h": 7,
-            "w": 8,
-            "x": 0,
-            "y": 28
-          },
-          "heatmap": {},
-          "height": null,
-          "hideTimeOverride": false,
-          "hideZeroBuckets": true,
-          "highlightCards": true,
-          "id": 435,
-          "interval": null,
-          "legend": {
-            "show": false
-          },
-          "links": [],
-          "maxDataPoints": 512,
-          "maxPerRow": null,
-          "minSpan": null,
-          "options": {},
-          "repeat": null,
-          "repeatDirection": null,
-          "reverseYBuckets": false,
-          "span": null,
-          "targets": [
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"unified-read-pool\"}\n    [$__rate_interval]\n)) by (le) ",
-              "format": "heatmap",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{le}}",
-              "metric": "",
-              "query": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"unified-read-pool\"}\n    [$__rate_interval]\n)) by (le) ",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            }
-          ],
-          "timeFrom": null,
-          "timeShift": null,
-          "title": "Worker CPU Distribution \u00b7 unified-read-pool",
-          "tooltip": {
-            "msResolution": true,
-            "shared": true,
-            "show": true,
-            "showHistogram": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "transformations": [],
-          "transparent": false,
-          "type": "heatmap",
-          "xAxis": {
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "xBucketNumber": null,
-          "xBucketSize": null,
-          "yAxis": {
-            "decimals": null,
-            "format": "percentunit",
-            "label": null,
-            "logBase": 1,
-            "max": null,
-            "min": null,
-            "show": true
-          },
-          "yBucketBound": "upper",
-          "yBucketNumber": null,
-          "yBucketSize": null
-        },
-        {
-          "cacheTimeout": null,
-          "cards": {
-            "cardPadding": null,
-            "cardRound": null
-          },
-          "color": {
-            "cardColor": "#b4ff00",
-            "colorScale": "sqrt",
-            "colorScheme": "interpolateSpectral",
-            "exponent": 0.5,
-            "max": null,
-            "min": null,
-            "mode": "spectrum"
-          },
-          "dataFormat": "tsbuckets",
-          "datasource": "${DS_TEST-CLUSTER}",
-          "description": "One observation per worker per second. Counts over $__rate_interval for the selected instances.",
-          "editable": true,
-          "error": false,
-          "fieldConfig": {
-            "defaults": {
-              "thresholds": {
-                "mode": "absolute",
-                "steps": []
-              }
-            }
-          },
-          "gridPos": {
-            "h": 7,
-            "w": 8,
-            "x": 8,
-            "y": 28
-          },
-          "heatmap": {},
-          "height": null,
-          "hideTimeOverride": false,
-          "hideZeroBuckets": true,
-          "highlightCards": true,
-          "id": 436,
-          "interval": null,
-          "legend": {
-            "show": false
-          },
-          "links": [],
-          "maxDataPoints": 512,
-          "maxPerRow": null,
-          "minSpan": null,
-          "options": {},
-          "repeat": null,
-          "repeatDirection": null,
-          "reverseYBuckets": false,
-          "span": null,
-          "targets": [
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"scheduler\"}\n    [$__rate_interval]\n)) by (le) ",
-              "format": "heatmap",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{le}}",
-              "metric": "",
-              "query": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"scheduler\"}\n    [$__rate_interval]\n)) by (le) ",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            }
-          ],
-          "timeFrom": null,
-          "timeShift": null,
-          "title": "Worker CPU Distribution \u00b7 scheduler",
-          "tooltip": {
-            "msResolution": true,
-            "shared": true,
-            "show": true,
-            "showHistogram": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "transformations": [],
-          "transparent": false,
-          "type": "heatmap",
-          "xAxis": {
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "xBucketNumber": null,
-          "xBucketSize": null,
-          "yAxis": {
-            "decimals": null,
-            "format": "percentunit",
-            "label": null,
-            "logBase": 1,
-            "max": null,
-            "min": null,
-            "show": true
-          },
-          "yBucketBound": "upper",
-          "yBucketNumber": null,
-          "yBucketSize": null
-        },
-        {
-          "cacheTimeout": null,
-          "cards": {
-            "cardPadding": null,
-            "cardRound": null
-          },
-          "color": {
-            "cardColor": "#b4ff00",
-            "colorScale": "sqrt",
-            "colorScheme": "interpolateSpectral",
-            "exponent": 0.5,
-            "max": null,
-            "min": null,
-            "mode": "spectrum"
-          },
-          "dataFormat": "tsbuckets",
-          "datasource": "${DS_TEST-CLUSTER}",
-          "description": "One observation per worker per second. Counts over $__rate_interval for the selected instances.",
-          "editable": true,
-          "error": false,
-          "fieldConfig": {
-            "defaults": {
-              "thresholds": {
-                "mode": "absolute",
-                "steps": []
-              }
-            }
-          },
-          "gridPos": {
-            "h": 7,
-            "w": 8,
-            "x": 16,
-            "y": 28
-          },
-          "heatmap": {},
-          "height": null,
-          "hideTimeOverride": false,
-          "hideZeroBuckets": true,
-          "highlightCards": true,
-          "id": 437,
-          "interval": null,
-          "legend": {
-            "show": false
-          },
-          "links": [],
-          "maxDataPoints": 512,
-          "maxPerRow": null,
-          "minSpan": null,
-          "options": {},
-          "repeat": null,
-          "repeatDirection": null,
-          "reverseYBuckets": false,
-          "span": null,
-          "targets": [
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"grpc-server\"}\n    [$__rate_interval]\n)) by (le) ",
-              "format": "heatmap",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{le}}",
-              "metric": "",
-              "query": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"grpc-server\"}\n    [$__rate_interval]\n)) by (le) ",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            }
-          ],
-          "timeFrom": null,
-          "timeShift": null,
-          "title": "Worker CPU Distribution \u00b7 grpc-server",
-          "tooltip": {
-            "msResolution": true,
-            "shared": true,
-            "show": true,
-            "showHistogram": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "transformations": [],
-          "transparent": false,
-          "type": "heatmap",
-          "xAxis": {
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "xBucketNumber": null,
-          "xBucketSize": null,
-          "yAxis": {
-            "decimals": null,
-            "format": "percentunit",
-            "label": null,
-            "logBase": 1,
-            "max": null,
-            "min": null,
-            "show": true
-          },
-          "yBucketBound": "upper",
-          "yBucketNumber": null,
-          "yBucketSize": null
         },
         {
           "aliasColors": {},
@@ -61305,11 +60177,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 35
+            "y": 7
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 438,
+          "id": 429,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61453,11 +60325,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 35
+            "y": 7
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 439,
+          "id": 430,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61586,11 +60458,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 42
+            "y": 14
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 440,
+          "id": 431,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61719,11 +60591,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 42
+            "y": 14
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 441,
+          "id": 432,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -61852,11 +60724,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 49
+            "y": 21
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 442,
+          "id": 433,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62000,11 +60872,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 49
+            "y": 21
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 443,
+          "id": 434,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62201,11 +61073,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 56
+            "y": 28
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 444,
+          "id": 435,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62406,14 +61278,14 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 56
+            "y": 28
           },
           "heatmap": {},
           "height": null,
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 445,
+          "id": 436,
           "interval": null,
           "legend": {
             "show": false
@@ -62507,11 +61379,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 63
+            "y": 35
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 446,
+          "id": 437,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62655,11 +61527,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 63
+            "y": 35
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 447,
+          "id": 438,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62788,11 +61660,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 70
+            "y": 42
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 448,
+          "id": 439,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -62989,11 +61861,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 70
+            "y": 42
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 449,
+          "id": 440,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63190,11 +62062,11 @@
             "h": 7,
             "w": 24,
             "x": 0,
-            "y": 77
+            "y": 49
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 450,
+          "id": 441,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63398,7 +62270,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 451,
+      "id": 442,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -63437,7 +62309,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 452,
+          "id": 443,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63570,7 +62442,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 453,
+          "id": 444,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63703,7 +62575,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 454,
+          "id": 445,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63836,7 +62708,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 455,
+          "id": 446,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -63969,7 +62841,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 456,
+          "id": 447,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64117,7 +62989,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 457,
+          "id": 448,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64250,7 +63122,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 458,
+          "id": 449,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64383,7 +63255,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 459,
+          "id": 450,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64639,7 +63511,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 460,
+      "id": 451,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -64678,7 +63550,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 461,
+          "id": 452,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64811,7 +63683,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 462,
+          "id": 453,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -64961,7 +63833,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 463,
+          "id": 454,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65094,7 +63966,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 464,
+          "id": 455,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65295,7 +64167,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 465,
+          "id": 456,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65443,7 +64315,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 466,
+          "id": 457,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65644,7 +64516,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 467,
+          "id": 458,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65777,7 +64649,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 468,
+          "id": 459,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -65910,7 +64782,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 469,
+          "id": 460,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -66043,7 +64915,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 470,
+          "id": 461,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -66176,7 +65048,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 471,
+          "id": 462,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -66316,7 +65188,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 472,
+          "id": 463,
           "interval": null,
           "legend": {
             "show": false
@@ -66414,7 +65286,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 473,
+          "id": 464,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -66554,7 +65426,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 474,
+          "id": 465,
           "interval": null,
           "legend": {
             "show": false
@@ -66652,7 +65524,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 475,
+          "id": 466,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -66856,7 +65728,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 476,
+      "id": 467,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -66895,7 +65767,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 477,
+          "id": 468,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67043,7 +65915,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 478,
+          "id": 469,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67191,7 +66063,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 479,
+          "id": 470,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67324,7 +66196,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 480,
+          "id": 471,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67472,7 +66344,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 481,
+          "id": 472,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67638,7 +66510,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 482,
+      "id": 473,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -67677,7 +66549,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 483,
+          "id": 474,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67810,7 +66682,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 484,
+          "id": 475,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -67943,7 +66815,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 485,
+          "id": 476,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -68076,7 +66948,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 486,
+          "id": 477,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -68212,7 +67084,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 487,
+      "id": 478,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -68251,7 +67123,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 488,
+          "id": 479,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -68384,7 +67256,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 489,
+          "id": 480,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -68517,7 +67389,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 490,
+          "id": 481,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -68665,7 +67537,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 491,
+          "id": 482,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -68798,7 +67670,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 492,
+          "id": 483,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -68931,7 +67803,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 493,
+          "id": 484,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69064,7 +67936,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 494,
+          "id": 485,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69200,7 +68072,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 495,
+      "id": 486,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -69239,7 +68111,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 496,
+          "id": 487,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69387,7 +68259,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 497,
+          "id": 488,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69523,7 +68395,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 498,
+      "id": 489,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -69562,7 +68434,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 499,
+          "id": 490,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69695,7 +68567,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 500,
+          "id": 491,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69843,7 +68715,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 501,
+          "id": 492,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -69979,7 +68851,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 502,
+      "id": 493,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -70018,7 +68890,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 503,
+          "id": 494,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70151,7 +69023,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 504,
+          "id": 495,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70301,7 +69173,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 505,
+          "id": 496,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70434,7 +69306,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 506,
+          "id": 497,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70584,7 +69456,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 507,
+          "id": 498,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70717,7 +69589,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 508,
+          "id": 499,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -70867,7 +69739,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 509,
+          "id": 500,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71000,7 +69872,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 510,
+          "id": 501,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71133,7 +70005,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 511,
+          "id": 502,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71266,7 +70138,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 512,
+          "id": 503,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71399,7 +70271,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 513,
+          "id": 504,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71532,7 +70404,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 514,
+          "id": 505,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71672,7 +70544,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 515,
+          "id": 506,
           "interval": null,
           "legend": {
             "show": false
@@ -71770,7 +70642,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 516,
+          "id": 507,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -71903,7 +70775,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 517,
+          "id": 508,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72051,7 +70923,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 518,
+          "id": 509,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72199,7 +71071,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 519,
+          "id": 510,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72339,7 +71211,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 520,
+          "id": 511,
           "interval": null,
           "legend": {
             "show": false
@@ -72437,7 +71309,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 521,
+          "id": 512,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72570,7 +71442,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 522,
+          "id": 513,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72706,7 +71578,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 523,
+      "id": 514,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -72745,7 +71617,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 524,
+          "id": 515,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -72878,7 +71750,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 525,
+          "id": 516,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73028,7 +71900,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 526,
+          "id": 517,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73191,7 +72063,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 527,
+          "id": 518,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73339,7 +72211,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 528,
+          "id": 519,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73472,7 +72344,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 529,
+          "id": 520,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -73612,7 +72484,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 530,
+          "id": 521,
           "interval": null,
           "legend": {
             "show": false
@@ -73717,7 +72589,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 531,
+          "id": 522,
           "interval": null,
           "legend": {
             "show": false
@@ -73822,7 +72694,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 532,
+          "id": 523,
           "interval": null,
           "legend": {
             "show": false
@@ -73920,7 +72792,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 533,
+          "id": 524,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74060,7 +72932,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 534,
+          "id": 525,
           "interval": null,
           "legend": {
             "show": false
@@ -74165,7 +73037,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 535,
+          "id": 526,
           "interval": null,
           "legend": {
             "show": false
@@ -74270,7 +73142,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 536,
+          "id": 527,
           "interval": null,
           "legend": {
             "show": false
@@ -74368,7 +73240,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 537,
+          "id": 528,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74501,7 +73373,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 538,
+          "id": 529,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74634,7 +73506,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 539,
+          "id": 530,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -74774,7 +73646,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 540,
+          "id": 531,
           "interval": null,
           "legend": {
             "show": false
@@ -74872,7 +73744,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 541,
+          "id": 532,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75008,7 +73880,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 542,
+      "id": 533,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -75047,7 +73919,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 543,
+          "id": 534,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75180,7 +74052,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 544,
+          "id": 535,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75330,7 +74202,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 545,
+          "id": 536,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75463,7 +74335,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 546,
+          "id": 537,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75596,7 +74468,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 547,
+          "id": 538,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -75736,7 +74608,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 548,
+          "id": 539,
           "interval": null,
           "legend": {
             "show": false
@@ -75841,7 +74713,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 549,
+          "id": 540,
           "interval": null,
           "legend": {
             "show": false
@@ -75939,7 +74811,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 550,
+          "id": 541,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76094,7 +74966,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 551,
+          "id": 542,
           "interval": null,
           "legend": {
             "show": false
@@ -76199,7 +75071,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 552,
+          "id": 543,
           "interval": null,
           "legend": {
             "show": false
@@ -76304,7 +75176,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 553,
+          "id": 544,
           "interval": null,
           "legend": {
             "show": false
@@ -76402,7 +75274,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 554,
+          "id": 545,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76572,7 +75444,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 555,
+          "id": 546,
           "interval": null,
           "legend": {
             "show": false
@@ -76670,7 +75542,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 556,
+          "id": 547,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -76871,7 +75743,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 557,
+          "id": 548,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77072,7 +75944,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 558,
+          "id": 549,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77205,7 +76077,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 559,
+          "id": 550,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77338,7 +76210,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 560,
+          "id": 551,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77488,7 +76360,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 561,
+          "id": 552,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77621,7 +76493,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 562,
+          "id": 553,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77754,7 +76626,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 563,
+          "id": 554,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -77955,7 +76827,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 564,
+          "id": 555,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78088,7 +76960,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 565,
+          "id": 556,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -78228,7 +77100,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 566,
+          "id": 557,
           "interval": null,
           "legend": {
             "show": false
@@ -78333,7 +77205,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 567,
+          "id": 558,
           "interval": null,
           "legend": {
             "show": false
@@ -78438,7 +77310,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 568,
+          "id": 559,
           "interval": null,
           "legend": {
             "show": false
@@ -78543,7 +77415,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 569,
+          "id": 560,
           "interval": null,
           "legend": {
             "show": false
@@ -78648,7 +77520,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 570,
+          "id": 561,
           "interval": null,
           "legend": {
             "show": false
@@ -78753,7 +77625,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 571,
+          "id": 562,
           "interval": null,
           "legend": {
             "show": false
@@ -78858,7 +77730,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 572,
+          "id": 563,
           "interval": null,
           "legend": {
             "show": false
@@ -78956,7 +77828,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 573,
+          "id": 564,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79104,7 +77976,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 574,
+          "id": 565,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79237,7 +78109,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 575,
+          "id": 566,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79370,7 +78242,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 576,
+          "id": 567,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79518,7 +78390,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 577,
+          "id": 568,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -79654,7 +78526,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 578,
+      "id": 569,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -79706,7 +78578,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 579,
+          "id": 570,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -79803,7 +78675,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 580,
+          "id": 571,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -79879,7 +78751,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 581,
+          "id": 572,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -79955,7 +78827,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 582,
+          "id": 573,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -80031,7 +78903,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 583,
+          "id": 574,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -80107,7 +78979,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 584,
+          "id": 575,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -80183,7 +79055,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 585,
+          "id": 576,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -80259,7 +79131,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 586,
+          "id": 577,
           "interval": null,
           "links": [],
           "maxDataPoints": 100,
@@ -80338,7 +79210,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 587,
+          "id": 578,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80488,7 +79360,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 588,
+          "id": 579,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80621,7 +79493,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 589,
+          "id": 580,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80754,7 +79626,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 590,
+          "id": 581,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -80887,7 +79759,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 591,
+          "id": 582,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81020,7 +79892,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 592,
+          "id": 583,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81168,7 +80040,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 593,
+          "id": 584,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81301,7 +80173,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 594,
+          "id": 585,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81434,7 +80306,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 595,
+          "id": 586,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -81600,7 +80472,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 596,
+          "id": 587,
           "interval": null,
           "legend": {
             "show": false
@@ -81705,7 +80577,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 597,
+          "id": 588,
           "interval": null,
           "legend": {
             "show": false
@@ -81810,7 +80682,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 598,
+          "id": 589,
           "interval": null,
           "legend": {
             "show": false
@@ -81915,7 +80787,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 599,
+          "id": 590,
           "interval": null,
           "legend": {
             "show": false
@@ -82020,7 +80892,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 600,
+          "id": 591,
           "interval": null,
           "legend": {
             "show": false
@@ -82125,7 +80997,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 601,
+          "id": 592,
           "interval": null,
           "legend": {
             "show": false
@@ -82230,7 +81102,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 602,
+          "id": 593,
           "interval": null,
           "legend": {
             "show": false
@@ -82335,7 +81207,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 603,
+          "id": 594,
           "interval": null,
           "legend": {
             "show": false
@@ -82433,7 +81305,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 604,
+          "id": 595,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82566,7 +81438,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 605,
+          "id": 596,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82699,7 +81571,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 606,
+          "id": 597,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82832,7 +81704,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 607,
+          "id": 598,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -82965,7 +81837,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 608,
+          "id": 599,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83098,7 +81970,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 609,
+          "id": 600,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83231,7 +82103,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 610,
+          "id": 601,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83364,7 +82236,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 611,
+          "id": 602,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83504,7 +82376,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 612,
+          "id": 603,
           "interval": null,
           "legend": {
             "show": false
@@ -83609,7 +82481,7 @@
           "hideTimeOverride": false,
           "hideZeroBuckets": true,
           "highlightCards": true,
-          "id": 613,
+          "id": 604,
           "interval": null,
           "legend": {
             "show": false
@@ -83707,7 +82579,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 614,
+          "id": 605,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83840,7 +82712,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 615,
+          "id": 606,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -83973,7 +82845,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 616,
+          "id": 607,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84106,7 +82978,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 617,
+          "id": 608,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84239,7 +83111,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 618,
+          "id": 609,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84372,7 +83244,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 619,
+          "id": 610,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84508,7 +83380,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 620,
+      "id": 611,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -84547,7 +83419,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 621,
+          "id": 612,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84695,7 +83567,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 622,
+          "id": 613,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84828,7 +83700,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 623,
+          "id": 614,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -84961,7 +83833,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 624,
+          "id": 615,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85097,7 +83969,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 625,
+      "id": 616,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -85136,7 +84008,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 626,
+          "id": 617,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85269,7 +84141,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 627,
+          "id": 618,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85402,7 +84274,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 628,
+          "id": 619,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85535,7 +84407,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 629,
+          "id": 620,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85668,7 +84540,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 630,
+          "id": 621,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85801,7 +84673,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 631,
+          "id": 622,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -85934,7 +84806,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 632,
+          "id": 623,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86070,7 +84942,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 633,
+      "id": 624,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -86109,7 +84981,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 634,
+          "id": 625,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86242,7 +85114,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 635,
+          "id": 626,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86375,7 +85247,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 636,
+          "id": 627,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86523,7 +85395,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 637,
+          "id": 628,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86656,7 +85528,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 638,
+          "id": 629,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86789,7 +85661,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 639,
+          "id": 630,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -86922,7 +85794,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 640,
+          "id": 631,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -87055,7 +85927,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 641,
+          "id": 632,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -87188,7 +86060,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 642,
+          "id": 633,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -87321,7 +86193,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 643,
+          "id": 634,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -87454,7 +86326,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 644,
+          "id": 635,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -87587,7 +86459,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 645,
+          "id": 636,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -87720,7 +86592,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 646,
+          "id": 637,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -87853,7 +86725,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 647,
+          "id": 638,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -88001,7 +86873,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 648,
+          "id": 639,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -88149,7 +87021,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 649,
+          "id": 640,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -88297,7 +87169,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 650,
+          "id": 641,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -88445,7 +87317,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 651,
+          "id": 642,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -88578,7 +87450,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 652,
+          "id": 643,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -88726,7 +87598,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 653,
+          "id": 644,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -88859,7 +87731,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 654,
+          "id": 645,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -88992,7 +87864,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 655,
+          "id": 646,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -89125,7 +87997,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 656,
+          "id": 647,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -89273,7 +88145,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 657,
+          "id": 648,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -89421,7 +88293,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 658,
+          "id": 649,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -89569,7 +88441,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 659,
+          "id": 650,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -89717,7 +88589,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 660,
+          "id": 651,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -89850,7 +88722,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 661,
+          "id": 652,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -89986,7 +88858,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 662,
+      "id": 653,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -90025,7 +88897,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 663,
+          "id": 654,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -90158,7 +89030,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 664,
+          "id": 655,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -90291,7 +89163,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 665,
+          "id": 656,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -90424,7 +89296,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 666,
+          "id": 657,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -90557,7 +89429,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 667,
+          "id": 658,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -90693,7 +89565,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 668,
+      "id": 659,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -90732,7 +89604,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 669,
+          "id": 660,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -90933,7 +89805,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 670,
+          "id": 661,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -91069,7 +89941,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 671,
+      "id": 662,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -91108,7 +89980,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 672,
+          "id": 663,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -91241,7 +90113,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 673,
+          "id": 664,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -91383,7 +90255,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 674,
+          "id": 665,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -91555,7 +90427,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 675,
+          "id": 666,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -91756,7 +90628,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 676,
+          "id": 667,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -91957,7 +90829,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 677,
+          "id": 668,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -92158,7 +91030,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 678,
+          "id": 669,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -92359,7 +91231,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 679,
+          "id": 670,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -92495,7 +91367,7 @@
       },
       "height": null,
       "hideTimeOverride": false,
-      "id": 680,
+      "id": 671,
       "interval": null,
       "links": [],
       "maxDataPoints": 100,
@@ -92534,7 +91406,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 681,
+          "id": 672,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -92667,7 +91539,7 @@
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 682,
+          "id": 673,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -92776,6 +91648,1176 @@
       "timeFrom": null,
       "timeShift": null,
       "title": "TTL",
+      "transformations": [],
+      "transparent": false,
+      "type": "row"
+    },
+    {
+      "cacheTimeout": null,
+      "collapsed": true,
+      "datasource": null,
+      "description": null,
+      "editable": true,
+      "error": false,
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": []
+          }
+        }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "height": null,
+      "hideTimeOverride": false,
+      "id": 674,
+      "interval": null,
+      "links": [],
+      "maxDataPoints": 100,
+      "maxPerRow": null,
+      "minSpan": null,
+      "panels": [
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Workers inside a YATP dispatch and tracked in-flight tasks at the same sampling boundary. A worker stays occupied during synchronous waits.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              },
+              "unit": ""
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 0
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 675,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "((\n    tikv_read_pool_dispatching_workers\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} dispatching workers",
+              "metric": "",
+              "query": "((\n    tikv_read_pool_dispatching_workers\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "((\n    tikv_read_pool_sample_in_flight_tasks\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} tracked tasks",
+              "metric": "",
+              "query": "((\n    tikv_read_pool_sample_in_flight_tasks\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Sampled Read Pool Worker Occupancy",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "none",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Largest measured enqueue-to-dispatch wait in the last 60 seconds, split by first and resumed dispatch.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              },
+              "unit": ""
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 0
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 676,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "((\n    tikv_read_pool_dispatch_wait_peak_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} {{phase}}",
+              "metric": "",
+              "query": "((\n    tikv_read_pool_dispatch_wait_peak_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Read Pool Peak Dispatch Wait",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "s",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Maximum sampled CPU cores over valid intervals, retained independently of the scrape interval.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              },
+              "unit": ""
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 7
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 677,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "((\n    tikv_cpu_peak_cores\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} {{pool}}",
+              "metric": "",
+              "query": "((\n    tikv_cpu_peak_cores\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))  ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "CPU Peak in the Last 60 Seconds",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "End time of the sample that produced the 60-second peak.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              },
+              "unit": ""
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 7
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 678,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(((\n    tikv_cpu_peak_timestamp_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))   * 1000)",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} {{pool}}",
+              "metric": "",
+              "query": "(((\n    tikv_cpu_peak_timestamp_seconds\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n))   * 1000)",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "CPU Peak Sample Time",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "dateTimeAsIso",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Share of valid one-second worker observations above 90% over $__rate_interval, including idle workers in the denominator.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              },
+              "unit": ""
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 14
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 679,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "((sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool)  - sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",le=\"0.9\"}\n    [$__rate_interval]\n)) by (instance, pool) ) / sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool) )",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} {{pool}}",
+              "metric": "",
+              "query": "((sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool)  - sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",le=\"0.9\"}\n    [$__rate_interval]\n)) by (instance, pool) ) / sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool) )",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Worker CPU Samples Above 90%",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "percentunit",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "Valid one-second worker observations over $__rate_interval.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              },
+              "unit": ""
+            }
+          },
+          "fill": 0,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 14
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 680,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool) ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} {{pool}}",
+              "metric": "",
+              "query": "sum(increase(\n    tikv_worker_cpu_usage_ratio_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    [$__rate_interval]\n)) by (instance, pool) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Worker CPU Sample Count",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "none",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "One observation per worker per second. Bucket bounds show CPU usage ratios. Cell values show estimated sample counts over $__rate_interval for the selected instances.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 8,
+            "x": 0,
+            "y": 21
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 681,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"unified-read-pool\"}\n    [$__rate_interval]\n)) by (le) ",
+              "format": "heatmap",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{le}}",
+              "metric": "",
+              "query": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"unified-read-pool\"}\n    [$__rate_interval]\n)) by (le) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Worker CPU Distribution \u00b7 unified-read-pool",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "show": true,
+            "showHistogram": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "heatmap",
+          "xAxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": null,
+            "format": "percentunit",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "One observation per worker per second. Bucket bounds show CPU usage ratios. Cell values show estimated sample counts over $__rate_interval for the selected instances.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 8,
+            "x": 8,
+            "y": 21
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 682,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"scheduler\"}\n    [$__rate_interval]\n)) by (le) ",
+              "format": "heatmap",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{le}}",
+              "metric": "",
+              "query": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"scheduler\"}\n    [$__rate_interval]\n)) by (le) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Worker CPU Distribution \u00b7 scheduler",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "show": true,
+            "showHistogram": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "heatmap",
+          "xAxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": null,
+            "format": "percentunit",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "One observation per worker per second. Bucket bounds show CPU usage ratios. Cell values show estimated sample counts over $__rate_interval for the selected instances.",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 8,
+            "x": 16,
+            "y": 21
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 683,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"grpc-server\"}\n    [$__rate_interval]\n)) by (le) ",
+              "format": "heatmap",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{le}}",
+              "metric": "",
+              "query": "sum(increase(\n    tikv_worker_cpu_usage_ratio_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",pool=\"grpc-server\"}\n    [$__rate_interval]\n)) by (le) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Worker CPU Distribution \u00b7 grpc-server",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "show": true,
+            "showHistogram": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "heatmap",
+          "xAxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": null,
+            "format": "percentunit",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        }
+      ],
+      "repeat": null,
+      "repeatDirection": null,
+      "span": null,
+      "targets": [],
+      "timeFrom": null,
+      "timeShift": null,
+      "title": "CPU Burst and Read Pool Dispatch",
       "transformations": [],
       "transparent": false,
       "type": "row"

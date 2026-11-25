@@ -3492,7 +3492,7 @@ def UnifiedReadPool() -> RowPanel:
         [
             graph_panel(
                 title="Schedule Wait Duration",
-                description="YATP enqueue-to-dispatch wait across all dispatches, and Tokio spawn-to-first-poll delay.",
+                description="Time from task spawn to first poll",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
@@ -3512,8 +3512,8 @@ def UnifiedReadPool() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="In-flight Tasks",
-                description="Tracked tasks accepted by the pool and still unfinished, including queued, pending, and executing tasks.",
+                title="Running Tasks",
+                description="Number of concurrently running tasks",
                 targets=[
                     target(
                         expr=expr_sum_aggr_over_time(
@@ -3526,115 +3526,6 @@ def UnifiedReadPool() -> RowPanel:
                     ),
                 ],
             ),
-        ]
-    )
-
-    layout.row(
-        [
-            graph_panel(
-                title="Sampled Read Pool Worker Occupancy",
-                description="Workers inside a YATP dispatch and tracked in-flight tasks at the same sampling boundary. A worker stays occupied during synchronous waits.",
-                targets=[
-                    target(
-                        expr=expr_simple(metric),
-                        legend_format=f"{{{{instance}}}} {legend}",
-                    )
-                    for metric, legend in [
-                        ("tikv_read_pool_dispatching_workers", "dispatching workers"),
-                        ("tikv_read_pool_sample_in_flight_tasks", "tracked tasks"),
-                    ]
-                ],
-            ),
-            graph_panel(
-                title="Read Pool Peak Dispatch Wait",
-                description="Largest measured enqueue-to-dispatch wait in the last 60 seconds, split by first and resumed dispatch.",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                targets=[
-                    target(
-                        expr=expr_simple("tikv_read_pool_dispatch_wait_peak_seconds"),
-                        legend_format="{{instance}} {{phase}}",
-                    )
-                ],
-            ),
-        ]
-    )
-
-    cpu_histogram = "tikv_worker_cpu_usage_ratio"
-    cpu_window = "$__rate_interval"
-    cpu_group = ["instance", "pool"]
-    cpu_samples = expr_sum_increase(
-        cpu_histogram + "_count", range_selector=cpu_window, by_labels=cpu_group
-    )
-    cpu_samples_at_most_90 = expr_sum_increase(
-        cpu_histogram + "_bucket",
-        label_selectors=['le="0.9"'],
-        range_selector=cpu_window,
-        by_labels=cpu_group,
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="CPU Peak in the Last 60 Seconds",
-                description="Maximum sampled CPU cores over valid intervals, retained independently of the scrape interval.",
-                yaxes=yaxes(left_format=UNITS.SHORT),
-                targets=[
-                    target(
-                        expr=expr_simple("tikv_cpu_peak_cores"),
-                        legend_format="{{instance}} {{pool}}",
-                    )
-                ],
-            ),
-            graph_panel(
-                title="CPU Peak Sample Time",
-                description="End time of the sample that produced the 60-second peak.",
-                yaxes=yaxes(left_format="dateTimeAsIso"),
-                targets=[
-                    target(
-                        expr=expr_operator(
-                            expr_simple("tikv_cpu_peak_timestamp_seconds"), "*", "1000"
-                        ),
-                        legend_format="{{instance}} {{pool}}",
-                    )
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
-                title="Worker CPU Samples Above 90%",
-                description="Share of valid one-second worker observations above 90% over $__rate_interval, including idle workers in the denominator.",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
-                    target(
-                        expr=expr_operator(
-                            expr_operator(cpu_samples, "-", cpu_samples_at_most_90),
-                            "/",
-                            cpu_samples,
-                        ),
-                        legend_format="{{instance}} {{pool}}",
-                    )
-                ],
-            ),
-            graph_panel(
-                title="Worker CPU Sample Count",
-                description="Valid one-second worker observations over $__rate_interval.",
-                targets=[
-                    target(expr=cpu_samples, legend_format="{{instance}} {{pool}}")
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            heatmap_panel(
-                title=f"Worker CPU Distribution · {pool}",
-                description="One observation per worker per second. Counts over $__rate_interval for the selected instances.",
-                metric=cpu_histogram + "_bucket",
-                label_selectors=[f'pool="{pool}"'],
-                y_axis=yaxis(format=UNITS.PERCENT_UNIT),
-            )
-            for pool in ["unified-read-pool", "scheduler", "grpc-server"]
         ]
     )
 
@@ -3857,6 +3748,120 @@ def UnifiedReadPool() -> RowPanel:
                 metric="tikv_storage_extra_cf_scan_iterations",
                 hide_p9999=True,
             ),
+        ]
+    )
+
+    return layout.row_panel
+
+
+def CpuBurstAndReadPoolDispatch() -> RowPanel:
+    layout = Layout(title="CPU Burst and Read Pool Dispatch")
+    layout.row(
+        [
+            graph_panel(
+                title="Sampled Read Pool Worker Occupancy",
+                description="Workers inside a YATP dispatch and tracked in-flight tasks at the same sampling boundary. A worker stays occupied during synchronous waits.",
+                targets=[
+                    target(
+                        expr=expr_simple(metric),
+                        legend_format=f"{{{{instance}}}} {legend}",
+                    )
+                    for metric, legend in [
+                        ("tikv_read_pool_dispatching_workers", "dispatching workers"),
+                        ("tikv_read_pool_sample_in_flight_tasks", "tracked tasks"),
+                    ]
+                ],
+            ),
+            graph_panel(
+                title="Read Pool Peak Dispatch Wait",
+                description="Largest measured enqueue-to-dispatch wait in the last 60 seconds, split by first and resumed dispatch.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_read_pool_dispatch_wait_peak_seconds"),
+                        legend_format="{{instance}} {{phase}}",
+                    )
+                ],
+            ),
+        ]
+    )
+
+    cpu_histogram = "tikv_worker_cpu_usage_ratio"
+    cpu_window = "$__rate_interval"
+    cpu_group = ["instance", "pool"]
+    cpu_samples = expr_sum_increase(
+        cpu_histogram + "_count", range_selector=cpu_window, by_labels=cpu_group
+    )
+    cpu_samples_at_most_90 = expr_sum_increase(
+        cpu_histogram + "_bucket",
+        label_selectors=['le="0.9"'],
+        range_selector=cpu_window,
+        by_labels=cpu_group,
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Peak in the Last 60 Seconds",
+                description="Maximum sampled CPU cores over valid intervals, retained independently of the scrape interval.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_cpu_peak_cores"),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="CPU Peak Sample Time",
+                description="End time of the sample that produced the 60-second peak.",
+                yaxes=yaxes(left_format="dateTimeAsIso"),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_simple("tikv_cpu_peak_timestamp_seconds"), "*", "1000"
+                        ),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Worker CPU Samples Above 90%",
+                description="Share of valid one-second worker observations above 90% over $__rate_interval, including idle workers in the denominator.",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_operator(cpu_samples, "-", cpu_samples_at_most_90),
+                            "/",
+                            cpu_samples,
+                        ),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="Worker CPU Sample Count",
+                description="Valid one-second worker observations over $__rate_interval.",
+                targets=[
+                    target(expr=cpu_samples, legend_format="{{instance}} {{pool}}")
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            heatmap_panel(
+                title=f"Worker CPU Distribution · {pool}",
+                description="One observation per worker per second. Bucket bounds show CPU usage ratios. Cell values show estimated sample counts over $__rate_interval for the selected instances.",
+                metric=cpu_histogram + "_bucket",
+                label_selectors=[f'pool="{pool}"'],
+                y_axis=yaxis(format=UNITS.PERCENT_UNIT),
+            )
+            for pool in ["unified-read-pool", "scheduler", "grpc-server"]
         ]
     )
 
@@ -11217,6 +11222,7 @@ dashboard = Dashboard(
         StatusServer(),
         Encryption(),
         TTL(),
+        CpuBurstAndReadPoolDispatch(),
     ],
     # Set 14 or larger to support shared crosshair or shared tooltip.
     # See https://github.com/grafana/grafana/blob/v10.2.2/public/app/features/dashboard/state/DashboardMigrator.ts#L443-L445
