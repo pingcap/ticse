@@ -1340,9 +1340,11 @@ Why:
   reject them instead of returning dequantized SQL values. Enable only after
   upgrading readers and compactors; rebuild as F32 before downgrading.
 - Quantized searches select up to `4 * top_k` candidates, then read the exact
-  original columnar MVCC vectors and rerank. Retain the original version lookup,
-  even when a newer version precedes it. I8 is limited to cosine; L2 retains F32
-  because I8 conversion normalizes vector magnitudes.
+  original MVCC vectors from all columnar levels and rerank in f64. Compaction
+  can raise file watermarks or GC superseded versions; skip missing candidates.
+  F16/BF16 builds preflight the inputs and use F32/V2 for the whole update if a
+  finite vector exceeds the encoding's range. I8 is limited to cosine; L2 retains
+  F32 because I8 conversion normalizes vector magnitudes.
 
 ### 19.2 Update Triggers
 

@@ -1191,7 +1191,24 @@ fn read_distance_from_vector_index(quantization: VectorQuantization) {
             handle_buf.get_int_handle_value(topn[i].index),
             *index as i64
         );
-        assert_eq!(topn[i].distance, *distance);
+        let expected = if quantization == VectorQuantization::F32 {
+            *distance
+        } else {
+            // Quantized indexes rerank from the original F32 values, retaining
+            // f64 L2 precision instead of the native index's f32 square root.
+            let original = [*index as f64, (*index + 1) as f64, (*index + 2) as f64];
+            let exact = original
+                .iter()
+                .zip(&target)
+                .map(|(&value, &query)| (value - f64::from(query)).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let actual =
+                decode_f64_vec_from_bytes(dis_col_buf.get_not_null_value(topn[i].index))[0];
+            assert_eq!(actual, exact);
+            keep_decimal_points(vec![exact])[0]
+        };
+        assert_eq!(topn[i].distance, expected);
     }
 
     // The background compaction process updates the snap_version of the columnar

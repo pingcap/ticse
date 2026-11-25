@@ -91,6 +91,10 @@ quantized indexes as F32 before rolling back to an older binary.
 
 1. Load schema file to get vector index definition
 2. Create `ColumnarMergeReader` from relevant columnar files
+   - F16/BF16 builds preflight finite scalar ranges before publishing files.
+     If any vector exceeds the requested encoding, the whole update, including
+     rotated files, uses F32/V2 and emits a warning. This adds one sequential
+     vector-column pass for these encodings and avoids partial output/retries.
 3. Read columnar data in blocks (1024 rows at a time)
 4. Use `VectorIndexBuilder.add_block()` to process vector data
 5. Build usearch index with vectors, handles, versions, and null markers
@@ -176,10 +180,12 @@ in remote compaction requests.
 
 - F32 stores 4 bytes per component and preserves existing behavior.
 - F16 stores 2 bytes per component, with reduced precision and a finite range
-  of +/-65504. Out-of-range and non-finite input is rejected during construction.
-  Queries outside that range use the full-precision table scan.
+  of +/-65504. Finite out-of-range data selects F32/V2 during compaction;
+  non-finite input is rejected. Queries outside that range use the
+  full-precision table scan.
 - BF16 stores 2 bytes per component, retaining F32's exponent range with less
-  precision. Non-finite input is rejected.
+  precision. Its finite limit is +/-3.3895313e38; finite out-of-range data also
+  selects F32/V2. Non-finite input is rejected.
 - I8 stores 1 byte per component. USearch normalizes and scales components into
   [-127, 127], so it applies only to cosine indexes. With I8 configured, L2
   indexes continue using F32 to preserve vector magnitudes. Zero vectors,
@@ -189,7 +195,10 @@ in remote compaction requests.
 
 Quantized queries retrieve up to `4 * top_k` candidates after MVCC filtering,
 read their original F32 vectors from columnar data by exact handle and version,
-then rerank and return the original vectors or recomputed distances. This adds
+including L0/L1 files with newer compaction watermarks. Candidates whose exact
+versions have been GC'd are discarded; unindexed readers supply live updates.
+Reranking keeps f64 distances and copies original vectors only for final SQL
+vector results. This adds
 columnar IO and does not recover neighbors missed by HNSW. Graph, handle and
 version overhead means whole-file reductions are smaller than the 2x/4x vector
 payload ratios. Mixed F32 and quantized files are read using each file's metadata.
