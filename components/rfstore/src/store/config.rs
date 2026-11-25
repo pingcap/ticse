@@ -1488,20 +1488,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
-=======
-    fn test_watch_gc_states_is_disabled_by_default_and_accepts_startup_config() {
-        assert!(!Config::default().enable_watch_gc_states);
-        let configured: Config = toml::from_str("enable-watch-gc-states = true").unwrap();
-        assert!(configured.enable_watch_gc_states);
-        assert!(
-            !Config::default()
-                .diff(&configured)
-                .contains_key("enable_watch_gc_states")
-        );
-    }
-
-    #[test]
     fn test_gc_safe_point_metrics_count_threshold_is_startup_only() {
         let default_cfg = Config::default();
         let omitted: Config = toml::from_str("").unwrap();
@@ -1525,7 +1511,6 @@ mod tests {
     }
 
     #[test]
->>>>>>> be8f689c3d (fix(rfstore): adapt GC safepoint metrics to keyspace count (#6985))
     fn test_cold_region_policy_semantics() {
         assert!(!ColdRegionPolicy::Disabled.is_enabled());
         assert!(!ColdRegionPolicy::Disabled.allows_cold(false));

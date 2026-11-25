@@ -15,14 +15,9 @@ mod write;
 use std::io;
 
 use error_code::{self, ErrorCode, ErrorCodeExt};
-<<<<<<< HEAD
-pub use gc_states::{ClusterGcStates, DEFAULT_KEYSPACE_ID, GcBarrier, GcState, NULL_KEYSPACE_ID};
-=======
 pub use gc_states::{
-    ClusterGcStates, DEFAULT_KEYSPACE_ID, GcBarrier, GcState, GcStateChange, NULL_KEYSPACE_ID,
-    SYSTEM_KEYSPACE_ID,
+    ClusterGcStates, DEFAULT_KEYSPACE_ID, GcBarrier, GcState, NULL_KEYSPACE_ID, SYSTEM_KEYSPACE_ID,
 };
->>>>>>> be8f689c3d (fix(rfstore): adapt GC safepoint metrics to keyspace count (#6985))
 use kvproto::kvrpcpb;
 pub use lock::{
     Lock, LockInfoExt, LockOrSharedLocks, LockType, PessimisticLock, SharedLocks,
