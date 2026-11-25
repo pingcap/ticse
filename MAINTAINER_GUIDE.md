@@ -431,9 +431,11 @@ Why this design exists:
 - `storage.scheduler-keyspace-fairness` is startup-only, disabled by default,
   and requires the separated YATP scheduler. It reuses the read pool's generic
   fair queue and poll recorder with an independent ledger and no read CPU gate.
-- Preserve keyspace/priority/task metadata at every spawn. Charge every poll
-  independently of request diagnostics and RPC lifetime. High-priority
-  internal work must remain accepted; its priority applies within a keyspace.
+- Preserve keyspace and task metadata at every spawn. Charge every poll
+  independently of request diagnostics and RPC lifetime. Within each group,
+  ready task slices use FIFO without priority sorting or execution-time demotion,
+  since yielded commands retain scheduler latches. Internal work must remain
+  accepted, and command priority still controls flow-control exemptions.
 - Batch-command and MVCC-scan checkpoints require asynchronous execution of
   both read and write commands, including local snapshots. They run between
   completed keys or iterator operations, outside short-lived lock guards.
@@ -485,8 +487,8 @@ Keyspace fairness and admission:
 - The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
   `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
   `YatpKeyspaceFairQueue` routes tasks by keyspace, and
-  `MultiLevelInnerQueue` preserves Yatp-style multilevel priority inside one
-  selected keyspace.
+  `KeyspaceInnerQueue` uses multilevel ordering within each selected
+  read-pool group.
 - `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
   Virtual time is measured in microseconds and is charged by the read-pool
   execution path, not by queue pop itself.
