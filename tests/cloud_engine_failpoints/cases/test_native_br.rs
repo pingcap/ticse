@@ -1160,6 +1160,9 @@ fn test_native_br_service_x(
 #[test]
 fn test_worker_schedules_raft_log_backup_from_pd_config() {
     use cloud_worker::native_br::v1x::RestoredRaftLogBackupView;
+    use rfstore::store::raft_log_backup::policy::{
+        RAFT_LOG_BACKUP_INITIAL_SNAPSHOT_INTERVAL, RAFT_LOG_BACKUP_INTERVAL,
+    };
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
@@ -1266,30 +1269,90 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     expected.retain(|key, _| ApiV2::get_u32_keyspace_id_by_key(key) == Some(1));
     expected.rewrite_keyspace_prefix(5);
 
-    // Policy removal stops scheduling while another keyspace starts backing up.
+    // Remove the first keyspace's policy and establish a snapshot for the second
+    // before its first scheduled backup.
     runtime
         .block_on(backup_client.set_backup_interval(1, None))
         .unwrap();
     runtime
-        .block_on(backup_client.set_backup_interval(2, Some(Duration::from_secs(2))))
+        .block_on(backup_client.set_backup_interval(2, Some(Duration::from_secs(300))))
+        .unwrap();
+    cluster.wait_backup_policy(2, true);
+    let baseline = runtime
+        .block_on(backup_client.backup(2, client.get_ts().into_inner(), false))
+        .unwrap();
+    let baseline = baseline.strip_prefix(&manifest_prefix).unwrap();
+    let key_for_second_keyspace = i_to_keyspace_key(2);
+    let region_id = client.get_region_by_key(&key_for_second_keyspace(0)).id;
+    let snapshot_index = |backup_name: &str| {
+        native_br::raft_log_backup::load_backup_meta(dfs.as_ref(), backup_name)
+            .unwrap()
+            .regions
+            .iter()
+            .find(|region| region.region_id == region_id)
+            .unwrap()
+            .get_state()
+            .get_initial_snapshot()
+            .index
+    };
+    let baseline_index = snapshot_index(baseline);
+
+    // Flush new data so a scheduled refresh can advance the snapshot index.
+    client.put_kv(10..11, key_for_second_keyspace, |_| vec![2; 64]);
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    let removed_backups = backups(1);
+    runtime
+        .block_on(pd_client.patch_keyspace_config(
+            2,
+            std::collections::HashMap::from([
+                (RAFT_LOG_BACKUP_INTERVAL.to_owned(), Some("2s".to_owned())),
+                (
+                    RAFT_LOG_BACKUP_INITIAL_SNAPSHOT_INTERVAL.to_owned(),
+                    Some("2".to_owned()),
+                ),
+            ]),
+            None,
+        ))
         .unwrap();
     wait.must_wait(
-        || !backups(2).is_empty(),
-        || "updated PD policy did not schedule backup".into(),
+        || backups(2).len() >= 3,
+        || "updated PD policy did not schedule two backups".into(),
     );
-    let removed_backups = backups(1);
-    let backup_count = backups(2).len();
-    wait.must_wait(
-        || backups(2).len() > backup_count,
-        || "periodic backup did not repeat".into(),
-    );
+    let mut backup_names = backups(2);
+    backup_names.sort_unstable();
+    assert_eq!(snapshot_index(&backup_names[1]), baseline_index);
+    assert!(snapshot_index(&backup_names[2]) > baseline_index);
     assert_eq!(backups(1), removed_backups);
 
-    // Zero disables export through the same policy cache used by scheduling.
+    // Disabling backup releases the worker's GC barrier. A higher service safe
+    // point exposes whether the worker's lower safe point is still registered.
+    let probe_service = "test_gc_barrier_cleanup";
+    let minimum_safe_point = || {
+        runtime
+            .block_on(pd_client.update_keyspace_service_safe_point(
+                2,
+                probe_service.to_owned(),
+                1.into(),
+                Duration::from_secs(60),
+            ))
+            .unwrap()
+    };
+    wait.must_wait(
+        || minimum_safe_point() == 0,
+        || "worker did not register its GC barrier".into(),
+    );
     runtime
         .block_on(backup_client.set_backup_interval(2, Some(Duration::ZERO)))
         .unwrap();
     cluster.wait_backup_policy(2, false);
+    wait.must_wait(
+        || minimum_safe_point() == 1,
+        || "worker did not remove its GC barrier".into(),
+    );
+    runtime
+        .block_on(pd_client.remove_keyspace_service_safe_point(2, probe_service.to_owned()))
+        .unwrap();
 
     // Restore the earlier backup through the same worker and verify exact data.
     client.put_kv(0..10, i_to_keyspace_key(1), |_| vec![9; 64]);

@@ -14,7 +14,7 @@
 
 //! Raft-log backup eligibility and intervals derived from keyspace config.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, num::NonZeroU64, sync::Arc, time::Duration};
 
 use pd_client::keyspace_config::KeyspaceConfigProvider;
 use tikv_util::config::ReadableDuration;
@@ -23,6 +23,11 @@ use tokio::sync::watch;
 /// A positive duration enables export and schedules automatic backup.
 /// Missing, invalid, or zero disables both.
 pub const RAFT_LOG_BACKUP_INTERVAL: &str = "raft_log_backup_interval";
+
+/// A positive count sets how many scheduled backups elapse between initial
+/// snapshot refresh requests. Missing, invalid, or zero disables the requests.
+pub const RAFT_LOG_BACKUP_INITIAL_SNAPSHOT_INTERVAL: &str =
+    "raft_log_backup_initial_snapshot_interval";
 
 /// A view of Raft-log backup configuration after the provider's initial sync.
 #[derive(Clone)]
@@ -58,6 +63,17 @@ impl BackupPolicy {
             .get(keyspace_id, RAFT_LOG_BACKUP_INTERVAL)
             .as_deref()
             .and_then(parse_backup_interval)
+    }
+
+    /// Returns the synced initial snapshot refresh interval in backup counts.
+    pub fn initial_snapshot_interval(&self, keyspace_id: u32) -> Option<NonZeroU64> {
+        if !self.config.is_synced() {
+            return None;
+        }
+        self.config
+            .get(keyspace_id, RAFT_LOG_BACKUP_INITIAL_SNAPSHOT_INTERVAL)?
+            .parse()
+            .ok()
     }
 
     /// Returns the keyspaces currently enabled for Raft-log backup.

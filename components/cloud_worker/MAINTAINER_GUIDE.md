@@ -1066,15 +1066,23 @@ startup-only `native-br.raft-log-backup-enabled` setting starts the designated
 worker's scheduler and keyspace config provider. Scheduling waits for the first
 PD sync and uses a positive `raft_log_backup_interval`. TiKV export requires
 `pd.watch-keyspace-config` on each store.
-Each enabled keyspace has one task that drives separate backup and GC renewal
-futures. The task reads its backup interval directly from the policy. GC
-renewal proceeds while a backup is in flight.
-Before capture, the backup future reconciles its shared retention timestamp
-with PD's effective GC safe point, warning on divergence. Successful manifest
-publication advances the timestamp to the backup timestamp.
-Each task uses a unique checkpoint ID so a re-enabled keyspace can start while
-the previous task removes its safepoint. The TTL covers process shutdown or
-outages that interrupt cleanup.
+Each keyspace runner reads the initial GC safe point, then drives backups and
+GC renewal concurrently so renewal can proceed during a backup. Interval changes
+use elapsed time since the last successful backup, or since the runner started
+before its first success. The manager cancels the runner for a disabled keyspace.
+Set `raft_log_backup_initial_snapshot_interval` to a positive count such as
+`"10"` to request a refresh on every tenth successful scheduled backup. A
+missing, zero, or invalid value disables periodic refresh requests. The task
+keeps its count across config changes and starts at zero when recreated. The
+refresh uses durable Region data and can reuse a snapshot at the same index.
+Before capture, an effective GC safe point that has overtaken the retention
+timestamp raises the renewal target and logs an error. Successful manifest
+publication advances the renewal target to the backup timestamp.
+Each runner uses a unique checkpoint ID so cleanup for a disabled keyspace
+can overlap a new runner. Runner teardown removes the safe point when its
+policy is disabled. With backup enabled, the TTL preserves GC protection
+across worker handoff. The TTL also covers interrupted cleanup and renewals
+that PD applies after removal.
 
 ### API surface (conceptual)
 

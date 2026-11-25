@@ -594,8 +594,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   The snapshot's segment meta ID is a lower bound for replay: subsequent
   exports allocate their meta IDs after capturing the snapshot reference.
   Snapshot restore and Peer destruction proceed independently of export.
-  GC reaching the exported index preserves the next replay entry, so ordinary
-  flushes retain the initial snapshot while Region identity stays stable.
+  An initial snapshot covers all preceding Raft history. The effective replay
+  boundary includes the snapshot index even when the logical export boundary
+  stays the same. GC beyond effective coverage triggers a fresh initial snapshot.
   Snapshot telemetry counts actual export constructions with one exclusive cause;
   required initial snapshots take precedence over requested refresh. Version
   changes invalidate the previous initial snapshot; metadata recovery and

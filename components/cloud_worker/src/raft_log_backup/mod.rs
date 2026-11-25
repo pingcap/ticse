@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    mem,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -13,11 +14,14 @@ use std::{
 };
 
 use native_br::{error::Result, gc::SERVICE_SAFE_POINT_TTL, raft_log_backup::RaftLogBackupClient};
-use pd_client::{PdClient, PdFuture, keyspace_config::KeyspaceConfigProvider};
+use pd_client::{PdClient, keyspace_config::KeyspaceConfigProvider};
 use rfstore::store::raft_log_backup::policy::BackupPolicy;
-use tikv_util::{backoff::ExponentialBackoff, warn};
-use tokio::{runtime::Handle, task::JoinHandle, time::sleep};
-use tokio_util::sync::CancellationToken;
+use tikv_util::{DeferContext, backoff::ExponentialBackoff, error, warn};
+use tokio::{
+    runtime::Handle,
+    task::JoinHandle,
+    time::{Instant, sleep},
+};
 
 const GC_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
@@ -34,17 +38,12 @@ impl RaftLogBackupController {
         client: RaftLogBackupClient,
     ) -> Self {
         let config = Arc::new(KeyspaceConfigProvider::default());
-        let manage_tasks = manage_keyspace_tasks(
-            BackupPolicy::new(config.clone()),
-            Arc::new(KeyspaceTaskRunner {
-                pd_client: pd_client.clone(),
-                client,
-            }),
-        );
-        let watch_config = config.run(pd_client);
+        let watch_config = config.clone().run(pd_client.clone());
+        let manage_tasks =
+            manage_keyspace_tasks(BackupPolicy::new(config), pd_client, Arc::new(client));
         let task = runtime.spawn(async move {
             tokio::select! {
-                _ = watch_config => {}
+                _ = watch_config => warn!("raft-log backup keyspace config provider exited unexpectedly"),
                 _ = manage_tasks => {}
             }
         });
@@ -58,163 +57,190 @@ impl Drop for RaftLogBackupController {
     }
 }
 
-async fn manage_keyspace_tasks(policy: BackupPolicy, task_runner: Arc<KeyspaceTaskRunner>) {
+async fn manage_keyspace_tasks(
+    policy: BackupPolicy,
+    pd_client: Arc<dyn PdClient>,
+    client: Arc<RaftLogBackupClient>,
+) {
     let mut config_changes = policy.subscribe();
-    let mut stop_guards = HashMap::new();
+    let mut tasks = HashMap::new();
     loop {
         let enabled_keyspaces = policy.enabled_keyspaces();
-        stop_guards.retain(|keyspace_id, _| enabled_keyspaces.contains(keyspace_id));
+        tasks.retain(|keyspace_id, _| enabled_keyspaces.contains(keyspace_id));
         for keyspace_id in enabled_keyspaces {
-            stop_guards.entry(keyspace_id).or_insert_with(|| {
-                spawn_managed_keyspace_task(keyspace_id, policy.clone(), task_runner.clone())
-                    .drop_guard()
+            tasks.entry(keyspace_id).or_insert_with(|| {
+                let runner = KeyspaceBackupRunner::new(
+                    keyspace_id,
+                    policy.clone(),
+                    pd_client.clone(),
+                    client.clone(),
+                );
+                let task = tokio::spawn(runner.run());
+                DeferContext::new(move || task.abort())
             });
         }
-        if config_changes.changed().await.is_err() {
+        if let Err(err) = config_changes.changed().await {
+            warn!("raft-log backup manager lost its keyspace config watch"; "err" => ?err);
             return;
         }
     }
 }
 
-fn spawn_managed_keyspace_task(
+struct KeyspaceBackupRunner {
     keyspace_id: u32,
     policy: BackupPolicy,
-    task_runner: Arc<KeyspaceTaskRunner>,
-) -> CancellationToken {
-    let stop = CancellationToken::new();
-    let task_stop = stop.clone();
-    drop(tokio::spawn(async move {
-        let mut gc_barrier = GcBarrier {
-            keyspace_id,
-            checkpoint_id: format!("raft_log_backup_{:032x}", rand::random::<u128>()),
-            pending_renewal: None,
-        };
-        tokio::select! {
-            biased;
-            _ = task_stop.cancelled() => {}
-            _ = task_runner.run_keyspace(keyspace_id, &policy, &mut gc_barrier) => {}
-        }
-        gc_barrier.release(task_runner.pd_client.as_ref()).await;
-    }));
-    stop
-}
-
-struct KeyspaceTaskRunner {
     pd_client: Arc<dyn PdClient>,
-    client: RaftLogBackupClient,
+    client: Arc<RaftLogBackupClient>,
+    checkpoint_id: String,
 }
 
-impl KeyspaceTaskRunner {
-    async fn run_keyspace(
-        &self,
+struct BackupSchedule {
+    last_backup_at: Instant,
+    retry_at: Instant,
+    backoff: ExponentialBackoff,
+    backups_since_snapshot_request: u64,
+}
+
+impl KeyspaceBackupRunner {
+    fn new(
         keyspace_id: u32,
-        policy: &BackupPolicy,
-        gc_barrier: &mut GcBarrier,
-    ) {
-        let last_safe_backup_ts =
-            AtomicU64::new(self.load_initial_gc_safe_point(keyspace_id).await);
-        tokio::join!(
-            self.run_backups(keyspace_id, &last_safe_backup_ts, policy),
-            gc_barrier.renew(self.pd_client.as_ref(), &last_safe_backup_ts),
-        );
+        policy: BackupPolicy,
+        pd_client: Arc<dyn PdClient>,
+        client: Arc<RaftLogBackupClient>,
+    ) -> Self {
+        Self {
+            keyspace_id,
+            policy,
+            pd_client,
+            client,
+            checkpoint_id: format!("raft_log_backup_{:032x}", rand::random::<u128>()),
+        }
     }
 
-    async fn load_initial_gc_safe_point(&self, keyspace_id: u32) -> u64 {
+    async fn run(self) {
+        let last_safe_backup_ts = AtomicU64::new(self.load_initial_gc_safe_point().await);
+        let backups = async {
+            let mut config_changes = self.policy.subscribe();
+            let started_at = Instant::now();
+            let mut schedule = BackupSchedule {
+                last_backup_at: started_at,
+                retry_at: started_at,
+                backoff: retry_backoff(),
+                backups_since_snapshot_request: 0,
+            };
+            loop {
+                let delay = self
+                    .reconcile_backup(&mut schedule, &last_safe_backup_ts)
+                    .await;
+                tokio::select! {
+                    changed = config_changes.changed() => {
+                        if let Err(err) = changed {
+                            warn!("raft-log backup runner lost its keyspace config watch";
+                                "keyspace_id" => self.keyspace_id, "checkpoint_id" => &self.checkpoint_id,
+                                "err" => ?err);
+                            break;
+                        }
+                    }
+                    _ = sleep(delay.unwrap_or_default()), if delay.is_some() => {}
+                }
+            }
+        };
+        tokio::join!(backups, self.renew_gc_safe_point(&last_safe_backup_ts));
+    }
+
+    async fn reconcile_backup(
+        &self,
+        schedule: &mut BackupSchedule,
+        last_safe_backup_ts: &AtomicU64,
+    ) -> Option<Duration> {
+        let keyspace_id = self.keyspace_id;
+        let interval = self.policy.backup_interval(keyspace_id)?;
+        let now = Instant::now();
+        let delay = interval
+            .saturating_sub(now.duration_since(schedule.last_backup_at))
+            .max(schedule.retry_at.saturating_duration_since(now));
+        if !delay.is_zero() {
+            return Some(delay);
+        }
+
+        // The count can grow indefinitely while periodic refresh is disabled.
+        let backup_count = schedule.backups_since_snapshot_request.saturating_add(1);
+        let force_generate_initial_snapshot = self
+            .policy
+            .initial_snapshot_interval(keyspace_id)
+            .is_some_and(|interval| backup_count >= interval.get());
+        if let Err(err) = self
+            .backup(last_safe_backup_ts, force_generate_initial_snapshot)
+            .await
+        {
+            warn!("raft-log backup failed"; "keyspace_id" => keyspace_id, "err" => ?err);
+            let delay = schedule.backoff.next_delay().unwrap();
+            schedule.retry_at = Instant::now() + delay;
+            return Some(delay);
+        }
+
+        schedule.last_backup_at = Instant::now();
+        schedule.retry_at = schedule.last_backup_at;
+        schedule.backoff = retry_backoff();
+        schedule.backups_since_snapshot_request = if force_generate_initial_snapshot {
+            0
+        } else {
+            backup_count
+        };
+        Some(interval)
+    }
+
+    async fn backup(
+        &self,
+        last_safe_backup_ts: &AtomicU64,
+        force_generate_initial_snapshot: bool,
+    ) -> Result<()> {
+        let keyspace_id = self.keyspace_id;
+        let pd_gc_safe_point = self.client.keyspace_gc_safe_point(keyspace_id).await?;
+        // PD can advance past the renewal target if the service safe point expires.
+        let previous_safe_backup_ts =
+            last_safe_backup_ts.fetch_max(pd_gc_safe_point, Ordering::Relaxed);
+        if pd_gc_safe_point > previous_safe_backup_ts {
+            error!("raft-log backup GC safe point advanced beyond the retention timestamp";
+                "keyspace_id" => keyspace_id,
+                "last_safe_backup_ts" => previous_safe_backup_ts,
+                "pd_gc_safe_point" => pd_gc_safe_point);
+        }
+        let backup_ts = self.pd_client.get_tso().await?.into_inner();
+        self.client
+            .backup(keyspace_id, backup_ts, force_generate_initial_snapshot)
+            .await?;
+        last_safe_backup_ts.store(backup_ts, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn load_initial_gc_safe_point(&self) -> u64 {
         let mut backoff = retry_backoff();
         loop {
-            match self.client.keyspace_gc_safe_point(keyspace_id).await {
+            match self.client.keyspace_gc_safe_point(self.keyspace_id).await {
                 Ok(safe_point) => return safe_point,
                 Err(err) => {
                     warn!("failed to read initial raft-log backup GC safe point";
-                        "keyspace_id" => keyspace_id, "err" => ?err);
+                        "keyspace_id" => self.keyspace_id, "err" => ?err);
                     sleep(backoff.next_delay().unwrap()).await;
                 }
             }
         }
     }
 
-    async fn run_backups(
-        &self,
-        keyspace_id: u32,
-        last_safe_backup_ts: &AtomicU64,
-        policy: &BackupPolicy,
-    ) {
-        let mut config_changes = policy.subscribe();
-        loop {
-            let Some(interval) = policy.backup_interval(keyspace_id) else {
-                // A rapid re-enable can supersede removal before the
-                // lifecycle manager observes it.
-                if config_changes.changed().await.is_err() {
-                    return;
-                }
-                continue;
-            };
-            let mut delay = interval;
-            let mut backoff = retry_backoff();
-            loop {
-                tokio::select! {
-                    biased;
-                    changed = config_changes.wait_for(|_| policy.backup_interval(keyspace_id) != Some(interval)) => {
-                        if changed.is_err() {
-                            return;
-                        }
-                        break;
-                    }
-                    _ = sleep(delay) => {}
-                }
-                delay = match self.backup_keyspace(keyspace_id, last_safe_backup_ts).await {
-                    Ok(()) => {
-                        backoff = retry_backoff();
-                        interval
-                    }
-                    Err(err) => {
-                        warn!("raft-log backup failed"; "keyspace_id" => keyspace_id, "err" => ?err);
-                        backoff.next_delay().unwrap()
-                    }
-                };
-            }
-        }
-    }
-
-    async fn backup_keyspace(
-        &self,
-        keyspace_id: u32,
-        last_safe_backup_ts: &AtomicU64,
-    ) -> Result<()> {
-        let pd_gc_safe_point = self.client.keyspace_gc_safe_point(keyspace_id).await?;
-        let previous_safe_backup_ts = last_safe_backup_ts.swap(pd_gc_safe_point, Ordering::Relaxed);
-        if pd_gc_safe_point != previous_safe_backup_ts {
-            warn!("raft-log backup GC safe point differs from the last safe backup timestamp";
-                "keyspace_id" => keyspace_id,
-                "last_safe_backup_ts" => previous_safe_backup_ts,
-                "pd_gc_safe_point" => pd_gc_safe_point);
-        }
-        let backup_ts = self.pd_client.get_tso().await?.into_inner();
-        self.client.backup(keyspace_id, backup_ts, false).await?;
-        last_safe_backup_ts.store(backup_ts, Ordering::Relaxed);
-        Ok(())
-    }
-}
-
-struct GcBarrier {
-    keyspace_id: u32,
-    checkpoint_id: String,
-    pending_renewal: Option<PdFuture<u64>>,
-}
-
-impl GcBarrier {
-    async fn renew(&mut self, pd_client: &dyn PdClient, last_safe_backup_ts: &AtomicU64) {
+    async fn renew_gc_safe_point(&self, last_safe_backup_ts: &AtomicU64) {
         let mut backoff = retry_backoff();
         loop {
             let safe_point = last_safe_backup_ts.load(Ordering::Relaxed);
-            let renewal = pd_client.update_keyspace_service_safe_point(
-                self.keyspace_id,
-                self.checkpoint_id.clone(),
-                safe_point.into(),
-                SERVICE_SAFE_POINT_TTL,
-            );
-            let result = self.pending_renewal.insert(renewal).await;
-            self.pending_renewal = None;
+            let result = self
+                .pd_client
+                .update_keyspace_service_safe_point(
+                    self.keyspace_id,
+                    self.checkpoint_id.clone(),
+                    safe_point.into(),
+                    SERVICE_SAFE_POINT_TTL,
+                )
+                .await;
             let delay = match result {
                 Ok(_) => {
                     backoff = retry_backoff();
@@ -230,26 +256,127 @@ impl GcBarrier {
             sleep(delay).await;
         }
     }
+}
 
-    async fn release(self, pd_client: &dyn PdClient) {
-        // Cancellation can drop the runner during an RPC. Finish that renewal
-        // before removing the barrier so it cannot recreate the barrier later.
-        if let Some(renewal) = self.pending_renewal {
-            let _ = renewal.await;
+impl Drop for KeyspaceBackupRunner {
+    fn drop(&mut self) {
+        if self.policy.backup_interval(self.keyspace_id).is_some() {
+            // Preserve GC protection across a worker handoff until the TTL expires.
+            return;
         }
-        let mut backoff = retry_backoff();
-        while let Err(err) = pd_client
-            .remove_keyspace_service_safe_point(self.keyspace_id, self.checkpoint_id.clone())
-            .await
-        {
-            warn!("failed to remove raft-log backup GC safe point";
-                "keyspace_id" => self.keyspace_id, "checkpoint_id" => &self.checkpoint_id,
-                "err" => ?err);
-            sleep(backoff.next_delay().unwrap()).await;
-        }
+        let runtime = match Handle::try_current() {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                // Runtime shutdown can drop tasks without an active runtime context.
+                warn!("raft-log backup GC safe point cleanup skipped without an active runtime";
+                    "keyspace_id" => self.keyspace_id, "checkpoint_id" => &self.checkpoint_id,
+                    "err" => ?err);
+                return;
+            }
+        };
+        let keyspace_id = self.keyspace_id;
+        let checkpoint_id = mem::take(&mut self.checkpoint_id);
+        let pd_client = self.pd_client.clone();
+        drop(runtime.spawn(async move {
+            let mut backoff = retry_backoff();
+            while let Err(err) = pd_client
+                .remove_keyspace_service_safe_point(keyspace_id, checkpoint_id.clone())
+                .await
+            {
+                warn!("failed to remove raft-log backup GC safe point";
+                    "keyspace_id" => keyspace_id, "checkpoint_id" => &checkpoint_id,
+                    "err" => ?err);
+                sleep(backoff.next_delay().unwrap()).await;
+            }
+        }));
     }
 }
 
 fn retry_backoff() -> ExponentialBackoff {
     ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(60), usize::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::{StreamExt, stream};
+    use kvengine::dfs::InMemFs;
+    use kvproto::keyspacepb::KeyspaceMeta;
+    use pd_client::{KeyspacesStream, PdFuture};
+    use rfstore::store::raft_log_backup::policy::RAFT_LOG_BACKUP_INTERVAL;
+    use security::GetSecurityManager;
+    use tokio::{sync::mpsc, time::timeout};
+
+    use super::*;
+
+    struct GcRemovalProbe(mpsc::UnboundedSender<u32>);
+
+    impl GetSecurityManager for GcRemovalProbe {}
+
+    impl PdClient for GcRemovalProbe {
+        fn get_cluster_id(&self) -> pd_client::Result<u64> {
+            Ok(1)
+        }
+
+        fn watch_keyspaces(&self) -> PdFuture<KeyspacesStream> {
+            let mut enabled = KeyspaceMeta::default();
+            enabled.set_id(1);
+            enabled
+                .config
+                .insert(RAFT_LOG_BACKUP_INTERVAL.to_owned(), "10s".to_owned());
+            let stream = stream::iter([Ok(vec![enabled])])
+                .chain(stream::pending())
+                .boxed();
+            Box::pin(async move { Ok(stream) })
+        }
+
+        fn remove_keyspace_service_safe_point(&self, keyspace_id: u32, _: String) -> PdFuture<u64> {
+            self.0.send(keyspace_id).unwrap();
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    #[test]
+    fn test_runner_drop_removes_gc_safe_point_only_for_disabled_backup() {
+        let (removals, mut removed) = mpsc::unbounded_channel();
+        let pd_client = Arc::new(GcRemovalProbe(removals));
+        let client = Arc::new(
+            RaftLogBackupClient::new(
+                pd_client.clone(),
+                Arc::new(InMemFs::new()),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let config = Arc::new(KeyspaceConfigProvider::default());
+                let policy = BackupPolicy::new(config.clone());
+                let mut applied = policy.subscribe();
+                let watch_config = tokio::spawn(config.run(pd_client.clone()));
+                applied.changed().await.unwrap();
+                for keyspace_id in [1, 2] {
+                    drop(KeyspaceBackupRunner::new(
+                        keyspace_id,
+                        policy.clone(),
+                        pd_client.clone(),
+                        client.clone(),
+                    ));
+                }
+
+                assert_eq!(
+                    timeout(Duration::from_secs(1), removed.recv())
+                        .await
+                        .unwrap(),
+                    Some(2)
+                );
+                timeout(Duration::from_secs(1), removed.recv())
+                    .await
+                    .expect_err("drop must preserve the safe point while backup is enabled");
+                watch_config.abort();
+            });
+    }
 }

@@ -439,7 +439,10 @@ impl RaftLogBackupClient {
                     warn!("raft-log backup Region capture failed";
                         "region_id" => result.region_id, "error" => ?error);
                 }
-                None => {}
+                None => {
+                    warn!("raft-log backup Store response is missing a Region result";
+                        "region_id" => result.region_id);
+                }
             }
         }
         Ok(())
