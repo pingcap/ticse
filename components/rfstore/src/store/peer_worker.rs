@@ -1712,6 +1712,17 @@ impl IoWorker {
                     if let Some(keyspace_id) = unit.keyspace_id {
                         self.keyspace_write_metrics
                             .observe_charge(keyspace_id, charged_cost);
+                        #[cfg(feature = "failpoints")]
+                        if charged_cost > IO_FAIR_MAX_REJOIN_LAG as u64 {
+                            let store = self.engine.get_engine_id();
+                            let peer = unit.peer_id.unwrap();
+                            for log in unit.raft_wb.raft_logs() {
+                                fail_point!(&format!(
+                                    "rfstore_fair_charge_over_rejoin_lag_{store}_{keyspace_id}_{peer}_{}",
+                                    log.index
+                                ));
+                            }
+                        }
                     }
                     self.keyspace_write_metrics.observe(&unit, barrier_wait);
                     PersistKind::Fair

@@ -1614,7 +1614,7 @@ fn prepare_maintenance(
 }
 
 fn pause_after_maintenance_setup(
-    cluster: &Cluster<NodeCluster>,
+    cluster: &mut Cluster<NodeCluster>,
     router: &RaftRouter,
     offender: &metapb::Region,
     victim_peer: u64,
@@ -1634,8 +1634,34 @@ fn pause_after_maintenance_setup(
     let setup_seq = load_raft_engine_meta(&leader_raft, leader.id)
         .unwrap()
         .sequence;
-    let charge_index = leader_raft.get_peer_stats(leader.id).last_idx + 1;
     let victim_index = raft.get_peer_stats(victim_peer).last_idx;
+    // Inspect a stable WAL image even if the manifest was persisted before
+    // this check started. Release IO between checks so a pending save can run.
+    wait_until(
+        || {
+            let stage = Arc::new(Pause::default());
+            tikv_util::defer!(stage.release());
+            let _guard = pause_io(cluster, stage.clone());
+            let image = TempDir::new().unwrap();
+            copy_raft_image(cluster.engine_dirs[&STORE_ID].path(), image.path());
+            let disk = open_raft_image(image.path(), cluster.cfg.rfengine.clone());
+            let ready = load_raft_engine_meta(&disk, offender_peer)
+                .is_some_and(|manifest| manifest.sequence == setup_seq);
+            disk.stop_worker(false);
+            ready
+        },
+        "Store 1 setup manifest durable before offender precharge",
+    );
+
+    let charge_index = leader_raft.get_peer_stats(leader.id).last_idx + 1;
+    let charge_hook =
+        format!("rfstore_fair_charge_over_rejoin_lag_{STORE_ID}_42_{offender_peer}_{charge_index}");
+    let (sent, charged) = mpsc::channel();
+    fail::cfg_callback(charge_hook.clone(), move || {
+        let _ = sent.send(());
+    })
+    .unwrap();
+    tikv_util::defer!(fail::remove(&charge_hook));
     let (_images, guard, captured) =
         capture_crash_images_with(cluster, pause, copy_raft_image, move |disk| {
             let manifest = load_raft_engine_meta(disk, offender_peer)?;
@@ -1667,6 +1693,9 @@ fn pause_after_maintenance_setup(
     drop(guard);
     assert_eq!(context.as_ref(), &[0x20]);
     assert!(bytes > FAIR_REJOIN_CREDIT);
+    charged
+        .try_recv()
+        .expect("Store 1 must charge KS42 above the rejoin credit before persisting the precharge");
     (manifest, truncated)
 }
 
@@ -1739,7 +1768,7 @@ fn check_maintenance_crash(
     let (hold_result, rows) = prepare_maintenance(op, &router, &offender, &raft, publish.clone());
     let (old, old_trunc) = if ack_before_local_persist {
         pause_after_maintenance_setup(
-            &cluster,
+            &mut cluster,
             &router,
             &offender,
             victim_peer,
@@ -2069,11 +2098,12 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     let victim_router = cluster.sim.rl().get_router(STORE_ID).unwrap();
     let leader_router = cluster.sim.rl().get_router(LEADER_STORE).unwrap();
     let victim_key = row_key(44);
+    // Give KS44 prior scheduling debt in both recovery-edge variants.
     must_write(put_version(
         &victim_router,
         &victim,
         &victim_key,
-        b"before",
+        &vec![b'v'; 2 * 1024 * 1024],
         10,
         false,
     ));
@@ -2087,7 +2117,7 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     let setup_pause = Arc::new(Pause::default());
     tikv_util::defer!(setup_pause.release());
     pause_after_maintenance_setup(
-        &cluster,
+        &mut cluster,
         &leader_router,
         &offender,
         victim_peer,
