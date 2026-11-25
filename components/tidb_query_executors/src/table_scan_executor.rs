@@ -1,6 +1,9 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use api_version::KvFormat;
 use async_trait::async_trait;
@@ -41,6 +44,11 @@ impl BatchTableScanExecutor<Box<dyn Storage<Statistics = ()>>, ()> {
 }
 
 impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
+    pub(super) fn with_paging_drain(mut self, paging_drain: Option<Arc<AtomicBool>>) -> Self {
+        self.0.attach_paging_drain(paging_drain);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         storage: S,

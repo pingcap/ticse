@@ -126,6 +126,111 @@ fn check_chunk_datum_count(chunks: &[Chunk], datum_limit: usize) {
     }
 }
 
+#[test]
+fn test_store_batch_dag_paging_returns_complete_top_and_child_results() {
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new_with_config(&product, |conf| {
+        conf.server.cop_max_resp_size = ReadableSize(1);
+    });
+    dag_test.insert_rows(100);
+    let top_range = dag_test.get_key_range(0, 50);
+    let mut req = DagSelect::from(&product)
+        .start_ts(dag_test.get_ts())
+        .key_ranges(vec![top_range.clone()])
+        .build();
+    let region_id = dag_test.client.get_region_id(top_range.get_start());
+    let ctx = dag_test
+        .client
+        .new_rpc_ctx(region_id, top_range.get_start())
+        .unwrap();
+    let client = dag_test.client.get_kv_client(ctx.get_peer().get_store_id());
+    req.set_context(ctx.clone());
+
+    let unary = client.coprocessor(&req).unwrap();
+    assert!(
+        unary.has_range(),
+        "expected response-size paging: {unary:?}"
+    );
+
+    // The top request and its child must both finish, even with a paging budget.
+    req.set_paging_size(1);
+    let mut child = coppb::StoreBatchTask::new();
+    child.set_task_id(42);
+    child.set_region_id(ctx.get_region_id());
+    child.set_peer(ctx.get_peer().clone());
+    child.set_region_epoch(ctx.get_region_epoch().clone());
+    child.mut_ranges().push(dag_test.get_key_range(50, 100));
+    req.mut_tasks().push(child);
+    let response = client.coprocessor(&req).unwrap();
+    assert!(!response.has_range());
+    assert_eq!(response.get_batch_responses().len(), 1);
+    let child = &response.get_batch_responses()[0];
+    assert_eq!(child.get_task_id(), 42);
+    for data in [response.get_data(), child.get_data()] {
+        let mut output = tipb::SelectResponse::default();
+        output.merge_from_bytes(data).unwrap();
+        assert_eq!(output.get_output_counts(), &[50]);
+    }
+}
+
+#[test]
+fn test_remote_continuation_cache_admission_uses_client_paging_budget() {
+    let mut page = coppb::Response::default();
+    page.mut_range().set_end(vec![1]);
+    page.set_can_be_cached(true);
+    let body = bytes::Bytes::from(page.write_to_bytes().unwrap());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    runtime.spawn(async move {
+        let service = hyper::service::make_service_fn(move |_| {
+            let body = body.clone();
+            async move {
+                Ok::<_, std::convert::Infallible>(hyper::service::service_fn(
+                    move |request: hyper::Request<hyper::Body>| {
+                        let response = hyper::Response::new(hyper::Body::from(body.clone()));
+                        async move {
+                            hyper::body::to_bytes(request.into_body()).await.unwrap();
+                            Ok::<_, std::convert::Infallible>(response)
+                        }
+                    },
+                ))
+            }
+        });
+        hyper::Server::from_tcp(listener)
+            .unwrap()
+            .serve(service)
+            .await
+            .unwrap();
+    });
+
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new_with_config(&product, |conf| {
+        conf.kvengine.remote_coprocessor_addr = format!("http://{addr}/coprocessor");
+        conf.kvengine.remote_coprocessor_min_blocks_size = 0;
+        conf.kvengine.remote_coprocessor_load_aware = false;
+    });
+    let mut req = DagSelect::from(&product)
+        .start_ts(dag_test.get_ts())
+        .key_ranges(vec![dag_test.get_key_range_all()])
+        .build();
+    req.set_is_cache_enabled(true);
+    req.set_cache_if_match_version(u64::MAX);
+
+    for (rows, bytes, cacheable) in [(0, 0, false), (1, 0, true), (0, 1, true)] {
+        req.set_paging_size(rows);
+        req.set_paging_size_bytes(bytes);
+        let response = dag_test.client.simple_cop_request(req.clone());
+        assert_eq!(response.get_range(), page.get_range(), "{response:?}");
+        assert_eq!(response.get_can_be_cached(), cacheable);
+    }
+}
+
 #[rstest]
 #[case(false)]
 #[case::ia(true)]
@@ -2583,6 +2688,13 @@ pub(crate) struct DagTest<'a> {
 
 impl<'a> DagTest<'a> {
     pub fn new(table: &'a ProductTable) -> Self {
+        Self::new_with_config(table, |_| {})
+    }
+
+    fn new_with_config(
+        table: &'a ProductTable,
+        configure: impl Fn(&mut tikv::config::TikvConfig),
+    ) -> Self {
         let node_id = alloc_node_id();
 
         let (ctx, dfs_cfg) = DagTestContext::new();
@@ -2594,6 +2706,7 @@ impl<'a> DagTest<'a> {
             conf.security = security_conf.clone();
             conf.rocksdb.writecf.write_buffer_size = ReadableSize(MEM_TABLE_SIZE as u64);
             conf.rocksdb.writecf.block_size = ReadableSize(BLOCK_SIZE as u64);
+            configure(conf);
         })
         .pd(pd)
         .build();

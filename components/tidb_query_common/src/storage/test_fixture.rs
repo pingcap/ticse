@@ -20,6 +20,7 @@ pub struct FixtureStorage {
     is_backward_scan: bool,
     is_key_only: bool,
     scanned_bytes: usize,
+    cacheable: bool,
 }
 
 impl FixtureStorage {
@@ -30,7 +31,14 @@ impl FixtureStorage {
             is_backward_scan: false,
             is_key_only: false,
             scanned_bytes: 0,
+            cacheable: false,
         }
+    }
+
+    /// Allows this fixture to produce cacheable responses.
+    pub fn with_cacheable_data(mut self) -> Self {
+        self.cacheable = true;
+        self
     }
 }
 
@@ -126,7 +134,7 @@ impl super::Storage for FixtureStorage {
     }
 
     fn met_uncacheable_data(&self) -> Option<bool> {
-        None
+        self.cacheable.then_some(false)
     }
 }
 
