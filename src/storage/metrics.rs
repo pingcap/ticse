@@ -675,71 +675,7 @@ lazy_static! {
         "The write flow passed through at scheduler level."
     )
     .unwrap();
-    pub static ref SCHED_THROTTLE_FLOW_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_scheduler_throttle_flow",
-        "The throttled write flow at scheduler level."
-    )
-    .unwrap();
-       pub static ref SCHED_L0_TARGET_FLOW_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_scheduler_l0_target_flow",
-        "The target flow of L0."
-    )
-    .unwrap();
 
-    pub static ref SCHED_MEMTABLE_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_scheduler_memtable",
-        "The number of memtables.",
-        &["cf"]
-    )
-    .unwrap();
-    pub static ref SCHED_L0_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_scheduler_l0",
-        "The number of l0 files.",
-        &["cf"]
-    )
-    .unwrap();
-    pub static ref SCHED_L0_AVG_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_scheduler_l0_avg",
-        "The number of average l0 files.",
-        &["cf"]
-    )
-    .unwrap();
-    pub static ref SCHED_FLUSH_FLOW_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_scheduler_flush_flow",
-        "The speed of flush flow.",
-        &["cf"]
-    )
-    .unwrap();
-    pub static ref SCHED_L0_FLOW_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_scheduler_l0_flow",
-        "The speed of l0 compaction flow.",
-        &["cf"]
-    )
-    .unwrap();
-    pub static ref SCHED_THROTTLE_ACTION_COUNTER: IntCounterVec = {
-        register_int_counter_vec!(
-            "tikv_scheduler_throttle_action_total",
-            "Total number of actions for flow control.",
-            &["cf", "type"]
-        )
-        .unwrap()
-    };
-    pub static ref SCHED_DISCARD_RATIO_GAUGE: IntGauge = register_int_gauge!(
-        "tikv_scheduler_discard_ratio",
-        "The discard ratio for flow control."
-    )
-    .unwrap();
-    pub static ref SCHED_THROTTLE_CF_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_scheduler_throttle_cf",
-        "The CF being throttled.",
-        &["cf"]
-    ).unwrap();
-    pub static ref SCHED_PENDING_COMPACTION_BYTES_GAUGE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_scheduler_pending_compaction_bytes",
-        "The number of pending compaction bytes.",
-        &["type"]
-    )
-    .unwrap();
     pub static ref SCHED_TOKIO_POOL_MEAN_FIRST_POLL_DELAY: Gauge = register_gauge!(
         "tikv_scheduler_tokio_pool_mean_first_poll_delay_seconds",
         "Mean time from task spawn to first poll (schedule wait time) for scheduler tokio pool"

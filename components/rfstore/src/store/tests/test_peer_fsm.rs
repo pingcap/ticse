@@ -18,15 +18,12 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
 use kvengine::{
     ShardMeta,
     table::{
-        ChecksumType, InnerKey, NO_COMPRESSION, Value,
-        blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
-        file::{File, InMemFile, LocalFile},
+        InnerKey,
+        file::InMemFile,
         schema_file::{Schema, SchemaBuf, SchemaFile, build_schema_file},
-        sstable::{BlockCache, SsTable, builder::Builder},
         txn_file::{TxnCtx, TxnFile, TxnFileId},
     },
 };
@@ -581,6 +578,53 @@ fn test_cold_foreground_read_preempts_leader_probe() {
         fsm.cold_leader_probe_task(&raft_ctx.global.cold_store_liveness)
             .is_none()
     );
+    mark_shutdown();
+}
+
+#[test]
+fn test_cold_sweep_retries_busy_inflight_buffer() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+    raft_ctx.cfg.cold_region.region_heartbeat_interval = ReadableDuration::minutes(5);
+    fsm.peer.raft_group.raft.leader_id = 2;
+    fsm.peer.saturate_election_elapsed();
+    fsm.peer.encryption_buf = vec![1; 4096];
+    fsm.peer.pending_apply_results.reserve(32);
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(2)
+        .unwrap()
+        .ins
+        .add(6);
+    fsm.refresh_cold_state(&raft_ctx);
+    assert!(fsm.peer.is_cold());
+    let phase = crc32c::crc32c(&fsm.region_id().to_be_bytes()) as u64 % 12;
+    let mut tick = |fsm: &mut PeerFsm, sweep| {
+        handle_peer_msgs(fsm, &mut raft_ctx, vec![PeerMsg::ColdRegionTick(sweep)]);
+        std::mem::take(&mut raft_ctx.apply_msgs.msgs)
+    };
+    assert!(tick(&mut fsm, (phase + 1) % 12).is_empty());
+    assert!(fsm.peer.encryption_buf.capacity() > 0);
+    assert!(matches!(
+        tick(&mut fsm, phase).as_slice(),
+        [ApplyMsg::TrimForCold]
+    ));
+    assert_eq!(fsm.peer.encryption_buf.capacity(), 0);
+    assert_eq!(fsm.peer.pending_apply_results.capacity(), 0);
+
+    let ins = &mut fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap().ins;
+    assert_eq!(ins.count(), 1);
+    ins.free_to(6);
+    assert!(ins.buffer_is_allocated());
+    assert!(matches!(
+        tick(&mut fsm, phase + 12).as_slice(),
+        [ApplyMsg::TrimForCold]
+    ));
+    assert_eq!(fsm.peer.raft_group.raft.inflight_buffers_size(), 0);
     mark_shutdown();
 }
 
@@ -1976,8 +2020,14 @@ fn test_raft_io_reorder_uncommitted_follower_entries_require_permission() {
             false,
         ),
         (vec![vec![]], false, true),
-        (vec![vec![0x40]], false, true),
-        (vec![vec![allow | 0x40]], false, true),
+        (vec![vec![0x80]], false, true),
+        (
+            vec![vec![
+                allow | ProposalContext::INDEPENDENT_MEMTABLE_SWITCH.bits(),
+            ]],
+            false,
+            true,
+        ),
         (vec![vec![0, allow]], false, true),
         (vec![vec![], vec![allow]], false, true),
         (vec![vec![allow], vec![]], false, true),
@@ -2048,6 +2098,45 @@ fn test_raft_io_reorder_off_keeps_unmarked_follower_append_behavior() {
     assert!(raft_ctx.persist.is_barrier());
     assert!(!raft_ctx.persist.is_empty());
     mark_shutdown();
+}
+
+#[test]
+fn test_maintenance_commit_keeps_barrier_when_recovery_dependency_exists() {
+    // The failpoint test drives a real follower append and later commit. Test
+    // the barrier decision directly here, without unrelated IO queue work.
+    for has_dependent in [false, true] {
+        set_properties(Some(GroupProperties::default()));
+        let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+        ctx.cfg.io_worker_keyspace_fairness = true;
+        ctx.cfg.enable_kv_engine_meta_diff = false;
+        let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+        let mut cs = kvengine::new_change_set(meta.id, meta.ver);
+        cs.mut_flush().version = meta.base_version + meta.data_sequence + 1;
+        cs.mut_flush().mut_l0_create().id = 60;
+
+        let req = engine_meta_request(&fsm, &cs);
+        let entry = Entry {
+            index: fsm.peer.get_store().last_index() + 1,
+            term: fsm.peer.term(),
+            context: (ProposalContext::PRE_PROCESS | ProposalContext::MAINTENANCE_CANDIDATE)
+                .to_vec()
+                .into(),
+            data: req.write_to_bytes().unwrap().into(),
+            ..Default::default()
+        };
+        if has_dependent {
+            ctx.global.engines.raft.add_dependent(meta.id, 100);
+        }
+
+        let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut ctx);
+        let mut peer = PreprocessRef::from_peer(&mut fsm.peer);
+        assert!(matches!(
+            peer.preprocess_committed_entry(&mut preprocess_ctx, &entry),
+            PreprocessResult::Ok
+        ));
+        assert_eq!(ctx.persist.is_barrier(), has_dependent);
+        mark_shutdown();
+    }
 }
 
 #[test]
@@ -2180,6 +2269,19 @@ fn wait_for_task_completion(pd_scheduler: &tikv_util::worker::Scheduler<PdTask>)
     assert!(!pd_scheduler.is_busy());
 }
 
+// A test PD runner that sends a signal when a task is processed.
+struct TestPdRunner {
+    sender: tikv_util::mpsc::Sender<()>,
+}
+
+impl tikv_util::worker::Runnable for TestPdRunner {
+    type Task = PdTask;
+
+    fn run(&mut self, _task: Self::Task) {
+        self.sender.send(()).unwrap()
+    }
+}
+
 // A test PD runner that captures the scheduled task for assertions.
 struct CapturePdTaskRunner {
     sender: tikv_util::mpsc::Sender<PdTask>,
@@ -2287,15 +2389,19 @@ fn build_engine_meta_change_request(fsm: &PeerFsm, property_key: &str) -> RaftCm
     cs.set_property_key(property_key.to_string());
     cs.set_property_value(vec![1, 2, 3]);
 
+    engine_meta_request(fsm, &cs)
+}
+
+fn engine_meta_request(fsm: &PeerFsm, cs: &kvenginepb::ChangeSet) -> RaftCmdRequest {
     let mut req = RaftCmdRequest::default();
-    req.mut_header().set_region_id(region_id);
+    req.mut_header().set_region_id(fsm.peer.region().id);
     req.mut_header().set_peer(fsm.peer.peer.clone());
     req.mut_header()
         .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
     req.mut_header().set_term(fsm.peer.term());
 
     let mut custom_builder = CustomBuilder::new();
-    custom_builder.set_change_set(&cs);
+    custom_builder.set_change_set(cs);
     req.set_custom_request(custom_builder.build());
     req
 }
@@ -2538,84 +2644,356 @@ fn test_non_rotation_engine_meta_request_keeps_default_epoch_behavior() {
 #[test]
 fn test_half_split_region() {
     ::test_util::init_log_for_test();
-    set_properties(Some(GroupProperties::default()));
-    let (pd_scheduler, mut pd) = tikv_util::worker::dummy_scheduler();
+
+    let mut pd_worker = LazyWorker::new("test-pd-worker");
+    let pd_scheduler = pd_worker.scheduler();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
-        pd_scheduler: Some(pd_scheduler),
+        pd_scheduler: Some(pd_scheduler.clone()),
     });
-    tikv_util::defer!(mark_shutdown());
-    let region = fsm.peer.region().clone();
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
 
-    let mut request = |fsm: &mut PeerFsm| {
-        PeerMsgHandler::new(fsm, &mut raft_ctx).on_schedule_half_split_region(
+    let (tx, rx) = tikv_util::mpsc::unbounded();
+    assert!(pd_worker.start(TestPdRunner { sender: tx }));
+
+    let region = fsm.peer.region().clone();
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // SCENARIO: Not leader => no task scheduled
+    // ─────────────────────────────────────────────────────────────────────────────
+    {
+        fsm.peer.raft_group.raft.state = Follower;
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
             SplitSource::Pd("test"),
         );
-    };
-    let expect_no_split = |pd: &mut ReceiverWrapper<PdTask>, scenario: &str| {
-        assert!(
-            pd.recv_timeout(Duration::from_millis(10)).is_err(),
-            "unexpected PD task: {}",
-            scenario
+        wait_for_task_completion(&pd_scheduler);
+        assert_eq!(rx.len(), 0, "expected no task scheduled since not leader");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // SCENARIO: Stale epoch => no task scheduled
+    // ─────────────────────────────────────────────────────────────────────────────
+    {
+        // Make the peer a leader first.
+        fsm.peer.raft_group.raft.state = Leader;
+        // Assign a higher region version to simulate a stale command.
+        let mut r = region.clone();
+        r.mut_region_epoch().set_version(99);
+        fsm.peer.mut_store().set_region(r);
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.on_schedule_half_split_region(
+            region.get_region_epoch().clone(),
+            CheckPolicy::Usekey,
+            SplitSource::Pd("test"),
         );
+        wait_for_task_completion(&pd_scheduler);
+        assert_eq!(rx.len(), 0, "expected no task scheduled due to stale epoch");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // SCENARIO: No buckets => split key not found
+    // ─────────────────────────────────────────────────────────────────────────────
+    {
+        fsm.peer.buckets = None;
+        fsm.peer.mut_store().set_region(region.clone());
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.on_schedule_half_split_region(
+            region.get_region_epoch().clone(),
+            CheckPolicy::Usekey,
+            SplitSource::Pd("test"),
+        );
+        wait_for_task_completion(&pd_scheduler);
+        assert_eq!(
+            rx.len(),
+            0,
+            "expected no tasks scheduled due to empty bucket"
+        );
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // SCENARIO: Buckets with length > 2 => split task scheduled
+    // ─────────────────────────────────────────────────────────────────────────────
+    {
+        let mut bucket_stats = pd_client::BucketStat::default();
+        let mut meta = pd_client::BucketMeta::default();
+        meta.keys = vec![
+            encode_bytes(b"k0"),
+            encode_bytes(b"k1"),
+            encode_bytes(b"k2"),
+            encode_bytes(b"k3"),
+        ];
+        bucket_stats.meta = Arc::new(meta);
+
+        fsm.peer.buckets = Some(bucket_stats);
+        fsm.peer.mut_store().shard_meta = Some(base_meta.clone());
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.on_schedule_half_split_region(
+            region.get_region_epoch().clone(),
+            CheckPolicy::Usekey,
+            SplitSource::Pd("test"),
+        );
+
+        // A split key is found,
+        wait_for_task_completion(&pd_scheduler);
+        rx.recv_timeout(TASK_RECV_TIMEOUT)
+            .expect("expected split task scheduled");
+        assert_eq!(rx.len(), 0, "expected only one PD split task");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // SCENARIO: Old txn file lock => PD split skipped
+    // ─────────────────────────────────────────────────────────────────────────────
+    {
+        let mut bucket_stats = pd_client::BucketStat::default();
+        let mut meta = pd_client::BucketMeta::default();
+        meta.keys = vec![
+            encode_bytes(b"k0"),
+            encode_bytes(b"k1"),
+            encode_bytes(b"k2"),
+            encode_bytes(b"k3"),
+        ];
+        bucket_stats.meta = Arc::new(meta);
+
+        fsm.peer.buckets = Some(bucket_stats);
+        let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
+        set_txn_file_lock(
+            &mut fsm,
+            &base_meta,
+            old_start_ts,
+            make_txn_file_lock(old_start_ts),
+        );
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.on_schedule_half_split_region(
+            region.get_region_epoch().clone(),
+            CheckPolicy::Usekey,
+            SplitSource::Pd("test"),
+        );
+
+        wait_for_task_completion(&pd_scheduler);
+        assert_eq!(rx.len(), 0, "expected PD split to be skipped");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // SCENARIO: Threshold 0 still skips PD split
+    // ─────────────────────────────────────────────────────────────────────────────
+    {
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.on_schedule_half_split_region(
+            region.get_region_epoch().clone(),
+            CheckPolicy::Usekey,
+            SplitSource::Pd("test"),
+        );
+
+        wait_for_task_completion(&pd_scheduler);
+        assert_eq!(rx.len(), 0, "expected PD split to stay skipped");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // SCENARIO: Young txn file lock => PD split skipped
+    // ─────────────────────────────────────────────────────────────────────────────
+    {
+        let young_start_ts = TimeStamp::compose(TimeStamp::physical_now(), 0);
+        set_txn_file_lock(
+            &mut fsm,
+            &base_meta,
+            young_start_ts,
+            make_txn_file_lock(young_start_ts),
+        );
+
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.on_schedule_half_split_region(
+            region.get_region_epoch().clone(),
+            CheckPolicy::Usekey,
+            SplitSource::Pd("test"),
+        );
+
+        wait_for_task_completion(&pd_scheduler);
+        assert_eq!(rx.len(), 0, "expected PD split to stay skipped");
+    }
+
+    // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_split_check_tick_respects_auto_split_disable_and_reports_stats() {
+    use kvengine::{
+        ChangeSet, WRITE_CF, WriteBatch,
+        table::{
+            ChecksumType, NO_COMPRESSION, Value,
+            sstable::{BlockCache, SsTable, builder::Builder},
+        },
     };
+    use raftstore::coprocessor::metrics::{REGION_KEYS_HISTOGRAM, REGION_SIZE_HISTOGRAM};
+    use tikv_util::config::ReadableSize;
 
-    fsm.peer.raft_group.raft.state = Follower;
-    request(&mut fsm);
-    expect_no_split(&mut pd, "follower");
-
+    set_properties(Some(GroupProperties::default()));
+    let (pd_scheduler, mut pd_tasks) = tikv_util::worker::dummy_scheduler();
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler),
+    });
     fsm.peer.raft_group.raft.state = Leader;
-    let mut newer_region = region.clone();
-    newer_region.mut_region_epoch().set_version(99);
-    fsm.peer.mut_store().set_region(newer_region);
-    request(&mut fsm);
-    expect_no_split(&mut pd, "stale epoch");
+    fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+    let region_id = fsm.region_id();
+    let kv = ctx.global.engines.kv.clone();
+    let shard = kv.get_shard(region_id).unwrap();
 
-    fsm.peer.mut_store().set_region(region.clone());
-    request(&mut fsm);
-    expect_no_split(&mut pd, "empty buckets");
+    // One L1 table supplies a suggested key for the regular size split.
+    let file_id = 100;
+    let mut builder = Builder::new(file_id, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
+    let value = Value::encode_buf(0, &[], 1, b"v");
+    builder
+        .add(InnerKey::from_inner_buf(b"m"), &Value::decode(&value), None)
+        .unwrap();
+    let mut data = Vec::new();
+    builder.finish(0, &mut data).unwrap();
+    let table = SsTable::new(
+        Arc::new(InMemFile::new(file_id, data.into())),
+        BlockCache::None,
+        kvengine::EncryptionState::Disabled,
+    )
+    .unwrap();
+    let mut cs = ChangeSet::new(kvengine::new_change_set(region_id, shard.ver));
+    cs.change_set.set_sequence(shard.get_meta_sequence() + 1);
+    cs.change_set
+        .mut_ingest_files()
+        .mut_table_creates()
+        .push(table.to_table_create(WRITE_CF, 1));
+    cs.ln_tables.insert(file_id, table);
+    kv.apply_change_set(&cs).unwrap();
 
+    // Write enough keys to exercise the tiny region iterator too.
+    let mut batch = WriteBatch::default();
+    batch.reset(region_id);
+    batch.set_sequence(shard.get_meta_sequence() + 1);
+    for key in [b"a", b"b", b"c", b"d"] {
+        batch.put(WRITE_CF, key, b"v", 0, &[], 1);
+    }
+    kv.write_checked(&mut batch, &[]).unwrap();
+
+    ctx.cfg.enable_region_bucket = true;
+    ctx.cfg.region_split_size = ReadableSize(1);
+    ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
+    fsm.ticker.update_peer_ticker(&ctx.cfg, region_id);
+    fsm.ticker.schedule(PEER_TICK_SPLIT_CHECK);
+    let validator = ctx.global.split_validator.clone();
+    validator.disable(region_id);
+
+    let size_samples = REGION_SIZE_HISTOGRAM.get_sample_count();
+    let key_samples = REGION_KEYS_HISTOGRAM.get_sample_count();
+    tick_peer(&mut fsm, &mut ctx);
+    let Some(PdTask::Heartbeat(heartbeat)) = pd_tasks.recv_timeout(TASK_RECV_TIMEOUT).unwrap()
+    else {
+        panic!("expected a bucket refresh heartbeat");
+    };
+    assert!(heartbeat.bucket_stat.is_some());
+    assert_eq!(
+        heartbeat.approximate_size,
+        shard.get_estimated_size().max(1)
+    );
+    assert_eq!(heartbeat.approximate_keys, shard.get_estimated_entries());
+    assert!(REGION_SIZE_HISTOGRAM.get_sample_count() > size_samples);
+    assert!(REGION_KEYS_HISTOGRAM.get_sample_count() > key_samples);
+
+    ctx.cfg.region_split_keys = 2;
+    tick_peer(&mut fsm, &mut ctx);
+    assert!(matches!(
+        pd_tasks.recv_timeout(Duration::from_millis(50)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    validator.enable(region_id);
+    for split_keys in [2, 10] {
+        ctx.cfg.region_split_keys = split_keys;
+        tick_peer(&mut fsm, &mut ctx);
+        assert!(matches!(
+            pd_tasks.recv_timeout(TASK_RECV_TIMEOUT).unwrap(),
+            Some(PdTask::AskBatchSplit {
+                reason: SplitReason::Size,
+                ..
+            })
+        ));
+    }
+    mark_shutdown();
+}
+
+#[test]
+fn test_half_split_range_respects_auto_split_disable_but_admin_can_split() {
+    use raftstore::store::worker_metrics::{CHECK_SPLIT_COUNTER, CHECK_SPLIT_COUNTER_VEC};
+
+    set_properties(Some(GroupProperties::default()));
+    let _metric_guard = LOAD_SPLIT_METRIC_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (pd_scheduler, mut pd_tasks) = tikv_util::worker::dummy_scheduler();
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(pd_scheduler),
+    });
+    fsm.peer.raft_group.raft.state = Leader;
+    let region = fsm.peer.region().clone();
+    let epoch = region.get_region_epoch();
+    let split_key = encode_bytes(b"m");
+    let bucket_meta = pd_client::BucketMeta::new(
+        &region,
+        vec![
+            region.get_start_key().to_vec(),
+            split_key.clone(),
+            region.get_end_key().to_vec(),
+        ],
+        ctx.cfg.region_bucket_size.0,
+    );
+    let mut key_range = kvproto::kvrpcpb::KeyRange::default();
+    key_range.set_start_key(b"a".to_vec());
+    key_range.set_end_key(b"z".to_vec());
+    let validator = ctx.global.split_validator.clone();
+    validator.disable(region.get_id());
+
+    CHECK_SPLIT_COUNTER.flush();
+    let check_split = CHECK_SPLIT_COUNTER_VEC.with_label_values(&["all"]);
+    let checked = check_split.get();
+    let bucket = LOAD_BASE_SPLIT_EVENT.fallback_bucket.get();
+    let failed = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+    // With no buckets the range would dispatch SST work. With buckets it would
+    // split at m.
+    PeerMsgHandler::new(&mut fsm, &mut ctx)
+        .on_schedule_half_split_key_range(epoch.clone(), key_range.clone());
     fsm.peer.buckets = Some(pd_client::BucketStat {
-        meta: Arc::new(pd_client::BucketMeta {
-            keys: [b"k0", b"k1", b"k2", b"k3"]
-                .iter()
-                .map(|key| encode_bytes(*key))
-                .collect(),
-            ..Default::default()
-        }),
+        meta: Arc::new(bucket_meta),
         ..Default::default()
     });
-    fsm.peer.mut_store().shard_meta = Some(base_meta.clone());
-    request(&mut fsm);
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
+    handler.on_schedule_half_split_key_range(epoch.clone(), key_range.clone());
+    CHECK_SPLIT_COUNTER.flush();
+    assert_eq!(check_split.get(), checked);
+    assert_eq!(LOAD_BASE_SPLIT_EVENT.fallback_bucket.get(), bucket);
+    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed + 2);
+
+    handler.on_schedule_half_split_region(
+        epoch.clone(),
+        CheckPolicy::Usekey,
+        SplitSource::Pd("test"),
+    );
     assert!(matches!(
-        pd.recv_timeout(TASK_RECV_TIMEOUT).unwrap(),
-        Some(PdTask::AskBatchSplit { .. })
+        pd_tasks.recv_timeout(TASK_RECV_TIMEOUT).unwrap(),
+        Some(PdTask::AskBatchSplit { reason: SplitReason::Admin, split_keys, .. })
+            if split_keys == [split_key.clone()]
     ));
-    assert!(pd.recv_timeout(Duration::from_millis(10)).is_err());
-
-    let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
-    set_txn_file_lock(
-        &mut fsm,
-        &base_meta,
-        old_start_ts,
-        make_txn_file_lock(old_start_ts),
-    );
-    request(&mut fsm);
-    expect_no_split(&mut pd, "old transaction file lock");
-    request(&mut fsm);
-    expect_no_split(&mut pd, "zero age threshold");
-
-    let young_start_ts = TimeStamp::compose(TimeStamp::physical_now(), 0);
-    set_txn_file_lock(
-        &mut fsm,
-        &base_meta,
-        young_start_ts,
-        make_txn_file_lock(young_start_ts),
-    );
-    request(&mut fsm);
-    expect_no_split(&mut pd, "young transaction file lock");
+    validator.enable(region.get_id());
+    handler.on_schedule_half_split_key_range(epoch.clone(), key_range);
+    assert!(matches!(
+        pd_tasks.recv_timeout(TASK_RECV_TIMEOUT).unwrap(),
+        Some(PdTask::AskBatchSplit { reason: SplitReason::Load, split_keys, .. })
+            if split_keys == [split_key]
+    ));
+    mark_shutdown();
 }
 
 #[test]
@@ -2836,412 +3214,6 @@ fn test_follower_maintenance_tick_still_emits_apply_maintenance_without_active_r
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
-}
-
-struct HalfSplitTest {
-    fsm: PeerFsm,
-    ctx: RaftContext,
-    pd: ReceiverWrapper<PdTask>,
-    dir: TempDir,
-    prefix: Vec<u8>,
-}
-
-impl HalfSplitTest {
-    fn new() -> Self {
-        Self::with_range(b"x\0\0\x01a", b"x\0\0\x01z")
-    }
-
-    fn with_range(start: &[u8], end: &[u8]) -> Self {
-        ::test_util::init_log_for_test();
-        set_properties(Some(GroupProperties::default()));
-        let (pd_scheduler, pd) = tikv_util::worker::dummy_scheduler();
-        let mut region = cold_test_region();
-        region.set_start_key(encode_bytes(start));
-        region.set_end_key(encode_bytes(end));
-        let (mut fsm, ctx, dir) = build_test_env_with_region(
-            TestConfig {
-                pd_scheduler: Some(pd_scheduler),
-            },
-            region,
-        );
-        fsm.peer.raft_group.raft.state = Leader;
-        fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
-        Self {
-            fsm,
-            ctx,
-            pd,
-            dir,
-            prefix: ApiV2::get_keyspace_prefix(start)
-                .unwrap_or_default()
-                .to_vec(),
-        }
-    }
-
-    fn raw_key(&self, key: &[u8]) -> Vec<u8> {
-        [self.prefix.as_slice(), key].concat()
-    }
-
-    fn encoded_key(&self, key: &[u8]) -> Vec<u8> {
-        encode_bytes(&self.raw_key(key))
-    }
-
-    fn region(&self) -> &metapb::Region {
-        self.fsm.peer.region()
-    }
-
-    fn kv(&self) -> &kvengine::Engine {
-        &self.ctx.global.engines.kv
-    }
-
-    fn shard(&self) -> Arc<kvengine::Shard> {
-        self.kv().get_shard(self.region().get_id()).unwrap()
-    }
-
-    fn set_live_range(&mut self, start: &[u8], end: &[u8]) {
-        let mut region = self.region().clone();
-        region.set_start_key(self.encoded_key(start));
-        region.set_end_key(self.encoded_key(end));
-        self.fsm.peer.mut_store().set_region(region);
-    }
-
-    fn set_buckets(&mut self, keys: &[&[u8]]) {
-        let meta = pd_client::BucketMeta::new(
-            self.region(),
-            keys.iter().map(|key| self.encoded_key(key)).collect(),
-            self.ctx.cfg.region_bucket_size.0,
-        );
-        self.fsm.peer.buckets = Some(pd_client::BucketStat {
-            meta: Arc::new(meta),
-            ..Default::default()
-        });
-    }
-
-    fn write_rows(&self, keys: impl IntoIterator<Item = impl AsRef<[u8]>>, cf: usize, size: usize) {
-        let mut batch = kvengine::WriteBatch::default();
-        batch.reset(self.region().get_id());
-        let value = vec![b'v'; size];
-        let version = u64::from(cf == kvengine::WRITE_CF);
-        for key in keys {
-            batch.put(cf, &self.raw_key(key.as_ref()), &value, 0, &[], version);
-        }
-        self.kv().write(&mut batch, &[]);
-    }
-
-    fn ingest_sst(&self, id: u64, keys: &[&[u8]], layout: HalfSplitSst) -> Arc<dyn File> {
-        let shard = self.shard();
-        let kv = self.kv();
-        let mut cs = kvengine::ChangeSet::new(kvengine::new_change_set(shard.id, shard.ver));
-        cs.change_set.set_sequence(shard.get_meta_sequence() + 1);
-        let blob_id = id + 1;
-        let mut blob_builder = matches!(layout, HalfSplitSst::Blob { .. })
-            .then(|| BlobTableBuilder::new(blob_id, NO_COMPRESSION, 0, 0, 1024, None));
-        let value_size = match layout {
-            HalfSplitSst::Inline(size) => size,
-            HalfSplitSst::Blob { .. } => 3 * 1024 * 1024,
-            HalfSplitSst::Local => 4096,
-        };
-        let value = vec![b'v'; value_size];
-        let mut builder = Builder::new(id, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
-        let inline = if blob_builder.is_some() {
-            &[]
-        } else {
-            &value[..]
-        };
-        let encoded = Value::encode_buf(0, &[], 1, inline);
-        let mut row = Value::decode(&encoded);
-        if blob_builder.is_some() {
-            row.set_blob_ref();
-        }
-        for raw_key in keys {
-            let key = InnerKey::from_inner_buf(raw_key);
-            let blob_ref = blob_builder
-                .as_mut()
-                .map(|blob| blob.add_blob(key, 1, &value, None).unwrap());
-            builder.add(key, &row, blob_ref).unwrap();
-        }
-        let mut buf = Vec::new();
-        builder.finish(0, &mut buf).unwrap();
-        let file: Arc<dyn File> = match layout {
-            HalfSplitSst::Local => {
-                let path = self.dir.path().join("half-split.sst");
-                std::fs::write(&path, buf).unwrap();
-                Arc::new(LocalFile::open(id, path).unwrap())
-            }
-            HalfSplitSst::Blob { asynchronous: true } => Arc::new(futures::executor::block_on(
-                InMemFile::new_async(id, buf.into()),
-            )),
-            _ => Arc::new(InMemFile::new(id, buf.into())),
-        };
-        let table = SsTable::new(
-            file.clone(),
-            BlockCache::None,
-            kvengine::EncryptionState::Disabled,
-        )
-        .unwrap();
-        let ingest = cs.change_set.mut_ingest_files();
-        ingest
-            .mut_table_creates()
-            .push(table.to_table_create(kvengine::WRITE_CF, 1));
-        cs.ln_tables.insert(id, table);
-        if let Some(mut blob) = blob_builder {
-            let path = self.dir.path().join("half-split.blob");
-            std::fs::write(&path, blob.finish()).unwrap();
-            let file = Arc::new(LocalFile::open(blob_id, path.clone()).unwrap());
-            let blob = BlobTable::new(file.clone()).unwrap();
-            std::fs::remove_file(path).unwrap();
-            file.expire_open_file(0);
-            ingest.mut_blob_creates().push(blob.to_blob_create());
-            cs.blob_tables.insert(blob_id, blob);
-            kv.pause_compaction(kvengine::IdVer::new(shard.id, shard.ver), u64::MAX);
-        }
-        kv.apply_change_set(&cs).unwrap();
-        file
-    }
-
-    fn request(&mut self, policy: CheckPolicy, expected: Option<&[u8]>) {
-        let msg = PeerMsg::CasualMessage(CasualMessage::HalfSplitRegion {
-            region_epoch: self.region().get_region_epoch().clone(),
-            policy,
-            source: SplitSource::Pd("test"),
-        });
-        handle_peer_msgs(&mut self.fsm, &mut self.ctx, vec![msg]);
-        if let Some(key) = expected {
-            self.expect_split(key, SplitReason::Admin);
-        }
-        self.expect_no_task();
-    }
-
-    fn next_task(&mut self) -> PdTask {
-        self.pd.recv_timeout(TASK_RECV_TIMEOUT).unwrap().unwrap()
-    }
-
-    fn expect_split(&mut self, key: &[u8], expected_reason: SplitReason) {
-        match self.next_task() {
-            PdTask::AskBatchSplit {
-                split_keys, reason, ..
-            } => {
-                assert_eq!(reason, expected_reason);
-                assert_eq!(split_keys, [self.encoded_key(key)]);
-            }
-            other => panic!("expected AskBatchSplit, got {}", other),
-        }
-    }
-
-    fn expect_no_task(&mut self) {
-        assert!(self.pd.recv_timeout(Duration::from_millis(10)).is_err());
-    }
-}
-
-impl Drop for HalfSplitTest {
-    fn drop(&mut self) {
-        // The tests may leave pending proposals in the peer.
-        mark_shutdown();
-    }
-}
-
-enum HalfSplitSst {
-    Inline(usize),
-    Blob { asynchronous: bool },
-    Local,
-}
-
-#[rstest]
-fn test_half_split_buckets_and_policy(
-    #[values(CheckPolicy::Scan, CheckPolicy::Approximate, CheckPolicy::Usekey)] policy: CheckPolicy,
-) {
-    let mut test = HalfSplitTest::new();
-    let scan = |key: &'static [u8]| (policy == CheckPolicy::Scan).then_some(key);
-    test.write_rows([b"m", b"n"], kvengine::WRITE_CF, 1);
-    test.request(policy, scan(b"n"));
-    test.ingest_sst(100, &[b"a", b"b"], HalfSplitSst::Inline(1));
-    test.ingest_sst(102, &[b"p", b"q"], HalfSplitSst::Inline(1));
-    test.request(policy, scan(b"p"));
-
-    test.set_buckets(&[b"0", b"a", b"z", b"zz"]);
-    test.request(policy, scan(b"p"));
-    test.set_buckets(&[b"0", b"a", b"m"]);
-    test.request(policy, Some(b"m"));
-}
-
-#[rstest]
-#[case::empty(0, 1, 0, 0, None)]
-#[case::single_key(1, 1, 0, 0, None)]
-#[case::at_key_limit(1024, 1, 0, 0, Some(b"k_0512".as_slice()))]
-#[case::over_key_limit(1025, 1, 0, 0, None)]
-#[case::below_byte_limit(10, 400 * 1024, 0, 0, Some(b"k_0005".as_slice()))]
-#[case::over_byte_limit(10, 512 * 1024, 0, 0, None)]
-#[case::other_cf_bytes(10, 1, 512 * 1024, 0, Some(b"k_0005".as_slice()))]
-#[case::tombstones_count(10, 1, 0, 1025, None)]
-fn test_half_split_write_cf_budget(
-    #[case] keys: usize,
-    #[case] write_size: usize,
-    #[case] lock_size: usize,
-    #[case] tombstones: usize,
-    #[case] expected: Option<&[u8]>,
-) {
-    let mut test = HalfSplitTest::new();
-    let rows = || (0..keys).map(|index| format!("k_{index:04}"));
-    test.write_rows(rows(), kvengine::WRITE_CF, write_size);
-    if lock_size != 0 {
-        test.write_rows(rows(), kvengine::LOCK_CF, lock_size);
-        assert!(test.shard().get_writable_mem_table_state().0 > 4 * 1024 * 1024);
-    }
-    if tombstones != 0 {
-        let mut batch = kvengine::WriteBatch::default();
-        batch.reset(test.region().get_id());
-        for index in 0..tombstones {
-            batch.delete(
-                kvengine::WRITE_CF,
-                &test.raw_key(format!("del_{index:04}").as_bytes()),
-                1,
-            );
-        }
-        test.shard()
-            .get_writable_mem_table()
-            .get_cf(kvengine::WRITE_CF)
-            .put_batch_preserve_tombstones(
-                batch.get_cf_mut(kvengine::WRITE_CF),
-                kvengine::WRITE_CF,
-            );
-    }
-    test.request(CheckPolicy::Scan, expected);
-}
-
-#[test]
-fn test_half_split_scan_live_region() {
-    let mut test = HalfSplitTest::new();
-    test.ingest_sst(100, &[b"b"], HalfSplitSst::Inline(5 * 1024 * 1024));
-    test.ingest_sst(102, &[b"m", b"n"], HalfSplitSst::Inline(1));
-    let outside = (0..1025).flat_map(|index| [format!("b_{index:04}"), format!("s_{index:04}")]);
-    test.write_rows(outside, kvengine::WRITE_CF, 1);
-    test.set_live_range(b"l", b"r");
-    // Neither the disjoint SST nor the out-of-range rows consume the scan budget.
-    test.request(CheckPolicy::Scan, Some(b"n"));
-    test.ingest_sst(104, &[b"p", b"q"], HalfSplitSst::Inline(1));
-    test.request(CheckPolicy::Scan, Some(b"p"));
-    test.set_live_range(b"m", b"p");
-    test.request(CheckPolicy::Scan, Some(b"n"));
-}
-
-#[rstest]
-#[case::txn_zero(b"x\0\0\0ta", b"x\0\0\0tz", &[b"tm".as_slice(), b"tn"], b"tn")]
-#[case::classic_high(b"za", b"zz", &[b"zm".as_slice(), b"zn"], b"zn")]
-#[case::classic_crossing(b"x", b"zz", &[b"x".as_slice(), b"x\0", b"y", b"z"], b"x\0")]
-#[case::txn_reserved(b"x\xff\xff\xffta", b"y", &[b"tm".as_slice(), b"tn"], b"tn")]
-fn test_half_split_scan_key_encoding(
-    #[case] start: &[u8],
-    #[case] end: &[u8],
-    #[case] rows: &[&[u8]],
-    #[case] expected: &[u8],
-) {
-    let mut test = HalfSplitTest::with_range(start, end);
-    test.write_rows(rows, kvengine::WRITE_CF, 1);
-    test.request(CheckPolicy::Scan, Some(expected));
-}
-
-#[rstest]
-fn test_half_split_scan_blob_heavy(#[values(false, true)] asynchronous: bool) {
-    let mut test = HalfSplitTest::new();
-    test.ingest_sst(100, &[b"m", b"n"], HalfSplitSst::Blob { asynchronous });
-    assert!(test.shard().get_estimated_size() > 4 * 1024 * 1024);
-    test.request(CheckPolicy::Scan, (!asynchronous).then_some(b"n"));
-    test.ingest_sst(102, &[b"p", b"q"], HalfSplitSst::Inline(1));
-    test.request(CheckPolicy::Scan, Some(b"p"));
-}
-
-#[test]
-fn test_half_split_scan_defers_on_index_io_error() {
-    let mut test = HalfSplitTest::new();
-    let file = test.ingest_sst(100, &[b"b", b"m"], HalfSplitSst::Local);
-    test.write_rows([b"x", b"y"], kvengine::WRITE_CF, 1);
-    let path = file.path().unwrap();
-    let unavailable = path.with_extension("unavailable");
-    std::fs::rename(&path, &unavailable).unwrap();
-    file.expire_open_file(0);
-    test.request(CheckPolicy::Scan, None);
-    std::fs::rename(&unavailable, &path).unwrap();
-    test.request(CheckPolicy::Scan, Some(b"m"));
-}
-
-#[rstest]
-#[case::tiny_without_buckets(false, 4)]
-#[case::tiny_with_buckets(true, 4)]
-#[case::regular_with_buckets(true, 1_000_000)]
-fn test_split_validator_gates_automatic_half_split(#[case] buckets: bool, #[case] split_keys: u64) {
-    use raftstore::store::worker_metrics::CHECK_SPLIT_COUNTER;
-
-    let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let mut test = HalfSplitTest::new();
-    let shard = test.shard();
-    let mut cs = kvengine::new_change_set(shard.id, shard.ver);
-    cs.set_sequence(shard.get_meta_sequence() + 1);
-    cs.mut_initial_flush();
-    test.kv()
-        .apply_change_set(&kvengine::ChangeSet::new(cs))
-        .unwrap();
-    test.ingest_sst(100, &[b"a", b"c"], HalfSplitSst::Inline(1));
-    test.ingest_sst(102, &[b"m", b"n"], HalfSplitSst::Inline(1));
-    test.write_rows([b"d", b"e", b"f", b"g"], kvengine::WRITE_CF, 1);
-    test.ctx.cfg.enable_region_bucket = buckets;
-    test.ctx.cfg.region_split_keys = split_keys;
-    test.ctx.cfg.region_split_size = tikv_util::config::ReadableSize(1);
-    test.ctx.cfg.split_region_check_tick_interval = ReadableDuration::secs(1);
-    test.fsm.ticker.update_peer_ticker(&test.ctx.cfg, shard.id);
-
-    let tick = |test: &mut HalfSplitTest| {
-        test.fsm.ticker.schedule(PEER_TICK_SPLIT_CHECK);
-        tick_peer(&mut test.fsm, &mut test.ctx);
-    };
-    let load_check = |test: &mut HalfSplitTest| {
-        let epoch = test.region().get_region_epoch().clone();
-        let mut range = kvproto::kvrpcpb::KeyRange::default();
-        range.set_start_key(test.raw_key(b"a"));
-        range.set_end_key(test.raw_key(b"z"));
-        PeerMsgHandler::new(&mut test.fsm, &mut test.ctx)
-            .on_schedule_half_split_key_range(epoch, range);
-    };
-
-    let validator = test.ctx.global.split_validator.clone();
-    validator.disable(shard.id);
-    tick(&mut test);
-    let stat = &test.fsm.peer.peer_stat;
-    assert_eq!(stat.approximate_size, shard.get_estimated_size().max(1));
-    assert_eq!(stat.approximate_keys, shard.get_estimated_entries());
-    if buckets {
-        match test.next_task() {
-            PdTask::Heartbeat(hb) => {
-                assert!(hb.bucket_stat.is_some());
-                assert_eq!(hb.approximate_size, shard.get_estimated_size().max(1));
-                assert_eq!(hb.approximate_keys, shard.get_estimated_entries());
-            }
-            other => panic!("expected Heartbeat, got {}", other),
-        }
-        test.set_buckets(&[b"a", b"m", b"z"]);
-    }
-    let checked_before = CHECK_SPLIT_COUNTER.all.get();
-    let bucket_before = LOAD_BASE_SPLIT_EVENT.fallback_bucket.get();
-    let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
-    load_check(&mut test);
-    assert_eq!(CHECK_SPLIT_COUNTER.all.get(), checked_before);
-    assert_eq!(LOAD_BASE_SPLIT_EVENT.fallback_bucket.get(), bucket_before);
-    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
-    test.expect_no_task();
-    test.request(CheckPolicy::Scan, Some(b"m"));
-
-    validator.enable(shard.id);
-    load_check(&mut test);
-    if buckets {
-        test.expect_split(b"m", SplitReason::Load);
-    } else {
-        assert_eq!(CHECK_SPLIT_COUNTER.all.get(), checked_before + 1);
-    }
-    tick(&mut test);
-    match test.next_task() {
-        PdTask::AskBatchSplit { reason, .. } => assert_eq!(reason, SplitReason::Size),
-        other => panic!("expected AskBatchSplit, got {}", other),
-    }
 }
 
 #[test]
@@ -3820,6 +3792,13 @@ fn test_on_check_leader(
     if role == Follower {
         fsm.peer.saturate_election_elapsed();
         fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+    } else {
+        raft_ctx
+            .global
+            .readers
+            .pin()
+            .insert(fsm.region_id(), ReadDelegate::from_peer(&fsm.peer));
+        process_role_change_ready(&mut fsm, &mut raft_ctx);
     }
 
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
@@ -3832,6 +3811,122 @@ fn test_on_check_leader(
     }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[rstest]
+#[case::valid_lease(LeaseState::Valid, false, false)]
+#[case::expired_lease(LeaseState::Expired, false, false)]
+#[case::suspect_lease(LeaseState::Suspect, false, false)]
+#[case::epoch_changes(LeaseState::Expired, true, false)]
+#[case::leader_steps_down(LeaseState::Expired, false, true)]
+fn test_check_leader_requires_valid_lease_or_quorum(
+    #[case] lease_state: LeaseState,
+    #[case] change_epoch: bool,
+    #[case] step_down: bool,
+) {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+    raft_ctx
+        .global
+        .readers
+        .pin()
+        .insert(fsm.region_id(), ReadDelegate::from_peer(&fsm.peer));
+    match lease_state {
+        LeaseState::Valid => {
+            process_role_change_ready(&mut fsm, &mut raft_ctx);
+        }
+        LeaseState::Expired => {}
+        LeaseState::Suspect => fsm.peer.raft_group.raft.check_quorum = false,
+    }
+    assert_eq!(fsm.peer.inspect_lease(), lease_state);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shard_ver = fsm.peer.region().get_region_epoch().version;
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::CasualMessage(CasualMessage::CheckLeader {
+            shard_ver,
+            callback: Callback::write(Box::new(move |res| tx.send(res.response).unwrap())),
+        })],
+    );
+
+    if lease_state != LeaseState::Valid {
+        // The local peer still thinks it is leader, but cannot succeed alone.
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(fsm.peer.raft_group.raft.pending_read_count(), 1);
+        if change_epoch {
+            let mut region = fsm.peer.region().clone();
+            region.mut_region_epoch().version += 1;
+            fsm.peer.mut_store().set_region(region);
+        }
+        if step_down {
+            let term = fsm.peer.term();
+            fsm.peer.raft_group.raft.become_follower(term + 1, 2);
+        } else {
+            // One follower response, together with the leader, forms a quorum.
+            let context = fsm
+                .peer
+                .raft_group
+                .raft
+                .msgs
+                .iter()
+                .find(|msg| msg.get_msg_type() == MessageType::MsgHeartbeat)
+                .unwrap()
+                .get_context()
+                .to_vec();
+            let mut response = raft_proto::eraftpb::Message::default();
+            response.set_msg_type(MessageType::MsgHeartbeatResponse);
+            response.set_from(2);
+            response.set_to(fsm.peer.peer_id());
+            response.set_term(fsm.peer.term());
+            response.set_context(context.into());
+            fsm.peer.raft_group.step(response).unwrap();
+        }
+        fsm.peer.handle_raft_ready(&mut raft_ctx, None);
+    }
+
+    let response = rx.try_recv().unwrap();
+    let header = response.get_header();
+    if step_down {
+        assert!(header.get_error().has_stale_command());
+    } else if change_epoch {
+        assert!(header.get_error().has_epoch_not_match());
+    } else {
+        assert!(!header.has_error(), "{:?}", header.get_error());
+    }
+    assert!(response.get_responses().is_empty());
+    mark_shutdown();
+}
+
+#[test]
+fn test_check_leader_preserves_error_when_read_index_is_unsafe() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.pending_merge_state = Some(Default::default());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_check_leader(
+        0,
+        Callback::read(Box::new(move |res| tx.send(res.response).unwrap())),
+    );
+    let response = rx.try_recv().unwrap();
+    let err = response.get_header().get_error();
+    assert!(err.has_read_index_not_ready());
+    assert!(
+        err.get_message()
+            .contains("can not read index due to merge")
+    );
+    assert_eq!(fsm.peer.raft_group.raft.pending_read_count(), 0);
     mark_shutdown();
 }
 
@@ -4618,10 +4713,6 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_string());
     cs.set_property_value(meta2_bytes.to_vec());
 
-    let mut custom_builder = CustomBuilder::new();
-    custom_builder.set_change_set(&cs);
-    let custom_req = custom_builder.build();
-
     let mut entry = raft::eraftpb::Entry::default();
     entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
     entry.set_term(fsm.peer.term());
@@ -4630,7 +4721,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
         assert!(matches!(
-            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req),
+            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, cs, false),
             PreprocessResult::Ok
         ));
     }
@@ -4690,10 +4781,6 @@ fn test_preprocess_change_set_rejects_legacy_ingest_overlap() {
     );
     ingest_files.mut_table_creates().push(new_table(101));
 
-    let mut custom_builder = CustomBuilder::new();
-    custom_builder.set_change_set(&legacy_ingest);
-    let custom_req = custom_builder.build();
-
     let mut entry = raft::eraftpb::Entry::default();
     entry.set_index(meta_seq + 2);
     entry.set_term(fsm.peer.term());
@@ -4702,7 +4789,7 @@ fn test_preprocess_change_set_rejects_legacy_ingest_overlap() {
     let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
     let result = {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
-        preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req)
+        preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, legacy_ingest, false)
     };
     assert!(matches!(
         result,
@@ -4869,10 +4956,6 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_string());
     cs.set_property_value(vec![]);
 
-    let mut custom_builder = CustomBuilder::new();
-    custom_builder.set_change_set(&cs);
-    let custom_req = custom_builder.build();
-
     let mut entry = raft::eraftpb::Entry::default();
     entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
     entry.set_term(fsm.peer.term());
@@ -4881,7 +4964,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
         assert!(matches!(
-            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req),
+            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, cs, false),
             PreprocessResult::Rejected {
                 reason: RejectedReason::PreprocessError,
                 ..

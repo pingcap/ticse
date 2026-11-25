@@ -26,17 +26,19 @@ use concurrency_manager::ConcurrencyManager;
 use futures::executor::block_on;
 use health_controller::HealthController;
 use kvproto::pdpb::RegionHeartbeatResponse;
-use pd_client::{Error, PdClient, PdFuture};
+use pd_client::{Error, PdClient, PdFuture, keyspace::init_keyspace_manager};
 use raftstore::store::SplitConfigManager;
 use resource_control::TransferLeaderLimiter;
 use resource_metering::CollectorRegHandle;
 use security::GetSecurityManager;
 use tempfile::TempDir;
+use test_pd_client::TestPdClient;
 use tikv_util::{box_err, time::Instant};
 use tokio::sync::Mutex;
 use txn_types::{ClusterGcStates, DEFAULT_KEYSPACE_ID, GcState, NULL_KEYSPACE_ID};
 use yatp::task::future;
 
+use super::GC_SAFE_POINT_METRICS_TEST_LOCK;
 use crate::{
     RaftRouter,
     store::{
@@ -96,6 +98,12 @@ impl TestPdRunnerSuite {
         rf_store_cfg: Config,
         enable_safe_point_v2: bool,
     ) -> TestPdRunnerSuite {
+        // GC metrics resolve keyspace names even without storage-size data.
+        init_keyspace_manager(
+            Arc::new(TestPdClient::new(1, false)),
+            &pd_client::Config::default(),
+        );
+
         let (peer_sender, _) = crate::raft_router_peer_channel(0);
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
@@ -123,7 +131,7 @@ impl TestPdRunnerSuite {
         let auto_split_controller =
             AutoSplitController::new(SplitConfigManager::default(), 1, 1, None);
         let collector_reg_handle = CollectorRegHandle::new_for_test();
-        let split_validator = SplitValidator::default();
+        let split_validator = SplitValidator::new();
         let pd_runner = PdRunner::new(
             &rf_store_cfg,
             cold_region_cfg_tracker,
@@ -185,32 +193,6 @@ impl Drop for TestPdRunnerSuite {
 }
 
 #[test]
-fn test_change_split_updates_shared_split_validator() {
-    let (handler_tx, handler_rx) = std::sync::mpsc::channel();
-    let suite = TestPdRunnerSuite::with_pd_client(Arc::new(WatchPdClient {
-        heartbeat_handler_tx: Some(handler_tx),
-        ..WatchPdClient::new()
-    }));
-    let validator = suite.split_validator.clone();
-    suite
-        .pd_worker
-        .scheduler()
-        .schedule(PdTask::DestroyPeer {
-            region_id: 1,
-            keyspace_id: None,
-        })
-        .unwrap();
-    let handler = handler_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-    for enabled in [false, true] {
-        let mut response = RegionHeartbeatResponse::default();
-        response.set_region_id(1);
-        response.mut_change_split().set_auto_split_enabled(enabled);
-        handler(response);
-        assert_eq!(validator.is_disabled(1), !enabled);
-    }
-}
-
-#[test]
 fn test_update_gc_safe_point_avoiding_concurrent_running() {
     struct MockPdClient {
         result_rx: Arc<Mutex<tokio::sync::mpsc::Receiver<pd_client::Result<ClusterGcStates>>>>,
@@ -242,6 +224,7 @@ fn test_update_gc_safe_point_avoiding_concurrent_running() {
             })
         }
     }
+    let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
     let (tx, rx) = tokio::sync::mpsc::channel(10);
     let pd = Arc::new(MockPdClient {
         result_rx: Arc::new(Mutex::new(rx)),
@@ -409,6 +392,32 @@ impl PdClient for WatchPdClient {
     }
 }
 
+#[test]
+fn test_change_split_updates_shared_split_validator() {
+    let (handler_tx, handler_rx) = std::sync::mpsc::channel();
+    let suite = TestPdRunnerSuite::with_pd_client(Arc::new(WatchPdClient {
+        heartbeat_handler_tx: Some(handler_tx),
+        ..WatchPdClient::new()
+    }));
+    let region_id = 1;
+    suite
+        .pd_worker
+        .scheduler()
+        .schedule(PdTask::DestroyPeer {
+            region_id,
+            keyspace_id: None,
+        })
+        .unwrap();
+    let handler = handler_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    for enabled in [false, true] {
+        let mut response = RegionHeartbeatResponse::default();
+        response.set_region_id(region_id);
+        response.mut_change_split().set_auto_split_enabled(enabled);
+        handler(response);
+        assert_eq!(suite.split_validator.is_disabled(region_id), !enabled);
+    }
+}
+
 fn watch_upsert(id: u32, point: u64) -> txn_types::GcStateChange {
     txn_types::GcStateChange::Upsert(GcState::new(
         id,
@@ -459,6 +468,7 @@ fn test_gc_watch_streams_without_polling() {
 
 #[test]
 fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
+    let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
     let pd = Arc::new(WatchPdClient::new());
     let first = pd.stream();
     let next = pd.stream();
@@ -648,6 +658,7 @@ fn test_gc_watch_failures_retry_without_polling() {
 
 #[test]
 fn test_gc_watch_disabled_retains_get_all_and_legacy_fallback() {
+    let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
     for enable_safe_point_v2 in [false, true] {
         let pd = Arc::new(WatchPdClient::new());
         let suite = TestPdRunnerSuite::with_config_and_legacy(

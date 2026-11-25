@@ -11,7 +11,7 @@ use tikv_util::{
     defer,
 };
 
-use super::{i_to_key, i_to_keyspace_key, i_to_val};
+use super::{FailpointGuard, i_to_key, i_to_keyspace_key, i_to_val};
 use crate::cases::alloc_node_id;
 
 #[test]
@@ -87,6 +87,9 @@ fn test_resume_failed_compaction() {
 // is set, then drops once it is removed.
 #[test]
 fn test_resume_failed_file_gc_compaction() {
+    // Keep normal disk space independent of the host, including after recovery.
+    let _disk_space =
+        FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);
@@ -159,6 +162,9 @@ fn test_resume_failed_file_gc_compaction() {
 // file-GC off permanently.
 #[test]
 fn test_file_gc_skipped_on_critical_low_space() {
+    // Keep normal disk space independent of the host, including after recovery.
+    let _disk_space =
+        FailpointGuard::new().cfg("mock_disk_space_stats", "return(1000000000,500000000)");
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.file_gc_compaction_check_tick_interval = ReadableDuration::millis(100);

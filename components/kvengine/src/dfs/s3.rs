@@ -2627,6 +2627,10 @@ impl Dfs for S3Fs {
         self.prefix.clone()
     }
 
+    fn copy_source_is_local(&self) -> bool {
+        true
+    }
+
     fn get_storage_name(&self) -> String {
         self.get_bucket()
     }

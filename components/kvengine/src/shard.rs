@@ -16,10 +16,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{
-    ApiV2,
-    api_v2::{KEYSPACE_PREFIX_LEN, TXN_KEY_PREFIX},
-};
+use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
@@ -1136,61 +1133,8 @@ impl Shard {
         Some(self.to_outer_key(candidate_keys[split_idx].as_ref()))
     }
 
-    /// Returns sorted, distinct outer keys for a Scan half split within the
-    /// intersection of the shard and the live region's raw outer range. Each
-    /// candidate has an earlier physical key proven by SST index metadata in
-    /// that range. Data blocks and blob values are never read, including for
-    /// IA. Returns an error if an overlapping SST index cannot be read.
-    pub fn get_scan_split_keys(&self, region_range: &ShardRange) -> Result<Vec<Bytes>> {
-        let Some((start, end)) = self.intersect_inner_range(region_range) else {
-            return Ok(Vec::new());
-        };
-        let end = end.as_ref();
-        let data = self.get_data();
-        let mut candidates = Vec::new();
-        for cf in WRITE_CF..=LOCK_CF {
-            let tables = data
-                .get_cf(cf)
-                .levels
-                .iter()
-                .flat_map(|level| level.tables.iter())
-                .chain(data.l0_tbls.iter().filter_map(|l0| l0.get_cf(cf).as_ref()));
-            for tbl in tables {
-                if tbl.biggest() < start || tbl.smallest() >= end {
-                    continue;
-                }
-                let idx = tbl.try_load_index(true)?;
-                // Index keys are actual first keys of blocks, not separators.
-                // Include the first block key >= start even if sampling would
-                // miss it. A block starting before start proves no data inside
-                // the live range, including when its SST straddles start.
-                let first = idx.seek_block_bigger_or_equal(start);
-                let end_block = idx.seek_block_bigger_or_equal(end);
-                if first < end_block {
-                    // Split children can cover only a few blocks of a shared
-                    // parent SST. Sample within that child's block interval.
-                    let step = ((end_block - first) / 64).max(1);
-                    for i in (first..end_block).step_by(step) {
-                        candidates.push(idx.clone_block_key(i));
-                    }
-                }
-            }
-        }
-        // Keep a key equal to start as evidence of left-side data. Skipping
-        // the earliest distinct key *inside* the range makes every returned
-        // key strictly interior with a proven key on each side of the split.
-        candidates.retain(|key| key.as_ref() >= start && key.as_ref() < end);
-        candidates.sort_by(|a, b| a.as_ref().cmp(&b.as_ref()));
-        candidates.dedup();
-        Ok(candidates
-            .into_iter()
-            .skip(1)
-            .map(|key| self.to_outer_key(key.as_ref()))
-            .collect())
-    }
-
     fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Bytes {
-        self.range.to_outer_key(inner_key).into()
+        [self.keyspace_prefix(), inner_key.deref()].concat().into()
     }
 
     fn get_candidate_inner_keys(&self, bucket_size: u64) -> Vec<OwnedInnerKey> {
@@ -1917,6 +1861,7 @@ impl Shard {
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(CompactionPriority::L0 {
                     score,
+                    size_triggered: false,
                     file_candidate: None,
                 });
                 return;
@@ -1941,6 +1886,7 @@ impl Shard {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 {
                     score,
+                    size_triggered: true,
                     file_candidate: None,
                 }
             } else {
@@ -1969,6 +1915,7 @@ impl Shard {
                     fail::fail_point!("refresh_compaction_priority_for_l0", |_| {
                         Some(CompactionPriority::L0 {
                             score: 2.0,
+                            size_triggered: false,
                             file_candidate: None,
                         })
                     });
@@ -2989,6 +2936,7 @@ impl Shard {
             }
             *priority = Some(CompactionPriority::L0 {
                 score: file_gc_priority_score(ratio),
+                size_triggered: false,
                 file_candidate: Some(candidate_id),
             });
         }
@@ -3516,6 +3464,13 @@ impl Shard {
         builder.set_mem_tbls(mem_tbls);
         builder.set_lock_txn_files(lock_txn_files);
         self.set_data(builder.build());
+    }
+
+    pub(crate) fn keyspace_prefix(&self) -> &[u8] {
+        if self.keyspace_id > 0 {
+            return &self.outer_start[0..KEYSPACE_PREFIX_LEN];
+        }
+        &[]
     }
 
     /// Whether the shard is empty.
@@ -5473,66 +5428,16 @@ impl ShardRange {
         InnerKey::from_outer_end_key(&self.outer_end)
     }
 
-    /// Intersects an outer range with this shard and its own keyspace before
-    /// stripping prefixes. Inner keys from different keyspaces do not preserve
-    /// outer-key ordering. Empty outer ends mean unbounded ranges.
-    pub fn intersect_inner_range<'a>(
-        &'a self,
-        region_range: &'a ShardRange,
-    ) -> Option<(InnerKey<'a>, OwnedInnerKey)> {
-        let start = cmp::max(self.outer_start.as_ref(), region_range.outer_start.as_ref());
-        let end = match (self.outer_end.is_empty(), region_range.outer_end.is_empty()) {
-            (true, _) => &region_range.outer_end,
-            (_, true) => &self.outer_end,
-            (false, false) => cmp::min(&self.outer_end, &region_range.outer_end),
-        };
-        if !end.is_empty() && start >= end.as_ref() {
-            return None;
-        }
-        let inner_end = if let Some(prefix) = ApiV2::get_keyspace_prefix(&self.outer_start) {
-            // A transaction prefix ends at its lexicographic successor,
-            // including y for x\xff\xff\xff.
-            let prefix_end = keys::next_key(prefix);
-            if start >= prefix_end.as_slice() {
-                return None;
-            }
-            if end.is_empty() || end.as_ref() >= prefix_end.as_slice() {
-                Bytes::from_static(GLOBAL_SHARD_END_KEY)
-            } else {
-                end.slice(KEYSPACE_PREFIX_LEN..)
-            }
-        } else if self.outer_start.as_ref() < [TXN_KEY_PREFIX + 1].as_slice() {
-            // A short x-prefixed key precedes its first transaction key.
-            let mut first_txn_key = [TXN_KEY_PREFIX, 0, 0, 0];
-            if self.outer_start.first() == Some(&TXN_KEY_PREFIX) {
-                first_txn_key[..self.outer_start.len()].copy_from_slice(&self.outer_start);
-            }
-            if start >= first_txn_key.as_slice() {
-                return None;
-            }
-            if end.is_empty() || end.as_ref() >= first_txn_key.as_slice() {
-                Bytes::copy_from_slice(&first_txn_key)
-            } else {
-                end.clone()
-            }
-        } else if end.is_empty() {
-            Bytes::from_static(GLOBAL_SHARD_END_KEY)
-        } else {
-            end.clone()
-        };
-        Some((
-            InnerKey::from_outer_key(start),
-            OwnedInnerKey::from_normalized(inner_end),
-        ))
-    }
-
-    /// Returns the transaction keyspace prefix present in the shard start.
     pub fn keyspace_prefix(&self) -> &[u8] {
-        ApiV2::get_keyspace_prefix(&self.outer_start).unwrap_or_default()
+        &self.outer_start[..self.keyspace_prefix_len()]
     }
 
     pub(crate) fn keyspace_prefix_len(&self) -> usize {
-        self.keyspace_prefix().len()
+        if self.keyspace_id > 0 {
+            KEYSPACE_PREFIX_LEN
+        } else {
+            0
+        }
     }
 
     pub fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Vec<u8> {
@@ -5598,6 +5503,7 @@ mod tests {
                     tests::{build_table, new_schema},
                 },
                 file::File,
+                fts::FtsPreparedDocCache,
             },
             txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
         };
@@ -5633,6 +5539,7 @@ mod tests {
             columnar_file_cache: None,
             fts_cache: table::fts::FtsCache::disabled(),
             fts_delta_cache: table::fts::FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Enabled(ia_mgr.clone(), Arc::new(vec![meta_dir.path().into()])),
@@ -5859,181 +5766,6 @@ mod tests {
         shard.set_data(builder.build());
         shard.refresh_states();
         shard
-    }
-
-    #[test]
-    fn test_intersect_inner_range() {
-        type Bounds = (&'static [u8], &'static [u8]);
-        let merged: Bounds = (b"x\0\0\x01a", b"x\0\0\x02z");
-        let end = GLOBAL_SHARD_END_KEY;
-        let cases: &[(Bounds, Bounds, Option<Bounds>)] = &[
-            ((b"a", b"m"), (b"c", b"z"), Some((b"c", b"m"))),
-            ((b"m", b"z"), (b"a", b"m"), None),
-            ((b"a", b"m"), (b"m", b"z"), None),
-            ((b"a", b"w"), (b"", b""), Some((b"a", b"w"))),
-            ((b"a", b""), (b"m", b"w"), Some((b"m", b"w"))),
-            (merged, (b"x\0\0\x01m", b"x\0\0\x02c"), Some((b"m", end))),
-            (merged, (b"x\0\0\x02a", b""), None),
-            ((b"x\0\0\x01a", b""), (b"", b"t_900"), None),
-            (
-                (b"", b"x\0\0\x02z"),
-                (b"t_900", b""),
-                Some((b"t_900", b"x\0\0\0")),
-            ),
-            ((b"", b""), (b"x\0\0\x01a", b""), None),
-            (
-                (b"x\0\0\0ta", b"x\0\0\0tz"),
-                (b"", b""),
-                Some((b"ta", b"tz")),
-            ),
-            ((b"za", b"zz"), (b"zb", b""), Some((b"zb", b"zz"))),
-            ((b"za", b""), (b"", b""), Some((b"za", end))),
-            ((b"x", b"xz"), (b"", b""), Some((b"x", b"x\0\0\0"))),
-            ((b"x", b"xz"), (b"x\0\0\0a", b""), None),
-            (
-                (b"xz", b"y"),
-                (b"xz\0", b"xz\0\0a"),
-                Some((b"xz\0", b"xz\0\0")),
-            ),
-            ((b"x\0\0\xffa", b"x\0\x01"), (b"", b""), Some((b"a", end))),
-            ((b"x\xff\xff\xffa", b"y"), (b"", b"y"), Some((b"a", end))),
-            ((b"x\xff\xff\xffa", b"z"), (b"y", b""), None),
-        ];
-        for &(shard, live, expected) in cases {
-            let shard = ShardRange::new(shard.0, shard.1);
-            let live = ShardRange::new(live.0, live.1);
-            let intersection = shard.intersect_inner_range(&live);
-            assert_eq!(
-                intersection
-                    .as_ref()
-                    .map(|(start, end)| (&**start, end.to_vec())),
-                expected.map(|(start, end)| (start, end.to_vec())),
-                "shard={shard:?}, live={live:?}"
-            );
-        }
-    }
-
-    fn new_scan_split_test_shard(range: ShardRange) -> Shard {
-        Shard::new(
-            1,
-            &pb::Properties::new(),
-            1,
-            range,
-            0,
-            Arc::new(Options::default()),
-            &MasterKey::new(&[1u8; 32]),
-            Arc::new(EncryptionKeyManager::new()),
-        )
-    }
-
-    #[test]
-    fn test_scan_split_keys_shared_parent_sst() {
-        let outer_key = |key: &[u8]| [b"x\0\0\x01".as_slice(), key].concat();
-        let shard = new_scan_split_test_shard(ShardRange::new(&outer_key(b"a"), &outer_key(b"z")));
-        let mut builder = table::sstable::Builder::new(
-            100,
-            128,
-            NO_COMPRESSION,
-            0,
-            table::ChecksumType::Crc32,
-            None,
-        );
-        let value = Value::new_with_meta_version(0, 1, 0, &[b'v'; 128]);
-        for index in 0..200 {
-            builder
-                .add(
-                    InnerKey::from_inner_buf(format!("k_{index:03}").as_bytes()),
-                    &value,
-                    None,
-                )
-                .unwrap();
-        }
-        let mut buf = Vec::new();
-        builder.finish(0, &mut buf).unwrap();
-        let file = futures::executor::block_on(InMemFile::new_async(100, buf.into()));
-        let table =
-            SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap();
-        assert_eq!(table.load_index(true).num_blocks(), 200);
-        let mut write_cf = ShardCfBuilder::new(WRITE_CF);
-        write_cf.add_table(table, 1);
-        let mut data = ShardDataBuilder::new(shard.get_data());
-        data.set_cfs([
-            write_cf.build(),
-            ShardCf::new(LOCK_CF),
-            ShardCf::new(EXTRA_CF),
-        ]);
-        shard.set_data(data.build());
-
-        let full = shard.get_scan_split_keys(&shard).unwrap();
-        assert_eq!(full[full.len() / 2].as_ref(), outer_key(b"k_102"));
-        assert!(shard.get_suggest_split_key(0).is_some());
-        // A table-wide step of three would miss both interior keys of the child.
-        for (start, end, expected) in [
-            (b"k_100".as_slice(), b"k_103", &["k_101", "k_102"][..]),
-            (b"k_100", b"k_101", &[]),
-            (b"k_100a", b"k_102", &[]),
-            (b"k_200", b"k_210", &[]),
-        ] {
-            let child = ShardRange::new(&outer_key(start), &outer_key(end));
-            let expected: Vec<_> = expected
-                .iter()
-                .map(|key| Bytes::from(outer_key(key.as_bytes())))
-                .collect();
-            assert_eq!(shard.get_scan_split_keys(&child).unwrap(), expected);
-        }
-    }
-
-    #[rstest::rstest]
-    #[case::classic(b"", b"")]
-    #[case::classic_high(b"", b"z")]
-    #[case::txn_zero(b"x\0\0\0", b"t")]
-    #[case::txn_reserved(b"x\xff\xff\xff", b"t")]
-    fn test_scan_split_keys_merge_small_l0_indexes(
-        #[case] prefix: &[u8],
-        #[case] inner_prefix: &[u8],
-    ) {
-        let inner_key = |byte| [inner_prefix, &[byte]].concat();
-        let outer_key = |byte| [prefix, &inner_key(byte)].concat();
-        let shard = new_scan_split_test_shard(ShardRange::new(&outer_key(b'b'), &outer_key(b'h')));
-        assert!(shard.get_scan_split_keys(&shard).unwrap().is_empty());
-
-        let value = Value::new_with_meta_version(0, 1, 0, &[b'v'; 128]);
-        let mut tables = Vec::new();
-        for (id, cf, keys) in [(100, WRITE_CF, b"abdfh"), (101, LOCK_CF, b"bcdfg")] {
-            let mut builder = table::sstable::L0Builder::new(
-                id,
-                128,
-                id.into(),
-                table::ChecksumType::Crc32,
-                None,
-            );
-            for key in keys {
-                builder
-                    .add(cf, InnerKey::from_inner_buf(&inner_key(*key)), &value, None)
-                    .unwrap();
-            }
-            let (_, buf) = builder.finish().unwrap();
-            let table = L0Table::new(
-                Arc::new(InMemFile::new(id, buf)),
-                BlockCache::None,
-                false,
-                EncryptionState::Disabled,
-            )
-            .unwrap()
-            .unwrap();
-            tables.push(table);
-        }
-        let mut data = ShardDataBuilder::new(shard.get_data());
-        data.set_l0_tbls(tables);
-        shard.set_data(data.build());
-        assert!(shard.get_suggest_split_key(0).is_none());
-        let expected = [b'c', b'd', b'f', b'g'].map(|byte| Bytes::from(outer_key(byte)));
-        assert_eq!(shard.get_scan_split_keys(&shard).unwrap(), expected);
-        let live = ShardRange::new(&outer_key(b'd'), &outer_key(b'g'));
-        assert_eq!(
-            shard.get_scan_split_keys(&live).unwrap(),
-            [Bytes::from(outer_key(b'f'))]
-        );
     }
 
     #[test]
