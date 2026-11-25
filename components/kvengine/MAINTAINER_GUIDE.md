@@ -1088,9 +1088,9 @@ Why:
 - Base size and level ratios determine pressure.
 - File GC can admit a shard-owned L1 SST above its usual byte limit when
   latest L1 deletions and mature history exceed the configured fraction of
-  all input records. L1 deletions count only when the merge can drop them
-  (safe point past L1 `max_ts`, no deeper overlap). L2 history counts in mature,
-  shard-owned SSTs. Neighbor expansion is skipped so only the evaluated files are merged.
+  all input records. L1 deletions count once the safe point passes L1 `max_ts`,
+  even when deeper overlap requires retaining their markers in L2. L2 history
+  counts in mature, shard-owned SSTs. Only the evaluated files are merged.
 
 Why:
 

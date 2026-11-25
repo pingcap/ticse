@@ -127,9 +127,9 @@ pub struct Config {
     /// `compaction_old_data_ratio`; more sensitive since any single file at
     /// this ratio triggers.
     pub file_gc_compaction_ratio: f64,
-    /// Above its normal byte-overlap budget, an L1 input must strictly exceed
-    /// this reclaimable fraction of all L1+L2 records. Mature history counts,
-    /// as do latest L1 deletions when no deeper file overlaps the merge.
+    /// Above its byte-overlap budget, an L1 merge qualifies when mature L1
+    /// deletions and eligible history strictly exceed this fraction of all
+    /// L1+L2 input records.
     pub file_gc_l1_input_reclaim_ratio: f64,
     /// Skip a file-level GC candidate when its lower-level overlap exceeds this
     /// multiple of its own size: thin-spread reclaimable data helps scans

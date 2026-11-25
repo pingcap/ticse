@@ -629,10 +629,10 @@ fn test_tombstone_candidate_level_finds_l1_candidate() {
 }
 
 #[rstest::rstest]
-#[case::no_deeper_overlap(false, 61)]
-#[case::deeper_overlap(true, 91)]
+#[case::first_l2_file(0.40, 61)]
+#[case::both_l2_files(0.55, 91)]
 fn test_l1_gc_wakes_when_enough_l2_history_matures(
-    #[case] deeper_overlap: bool,
+    #[case] threshold: f64,
     #[case] first_safe_point: u64,
 ) {
     let engine = new_engine_with_ratio(0.75);
@@ -642,19 +642,15 @@ fn test_l1_gc_wakes_when_enough_l2_history_matures(
     let newer = build_sst_with_old_versions(&engine, 145, 0, 60, 90);
     let older = build_sst_with_old_versions(&engine, 146, 60, 280, 60);
     opts.set_file_gc_compaction_max_overlap_ratio(f64::MIN_POSITIVE);
-    opts.set_file_gc_l1_input_reclaim_ratio(0.40);
-    let mut levels = vec![(1, vec![deletes]), (2, vec![newer, older])];
-    if deeper_overlap {
-        // L3 overlaps only L2. The merge keeps all 120 L1 deletions.
-        levels.push((3, vec![build_sst_with_tombs(&engine, 147, 275, 280, 30, 0)]));
-    }
+    opts.set_file_gc_l1_input_reclaim_ratio(threshold);
+    let levels = vec![(1, vec![deletes]), (2, vec![newer, older])];
     let child = new_narrow_range_shard(&engine, 0, 120);
     install_write_cf_levels(&child, levels.clone());
     // The 220 old records belong to an SST shared across the split.
     assert_eq!(child.find_file_gc_candidate_level(100), None);
     let shard = install_layout(&engine, vec![], levels);
-    // At 61, 220 old versions and 120 droppable deletions would clear 40% of
-    // 680 records. If the deletions must stay, all 280 old versions mature at 91.
+    // The 120 L1 deletions plus mature L2 history cover 340/680 records at
+    // safe point 61 and 400/680 at 91.
     assert_eq!(shard.file_gc_candidate_min_max_ts(), first_safe_point);
     assert_eq!(
         shard.find_file_gc_candidate_level(first_safe_point - 1),
@@ -1318,7 +1314,13 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
     engine
         .opts
         .set_file_gc_compaction_max_overlap_ratio(lower.size() as f64 / deletes.size() as f64);
-    let levels = vec![(1, vec![deletes, neighbor]), (2, vec![lower])];
+    // L3 touches only the L2 tail. The writer must retain the 120 L1 markers.
+    let deeper = build_sst_with_tombs(&engine, 614, 275, 280, 30, 0);
+    let levels = vec![
+        (1, vec![deletes, neighbor]),
+        (2, vec![lower]),
+        (3, vec![deeper]),
+    ];
     let child = new_narrow_range_shard(&engine, 119, 120);
     install_write_cf_levels(&child, levels.clone());
     let shard = install_layout(&engine, vec![], levels);
@@ -1345,6 +1347,11 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
     assert!(comp.get_bottom_deletes().contains(&612));
     // Rewritten, not moved down: no output table reuses the candidate id.
     assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 611));
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    let output = prepared.ln_tables.values();
+    assert_eq!(output.clone().map(|t| t.latest_tombs).sum::<u32>(), 120);
+    // The 120 covered L2 values are gone; the other 160 values remain.
+    assert_eq!(output.map(|t| t.entries + t.old_entries).sum::<u32>(), 280);
 }
 
 // The crown-jewel correctness pair: a file-gc merge must KEEP the latest

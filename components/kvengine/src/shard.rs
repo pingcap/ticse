@@ -2805,7 +2805,7 @@ impl Shard {
         let min_safe_point = if within_byte_limit {
             tbl.max_ts
         } else if level == 1 {
-            self.l1_input_reclaim_safe_point(scf, tbl, overlapping_tables)?
+            self.l1_input_reclaim_safe_point(tbl, overlapping_tables)?
         } else {
             return None;
         };
@@ -2816,15 +2816,9 @@ impl Shard {
         })
     }
 
-    /// Earliest safe point where the reclaimable share of this exact merge
-    /// input exceeds the threshold. Shared SSTs provide no shard-local
-    /// garbage counts.
-    fn l1_input_reclaim_safe_point(
-        &self,
-        scf: &ShardCf,
-        tbl: &SsTable,
-        overlapping: &[SsTable],
-    ) -> Option<u64> {
+    /// Earliest safe point where mature L1 deletions and eligible history
+    /// exceed the threshold across this merge input.
+    fn l1_input_reclaim_safe_point(&self, tbl: &SsTable, overlapping: &[SsTable]) -> Option<u64> {
         if tbl.entries == 0 || !self.contains_bound(tbl.data_bound()) {
             return None;
         }
@@ -2849,14 +2843,10 @@ impl Shard {
         if qualifies(reclaimable) {
             return Some(tbl.max_ts);
         }
-        if tbl.latest_tombs > 0
-            && !scf.has_overlap_below_inputs(1, std::slice::from_ref(tbl), overlapping)
-        {
-            reclaimable += u64::from(tbl.latest_tombs);
-            if qualifies(reclaimable) {
-                // SQL deletes at the safe point are retained by the writer.
-                return tbl.max_ts.checked_add(1);
-            }
+        reclaimable += u64::from(tbl.latest_tombs);
+        if qualifies(reclaimable) {
+            // Count mature deletions even when the writer must keep the marker in L2.
+            return tbl.max_ts.checked_add(1);
         }
         // Overlaps are in key order. Credit their old records as each SST
         // matures, so a newer, unrelated file cannot delay an eligible merge.
