@@ -4,7 +4,7 @@ use std::{fmt::Formatter, mem};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
-use kvengine::{IdVer, table::SnapVersion};
+use kvengine::{IdVer, ShardMeta, table::SnapVersion};
 use kvenginepb::get_any_snap_from_changeset;
 use kvproto::raft_cmdpb::{CustomRequest, RaftCmdRequest};
 use protobuf::Message;
@@ -675,7 +675,8 @@ impl<'a> CustomRaftLog<'a> {
     pub fn is_affect_memtable(
         &self,
         tag: PeerTag,
-        base_version: Option<u64>,
+        log_idx: u64,
+        shard_meta: Option<&ShardMeta>,
         expected_shard_ver: Option<u64>,
     ) -> AffectMemtable {
         match self.get_type() {
@@ -691,7 +692,13 @@ impl<'a> CustomRaftLog<'a> {
                         data_seq: snap.data_sequence,
                     }
                 } else if cs.has_flush() {
-                    AffectMemtable::from_flush(tag, cs.get_flush().version.into(), base_version)
+                    AffectMemtable::from_flush(
+                        tag,
+                        cs.get_flush().version.into(),
+                        shard_meta.map(|meta| meta.base_version),
+                    )
+                } else if shard_meta.is_some_and(|meta| meta.is_clear_keyspace_checkpoint(&cs)) {
+                    AffectMemtable::Persist { data_seq: log_idx }
                 } else if is_change_set_affect_mem_table(&cs) {
                     AffectMemtable::Write
                 } else {
@@ -876,6 +883,11 @@ impl CustomBuilder {
 
 pub fn is_engine_meta_log(data: &[u8]) -> bool {
     data[0] == CustomRaftLogType::EngineMeta as u8
+}
+
+/// Returns whether the custom Raft log is a memtable switch.
+pub fn is_switch_mem_table(data: &[u8]) -> bool {
+    data.first() == Some(&(CustomRaftLogType::SwitchMemTable as u8))
 }
 
 pub fn is_trigger_trim_over_bound(data: &[u8]) -> bool {
@@ -1129,18 +1141,103 @@ mod tests {
         let req = builder.build();
         let custom_log = CustomRaftLog::new_from_data(req.get_data());
         let tag = PeerTag::default();
+        let mut shard_meta = ShardMeta::default();
+        shard_meta.id = 7;
+        shard_meta.ver = 11;
+        shard_meta.base_version = 100;
 
         assert!(matches!(
-            custom_log.is_affect_memtable(tag, Some(100), None),
+            custom_log.is_affect_memtable(tag, 50, Some(&shard_meta), None),
             AffectMemtable::Persist { data_seq: 20 }
         ));
         assert!(matches!(
-            custom_log.is_affect_memtable(tag, Some(100), Some(11)),
+            custom_log.is_affect_memtable(tag, 50, Some(&shard_meta), Some(11)),
             AffectMemtable::Persist { data_seq: 20 }
         ));
         assert!(matches!(
-            custom_log.is_affect_memtable(tag, Some(100), Some(12)),
+            custom_log.is_affect_memtable(tag, 50, Some(&shard_meta), Some(12)),
             AffectMemtable::None
+        ));
+    }
+
+    #[test]
+    fn test_is_affect_memtable_clear_keyspace_checkpoint() {
+        let keyspace_id = 1;
+        let (prefix, end) = api_version::ApiV2::get_txn_keyspace_range(keyspace_id);
+        let mut partial_prefix = prefix.clone();
+        partial_prefix.push(b't');
+
+        let mut shard_meta = ShardMeta::default();
+        shard_meta.id = 7;
+        shard_meta.ver = 11;
+        shard_meta.range = kvengine::ShardRange::new(&prefix, &end);
+        let mut self_parent_meta = shard_meta.clone();
+        self_parent_meta.parent = Some(Box::new(shard_meta.clone()));
+        let tag = PeerTag::default();
+        let log_idx = 55;
+
+        let build_cleanup_log = |done_prefix: &[u8], clear_keyspace: bool| {
+            let mut cs = kvengine::new_change_set(7, 11);
+            cs.set_property_key(kvengine::DEL_PREFIXES_KEY.to_string());
+            cs.set_property_value(
+                kvengine::DeletePrefixes::new_with_keyspace_id(keyspace_id)
+                    .merge_prefix(done_prefix)
+                    .marshal(),
+            );
+            cs.mut_destroy_range().set_clear_keyspace(clear_keyspace);
+            let mut builder = CustomBuilder::new();
+            builder.set_change_set(&cs);
+            builder.build()
+        };
+
+        let full_cleanup = build_cleanup_log(&prefix, true);
+        let full_log = CustomRaftLog::new_from_data(full_cleanup.get_data());
+        assert!(matches!(
+            full_log.is_affect_memtable(tag, log_idx, Some(&shard_meta), None),
+            AffectMemtable::Persist { data_seq: 55 }
+        ));
+        assert!(matches!(
+            full_log.is_affect_memtable(tag, log_idx, Some(&shard_meta), Some(11)),
+            AffectMemtable::Persist { data_seq: 55 }
+        ));
+        assert!(matches!(
+            full_log.is_affect_memtable(tag, log_idx, Some(&shard_meta), Some(12)),
+            AffectMemtable::None
+        ));
+        assert!(matches!(
+            full_log.is_affect_memtable(tag, log_idx, Some(&self_parent_meta), None),
+            AffectMemtable::None
+        ));
+
+        let unmarked = build_cleanup_log(&prefix, false);
+        assert!(matches!(
+            CustomRaftLog::new_from_data(unmarked.get_data()).is_affect_memtable(
+                tag,
+                log_idx,
+                Some(&shard_meta),
+                None,
+            ),
+            AffectMemtable::None
+        ));
+
+        let partial = build_cleanup_log(&partial_prefix, true);
+        assert!(matches!(
+            CustomRaftLog::new_from_data(partial.get_data()).is_affect_memtable(
+                tag,
+                log_idx,
+                Some(&shard_meta),
+                None,
+            ),
+            AffectMemtable::None
+        ));
+
+        // Ensure a non-self parent (split child) still checkpoints.
+        let mut other_parent = ShardMeta::default();
+        other_parent.id = 99;
+        shard_meta.parent = Some(Box::new(other_parent));
+        assert!(matches!(
+            full_log.is_affect_memtable(tag, log_idx, Some(&shard_meta), None),
+            AffectMemtable::Persist { data_seq: 55 }
         ));
     }
 
