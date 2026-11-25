@@ -1,7 +1,14 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+<<<<<<< HEAD
 use std::sync::Arc;
+=======
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+>>>>>>> 495a151788 (coprocessor: drain partial results before server paging (#7160))
 
 use api_version::KvFormat;
 use async_trait::async_trait;
@@ -57,6 +64,8 @@ pub struct ScanExecutor<S: Storage, I: ScanExecutorImpl, F> {
     /// `true` and `next_batch` should be never called again.
     is_ended: bool,
 
+    paging_drain: Option<Arc<AtomicBool>>,
+
     /// The columnar scanner that scans over column storage.
     columnar_scanner: Option<ColumnarScanner>,
 
@@ -110,10 +119,30 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             }),
             columnar_scanner,
             is_ended: false,
+<<<<<<< HEAD
             scan_limiter,
         })
     }
 
+=======
+            paging_drain: None,
+            row_sampler: None,
+        })
+    }
+
+    pub fn attach_paging_drain(&mut self, paging_drain: Option<Arc<AtomicBool>>) {
+        debug_assert!(paging_drain.is_none() || self.columnar_scanner.is_none());
+        self.paging_drain = paging_drain;
+    }
+
+    pub fn sample_rows(&mut self, keep_rate: f64) {
+        self.row_sampler = Some(RowSampler {
+            keep_rate,
+            rng: StdRng::from_entropy(),
+        });
+    }
+
+>>>>>>> 495a151788 (coprocessor: drain partial results before server paging (#7160))
     /// Fills a column vector and returns whether or not all ranges are drained.
     ///
     /// The columns are ensured to be regular even if there are errors during
@@ -228,6 +257,22 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
     async fn next_batch(&mut self, scan_rows: usize) -> BatchExecuteResult {
         assert!(!self.is_ended);
         assert!(scan_rows > 0);
+
+        if self
+            .paging_drain
+            .as_ref()
+            .is_some_and(|drain| drain.load(Ordering::Relaxed))
+        {
+            // The runner requested a page break after consuming a batch. Let
+            // the parent flush its state without moving the scan checkpoint.
+            self.is_ended = true;
+            return BatchExecuteResult {
+                physical_columns: self.imp.build_column_vec(0),
+                logical_rows: Vec::new(),
+                is_drained: Ok(BatchExecIsDrain::PagingDrain),
+                warnings: self.imp.mut_context().take_warnings(),
+            };
+        }
 
         let (logical_columns, is_drained) =
             if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {

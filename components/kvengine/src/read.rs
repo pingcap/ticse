@@ -2240,8 +2240,14 @@ impl SnapAccessCore {
         &self.data.limiter
     }
 
+    /// Returns whether columnar reads are enabled and the snapshot tracks this
+    /// table.
+    pub fn can_read_columnar_table(&self, table_id: i64) -> bool {
+        self.read_columnar && self.data.columnar_table_ids.contains(&table_id)
+    }
+
     pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
-        if !self.read_columnar || !self.data.columnar_table_ids.contains(&table_id) {
+        if !self.can_read_columnar_table(table_id) {
             return None;
         }
         let schema_file = self.data.schema_file.as_ref()?;
