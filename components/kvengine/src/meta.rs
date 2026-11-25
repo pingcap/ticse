@@ -1147,17 +1147,34 @@ impl ShardMeta {
         self.unconverted_l0s = unconverted_l0s.into_iter().collect();
     }
 
+    fn covers_destroyed_keyspace(&self, cs: &pb::ChangeSet) -> bool {
+        if !cs.has_destroy_range() || !cs.get_destroy_range().clear_keyspace {
+            return false;
+        }
+        assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
+        let done = DeletePrefixes::unmarshal(cs.get_property_value(), self.range.keyspace_id);
+        done.covers_keyspace_shard(&self.range)
+    }
+
+    /// Returns whether `cs` is a whole-keyspace cleanup that advances
+    /// `data_persisted_log_index()` without a flush.
+    pub fn is_clear_keyspace_checkpoint(&self, cs: &pb::ChangeSet) -> bool {
+        if !cs.has_destroy_range() || !cs.get_destroy_range().clear_keyspace {
+            return false;
+        }
+        // A self-parent still pins `data_persisted_log_index()` to
+        // `parent.data_sequence`.
+        self.parent.as_deref().is_none_or(|p| p.id != self.id)
+            && cs.get_property_key() == DEL_PREFIXES_KEY
+            && self.covers_destroyed_keyspace(cs)
+    }
+
     /// Clears a fully covered, permanently retired keyspace after preprocessing
     /// its DestroyRange. Returns whether cleanup occurred. The caller must
     /// persist a full metadata checkpoint; historical metadata diff replay must
     /// not invoke this cleanup.
     pub fn clear_destroyed_keyspace(&mut self, cs: &pb::ChangeSet, term: u64) -> bool {
-        if !cs.get_destroy_range().clear_keyspace {
-            return false;
-        }
-        assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
-        let done = DeletePrefixes::unmarshal(cs.get_property_value(), self.range.keyspace_id);
-        if !done.covers_keyspace_shard(&self.range) {
+        if !self.covers_destroyed_keyspace(cs) {
             return false;
         }
         self.files.clear();

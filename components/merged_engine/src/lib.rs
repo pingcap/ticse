@@ -2101,8 +2101,8 @@ impl MergedEngine {
                 preprocessed_ok,
                 entry_is_empty,
                 preprocess_cmd.as_ref(),
+                log_index,
                 preprocessor_ref.shard_meta.as_ref(),
-                ctx.apply_msgs.get_last_change_set(),
             );
 
             if log_index + 1 < high
@@ -2300,22 +2300,15 @@ impl MergedEngine {
         preprocessed_ok: bool,
         entry_is_empty: bool,
         cmd: Option<&RaftCmdRequest>,
+        log_idx: u64,
         shard_meta: Option<&ShardMeta>,
-        last_change_set: Option<&kvenginepb::ChangeSet>,
     ) {
-        let log_idx = progress.synced_index;
-        let affect_memtable = if !preprocessed_ok || entry_is_empty {
+        debug_assert_eq!(progress.synced_index, log_idx);
+        let affect_memtable = if preprocessed_ok && !entry_is_empty {
+            get_affect_memtable(tag, cmd, log_idx, shard_meta)
+        } else {
             // Conf changes or failed commands.
             AffectMemtable::None
-        } else if is_whole_keyspace_cleanup_checkpoint(
-            progress.region_id,
-            log_idx,
-            shard_meta,
-            last_change_set,
-        ) {
-            AffectMemtable::Persist { data_seq: log_idx }
-        } else {
-            get_affect_memtable(tag, cmd, shard_meta.map(|meta| meta.base_version))
         };
         progress.persist_progress.update(log_idx, affect_memtable);
     }
@@ -2894,30 +2887,13 @@ fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdReques
     Some(cmd)
 }
 
-// Whole-keyspace cleanup checkpoints `shard_meta.data_sequence` at `log_idx`
-// without a flush. Relies on `preprocess_change_set` pushing
-// `ApplyMsg::PrepareChangeSet` as the last message for this entry.
-fn is_whole_keyspace_cleanup_checkpoint(
-    region_id: u64,
-    log_idx: u64,
-    shard_meta: Option<&ShardMeta>,
-    last_change_set: Option<&kvenginepb::ChangeSet>,
-) -> bool {
-    shard_meta.is_some_and(|meta| meta.data_persisted_log_index() == log_idx)
-        && last_change_set.is_some_and(|cs| {
-            cs.shard_id == region_id
-                && cs.sequence == log_idx
-                && cs.has_destroy_range()
-                && cs.get_destroy_range().clear_keyspace
-        })
-}
-
 // Get affect memtable type of the raft command.
 // Depends on the logic of `update_entry`.
 fn get_affect_memtable(
     tag: PeerTag,
     cmd: Option<&RaftCmdRequest>,
-    base_version: Option<u64>,
+    log_idx: u64,
+    shard_meta: Option<&ShardMeta>,
 ) -> AffectMemtable {
     let Some(cmd) = cmd else {
         // Normal writes (no preprocess).
@@ -2927,7 +2903,7 @@ fn get_affect_memtable(
         // Admin requests.
         return AffectMemtable::None;
     };
-    custom.is_affect_memtable(tag, base_version, None)
+    custom.is_affect_memtable(tag, log_idx, shard_meta, None)
 }
 
 // merged region meta has a single peer with id same as region id.

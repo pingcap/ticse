@@ -260,16 +260,6 @@ pub struct ApplyMsgs {
 }
 
 impl ApplyMsgs {
-    pub fn get_last_change_set(&self) -> Option<&kvenginepb::ChangeSet> {
-        let last = self.msgs.last()?;
-        match last {
-            ApplyMsg::PendingSplit(pending_split) => Some(&pending_split.cs),
-            ApplyMsg::PrepareCommitMerge { source, .. } => Some(source),
-            ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs),
-            _ => None,
-        }
-    }
-
     pub fn is_empty(&self) -> bool {
         self.msgs.is_empty()
     }
