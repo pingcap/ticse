@@ -1520,6 +1520,8 @@ impl<E: Engine> Endpoint<E> {
     ) -> future::BoxFuture<'static, MemoryTraceGuard<coppb::Response>> {
         let tracker_guard = RequestTrackerGuard::new(&req);
         let tracker = tracker_guard.token;
+        let client_requested_paging =
+            req.get_paging_size() != 0 || req.get_paging_size_bytes() != 0;
         let mode = if req.get_tasks().is_empty() {
             CopRequestMode::Unary
         } else {
@@ -1557,6 +1559,11 @@ impl<E: Engine> Endpoint<E> {
                     )
                     .await;
                     let mut res = handle_res.unwrap_or_else(|e| make_error_response(e).into());
+                    // Remote execution can add a paging budget. TiDB restores
+                    // cached continuations only when the client requested paging.
+                    if !client_requested_paging && res.has_range() {
+                        res.set_can_be_cached(false);
+                    }
                     Self::fill_store_exec_details(&mut res, tracker);
                     attach_batch_task_outputs(res, batch_res)
                 }
@@ -4077,6 +4084,34 @@ mod tests {
             "mismatched cache version should still exercise the remote path, got: {}",
             remote_resp.get_other_error()
         );
+    }
+
+    #[test]
+    fn test_remote_continuation_cache_admission_uses_client_paging_budget() {
+        let mut page = coppb::Response::default();
+        page.mut_range().set_end(vec![1]);
+        page.set_can_be_cached(true);
+        let worker = ScriptedWorker::start(
+            vec![],
+            vec![(http::StatusCode::OK, page.write_to_bytes().unwrap())],
+        );
+        let engine = TestKvEngine::new().unwrap();
+        let mut copr = build_db9_test_endpoint(engine.clone());
+        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_addr: worker.url.clone(),
+            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_load_aware: false,
+            ..KvEngineConfig::default()
+        })));
+
+        for (rows, bytes, cacheable) in [(0, 0, false), (1, 0, true), (0, 1, true)] {
+            let mut req = make_remote_cache_test_dag_request(&engine, u64::MAX);
+            req.set_paging_size(rows);
+            req.set_paging_size_bytes(bytes);
+            let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+            assert_eq!(resp.get_range(), page.get_range());
+            assert_eq!(resp.get_can_be_cached(), cacheable);
+        }
     }
 
     fn put_db9_committed_row<E: crate::storage::Engine>(

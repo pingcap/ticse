@@ -643,9 +643,9 @@ disjoint ranges takes the response past `cop_max_resp_size`. The scan reports
 runner returns the continuation. Exclude table scans that can select columnar
 storage on a subsequent page with fewer ranges. Store-batched DAGs finish
 locally because child responses cannot carry a range and a child retry can
-interrupt a top-task continuation. Keep server-initiated pages out of the result
-cache because TiDB restores cached continuation ranges only when it requested
-paging.
+interrupt a top-task continuation. The origin endpoint keeps responses carrying
+a continuation out of the result cache when the client supplied neither paging
+budget. This also covers row budgets introduced by remote dispatch.
 
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.
