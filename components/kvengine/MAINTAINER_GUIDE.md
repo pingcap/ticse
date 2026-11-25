@@ -1357,9 +1357,11 @@ Why:
   In-range missing hits are errors identifying the table, index, and handle.
 - Sorted hits prune files by inclusive key bounds, then append selected physical
   rows directly from per-file column packs, coalescing contiguous runs. Accessors
-  retain their pack across output batches and release buffers once hits pass the
-  file's end. A single synchronous source reuses its full table reader with exact
-  handle checks. Column IO runs on the caller's executor with bounded concurrency.
+  retain their pack across output batches while the file can supply later hits.
+  Exhausted files release buffers immediately after their final selected run,
+  including when winners from overlapping files interleave. A single synchronous
+  source reuses its full table reader with exact handle checks. Column IO runs on
+  the caller's executor with bounded concurrency.
 - Projection preserves the existing newest-physical-row selection before outer
   MVCC. At historical timestamps it does not recover an older version if that
   newest row is too new; do not infer historical-version recovery from batching.
