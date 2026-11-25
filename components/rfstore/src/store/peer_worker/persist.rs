@@ -248,6 +248,17 @@ impl PersistBatch {
         self.remove_dependents.push(release);
     }
 
+    /// Writes a single peer's batch and returns the Ready number to
+    /// acknowledge.
+    #[cfg(test)]
+    pub(crate) fn persist_single_ready(self, engine: &rfengine::RfEngine) -> u64 {
+        let [ready] = self.readies.as_slice() else {
+            panic!("expected one Ready in the test persistence batch");
+        };
+        engine.write(self.raft_wb).unwrap();
+        ready.ready_number
+    }
+
     pub(super) fn into_parts(self) -> PersistBatchParts {
         let Self {
             raft_wb,
