@@ -345,7 +345,7 @@ def tikv_cpu_breakdown() -> Panel:
         for name, expr in cpu.items()
     )
     return graph(
-        "TiKV CPU breakdown",
+        "TiKV CPU",
         24,
         [
             target(by_instance, "{{instance}} · {{metric}}"),
