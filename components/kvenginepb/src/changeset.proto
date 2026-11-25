@@ -63,6 +63,9 @@ message Compaction {
   repeated uint64 bottomDeletes = 5;
   bool conflicted = 6;
   repeated BlobCreate blobTables = 7;
+  // Set by the scheduling store for size-driven row rewrites only. GC jobs
+  // can produce an otherwise identical input/output list.
+  bool size_driven_rewrite = 8;
 }
 
 message MajorCompaction {

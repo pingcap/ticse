@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use fail::fail_point;
 use kvenginepb::ChangeSet;
 use tikv_util::{
     info, mpsc,
@@ -42,6 +43,12 @@ pub struct MetaChangeListener {
 
 impl kvengine::MetaChangeListener for MetaChangeListener {
     fn on_change_set(&self, cs: ChangeSet) {
+        fail_point!("rfstore_before_publish_flush", cs.has_flush(), |_| ());
+        fail_point!(
+            "rfstore_before_publish_row_compaction",
+            cs.get_compaction().size_driven_rewrite,
+            |_| ()
+        );
         let msg = StoreMsg::GenerateEngineChangeSet(cs, Callback::None);
         if let Err(e) = self.sender.send(msg) {
             info!(
