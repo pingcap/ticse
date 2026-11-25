@@ -37,7 +37,7 @@ def fp16_alt_xmm_to_fp32_xmm(xmm_half):
 
 	xmm_denorm_cutoff = XMMRegister()
 	VMOVDQA(xmm_denorm_cutoff, Constant.uint32x4(0x00800000))
-	
+
 	xmm_denorm_mask = XMMRegister()
 	VPCMPGTD(xmm_denorm_mask, xmm_denorm_cutoff, xmm_shr3_nonsign)
 

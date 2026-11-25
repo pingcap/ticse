@@ -4164,7 +4164,9 @@ class index_gt {
                     if (is_dummy<predicate_at>() ||
                         predicate(member_cref_t{node_at_(successor_slot).ckey(), successor_slot}))
                         top.insert({successor_dist, successor_slot}, top_limit);
-                    radius = top.top().distance;
+                    // PingCAP: a filtered seed and successor may both be
+                    // rejected. Do not read the tail of an empty result set.
+                    radius = top.empty() ? std::numeric_limits<distance_t>::max() : top.top().distance;
                 }
             }
         }

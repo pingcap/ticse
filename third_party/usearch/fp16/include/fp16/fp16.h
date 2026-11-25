@@ -92,7 +92,7 @@ static inline uint32_t fp16_ieee_to_fp32_bits(uint16_t h) {
 	 * 4. Subtract renorm_shift from the exponent (starting at bit 23) to account for renormalization. As renorm_shift
 	 *    is less than 0x70, this can be combined with step 3.
 	 * 5. Binary OR with inf_nan_mask to turn the exponent into 0xFF if the input was NaN or infinity.
-	 * 6. Binary ANDNOT with zero_mask to turn the mantissa and exponent into zero if the input was zero. 
+	 * 6. Binary ANDNOT with zero_mask to turn the mantissa and exponent into zero if the input was zero.
 	 * 7. Combine with the sign of the input number.
 	 */
 	return sign | ((((nonsign << renorm_shift >> 3) + ((0x70 - renorm_shift) << 23)) | inf_nan_mask) & ~zero_mask);
@@ -312,7 +312,7 @@ static inline uint32_t fp16_alt_to_fp32_bits(uint16_t h) {
 	 *    (0x7F for single-precision number less 0xF for half-precision number).
 	 * 4. Subtract renorm_shift from the exponent (starting at bit 23) to account for renormalization. As renorm_shift
 	 *    is less than 0x70, this can be combined with step 3.
-	 * 5. Binary ANDNOT with zero_mask to turn the mantissa and exponent into zero if the input was zero. 
+	 * 5. Binary ANDNOT with zero_mask to turn the mantissa and exponent into zero if the input was zero.
 	 * 6. Combine with the sign of the input number.
 	 */
 	return sign | (((nonsign << renorm_shift >> 3) + ((0x70 - renorm_shift) << 23)) & ~zero_mask);

@@ -343,6 +343,7 @@ pub mod ffi {
 
         pub fn expansion_add(self: &NativeIndex) -> usize;
         pub fn expansion_search(self: &NativeIndex) -> usize;
+        pub fn quantization(self: &NativeIndex) -> ScalarKind;
         pub fn change_expansion_add(self: &NativeIndex, n: usize);
         pub fn change_expansion_search(self: &NativeIndex, n: usize);
         pub fn change_metric_kind(self: &NativeIndex, metric: MetricKind);
@@ -1045,6 +1046,12 @@ impl VectorType for b1x8 {
 }
 
 impl Index {
+    /// Scalar encoding read from the native index, including after loading a
+    /// file.
+    pub fn quantization(&self) -> ScalarKind {
+        self.inner.quantization()
+    }
+
     /// Searches f32 inputs with a per-call expansion. Zero uses the index
     /// default. This does not modify the shared index configuration.
     pub fn search_with_expansion(
@@ -1871,6 +1878,7 @@ mod per_query_tests {
         }
         let mut hits = [0; 3];
         let mut visited = [0; 3];
+        let mut search_nanos = [0u128; 3];
         for _ in 0..32 {
             let query = vector();
             let mut exact = vectors
@@ -1888,7 +1896,9 @@ mod per_query_tests {
                 .collect::<Vec<_>>();
             exact.sort_by(|a, b| a.1.total_cmp(&b.1));
             for (i, ef) in [1, 64, 256].into_iter().enumerate() {
+                let started = std::time::Instant::now();
                 let matches = index.search_with_expansion(&query, 10, ef).unwrap();
+                search_nanos[i] += started.elapsed().as_nanos();
                 hits[i] += matches
                     .keys
                     .iter()
@@ -1908,10 +1918,14 @@ mod per_query_tests {
         println!(
             "per-query expansion: hits@10 / 320 = {hits:?}; filtered predicate visits = {visited:?}"
         );
+        println!(
+            "mean search time, microseconds: {:?}",
+            search_nanos.map(|nanos| nanos as f64 / 32_000.0)
+        );
         assert!(hits[2] > hits[0], "expansion must affect recall");
         assert!(hits[2] >= hits[1]);
         assert!(visited[2] > visited[0], "expansion must affect traversal");
         assert_eq!(index.expansion_search(), 64);
-        assert!(index.search_with_expansion(&[0.0], 10, 32).is_err());
+        index.search_with_expansion(&[0.0], 10, 32).unwrap_err();
     }
 }

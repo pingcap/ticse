@@ -1165,6 +1165,12 @@ template <typename from_scalar_at> struct cast_to_i8_gt {
         for (std::size_t i = 0; i != dim; ++i)
             magnitude += (double)typed_input[i] * (double)typed_input[i];
         magnitude = std::sqrt(magnitude);
+        // PingCAP: zero vectors (including MVCC tombstones) must not divide by
+        // zero and convert NaN to an integer.
+        if (magnitude == 0.0) {
+            std::memset(typed_output, 0, dim);
+            return true;
+        }
         for (std::size_t i = 0; i != dim; ++i)
             typed_output[i] =
                 static_cast<std::int8_t>(usearch::clamp<double>(typed_input[i] * 127.0 / magnitude, -127.0, 127.0));

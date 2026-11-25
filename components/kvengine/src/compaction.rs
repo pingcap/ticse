@@ -8959,7 +8959,7 @@ async fn update_vector_index(
 
     let build_opts = update_vec_idx.vector_index_build_opts;
     let is_common_handle = vector_col_schema.is_common_handle();
-    let mut vec_builder = VectorIndexBuilder::new(
+    let mut vec_builder = VectorIndexBuilder::new_with_quantization(
         dimension,
         metric.as_ref(),
         update_vec_idx.snap_version,
@@ -8967,6 +8967,7 @@ async fn update_vector_index(
         update_vec_idx.index_id,
         update_vec_idx.col_id,
         is_common_handle,
+        build_opts.quantization,
     )?;
     let mut block = Block::new(&vector_col_schema);
     let mut merge_reader = ColumnarMergeReader::new(vector_col_schema, readers);
@@ -8984,7 +8985,7 @@ async fn update_vector_index(
                     .await?;
             vector_index_files.push(vec_idx_file);
             delta_vector_size = 0;
-            vec_builder = VectorIndexBuilder::new(
+            vec_builder = VectorIndexBuilder::new_with_quantization(
                 dimension,
                 metric.as_ref(),
                 update_vec_idx.snap_version,
@@ -8992,6 +8993,7 @@ async fn update_vector_index(
                 update_vec_idx.index_id,
                 update_vec_idx.col_id,
                 is_common_handle,
+                build_opts.quantization,
             )?;
         }
         res = merge_reader.read(&mut block, 1024).await?;

@@ -123,6 +123,17 @@ size_t NativeIndex::get_f64(vector_key_t key, rust::Slice<double> vec) const { i
 
 size_t NativeIndex::expansion_add() const { return index_->expansion_add(); }
 size_t NativeIndex::expansion_search() const { return index_->expansion_search(); }
+ScalarKind NativeIndex::quantization() const {
+    switch (index_->scalar_kind()) {
+    case scalar_kind_t::f32_k: return ScalarKind::F32;
+    case scalar_kind_t::f16_k: return ScalarKind::F16;
+    case scalar_kind_t::bf16_k: return ScalarKind::BF16;
+    case scalar_kind_t::i8_k: return ScalarKind::I8;
+    case scalar_kind_t::f64_k: return ScalarKind::F64;
+    case scalar_kind_t::b1x8_k: return ScalarKind::B1;
+    default: return ScalarKind::Unknown;
+    }
+}
 void NativeIndex::change_expansion_add(size_t n) const { index_->change_expansion_add(n); }
 void NativeIndex::change_expansion_search(size_t n) const { index_->change_expansion_search(n); }
 

@@ -3058,8 +3058,14 @@ impl SnapAccessCore {
         let enable_distance_proj = ann_query.get_enable_distance_proj();
         let metric = ann_query.get_distance_metric();
 
+        let schema_with_vec = if enable_distance_proj {
+            VectorDistanceProjector::generate_inner_schema(&schema, &ann_query)?
+        } else {
+            schema.clone()
+        };
         let vector_items_reader = match VectorItemsReader::new(
             schema.clone(),
+            &schema_with_vec,
             vector_index,
             target,
             top_k,
@@ -3085,12 +3091,6 @@ impl SnapAccessCore {
         // data that vector index is not built yet, we need to read out
         // the vector column in order to calculate the distance column
         // that TableScan asks for.
-        let schema_with_vec = if enable_distance_proj {
-            VectorDistanceProjector::generate_inner_schema(&schema, &ann_query)?
-        } else {
-            schema.clone()
-        };
-
         // For all readers except for the vector index reader, they will always read
         // with the vector column. We wrap a distance projection transformation
         // over these column readers so that they finally produce the expected output.

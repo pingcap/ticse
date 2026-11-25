@@ -56,6 +56,7 @@ class NativeIndex {
 
     size_t expansion_add() const;
     size_t expansion_search() const;
+    ScalarKind quantization() const;
     void change_expansion_add(size_t n) const;
     void change_expansion_search(size_t n) const;
 
