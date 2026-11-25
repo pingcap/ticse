@@ -3955,6 +3955,13 @@ def Storage() -> RowPanel:
 
 def FlowControl() -> RowPanel:
     layout = Layout(title="Flow Control")
+    managed = expr_operator(
+        expr_max(
+            "tikv_tenant_store_limiter_state", label_selectors=['field="managed"']
+        ),
+        "==",
+        "1",
+    )
     layout.row(
         [
             graph_panel(
@@ -3991,14 +3998,33 @@ def FlowControl() -> RowPanel:
         [
             graph_panel(
                 title="Scheduler flow",
-                description="",
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                description=(
+                    "Each Store shows bytes charged by the Legacy limiter in Legacy or Observe, "
+                    "or prepared bytes granted once Enforce owns admission. Grants include writes "
+                    "later refunded. Around a handoff, the grant rate spans the selected rate window. "
+                    "Stores without the managed metric show Legacy throughput."
+                ),
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                null_point_mode=NULL_AS_NULL,
                 targets=[
                     target(
-                        expr=expr_sum(
-                            "tikv_scheduler_write_flow",
+                        expr=expr_operator(
+                            expr_sum("tikv_scheduler_write_flow"),
+                            "unless on(instance)",
+                            managed,
                         ),
-                        legend_format="write-{{instance}}",
+                        legend_format="{{instance}} / Legacy/Observe charged",
+                    ),
+                    target(
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "tikv_tenant_store_limiter_bytes_total",
+                                label_selectors=['event="granted"'],
+                            ),
+                            "and on(instance)",
+                            managed,
+                        ),
+                        legend_format="{{instance}} / Enforce granted",
                     ),
                 ],
             ),

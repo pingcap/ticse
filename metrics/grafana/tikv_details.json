@@ -48964,7 +48964,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "",
+          "description": "Each Store shows bytes charged by the Legacy limiter in Legacy or Observe, or prepared bytes granted once Enforce owns admission. Grants include writes later refunded. Around a handoff, the grant rate spans the selected rate window. Stores without the managed metric show Legacy throughput.",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -49016,7 +49016,7 @@
           "maxDataPoints": null,
           "maxPerRow": null,
           "minSpan": null,
-          "nullPointMode": "null as zero",
+          "nullPointMode": "null",
           "options": {
             "alertThreshold": true,
             "dataLinks": []
@@ -49034,15 +49034,30 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    tikv_scheduler_write_flow\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n)) by (instance) ",
+              "expr": "(sum((\n    tikv_scheduler_write_flow\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n)) by (instance)  unless on(instance) (max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",field=\"managed\"}\n    \n)) by (instance)  == 1))",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "write-{{instance}}",
+              "legendFormat": "{{instance}} / Legacy/Observe charged",
               "metric": "",
-              "query": "sum((\n    tikv_scheduler_write_flow\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n)) by (instance) ",
+              "query": "(sum((\n    tikv_scheduler_write_flow\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\"}\n    \n)) by (instance)  unless on(instance) (max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",field=\"managed\"}\n    \n)) by (instance)  == 1))",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            },
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "(sum(rate(\n    tikv_tenant_store_limiter_bytes_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",event=\"granted\"}\n    [$__rate_interval]\n)) by (instance)  and on(instance) (max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",field=\"managed\"}\n    \n)) by (instance)  == 1))",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{instance}} / Enforce granted",
+              "metric": "",
+              "query": "(sum(rate(\n    tikv_tenant_store_limiter_bytes_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",event=\"granted\"}\n    [$__rate_interval]\n)) by (instance)  and on(instance) (max((\n    tikv_tenant_store_limiter_state\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",field=\"managed\"}\n    \n)) by (instance)  == 1))",
               "refId": "",
               "step": 10,
               "target": ""
@@ -49070,7 +49085,7 @@
           "yaxes": [
             {
               "decimals": null,
-              "format": "bytes",
+              "format": "binBps",
               "label": null,
               "logBase": 1,
               "max": null,

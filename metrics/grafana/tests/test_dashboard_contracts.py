@@ -54,6 +54,33 @@ def setUpModule() -> None:
 
 
 class DashboardContractsTest(unittest.TestCase):
+    def test_scheduler_flow_selects_the_accounting_owner_per_store(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            with self.subTest(dashboard=path):
+                row = find_row(load_dashboard(path), "Flow Control")
+                panel = find_graph_panel(row, "Scheduler flow")
+                self.assertEqual(panel["yaxes"][0]["format"], "binBps")
+                self.assertEqual(panel["nullPointMode"], "null")
+                self.assertEqual(
+                    [t["legendFormat"] for t in panel["targets"]],
+                    [
+                        "{{instance}} / Legacy/Observe charged",
+                        "{{instance}} / Enforce granted",
+                    ],
+                )
+                legacy, enforce = target_expressions(panel)
+                self.assertIn("tikv_scheduler_write_flow", legacy)
+                self.assertIn("unless on(instance)", legacy)
+                self.assertIn("sum(rate(", enforce)
+                self.assertIn("tikv_tenant_store_limiter_bytes_total", enforce)
+                self.assertIn('event="granted"', enforce)
+                self.assertNotIn("keyspace=", enforce)
+                self.assertIn("and on(instance)", enforce)
+                for expr in (legacy, enforce):
+                    self.assertIn('field="managed"', expr)
+                    self.assertIn("== 1", expr)
+                    self.assertIn('instance=~"${worker_instance:regex}"', expr)
+
     def test_store_admission_keyspace_capacity_is_per_store(self):
         for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
             with self.subTest(dashboard=path):
