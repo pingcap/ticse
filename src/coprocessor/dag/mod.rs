@@ -3,6 +3,8 @@
 
 mod storage_impl;
 
+use std::sync::Arc;
+
 use api_version::KvFormat;
 use async_trait::async_trait;
 use kvproto::{
@@ -18,6 +20,7 @@ use tidb_query_common::{
     },
 };
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
+use tikv_alloc::CopRequestMemoryTracker;
 use tipb::{DagRequest, SelectResponse};
 
 pub use self::storage_impl::TikvStorage;
@@ -42,6 +45,8 @@ where
     paging_size_bytes: Option<u64>,
     max_resp_size: u64,
     reschedule: ScanRescheduleOptions,
+    keyspace_id: u32,
+    cop_request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
 }
 
 impl<R, S> DagHandlerBuilder<R, S>
@@ -73,7 +78,34 @@ where
             paging_size_bytes,
             max_resp_size,
             reschedule,
+            keyspace_id: 0,
+            cop_request_memory_tracker: Some(Arc::new(CopRequestMemoryTracker::new(0))),
         }
+    }
+
+    /// Attributes this DAG's request memory to a keyspace.
+    #[must_use]
+    pub fn keyspace_id(mut self, keyspace_id: u32) -> Self {
+        self.keyspace_id = keyspace_id;
+        if self.cop_request_memory_tracker.is_some() {
+            self.cop_request_memory_tracker =
+                Some(Arc::new(CopRequestMemoryTracker::new(keyspace_id)));
+        }
+        self
+    }
+
+    /// Enables or disables request-level memory tracking for this DAG.
+    #[must_use]
+    pub fn request_memory_tracking_enabled(mut self, enabled: bool) -> Self {
+        if enabled {
+            if self.cop_request_memory_tracker.is_none() {
+                self.cop_request_memory_tracker =
+                    Some(Arc::new(CopRequestMemoryTracker::new(self.keyspace_id)));
+            }
+        } else {
+            self.cop_request_memory_tracker = None;
+        }
+        self
     }
 
     #[must_use]
@@ -95,6 +127,7 @@ where
             self.paging_size,
             self.paging_size_bytes,
             self.max_resp_size,
+            self.cop_request_memory_tracker,
             self.reschedule,
         )?
         .into_boxed())
@@ -149,6 +182,7 @@ where
 pub struct BatchDagHandler {
     runner: tidb_query_executors::runner::BatchExecutorsRunner<Statistics>,
     data_version: Option<u64>,
+    cop_request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
 }
 
 impl BatchDagHandler {
@@ -163,6 +197,7 @@ impl BatchDagHandler {
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
+        cop_request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         let snap = store.get_kvengine_snap();
@@ -178,10 +213,12 @@ impl BatchDagHandler {
                 paging_size,
                 paging_size_bytes,
                 max_resp_size,
+                cop_request_memory_tracker.clone(),
                 snap,
                 reschedule,
             )?,
             data_version,
+            cop_request_memory_tracker,
         })
     }
 }
@@ -190,8 +227,20 @@ impl BatchDagHandler {
 impl RequestHandler for BatchDagHandler {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let result = self.runner.handle_request().await;
-        handle_qe_response(result, self.runner.can_be_cached(), self.data_version)
-            .map(HandlerOutput::ready)
+        let response_output_charge = self.runner.take_response_output_charge();
+        handle_qe_response(
+            result,
+            self.runner.can_be_cached(),
+            self.data_version,
+            self.cop_request_memory_tracker.as_ref(),
+        )
+        .map(
+            |response| match (response_output_charge, &self.cop_request_memory_tracker) {
+                (Some(charge), _) => HandlerOutput::ready_with_memory_charge(response, charge),
+                (None, Some(tracker)) => HandlerOutput::ready_for_cop_request(response, tracker),
+                (None, None) => HandlerOutput::ready(response),
+            },
+        )
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -220,6 +269,7 @@ fn handle_qe_response(
     result: tidb_query_common::Result<(SelectResponse, Option<IntervalRange>)>,
     can_be_cached: bool,
     data_version: Option<u64>,
+    request_tracker: Option<&Arc<CopRequestMemoryTracker>>,
 ) -> Result<Response> {
     use tidb_query_common::error::{ErrorInner, EvaluateError};
 
@@ -227,12 +277,33 @@ fn handle_qe_response(
 
     match result {
         Ok((sel_resp, range)) => {
+            let response_size = sel_resp.compute_size() as u64;
+            let global_tracking_enabled =
+                tidb_query_datatype::codec::batch::copr_memory_tracking_enabled();
+            let _output_charge =
+                match (global_tracking_enabled, request_tracker) {
+                    (true, Some(request_tracker)) => Some(
+                        tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY.charge_for_request(
+                            response_size,
+                            request_tracker,
+                            tikv_alloc::CopRequestMemoryCategory::Output,
+                        ),
+                    ),
+                    (true, None) => Some(
+                        tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY.charge(response_size),
+                    ),
+                    (false, Some(request_tracker)) => Some(request_tracker.charge_for_owner(
+                        response_size,
+                        tikv_alloc::CopRequestMemoryCategory::Output,
+                    )),
+                    (false, None) => None,
+                };
             let mut resp = Response::default();
             if let Some(range) = range {
                 resp.mut_range().set_start(range.lower_inclusive);
                 resp.mut_range().set_end(range.upper_exclusive);
             }
-            let mut data = Vec::with_capacity(sel_resp.compute_size() as usize);
+            let mut data = Vec::with_capacity(response_size as usize);
             box_try!(sel_resp.write_to_vec(&mut data));
             resp.set_data(data);
             resp.set_can_be_cached(can_be_cached);
@@ -275,7 +346,7 @@ mod tests {
     fn test_handle_qe_response() {
         // Ok Response
         let ok_res = Ok((SelectResponse::default(), None));
-        let res = handle_qe_response(ok_res, true, Some(1)).unwrap();
+        let res = handle_qe_response(ok_res, true, Some(1), None).unwrap();
         assert!(res.can_be_cached);
         assert_eq!(res.get_cache_last_version(), 1);
         let mut select_res = SelectResponse::new();
@@ -284,18 +355,18 @@ mod tests {
 
         // Storage Error
         let storage_err = CommonError::from(StorageError(anyhow!("unknown")));
-        let res = handle_qe_response(Err(storage_err), false, None);
+        let res = handle_qe_response(Err(storage_err), false, None, None);
         assert!(matches!(res, Err(Error::Other(_))));
 
         // Evaluate Error
         let err = CommonError::from(EvaluateError::DeadlineExceeded);
-        let res = handle_qe_response(Err(err), false, None);
+        let res = handle_qe_response(Err(err), false, None, None);
         assert!(matches!(res, Err(Error::DeadlineExceeded)));
 
         let err = CommonError::from(EvaluateError::InvalidCharacterString {
             charset: "test".into(),
         });
-        let res = handle_qe_response(Err(err), false, None).unwrap();
+        let res = handle_qe_response(Err(err), false, None, None).unwrap();
         let mut select_res = SelectResponse::new();
         Message::merge_from_bytes(&mut select_res, res.get_data()).unwrap();
         assert_eq!(select_res.get_error().get_code(), 1300);

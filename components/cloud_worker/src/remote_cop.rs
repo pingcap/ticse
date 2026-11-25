@@ -218,6 +218,7 @@ impl Tikv for CopService {
         let mem_limiter = self.ctx.memory_limiter.clone();
         let peer = Some(ctx.peer());
         let max_resp_size = self.ctx.config.cop_max_resp_size.0;
+        let request_memory_tracking_enabled = self.ctx.config.coprocessor_memory_tracking_enabled;
         let future = async move {
             let delegate_start = Instant::now_coarse();
             let delegate_receiver =
@@ -275,6 +276,7 @@ impl Tikv for CopService {
                     peer,
                     max_handle_duration,
                     max_resp_size,
+                    request_memory_tracking_enabled,
                     snapshot,
                 )
                 .await
@@ -317,16 +319,20 @@ impl Tikv for CopService {
         };
         let task = async move {
             match future.await {
-                Ok(mut result) => {
+                Ok(result) => {
                     let scan_stats = result.scan_stats;
                     record_remote_cop_scan_stats(scan_stats);
                     record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::success);
-                    if let Err(err) = sink.success(result.response.consume()).await {
+                    let mut response = result.response;
+                    let (response, response_memory_charges) =
+                        response.consume_with_memory_charges();
+                    if let Err(err) = sink.success(response).await {
                         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC
                             .response_send_error
                             .inc();
                         return Err(err);
                     }
+                    drop(response_memory_charges);
                 }
                 Err(err) => {
                     sink.fail(RpcStatus::with_message(

@@ -41,6 +41,7 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext},
 };
 use tidb_query_expr::RpnExpression;
+use tikv_alloc::{CopRequestMemoryCategory, CopRequestMemoryCharge, CopRequestMemoryTracker};
 use tipb::{Expr, FieldType};
 
 use crate::interface::*;
@@ -97,6 +98,56 @@ pub trait AggregationExecutorImpl<Src: BatchExecutor>: Send {
     /// aggregate result is always ready if the source is drained and no
     /// error occurs.
     fn is_partial_results_ready(&self) -> bool;
+
+    /// Estimates memory retained by this aggregation strategy, excluding
+    /// aggregate-function states and input batches.
+    fn estimated_heap_size(&self) -> usize {
+        0
+    }
+
+    /// Selects the request metric category for this aggregation implementation.
+    fn memory_category(&self) -> CopRequestMemoryCategory {
+        CopRequestMemoryCategory::SimpleAggrState
+    }
+}
+
+pub(crate) fn estimated_aggr_states_size(states: &[Box<dyn AggrFunctionState>]) -> usize {
+    states
+        .len()
+        .saturating_mul(std::mem::size_of::<Box<dyn AggrFunctionState>>())
+        .saturating_add(
+            states
+                .iter()
+                .map(|state| state.estimated_heap_size().unwrap_or_default())
+                .sum::<usize>(),
+        )
+}
+
+pub(crate) fn refresh_estimated_aggr_states_size(
+    states: &[Box<dyn AggrFunctionState>],
+    group_offsets: &mut Vec<usize>,
+    aggr_fn_count: usize,
+    estimated_group_sizes: &mut Vec<usize>,
+    estimated_total: &mut usize,
+) {
+    if aggr_fn_count == 0 {
+        return;
+    }
+
+    estimated_group_sizes.resize(states.len() / aggr_fn_count, 0);
+    group_offsets.sort_unstable();
+    group_offsets.dedup();
+    for group_offset in group_offsets.iter().copied() {
+        let group_index = group_offset / aggr_fn_count;
+        let group_size = states[group_offset..group_offset + aggr_fn_count]
+            .iter()
+            .map(|state| state.estimated_heap_size().unwrap_or_default())
+            .sum::<usize>();
+        let previous_size = std::mem::replace(&mut estimated_group_sizes[group_index], group_size);
+        *estimated_total = estimated_total
+            .saturating_sub(previous_size)
+            .saturating_add(group_size);
+    }
 }
 
 /// Some common data that need to be accessed by both `AggregationExecutor`
@@ -131,6 +182,8 @@ pub struct AggregationExecutor<Src: BatchExecutor, I: AggregationExecutorImpl<Sr
     is_ended: bool,
     entities: Entities<Src>,
     required_row: Option<u64>,
+    request_memory_tracker: Option<Arc<CopRequestMemoryTracker>>,
+    operator_memory_charge: Option<CopRequestMemoryCharge>,
 }
 
 impl<Src: BatchExecutor, I: AggregationExecutorImpl<Src>> AggregationExecutor<Src, I> {
@@ -192,12 +245,29 @@ impl<Src: BatchExecutor, I: AggregationExecutorImpl<Src>> AggregationExecutor<Sr
         };
         imp.prepare_entities(&mut entities);
 
+        let request_memory_tracker = entities.context.cfg.cop_request_memory_tracker.clone();
         Ok(Self {
             imp,
             is_ended: false,
             entities,
             required_row: ctx.cfg.paging_size,
+            request_memory_tracker,
+            operator_memory_charge: None,
         })
+    }
+
+    fn refresh_operator_memory_charge(&mut self) {
+        let Some(request_tracker) = &self.request_memory_tracker else {
+            return;
+        };
+        let bytes = self.imp.estimated_heap_size() as u64;
+        let category = self.imp.memory_category();
+        match &mut self.operator_memory_charge {
+            Some(charge) => charge.resize(bytes),
+            None => {
+                self.operator_memory_charge = Some(request_tracker.charge(bytes, category));
+            }
+        }
     }
 
     /// Returns partial results of aggregation if available and whether the
@@ -229,6 +299,7 @@ impl<Src: BatchExecutor, I: AggregationExecutorImpl<Src>> AggregationExecutor<Sr
                 src_result.physical_columns,
                 &src_result.logical_rows,
             )?;
+            self.refresh_operator_memory_charge();
         }
 
         if let Some(required_row) = self.required_row {
@@ -247,6 +318,9 @@ impl<Src: BatchExecutor, I: AggregationExecutorImpl<Src>> AggregationExecutor<Sr
         } else {
             None
         };
+        if result.is_some() {
+            self.refresh_operator_memory_charge();
+        }
         Ok((result, src_is_drained))
     }
 
@@ -345,8 +419,18 @@ impl<Src: BatchExecutor, I: AggregationExecutorImpl<Src>> BatchExecutor
             }
             Ok((data, src_is_drained)) => {
                 self.is_ended = src_is_drained.stop();
-                let logical_columns = data.unwrap_or_else(LazyBatchColumnVec::empty);
-                let logical_rows = (0..logical_columns.rows_len()).collect();
+                let has_output = data.is_some();
+                let mut logical_columns = data.unwrap_or_else(LazyBatchColumnVec::empty);
+                let logical_rows: Vec<usize> = (0..logical_columns.rows_len()).collect();
+                if has_output {
+                    // Materialized results own new column buffers, independently
+                    // of the aggregate states and their operator charge.
+                    logical_columns.track_memory_for_request(
+                        tidb_query_datatype::codec::batch::COPR_SCAN_BATCH_MEMORY.clone(),
+                        self.request_memory_tracker.clone(),
+                        logical_rows.capacity(),
+                    );
+                }
                 BatchExecuteResult {
                     physical_columns: logical_columns,
                     logical_rows,

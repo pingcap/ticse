@@ -190,24 +190,35 @@ fn attach_batch_responses(
             .filter_map(|response| response.trace_node())
             .all(|child| Arc::ptr_eq(node, &child))
     }));
-    let mut response = response.consume();
-    response.set_batch_responses(
-        batch_responses
-            .into_iter()
-            .map(|mut response| response.consume())
-            .collect::<Vec<_>>()
-            .into(),
-    );
+    let (mut response, mut memory_charges) = response.consume_with_memory_charges();
+    let mut batch_response_items = Vec::with_capacity(batch_responses.len());
+    for mut batch_response in batch_responses {
+        let (batch_response, charges) = batch_response.consume_with_memory_charges();
+        memory_charges.append(charges);
+        batch_response_items.push(batch_response);
+    }
+    response.set_batch_responses(batch_response_items.into());
     let retained_capacity = response
         .get_batch_responses()
         .iter()
         .fold(response.data.capacity(), |capacity, batch_response| {
             capacity.saturating_add(batch_response.data.capacity())
         });
-    match node {
+    let mut response = match node {
         Some(node) => node.trace_guard(response, retained_capacity),
         None => response.into(),
+    };
+    let already_charged = memory_charges.bytes();
+    if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled()
+        && (retained_capacity as u64) > already_charged
+    {
+        memory_charges.push(
+            tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY
+                .charge((retained_capacity as u64) - already_charged),
+        );
     }
+    response.append_memory_charges(memory_charges);
+    response
 }
 
 #[cfg(test)]
@@ -215,7 +226,9 @@ mod tests {
     use std::sync::Arc;
 
     use futures::executor::block_on;
-    use tikv_alloc::{MemoryTrace, mem_trace};
+    use tikv_alloc::{
+        CopRequestMemoryCategory, CopRequestMemoryTracker, MemoryChargeSet, MemoryTrace, mem_trace,
+    };
 
     use super::{super::Error, *};
 
@@ -237,6 +250,29 @@ mod tests {
             Box::new(BytesResult(data)),
             trace,
         )
+    }
+
+    #[test]
+    fn test_attached_batch_response_retains_all_memory_charges() {
+        let request_tracker = Arc::new(CopRequestMemoryTracker::new(7));
+        let mut top_response = MemoryTraceGuard::from(coppb::Response::default());
+        let mut top_charges = MemoryChargeSet::default();
+        top_charges.push(request_tracker.charge_for_owner(11, CopRequestMemoryCategory::Output));
+        top_response.append_memory_charges(top_charges);
+
+        let mut child_response = MemoryTraceGuard::from(coppb::StoreBatchTaskResponse::default());
+        let mut child_charges = MemoryChargeSet::default();
+        child_charges.push(request_tracker.charge_for_owner(31, CopRequestMemoryCategory::Output));
+        child_response.append_memory_charges(child_charges);
+
+        let mut combined = attach_batch_responses(top_response, vec![child_response]);
+        assert_eq!(request_tracker.current_bytes(), 42);
+        let (_response, charges) = combined.consume_with_memory_charges();
+        assert_eq!(charges.bytes(), 42);
+        assert_eq!(request_tracker.current_bytes(), 42);
+
+        drop(charges);
+        assert_eq!(request_tracker.current_bytes(), 0);
     }
 
     struct BytesResult(Vec<u8>);

@@ -34,6 +34,13 @@ mod interceptors;
 mod keyspace_cpu;
 pub use keyspace_cpu::register_keyspace_cpu_metric;
 pub(crate) mod metrics;
+
+/// Registers coprocessor memory metrics for binaries that execute remote
+/// coprocessor work.
+pub fn register_coprocessor_memory_metrics() {
+    metrics::register_coprocessor_tracked_memory_metrics();
+}
+
 pub mod readpool_impl;
 pub mod remote_dispatcher;
 mod runtime_budget;
@@ -115,6 +122,15 @@ pub struct HandlerOutput {
     state: HandlerOutputState,
 }
 
+pub(crate) fn response_tracked_heap_size(response: &coppb::Response) -> usize {
+    response
+        .get_batch_responses()
+        .iter()
+        .fold(response.data.capacity(), |bytes, batch_response| {
+            bytes.saturating_add(batch_response.data.capacity())
+        })
+}
+
 /// Whether the response data is ready or still mergeable and unserialized.
 enum HandlerOutputState {
     Ready,
@@ -131,8 +147,59 @@ struct ResponseMaterializationFailure {
 impl HandlerOutput {
     /// A finished response whose data is not charged to any memory trace.
     pub(crate) fn ready(response: coppb::Response) -> Self {
+        let mut response: TracedResponse = response.into();
+        if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
+            response.retrack(
+                &tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY,
+                response_tracked_heap_size(&response),
+            );
+        }
         Self {
-            response: response.into(),
+            response,
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A finished coprocessor response charged to its request until dropped.
+    pub(crate) fn ready_for_cop_request(
+        response: coppb::Response,
+        request_tracker: &Arc<tikv_alloc::CopRequestMemoryTracker>,
+    ) -> Self {
+        let mut response: TracedResponse = response.into();
+        let response_size = response_tracked_heap_size(&response);
+        if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
+            response.retrack_for_cop_request(
+                &tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY,
+                request_tracker,
+                tikv_alloc::CopRequestMemoryCategory::Output,
+                response_size,
+            );
+        } else {
+            response.retrack_for_cop_request_only(
+                request_tracker,
+                tikv_alloc::CopRequestMemoryCategory::Output,
+                response_size,
+            );
+        }
+        Self {
+            response,
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A finished response whose output charge was maintained while the
+    /// response chunks were being accumulated.
+    pub(crate) fn ready_with_memory_charge(
+        response: coppb::Response,
+        mut memory_charge: tikv_alloc::MemoryCharge,
+    ) -> Self {
+        memory_charge.resize(response_tracked_heap_size(&response) as u64);
+        let mut response: TracedResponse = response.into();
+        let mut charges = tikv_alloc::MemoryChargeSet::default();
+        charges.push(memory_charge);
+        response.append_memory_charges(charges);
+        Self {
+            response,
             state: HandlerOutputState::Ready,
         }
     }
@@ -140,16 +207,45 @@ impl HandlerOutput {
     /// A finished response whose data capacity is charged to `trace` until
     /// the output is dropped.
     pub(crate) fn ready_with_trace(response: coppb::Response, trace: &Arc<MemoryTrace>) -> Self {
-        let data_capacity = response.data.capacity();
+        let data_capacity = response_tracked_heap_size(&response);
+        let mut response = trace.trace_guard(response, data_capacity);
+        if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
+            response.retrack(
+                &tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY,
+                data_capacity,
+            );
+        }
         Self {
-            response: trace.trace_guard(response, data_capacity),
+            response,
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A finished traced response whose memory charge already includes the
+    /// process-wide output tracker, if enabled, and the owning request.
+    pub(crate) fn ready_traced_with_memory_charge(
+        mut response: TracedResponse,
+        mut memory_charge: tikv_alloc::MemoryCharge,
+    ) -> Self {
+        memory_charge.resize(response_tracked_heap_size(&response) as u64);
+        let mut charges = tikv_alloc::MemoryChargeSet::default();
+        charges.push(memory_charge);
+        response.append_memory_charges(charges);
+        Self {
+            response,
             state: HandlerOutputState::Ready,
         }
     }
 
     /// A finished response that already carries its memory-trace guard; the
     /// guard is passed through unchanged.
-    pub(crate) fn ready_traced(response: TracedResponse) -> Self {
+    pub(crate) fn ready_traced(mut response: TracedResponse) -> Self {
+        if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
+            response.retrack(
+                &tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY,
+                response_tracked_heap_size(&response),
+            );
+        }
         Self {
             response,
             state: HandlerOutputState::Ready,
@@ -183,8 +279,14 @@ impl HandlerOutput {
             HandlerOutputState::Mergeable(result) => match result.into_data() {
                 Ok(data) => {
                     response.set_data(data);
-                    let data_capacity = response.data.capacity();
+                    let data_capacity = response_tracked_heap_size(&response);
                     response.retrace(data_capacity);
+                    if tidb_query_datatype::codec::batch::copr_memory_tracking_enabled() {
+                        response.retrack(
+                            &tidb_query_datatype::codec::batch::COPR_OUTPUT_MEMORY,
+                            data_capacity,
+                        );
+                    }
                     Ok(response)
                 }
                 Err(error) => Err(ResponseMaterializationFailure {

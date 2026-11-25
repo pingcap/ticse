@@ -40,6 +40,7 @@ use tidb_query_datatype::{
     },
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
+use tikv_alloc::{CopRequestMemoryCategory, CopRequestMemoryCharge};
 use tikv_util::{
     Either,
     Either::{Left, Right},
@@ -134,6 +135,7 @@ where
     table_scan_child_index: usize,
     reschedule: ScanRescheduleOptions,
     table_scan_exec_summary: [ExecSummary; 1],
+    operator_memory_charge: Option<CopRequestMemoryCharge>,
 }
 
 pub struct BuildIndexLookUpExecutorOptions<Src, Accessor> {
@@ -276,6 +278,7 @@ where
             table_scan_child_index,
             reschedule,
             table_scan_exec_summary: [ExecSummary::default()],
+            operator_memory_charge: None,
         }
     }
 
@@ -287,6 +290,40 @@ where
     #[inline]
     pub fn config(&self) -> Arc<EvalConfig> {
         self.config.clone()
+    }
+
+    fn refresh_operator_memory_charge(&mut self) {
+        let Some(request_tracker) = &self.config.cop_request_memory_tracker else {
+            return;
+        };
+        let mut bytes = self
+            .intermediate_results
+            .capacity()
+            .saturating_mul(std::mem::size_of::<BatchExecuteResult>());
+        match &self.phase {
+            IndexLookUpPhase::IndexScan(state) => {
+                bytes = bytes.saturating_add(
+                    state
+                        .results
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<BatchExecuteResult>()),
+                );
+            }
+            IndexLookUpPhase::TableLookUp(state) => {
+                if let Some(iter) = &state.table_task_iter {
+                    bytes = bytes.saturating_add(iter.estimated_heap_size());
+                }
+            }
+            IndexLookUpPhase::Done => {}
+        }
+        match &mut self.operator_memory_charge {
+            Some(charge) => charge.resize(bytes as u64),
+            None => {
+                self.operator_memory_charge = Some(
+                    request_tracker.charge(bytes as u64, CopRequestMemoryCategory::IndexLookup),
+                );
+            }
+        }
     }
 
     #[inline]
@@ -557,7 +594,9 @@ where
                 return Self::empty_result(self.src_is_drained);
             }
         };
-        result.unwrap_or_else(Self::err_result)
+        let result = result.unwrap_or_else(Self::err_result);
+        self.refresh_operator_memory_charge();
+        result
     }
 
     #[inline]
@@ -735,6 +774,12 @@ pub trait TableTaskIterator: Send + Sized {
     async fn next(&mut self) -> Option<TableTask<Self::Storage>>;
     /// returns the left results that are not processed by the table tasks.
     fn take_left_results(self) -> Vec<BatchExecuteResult>;
+
+    /// Estimates memory held by iterator-owned lookup state, excluding result
+    /// batches.
+    fn estimated_heap_size(&self) -> usize {
+        0
+    }
 }
 
 pub struct AccessorTableTaskIterator<Accessor, Handle> {
@@ -795,6 +840,7 @@ where
                     LogicalRows::from_slice(&result.logical_rows),
                 )?
             }
+            result.physical_columns.refresh_memory_charge();
 
             let result_handles = Handle::from_lazy_batch_column_vec(
                 &mut result.physical_columns,
@@ -1078,6 +1124,46 @@ where
         let mut results = self.results;
         results.retain(|r| !r.logical_rows.is_empty());
         results
+    }
+
+    fn estimated_heap_size(&self) -> usize {
+        let handles_size = self
+            .handles
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Vec<Handle>>())
+            .saturating_add(
+                self.handles
+                    .iter()
+                    .map(|handles| {
+                        handles
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<Handle>())
+                    })
+                    .sum::<usize>(),
+            );
+        let left_rows_size = self
+            .left_rows
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Option<HashSet<usize>>>())
+            .saturating_add(
+                self.left_rows
+                    .iter()
+                    .filter_map(Option::as_ref)
+                    .map(|rows| rows.capacity().saturating_mul(std::mem::size_of::<usize>()))
+                    .sum::<usize>(),
+            );
+        handles_size
+            .saturating_add(
+                self.results
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<BatchExecuteResult>()),
+            )
+            .saturating_add(
+                self.handle_orders
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+            )
+            .saturating_add(left_rows_size)
     }
 }
 

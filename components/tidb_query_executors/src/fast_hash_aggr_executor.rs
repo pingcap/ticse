@@ -18,6 +18,7 @@ use tidb_query_datatype::{
     match_template_collator,
 };
 use tidb_query_expr::{RpnExpression, RpnExpressionBuilder, RpnStackNode};
+use tikv_alloc::CopRequestMemoryCategory;
 use tikv_util::box_try;
 use tipb::{Aggregation, Expr, FieldType};
 
@@ -202,6 +203,9 @@ impl<Src: BatchExecutor> BatchFastHashAggregationExecutor<Src> {
 
         let aggr_impl = FastHashAggregationImpl {
             states: Vec::with_capacity(1024),
+            estimated_group_state_sizes: Vec::new(),
+            estimated_states_heap_size: 0,
+            retained_string_key_bytes: 0,
             groups,
             group_by_exp,
             group_by_field_type,
@@ -253,10 +257,42 @@ impl Groups {
             }
         }
     }
+
+    fn estimated_heap_size(&self) -> usize {
+        match self {
+            Self::Int(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Int>, usize)>()),
+            Self::Real(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Real>, usize)>()),
+            Self::Bytes(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Bytes>, usize)>()),
+            Self::Duration(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Duration>, usize)>()),
+            Self::Decimal(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Decimal>, usize)>()),
+            Self::DateTime(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<DateTime>, usize)>()),
+            Self::Enum(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<Enum>, usize)>()),
+            Self::VectorFloat32(groups) => groups
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Option<VectorFloat32>, usize)>()),
+        }
+    }
 }
 
 pub struct FastHashAggregationImpl {
     states: Vec<Box<dyn AggrFunctionState>>,
+    estimated_group_state_sizes: Vec<usize>,
+    estimated_states_heap_size: usize,
+    retained_string_key_bytes: usize,
     groups: Groups,
     group_by_exp: RpnExpression,
     group_by_field_type: FieldType,
@@ -286,10 +322,18 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
             input_logical_rows.len(),
         )?;
 
+        let track_string_keys = entities.context.cfg.cop_request_memory_tracker.is_some();
+        let retained_string_key_bytes = &mut self.retained_string_key_bytes;
+        let mut account_string_key = |key: &Bytes| {
+            if track_string_keys {
+                *retained_string_key_bytes =
+                    retained_string_key_bytes.saturating_add(key.capacity());
+            }
+        };
         match group_by_result {
             RpnStackNode::Scalar { value, .. } => {
                 match_template::match_template! {
-                    TT = [Int, Bytes, Real, Duration, Decimal, DateTime, Enum, VectorFloat32],
+                    TT = [Int, Real, Duration, Decimal, DateTime, Enum, VectorFloat32],
                     match value {
                         ScalarValue::TT(v) => {
                             if let Groups::TT(group) = &mut self.groups {
@@ -300,10 +344,25 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
                                     &mut self.states,
                                     input_logical_rows.len(),
                                     &mut self.states_offset_each_logical_row,
+                                    |_| {},
                                 )?;
                             } else {
                                 panic!();
                             }
+                        },
+                        ScalarValue::Bytes(v) => {
+                            let Groups::Bytes(group) = &mut self.groups else {
+                                unreachable!();
+                            };
+                            handle_scalar_group_each_row(
+                                v,
+                                &entities.each_aggr_fn,
+                                group,
+                                &mut self.states,
+                                input_logical_rows.len(),
+                                &mut self.states_offset_each_logical_row,
+                                &mut account_string_key,
+                            )?;
                         },
                         _ => unreachable!(),
                     }
@@ -325,7 +384,8 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
                                     group,
                                     &mut self.states,
                                     &mut self.states_offset_each_logical_row,
-                                    |val| Ok(val.map(|x| x.into_owned_value()))
+                                    |val| Ok(val.map(|x| x.into_owned_value())),
+                                    |_| {},
                                 )?;
                             } else {
                                 panic!();
@@ -347,7 +407,8 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
                                                 group,
                                                 &mut self.states,
                                                 &mut self.states_offset_each_logical_row,
-                                                |val| Ok(SortKey::map_option_owned(val.map(|x| x.into_owned_value()))?)
+                                                |val| Ok(SortKey::map_option_owned(val.map(|x| x.into_owned_value()))?),
+                                                |key| account_string_key(key),
                                             )?;
                                         }
                                     }
@@ -370,6 +431,13 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
             &mut self.states,
             &self.states_offset_each_logical_row,
         )?;
+        crate::util::aggr_executor::refresh_estimated_aggr_states_size(
+            &self.states,
+            &mut self.states_offset_each_logical_row,
+            entities.each_aggr_fn.len(),
+            &mut self.estimated_group_state_sizes,
+            &mut self.estimated_states_heap_size,
+        );
 
         Ok(())
     }
@@ -394,6 +462,7 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
             self.groups.eval_type(),
         );
 
+        self.retained_string_key_bytes = 0;
         match_template_hashable! {
             TT, match &mut self.groups {
                 Groups::TT(groups) => {
@@ -418,6 +487,29 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for FastHashAggregationImp
     fn is_partial_results_ready(&self) -> bool {
         false
     }
+
+    fn estimated_heap_size(&self) -> usize {
+        self.states
+            .len()
+            .saturating_mul(std::mem::size_of::<Box<dyn AggrFunctionState>>())
+            .saturating_add(self.estimated_states_heap_size)
+            .saturating_add(
+                self.estimated_group_state_sizes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(self.groups.estimated_heap_size())
+            .saturating_add(self.retained_string_key_bytes)
+            .saturating_add(
+                self.states_offset_each_logical_row
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+    }
+
+    fn memory_category(&self) -> CopRequestMemoryCategory {
+        CopRequestMemoryCategory::FastHashAggregation
+    }
 }
 
 fn calc_groups_each_row<'a, TT: EvaluableRef<'a>, T: 'a + ChunkRef<'a, TT>, S, F>(
@@ -428,6 +520,7 @@ fn calc_groups_each_row<'a, TT: EvaluableRef<'a>, T: 'a + ChunkRef<'a, TT>, S, F
     states: &mut Vec<Box<dyn AggrFunctionState>>,
     states_offset_each_logical_row: &mut Vec<usize>,
     map_to_sort_key: F,
+    mut on_new_key: impl FnMut(&S),
 ) -> Result<()>
 where
     S: Hash + Eq + Clone,
@@ -446,6 +539,9 @@ where
                 // Group does not exist, prepare groups.
                 let offset = states.len();
                 states_offset_each_logical_row.push(offset);
+                if let Some(key) = &val {
+                    on_new_key(key);
+                }
                 group.insert(val, offset);
                 for aggr_fn in aggr_fns {
                     states.push(aggr_fn.create_state());
@@ -464,12 +560,17 @@ fn handle_scalar_group_each_row<T>(
     states: &mut Vec<Box<dyn AggrFunctionState>>,
     logical_row_len: usize,
     states_offset_each_logical_row: &mut Vec<usize>,
+    on_new_key: impl FnOnce(&T),
 ) -> Result<()>
 where
     T: Hash + Eq + Clone,
 {
     if group.is_empty() {
-        group.insert(scalar_value.clone(), 0);
+        let key = scalar_value.clone();
+        if let Some(key) = &key {
+            on_new_key(key);
+        }
+        group.insert(key, 0);
         for aggr_fn in aggr_fns {
             states.push(aggr_fn.create_state());
         }
@@ -489,11 +590,12 @@ where
 #[cfg(test)]
 mod tests {
     use futures::executor::block_on;
-    use tidb_query_datatype::{FieldTypeTp, expr::EvalWarnings};
+    use tidb_query_datatype::{FieldTypeTp, builder::FieldTypeBuilder, expr::EvalWarnings};
     use tidb_query_expr::{
         RpnExpression, RpnExpressionBuilder,
         impl_arithmetic::{RealPlus, arithmetic_fn_meta},
     };
+    use tikv_alloc::{CopRequestMemoryCategory, CopRequestMemoryTracker};
     use tipb::{ExprType, ScalarFuncSig};
     use tipb_helper::ExprDefBuilder;
 
@@ -504,6 +606,175 @@ mod tests {
     };
 
     // Test cases also cover BatchSlowHashAggregationExecutor.
+
+    fn string_group_batch(
+        keys: Vec<Option<Bytes>>,
+        drained: BatchExecIsDrain,
+    ) -> BatchExecuteResult {
+        let logical_rows = (0..keys.len()).collect();
+        BatchExecuteResult {
+            physical_columns: LazyBatchColumnVec::from(vec![VectorValue::Bytes(keys.into())]),
+            logical_rows,
+            warnings: EvalWarnings::default(),
+            is_drained: Ok(drained),
+        }
+    }
+
+    #[test]
+    fn test_tracks_only_distinct_retained_string_group_keys() {
+        let first = vec![b'A'; 4096];
+        let second = vec![b'b'; 2048];
+        let src = MockExecutor::new(
+            vec![
+                FieldTypeBuilder::new()
+                    .tp(FieldTypeTp::VarString)
+                    .collation(Collation::Utf8Mb4GeneralCi)
+                    .into(),
+            ],
+            vec![
+                string_group_batch(vec![Some(first.clone()), None], BatchExecIsDrain::Remain),
+                string_group_batch(
+                    vec![Some(first.to_ascii_lowercase()), None],
+                    BatchExecIsDrain::Remain,
+                ),
+                string_group_batch(vec![Some(second.clone()), None], BatchExecIsDrain::Remain),
+                string_group_batch(vec![], BatchExecIsDrain::Drain),
+            ],
+        );
+        let tracker = Arc::new(CopRequestMemoryTracker::default());
+        let mut config = EvalConfig::default();
+        config.cop_request_memory_tracker = Some(tracker.clone());
+        let mut exec = BatchFastHashAggregationExecutor::new_for_test_with_config(
+            Arc::new(config),
+            src,
+            RpnExpressionBuilder::new_for_test()
+                .push_column_ref_for_test(0)
+                .build_for_test(),
+            vec![],
+            AllAggrDefinitionParser,
+        );
+        let retained =
+            || tracker.current_bytes_by_category(CopRequestMemoryCategory::FastHashAggregation);
+
+        assert!(block_on(exec.next_batch(1)).is_drained.unwrap().is_remain());
+        let first_bytes = retained();
+        assert!(block_on(exec.next_batch(1)).is_drained.unwrap().is_remain());
+        assert_eq!(retained(), first_bytes);
+        assert!(block_on(exec.next_batch(1)).is_drained.unwrap().is_remain());
+        // The third group fits in the same hash table allocation.
+        let before_drain = retained();
+        assert_eq!(before_drain - first_bytes, second.capacity() as u64);
+
+        let result = block_on(exec.next_batch(1));
+        assert!(result.is_drained.unwrap().stop());
+        let mut keys = result.physical_columns[0].decoded().to_bytes_vec();
+        keys.sort_unstable();
+        assert!(before_drain - retained() >= (first.capacity() + second.capacity()) as u64);
+        assert_eq!(keys, vec![None, Some(first), Some(second)]);
+    }
+
+    #[test]
+    fn test_tracks_constant_string_group_key_until_drained() {
+        let key = vec![b'x'; 4096];
+        let src = MockExecutor::new(
+            vec![FieldTypeTp::VarString.into()],
+            vec![
+                string_group_batch(vec![None], BatchExecIsDrain::Remain),
+                string_group_batch(vec![None], BatchExecIsDrain::Remain),
+                string_group_batch(vec![], BatchExecIsDrain::Drain),
+            ],
+        );
+        let tracker = Arc::new(CopRequestMemoryTracker::default());
+        let mut config = EvalConfig::default();
+        config.cop_request_memory_tracker = Some(tracker.clone());
+        let mut exec = BatchFastHashAggregationExecutor::new_for_test_with_config(
+            Arc::new(config),
+            src,
+            RpnExpressionBuilder::new_for_test()
+                .push_constant_for_test(key.clone())
+                .build_for_test(),
+            vec![],
+            AllAggrDefinitionParser,
+        );
+        let retained =
+            || tracker.current_bytes_by_category(CopRequestMemoryCategory::FastHashAggregation);
+
+        assert!(block_on(exec.next_batch(1)).is_drained.unwrap().is_remain());
+        let before_drain = retained();
+        assert!(block_on(exec.next_batch(1)).is_drained.unwrap().is_remain());
+        assert_eq!(retained(), before_drain);
+
+        let result = block_on(exec.next_batch(1));
+        assert!(result.is_drained.unwrap().stop());
+        assert!(before_drain - retained() >= key.capacity() as u64);
+        assert_eq!(
+            result.physical_columns[0].decoded().to_bytes_vec(),
+            vec![Some(key)]
+        );
+    }
+
+    #[test]
+    fn test_hash_aggregation_tracks_state_and_result_until_owner_drop() {
+        for fast in [false, true] {
+            let src = MockExecutor::new(
+                vec![FieldTypeTp::LongLong.into()],
+                vec![BatchExecuteResult {
+                    physical_columns: LazyBatchColumnVec::from(vec![VectorValue::Int(
+                        vec![Some(1), Some(2)].into(),
+                    )]),
+                    logical_rows: vec![0, 1],
+                    warnings: EvalWarnings::default(),
+                    is_drained: Ok(BatchExecIsDrain::Drain),
+                }],
+            );
+            let request_tracker = Arc::new(CopRequestMemoryTracker::default());
+            let mut config = EvalConfig::default();
+            config.cop_request_memory_tracker = Some(request_tracker.clone());
+            let group_by = RpnExpressionBuilder::new_for_test()
+                .push_column_ref_for_test(0)
+                .build_for_test();
+            let aggr_definitions = vec![
+                ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
+                    .push_child(ExprDefBuilder::constant_int(1))
+                    .build(),
+            ];
+            let mut exec: Box<dyn BatchExecutor<StorageStats = ()>> = if fast {
+                Box::new(BatchFastHashAggregationExecutor::new_for_test_with_config(
+                    Arc::new(config),
+                    src,
+                    group_by,
+                    aggr_definitions,
+                    AllAggrDefinitionParser,
+                ))
+            } else {
+                Box::new(BatchSlowHashAggregationExecutor::new_for_test_with_config(
+                    Arc::new(config),
+                    src,
+                    vec![group_by],
+                    aggr_definitions,
+                    AllAggrDefinitionParser,
+                ))
+            };
+            let category = if fast {
+                CopRequestMemoryCategory::FastHashAggregation
+            } else {
+                CopRequestMemoryCategory::SlowHashAggregation
+            };
+
+            let result = block_on(exec.next_batch(1));
+            assert!(result.is_drained.as_ref().unwrap().stop());
+            assert!(request_tracker.peak_bytes_by_category(category) > 0);
+            let output_bytes =
+                request_tracker.current_bytes_by_category(CopRequestMemoryCategory::ScanBatch);
+            assert!(output_bytes > 0);
+            assert_eq!(result.physical_columns.rows_len(), 2);
+            drop(exec);
+            assert_eq!(request_tracker.current_bytes_by_category(category), 0);
+            assert_eq!(request_tracker.current_bytes(), output_bytes);
+            drop(result);
+            assert_eq!(request_tracker.current_bytes(), 0);
+        }
+    }
 
     #[test]
     fn test_it_works_integration() {

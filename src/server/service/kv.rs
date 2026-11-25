@@ -3,7 +3,7 @@
 
 use kvproto::{kvrpcpb, tikvpb::*};
 use protobuf::RepeatedField;
-use tikv_alloc::trace::MemoryTraceGuard;
+use tikv_alloc::{MemoryChargeSet, trace::MemoryTraceGuard};
 use tikv_util::time::Instant;
 
 use crate::server::metrics::*;
@@ -275,6 +275,8 @@ pub struct MeasuredBatchResponse {
     max_batch_bytes: usize,
     pub batch_resp: BatchCommandsResponse,
     pub measures: Vec<GrpcRequestDuration>,
+    /// Ownership of local coprocessor output, independent of `estimated_bytes`.
+    pub memory_charges: MemoryChargeSet,
     pub estimated_bytes: usize,
 }
 
@@ -284,6 +286,7 @@ impl MeasuredBatchResponse {
             max_batch_bytes,
             batch_resp: Default::default(),
             measures: Vec::with_capacity(GRPC_MSG_MAX_BATCH_SIZE),
+            memory_charges: MemoryChargeSet::default(),
             estimated_bytes: 0,
         };
         v.add_response(resp);
@@ -310,7 +313,9 @@ impl MeasuredBatchResponse {
             self.estimated_bytes = self.estimated_bytes.saturating_add(resp.estimated_bytes());
         }
         self.batch_resp.mut_request_ids().push(resp.id);
-        self.batch_resp.mut_responses().push(resp.resp.consume());
+        let (response, memory_charges) = resp.resp.consume_with_memory_charges();
+        self.batch_resp.mut_responses().push(response);
+        self.memory_charges.append(memory_charges);
         self.measures.push(resp.measure);
     }
 }
@@ -328,6 +333,7 @@ impl From<BatchCommandsResponse> for MeasuredBatchResponse {
             batch_resp,
             measures: Vec::new(),
             estimated_bytes: estimated_size,
+            memory_charges: MemoryChargeSet::default(),
         }
     }
 }
@@ -901,6 +907,49 @@ mod tests {
     }
 
     #[test]
+    fn test_byte_limit_keeps_rejected_response_charge_with_next_batch() {
+        use tikv_alloc::{CopRequestMemoryCategory, CopRequestMemoryTracker};
+
+        let tracker = std::sync::Arc::new(CopRequestMemoryTracker::new(1));
+        let (tx, rx) = unbounded(WakePolicy::Immediately);
+        for (id, bytes) in [(7, 41), (8, 17), (9, 23)] {
+            let mut response = response(id, None);
+            let mut charges = MemoryChargeSet::default();
+            charges.push(tracker.charge_for_owner(bytes, CopRequestMemoryCategory::Output));
+            response.resp.append_memory_charges(charges);
+            tx.send(response).unwrap();
+        }
+        drop(tx);
+        let mut stream = BatchReceiver::new(
+            rx,
+            GRPC_MSG_MAX_BATCH_SIZE,
+            |resp| MeasuredBatchResponse::new(resp, 3 * RESPONSE_BASELINE),
+            MeasuredBatchResponse::collect,
+        );
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let Poll::Ready(Some(first)) = stream.poll_next_unpin(&mut cx) else {
+            panic!("expected first batch");
+        };
+        assert_eq!(first.batch_resp.request_ids, vec![7, 8]);
+        assert_eq!(first.estimated_bytes, 2 * RESPONSE_BASELINE);
+        assert_eq!(first.memory_charges.bytes(), 41 + 17);
+        assert_eq!(tracker.current_bytes(), 41 + 17 + 23);
+        drop(first);
+        assert_eq!(tracker.current_bytes(), 23);
+
+        let Poll::Ready(Some(second)) = stream.poll_next_unpin(&mut cx) else {
+            panic!("expected next batch");
+        };
+        assert_eq!(second.batch_resp.request_ids, vec![9]);
+        assert_eq!(second.memory_charges.bytes(), 23);
+        drop(second);
+        assert_eq!(tracker.current_bytes(), 0);
+        assert!(matches!(stream.poll_next_unpin(&mut cx), Poll::Ready(None)));
+    }
+
+    #[test]
     fn test_zero_batch_byte_limit_preserves_responses_without_accumulating_size() {
         let first = response(
             7,
@@ -958,5 +1007,6 @@ mod tests {
         assert_eq!(measured.batch_resp.request_ids, vec![7, 8]);
         assert_eq!(measured.batch_resp.responses.len(), 2);
         assert!(measured.measures.is_empty());
+        assert_eq!(measured.memory_charges.bytes(), 0);
     }
 }

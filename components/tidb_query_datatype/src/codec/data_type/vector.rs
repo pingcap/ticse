@@ -27,6 +27,16 @@ pub enum VectorValue {
 }
 
 impl VectorValue {
+    /// Estimates the allocated heap bytes for this column's own buffers.
+    /// All current variants have an estimate; shared backing is excluded.
+    pub fn estimated_heap_size(&self) -> Option<usize> {
+        match_template_evaltype! {
+            TT, match self {
+                VectorValue::TT(v) => Some(v.estimated_heap_size()),
+            }
+        }
+    }
+
     /// Creates an empty `VectorValue` according to `eval_tp` and reserves
     /// capacity according to `capacity`.
     #[inline]

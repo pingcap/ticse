@@ -16,6 +16,7 @@ use tidb_query_datatype::{
     match_template_evaltype,
 };
 use tidb_query_expr::{RpnExpression, RpnExpressionBuilder, RpnStackNode};
+use tikv_alloc::CopRequestMemoryCategory;
 use tipb::{Aggregation, Expr, FieldType};
 
 use crate::{
@@ -420,6 +421,29 @@ impl<Src: BatchExecutor> AggregationExecutorImpl<Src> for BatchStreamAggregation
     #[inline]
     fn is_partial_results_ready(&self) -> bool {
         AggregationExecutorImpl::<Src>::groups_len(self) >= 2
+    }
+
+    fn estimated_heap_size(&self) -> usize {
+        crate::util::aggr_executor::estimated_aggr_states_size(&self.states)
+            .saturating_add(
+                self.keys
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ScalarValue>()),
+            )
+            .saturating_add(
+                self.group_by_results_unsafe
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<RpnStackNode<'static>>()),
+            )
+            .saturating_add(
+                self.aggr_expr_results_unsafe
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<RpnStackNode<'static>>()),
+            )
+    }
+
+    fn memory_category(&self) -> CopRequestMemoryCategory {
+        CopRequestMemoryCategory::StreamAggregation
     }
 }
 

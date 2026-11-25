@@ -20,6 +20,14 @@ pub struct TopNHeap {
     heap: BinaryHeap<HeapItemUnsafe>,
 }
 
+/// Estimates heap owned by a newly appended range of evaluated RPN columns.
+pub fn estimated_eval_columns_heap_size(buffer: &[RpnStackNode<'_>]) -> usize {
+    buffer
+        .iter()
+        .map(RpnStackNode::estimated_heap_size)
+        .sum::<usize>()
+}
+
 impl TopNHeap {
     /// parameters:
     /// - n: The maximum number of rows in the heaps note: to avoid large N
@@ -49,6 +57,14 @@ impl TopNHeap {
         }
 
         Ok(())
+    }
+
+    /// Estimates the heap's backing allocation, excluding source batches which
+    /// are tracked by their `LazyBatchColumnVec` owners.
+    pub fn estimated_heap_size(&self) -> usize {
+        self.heap
+            .capacity()
+            .saturating_mul(std::mem::size_of::<HeapItemUnsafe>())
     }
 
     #[allow(clippy::clone_on_copy)]

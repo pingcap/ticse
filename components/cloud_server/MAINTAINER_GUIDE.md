@@ -1022,6 +1022,11 @@ Key behaviors.
   when `stream-recv` or `stream-send` is selected, and 0.6 otherwise. Explicit
   values take precedence; online task changes do not resize the startup budget.
 - Responses are multiplexed by request id.
+- Local coprocessor response charges are independent of batching and codec
+  byte estimates. The `MemoryChargeSet` follows the response through batching,
+  codec queues and encoding. The local sink adapter holds it until the write
+  completes locally (not client acknowledgement) or the send is dropped.
+  Forwarded responses carry no local charge.
 - A batcher may coalesce get requests into batch_get.
 
 Why this exists.
