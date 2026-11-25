@@ -57,14 +57,21 @@ mod linux {
 
     use parking_lot::Mutex;
     use prometheus::{
-        GaugeVec, IntCounterVec, IntGaugeVec, register_gauge_vec, register_int_counter_vec,
-        register_int_gauge_vec,
+        GaugeVec, HistogramVec, IntCounterVec, IntGaugeVec, register_gauge_vec,
+        register_histogram_vec, register_int_counter_vec, register_int_gauge_vec,
     };
 
     use super::WorkerPool;
     use crate::sys::cpu_time::cpu_time;
 
     const WINDOW: Duration = Duration::from_secs(60);
+    const WORKER_CPU_BUCKETS: [f64; 14] = [
+        0.01, 0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00,
+    ];
+    // Leave room for timer jitter after four 250 ms ticks. The maximum
+    // permitted interval matches the one-second sampler's gap rule.
+    const HISTOGRAM_MIN_INTERVAL: Duration = Duration::from_millis(875);
+    const HISTOGRAM_MAX_INTERVAL: Duration = Duration::from_millis(1500);
     const BUSY_RATIO: f64 = 0.90;
     const SCOPE_COUNT: usize = 4;
     const PROCESS: usize = SCOPE_COUNT - 1;
@@ -117,6 +124,7 @@ mod linux {
                 pool,
                 clock: (result == 0).then_some(clock),
                 previous: None,
+                histogram_baseline: None,
             });
             id
         };
@@ -146,6 +154,7 @@ mod linux {
         pool: usize,
         clock: Option<libc::clockid_t>,
         previous: Option<Duration>,
+        histogram_baseline: Option<Duration>,
     }
 
     fn cpu_ratio(
@@ -159,6 +168,20 @@ mod linux {
             return None;
         }
         Some(current?.checked_sub(before)?.as_secs_f64() / elapsed.as_secs_f64())
+    }
+
+    fn histogram_interval(
+        previous: &mut Option<Instant>,
+        end: Instant,
+        period: Duration,
+    ) -> Option<Duration> {
+        let elapsed = previous.map_or(Duration::ZERO, |before| end - before);
+        if previous.is_some() && period < Duration::from_secs(1) && elapsed < HISTOGRAM_MIN_INTERVAL
+        {
+            return None;
+        }
+        *previous = Some(end);
+        Some(elapsed)
     }
 
     #[derive(Clone, Copy, Default)]
@@ -244,6 +267,7 @@ mod linux {
     struct Sampler {
         previous_end: Option<Instant>,
         previous_process_cpu: Option<Duration>,
+        histogram_end: Option<Instant>,
         workers: Vec<Worker>,
         next_id: u64,
         membership_changed: [bool; SCOPE_COUNT - 1],
@@ -281,18 +305,34 @@ mod linux {
                 .ok()?
                 .as_secs_f64();
             let valid_interval = !elapsed.is_zero() && elapsed <= period.mul_f64(1.5);
+            let histogram_elapsed = histogram_interval(&mut self.histogram_end, end, period);
             let mut usage = [Usage::default(); SCOPE_COUNT];
             for worker in &mut self.workers {
                 let pool = &mut usage[worker.pool];
                 pool.registered_workers += 1;
                 let current = worker.clock.and_then(thread_cpu);
-                if let Some(ratio) =
-                    cpu_ratio(&mut worker.previous, current, elapsed, valid_interval)
-                {
+                let ratio = cpu_ratio(&mut worker.previous, current, elapsed, valid_interval);
+                if let Some(ratio) = ratio {
                     pool.cores += ratio;
                     pool.sampled_workers += 1;
                     pool.busiest_worker = pool.busiest_worker.max(ratio);
                     pool.busy_workers += usize::from(ratio > BUSY_RATIO);
+                } else {
+                    worker.histogram_baseline = None;
+                }
+                if let Some(histogram_elapsed) = histogram_elapsed {
+                    let observed = cpu_ratio(
+                        &mut worker.histogram_baseline,
+                        current,
+                        histogram_elapsed,
+                        !histogram_elapsed.is_zero() && histogram_elapsed <= HISTOGRAM_MAX_INTERVAL,
+                    );
+                    let labels = &[SCOPES[worker.pool]];
+                    if let Some(ratio) = observed {
+                        WORKER_CPU_USAGE.with_label_values(labels).observe(ratio);
+                    } else if !histogram_elapsed.is_zero() {
+                        WORKER_CPU_MISSING.with_label_values(labels).inc();
+                    }
                 }
             }
             for (pool, changed) in usage.iter_mut().zip(&mut self.membership_changed) {
@@ -324,6 +364,17 @@ mod linux {
     }
 
     lazy_static::lazy_static! {
+        static ref WORKER_CPU_USAGE: HistogramVec = register_histogram_vec!(
+            "tikv_worker_cpu_usage_ratio",
+            "CPU usage observations from one-second worker intervals, including idle worker samples.",
+            &["pool"],
+            WORKER_CPU_BUCKETS.to_vec()
+        ).unwrap();
+        static ref WORKER_CPU_MISSING: IntCounterVec = register_int_counter_vec!(
+            "tikv_worker_cpu_samples_missing_total",
+            "Unavailable one-second CPU samples for registered workers.",
+            &["pool"]
+        ).unwrap();
         static ref CPU_CORES: GaugeVec = register_gauge_vec!(
             "tikv_cpu_sample_cores", "CPU cores in the latest sampling interval.", &["pool"]
         ).unwrap();
@@ -465,6 +516,55 @@ mod linux {
                 usage: [Usage::default(); SCOPE_COUNT],
             });
             assert_eq!(timeline.peak(0), Some((0.0, 15.0)));
+        }
+
+        #[test]
+        fn histogram_uses_one_worker_observation_per_second() {
+            use prometheus::{Histogram, HistogramOpts};
+
+            for period in [Duration::from_millis(250), Duration::from_secs(1)] {
+                let histogram = Histogram::with_opts(
+                    HistogramOpts::new("worker_cpu_usage_ratio", "Worker CPU")
+                        .buckets(WORKER_CPU_BUCKETS.to_vec()),
+                )
+                .unwrap();
+                let start = Instant::now();
+                let mut prev = None;
+                let mut baseline = None;
+                let mut previous = None;
+                let mut missing = 0;
+                let steps = (Duration::from_secs(15).as_millis() / period.as_millis()) as u32;
+                for tick in 0..=steps {
+                    let elapsed = tick * period;
+                    let current = Some(elapsed.min(Duration::from_secs(3)));
+                    if cpu_ratio(&mut previous, current, period, tick != 0).is_none() {
+                        baseline = None;
+                    }
+                    if let Some(interval) = histogram_interval(&mut prev, start + elapsed, period) {
+                        let ratio =
+                            cpu_ratio(&mut baseline, current, interval, !interval.is_zero());
+                        if let Some(ratio) = ratio {
+                            for _ in 0..12 {
+                                histogram.observe(ratio);
+                            }
+                        } else if !interval.is_zero() {
+                            missing += 1;
+                        }
+                    }
+                }
+                use prometheus::core::Collector;
+                let families = histogram.collect();
+                let metrics = families[0].get_metric()[0].get_histogram();
+                let at_most_ninety_percent = metrics
+                    .get_bucket()
+                    .iter()
+                    .find(|bucket| bucket.get_upper_bound() == 0.90)
+                    .unwrap()
+                    .get_cumulative_count();
+                assert_eq!(metrics.get_sample_count(), 180);
+                assert_eq!(metrics.get_sample_count() - at_most_ninety_percent, 36);
+                assert_eq!(missing, 0);
+            }
         }
 
         #[test]

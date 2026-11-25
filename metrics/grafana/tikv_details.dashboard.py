@@ -3529,6 +3529,85 @@ def UnifiedReadPool() -> RowPanel:
         ]
     )
 
+    cpu_histogram = "tikv_worker_cpu_usage_ratio"
+    cpu_window = "$__rate_interval"
+    cpu_group = ["instance", "pool"]
+    cpu_samples = expr_sum_increase(
+        cpu_histogram + "_count", range_selector=cpu_window, by_labels=cpu_group
+    )
+    cpu_samples_at_most_90 = expr_sum_increase(
+        cpu_histogram + "_bucket",
+        label_selectors=['le="0.9"'],
+        range_selector=cpu_window,
+        by_labels=cpu_group,
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Peak in the Last 60 Seconds",
+                description="Maximum sampled CPU cores over valid intervals, retained independently of the scrape interval.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_simple("tikv_cpu_peak_cores"),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="CPU Peak Sample Time",
+                description="End time of the sample that produced the 60-second peak.",
+                yaxes=yaxes(left_format="dateTimeAsIso"),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_simple("tikv_cpu_peak_timestamp_seconds"), "*", "1000"
+                        ),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Worker CPU Samples Above 90%",
+                description="Share of valid one-second worker observations above 90% over $__rate_interval, including idle workers in the denominator.",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_operator(cpu_samples, "-", cpu_samples_at_most_90),
+                            "/",
+                            cpu_samples,
+                        ),
+                        legend_format="{{instance}} {{pool}}",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="Worker CPU Sample Count",
+                description="Valid one-second worker observations over $__rate_interval.",
+                targets=[
+                    target(expr=cpu_samples, legend_format="{{instance}} {{pool}}")
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            heatmap_panel(
+                title=f"Worker CPU Distribution · {pool}",
+                description="One observation per worker per second. Counts over $__rate_interval for the selected instances.",
+                metric=cpu_histogram + "_bucket",
+                label_selectors=[f'pool="{pool}"'],
+                y_axis=yaxis(format=UNITS.PERCENT_UNIT),
+            )
+            for pool in ["unified-read-pool", "scheduler", "grpc-server"]
+        ]
+    )
+
     # Row 2: Poll Duration + Scheduled Duration
     layout.row(
         [
