@@ -1241,6 +1241,7 @@ impl<E: Engine> Endpoint<E> {
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let remote_ctx = self.remote_ctx.clone();
+                let is_streaming = mode == CopRequestMode::Streaming;
                 if !is_streaming {
                     remote_dispatch_precharge_bytes = estimate_remote_db9_dispatch_extra_bytes(
                         &db9,
