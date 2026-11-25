@@ -130,6 +130,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
     }
 
     pub fn attach_paging_drain(&mut self, paging_drain: Option<Arc<AtomicBool>>) {
+        debug_assert!(paging_drain.is_none() || self.columnar_scanner.is_none());
         self.paging_drain = paging_drain;
     }
 
