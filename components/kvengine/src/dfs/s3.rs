@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    convert::TryFrom,
     fmt::{Debug, Formatter},
     io::Write,
     ops::{Deref, DerefMut},
@@ -1289,6 +1290,21 @@ impl S3FsCore {
         let mut retry_cnt = 0;
         let start_time_with_retry = Instant::now();
         let data_len = data.len();
+        // Convert before narrowing to preserve the size allowance at 4 GiB and above.
+        let data_mb = u32::try_from(data_len / (1024 * 1024))
+            .map_err(|_| Error::Other(format!("S3 PUT size out of range: {data_len} bytes")))?;
+        // Extreme timeout settings can exceed Duration's range.
+        let timeout = self
+            .opts
+            .write_timeout_per_mb
+            .0
+            .checked_mul(data_mb)
+            .and_then(|allowance| self.opts.dispatch_timeout.0.checked_add(allowance))
+            .ok_or_else(|| {
+                Error::Other(format!(
+                    "S3 PUT timeout exceeds Duration range for {data_mb} MiB"
+                ))
+            })?;
         let file_type = get_file_type_from_key(&key);
         loop {
             let start_time = Instant::now();
@@ -1321,8 +1337,6 @@ impl S3FsCore {
             let data = data.clone();
             let stream = futures::stream::once(async move { Ok(data) });
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
-            let data_mb = data_len as u32 / (1024 * 1024);
-            let timeout = self.opts.dispatch_timeout.0 + self.opts.write_timeout_per_mb.0 * data_mb;
             let result = self
                 .dispatch_with_timeout(req, timeout, PutObjectError::from_response)
                 .await;
