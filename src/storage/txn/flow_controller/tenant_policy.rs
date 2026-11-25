@@ -1003,17 +1003,18 @@ impl Policy {
         }
         self.total_rate = self.memory_rate;
 
-        // Metadata is retained for outstanding receipts, queues and debt. This
-        // avoids recreating a tenant with a zero virtual position after a pause.
-        if self.balance >= 0.0 {
-            let trials = &self.trials;
-            self.tenants.retain(|keyspace, tenant| {
-                !tenant.queue.is_empty()
-                    || tenant.inflight != 0
-                    || trials.contains_key(keyspace)
-                    || now.saturating_duration_since(tenant.last_activity) < IDLE_RETENTION
-            });
-        }
+        // A returning tenant starts at the virtual floor. While the Store owes
+        // tokens, preserve any lead it would lose by rejoining at that floor.
+        let in_debt = self.balance < 0.0;
+        let virtual_floor = self.virtual_floor;
+        let trials = &self.trials;
+        self.tenants.retain(|keyspace, tenant| {
+            now.saturating_duration_since(tenant.last_activity) < IDLE_RETENTION
+                || !tenant.queue.is_empty()
+                || tenant.inflight != 0
+                || (in_debt && tenant.virtual_bytes > virtual_floor)
+                || trials.contains_key(keyspace)
+        });
         if self.limited_rate > 0.0 {
             self.debt_repayment_rate = self.limited_rate;
         }

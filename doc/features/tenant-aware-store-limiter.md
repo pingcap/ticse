@@ -102,6 +102,9 @@ window. Full release still requires the existing healthy window at or below 95%.
 
 A full tenant metadata table rejects writes that require a new entry. Existing
 tenants continue under the current Store memory curve and learned growth cap.
+After 60 seconds of inactivity, a keyspace with no queue, receipt or exit trial
+can release its slot. While Store tokens are owed, a keyspace ahead of the
+Store admission queue's virtual floor keeps its slot to preserve grant ordering.
 
 ## Queue bounds, cleanup and large writes
 

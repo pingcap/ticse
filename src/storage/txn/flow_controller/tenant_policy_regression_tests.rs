@@ -570,6 +570,63 @@ fn test_metadata_capacity_rejects_new_keyspace_and_preserves_memory_budget() {
 }
 
 #[test]
+fn test_shared_debt_reclaims_idle_keyspaces_and_preserves_live_state() {
+    const BORROWER: u32 = 0;
+    const QUEUED: u32 = 1;
+    const INFLIGHT: u32 = 2;
+    const NEW: u32 = MAX_KEYSPACES as u32;
+    const LOAN: usize = 12 << 20;
+    const RATE: f64 = (128 << 10) as f64;
+
+    let origin = Instant::now();
+    let mut policy = policy_at(origin);
+    for keyspace in 0..NEW {
+        policy.record_offered(keyspace, 1, origin);
+    }
+
+    // Keep a bypass receipt alive across the switch to all-tenant throttling.
+    policy.enqueue(INFLIGHT, 1, origin).unwrap();
+    let receipt = policy
+        .tick(origin, sample(origin, 900, f64::INFINITY), true)
+        .pop()
+        .unwrap();
+    policy.tick(origin, sample(origin, 2000, RATE), true);
+    policy.record_offered(BORROWER, LOAN, origin);
+    let grant = policy
+        .try_grant_oversized(BORROWER, LOAN, origin, false)
+        .unwrap();
+    policy.complete(grant, origin);
+    policy.enqueue(QUEUED, 100, origin).unwrap();
+    assert_eq!(policy.enqueue(NEW, 100, origin), Err(QueueFull::Keyspaces));
+
+    // One loan outlasts the idle TTL. Only its elapsed repayment reduces debt.
+    let now = origin + IDLE_RETENTION;
+    assert!(policy.tick(now, sample(now, 2000, RATE), true).is_empty());
+    assert_eq!(
+        policy.balance,
+        -(LOAN as f64) + RATE * IDLE_RETENTION.as_secs_f64()
+    );
+    assert!(policy.balance < 0.0);
+    assert_eq!(policy.tenants.len(), 3);
+    assert_eq!(policy.tenants[&BORROWER].virtual_bytes, LOAN as u128);
+    assert_eq!(policy.tenants[&QUEUED].queue.len(), 1);
+    assert_eq!(policy.tenants[&INFLIGHT].inflight, 1);
+    policy.complete(receipt, now);
+
+    // The new keyspace can queue immediately, and receives tokens after repayment.
+    let new_request = policy.enqueue(NEW, 100, now).unwrap();
+    assert!(policy.tick(now, sample(now, 2000, RATE), true).is_empty());
+    let repaid = origin + Duration::from_secs(97);
+    let grants = policy.tick(repaid, sample(repaid, 2000, RATE), true);
+    assert!(grants.iter().any(|grant| grant.id == new_request));
+    assert!(!policy.tenants.contains_key(&BORROWER));
+    for grant in grants {
+        policy.complete(grant, repaid);
+    }
+    assert!(policy.drained());
+}
+
+#[test]
 fn test_hard_and_stale_pressure_still_protect_all_tenants() {
     let origin = Instant::now();
     for stale in [false, true] {
