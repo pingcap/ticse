@@ -442,6 +442,10 @@ impl super::Engine {
                 .with_label_values(&[label])
                 .set(obsolete.overlap[i] as i64);
         }
+        // Synchronize with removal/enqueue so a just-removed shard's charge
+        // is visible even when it was absent from the live scan above.
+        store_stats.mem_tables_memory_usage +=
+            self.retired_files.lock().unwrap().memory_usage.used();
         store_stats
     }
 

@@ -1614,6 +1614,27 @@ Why:
 - Distribution across dirs reduces single-disk contention;
 - File locking avoids destructive concurrent usage.
 
+Shard removal captures an Arc-backed `ShardData` snapshot and retirement time
+under the same mutex as registry removal. A linked queue avoids reallocating a
+backlog on the Raft worker. Empty-to-nonempty notification wakes the existing GC
+worker. It takes the queue with `mem::take`, then enumerates files and drops each
+snapshot outside the mutex. Each queued snapshot owns a `MemoryLimiterGuard`
+charged with its enqueue-time memtable estimate. Store usage adds these charges
+until enumeration or iterator cancellation releases the snapshot and token.
+Txn file size sums are cached when attached, keeping retirement proportional to
+memtable generations, without walking files. Shared memtables can be counted
+conservatively more than once; this tracks GC retention, not all reader lifetimes.
+The worker retains only boxed ID batches after enumeration; expiry and skip-set
+construction also happen outside the mutex. Full GC collects live references
+before draining retirements, protecting concurrent removals through either path.
+Repeated IDs stay protected until their latest retirement expires. Full GC cadence
+is unchanged; notifications enumerate and release snapshots, with no mtime updates
+or retries.
+Readers must finish within `local_file_gc_timeout` after retirement. A blocked
+worker can accumulate snapshots and IDs; there is no hard backlog memory cap.
+Temporary writers and independent IA eviction need separate protection. See
+[`take_retired_file_ids`](src/engine.rs).
+
 ### 24.3 File Caches
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
