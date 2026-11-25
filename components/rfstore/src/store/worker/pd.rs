@@ -76,7 +76,7 @@ use raftstore::store::{
 use rand::Rng;
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{
-    Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord, TagInfos,
+    Collector, CollectorGuard, CollectorRegHandle, RawRecord, RawRecords, RegionCpuRecord, TagInfos,
 };
 use slog::Level;
 use tikv_util::{
@@ -2820,26 +2820,54 @@ impl PdRunner {
                     .get(&tag.region_id())
                     .is_some_and(|reader| reader.peer_id == tag.peer_id())
         };
-        let mut has_stale_records = false;
-        for (tag, record) in &records.records {
+        let region_cpu = &mut self.region_cpu_records_since_region_heartbeat;
+        let store_cpu = &mut self.region_cpu_records_since_store_heartbeat;
+        let mut accumulate_if_live = |tag: &TagInfos, record: &RawRecord| {
             if !is_live_peer(tag) {
-                has_stale_records = true;
-                continue;
+                return false;
             }
             let region_id = tag.region_id();
-            self.region_cpu_records_since_region_heartbeat
+            region_cpu
                 .entry(region_id)
                 .or_default()
                 .merge_raw_record(record);
-            self.region_cpu_records_since_store_heartbeat
+            store_cpu
                 .entry(region_id)
                 .or_default()
                 .merge_raw_record(record);
-        }
-        if has_stale_records {
-            Arc::make_mut(&mut records)
+            true
+        };
+
+        if let Some(raw_records) = Arc::get_mut(&mut records) {
+            raw_records
                 .records
-                .retain(|tag, _| is_live_peer(tag));
+                .retain(|tag, record| accumulate_if_live(tag, record));
+        } else {
+            // Read delegates can change between passes. Reuse the liveness
+            // decisions made for the heartbeat counters when copying records.
+            let mut stale_indices = Vec::new();
+            for (index, (tag, record)) in records.records.iter().enumerate() {
+                if !accumulate_if_live(tag, record) {
+                    stale_indices.push(index);
+                }
+            }
+            if !stale_indices.is_empty() {
+                let mut filtered = HashMap::with_capacity_and_hasher(
+                    records.records.len() - stale_indices.len(),
+                    Default::default(),
+                );
+                let mut stale_indices = stale_indices.into_iter().peekable();
+                for (index, (tag, record)) in records.records.iter().enumerate() {
+                    if stale_indices.next_if_eq(&index).is_none() {
+                        filtered.insert(Arc::clone(tag), *record);
+                    }
+                }
+                records = Arc::new(RawRecords {
+                    begin_unix_time_secs: records.begin_unix_time_secs,
+                    duration: records.duration,
+                    records: filtered,
+                });
+            }
         }
         // Keep the reporting window even if all its records were filtered.
         self.stats_monitor.maybe_send_cpu_stats(records);
@@ -4776,6 +4804,105 @@ mod tests {
             assert_eq!(store.engine_total_keys_read, 6 * 5);
             assert_eq!(store.engine_total_query_num.0.get_get(), 6);
             assert_eq!(store.engine_total_query_num.0.get_commit(), 6);
+        });
+    }
+
+    #[test]
+    fn test_cpu_window_filtering_preserves_metadata_and_arc_ownership() {
+        use crate::store::tests::test_pd_worker::with_test_pd_runner;
+
+        with_test_pd_runner(|runner, _| {
+            let region_id = 1;
+            let reader = ReadDelegate::mock(region_id);
+            let make_tag = |peer_id| {
+                Arc::new(TagInfos::new(
+                    runner.store_id,
+                    region_id,
+                    peer_id,
+                    vec![(b"a".to_vec(), b"z".to_vec())],
+                    Arc::default(),
+                ))
+            };
+            let live = make_tag(reader.peer_id);
+            let stale = make_tag(reader.peer_id + 1);
+            runner.readers.pin().insert(region_id, Arc::new(reader));
+            let (tx, rx) = mpsc::sync_channel(1);
+            runner.stats_monitor.cpu_stats_sender = Some(tx);
+
+            let live_record = RawRecord {
+                cpu_time: 41,
+                unified_read_cpu_time: 11,
+                scheduler_cpu_time: 13,
+                logical_read_bytes: 128,
+                ..Default::default()
+            };
+            let stale_record = RawRecord {
+                cpu_time: 900,
+                unified_read_cpu_time: 400,
+                scheduler_cpu_time: 500,
+                ..Default::default()
+            };
+            for shared in [false, true] {
+                for (include_live, include_stale) in [(true, false), (true, true), (false, true)] {
+                    let mut window = RawRecords {
+                        begin_unix_time_secs: 1234,
+                        duration: Duration::from_millis(750),
+                        records: HashMap::default(),
+                    };
+                    if include_live {
+                        window.records.insert(Arc::clone(&live), live_record);
+                    }
+                    if include_stale {
+                        window.records.insert(Arc::clone(&stale), stale_record);
+                    }
+                    let input = Arc::new(window);
+                    let original_ptr = Arc::as_ptr(&input);
+                    let held = shared.then(|| Arc::clone(&input));
+
+                    runner.run(PdTask::RegionCpuRecords(input));
+                    let forwarded = rx.try_recv().unwrap();
+                    assert_eq!(forwarded.begin_unix_time_secs, 1234);
+                    assert_eq!(forwarded.duration, Duration::from_millis(750));
+                    assert_eq!(forwarded.records.len(), usize::from(include_live));
+                    assert_eq!(
+                        forwarded.records.get(&live),
+                        include_live.then_some(&live_record)
+                    );
+                    if let Some(held) = held {
+                        assert_eq!(Arc::ptr_eq(&held, &forwarded), !include_stale);
+                        assert_eq!(
+                            held.records.len(),
+                            usize::from(include_live) + usize::from(include_stale)
+                        );
+                        assert_eq!(
+                            held.records.get(&live),
+                            include_live.then_some(&live_record)
+                        );
+                        assert_eq!(
+                            held.records.get(&stale),
+                            include_stale.then_some(&stale_record)
+                        );
+                    } else {
+                        assert_eq!(Arc::as_ptr(&forwarded), original_ptr);
+                    }
+
+                    for map in [
+                        &mut runner.region_cpu_records_since_region_heartbeat,
+                        &mut runner.region_cpu_records_since_store_heartbeat,
+                    ] {
+                        assert_eq!(map.len(), usize::from(include_live));
+                        if include_live {
+                            let cpu = map.remove(&region_id).unwrap();
+                            assert_eq!(cpu.cpu_time_ms, live_record.cpu_time);
+                            assert_eq!(
+                                cpu.unified_read_cpu_time_ms,
+                                live_record.unified_read_cpu_time
+                            );
+                            assert_eq!(cpu.scheduler_cpu_time_ms, live_record.scheduler_cpu_time);
+                        }
+                    }
+                }
+            }
         });
     }
 
