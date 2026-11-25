@@ -1,11 +1,7 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{
-    marker::PhantomData,
-    sync::Arc,
-    time::{Instant as StdInstant, SystemTime, UNIX_EPOCH},
-};
+use std::{marker::PhantomData, sync::Arc};
 
 use ::tracker::with_tls_tracker;
 use kvproto::{kvrpcpb, kvrpcpb::ScanDetailV2};
@@ -14,7 +10,6 @@ use tikv_kv::Engine;
 use tikv_util::{
     memory::HeapSize,
     time::{self, Duration, Instant},
-    yatp_pool::YatpDispatchContext,
 };
 use txn_types::Key;
 
@@ -53,12 +48,6 @@ enum TrackerState {
     Tracked,
 }
 
-#[derive(Debug)]
-struct FirstReadPoolDispatch {
-    enqueued_at: StdInstant,
-    started_at: StdInstant,
-}
-
 /// Track coprocessor requests to update statistics and provide slow logs.
 #[derive(Debug)]
 pub struct Tracker<E: Engine> {
@@ -68,7 +57,6 @@ pub struct Tracker<E: Engine> {
     current_stage: TrackerState,
     wait_time: Duration,          // Total wait time
     schedule_wait_time: Duration, // Wait time spent on waiting for scheduling
-    first_read_pool_dispatch: Option<FirstReadPoolDispatch>,
     snapshot_wait_time: Duration, // Wait time spent on waiting for a snapshot
     handler_build_time: Duration, /* Time spent on building the handler (not included in total
                                    * wait time) */
@@ -107,7 +95,6 @@ impl<E: Engine> Tracker<E> {
             current_stage: TrackerState::Initialized,
             wait_time: Duration::default(),
             schedule_wait_time: Duration::default(),
-            first_read_pool_dispatch: None,
             snapshot_wait_time: Duration::default(),
             handler_build_time: Duration::default(),
             slow_down_time: Duration::default(),
@@ -125,17 +112,6 @@ impl<E: Engine> Tracker<E> {
     }
 
     pub fn on_scheduled(&mut self) {
-        self.first_read_pool_dispatch = YatpDispatchContext::with_tls(|ctx| {
-            let ctx = ctx?;
-            Some(FirstReadPoolDispatch {
-                enqueued_at: ctx.schedule_time()?,
-                started_at: ctx.dispatch_start_time(),
-            })
-        });
-        self.mark_scheduled();
-    }
-
-    fn mark_scheduled(&mut self) {
         assert_eq!(self.current_stage, TrackerState::Initialized);
         let now = Instant::now();
         self.schedule_wait_time = now - self.request_begin_at;
@@ -283,19 +259,6 @@ impl<E: Engine> Tracker<E> {
             });
 
             let source_stmt = self.req_ctx.context.get_source_stmt();
-            let dispatch = self.first_read_pool_dispatch.as_ref();
-            let queue_wait =
-                dispatch.map(|d| d.started_at.saturating_duration_since(d.enqueued_at));
-            let (enqueue_unix_ms, dispatch_unix_ms) = dispatch.map_or((None, None), |d| {
-                let now = StdInstant::now();
-                let unix_now = SystemTime::now().duration_since(UNIX_EPOCH).ok();
-                let unix_ms = |instant| {
-                    unix_now?
-                        .checked_sub(now.saturating_duration_since(instant))
-                        .map(|timestamp| timestamp.as_millis())
-                };
-                (unix_ms(d.enqueued_at), unix_ms(d.started_at))
-            });
             with_tls_tracker(|tracker| {
                 info!(#"slow_log", "slow-query";
                     "connection_id" => source_stmt.get_connection_id(),
@@ -306,9 +269,6 @@ impl<E: Engine> Tracker<E> {
                     "total_lifetime" => ?self.req_lifetime,
                     "wait_time" => ?self.wait_time,
                     "wait_time.schedule" => ?self.schedule_wait_time,
-                    "wait_time.schedule.yatp" => ?queue_wait,
-                    "read_pool_enqueue_unix_ms" => ?enqueue_unix_ms,
-                    "read_pool_first_dispatch_unix_ms" => ?dispatch_unix_ms,
                     "wait_time.snapshot" => ?self.snapshot_wait_time,
                     "handler_build_time" => ?self.handler_build_time,
                     "slow_down_time" => ?self.slow_down_time,
@@ -422,7 +382,7 @@ impl<E: Engine> Drop for Tracker<E> {
     /// are missing.
     fn drop(&mut self) {
         if self.current_stage == TrackerState::Initialized {
-            self.mark_scheduled();
+            self.on_scheduled();
         }
         if let TrackerState::Scheduled(_) = self.current_stage {
             self.on_snapshot_finished();

@@ -3756,36 +3756,6 @@ def UnifiedReadPool() -> RowPanel:
 
 def CpuBurstAndReadPoolDispatch() -> RowPanel:
     layout = Layout(title="CPU Burst and Read Pool Dispatch")
-    layout.row(
-        [
-            graph_panel(
-                title="Sampled Read Pool Worker Occupancy",
-                description="Workers inside a YATP dispatch and tracked in-flight tasks at the same sampling boundary. A worker stays occupied during synchronous waits.",
-                targets=[
-                    target(
-                        expr=expr_simple(metric),
-                        legend_format=f"{{{{instance}}}} {legend}",
-                    )
-                    for metric, legend in [
-                        ("tikv_read_pool_dispatching_workers", "dispatching workers"),
-                        ("tikv_read_pool_sample_in_flight_tasks", "tracked tasks"),
-                    ]
-                ],
-            ),
-            graph_panel(
-                title="Read Pool Peak Dispatch Wait",
-                description="Largest measured enqueue-to-dispatch wait in the last 60 seconds, split by first and resumed dispatch.",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                targets=[
-                    target(
-                        expr=expr_simple("tikv_read_pool_dispatch_wait_peak_seconds"),
-                        legend_format="{{instance}} {{phase}}",
-                    )
-                ],
-            ),
-        ]
-    )
-
     cpu_histogram = "tikv_worker_cpu_usage_ratio"
     cpu_window = "$__rate_interval"
     cpu_group = ["instance", "pool"]

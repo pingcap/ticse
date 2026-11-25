@@ -103,10 +103,7 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize, VersionTrack, ensure_dir_exist},
     get_panic_region_count,
     memory::MemoryQuota,
-    metrics::worker_cpu::{
-        WorkerPool, enable_read_pool_dispatch_sampling, register_worker, sample_worker_cpu,
-        unregister_worker,
-    },
+    metrics::worker_cpu::{WorkerPool, register_worker, sample_worker_cpu, unregister_worker},
     mpsc,
     sys::{
         SysQuota, register_memory_usage_high_water,
@@ -564,20 +561,8 @@ impl TikvServer {
         let period = self.config.metric.worker_cpu_sample_interval.0;
         if cfg!(target_os = "linux") && !period.is_zero() {
             let cpu_quota = SysQuota::cpu_cores_quota();
-            let in_flight = self
-                .servers
-                .as_ref()
-                .and_then(|servers| servers.server.read_pool_in_flight_tasks_metric());
-            if in_flight.is_some() {
-                enable_read_pool_dispatch_sampling();
-            }
-            self.background_worker.spawn_interval_task(period, move || {
-                sample_worker_cpu(
-                    period,
-                    cpu_quota,
-                    in_flight.as_ref().map(prometheus::IntGauge::get),
-                );
-            });
+            self.background_worker
+                .spawn_interval_task(period, move || sample_worker_cpu(period, cpu_quota));
         }
         self.init_cgroup_monitor();
         self.run_server(server_config.clone());

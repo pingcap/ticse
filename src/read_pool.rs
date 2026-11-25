@@ -27,9 +27,7 @@ use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
 use thiserror::Error;
 use tikv_util::{
-    metrics::worker_cpu::{
-        WorkerPool, read_pool_dispatch_sampling_enabled, register_worker, unregister_worker,
-    },
+    metrics::worker_cpu::{WorkerPool, register_worker, unregister_worker},
     sys::{SysQuota, cpu_time::ProcessStat},
     task_reschedule::PollRescheduleContextGuard,
     time::Instant,
@@ -908,7 +906,6 @@ pub struct ObserveReadPoolTaskFuture<F> {
     #[pin]
     delegate: F,
     keyspace_id: u32,
-    dispatched: bool,
     fairness_recorder: Option<KeyspaceFairnessRecorder>,
     poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     keyspace_inner_metrics: Option<KeyspaceTaskObserver>,
@@ -921,7 +918,6 @@ impl<F> ObserveReadPoolTaskFuture<F> {
         Self {
             delegate,
             keyspace_id,
-            dispatched: false,
             fairness_recorder: None,
             poll_cpu_recorder: None,
             keyspace_inner_metrics: None,
@@ -1033,14 +1029,6 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
-        if read_pool_dispatch_sampling_enabled() {
-            YatpDispatchContext::with_tls(|ctx| {
-                if let Some(ctx) = ctx {
-                    ctx.observe_read_pool_wait(!*this.dispatched);
-                    *this.dispatched = true;
-                }
-            });
-        }
         if this.fairness_recorder.is_none()
             && this.poll_cpu_recorder.is_none()
             && this.keyspace_inner_metrics.is_none()
@@ -1118,14 +1106,6 @@ impl<F> PinnedDrop for ObserveReadPoolTaskFuture<F> {
 }
 
 impl ReadPool {
-    /// Returns the existing gauge for tracked in-flight tasks in this pool.
-    pub fn in_flight_tasks_metric(&self) -> Option<IntGauge> {
-        match self {
-            ReadPool::Yatp { running_tasks, .. } => Some(running_tasks.clone()),
-            ReadPool::FuturePools { .. } => None,
-        }
-    }
-
     pub fn handle(&self) -> ReadPoolHandle {
         match self {
             ReadPool::FuturePools {
