@@ -2957,7 +2957,7 @@ impl BackupCluster {
             context.dfs.clone(),
             context.config.clone(),
             target_keyspace_id,
-            backup.backup_ts,
+            backup.truncate_ts,
             context.master_key.clone(),
         )?;
         let store_id = SNAPSHOT_RESTORE_STORE_ID;

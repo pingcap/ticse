@@ -1191,6 +1191,22 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
             vec![keyspace as u8; 64]
         });
     }
+    // Capture the expected state before a write included in the later manifest.
+    let truncate_ts = TimeStamp::compose(client.get_ts().physical() + 1, 0);
+    let point_in_time = Utc
+        .timestamp_millis_opt(truncate_ts.physical() as i64)
+        .unwrap();
+    let mut expected = client.dump_ref_store();
+    expected.retain(|key, _| ApiV2::get_u32_keyspace_id_by_key(key) == Some(1));
+    expected.rewrite_keyspace_prefix(5);
+    TryWaiter::timeout(5)
+        .interval_dur(Duration::from_millis(1))
+        .must_wait(
+            || client.get_ts() >= truncate_ts,
+            || "TSO did not reach the PiTR cutoff".into(),
+        );
+    client.put_kv(10..11, i_to_keyspace_key(1), |_| vec![1; 64]);
+
     // Give the first manifest a nonzero history boundary to preserve.
     runtime
         .block_on(pd_client.advance_txn_safe_point(1, 100.into()))
@@ -1258,17 +1274,13 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     let manifest =
         native_br::raft_log_backup::load_backup_meta(dfs.as_ref(), &backup_name).unwrap();
     assert_eq!(manifest.safe_ts, 100);
-    assert!(manifest.safe_ts <= manifest.backup_ts);
+    assert!((manifest.safe_ts..manifest.backup_ts).contains(&truncate_ts.into_inner()));
     assert!(
         manifest
             .regions
             .iter()
             .all(|region| !region.has_missing_commit_record)
     );
-    let mut expected = client.dump_ref_store();
-    expected.retain(|key, _| ApiV2::get_u32_keyspace_id_by_key(key) == Some(1));
-    expected.rewrite_keyspace_prefix(5);
-
     // Remove the first keyspace's policy and establish a snapshot for the second
     // before its first scheduled backup.
     runtime
@@ -1354,7 +1366,22 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         .block_on(pd_client.remove_keyspace_service_safe_point(2, probe_service.to_owned()))
         .unwrap();
 
-    // Restore the earlier backup through the same worker and verify exact data.
+    // Publish an earlier candidate with no retained history at the cutoff.
+    // Empty Region coverage makes an accidental selection fail during restore.
+    let too_new_safe_ts = truncate_ts.into_inner() + 1;
+    assert!(too_new_safe_ts < manifest.backup_ts);
+    let mut uncovered = rfenginepb::RaftLogBackupMeta::new();
+    uncovered.cluster_id = manifest.cluster_id;
+    uncovered.backup_ts = too_new_safe_ts;
+    uncovered.safe_ts = too_new_safe_ts;
+    let uncovered_name = format!("k{:016X}/{too_new_safe_ts:016X}.meta", 1);
+    let path = format!("{manifest_prefix}{uncovered_name}");
+    let data = Bytes::from(protobuf::Message::write_to_bytes(&uncovered).unwrap());
+    runtime
+        .block_on(dfs.put_object(path.clone(), data, path))
+        .unwrap();
+
+    // Select a manifest by time and restore the exact state at the cutoff.
     client.put_kv(0..10, i_to_keyspace_key(1), |_| vec![9; 64]);
     client.put_kv(10..15, i_to_keyspace_key(5), |_| vec![5; 64]);
     let br_client = NativeBrSvcClient::new(
@@ -1363,8 +1390,15 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         cluster.get_pd_client().get_security_mgr(),
     )
     .unwrap();
+    let backup = runtime
+        .block_on(br_client.get_raft_log_backup_for_pitr(1, point_in_time))
+        .unwrap();
+    assert_eq!(backup.name, backup_name);
+    let details = backup.details.unwrap();
+    assert_eq!(details.safe_ts, manifest.safe_ts);
+    assert_eq!(details.backup_ts, manifest.backup_ts);
     runtime
-        .block_on(br_client.restore_raft_log_backup(1, 1, "ks5", &backup_name))
+        .block_on(br_client.restore_raft_log_backup(1, 1, "ks5", &backup.name, Some(point_in_time)))
         .unwrap();
     let restored = TryWaiter::timeout(100).must_wait_result(
         || {
@@ -1384,6 +1418,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     assert_eq!(restored.tolerated_err, 0);
     assert_eq!(restored.source_keyspace_id, 1);
     assert_eq!(restored.target_keyspace_id, 5);
+    assert_eq!(restored.point_in_time, point_in_time);
     let mut scan_client = runtime.block_on(cluster.new_txn_client());
     let start = ApiV2::get_keyspace_prefix_by_id(5);
     let end = ApiV2::get_keyspace_prefix_by_id(6);
@@ -1392,6 +1427,47 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
             .block_on(scan_client.verify_data_by_scan(&expected, Some((&start, &end))))
             .unwrap(),
         10
+    );
+
+    let before_history = Utc.timestamp_millis_opt(0).unwrap();
+    let err = runtime
+        .block_on(br_client.get_raft_log_backup_for_pitr(1, before_history))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            security::HttpClientError::Http(http::StatusCode::NOT_FOUND, _)
+        ),
+        "unexpected lookup error: {:?}",
+        err
+    );
+
+    // Restore checks the named manifest even when another manifest covers the
+    // cutoff.
+    runtime
+        .block_on(br_client.restore_raft_log_backup(
+            2,
+            1,
+            "ks5",
+            &uncovered_name,
+            Some(point_in_time),
+        ))
+        .unwrap();
+    let error = wait.must_wait_result(
+        || {
+            let task = runtime.block_on(br_client.get_task_status(2)).unwrap();
+            match task.state() {
+                TaskState::Error { error } => Ok(error.clone()),
+                TaskState::Done { .. } => panic!("restore succeeded with an uncovered cutoff"),
+                state => Err(state.state_string()),
+            }
+        },
+        || "worker did not reject a cutoff outside the named manifest's retained history".into(),
+    );
+    assert!(
+        error.contains("PiTR ts"),
+        "unexpected restore error: {}",
+        error
     );
     worker.shutdown();
 }

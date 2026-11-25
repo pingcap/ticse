@@ -137,35 +137,48 @@ impl RaftLogBackupWorkload {
     fn backup(&self, client: &RaftLogBackupClient, refresh_snapshot: bool) -> KeyspaceBackup {
         let lock = self.keyspace_manager.get_keyspace_lock(self.keyspace_id);
         let guard = self.runtime.block_on(lock.mutex_lock());
+        let truncate_ts = self
+            .runtime
+            .block_on(self.pd_client.get_tso())
+            .unwrap()
+            .into_inner();
+        let expected = self
+            .keyspace_manager
+            .backup_keyspace(self.keyspace_id, truncate_ts);
+        // Keep in-place restore and destroy range out of capture, while allowing
+        // writes and load data after the reference state's MVCC cutoff.
+        let _guard = guard.downgrade();
         let backup_ts = self
             .runtime
             .block_on(self.pd_client.get_tso())
             .unwrap()
             .into_inner();
-        let mut expected = self
-            .keyspace_manager
-            .backup_keyspace(self.keyspace_id, backup_ts);
-        // Keep in-place restore and destroy range out of capture, while allowing
-        // writes and load data after the reference state's MVCC cutoff.
-        let _guard = guard.downgrade();
+        assert!(backup_ts > truncate_ts);
         let path = self
             .runtime
             .block_on(client.backup(self.keyspace_id, backup_ts, refresh_snapshot))
             .unwrap();
-        let prefix = format!("{}/raft_log_backup/", self.dfs.get_prefix());
-        expected.backup_name = Some(path.strip_prefix(&prefix).unwrap().to_owned());
         self.runtime
             .block_on(self.gc_service().update(self.pd_client.as_ref(), backup_ts))
             .unwrap();
         RAFT_LOG_BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
         info!("random raft-log backup published";
-            "keyspace_id" => self.keyspace_id, "backup_ts" => backup_ts,
-            "backup_name" => expected.backup_name(), "refresh_snapshot" => refresh_snapshot);
+            "keyspace_id" => self.keyspace_id, "backup_ts" => backup_ts, "truncate_ts" => truncate_ts,
+            "path" => path, "refresh_snapshot" => refresh_snapshot);
         expected
     }
 
     fn restore(&self, client: &mut ClusterKeyspaceClient, expected: KeyspaceBackup) {
-        let backup_name = expected.backup_name().to_owned();
+        let truncate_ts = expected.backup_ts;
+        let backup = self
+            .runtime
+            .block_on(raft_log_backup::find_backup_for_pitr(
+                self.dfs.as_ref(),
+                self.keyspace_id,
+                truncate_ts,
+            ))
+            .unwrap()
+            .expect("retained manifest for the reference snapshot");
         let expected_records = expected
             .ref_store
             .values()
@@ -185,7 +198,8 @@ impl RaftLogBackupWorkload {
         let restored = raft_log_backup::restore_keyspace(
             self.keyspace_id,
             target_keyspace_id,
-            &backup_name,
+            &backup.name,
+            Some(truncate_ts),
             None,
             raft_log_backup::RestoreContext {
                 dfs: self.dfs.clone(),
@@ -201,8 +215,9 @@ impl RaftLogBackupWorkload {
         .unwrap();
         assert_eq!(restored.keyspace_id, self.keyspace_id);
         assert_eq!(restored.target_keyspace_id, target_keyspace_id);
+        assert_eq!(restored.ts, truncate_ts);
         let tag = format!(
-            "raft-log backup[{}->{target_keyspace_id}][{backup_name}]",
+            "raft-log backup[{}->{target_keyspace_id}][{truncate_ts}]",
             self.keyspace_id
         );
         self.keyspace_manager
@@ -218,9 +233,9 @@ impl RaftLogBackupWorkload {
         .unwrap_or_else(|err| panic!("{} verify after restore: {:?}", tag, err));
         assert_eq!(verified_records, expected_records);
         RAFT_LOG_BACKUP_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        info!("raft-log backup restore success";
+        info!("raft-log backup PiTR restore success";
             "source_keyspace" => self.keyspace_id, "target_keyspace" => target_keyspace_id,
-            "backup_name" => backup_name, "records" => verified_records,
+            "backup_name" => backup.name, "truncate_ts" => truncate_ts, "records" => verified_records,
             "restore_bytes" => restored.restore_bytes);
     }
 }
@@ -933,7 +948,7 @@ pub(crate) fn check_raft_log_backup_restore() {
     );
     assert!(
         restore_count > 0,
-        "raft-log backup restore was not exercised"
+        "raft-log backup PiTR restore was not exercised"
     );
 }
 

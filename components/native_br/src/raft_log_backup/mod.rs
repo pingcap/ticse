@@ -28,7 +28,7 @@ mod testing;
 
 pub use client::{RaftLogBackupClient, RaftLogBackupClientConfig};
 pub(crate) use manifest::ResolvedBackupMeta;
-pub use manifest::load_backup_meta;
+pub use manifest::{BackupManifestInfo, find_backup_for_pitr, load_backup_meta};
 pub(crate) use replay::Replay;
 pub use restore::{RestoreContext, restore_keyspace};
 pub use rfstore::store::raft_log_backup::format::SegmentMeta;

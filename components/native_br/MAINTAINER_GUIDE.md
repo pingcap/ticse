@@ -738,6 +738,9 @@ pipeline. Architectural requirements for the replay/restore boundary:
 
 Raft-log replay uses the same engine as native BR lock resolution and flush
 ([implementation](src/raft_log_backup/restore.rs)):
+- PiTR lookup finds the earliest manifest whose retained range covers the cutoff.
+  Restore validates the cutoff against the explicitly named manifest and replays
+  its captured Region prefixes before applying the MVCC cutoff.
 - Raft-log backup is an explicit backup type. Ordinary backup requests do
   not request Raft-group export or return export positions.
 - Store capture uses ordinary leader snapshot reads after the optional timestamp
@@ -823,7 +826,7 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
 - Exported-log state stays in the replay adapter. Online snapshots retain their
   captured Region metadata and memtables; `is_online_snapshot` gates source-voter
   placement, required scheduling guards, and target epoch fences.
-- The Raft-log backup timestamp is the MVCC cutoff. Replay and archive
+- The Raft-log backup timestamp is the default MVCC cutoff. Replay and archive
   inventory end at `nop_after_index`, which equals `exported_index` for
   Regions with an empty no-op suffix. An initial snapshot at or beyond this
   boundary can be restored directly. Lock resolution, flush, region alignment,

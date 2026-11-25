@@ -12,7 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{cmp::Reverse, collections::{BTreeMap, HashSet}, num::NonZeroUsize, ops::RangeInclusive};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashSet},
+    num::NonZeroUsize,
+    ops::RangeInclusive,
+};
 
 use bytes::Bytes;
 use engine_traits::ListObjectContent;
@@ -128,6 +133,15 @@ pub trait BackupStorageExt: Dfs {
     fn stream_objects<'s>(
         &'s self,
         prefix: impl Into<String>,
+    ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's {
+        self.stream_objects_after(prefix, String::new())
+    }
+
+    /// Streams objects starting after a key relative to `prefix`.
+    fn stream_objects_after<'s>(
+        &'s self,
+        prefix: impl Into<String>,
+        start_after: String,
     ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's;
 }
 
@@ -155,12 +169,13 @@ impl<T: Dfs + ?Sized> BackupStorageExt for T {
             .try_buffer_unordered(concurrency.get())
     }
 
-    fn stream_objects<'s>(
+    fn stream_objects_after<'s>(
         &'s self,
         prefix: impl Into<String>,
+        start_after: String,
     ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's {
         stream::try_unfold(
-            (Some(String::new()), prefix.into()),
+            (Some(start_after), prefix.into()),
             move |(cursor, prefix)| async move {
                 let Some(cursor) = cursor else {
                     return Ok::<_, Error>(None);

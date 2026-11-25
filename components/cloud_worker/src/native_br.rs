@@ -1744,6 +1744,7 @@ fn check_task_params(task: &RestoreTask, request_params: &RestoreParams) -> Resu
 pub mod v1x {
     use std::{
         collections::HashMap,
+        convert::TryFrom,
         fmt::{Debug, Display},
         marker::PhantomData,
         path::Path,
@@ -1809,6 +1810,14 @@ pub mod v1x {
         NaiveDateTime::from_timestamp_millis(ts.physical() as _)
             .unwrap_or_else(|| panic!("timestamp too huge to be converted to datetime: {}", ts))
             .and_utc()
+    }
+
+    fn point_in_time_to_ts(point_in_time: DateTime<Utc>) -> Result<TimeStamp> {
+        let millis = u64::try_from(point_in_time.timestamp_millis())
+            .ok()
+            .filter(|&millis| millis <= TimeStamp::max().physical())
+            .ok_or_else(|| Error::CheckError("point_in_time is out of range".into()))?;
+        Ok(TimeStamp::compose(millis, 0))
     }
 
     struct AsyncDropDfs(Option<Arc<dyn Dfs>>);
@@ -2205,9 +2214,9 @@ pub mod v1x {
         fn id(&self) -> u64 {
             match self {
                 TaskRequest::PackBackup(r) => r.id,
-                TaskRequest::RestorePacked(r) => r.id,
+                TaskRequest::RestorePacked(r) => r.restore.id,
                 TaskRequest::CopyPacked(r) => r.id,
-                TaskRequest::RestoreRaftLogBackup(r) => r.id,
+                TaskRequest::RestoreRaftLogBackup(r) => r.restore.id,
             }
         }
 
@@ -2287,20 +2296,20 @@ pub mod v1x {
         ) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
+            let restore = &req.restore;
             let dfs = br.overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
             let pd_cli = br_cx.pd_client.clone();
 
             let exec = async {
-                let truncate_ts = req
-                    .point_in_time
-                    .map(|t| TimeStamp::compose(t.naive_utc().timestamp_millis() as _, 0));
+                let truncate_ts = restore.point_in_time_ts()?;
 
                 let mig_env =
                     MigratePackEnv::load_exotic(dfs.clone(), &req.exotic.exotic_backup).await?;
-                let mig_env = match br_cx.make_byte_limiter(req.max_throughput, "unpack", req.id) {
-                    Some(bl) => mig_env.with_byte_limiter(Arc::new(bl)),
-                    None => mig_env,
-                };
+                let mig_env =
+                    match br_cx.make_byte_limiter(restore.max_throughput, "unpack", restore.id) {
+                        Some(bl) => mig_env.with_byte_limiter(Arc::new(bl)),
+                        None => mig_env,
+                    };
                 let packed_keyspace_id = mig_env.get_packed_backup().keyspace_id;
                 let packed_keyspace_name = mig_env.get_packed_backup().keyspace_name.clone();
                 let packed_cluster_id = mig_env.get_packed_backup().cluster_id;
@@ -2317,12 +2326,12 @@ pub mod v1x {
 
                 let reporter = Arc::new(ApiV1xReporter {
                     cx: br_cx.clone(),
-                    id: req.id,
+                    id: restore.id,
                 });
                 let limiter = br_cx.make_throughput_limiter(
                     &cfg.native_br.restore_rate_limit,
-                    req.max_throughput,
-                    req.id,
+                    restore.max_throughput,
+                    restore.id,
                 );
                 let cluster_id = pd_cli.get_cluster_id()?;
                 let source = spawn_blocking(move || mig_env.prepare_restore(cluster_id))
@@ -2339,8 +2348,8 @@ pub mod v1x {
                 };
                 let restore_cfg = cfg.to_restore_config();
                 let pd_control = PdControl::new(restore_cfg.pd.clone(), pd_cli.get_security_mgr())?;
-                let target_keyspace = pd_control.get_keyspace_by_name(&req.keyspace).await?;
-                let working_path = br_cx.working_path(req.id);
+                let target_keyspace = pd_control.get_keyspace_by_name(&restore.keyspace).await?;
+                let working_path = br_cx.working_path(restore.id);
                 let br_cx = br_cx.clone();
                 let dfs = Arc::clone(&*dfs);
 
@@ -2374,8 +2383,8 @@ pub mod v1x {
                 let user_view = RestoredKeyspaceView {
                     origin_cluster_id: packed_cluster_id,
                     origin_keyspace_name: packed_keyspace_name,
-                    target_cluster_id: req.cluster_id,
-                    target_keyspace_name: req.keyspace.clone(),
+                    target_cluster_id: restore.cluster_id,
+                    target_keyspace_name: restore.keyspace.clone(),
                     point_in_time: ts_to_datetime(restored.ts),
                     restore_bytes: restored.restore_bytes,
                     tolerated_err: restored.tolerated_err,
@@ -2384,7 +2393,7 @@ pub mod v1x {
                 Result::Ok(user_view)
             };
 
-            br_cx.finish_task(req.id, exec.await);
+            br_cx.finish_task(restore.id, exec.await);
         }
 
         async fn run_online_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
@@ -2411,20 +2420,26 @@ pub mod v1x {
         ) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
+            let CreateRestoreRaftLogBackupRequest {
+                restore,
+                source_keyspace_id,
+                backup_name,
+            } = req;
             let exec = async {
+                let truncate_ts = restore.point_in_time_ts()?.map(TimeStamp::into_inner);
                 let reporter = Arc::new(ApiV1xReporter {
                     cx: br_cx.clone(),
-                    id: req.id,
+                    id: restore.id,
                 });
                 let restore_cfg = cfg.to_restore_config();
                 let mut pd_control =
                     PdControl::new(restore_cfg.pd.clone(), br_cx.pd_client.get_security_mgr())?;
                 pd_control.set_timeout(restore_cfg.timeout_pd_control.0);
-                let target = pd_control.get_keyspace_by_name(&req.keyspace).await?;
+                let target = pd_control.get_keyspace_by_name(&restore.keyspace).await?;
                 let limiter = br_cx.make_throughput_limiter(
                     &cfg.native_br.restore_rate_limit,
-                    req.max_throughput,
-                    req.id,
+                    restore.max_throughput,
+                    restore.id,
                 );
                 Self::instant_backup_before_restore(
                     br_cx,
@@ -2433,15 +2448,14 @@ pub mod v1x {
                 )
                 .await?;
 
-                let working_path = br_cx.working_path(req.id);
+                let working_path = br_cx.working_path(restore.id);
                 let context = br_cx.clone();
-                let backup_name = req.backup_name.clone();
-                let source_keyspace_id = req.source_keyspace_id;
                 let restored = spawn_blocking(move || {
                     raft_log_backup::restore_keyspace(
                         source_keyspace_id,
                         target.id,
                         &backup_name,
+                        truncate_ts,
                         Some(working_path),
                         raft_log_backup::RestoreContext {
                             dfs: context.dfs.clone(),
@@ -2460,14 +2474,14 @@ pub mod v1x {
                 Result::Ok(RestoredRaftLogBackupView {
                     source_keyspace_id: restored.keyspace_id,
                     target_keyspace_id: restored.target_keyspace_id,
-                    target_cluster_id: req.cluster_id,
-                    target_keyspace_name: req.keyspace.clone(),
+                    target_cluster_id: restore.cluster_id,
+                    target_keyspace_name: restore.keyspace.clone(),
                     point_in_time: ts_to_datetime(restored.ts),
                     restore_bytes: restored.restore_bytes,
                     tolerated_err: restored.tolerated_err,
                 })
             };
-            br_cx.finish_task(req.id, exec.await);
+            br_cx.finish_task(restore.id, exec.await);
         }
 
         async fn run_create_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
@@ -2686,16 +2700,20 @@ pub mod v1x {
     pub enum GetBackupQuery {
         #[serde(rename = "for-pitr")]
         ForPointInTimeRestore { point_in_time: DateTime<Utc> },
+        #[serde(rename = "for-raft-log-pitr")]
+        ForRaftLogPointInTimeRestore {
+            #[serde(with = "serde_with::rust::display_fromstr")]
+            source_keyspace_id: u32,
+            point_in_time: DateTime<Utc>,
+        },
     }
 
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-    pub struct CreateRestorePackedBackupRequest {
+    struct RestoreRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
         #[serde(with = "serde_with::rust::display_fromstr")]
         cluster_id: u64,
-        #[serde(flatten)]
-        exotic: ExoticSource,
         keyspace: String,
         #[serde(default)]
         point_in_time: Option<DateTime<Utc>>,
@@ -2709,22 +2727,41 @@ pub mod v1x {
         max_throughput: ReadableSize,
     }
 
+    impl RestoreRequest {
+        fn check_cluster(&self, br: &NativeBrManager) -> Result<()> {
+            let cluster_id = br.get_cluster_id()?;
+            if self.cluster_id != cluster_id {
+                return Err(Error::CheckError(format!(
+                    "our cluster is {cluster_id} but you want to restore {}",
+                    self.cluster_id,
+                )));
+            }
+            Ok(())
+        }
+
+        fn point_in_time_ts(&self) -> Result<Option<TimeStamp>> {
+            self.point_in_time.map(point_in_time_to_ts).transpose()
+        }
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct CreateRestorePackedBackupRequest {
+        #[serde(flatten)]
+        restore: RestoreRequest,
+        #[serde(flatten)]
+        exotic: ExoticSource,
+    }
+
     /// Restores a manifest using source Region identities and a target keyspace
     /// name.
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     pub struct CreateRestoreRaftLogBackupRequest {
-        #[serde(with = "serde_with::rust::display_fromstr")]
-        id: u64,
-        #[serde(with = "serde_with::rust::display_fromstr")]
-        cluster_id: u64,
+        #[serde(flatten)]
+        restore: RestoreRequest,
         #[serde(with = "serde_with::rust::display_fromstr")]
         source_keyspace_id: u32,
+        /// Manifest name returned by the Raft-log backup lookup.
         backup_name: String,
-        keyspace: String,
-        /// Zero follows the global restore rate limit; a positive value sets
-        /// an independent per-request limit.
-        #[serde(default)]
-        max_throughput: ReadableSize,
     }
 
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -2965,6 +3002,35 @@ pub mod v1x {
     }
 
     impl NativeBrManager {
+        async fn get_raft_log_backup_for_pitr(
+            &self,
+            source_keyspace_id: u32,
+            point_in_time: DateTime<Utc>,
+            s3_override: &S3Override,
+        ) -> Result<Backup> {
+            let timestamp = point_in_time_to_ts(point_in_time)?.into_inner();
+            let dfs = self.overridden_storage_local(s3_override);
+            let backup = raft_log_backup::find_backup_for_pitr(dfs.as_ref(), source_keyspace_id, timestamp)
+                .await?
+                .ok_or_else(|| {
+                    Error::noted_not_found("backup", format_args!(
+                        "no raft-log backup covers {point_in_time} for keyspace {source_keyspace_id}"
+                    ))
+                })?;
+            Ok(Backup {
+                name: backup.name,
+                last_modify_time: backup.last_modified,
+                details: Some(BackupDetails {
+                    backup_ts: backup.backup_ts,
+                    safe_ts: backup.safe_ts,
+                    keyspaces: Vec::new(),
+                    skipped_keyspace_count: 0,
+                }),
+                v1_compat_id: None,
+                v1_compat_name: None,
+            })
+        }
+
         /// Build a DFS that keeps the local bucket/prefix intact but enables
         /// cross-account reads via exotic_endpoint.
         /// Use for copy/restore/query_exotic; local redirect fields
@@ -3505,33 +3571,22 @@ pub mod v1x {
 
     async fn handle_restore_packed(ctx: HttpRequestContext) -> HttpResult<Task> {
         let req: CreateRestorePackedBackupRequest = ctx.query_params()?;
-        if req.cluster_id != ctx.br.get_cluster_id()? {
-            Err(Error::CheckError(format!(
-                "our cluster is {} but you want to restore {}",
-                ctx.br.get_cluster_id()?,
-                req.cluster_id
-            )))?
-        }
-
-        let task = ctx.br.spawn_task(TaskRequest::RestorePacked(req.clone()))?;
-        Ok(task)
+        req.restore.check_cluster(&ctx.br)?;
+        ctx.br
+            .spawn_task(TaskRequest::RestorePacked(req))
+            .map_err(Into::into)
     }
 
     async fn handle_restore_raft_log_backup(ctx: HttpRequestContext) -> HttpResult<Task> {
         let req: CreateRestoreRaftLogBackupRequest = ctx.query_params()?;
-        let cluster_id = ctx.br.get_cluster_id()?;
-        if req.cluster_id != cluster_id {
-            return Err(Error::CheckError(format!(
-                "our cluster is {cluster_id} but you want to restore {}",
-                req.cluster_id,
-            ))
-            .into());
+        req.restore.check_cluster(&ctx.br)?;
+        if req.restore.keyspace.is_empty() {
+            return Err(Error::CheckError("target keyspace is required".into()).into());
         }
-        if req.backup_name.is_empty() || req.keyspace.is_empty() {
-            return Err(
-                Error::CheckError("Backup name and target keyspace are required".into()).into(),
-            );
+        if req.backup_name.is_empty() {
+            return Err(Error::CheckError("backup_name is required".into()).into());
         }
+        req.restore.point_in_time_ts()?;
         ctx.br
             .spawn_task(TaskRequest::RestoreRaftLogBackup(req))
             .map_err(Into::into)
@@ -3539,7 +3594,23 @@ pub mod v1x {
 
     async fn handle_get_backup(ctx: HttpRequestContext) -> HttpResult<Backup> {
         let req: GetBackupRequest = ctx.query_params()?;
-        let GetBackupQuery::ForPointInTimeRestore { point_in_time } = req.query;
+        let point_in_time = match req.query {
+            GetBackupQuery::ForPointInTimeRestore { point_in_time } => point_in_time,
+            GetBackupQuery::ForRaftLogPointInTimeRestore {
+                source_keyspace_id,
+                point_in_time,
+            } => {
+                return ctx
+                    .br
+                    .get_raft_log_backup_for_pitr(
+                        source_keyspace_id,
+                        point_in_time,
+                        &req.s3_override,
+                    )
+                    .await
+                    .map_err(Into::into);
+            }
+        };
 
         // When querying a backup contains "15:01:02:600", we need a backup newer than
         // "150103.meta".
@@ -4186,6 +4257,9 @@ pub mod v1x {
                             .with_timezone(&Utc)
                     );
                 }
+                GetBackupQuery::ForRaftLogPointInTimeRestore { .. } => {
+                    panic!("expected incremental backup query")
+                }
             }
 
             let pack_req: CreatePackBackupRequest = parse_query(
@@ -4217,16 +4291,16 @@ pub mod v1x {
                 &point_in_time=2026-03-26T00:00:00Z\
                 &exotic_backup_endpoint=https://account2.blob.core.windows.net",
             )?;
-            assert_eq!(restore_req.id, 43);
-            assert_eq!(restore_req.cluster_id, 9527);
+            assert_eq!(restore_req.restore.id, 43);
+            assert_eq!(restore_req.restore.cluster_id, 9527);
             assert_eq!(restore_req.exotic.exotic_backup, "src/backup.meta");
             assert_eq!(
                 restore_req.exotic.exotic_backup_endpoint.as_deref(),
                 Some("https://account2.blob.core.windows.net")
             );
-            assert_eq!(restore_req.keyspace, "ks-restore");
+            assert_eq!(restore_req.restore.keyspace, "ks-restore");
             assert_eq!(
-                restore_req.point_in_time,
+                restore_req.restore.point_in_time,
                 Some(
                     DateTime::parse_from_rfc3339("2026-03-26T00:00:00Z")
                         .unwrap()
@@ -4916,6 +4990,21 @@ pub mod test_utils {
             .await
         }
 
+        /// Finds the Raft-log manifest covering a keyspace at the requested
+        /// time.
+        pub async fn get_raft_log_backup_for_pitr(
+            &self,
+            source_keyspace_id: u32,
+            point_in_time: DateTime<Utc>,
+        ) -> HttpResult<super::v1x::Backup> {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("query", "for-raft-log-pitr")
+                .append_pair("source_keyspace_id", &source_keyspace_id.to_string())
+                .append_pair("point_in_time", &point_in_time.to_rfc3339())
+                .finish();
+            self.inner.get(format!("api/v1/x/backup?{query}")).await
+        }
+
         // Variant that allows overriding the target S3 bucket/prefix.
         pub async fn get_backup_for_pitr_with_override(
             &self,
@@ -5042,22 +5131,26 @@ pub mod test_utils {
                 .await
         }
 
-        /// Restores a managed export's manifest through the v1x task API.
+        /// Restores a named Raft-log manifest at an optional point in time.
         pub async fn restore_raft_log_backup(
             &self,
             restore_id: u64,
             source_keyspace_id: u32,
             target_keyspace: &str,
             backup_name: &str,
+            point_in_time: Option<DateTime<Utc>>,
         ) -> HttpResult<super::v1x::Task> {
-            let query = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs([
-                    ("cluster_id", self.cluster_id.to_string()),
-                    ("keyspace", target_keyspace.to_owned()),
-                    ("source_keyspace_id", source_keyspace_id.to_string()),
-                    ("backup_name", backup_name.to_owned()),
-                ])
-                .finish();
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.extend_pairs([
+                ("cluster_id", self.cluster_id.to_string()),
+                ("keyspace", target_keyspace.to_owned()),
+                ("source_keyspace_id", source_keyspace_id.to_string()),
+                ("backup_name", backup_name.to_owned()),
+            ]);
+            if let Some(point_in_time) = point_in_time {
+                query.append_pair("point_in_time", &point_in_time.to_rfc3339());
+            }
+            let query = query.finish();
             self.inner
                 .put(
                     format!("api/v1/x/task/restore_raft_log_backup/{restore_id}?{query}"),

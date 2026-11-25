@@ -66,7 +66,7 @@ impl Replay {
         let replay = Arc::new(Self {
             engine,
             raft,
-            truncate_ts: backup.backup_ts,
+            truncate_ts: backup.truncate_ts,
             concurrency,
             tail_reads: Semaphore::new(concurrency),
         });
@@ -280,6 +280,7 @@ mod tests {
             .block_on(ResolvedBackupMeta::resolve(
                 engine.get_dfs().as_ref(),
                 meta,
+                None,
                 concurrency,
             ))
             .unwrap();

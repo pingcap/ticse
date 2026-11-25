@@ -29,16 +29,25 @@ use rfenginepb::{
     RaftLogSegmentBlockRefEntryType as BlockEntryType, RegionMeta,
 };
 use rfstore::store::raft_log_backup::format::SegmentMeta;
+use tikv_util::{info, warn};
 
 use super::{
-    BACKUP_DIR, BackupStorageExt, archive_read_error, keyspace_region_range,
-    source::{BlockRef, ContinuousLogBlocks, RegionSource},
+    BACKUP_DIR, archive_read_error, keyspace_region_range,
+    source::{BackupStorageExt, BlockRef, ContinuousLogBlocks, RegionSource},
 };
-use crate::error::{Error, RaftLogBackupError::{self, InvalidArchive}, Result};
+use crate::error::{
+    Error,
+    RaftLogBackupError::{self, InvalidArchive},
+    Result,
+};
+
+fn keyspace_dir(keyspace_id: u32) -> String {
+    format!("k{keyspace_id:016X}")
+}
 
 /// Names a manifest by keyspace and full backup timestamp in uppercase hex.
 pub(crate) fn backup_name(backup_ts: u64, keyspace_id: u32) -> String {
-    format!("k{keyspace_id:016X}/{backup_ts:016X}.meta")
+    format!("{}/{backup_ts:016X}.meta", keyspace_dir(keyspace_id))
 }
 
 /// Returns the manifest object path shared by publication and loading.
@@ -74,7 +83,7 @@ pub(crate) fn build_backup_meta(
 /// Region.
 pub(crate) struct ResolvedBackupMeta {
     pub cluster_id: u64,
-    pub backup_ts: u64,
+    pub truncate_ts: u64,
     pub(super) sources: Vec<RegionSource>,
 }
 
@@ -84,9 +93,11 @@ impl ResolvedBackupMeta {
         dfs: &dyn Dfs,
         backup_name: &str,
         keyspace_id: u32,
+        truncate_ts: Option<u64>,
         concurrency: usize,
     ) -> Result<Self> {
-        let mut meta = Self::read(dfs, backup_name).await?;
+        let key = backup_file_full_path(&dfs.get_prefix(), backup_name);
+        let mut meta = read_backup_meta(dfs, &key).await?;
         let (start, end) = keyspace_region_range(keyspace_id);
         let mut regions = meta.regions.into_vec();
         regions.retain(|region| {
@@ -100,23 +111,24 @@ impl ResolvedBackupMeta {
             return Err(Error::BackupEmptyForKeyspace(keyspace_id));
         }
         meta.regions = regions.into();
-        Self::resolve(dfs, meta, concurrency).await
-    }
-
-    async fn read(dfs: &dyn Dfs, backup_name: &str) -> Result<RaftLogBackupMeta> {
-        let key = backup_file_full_path(&dfs.get_prefix(), backup_name);
-        let data = dfs
-            .get_object(key.clone(), key, GetObjectOptions::default())
-            .await?;
-        decode_backup_meta(&data)
+        Self::resolve(dfs, meta, truncate_ts, concurrency).await
     }
 
     /// Resolves each referenced segment once, without downloading log payloads.
     pub async fn resolve(
         dfs: &dyn Dfs,
         meta: RaftLogBackupMeta,
+        truncate_ts: Option<u64>,
         concurrency: usize,
     ) -> Result<Self> {
+        let truncate_ts = truncate_ts.unwrap_or(meta.backup_ts);
+        if !(meta.safe_ts..=meta.backup_ts).contains(&truncate_ts) {
+            return Err(Error::PitrTsError(
+                truncate_ts,
+                meta.safe_ts,
+                meta.backup_ts,
+            ));
+        }
         let mut plan = ResolutionPlan::new(meta.regions.into_vec())?;
         let ids = plan
             .segment_ids(dfs, meta.segment_meta_id_upper_bound)
@@ -133,7 +145,7 @@ impl ResolvedBackupMeta {
         }
         Ok(Self {
             cluster_id: meta.cluster_id,
-            backup_ts: meta.backup_ts,
+            truncate_ts,
             sources: plan.finish()?,
         })
     }
@@ -141,8 +153,73 @@ impl ResolvedBackupMeta {
 
 /// Reads the raw manifest for callers that only need its published metadata.
 pub fn load_backup_meta(dfs: &dyn Dfs, backup_name: &str) -> Result<RaftLogBackupMeta> {
-    dfs.get_runtime()
-        .block_on(ResolvedBackupMeta::read(dfs, backup_name))
+    let key = backup_file_full_path(&dfs.get_prefix(), backup_name);
+    dfs.get_runtime().block_on(read_backup_meta(dfs, &key))
+}
+
+/// A Raft-log backup selected by a point-in-time lookup.
+pub struct BackupManifestInfo {
+    /// Name relative to the Raft-log backup directory, as accepted by restore.
+    pub name: String,
+    /// Last modification time reported by the object store.
+    pub last_modified: String,
+    /// Inclusive upper bound of the retained history.
+    pub backup_ts: u64,
+    /// Inclusive lower bound of the retained history.
+    pub safe_ts: u64,
+}
+
+/// Finds the earliest published manifest that retains the requested timestamp.
+pub async fn find_backup_for_pitr(
+    dfs: &dyn Dfs,
+    keyspace_id: u32,
+    timestamp: u64,
+) -> Result<Option<BackupManifestInfo>> {
+    let keyspace_dir = keyspace_dir(keyspace_id);
+    let prefix = format!("{BACKUP_DIR}/{keyspace_dir}/");
+    let object_prefix = format!(
+        "{}/",
+        backup_file_full_path(&dfs.get_prefix(), &keyspace_dir)
+    );
+    // Leaving off the suffix includes a manifest at the exact target timestamp.
+    let objects = dfs.stream_objects_after(prefix, format!("{timestamp:016X}"));
+    futures::pin_mut!(objects);
+    while let Some(object) = objects.try_next().await? {
+        let Some(file_name) = object.key.strip_prefix(&object_prefix) else {
+            continue;
+        };
+        if file_name.contains('/') || !file_name.ends_with(".meta") {
+            continue;
+        }
+        let meta = match read_backup_meta(dfs, &object.key).await {
+            // Retention can delete a manifest between listing and reading it.
+            Err(Error::DfsError(kvengine::dfs::Error::NoSuchKey(_))) => {
+                warn!("raft-log backup manifest disappeared during point-in-time selection";
+                    "keyspace_id" => keyspace_id, "path" => &object.key);
+                continue;
+            }
+            result => result?,
+        };
+        if (meta.safe_ts..=meta.backup_ts).contains(&timestamp) {
+            info!("selected raft-log backup manifest for point-in-time restore";
+                "keyspace_id" => keyspace_id, "path" => &object.key,
+                "truncate_ts" => timestamp, "safe_ts" => meta.safe_ts, "backup_ts" => meta.backup_ts);
+            return Ok(Some(BackupManifestInfo {
+                name: format!("{keyspace_dir}/{file_name}"),
+                last_modified: object.last_modified,
+                backup_ts: meta.backup_ts,
+                safe_ts: meta.safe_ts,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+async fn read_backup_meta(dfs: &dyn Dfs, key: &str) -> Result<RaftLogBackupMeta> {
+    let data = dfs
+        .get_object(key.to_owned(), key.to_owned(), GetObjectOptions::default())
+        .await?;
+    decode_backup_meta(&data)
 }
 
 /// Only Regions whose snapshot has been read can collect log blocks.

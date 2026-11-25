@@ -1204,6 +1204,9 @@ The key correctness points are in the restore state machine.
 - **RaftLogBackup**: restore a managed export's manifest through the v1x
   task API. The source keyspace is selected by ID because these
   manifests retain Region identities rather than PD keyspace-name metadata.
+  Restore requires `backup_name` and accepts an optional `point_in_time`.
+  `GET /api/v1/x/backup` with `query=for-raft-log-pitr`, `source_keyspace_id`,
+  and `point_in_time` returns the manifest name to pass to restore.
 
 A PiTR request can select:
 - An existing incremental backup after the target time.

@@ -46,12 +46,15 @@ pub struct RestoreContext {
 /// Restores one keyspace from a self-contained raft-log backup meta.
 /// The caller supplies a dedicated working directory for the restore engines.
 ///
+/// The optional cutoff must be in the manifest's inclusive retained range.
+/// The default cutoff is the manifest's backup timestamp.
 /// The shared restore engine keeps replayed memtables available until native
 /// BR resolves locks and flushes the resulting data.
 pub fn restore_keyspace(
     keyspace_id: u32,
     target_keyspace_id: u32,
     backup_name: &str,
+    truncate_ts: Option<u64>,
     working_path: PathBuf,
     context: RestoreContext,
     runtime: &Runtime,
@@ -71,6 +74,7 @@ pub fn restore_keyspace(
         context.dfs.as_ref(),
         backup_name,
         keyspace_id,
+        truncate_ts,
         context.config.restore_raft_log_concurrency,
     ))?;
     reporter.report_step(RestoreStep::ReplayRaftLogBackup);
@@ -193,7 +197,12 @@ mod tests {
         let truncate_ts = 30;
         meta.backup_ts = truncate_ts;
         let resolved = rt
-            .block_on(ResolvedBackupMeta::resolve(dfs.as_ref(), meta, concurrency))
+            .block_on(ResolvedBackupMeta::resolve(
+                dfs.as_ref(),
+                meta,
+                None,
+                concurrency,
+            ))
             .unwrap();
         let restored = Replay::run(resolved, engine.engine.clone(), concurrency, &rt).unwrap();
 
