@@ -27,7 +27,7 @@ use std::{
 use api_version::ApiV2;
 use kvproto::{
     metapb,
-    raft_cmdpb::{AdminCmdType, AdminRequest, BatchSplitRequest, SplitRequest},
+    raft_cmdpb::{AdminCmdType, AdminRequest, BatchSplitRequest, RaftCmdRequest, SplitRequest},
     raft_serverpb::{PeerState, RaftMessage},
 };
 use pd_client::PdClient;
@@ -35,8 +35,8 @@ use raft::eraftpb::{MessageType, Snapshot};
 use rfstore::{
     RaftRouter, RaftStoreRouter,
     store::{
-        Callback, CasualMessage, StoreMsg, encode_snap_data, load_last_peer_state,
-        load_last_raft_state, load_raft_engine_meta,
+        Callback, CasualMessage, CustomRaftLogType, StoreMsg, encode_snap_data, get_custom_log,
+        load_last_peer_state, load_last_raft_state, load_raft_engine_meta,
     },
 };
 use security::SecurityManager;
@@ -59,6 +59,7 @@ const CHILD_PEER_ID: u64 = 4201;
 const PARENT_ID: u64 = 4400;
 const PARENT_PEER_ID: u64 = 4401;
 const TIMEOUT: Duration = Duration::from_secs(20);
+const MAINTENANCE_ELECTION_TICKS: usize = 80;
 
 #[derive(Default)]
 struct Pause {
@@ -1337,7 +1338,7 @@ fn put_version(
     ts: u64,
     extra_status: bool,
 ) -> mpsc::Receiver<kvproto::raft_cmdpb::RaftCmdResponse> {
-    use rfstore::store::{CustomBuilder, CustomRaftLogType, ProposalRouter, RaftCommand};
+    use rfstore::store::{CustomBuilder, ProposalRouter, RaftCommand};
     let mut builder = CustomBuilder::new();
     builder.set_type(CustomRaftLogType::OnePc);
     builder.append_one_pc(key, value, false, false, ts - 1, ts);
@@ -1684,7 +1685,7 @@ fn check_maintenance_crash(
     );
     if ack_before_local_persist {
         // Filtering campaigns alone cannot stop the leader's CheckQuorum tick.
-        cluster.cfg.raft_store.raft_election_timeout_ticks = 80;
+        cluster.cfg.raft_store.raft_election_timeout_ticks = MAINTENANCE_ELECTION_TICKS;
         cluster.cfg.raft_store.max_apply_unpersisted_log_limit =
             rfstore::store::Config::default().max_apply_unpersisted_log_limit;
         assert_eq!(
@@ -2047,6 +2048,7 @@ impl Filter for HoldMaintenanceCommit {
 fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: bool) {
     const LEADER_STORE: u64 = 2;
     let mut cluster = maintenance_cluster(3);
+    cluster.cfg.raft_store.raft_election_timeout_ticks = MAINTENANCE_ELECTION_TICKS;
     // Both submissions must fit in a single lookahead while each persists in
     // its own WAL batch. The fixture uses only a few writes while IO is paused.
     cluster.cfg.raft_store.store_io_notify_capacity = 0;
@@ -2155,7 +2157,15 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     );
 
     let victim_index = raft.get_peer_stats(victim_peer).last_idx + 1;
-    let _response = put_version(&victim_router, &victim, &victim_key, b"after", 30, false);
+    let victim_commit_ts = 30;
+    let _response = put_version(
+        &victim_router,
+        &victim,
+        &victim_key,
+        b"after",
+        victim_commit_ts,
+        false,
+    );
     wait_until(
         || raft.get_raft_entry(victim_peer, victim_index).is_some(),
         "victim append staged after follower commit",
@@ -2163,6 +2173,28 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     wait_for_io_submission(&victim_router, victim.id);
     let follower_prefix = wal_prefix(&raft, follower_peer, maintenance_index);
     let victim_prefix = wal_prefix(&raft, victim_peer, victim_index);
+
+    // An unmarked write would bring its own barrier into the comparison.
+    let victim_entry = victim_prefix.last().unwrap();
+    assert_eq!(
+        victim_entry.context.as_ref(),
+        &[0x20],
+        "staged victim entry {victim_index} must allow independent persistence"
+    );
+    let request = protobuf::parse_from_bytes::<RaftCmdRequest>(&victim_entry.data).unwrap();
+    let log = get_custom_log(&request).unwrap();
+    assert_eq!(log.get_type(), CustomRaftLogType::OnePc);
+    let mut matches_victim = false;
+    log.iterate_one_pc(|key, _, is_extra, _, _, commit_ts| {
+        matches_victim |=
+            !is_extra && key == victim_key.as_slice() && commit_ts == victim_commit_ts;
+    });
+    assert!(
+        matches_victim,
+        "staged entry {} is missing the victim write at commit ts {}",
+        victim_index, victim_commit_ts
+    );
+
     let (_images, cut_guard, captured) =
         capture_crash_images_with(&cluster, pauses.io.clone(), copy_raft_image, move |disk| {
             let manifest = load_raft_engine_meta(disk, follower_peer).unwrap();
