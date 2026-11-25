@@ -51,6 +51,17 @@ const FORMAT_VERSION_V2: u32 = 2; // Add mvcc delete info.
 const CONNECTIVITY: usize = 16;
 const EXPANSION_ADD: usize = 128;
 const EXPANSION_SEARCH: usize = 64;
+// Bound untrusted per-query hints. USearch separately ensures the beam is at
+// least top_k.
+const MAX_EXPANSION_SEARCH: u32 = 65_536;
+
+fn search_expansion(hnsw_ef_search: u32) -> usize {
+    if hnsw_ef_search == 0 {
+        EXPANSION_SEARCH
+    } else {
+        hnsw_ef_search.min(MAX_EXPANSION_SEARCH) as usize
+    }
+}
 
 const QUANTIZATION: usearch::ScalarKind = usearch::ScalarKind::F32;
 
@@ -273,14 +284,42 @@ impl VectorIndex {
         is_common_handle: bool,
         enable_distance_proj: bool,
     ) -> Result<Vec<VectorItem>> {
+        self.search_with_expansion(
+            target,
+            count,
+            0,
+            start_ts,
+            start_handle,
+            end_handle,
+            is_common_handle,
+            enable_distance_proj,
+        )
+        .await
+    }
+
+    pub async fn search_with_expansion(
+        &self,
+        target: &[f32],
+        count: usize,
+        hnsw_ef_search: u32,
+        start_ts: u64,
+        start_handle: Option<&[u8]>,
+        end_handle: Option<&[u8]>,
+        is_common_handle: bool,
+        enable_distance_proj: bool,
+    ) -> Result<Vec<VectorItem>> {
+        if count == 0 {
+            return Ok(vec![]);
+        }
         let mut results = vec![];
         let mut handles_dedup = HashSet::new();
         let mut newer_index_files = vec![];
         for file in &self.files {
             let (items, deleted_handles) = file
-                .search(
+                .search_with_expansion(
                     target,
                     count,
+                    hnsw_ef_search,
                     start_ts,
                     enable_distance_proj,
                     &newer_index_files,
@@ -801,6 +840,29 @@ impl VectorIndexFile {
         enable_distance_proj: bool,
         newer_index_files: &[VectorIndexFile],
     ) -> Result<(Vec<VectorItem>, Vec<Vec<u8>>)> {
+        self.search_with_expansion(
+            target,
+            count,
+            0,
+            start_ts,
+            enable_distance_proj,
+            newer_index_files,
+        )
+        .await
+    }
+
+    pub async fn search_with_expansion(
+        &self,
+        target: &[f32],
+        count: usize,
+        hnsw_ef_search: u32,
+        start_ts: u64,
+        enable_distance_proj: bool,
+        newer_index_files: &[VectorIndexFile],
+    ) -> Result<(Vec<VectorItem>, Vec<Vec<u8>>)> {
+        if count == 0 {
+            return Ok((vec![], vec![]));
+        }
         if !self.is_loaded() {
             self.load_data().await?;
         }
@@ -812,26 +874,31 @@ impl VectorIndexFile {
         }
         let index = self.index();
         let matches = index
-            .filtered_search(target, count, |key| {
-                let handle = self.get_handle(key);
-                let version = versions[key as usize];
-                if version > start_ts {
-                    return false;
-                }
-                // Skip if there is a newer version in this index or newer indexes.
-                if self.has_newer_version(key, start_ts, newer_index_files) {
-                    return false;
-                }
-                // This is the latest version to read, if it is mvcc deleted, skip it.
-                if self.is_null(key as usize) {
-                    // Return the deleted keys for deduplication.
-                    DELETED_HANDLES.with_borrow_mut(|deleted_handles| {
-                        deleted_handles.push(handle.to_vec());
-                    });
-                    return false;
-                }
-                true
-            })
+            .filtered_search_with_expansion(
+                target,
+                count,
+                search_expansion(hnsw_ef_search),
+                |key| {
+                    let handle = self.get_handle(key);
+                    let version = versions[key as usize];
+                    if version > start_ts {
+                        return false;
+                    }
+                    // Skip if there is a newer version in this index or newer indexes.
+                    if self.has_newer_version(key, start_ts, newer_index_files) {
+                        return false;
+                    }
+                    // This is the latest version to read, if it is mvcc deleted, skip it.
+                    if self.is_null(key as usize) {
+                        // Return the deleted keys for deduplication.
+                        DELETED_HANDLES.with_borrow_mut(|deleted_handles| {
+                            deleted_handles.push(handle.to_vec());
+                        });
+                        return false;
+                    }
+                    true
+                },
+            )
             .map_err(|e| {
                 Other(format!(
                     "vector index search error: {}, target length: {}, dimensions: {}",
@@ -933,6 +1000,7 @@ pub(crate) struct VectorItemsReader {
     vector_index: VectorIndex,
     target: Vec<f32>,
     top_k: usize,
+    hnsw_ef_search: u32,
     read_ts: u64,
     start_handle: Option<Vec<u8>>,
     end_handle: Option<Vec<u8>>,
@@ -948,6 +1016,7 @@ impl VectorItemsReader {
         vector_index: &VectorIndex,
         target: &[f32],
         top_k: usize,
+        hnsw_ef_search: u32,
         read_ts: u64,
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
@@ -997,6 +1066,7 @@ impl VectorItemsReader {
             vector_index: vector_index.clone(),
             target: target.to_vec(),
             top_k,
+            hnsw_ef_search,
             read_ts,
             start_handle: start_handle.map(|h| h.to_vec()),
             end_handle: end_handle.map(|h| h.to_vec()),
@@ -1171,9 +1241,10 @@ impl ColumnarReader for VectorItemsReader {
     async fn seek(&mut self, mut handle: &[u8]) -> Result<()> {
         let items = self
             .vector_index
-            .search(
+            .search_with_expansion(
                 &self.target,
                 self.top_k,
+                self.hnsw_ef_search,
                 self.read_ts,
                 self.start_handle.as_deref(),
                 self.end_handle.as_deref(),
@@ -1553,6 +1624,84 @@ mod tests {
     };
 
     const TEST_DIMENSION: usize = 3;
+
+    #[test]
+    fn test_search_expansion_bounds() {
+        assert_eq!(super::search_expansion(0), 64);
+        assert_eq!(super::search_expansion(1), 1);
+        assert_eq!(super::search_expansion(256), 256);
+        assert_eq!(super::search_expansion(65_536), 65_536);
+        assert_eq!(super::search_expansion(u32::MAX), 65_536);
+        assert_eq!(tipb::AnnQueryInfo::new().get_hnsw_ef_search(), 0);
+    }
+
+    #[test]
+    fn test_concurrent_per_query_search_expansion() {
+        let file = build_vector_index_file(false, 100, 200, 1.into());
+        block_on(file.load_data()).unwrap();
+        let shared_data = file.core.index_data.get().unwrap().clone();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for ef in [0, 1, 4, 32, 64, 256, 65_536, u32::MAX] {
+                let file = file.clone();
+                let shared_data = shared_data.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    assert!(Arc::ptr_eq(
+                        file.core.index_data.get().unwrap(),
+                        &shared_data
+                    ));
+                    let query = [50.0f32, 150.0, 250.0];
+                    let expected =
+                        block_on(file.search_with_expansion(&query, 3, ef, u64::MAX, true, &[]))
+                            .unwrap()
+                            .0;
+                    barrier.wait();
+                    for _ in 0..50 {
+                        let actual = block_on(file.search_with_expansion(
+                            &query,
+                            3,
+                            ef,
+                            u64::MAX,
+                            true,
+                            &[],
+                        ))
+                        .unwrap()
+                        .0;
+                        assert_eq!(
+                            actual.iter().map(|i| &i.handle).collect::<Vec<_>>(),
+                            expected.iter().map(|i| &i.handle).collect::<Vec<_>>()
+                        );
+                        assert_eq!(
+                            actual.iter().map(|i| i.distance).collect::<Vec<_>>(),
+                            expected.iter().map(|i| i.distance).collect::<Vec<_>>()
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            shared_data.index.expansion_search(),
+            super::EXPANSION_SEARCH
+        );
+        let query = [50.0f32, 150.0, 250.0];
+        let default = block_on(file.search_with_expansion(&query, 3, 0, u64::MAX, true, &[]))
+            .unwrap()
+            .0;
+        let explicit = block_on(file.search_with_expansion(&query, 3, 64, u64::MAX, true, &[]))
+            .unwrap()
+            .0;
+        assert_eq!(
+            default.iter().map(|i| &i.handle).collect::<Vec<_>>(),
+            explicit.iter().map(|i| &i.handle).collect::<Vec<_>>()
+        );
+        assert!(
+            block_on(file.search_with_expansion(&query, 0, u32::MAX, u64::MAX, true, &[]))
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
 
     #[test]
     fn test_update_snap_version_create_empty_index() {

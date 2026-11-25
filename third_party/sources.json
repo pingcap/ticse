@@ -233,6 +233,76 @@
           "sha256": "bf083c91f2c5cbe8b58d6578635d3046588e5b21e684a733700794d5b8259038"
         }
       ]
+    },
+    {
+      "name": "USearch",
+      "revisions": [
+        "9bc9936f6b3dc9c9bd5d70bfd887fb18e20795eb"
+      ],
+      "license": "Apache-2.0",
+      "url": "https://github.com/unum-cloud/USearch",
+      "sources": [
+        "third_party/usearch/{rust,include,build.rs,Cargo.toml}"
+      ],
+      "license_files": [
+        {
+          "path": "third_party/licenses/usearch-Apache-2.0.txt",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ],
+      "version": "2.15.3",
+      "adaptation_notice": "Portions modified by PingCAP, Inc."
+    },
+    {
+      "name": "FP16",
+      "revisions": [
+        "0a92994d729ff76a58f692d3028ca1b64b145d91"
+      ],
+      "license": "MIT",
+      "url": "https://github.com/Maratyszcza/FP16",
+      "sources": [
+        "third_party/usearch/fp16"
+      ],
+      "license_files": [
+        {
+          "path": "third_party/licenses/fp16-MIT.txt",
+          "sha256": "17e4f539024be2749ee729d1e2f01d24cef12ece8c9bf18e91a4349be29c80bf"
+        }
+      ]
+    },
+    {
+      "name": "SimSIMD",
+      "revisions": [
+        "2de0445d58f593b49cfebfda7ce838d25bb7588f"
+      ],
+      "license": "Apache-2.0",
+      "url": "https://github.com/ashvardanian/SimSIMD",
+      "sources": [
+        "third_party/usearch/simsimd"
+      ],
+      "license_files": [
+        {
+          "path": "third_party/licenses/simsimd-Apache-2.0.txt",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ]
+    },
+    {
+      "name": "StringZilla",
+      "revisions": [
+        "91d0a1a02faae90a41c60a30855d5935eb3eaef1"
+      ],
+      "license": "Apache-2.0",
+      "url": "https://github.com/ashvardanian/StringZilla",
+      "sources": [
+        "third_party/usearch/stringzilla"
+      ],
+      "license_files": [
+        {
+          "path": "third_party/licenses/stringzilla-Apache-2.0.txt",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        }
+      ]
     }
   ]
 }

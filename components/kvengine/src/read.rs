@@ -3063,6 +3063,7 @@ impl SnapAccessCore {
             vector_index,
             target,
             top_k,
+            ann_query.get_hnsw_ef_search(),
             read_ts,
             start_handle,
             end_handle,
