@@ -687,12 +687,15 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::table::{ChecksumType, sstable::builder::BlockBuilder};
+    use crate::table::{
+        ChecksumType,
+        sstable::{blockv1_builder::BlockV1Builder, builder::BlockWriter},
+    };
 
-    // Helper function to create block data for testing using BlockBuilder
+    // Helper function to create BlockV1 data through the common writer.
     // The generated block data does not include the checksum field.
     fn create_test_block_data(num_entries: usize) -> Bytes {
-        let mut builder = BlockBuilder::default();
+        let mut builder = BlockWriter::<BlockV1Builder>::default();
         for i in 0..num_entries {
             let key = format!("key{}", i);
             let value = format!("value{}", i);

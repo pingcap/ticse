@@ -684,9 +684,10 @@ Each SSTable contains:
 - Index blocks for data and old data.
 - BinaryFuse8 filter for key existence checks.
 - Properties and footer with offsets and magic number.
-- [BlockV1Builder](src/table/sstable/blockv1_builder.rs) owns entry buffering
-  and body encoding; the enclosing `BlockBuilder` owns compression, checksums
-  and indexes. Both retain buffers across blocks.
+- [BlockV1Builder](src/table/sstable/blockv1_builder.rs) implements the internal
+  block-encoding contract. `BlockWriter<B>` owns compression, checksums and
+  indexes; `BuilderImpl<B>` assembles the SST's current/old sections and metadata.
+  The public `Builder` selects BlockV1. Dispatch is static and buffers are reused.
 - BlockV1 rotates before the next distinct key only when its accumulated entry
   estimate exceeds the target. Late old-version links affect encoded offsets but
   not this estimate. Versions of one key stay together; the separate uncompressed

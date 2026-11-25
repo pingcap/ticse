@@ -73,8 +73,8 @@ is sequential against main after the previous increment merges.
 |---|---|---|---|---|
 | 1 | RowValue, iterator metadata, RowSlice traversal | PR1 | — | Merged #7107 |
 | 2 | Extract BlockV1Builder | Delivered part of PR2 | 1 | Merged #7163 |
-| 3 | Cache ownership and shared current/old block loading | PR3 | 1–2 | Pushed; 592 changed lines |
-| 4 | Complete shared block/SST writing | Undelivered part of PR2 | 2 | Estimate 1.0–1.8k |
+| 3 | Cache ownership and shared current/old block loading | PR3 | 1–2 | Merged #7220; 592 changed lines |
+| 4 | Complete shared block/SST writing | Undelivered part of PR2 | 2 | Code complete; 991 changed lines; PR not yet opened |
 | 5 | Separate block and table iterators | PR4 | 1, 3 | Estimate 2.3–2.8k |
 | 6 | Split wire primitives, encoders and exact encoding sizes | PR5; explicit primitive extraction from PR7 | 1 | Estimate 2.5–3.6k |
 | 7 | Immutable SplitColumnsBlockView and full-row reconstruction | PR6 | 6 | Estimate 3.0–3.6k |
@@ -92,10 +92,13 @@ Recorded progress:
 - PR2: [#7163](https://github.com/tidbcloud/cloud-storage-engine/pull/7163),
   merged as `e5d540fd4a78d372dea54ca9bb93bcaabd1dcf2f`. This completes the
   extraction only; the remaining original scope is now explicitly PR4.
-- PR3: `malikhou/refactor_block_reader`, commit
-  `3b61aea36c2beea82fbcca9bd96a1be2c7c9d66a`, based on the PR2 merge and pushed
-  to tidbcloud. A PR number has not been recorded here; it is not marked merged.
-- PR4–13: not implemented in this series. Their reference implementations are
+- PR3: [#7220](https://github.com/tidbcloud/cloud-storage-engine/pull/7220),
+  merged as `29569529f0bfcff9b5726098d8918eeb8b31b884`.
+- PR4: implemented on `malikhou/refactor_block_writer`, based on main
+  `29569529f0bfcff9b5726098d8918eeb8b31b884`. Extracts the shared writer from
+  the Storage reference, retaining main's BlockV1 encoding, rotation and failure
+  behavior. The 991 changed lines include this plan; a PR has not been opened.
+- PR5–13: not implemented in this series. Their reference implementations are
   preserved in the source table; preservation is not delivery to main.
 
 ## Increment boundaries
