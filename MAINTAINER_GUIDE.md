@@ -637,6 +637,16 @@ serialization observed data absent from that snapshot. The origin
 `Snapshot.base_version` and `Snapshot.data_sequence`; do not transport the write
 sequence by overloading either persisted snapshot metadata field.
 
+A unary coprocessor can request a page break when a row-scan batch over ordered,
+disjoint ranges takes the response past `cop_max_resp_size`. The scan reports
+`PagingDrain` at that checkpoint so a partial aggregation can flush before the
+runner returns the continuation. Exclude table scans that can select columnar
+storage on a subsequent page with fewer ranges. Store-batched DAGs finish
+locally because child responses cannot carry a range and a child retry can
+interrupt a top-task continuation. The origin endpoint keeps responses carrying
+a continuation out of the result cache when the client supplied neither paging
+budget. This also covers row budgets introduced by remote dispatch.
+
 Why remote cop exists:
 - It isolates heavy compute from core CSE threads.
 - It allows scaling compute independently from storage capacity.
