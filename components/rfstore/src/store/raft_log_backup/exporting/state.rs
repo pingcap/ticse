@@ -201,7 +201,9 @@ impl RaftLogBackupRegionState {
         if self.get_initial_snapshot().data.is_none() {
             return;
         }
-        if other.exported_index > self.exported_index {
+        if (other.exported_index, other.nop_after_index)
+            > (self.exported_index, self.nop_after_index)
+        {
             self.set_coverage(other.exported_index, other.nop_after_index);
         }
         let snapshot_index = self.get_initial_snapshot().index;
