@@ -3041,19 +3041,11 @@ impl PreprocessRef<'_> {
             } else {
                 FilePrepareType::from_shard_meta(shard_meta)
             };
-<<<<<<< HEAD
-            if ctx.cfg.enable_kv_engine_meta_diff {
-=======
             // Cleanup's new index and term are not in the original change set;
             // replace the metadata base so diff rewrites retain this boundary.
             if clear_keyspace {
                 write_engine_meta(&mut ctx.writes, peer_id, shard_meta);
-            } else if let (true, PreprocessWriteTarget::Online(batch)) =
-                (independent, &mut ctx.writes.target)
-            {
-                batch.write_peer_maintenance_meta(ctx.raft, peer_id, shard_meta, &cs, ctx.cfg);
             } else if ctx.cfg.enable_kv_engine_meta_diff {
->>>>>>> 92a89306cf (kvengine,rfstore: clear shard in apply destroy keyspace range (#7208))
                 write_engine_meta_diff(
                     ctx.raft,
                     &mut ctx.writes,
@@ -6263,9 +6255,9 @@ mod tests {
                 };
                 let switch_context = fsm
                     .peer
-                    .pre_propose(&mut raft_ctx, &mut switch_memtable, ProposalSource::Other)
+                    .pre_propose(&mut raft_ctx, &mut switch_memtable, false)
                     .unwrap();
-                assert_eq!(switch_context, ProposalContext::INDEPENDENT_MEMTABLE_SWITCH);
+                assert_eq!(switch_context, ProposalContext::empty());
                 for (mut req, inline_mvcc, allowed) in [
                     (write.clone(), true, true),
                     (write.clone(), false, false),
