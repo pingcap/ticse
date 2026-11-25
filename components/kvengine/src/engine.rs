@@ -2049,7 +2049,7 @@ mod tests {
         // Removal transfers the live charge; repeated removal adds nothing.
         assert!(engine.remove_shard(1));
         assert!(!engine.remove_shard(1));
-        assert_eq!(engine.collect_store_usage_stats().num_shards, 0);
+        assert!(engine.get_shard(1).is_none());
         assert_eq!(usage(), bytes);
         engine.insert_shard(shard.clone());
         assert!(engine.remove_shard(1));
