@@ -575,6 +575,19 @@
 ## Disable this option and restart CSE before downgrading PD to a version without Watch support.
 # enable-watch-gc-states = false
 
+## Skip storage-size metrics for whole-keyspace ranges smaller than this size.
+## GC safe point metrics share this size threshold when the count policy below activates.
+# skip-storage-size-metrics-threshold = "50MB"
+
+## Apply skip-storage-size-metrics-threshold to GC safe point metrics only when
+## the known GC keyspace count exceeds this value. Count SYSTEM, DEFAULT, and
+## zero-valued scopes; exclude NULL only when present. At or below this count,
+## report every available nonzero keyspace safe point without local size samples.
+## SYSTEM is always exempt from size filtering. This switches reporting modes,
+## not the maximum number of exported series: all size-qualified candidates are
+## reported. Requires restart.
+# gc-safe-point-metrics-keyspace-count-threshold = 256
+
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase
 ## election.
@@ -631,8 +644,9 @@
 # raft-worker-max-batch-size = "1MB"
 
 ## Schedule independently persistable Raft IO work fairly across keyspaces.
-## This is a startup-only experimental switch. Unknown or cross-peer lifecycle
-## work remains an ordering barrier.
+## Includes plain memtable switches, ordinary L0 flushes, and size-triggered row
+## SST rewrites without recovery dependencies. Unknown operations and cross-peer
+## lifecycle work remain ordering barriers. Changing this setting requires a restart.
 # io-worker-keyspace-fairness = false
 
 ## Interval to compact unnecessary Raft log.

@@ -918,8 +918,11 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             }
 
             if record_len > 0 {
-                chunks_size += chunk.compute_size() as u64;
-                chunks.push(chunk);
+                // Intermediate rows also contribute to record_len, without a main chunk.
+                if chunk.has_rows_data() {
+                    chunks_size += chunk.compute_size() as u64;
+                    chunks.push(chunk);
+                }
                 record_all += record_len;
                 if chunks_size > self.max_resp_size {
                     tikv_util::info!("reach max response size, row count {}", record_all);

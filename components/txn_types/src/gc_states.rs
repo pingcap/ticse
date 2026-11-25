@@ -69,6 +69,9 @@ fn keyspace_id_from_keyspace_scope_pb(pb: Option<&pdpb::KeyspaceScope>) -> u32 {
 pub const NULL_KEYSPACE_ID: u32 = 0xffffffff;
 pub const DEFAULT_KEYSPACE_ID: u32 = 0;
 
+/// PD's reserved keyspace for system data, named `SYSTEM`.
+pub const SYSTEM_KEYSPACE_ID: u32 = 0xFFFFFE;
+
 #[derive(Clone, Debug)]
 pub struct GcState {
     pub keyspace_id: u32,

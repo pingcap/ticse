@@ -321,8 +321,13 @@ IO batching.
   writes and completion work. Generic mutable access records a sticky barrier;
   only audited entry, Raft-state, and Ready-continuation methods retain
   eligibility. `pre_propose` forwards the ordinary inline MVCC permission
-  from RaftKv into the replicated entry context before encryption. The
-  generic proposal constructor leaves internal and unclassified work ordered.
+  from RaftKv into the replicated entry context before encryption and marks
+  plain single-peer memtable switches independently of the fairness setting.
+  With fairness enabled, ordinary L0 flushes and size-triggered row rewrites
+  require a marked PRE_PROCESS log and local recovery checks at append and
+  commit. Only the audited peer and index can pass the final stored-header
+  check, and its manifest follows that same peer stream. Other metadata
+  proposals retain their Store fence.
   Append, committed-entry, and stored-header checks reject missing/unknown
   permission. Overwrite, truncation, and batch merging cannot clear a veto.
   Split, merge, snapshots, dependency removal, and unknown ownership remain
@@ -1199,6 +1204,9 @@ GC worker behavior.
   changing, the current GC tick fails instead of looping forever.
 - It removes unused SST, blob, columnar, vector, fts and schema files.
 - It also cleans up importer files and txn chunk files.
+- Retirement notifications expire old ID batches after collection; full GC
+  also expires them before fallible scans. Full GC must collect live references
+  before draining retirements to cover concurrent shard removal.
 
 IA GC behavior.
 - When IA is enabled, `IaGcRunner` removes expired IA metadata.
@@ -1550,11 +1558,15 @@ Key rfstore specific metrics.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.
-- Per-keyspace GC safe point metrics reuse the same storage-size threshold:
-  `tikv_raftstore_keyspace_gc_safe_points` is reported only for non-null
-  keyspaces whose aggregate storage size reaches the threshold, and stale
-  series are removed when a keyspace falls below it or reports a zero safe
-  point, or disappears from PD GC state responses.
+- `tikv_raftstore_keyspace_gc_safe_points` reports all nonzero keyspace safe
+  points until the known GC scope count, excluding NULL, exceeds
+  `raftstore.gc-safe-point-metrics-keyspace-count-threshold` (restart required).
+  Above it, `skip-storage-size-metrics-threshold` filters local candidates;
+  SYSTEM is exempt and labeled `SYSTEM`. Zero filters every nonempty population.
+  Poll counts its fresh response. Watch reads selected IDs when its approximate
+  count exceeds the threshold. If a cache refill brings the full read over the
+  threshold, Watch stops that read and uses the same selected IDs. All qualifying
+  series are exported. Zero, removed, or filtered scopes lose stale series.
 - The keyspace label for both storage-size metric families is selected at
   startup from PD config: legacy deployments emit `keyspace_id`; Premium emits
   `keyspace_name`.

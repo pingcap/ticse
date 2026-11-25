@@ -32,6 +32,9 @@ use crate::{
 pub struct SkipListExt {
     skl: SkipList,
     txn_files: Vec<TxnFile>,
+    // TxnFile sizes are immutable. Cache their sum so retirement never walks
+    // transaction files on the Raft worker.
+    txn_files_size: usize,
 }
 
 impl SkipListExt {
@@ -39,6 +42,7 @@ impl SkipListExt {
         Self {
             skl,
             txn_files: vec![],
+            txn_files_size: 0,
         }
     }
 
@@ -55,6 +59,7 @@ impl SkipListExt {
         Self {
             skl: self.skl.clone(),
             txn_files: new_txn_files,
+            txn_files_size: self.txn_files_size + txn_files.iter().map(|t| t.size()).sum::<usize>(),
         }
     }
 
@@ -76,7 +81,7 @@ impl SkipListExt {
 
     #[inline]
     pub fn txn_files_size(&self) -> usize {
-        self.txn_files.iter().map(|t| t.size()).sum()
+        self.txn_files_size
     }
 
     pub fn skip_list_entries(&self) -> usize {
@@ -356,7 +361,17 @@ mod tests {
         );
         let txn_file_id = TxnFileId::new(1, 1, 102);
         let txn_file = TxnFile::new(txn_file_id, vec![txn_file_chunk], txn_ctx).unwrap();
-        let skl_ext = SkipListExt::new(skl).add_txn_files(&[txn_file]);
+        let txn_size = txn_file.size();
+        let empty = SkipListExt::new(skl);
+        assert_eq!(empty.txn_files_size(), 0);
+        let skl_ext = empty.add_txn_files(std::slice::from_ref(&txn_file));
+        assert_eq!(skl_ext.txn_files_size(), txn_size);
+        assert_eq!(skl_ext.size(), skl_ext.skl_size() + txn_size);
+        let extended = skl_ext.clone().add_txn_files(&[txn_file]);
+        assert_eq!(extended.txn_files_size(), txn_size * 2);
+        assert_eq!(extended.add_txn_files(&[]).txn_files_size(), txn_size * 2);
+        assert_eq!(skl_ext.txn_files_size(), txn_size);
+        assert_eq!(empty.txn_files_size(), 0);
 
         write_skl_write_cf(&skl_ext.get_skl(), vec![20], 104, 105, &kb);
 
