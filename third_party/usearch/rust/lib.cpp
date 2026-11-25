@@ -92,7 +92,19 @@ Matches NativeIndex::filtered_search_f64(rust::Slice<double const> vec, size_t c
 
 // PingCAP: reuse the normal validation, result copying and thread-context ownership.
 Matches NativeIndex::search_f32_with_expansion(rust::Slice<float const> vec, size_t count, size_t expansion) const {
-    return filtered_search_f32_with_expansion(vec, count, expansion, 0, 0);
+    if (vec.size() != index_->dimensions())
+        throw std::invalid_argument("Vector length must match index dimensionality");
+    Matches matches;
+    matches.keys.reserve(count);
+    matches.distances.reserve(count);
+    for (size_t i = 0; i != count; ++i)
+        matches.keys.push_back(0), matches.distances.push_back(0);
+    auto result = index_->search_with_expansion(vec.data(), count, expansion);
+    result.error.raise();
+    count = result.dump_to(matches.keys.data(), matches.distances.data());
+    matches.keys.truncate(count);
+    matches.distances.truncate(count);
+    return matches;
 }
 Matches NativeIndex::filtered_search_f32_with_expansion(rust::Slice<float const> vec, size_t count, size_t expansion,
                                                       uptr_t filter_function, uptr_t filter_state) const {

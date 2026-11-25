@@ -15,6 +15,7 @@
 #include <usearch/index_dense.hpp>
 #include <array>
 #include <cassert>
+#include <future>
 #include <iostream>
 #include <thread>
 #include <vector>
@@ -37,6 +38,15 @@ matches_t search(index_dense_t const& index, vector_t const& query, std::size_t 
 }
 
 int main() {
+    {
+        metric_cos_i8_t metric;
+        std::array<i8_t, 2> zero{0, 0}, x{127, 0}, y{0, 127};
+        assert(metric(zero.data(), zero.data(), 2) == 0.f);
+        assert(metric(zero.data(), x.data(), 2) == 1.f);
+        assert(metric(x.data(), zero.data(), 2) == 1.f);
+        assert(metric(x.data(), y.data(), 2) == 1.f);
+        assert(metric(x.data(), x.data(), 2) == 0.f);
+    }
     std::uint64_t seed = 123456789;
     std::vector<vector_t> vectors(264);
     for (auto& vector : vectors)
@@ -64,6 +74,26 @@ int main() {
         auto viewed = make();
         loaded.load(memory_mapped_file_t(bytes.data(), bytes.size())).error.raise();
         viewed.view(memory_mapped_file_t(bytes.data(), bytes.size())).error.raise();
+        // A failed load resets the saved thread limits to zero. Retrying both
+        // loading and viewing must allocate at least one cast buffer/context.
+        auto retry_load = make();
+        auto retry_view = make();
+        for (auto* index : {&retry_load, &retry_view}) {
+            auto failed = index->load_from_stream([](void*, std::size_t) { return false; });
+            assert(!failed);
+            assert(failed.error.release() != nullptr);
+            bool rejected_empty_pool = false;
+            try {
+                auto result = index->search_with_expansion(vectors[256].data(), 5, 64);
+                result.error.raise();
+            } catch (std::runtime_error const&) {
+                rejected_empty_pool = true;
+            }
+            assert(rejected_empty_pool);
+        }
+        retry_load.load(memory_mapped_file_t(bytes.data(), bytes.size())).error.raise();
+        retry_view.view(memory_mapped_file_t(bytes.data(), bytes.size())).error.raise();
+        assert(retry_load.limits().threads() >= 1 && retry_view.limits().threads() >= 1);
         {
             auto empty = loaded.filtered_search_with_expansion(
                 vectors[256].data(), 5, [](std::uint64_t) { return false; }, 1);
@@ -79,7 +109,24 @@ int main() {
                 expected[query][ef] = search(built, vectors[256 + query], expansions[ef]);
                 assert(search(loaded, vectors[256 + query], expansions[ef]) == expected[query][ef]);
                 assert(search(viewed, vectors[256 + query], expansions[ef]) == expected[query][ef]);
+                assert(search(retry_load, vectors[256 + query], expansions[ef]) == expected[query][ef]);
+                assert(search(retry_view, vectors[256 + query], expansions[ef]) == expected[query][ef]);
             }
+        // Hold the sole recovered context until a second caller has started.
+        // Releasing the result must wake it, without requiring another search.
+        std::promise<void> started;
+        std::future<matches_t> waiting;
+        {
+            auto held = retry_load.search_with_expansion(vectors[256].data(), 5, 64);
+            held.error.raise();
+            waiting = std::async(std::launch::async, [&] {
+                started.set_value();
+                return search(retry_load, vectors[256], 64);
+            });
+            started.get_future().wait();
+        }
+        assert(waiting.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+        assert(waiting.get() == expected[0][1]);
         std::vector<std::thread> workers;
         for (std::size_t worker = 0; worker < 8; ++worker)
             workers.emplace_back([&, worker] {
@@ -88,11 +135,13 @@ int main() {
                     auto ef = (worker + round) % 4;
                     assert(search(loaded, vectors[256 + query], expansions[ef]) == expected[query][ef]);
                     assert(search(viewed, vectors[256 + query], expansions[ef]) == expected[query][ef]);
+                    assert(search(retry_load, vectors[256 + query], expansions[ef]) == expected[query][ef]);
+                    assert(search(retry_view, vectors[256 + query], expansions[ef]) == expected[query][ef]);
                 }
             });
         for (auto& worker : workers)
             worker.join();
         assert(loaded.expansion_search() == 64 && viewed.expansion_search() == 64);
     }
-    std::cout << "load/view concurrency: all scalar kinds, 8 callers / 2 contexts passed\n";
+    std::cout << "load/view concurrency: all scalar kinds, 8 callers / 1-2 contexts, failed-load recovery passed\n";
 }

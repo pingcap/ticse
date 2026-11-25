@@ -13,6 +13,7 @@
 
 #if defined(USEARCH_DEFINED_CPP17)
 #include <shared_mutex> // `std::shared_mutex`
+#include <condition_variable>
 #endif
 
 namespace unum {
@@ -467,6 +468,7 @@ class index_dense_gt {
 
     /// @brief Mutex, controlling concurrent access to `available_threads_`.
     mutable std::mutex available_threads_mutex_;
+    mutable std::condition_variable available_threads_changed_;
 
 #if defined(USEARCH_DEFINED_CPP17)
     using shared_mutex_t = std::shared_mutex;
@@ -1087,6 +1089,9 @@ class index_dense_gt {
 
         // Discard all previous memory allocations of `vectors_tape_allocator_`
         index_limits_t old_limits = typed_ ? typed_->limits() : index_limits_t{};
+        std::size_t max_threads = (std::max<std::size_t>)(old_limits.threads(), 1);
+        old_limits.threads_add = (std::max<std::size_t>)(old_limits.threads_add, 1);
+        old_limits.threads_search = (std::max<std::size_t>)(old_limits.threads_search, 1);
         reset();
 
         // Infer the new index size
@@ -1149,7 +1154,7 @@ class index_dense_gt {
             metric_ = metric_t::builtin(head.dimensions, head.kind_metric, head.kind_scalar);
             // PingCAP: reset() emptied available_threads_; size the conversion
             // buffers for the saved limits that will repopulate the context pool.
-            cast_buffer_ = cast_buffer_t(old_limits.threads() * metric_.bytes_per_vector());
+            cast_buffer_ = cast_buffer_t(max_threads * metric_.bytes_per_vector());
             if (!cast_buffer_)
                 return result.failed("Failed to allocate memory for the casts");
             casts_ = casts_punned_t::make(head.kind_scalar);
@@ -1175,7 +1180,6 @@ class index_dense_gt {
         // After the index is loaded, we may have to resize the `available_threads_` to
         // match the limits of the underlying engine.
         available_threads_t available_threads;
-        std::size_t max_threads = old_limits.threads();
         if (!available_threads.reserve(max_threads))
             return result.failed("Failed to allocate memory for the available threads!");
         for (std::size_t i = 0; i < max_threads; i++)
@@ -1199,6 +1203,9 @@ class index_dense_gt {
 
         // Discard all previous memory allocations of `vectors_tape_allocator_`
         index_limits_t old_limits = typed_ ? typed_->limits() : index_limits_t{};
+        std::size_t max_threads = (std::max<std::size_t>)(old_limits.threads(), 1);
+        old_limits.threads_add = (std::max<std::size_t>)(old_limits.threads_add, 1);
+        old_limits.threads_search = (std::max<std::size_t>)(old_limits.threads_search, 1);
         reset();
 
         serialization_result_t result = file.open_if_not();
@@ -1263,7 +1270,7 @@ class index_dense_gt {
             metric_ = metric_t::builtin(head.dimensions, head.kind_metric, head.kind_scalar);
             // PingCAP: reset() emptied available_threads_; size the conversion
             // buffers for the saved limits that will repopulate the context pool.
-            cast_buffer_ = cast_buffer_t(old_limits.threads() * metric_.bytes_per_vector());
+            cast_buffer_ = cast_buffer_t(max_threads * metric_.bytes_per_vector());
             if (!cast_buffer_)
                 return result.failed("Failed to allocate memory for the casts");
             casts_ = casts_punned_t::make(head.kind_scalar);
@@ -1298,7 +1305,6 @@ class index_dense_gt {
         // After the index is loaded, we may have to resize the `available_threads_` to
         // match the limits of the underlying engine.
         available_threads_t available_threads;
-        std::size_t max_threads = old_limits.threads();
         if (!available_threads.reserve(max_threads))
             return result.failed("Failed to allocate memory for the available threads!");
         for (std::size_t i = 0; i < max_threads; i++)
@@ -1973,28 +1979,29 @@ class index_dense_gt {
     }
 
   private:
-    thread_lock_t thread_lock_(std::size_t thread_id) const usearch_noexcept_m {
+    thread_lock_t thread_lock_(std::size_t thread_id) const {
         if (thread_id != any_thread())
             return {*this, thread_id, false};
 
-        // PingCAP: concurrent callers may outnumber the preallocated contexts.
-        // Wait without holding the pool mutex so a completed search can return
-        // its context; never access an empty pool or reuse an active context.
-        for (;;) {
-            available_threads_mutex_.lock();
-            bool acquired = available_threads_.try_pop(thread_id);
-            available_threads_mutex_.unlock();
-            if (acquired)
-                return {*this, thread_id, true};
-            std::this_thread::yield();
+        std::unique_lock<std::mutex> lock(available_threads_mutex_);
+        // A reset or failed load leaves no usable contexts. Fail promptly even
+        // in release builds, rather than waiting for a context that cannot arrive.
+        if (!available_threads_.capacity()) {
+            __usearch_raise_runtime_error("No thread contexts reserved");
+            std::terminate();
         }
+        available_threads_changed_.wait(lock, [&] { return available_threads_.size() != 0; });
+        available_threads_.try_pop(thread_id);
+        return {*this, thread_id, true};
     }
 
     void thread_unlock_(std::size_t thread_id) const usearch_noexcept_m {
-        available_threads_mutex_.lock();
-        usearch_assert_m(available_threads_.size() < available_threads_.capacity(), "Too many threads unlocked");
-        available_threads_.push(thread_id);
-        available_threads_mutex_.unlock();
+        {
+            std::lock_guard<std::mutex> lock(available_threads_mutex_);
+            usearch_assert_m(available_threads_.size() < available_threads_.capacity(), "Too many threads unlocked");
+            available_threads_.push(thread_id);
+        }
+        available_threads_changed_.notify_one();
     }
 
     template <typename scalar_at>

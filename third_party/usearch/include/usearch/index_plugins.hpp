@@ -1585,7 +1585,7 @@ struct metric_cos_i8_t {
         }
         result_t a2f = std::sqrt(static_cast<result_t>(a2));
         result_t b2f = std::sqrt(static_cast<result_t>(b2));
-        return (ab != 0) ? (1.f - ab / (a2f * b2f)) : 0;
+        return (ab != 0) ? (1.f - ab / (a2f * b2f)) : ((a2 == 0 && b2 == 0) ? 0.f : 1.f);
     }
 };
 

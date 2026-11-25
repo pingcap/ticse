@@ -1427,7 +1427,7 @@ mod tests {
     use std::env;
 
     use crate::{
-        Distance, Index, Key, b1x8, f16,
+        Index, Key, b1x8,
         ffi::{IndexOptions, MetricKind, ScalarKind},
         new_index,
     };

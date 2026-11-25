@@ -11,8 +11,9 @@ Local changes (port these when refreshing the upstream sources):
 - `include/usearch/index_dense.hpp`: add f32 search overloads taking a call-local
   expansion, forwarded to `index_search_config_t`. Existing overloads keep their
   default behavior. Thread contexts, casting buffers and search-result ownership
-  use the original context-pool locks. If all contexts are busy, callers yield
-  until a search returns one, instead of accessing an empty pool.
+  use the context-pool mutex and a condition variable. Excess callers sleep
+  until a result returns its context. Empty pools fail promptly; load/view clamp
+  saved limits to at least one context, including after a failed load.
 - `rust/lib.rs`, `rust/lib.hpp`, `rust/lib.cpp`: expose synchronous
   `search_with_expansion` and `filtered_search_with_expansion` for f32 query inputs.
   The index's stored scalar type can still be F32, F16, BF16 or I8. Neither method
@@ -29,7 +30,8 @@ Local changes (port these when refreshing the upstream sources):
   after `reset()` had cleared it, causing out-of-bounds writes for quantized f32
   queries. Regression coverage compares concurrent mmap and in-memory searches.
 - `include/usearch/index_plugins.hpp`: convert zero-length-magnitude vectors
-  to zero I8 components instead of dividing by zero.
+  to zero I8 components instead of dividing by zero; make scalar I8 cosine
+  distance return one for orthogonal pairs and zero/nonzero pairs.
 
 Only immutable, fully built indexes are shared by kvengine. The existing upstream
 mutation APIs are not made safe to use concurrently by this patch. In particular,
