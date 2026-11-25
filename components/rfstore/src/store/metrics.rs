@@ -75,6 +75,11 @@ make_static_metric! {
 }
 
 lazy_static! {
+    pub static ref PERMITTED_SWITCH_APPENDS: IntCounter = register_int_counter!(
+        "rfstore_io_independent_memtable_switch_appends_total",
+        "Raft log appends carrying independent persistence permission for an ordinary memtable switch."
+    )
+    .unwrap();
     pub static ref STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER: IntCounter = register_int_counter!(
         "rfstore_propose_switch_mem_table_counter",
         "Counter of rfstore propose switch mem table",

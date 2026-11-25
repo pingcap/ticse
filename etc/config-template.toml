@@ -597,8 +597,9 @@
 # raft-worker-max-batch-size = "1MB"
 
 ## Schedule independently persistable Raft IO work fairly across keyspaces.
-## This is a startup-only experimental switch. Unknown or cross-peer lifecycle
-## work remains an ordering barrier.
+## Includes plain memtable switches, ordinary L0 flushes, and size-triggered row
+## SST rewrites without recovery dependencies. Unknown operations and cross-peer
+## lifecycle work remain ordering barriers. Changing this setting requires a restart.
 # io-worker-keyspace-fairness = false
 
 ## Interval to compact unnecessary Raft log.

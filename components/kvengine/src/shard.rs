@@ -1456,6 +1456,7 @@ impl Shard {
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(CompactionPriority::L0 {
                     score,
+                    size_triggered: false,
                     file_candidate: None,
                 });
                 return;
@@ -1480,6 +1481,7 @@ impl Shard {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 {
                     score,
+                    size_triggered: true,
                     file_candidate: None,
                 }
             } else {
@@ -1508,6 +1510,7 @@ impl Shard {
                     fail::fail_point!("refresh_compaction_priority_for_l0", |_| {
                         Some(CompactionPriority::L0 {
                             score: 2.0,
+                            size_triggered: false,
                             file_candidate: None,
                         })
                     });
@@ -2528,6 +2531,7 @@ impl Shard {
             }
             *priority = Some(CompactionPriority::L0 {
                 score: file_gc_priority_score(ratio),
+                size_triggered: false,
                 file_candidate: Some(candidate_id),
             });
         }
