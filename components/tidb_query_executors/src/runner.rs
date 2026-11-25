@@ -34,6 +34,7 @@ use tipb::{
 
 use super::{
     interface::{BatchExecIsDrain, BatchExecutor, CoprRuntimeBudgetRef, ExecuteStats},
+    partition_top_n_executor::partition_top_n_passes_through,
     *,
 };
 
@@ -357,8 +358,9 @@ fn can_resume_row_scan(
 }
 
 /// A server-initiated page can end at a row scan or at a partial aggregation
-/// whose results TiDB will merge across pages. TopN may also pass source rows
-/// through when the existing row budget bypasses its heap.
+/// whose results TiDB will merge across pages. TopN and partitioned Limit
+/// can also resume when the existing row budget makes them pass source rows
+/// through.
 fn supports_server_paging(executors: &[tipb::Executor], paging_size: Option<u64>) -> bool {
     if executors.iter().enumerate().any(|(idx, executor)| {
         executor.get_parent_idx() != 0 && executor.get_parent_idx() as usize != idx + 1
@@ -383,9 +385,22 @@ fn supports_server_paging(executors: &[tipb::Executor], paging_size: Option<u64>
     }
     can_resume_row_scan(executors, |executor| {
         is_stateless_for_paging(executor)
-            || (executor.get_tp() == ExecType::TypeTopN
-                && executor.get_top_n().get_partition_by().is_empty()
-                && paging_size.is_some_and(|size| size < executor.get_top_n().get_limit()))
+            || paging_size.is_some_and(|size| match executor.get_tp() {
+                ExecType::TypeTopN => {
+                    let top_n = executor.get_top_n();
+                    if top_n.get_partition_by().is_empty() {
+                        size < top_n.get_limit()
+                    } else {
+                        partition_top_n_passes_through(top_n.get_limit() as usize, size)
+                    }
+                }
+                ExecType::TypeLimit => {
+                    let limit = executor.get_limit();
+                    !limit.get_partition_by().is_empty()
+                        && partition_top_n_passes_through(limit.get_limit() as usize, size)
+                }
+                _ => false,
+            })
     })
 }
 
@@ -1694,7 +1709,7 @@ mod tests {
         assert!(supports_server_paging(std::slice::from_ref(&scan), None));
         assert!(!supports_server_paging(
             &[scan.clone(), limit_descriptor(1)],
-            None
+            Some(1)
         ));
         assert!(!supports_server_paging(
             &[table_scan_with_pushed_down_filter_descriptor()],
@@ -1709,7 +1724,7 @@ mod tests {
         let mut topn = top_n_descriptor();
         topn.mut_top_n().set_limit(100);
         let topn = [
-            scan,
+            scan.clone(),
             topn,
             projection_descriptor(vec![
                 ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build(),
@@ -1718,6 +1733,23 @@ mod tests {
         assert!(supports_server_paging(&topn, Some(50)));
         assert!(!supports_server_paging(&topn, Some(100)));
         assert!(!supports_server_paging(&topn, None));
+
+        let mut partition_topn = topn[1].clone();
+        partition_topn
+            .mut_top_n()
+            .mut_partition_by()
+            .push(tipb::ByItem::default());
+        let mut partition_limit = limit_descriptor(100);
+        partition_limit
+            .mut_limit()
+            .mut_partition_by()
+            .push(tipb::ByItem::default());
+        for executor in [partition_topn, partition_limit] {
+            let plan = [scan.clone(), executor];
+            assert!(supports_server_paging(&plan, Some(199)));
+            assert!(!supports_server_paging(&plan, Some(200)));
+            assert!(!supports_server_paging(&plan, None));
+        }
     }
 
     #[test]
