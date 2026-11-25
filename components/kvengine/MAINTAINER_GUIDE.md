@@ -1348,6 +1348,15 @@ Why:
 
 - Vector index includes versions and nulls bitmap to represent deletions.
 - SnapVersion tracks the visibility horizon for the index.
+- Vector hit projection resolves the newest columnar handle/version first,
+  retaining delete markers for outer MVCC filtering. L0/L1 files beyond the
+  index SnapVersion are excluded; L2 files remain snapshot-pinned.
+- Sorted hits prune files by inclusive key bounds, then gather physical rows
+  by file and column pack through `LateColumnAccessor`. Accessors are created
+  only for touched files, retain their pack across output batches, and release
+  buffers once sorted hits pass the file's end. Column IO runs on the caller's
+  executor with bounded concurrency, so cancellation drops all in-flight reads
+  with the batch future.
 
 Why:
 

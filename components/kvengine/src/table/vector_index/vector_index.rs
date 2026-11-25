@@ -32,8 +32,8 @@ use crate::{
         Error::Other,
         InnerKey, Result, SnapVersion,
         columnar::{
-            Block, ColumnarConcatReader, ColumnarFile, ColumnarLevels, ColumnarMergeReader,
-            ColumnarReader, ColumnarRuntimeStats, ColumnarTableReader, get_fixed_size,
+            Block, ColumnBuffer, ColumnarFile, ColumnarLevels, ColumnarPointLookupReader,
+            ColumnarReader, ColumnarRuntimeStats, get_fixed_size,
         },
         file::{File, MmapData},
         schema_file::Schema,
@@ -929,7 +929,7 @@ pub(crate) struct VectorItemsReader {
     // The vector item already has handle, version and vector column.
     // If we need to read other columns, we can use the inner reader to read them.
     // The inner reader's schema doesn't contains the vector column.
-    inner_reader: Option<Box<dyn ColumnarReader>>,
+    inner_reader: Option<ColumnarPointLookupReader>,
     vector_index: VectorIndex,
     target: Vec<f32>,
     top_k: usize,
@@ -1015,7 +1015,7 @@ impl VectorItemsReader {
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
         enable_distance_proj: bool,
-    ) -> Result<Option<Box<dyn ColumnarReader>>> {
+    ) -> Result<Option<ColumnarPointLookupReader>> {
         if schema.columns.len() == 1 {
             if enable_distance_proj {
                 if schema.columns[0].get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID {
@@ -1033,7 +1033,7 @@ impl VectorItemsReader {
             }
             return Ok(None);
         }
-        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        let mut files = vec![];
         let inner_schema: Schema = if enable_distance_proj {
             schema
                 .to_schema_buf()
@@ -1054,111 +1054,80 @@ impl VectorItemsReader {
         }
 
         for columnar_level in &col_levels.levels {
-            if columnar_level.level == 2 {
-                let concat_reader = ColumnarConcatReader::new(
-                    &columnar_level.files,
-                    inner_schema.clone(),
-                    None,
-                    encryption_key.clone(),
-                );
-                readers.push(Box::new(concat_reader));
-            } else {
-                for file in &columnar_level.files {
-                    if file.get_snap_version().unwrap_or_default() > vector_index.snap_version() {
-                        continue;
-                    }
-                    if !file.has_table(schema.table_id) {
-                        continue;
-                    }
-                    let col_reader = ColumnarTableReader::new(
-                        file,
-                        inner_schema.clone(),
-                        None,
-                        encryption_key.clone(),
-                    )?;
-                    readers.push(Box::new(col_reader));
+            for file in &columnar_level.files {
+                if !file.has_table(schema.table_id) {
+                    continue;
                 }
+                if columnar_level.level < 2
+                    && file.get_snap_version().unwrap_or_default() > vector_index.snap_version()
+                {
+                    continue;
+                }
+                files.push(file.clone());
             }
         }
-        if readers.len() == 1 {
-            Ok(Some(readers.pop().unwrap()))
+        Ok(Some(ColumnarPointLookupReader::new(
+            files,
+            inner_schema,
+            encryption_key,
+        )))
+    }
+
+    async fn read_items(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
+        let items = self.items.as_ref().unwrap();
+        let count = limit.min(items.len() - self.idx);
+        if count == 0 {
+            return Ok(0);
+        }
+        let items = &items[self.idx..self.idx + count];
+        let index_column = if self.enable_distance_proj {
+            self.schema.columns.len() - 1
         } else {
-            Ok(Some(Box::new(ColumnarMergeReader::new(
-                inner_schema.clone(),
-                readers,
-            ))))
-        }
-    }
-
-    /// In distance projection, last column is the distance col. We fill it
-    /// directly from the index.
-    async fn read_in_distance_proj(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
-        let dis_idx = block.columns.len() - 1;
-        let mut col = block.columns.remove(dis_idx);
-        let old_idx = self.idx;
-        let items = self.items.as_ref().unwrap();
-
-        for _ in 0..limit {
-            if self.idx >= items.len() {
-                break;
-            }
-
-            let item = &items[self.idx];
-            // Vector index produce L2 squared distance instead of L2 distance
-            let data_f64 = if self.metric == VectorDistanceMetric::L2 {
-                item.distance.sqrt() as f64
-            } else {
-                item.distance as f64
-            };
-            let data_bytes = data_f64.to_le_bytes();
-            col.push_value(&data_bytes);
-
-            if let Some(inner) = &mut self.inner_reader {
-                inner.seek(&item.handle).await?;
-                inner.read(block, 1).await?;
-            } else {
+            self.vector_col_idx.unwrap()
+        };
+        if let Some(inner) = &mut self.inner_reader {
+            let handles = items
+                .iter()
+                .map(|item| item.handle.as_slice())
+                .collect_vec();
+            let mut output = inner.read_selected(&handles).await?;
+            let mut column = ColumnBuffer::new_from_col_info(&self.schema.columns[index_column]);
+            self.append_index_values(&mut column, items);
+            output.columns.insert(index_column, column);
+            // Publish a complete batch only after every projected column succeeds.
+            block.append(&output, 0, count);
+        } else {
+            // Index-only projections keep the direct append path and reuse the
+            // caller's column allocation without building a temporary block.
+            self.append_index_values(&mut block.columns[index_column], items);
+            for item in items {
                 block.handles.push_value(&item.handle);
                 block.versions.push_version(item.version, false);
             }
-
-            self.idx += 1;
         }
-
-        block.columns.insert(dis_idx, col);
-        Ok(self.idx - old_idx)
+        self.idx += count;
+        Ok(count)
     }
 
-    async fn read_without_distance_proj(
-        &mut self,
-        block: &mut Block,
-        limit: usize,
-    ) -> Result<usize> {
-        let mut vector_col = block.columns.remove(self.vector_col_idx.unwrap());
+    fn append_index_values(&self, column: &mut ColumnBuffer, items: &[VectorItem]) {
         let mut vec_val_buf = vec![];
-        let old_idx = self.idx;
-        let items = self.items.as_ref().unwrap();
-        for _ in 0..limit {
-            if self.idx >= items.len() {
-                break;
-            }
-            let item = &items[self.idx];
-            let data = VectorFloat32Ref::from_f32(&item.value);
-            vec_val_buf.truncate(0);
-            vec_val_buf.write_vector_float32(data).unwrap();
-            vector_col.push_value(&vec_val_buf);
-            if let Some(inner) = &mut self.inner_reader {
-                inner.seek(&item.handle).await?;
-                inner.read(block, 1).await?;
+        for item in items {
+            if self.enable_distance_proj {
+                // The index stores squared L2 distance.
+                let distance = if self.metric == VectorDistanceMetric::L2 {
+                    item.distance.sqrt() as f64
+                } else {
+                    item.distance as f64
+                };
+                column.push_value(&distance.to_le_bytes());
             } else {
-                block.handles.push_value(&item.handle);
-                block.versions.push_version(item.version, false);
+                vec_val_buf.clear();
+                vec_val_buf
+                    .write_vector_float32(VectorFloat32Ref::from_f32(&item.value))
+                    .unwrap();
+                column.push_value(&vec_val_buf);
             }
-            self.idx += 1;
         }
-        block
-            .columns
-            .insert(self.vector_col_idx.unwrap(), vector_col);
-        Ok(self.idx - old_idx)
     }
 }
 
@@ -1181,7 +1150,9 @@ impl ColumnarReader for VectorItemsReader {
                 self.enable_distance_proj,
             )
             .await?;
-        self.idx = if get_fixed_size(&self.schema.handle_column) > 0 {
+        self.idx = if handle.is_empty() {
+            0
+        } else if get_fixed_size(&self.schema.handle_column) > 0 {
             let int_handle = handle.get_i64_le();
             search(items.len(), |i| {
                 items[i].handle.as_slice().get_i64_le() >= int_handle
@@ -1194,11 +1165,7 @@ impl ColumnarReader for VectorItemsReader {
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
-        if self.enable_distance_proj {
-            self.read_in_distance_proj(block, limit).await
-        } else {
-            self.read_without_distance_proj(block, limit).await
-        }
+        self.read_items(block, limit).await
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
@@ -1539,17 +1506,21 @@ mod tests {
             table::{encode_common_handle_row_key, encode_row_key},
         },
     };
-    use tipb::ColumnInfo;
+    use tipb::{ColumnInfo, VectorDistanceMetric};
 
+    use super::{VectorItem, VectorItemsReader};
     use crate::table::{
         SnapVersion,
         columnar::{
-            Block, new_common_handle_column_info, new_int_handle_column_info,
-            new_version_column_info,
+            Block, ColumnarFile, ColumnarFileBuilder, ColumnarLevels, ColumnarMetaCache,
+            ColumnarReader, ColumnarTableBuildOptions, ColumnarTableBuilder,
+            new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
         },
-        file::LocalFile,
+        file::{InMemFile, LocalFile},
         schema_file::{Schema, SchemaBuf},
-        vector_index::{VectorIndex, VectorIndexBuilder, VectorIndexFile},
+        vector_index::{
+            VIRTUAL_DISTANCE_COLUMN_ID, VectorIndex, VectorIndexBuilder, VectorIndexFile,
+        },
     };
 
     const TEST_DIMENSION: usize = 3;
@@ -1833,6 +1804,216 @@ mod tests {
                 let handle = item.handle;
                 let int_handle = i64::from_le_bytes(handle.try_into().unwrap());
                 assert!(!(150..160).contains(&int_handle));
+            }
+        }
+    }
+
+    #[test]
+    fn test_vector_items_batch_projection_and_output_limits() {
+        for common_handle in [false, true] {
+            let mut index = VectorIndex::new(1, 1, 1);
+            index.files.push(build_vector_index_file_with_deleted(
+                common_handle,
+                100,
+                116,
+                104,
+                106,
+                1.into(),
+            ));
+            index.sort();
+            let mut vector_column = ColumnInfo::new();
+            vector_column.set_column_id(1);
+            vector_column.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+            let mut payload_column = ColumnInfo::new();
+            payload_column.set_column_id(2);
+            payload_column.set_tp(FieldTypeTp::VarChar as i32);
+            let mut missing_column = ColumnInfo::new();
+            missing_column.set_column_id(3);
+            missing_column.set_tp(FieldTypeTp::LongLong as i32);
+            let handle_column = if common_handle {
+                new_common_handle_column_info()
+            } else {
+                new_int_handle_column_info()
+            };
+            let stored_schema = Schema::new(SchemaBuf::new(
+                1,
+                handle_column,
+                new_version_column_info(),
+                vec![payload_column.clone()],
+                vec![],
+                0,
+                vec![],
+                vec![],
+                StorageClassSpec::default(),
+                None,
+            ));
+            let mut levels = ColumnarLevels::new();
+            for (file_id, start, end, level, snap_version) in [
+                (201, 100, 108, 2, 1),
+                (202, 108, 116, 2, 1),
+                (203, 100, 116, 0, 2),
+            ] {
+                let mut block = Block::new(&stored_schema);
+                for i in start..end {
+                    let handle = if common_handle {
+                        i_to_common_handle(i)
+                    } else {
+                        i.to_le_bytes().to_vec()
+                    };
+                    block.handles.push_value(&handle);
+                    block.versions.push_version(snap_version, false);
+                    block.columns[0].push_value(format!("payload-{i}-{snap_version}").as_bytes());
+                }
+                let mut options = ColumnarTableBuildOptions::default();
+                options.pack_max_row_count = 4;
+                let mut table = ColumnarTableBuilder::new(
+                    stored_schema.clone(),
+                    options,
+                    None,
+                    file_id,
+                    level as u32,
+                );
+                let mut offset = 0;
+                while offset < block.length() {
+                    offset = table.append_block(&block, offset);
+                }
+                let mut builder =
+                    ColumnarFileBuilder::new(file_id, Some(snap_version.into()), None);
+                builder.add_table(table);
+                let (data, _) = builder.build();
+                levels.add_file(
+                    level,
+                    ColumnarFile::open(
+                        Arc::new(InMemFile::new(file_id, data.into())),
+                        None,
+                        ColumnarMetaCache::default(),
+                    )
+                    .unwrap(),
+                );
+            }
+            levels.sort();
+            for distance_projection in [false, true] {
+                // Index-only, one late column, and multiple late columns
+                // including a column absent from old files.
+                for extra_columns in 0..=2 {
+                    for metric in [VectorDistanceMetric::L2, VectorDistanceMetric::Cosine] {
+                        let index_column = if distance_projection {
+                            let mut column = ColumnInfo::new();
+                            column.set_column_id(VIRTUAL_DISTANCE_COLUMN_ID);
+                            column.set_tp(FieldTypeTp::Float as i32);
+                            column
+                        } else {
+                            vector_column.clone()
+                        };
+                        let mut columns = vec![];
+                        if extra_columns >= 1 {
+                            columns.push(payload_column.clone());
+                        }
+                        if extra_columns >= 2 {
+                            columns.push(missing_column.clone());
+                        }
+                        // Exercise insertion of the vector at the start of
+                        // the projection, and distance at its required end.
+                        if distance_projection {
+                            columns.push(index_column);
+                        } else {
+                            columns.insert(0, index_column);
+                        }
+                        let mut schema_buf = stored_schema.to_schema_buf();
+                        Arc::make_mut(&mut schema_buf.inner).columns = columns;
+                        let schema = Schema::new(schema_buf);
+                        let mut reader = VectorItemsReader::new(
+                            schema.clone(),
+                            &index,
+                            &[0.0, 100.0, 200.0],
+                            16,
+                            u64::MAX,
+                            None,
+                            None,
+                            &levels,
+                            None,
+                            metric,
+                            distance_projection,
+                        )
+                        .unwrap();
+                        block_on(reader.seek(&[])).unwrap();
+                        let mut output = Block::new(&schema);
+                        assert_eq!(block_on(reader.read(&mut output, 0)).unwrap(), 0);
+                        assert_eq!(block_on(reader.read(&mut output, 1)).unwrap(), 1);
+                        assert_eq!(block_on(reader.read(&mut output, 3)).unwrap(), 3);
+                        assert_eq!(block_on(reader.read(&mut output, 64)).unwrap(), 10);
+                        assert_eq!(block_on(reader.read(&mut output, 64)).unwrap(), 0);
+                        let items = reader.items.as_ref().unwrap();
+                        assert_eq!(output.length(), items.len());
+                        assert_eq!(output.length(), 14);
+                        for (row, item) in items.iter().enumerate() {
+                            assert_eq!(output.handles.get_not_null_value(row), item.handle);
+                            assert_eq!(output.versions.get_version(row), 1);
+                            if extra_columns >= 1 {
+                                let handle = if common_handle {
+                                    i64::from_str_radix(
+                                        std::str::from_utf8(&item.handle).unwrap(),
+                                        16,
+                                    )
+                                    .unwrap()
+                                } else {
+                                    item.get_int_handle()
+                                };
+                                assert_eq!(
+                                    output.get_column(2).get_not_null_value(row),
+                                    format!("payload-{handle}-1").as_bytes()
+                                );
+                            }
+                            if extra_columns >= 2 {
+                                assert!(output.get_column(3).is_null(row));
+                            }
+                            if distance_projection {
+                                let expected = if metric == VectorDistanceMetric::L2 {
+                                    item.distance.sqrt() as f64
+                                } else {
+                                    item.distance as f64
+                                };
+                                assert_eq!(
+                                    output
+                                        .get_column(VIRTUAL_DISTANCE_COLUMN_ID)
+                                        .get_not_null_value(row),
+                                    expected.to_le_bytes()
+                                );
+                            } else {
+                                let mut expected = vec![];
+                                expected
+                                    .write_vector_float32(
+                                        tidb_query_datatype::codec::mysql::VectorFloat32Ref::from_f32(&item.value),
+                                    )
+                                    .unwrap();
+                                assert_eq!(output.get_column(1).get_not_null_value(row), expected);
+                            }
+                        }
+                        // Re-seeking after EOF recovers the same complete batch.
+                        block_on(reader.seek(&[])).unwrap();
+                        let mut repeated = Block::new(&schema);
+                        block_on(reader.read(&mut repeated, 64)).unwrap();
+                        assert!(repeated.eq(&output));
+                        reader.items = Some(vec![]);
+                        reader.idx = 0;
+                        assert_eq!(block_on(reader.read(&mut repeated, 64)).unwrap(), 0);
+                        if extra_columns > 0 {
+                            reader.items = Some(vec![VectorItem {
+                                handle: if common_handle {
+                                    i_to_common_handle(999)
+                                } else {
+                                    999_i64.to_le_bytes().to_vec()
+                                },
+                                version: 1,
+                                distance: 0.0,
+                                value: vec![0.0; TEST_DIMENSION],
+                            }]);
+                            block_on(reader.read(&mut repeated, 1)).unwrap_err();
+                            assert_eq!(reader.idx, 0);
+                            assert!(repeated.eq(&output));
+                        }
+                    }
+                }
             }
         }
     }
