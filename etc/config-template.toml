@@ -1500,11 +1500,11 @@
 ## Maximum read bytes per core per second.
 # max-read-bytes-per-core-per-second = "64MB"
 
-## Enable or disable transfer leader throttling.
+## Enable incoming leader-transfer admission (requires resource-control.enabled).
 # transfer-leader-enabled = false
 
-## Maximum transfer leader operations per second.
-# max-transfer-leader-per-second = 64
+## Maximum incoming leader-transfer attempts per minute on the target Store.
+# max-incoming-leaders-per-minute = 3840
 
 ## ============ CPU Throttling Configuration ============
 

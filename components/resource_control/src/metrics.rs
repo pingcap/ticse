@@ -262,6 +262,28 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref TARGET_TRANSFER_LEADER_ADMISSION_REJECTED_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_target_transfer_leader_admission_rejected_total",
+            "Total incoming leader transfers rejected by target admission",
+            &["reason"]
+        )
+        .unwrap();
+
+    pub static ref TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE: IntGaugeVec =
+        register_int_gauge_vec!(
+            "tikv_target_transfer_leader_admission_pressure",
+            "Latest target admission pressure or unknown-data fallback (1 means active)",
+            &["signal"]
+        )
+        .unwrap();
+
+    pub static ref TARGET_TRANSFER_LEADER_RATE_PER_MINUTE: Gauge = register_gauge!(
+        "tikv_target_transfer_leader_rate_per_minute",
+        "Current target incoming leader transfer rate per minute"
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM: HistogramVec =
         register_histogram_vec!(
             "tikv_cpu_throttle_request_cpu_time_seconds",

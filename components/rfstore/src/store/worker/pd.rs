@@ -74,7 +74,6 @@ use raftstore::store::{
     util::{self, ConfChangeKind},
 };
 use rand::Rng;
-use resource_control::TransferLeaderLimiter;
 use resource_metering::{
     Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord,
 };
@@ -1267,7 +1266,6 @@ pub struct PdRunner {
     background_worker_remote: Remote<yatp::task::future::TaskCell>,
     kv: kvengine::Engine,
     raft_cpu_collector: CpuUtilCollector,
-    transfer_leader_limiter: TransferLeaderLimiter,
     skip_storage_size_metrics_threshold: u64,
     gc_safe_point_metrics_keyspace_count_threshold: usize,
     #[allow(dead_code)]
@@ -1539,7 +1537,6 @@ impl PdRunner {
         background_worker_remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
         raft_cpu_collector: CpuUtilCollector,
-        transfer_leader_limiter: TransferLeaderLimiter,
         skip_storage_size_metrics_threshold: u64,
         enable_safe_point_v2: bool,
         health_controller: HealthController,
@@ -1618,7 +1615,6 @@ impl PdRunner {
             background_worker_remote,
             kv,
             raft_cpu_collector,
-            transfer_leader_limiter,
             skip_storage_size_metrics_threshold,
             gc_safe_point_metrics_keyspace_count_threshold: cfg
                 .gc_safe_point_metrics_keyspace_count_threshold,
@@ -2615,7 +2611,6 @@ impl PdRunner {
     fn schedule_heartbeat_receiver(&mut self) {
         let router = self.router.clone();
         let store_id = self.store_id;
-        let transfer_leader_limiter = self.transfer_leader_limiter.clone();
         let split_validator = self.split_validator.clone();
 
         let fut = self.pd_client
@@ -2666,17 +2661,6 @@ impl PdRunner {
                     send_admin_request(&router, region_id, epoch, peer, req, Callback::None);
                 } else if resp.has_transfer_leader() {
                     let mut transfer_leader = resp.take_transfer_leader();
-                    if !transfer_leader_limiter.allow(){
-                        let rate = transfer_leader_limiter.rate();
-                        info!(
-                            "reject transfer leader";
-                            "region" => tag,
-                            "from_peer" => ?peer,
-                            "to_peer" => ?transfer_leader.get_peer(),
-                            "rate" => rate,
-                        );
-                        return;
-                    }
                     PD_HEARTBEAT_COUNTER_VEC
                         .with_label_values(&["transfer leader"])
                         .inc();

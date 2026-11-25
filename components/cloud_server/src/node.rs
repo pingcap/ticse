@@ -16,7 +16,6 @@ use protobuf::Message;
 use raftstore::{
     RegionInfoAccessor, coprocessor::dispatcher::CoprocessorHost, store::FlowStatsReporter,
 };
-use resource_control::ResourceController;
 use resource_metering::{CollectorRegHandle, ResourceTagFactory};
 use rfstore::{
     RaftRouter,
@@ -172,7 +171,6 @@ impl Node {
         coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
-        resource_controller: ResourceController,
         health_controller: HealthController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
@@ -207,7 +205,6 @@ impl Node {
             coprocessor_host,
             importer,
             concurrency_manager,
-            resource_controller,
             health_controller,
             auto_split_controller,
             collector_reg_handle,
@@ -228,6 +225,7 @@ impl Node {
     pub fn mut_raft_batch_system(&mut self) -> &mut RaftBatchSystem {
         &mut self.system
     }
+
     // check store, return store id for the engine.
     // If the store is not bootstrapped, use INVALID_ID.
     fn check_store(&self, engines: &Engines) -> Result<u64> {
@@ -384,7 +382,6 @@ impl Node {
         coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
-        resource_controller: ResourceController,
         health_controller: HealthController,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
@@ -412,7 +409,6 @@ impl Node {
             importer,
             health_controller,
             concurrency_manager,
-            resource_controller,
             auto_split_controller,
             collector_reg_handle,
         )?;

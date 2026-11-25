@@ -138,9 +138,12 @@ pub struct Config {
     #[online_config(skip)]
     pub max_read_cpu_ratio: Option<f64>,
     pub max_read_bytes_per_core_per_second: ReadableSize,
-    // transfer leader
+    /// Enables Store-wide incoming leader-transfer admission when resource
+    /// control is enabled.
     pub transfer_leader_enabled: bool,
-    pub max_transfer_leader_per_second: u64,
+    /// Target Store's incoming-transfer ceiling in operations per minute.
+    /// Online updates cap the current rate and burst without adding allowances.
+    pub max_incoming_leaders_per_minute: u64,
     #[online_config(submodule)]
     pub cpu_throttle: CpuThrottleSettings,
 }
@@ -163,7 +166,7 @@ impl Default for Config {
             max_read_cpu_ratio: None,
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
             transfer_leader_enabled: false,
-            max_transfer_leader_per_second: 64,
+            max_incoming_leaders_per_minute: 64 * 60,
             cpu_throttle: CpuThrottleSettings::default(),
         }
     }
@@ -226,8 +229,8 @@ impl Config {
         if self.max_read_bytes_per_core_per_second.0 == 0 {
             return Err("max-read-bytes-per-core-per-second cannot be 0".into());
         }
-        if self.max_transfer_leader_per_second == 0 {
-            return Err("max-transfer-leader-per-second cannot be 0".into());
+        if self.max_incoming_leaders_per_minute == 0 {
+            return Err("max-incoming-leaders-per-minute cannot be 0".into());
         }
         // CPU throttle validation
         if self.cpu_throttle.enabled {
@@ -485,6 +488,21 @@ mod tests {
             config.typed().get("max_read_cpu_ratio"),
             Some(&ConfigValue::Skip)
         );
+    }
+
+    #[test]
+    fn test_incoming_leader_limit_config_round_trip() {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "max-incoming-leaders-per-minute": 10
+        }))
+        .unwrap();
+        assert_eq!(config.max_incoming_leaders_per_minute, 10);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["max-incoming-leaders-per-minute"],
+            10
+        );
+        config.max_incoming_leaders_per_minute = 0;
+        assert!(config.validate().is_err());
     }
 
     #[test]

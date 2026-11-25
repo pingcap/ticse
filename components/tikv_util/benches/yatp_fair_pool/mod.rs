@@ -108,6 +108,7 @@ impl BenchPool {
         let read_pool = ReadPool::Yatp {
             pool_name: "bench-yatp-fair-pool".into(),
             pool,
+            execution_stats: builder.execution_stats(),
             keyspace_fair_queue,
             fair_global_cpu_admission_controller: None,
             fairness_use_wall_time: Arc::new(AtomicBool::new(true)),

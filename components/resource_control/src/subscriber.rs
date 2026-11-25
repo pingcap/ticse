@@ -17,8 +17,7 @@ use std::sync::{Arc, Mutex};
 use tikv_util::{info, sys::SysQuota, warn};
 
 use crate::{
-    Config, CpuThrottleConfig, CpuType, ReadLimiter, ResourceEvent, ResourceType, Severity,
-    SeverityThreshold, TotalCpuMonitor, TransferLeaderLimiter,
+    Config, CpuThrottleConfig, CpuType, ReadLimiter, ResourceEvent, ResourceType, TotalCpuMonitor,
     metrics::{CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE, keyspace_label},
     usage::{KeyspaceInstantUsages, Usages},
 };
@@ -409,116 +408,6 @@ impl ResourceSubscriber for TotalCpuSubscriber {
             ResourceEvent::UpdateConfig(config) => {
                 self.data.lock().unwrap().update_config(config);
             }
-            _ => {}
-        }
-    }
-}
-
-pub struct TransferLeaderSubscriberData {
-    pub(crate) config: Config,
-    pub(crate) max_transfer_leader: u64,
-    pub(crate) severity_threshold: SeverityThreshold,
-    #[allow(dead_code)]
-    pub(crate) transfer_leader_severity: Severity,
-    pub(crate) usages: KeyspaceInstantUsages,
-    pub(crate) transfer_leader_limiter: TransferLeaderLimiter,
-}
-
-impl TransferLeaderSubscriberData {
-    pub fn new(transfer_leader_limiter: TransferLeaderLimiter, config: Config) -> Self {
-        let mut subscriber = TransferLeaderSubscriberData {
-            config: config.clone(),
-            max_transfer_leader: Default::default(),
-            severity_threshold: Default::default(),
-            transfer_leader_severity: Default::default(),
-            usages: Default::default(),
-            transfer_leader_limiter,
-        };
-        subscriber.update_config(&config);
-        subscriber
-    }
-
-    pub fn update_config(&mut self, new_config: &Config) {
-        let window_secs = new_config.window_size.as_secs_f64();
-        self.max_transfer_leader =
-            (new_config.max_read_bytes_per_core_per_second.0 as f64 * window_secs) as u64;
-        self.severity_threshold = SeverityThreshold::from_config(new_config);
-        if self.config.get_transfer_leader_enabled() != new_config.get_transfer_leader_enabled() {
-            self.transfer_leader_limiter
-                .update_enabled(new_config.get_transfer_leader_enabled());
-        }
-        if self.config.limiter_stats_interval != new_config.limiter_stats_interval {
-            self.transfer_leader_limiter
-                .update_stats_interval(new_config.limiter_stats_interval.0);
-        }
-        if self.config.max_transfer_leader_per_second != new_config.max_transfer_leader_per_second {
-            self.transfer_leader_limiter
-                .update_limit(new_config.max_transfer_leader_per_second);
-        }
-        self.config = new_config.clone()
-    }
-
-    pub fn on_usages(&mut self, usages: &Usages) {
-        // TODO: Collect metrics affected by transfer leader to dynamically adjust the
-        // transfer leader speed.
-        match usages {
-            Usages::Global { usages } => {
-                info!(
-                    "transfer leader subscriber on_usages Global {:?} {:?}",
-                    usages.resource_type,
-                    usages.total(),
-                );
-            }
-            Usages::Keyspace { usages } => {
-                self.usages = usages.clone();
-                info!(
-                    "transfer leader subscriber on_usages Keyspace {:?} {:?}",
-                    usages.resource_type,
-                    usages.total(),
-                );
-            }
-        };
-        self.transfer_leader_limiter
-            .update_limit(self.max_transfer_leader);
-    }
-}
-
-#[derive(Clone)]
-pub struct TransferLeaderSubscriber {
-    pub(crate) data: Arc<Mutex<TransferLeaderSubscriberData>>,
-}
-
-impl TransferLeaderSubscriber {
-    pub fn new(transfer_leader_limiter: TransferLeaderLimiter, config: Config) -> Self {
-        let mut subscriber = TransferLeaderSubscriber {
-            data: Arc::new(Mutex::new(TransferLeaderSubscriberData::new(
-                transfer_leader_limiter,
-                config.clone(),
-            ))),
-        };
-        subscriber.update_config(&config);
-        subscriber
-    }
-
-    pub fn update_config(&mut self, config: &Config) {
-        let mut data = self.data.lock().unwrap();
-        data.update_config(config);
-    }
-
-    pub fn on_usages(&mut self, usages: &Usages) {
-        let mut data = self.data.lock().unwrap();
-        data.on_usages(usages);
-    }
-}
-
-#[async_trait::async_trait]
-impl ResourceSubscriber for TransferLeaderSubscriber {
-    fn on_event(&mut self, event: &ResourceEvent) {
-        match event {
-            ResourceEvent::DispatchUsages(usages) => {
-                self.on_usages(usages);
-            }
-            ResourceEvent::UpdateConfig(config) => self.update_config(config),
             _ => {}
         }
     }

@@ -19,7 +19,7 @@ use tikv_util::{info, mpsc};
 use crate::{
     Config, EventHub, EventPublisher, MAX_BATCH_SIZE, ReadLimiter, ResourceCollector,
     ResourceEvent, ResourceHub, ResourcePublisher, ResourceSubscriber, ResourceType, ResourceUsage,
-    TotalCpuMonitor, TransferLeaderLimiter,
+    TotalCpuMonitor,
 };
 
 #[derive(Clone)]
@@ -27,7 +27,6 @@ pub struct ResourceController {
     pub(crate) publisher: Arc<dyn ResourcePublisher>,
     pub(crate) event_hub: EventHub,
     pub(crate) read_limiter: Option<ReadLimiter>,
-    pub(crate) transfer_leader_limiter: Option<TransferLeaderLimiter>,
     pub(crate) total_cpu_monitor: Arc<TotalCpuMonitor>,
     pub(crate) dir: String,
     pub(crate) for_test: bool,
@@ -47,7 +46,6 @@ impl ResourceController {
             publisher,
             event_hub,
             read_limiter: None,
-            transfer_leader_limiter: None,
             total_cpu_monitor: Arc::new(TotalCpuMonitor::default()),
             dir: String::new(),
             for_test: false,
@@ -72,14 +70,6 @@ impl ResourceController {
 
     pub fn get_read_limiter(&mut self) -> Option<ReadLimiter> {
         self.read_limiter.clone()
-    }
-
-    pub fn set_transfer_leader_limiter(&mut self, transfer_leader_limiter: TransferLeaderLimiter) {
-        self.transfer_leader_limiter = Some(transfer_leader_limiter)
-    }
-
-    pub fn get_transfer_leader_limiter(&mut self) -> Option<TransferLeaderLimiter> {
-        self.transfer_leader_limiter.clone()
     }
 
     pub fn total_cpu_monitor(&self) -> Arc<TotalCpuMonitor> {

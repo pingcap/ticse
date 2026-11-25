@@ -19,12 +19,13 @@ use yatp::{queue::Extras, task::future};
 
 pub type ThreadPool = yatp::ThreadPool<future::TaskCell>;
 
-use super::metrics;
+use super::{PoolExecutionStats, metrics};
 
 #[derive(Clone)]
 struct Env {
     metrics_running_task_count: IntGauge,
     metrics_handled_task_count: IntCounter,
+    execution_stats: PoolExecutionStats,
 }
 
 #[derive(Clone)]
@@ -42,12 +43,20 @@ impl crate::AssertSend for FuturePool {}
 impl crate::AssertSync for FuturePool {}
 
 impl FuturePool {
-    pub fn from_pool(pool: ThreadPool, name: &str, pool_size: usize, max_tasks: usize) -> Self {
+    /// Wraps a pool with its builder's execution statistics and task limit.
+    pub fn from_pool(
+        pool: ThreadPool,
+        name: &str,
+        pool_size: usize,
+        max_tasks: usize,
+        execution_stats: PoolExecutionStats,
+    ) -> Self {
         let env = Env {
             metrics_running_task_count: metrics::FUTUREPOOL_RUNNING_TASK_VEC
                 .with_label_values(&[name]),
             metrics_handled_task_count: metrics::FUTUREPOOL_HANDLED_TASK_VEC
                 .with_label_values(&[name]),
+            execution_stats,
         };
         FuturePool {
             inner: Arc::new(PoolInner {
@@ -75,6 +84,20 @@ impl FuturePool {
         // As long as different future pool has different name prefix, we can safely use
         // the value in metrics.
         self.inner.get_running_task_count()
+    }
+
+    /// Returns whether the pool would reject another normal task.
+    pub fn is_full(&self) -> bool {
+        self.inner.is_full()
+    }
+
+    /// Returns cumulative task execution seconds and the configured worker
+    /// count. Execution excludes time queued or suspended between polls.
+    pub fn execution_stats(&self) -> (f64, usize) {
+        (
+            self.inner.env.execution_stats.seconds(),
+            self.get_pool_size(),
+        )
     }
 
     /// Spawns a future in the pool.
@@ -157,6 +180,10 @@ impl PoolInner {
         // As long as different future pool has different name prefix, we can safely use
         // the value in metrics.
         self.env.metrics_running_task_count.get() as usize
+    }
+
+    fn is_full(&self) -> bool {
+        self.max_tasks != usize::MAX && self.get_running_task_count() >= self.max_tasks
     }
 
     fn gate_spawn(&self) -> Result<(), Full> {
@@ -502,6 +529,69 @@ mod tests {
         let handle = pool.spawn_handle(async { 42 });
 
         assert_eq!(block_on(handle.unwrap()).unwrap(), 42);
+    }
+
+    #[test]
+    fn test_execution_stats_include_blocking_and_exclude_suspension() {
+        let mut builder = Builder::new(DefaultTicker);
+        for queue in ["single", "multi", "fair"] {
+            let name = format!("execution-stats-{queue}");
+            builder.name_prefix(&name).thread_count(1, 1, 1);
+            let pool = match queue {
+                "single" => builder.build_future_pool(),
+                "multi" => FuturePool::from_pool(
+                    builder.build_multi_level_pool(),
+                    &name,
+                    1,
+                    100,
+                    builder.execution_stats(),
+                ),
+                _ => FuturePool::from_pool(
+                    builder.build_keyspace_fair_pool(None).0,
+                    &name,
+                    1,
+                    100,
+                    builder.execution_stats(),
+                ),
+            };
+            assert_eq!(pool.execution_stats().0, 0.0);
+            let (wake, wait) = oneshot::channel::<()>();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (blocked_tx, blocked_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            pool.spawn(async move {
+                started_tx.send(()).unwrap();
+                wait.await.unwrap();
+                blocked_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            })
+            .unwrap();
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            block_on(pool.spawn_handle(async {}).unwrap()).unwrap();
+            let suspended = std::time::Instant::now();
+            thread::sleep(Duration::from_millis(200));
+            let suspended_seconds = suspended.elapsed().as_secs_f64();
+            assert!(pool.execution_stats().0 < suspended_seconds);
+            wake.send(()).unwrap();
+            blocked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let before = pool.execution_stats().0;
+            thread::sleep(Duration::from_millis(50));
+            let sampled_at = std::time::Instant::now();
+            let during = pool.execution_stats().0;
+            release_tx.send(()).unwrap();
+            pool.shutdown();
+            let (execution, workers) = pool.execution_stats();
+            assert_eq!(workers, 1);
+            assert!(
+                during - before >= 0.05,
+                "{}: occupied worker was invisible",
+                queue
+            );
+            assert!(execution >= during);
+            assert!(execution - during <= sampled_at.elapsed().as_secs_f64() + 0.001);
+            thread::sleep(Duration::from_millis(20));
+            assert_eq!(pool.execution_stats().0, execution);
+        }
     }
 
     #[test]

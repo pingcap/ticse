@@ -30,7 +30,7 @@ mod subscriber;
 mod usage;
 mod util;
 
-pub use collector::{ResourceCollector, ThreadCollector};
+pub use collector::{ProcessCpuCollector, ResourceCollector, ThreadCollector};
 pub use config::{Config, ConfigManager};
 pub use controller::ResourceController;
 pub use cpu_config::CpuThrottleConfig;
@@ -38,7 +38,7 @@ pub use cpu_throttle::{CpuThrottleManager, CpuTokenBucket, CpuTokenHandle, Throt
 pub use cpu_token_check_future::{CpuTokenCheckFuture, CpuTokenError};
 pub use event::{Metric, ResourceEvent, Scope, Severity, SeverityThreshold};
 use hub::{EventHub, ResourceHub};
-pub use limiter::{ReadLimiter, TransferLeaderLimiter};
+pub use limiter::{ReadLimiter, TargetTransferLeaderLimiter};
 pub use metrics::{
     CPU_THROTTLE_ALLOCATIONS, CPU_THROTTLE_BURST_COUNT, CPU_THROTTLE_BURST_TOKENS_USED,
     CPU_THROTTLE_FAIR_ALLOCATIONS, CPU_THROTTLE_GLOBAL_BUCKET_AVAILABLE,
@@ -60,16 +60,15 @@ pub use metrics::{
     RESOURCE_CONTROL_GLOBAL_USAGE_SAMPLES, RESOURCE_CONTROL_KEYSPACE_USAGE_SAMPLES,
     RESOURCE_CONTROL_TICKS_TOTAL, SERVICE_LIMIT_FETCH_DURATION, SERVICE_LIMIT_FETCH_TOTAL,
     SERVICE_LIMIT_KEYSPACE_QUOTA_US, SERVICE_LIMIT_KEYSPACE_VALUE,
-    SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP,
+    SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP, TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE,
+    TARGET_TRANSFER_LEADER_ADMISSION_REJECTED_TOTAL, TARGET_TRANSFER_LEADER_RATE_PER_MINUTE,
 };
 pub use monitor::TotalCpuMonitor;
 use publisher::EventPublisher;
 pub use publisher::ResourcePublisher;
 pub use resource::{CpuType, Resource, ResourceType, ResourceValue, Usage};
 pub use service_limit_fetcher::ServiceLimitFetcher;
-pub use subscriber::{
-    ReadSubscriber, ResourceSubscriber, TotalCpuSubscriber, TransferLeaderSubscriber,
-};
+pub use subscriber::{ReadSubscriber, ResourceSubscriber, TotalCpuSubscriber};
 use usage::{GlobalInstantUsages, ResourceUsage, Usages};
 pub use util::{AtomicDuration, AtomicTime, TimeUnit};
 

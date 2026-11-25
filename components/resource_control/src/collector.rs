@@ -78,6 +78,7 @@ impl DiskCollector {
     }
 }
 
+#[derive(Default)]
 pub struct ProcessCpuCollector;
 
 impl ProcessCpuCollector {
@@ -85,7 +86,8 @@ impl ProcessCpuCollector {
         Self
     }
 
-    pub(crate) fn collect_cpu_time(&self) -> Option<f64> {
+    /// Returns cumulative process CPU seconds, or `None` if collection fails.
+    pub fn collect_cpu_time(&self) -> Option<f64> {
         ProcessStat::cur_proc_stat()
             .ok()
             .map(|stat| stat.total_cpu_time().as_secs_f64())

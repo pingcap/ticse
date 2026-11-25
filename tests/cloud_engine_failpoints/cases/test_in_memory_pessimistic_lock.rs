@@ -1,10 +1,21 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::mpsc::channel, thread, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::channel,
+    },
+    thread,
+    time::Duration,
+};
 
 use kvproto::kvrpcpb::{self, Op};
 use raftstore::store::LocksStatus;
-use test_cloud_server::{cluster::ServerCluster, util::scan_locks_from_storage};
+use rfstore::store::LeaderTransferAdmission;
+use test_cloud_server::{
+    ServerClusterBuilder, cluster::ServerCluster, util::scan_locks_from_storage,
+};
 use test_pd_client::PdClientExt;
 use tikv_util::{config::ReadableDuration, defer, info};
 use txn_types::{Key, PessimisticLock};
@@ -23,6 +34,88 @@ fn must_unlocked(client: &mut test_cloud_server::client::ClusterClient, key: &[u
             info.get_lock()
         );
     }
+}
+
+/// Retry ordinary admission, then finish the admitted lock-persistence fence
+/// even if Store pressure returns after the pre-transfer ACK.
+#[test]
+fn test_transfer_leader_admission_retry_finishes_fence_under_pressure() {
+    test_util::init_log_for_test();
+    struct ToggleAdmission {
+        blocked: AtomicBool,
+        checks: AtomicUsize,
+    }
+    impl LeaderTransferAdmission for ToggleAdmission {
+        fn reject_reason(&self) -> Option<&'static str> {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            self.blocked
+                .load(Ordering::Relaxed)
+                .then_some("test backpressure")
+        }
+    }
+
+    let admission = Arc::new(ToggleAdmission {
+        blocked: AtomicBool::new(true),
+        checks: AtomicUsize::new(0),
+    });
+    let hook = admission.clone();
+    let nodes = alloc_node_id_vec(3);
+    let cluster = ServerClusterBuilder::new(nodes, |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    })
+    .before_run_server(move |_, server| {
+        server.test_export.leader_transfer_admission =
+            Some(hook.clone() as Arc<dyn LeaderTransferAdmission>);
+    })
+    .build();
+    cluster.wait_region_replicated(&[], 3);
+
+    let mut client = cluster.new_client();
+    let key = i_to_key(0);
+    let region = client.get_region_by_key(&key);
+    let source = cluster.leader_of_region(region.id).unwrap();
+    let target = region
+        .peers
+        .iter()
+        .find(|peer| peer.id != source.id)
+        .cloned()
+        .unwrap();
+
+    let start_ts = client.get_ts();
+    let (_, errors) = client
+        .kv_pessimistic_lock(
+            key.clone().into(),
+            vec![key.clone().into()],
+            start_ts,
+            3000,
+            start_ts,
+            None,
+        )
+        .unwrap();
+    assert!(errors.is_empty());
+
+    // Reject the ordinary pre-transfer before any lock-persistence fence starts.
+    cluster
+        .get_pd_client()
+        .transfer_leader(region.id, target.clone(), vec![]);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(cluster.leader_of_region(region.id), Some(source));
+    assert!(admission.checks.load(Ordering::Relaxed) > 0);
+
+    // Restore pressure after the ordinary ACK; the lock fence must still finish.
+    let pressure = admission.clone();
+    fail::cfg_callback("invalidate_locks_before_transfer_leader", move || {
+        pressure.blocked.store(true, Ordering::Relaxed);
+    })
+    .unwrap();
+    defer!(fail::remove("invalidate_locks_before_transfer_leader"));
+    admission.blocked.store(false, Ordering::Relaxed);
+    assert!(cluster.wait_leader(region.id, target, Duration::from_secs(10)));
+    assert!(admission.blocked.load(Ordering::Relaxed));
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
+    assert!(!has_remain);
+    assert!(storage_locks.iter().any(|(_, lock)| lock.ts == start_ts));
 }
 
 #[test]

@@ -62,8 +62,9 @@ use protobuf::Message;
 use raftstore::store::TxnExt;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::SplitConfigManager};
 use resource_control::{
-    CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
-    TotalCpuSubscriber, TransferLeaderLimiter, TransferLeaderSubscriber,
+    CpuThrottleManager, CpuType, ProcessCpuCollector, ReadLimiter, ReadSubscriber,
+    ResourceController, ResourceEvent, ResourceSubscriber, ResourceType,
+    TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE, TargetTransferLeaderLimiter, TotalCpuSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -71,9 +72,9 @@ use rfstore::store::Transport;
 use rfstore::{
     CdcRaftRouter, RaftRouter,
     store::{
-        AutoSplitController, BlackList, CheckLeaderRunner, ColdRegionPolicy, Engines, LocalReader,
-        MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator, RaftBatchSystem,
-        ResolveTxnFileLocksTask, StoreMeta, StoreMsg, TxnFileLockResolveLimiter,
+        AutoSplitController, BlackList, CheckLeaderRunner, ColdRegionPolicy, Engines,
+        LeaderTransferAdmission, LocalReader, MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator,
+        RaftBatchSystem, ResolveTxnFileLocksTask, StoreMeta, StoreMsg, TxnFileLockResolveLimiter,
         TxnFileLockResolveScheduler, load_raft_engine_meta,
         memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
     },
@@ -92,7 +93,10 @@ use tikv::{
     storage::{
         SCHED_WRITE_FLOW_GAUGE,
         config_manager::StorageConfigManager,
-        txn::flow_controller::{CLOUD_MIN_THROTTLE_SPEED, FlowController},
+        txn::{
+            flow_controller::{CLOUD_MIN_THROTTLE_SPEED, FlowController},
+            scheduler::{PendingWriteBytes, SchedulerPool},
+        },
     },
     tikv_build_version,
 };
@@ -105,7 +109,7 @@ use tikv_util::{
     memory::MemoryQuota,
     mpsc,
     sys::{
-        SysQuota, register_memory_usage_high_water,
+        SysQuota, memory_usage_reaches_high_water, register_memory_usage_high_water,
         thread::{GRPC_SERVER_THREAD, ThreadBuildWrapper},
     },
     thread_group::GroupProperties,
@@ -150,6 +154,174 @@ const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
+
+// These are existing Store-wide guards. They can veto a new transfer between
+// execution samples without inventing a workload-specific backlog threshold.
+#[derive(Clone)]
+struct StoreReadWritePressure {
+    read_pool: tikv::read_pool::ReadPoolHandle,
+    flow_controller: Arc<FlowController>,
+    pending_write_bytes: PendingWriteBytes,
+}
+
+impl StoreReadWritePressure {
+    fn signals(&self) -> [bool; 4] {
+        [
+            self.pending_write_bytes.is_full(),
+            self.read_pool.has_store_pressure(),
+            self.flow_controller.enabled() && !self.flow_controller.is_unlimited(0),
+            memory_usage_reaches_high_water(&mut 0),
+        ]
+    }
+
+    fn reason(&self) -> Option<&'static str> {
+        leader_transfer_pressure_reason(
+            ["scheduler", "read_pool", "flow", "memory"]
+                .iter()
+                .copied()
+                .zip(self.signals()),
+        )
+    }
+}
+
+// The limiter owns both pacing and probes; these live guards only provide an
+// immediate pressure observation before the ordinary pre-transfer ACK.
+struct StorageLeaderTransferAdmission {
+    limiter: TargetTransferLeaderLimiter,
+    pressure: StoreReadWritePressure,
+}
+
+impl LeaderTransferAdmission for StorageLeaderTransferAdmission {
+    fn reject_reason(&self) -> Option<&'static str> {
+        let allowed = match self.pressure.reason() {
+            Some(reason) => self.limiter.allow_when_pressured(reason),
+            None => self.limiter.allow(),
+        };
+        (!allowed).then_some("leader transfer paced by target admission")
+    }
+}
+
+fn leader_transfer_pressure_reason(
+    signals: impl IntoIterator<Item = (&'static str, bool)>,
+) -> Option<&'static str> {
+    signals
+        .into_iter()
+        .filter(|(_, pressured)| *pressured)
+        .fold(None, |reason, (name, _)| {
+            Some(if reason.is_some() { "multiple" } else { name })
+        })
+}
+
+// Normalize execution by worker capacity, not by workload-dependent queue
+// latency. Discard intervals spanning a resize because their capacity is not
+// constant.
+fn pool_utilization(
+    current: (f64, usize),
+    previous: &mut (Instant, f64, usize),
+    now: Instant,
+) -> Option<f64> {
+    let elapsed = now.saturating_duration_since(previous.0).as_secs_f64();
+    let execution = current.0 - previous.1;
+    let same_size = current.1 == previous.2;
+    *previous = (now, current.0, current.1);
+    (same_size && current.1 != 0 && elapsed > 0.0 && execution.is_finite() && execution >= 0.0)
+        .then_some(execution / (elapsed * current.1 as f64))
+}
+
+// Return the tightest resource headroom alongside the limiting signal. Valid
+// pressure takes priority over missing observations from other resources.
+fn publish_leader_transfer_pressure(
+    utilization: [Option<f64>; 3],
+    store_pressure: [bool; 4],
+    threshold: f64,
+) -> (Option<&'static str>, f64) {
+    let utilization = utilization.map(|ratio| ratio.filter(|v| v.is_finite() && *v >= 0.0));
+    let [scheduler, read_pool, cpu] = utilization;
+    let [write_full, read_limited, flow_limited, memory_limited] = store_pressure;
+    let signals = [
+        write_full || scheduler.is_some_and(|v| v >= threshold),
+        read_limited || read_pool.is_some_and(|v| v >= threshold),
+        flow_limited,
+        cpu.is_some_and(|v| v >= threshold),
+        memory_limited,
+    ];
+    let signals = ["scheduler", "read_pool", "flow", "cpu", "memory"]
+        .iter()
+        .copied()
+        .zip(signals);
+    for (name, pressured) in signals.clone() {
+        TARGET_TRANSFER_LEADER_ADMISSION_PRESSURE
+            .with_label_values(&[name])
+            .set(i64::from(pressured));
+    }
+    let reason = leader_transfer_pressure_reason(signals);
+    let samples_known = utilization.iter().all(Option::is_some);
+    let busiest = utilization.iter().flatten().copied().fold(0.0, f64::max);
+    (
+        reason.or_else(|| (!samples_known).then_some("unknown")),
+        (1.0 - busiest / threshold).clamp(0.0, 1.0),
+    )
+}
+
+struct LeaderTransferSampler {
+    scheduler: SchedulerPool,
+    scheduler_execution_stats: (Instant, f64, usize),
+    pressure: StoreReadWritePressure,
+    read_pool_execution_stats: (Instant, f64, usize),
+    process_execution_stats: (Instant, f64, usize),
+    cpu_pressure_threshold: f64,
+    transfer_limiter: TargetTransferLeaderLimiter,
+}
+
+impl ResourceSubscriber for LeaderTransferSampler {
+    fn on_event(&mut self, event: &ResourceEvent) {
+        match event {
+            ResourceEvent::Tick => {
+                let now = Instant::now();
+                let interval = self.transfer_limiter.sampling_interval();
+                // Queued ticks must not split one worker sampling window or
+                // refresh the controller before another full sample exists.
+                if now.saturating_duration_since(self.read_pool_execution_stats.0) < interval {
+                    return;
+                }
+                // Read the process counter here, so queued resource events cannot
+                // refresh an old observation or compress its sampling interval.
+                let cpu_elapsed = now.saturating_duration_since(self.process_execution_stats.0);
+                let cpu_usage = ProcessCpuCollector::new()
+                    .collect_cpu_time()
+                    .and_then(|cpu| {
+                        pool_utilization((cpu, 1), &mut self.process_execution_stats, now)
+                            .filter(|_| cpu_elapsed <= interval.saturating_mul(2))
+                            .map(|usage| usage / SysQuota::cpu_cores_quota().max(1.0))
+                    });
+                let read_usage = pool_utilization(
+                    self.pressure.read_pool.execution_stats(),
+                    &mut self.read_pool_execution_stats,
+                    now,
+                );
+                let scheduler_usage = match self.scheduler {
+                    SchedulerPool::Separated(_) => pool_utilization(
+                        self.scheduler.execution_stats(),
+                        &mut self.scheduler_execution_stats,
+                        now,
+                    ),
+                    SchedulerPool::Merged(_) => Some(0.0),
+                };
+                let (reason, headroom) = publish_leader_transfer_pressure(
+                    [scheduler_usage, read_usage, cpu_usage],
+                    self.pressure.signals(),
+                    self.cpu_pressure_threshold,
+                );
+                self.transfer_limiter.observe_pressure(reason, headroom);
+            }
+            ResourceEvent::UpdateConfig(config) => {
+                self.cpu_pressure_threshold = config.severity_threshold_exhausted;
+                self.transfer_limiter.update_config(config);
+            }
+            _ => {}
+        }
+    }
+}
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
 
 fn config_for_logging(config: &TikvConfig) -> TikvConfig {
@@ -164,6 +336,8 @@ fn config_for_logging(config: &TikvConfig) -> TikvConfig {
 pub struct TestExport {
     // These hooks may be set before `run`.
     pub on_cdc_creation: Option<Box<dyn FnOnce(CdcCreationContext<'_>)>>,
+    /// Override the Store-level leader-transfer admission source.
+    pub leader_transfer_admission: Option<Arc<dyn LeaderTransferAdmission>>,
     // Override the transport used for server cluster.
     pub override_transport: Option<Box<dyn FnOnce(CloudServerTransport) -> Box<dyn Transport>>>,
 }
@@ -767,6 +941,10 @@ impl TikvServer {
     ) -> Arc<VersionTrack<ServerConfig>> {
         info!("init servers");
 
+        let transfer_limiter = TargetTransferLeaderLimiter::new(
+            self.config.resource_control.clone(),
+            self.config.raft_store.raft_election_timeout(),
+        );
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
@@ -981,6 +1159,33 @@ impl TikvServer {
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
 
+        let scheduler = storage.get_scheduler().get_sched_pool().clone();
+        let read_pool = unified_read_pool.handle();
+        let pressure = StoreReadWritePressure {
+            read_pool,
+            flow_controller: self.flow_controller.clone(),
+            pending_write_bytes: storage.get_scheduler().pending_write_bytes(),
+        };
+        let now = Instant::now();
+        let (scheduler_seconds, scheduler_workers) = scheduler.execution_stats();
+        let (read_seconds, read_workers) = pressure.read_pool.execution_stats();
+        self.resource_controller.register_subscriber(
+            ResourceType::TransferLeader,
+            Box::new(LeaderTransferSampler {
+                scheduler_execution_stats: (now, scheduler_seconds, scheduler_workers),
+                scheduler,
+                read_pool_execution_stats: (now, read_seconds, read_workers),
+                pressure: pressure.clone(),
+                process_execution_stats: (now, 0.0, 0),
+                cpu_pressure_threshold: self.config.resource_control.severity_threshold_exhausted,
+                transfer_limiter: transfer_limiter.clone(),
+            }),
+        );
+        let leader_transfer_admission = Arc::new(StorageLeaderTransferAdmission {
+            limiter: transfer_limiter,
+            pressure,
+        });
+
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
             .register(self.coprocessor_host.as_mut().unwrap());
 
@@ -1017,6 +1222,14 @@ impl TikvServer {
             self.background_worker.clone(),
             tikv_build_version(),
         );
+        #[cfg(feature = "testexport")]
+        let leader_transfer_admission = self
+            .test_export
+            .leader_transfer_admission
+            .take()
+            .unwrap_or(leader_transfer_admission);
+        node.mut_raft_batch_system()
+            .set_leader_transfer_admission(leader_transfer_admission);
         info!("bootstrap store");
         node.try_bootstrap_store(self.raw_engines.clone())
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));
@@ -1145,7 +1358,6 @@ impl TikvServer {
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
             self.concurrency_manager.clone(),
-            self.resource_controller.clone(),
             health_controller,
             auto_split_controller,
             collector_reg_handle,
@@ -1956,16 +2168,6 @@ impl TikvServer {
             Box::new(total_cpu_subscriber),
         );
 
-        // Transfer Leader
-        let transfer_leader_limiter = TransferLeaderLimiter::new(config.resource_control.clone());
-        resource_controller.set_transfer_leader_limiter(transfer_leader_limiter.clone());
-        let transfer_leader_subscriber =
-            TransferLeaderSubscriber::new(transfer_leader_limiter, config.resource_control.clone());
-        resource_controller.register_subscriber(
-            ResourceType::TransferLeader,
-            Box::new(transfer_leader_subscriber.clone()),
-        );
-
         resource_controller
     }
 }
@@ -2255,6 +2457,67 @@ impl Stop for Arc<resource_control::ServiceLimitFetcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_leader_transfer_capacity_and_pressure() {
+        let mut now = Instant::now();
+        let mut previous = (now, 1000.0, 4);
+        for (index, (seconds, execution, expected)) in [(1, 0.8, 0.2), (2, 3.2, 0.4), (1, 2.4, 0.6)]
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            now += Duration::from_secs(seconds);
+            let current = (previous.1 + execution, 4);
+            let usage = pool_utilization(current, &mut previous, now).unwrap();
+            assert!((usage - expected).abs() < 1e-9);
+            let mut samples = [Some(0.0); 3];
+            samples[index] = Some(usage);
+            let (reason, headroom) = publish_leader_transfer_pressure(samples, [false; 4], 0.9);
+            assert_eq!(reason, None);
+            assert!((headroom - (1.0 - expected / 0.9)).abs() < 1e-9);
+        }
+        // Resizing discards one interval, then uses the new worker capacity.
+        now += Duration::from_secs(1);
+        let resized = pool_utilization((previous.1 + 4.0, 2), &mut previous, now);
+        assert_eq!(resized, None);
+        now += Duration::from_secs(1);
+        let current = (previous.1 + 1.9, 2);
+        assert!((pool_utilization(current, &mut previous, now).unwrap() - 0.95).abs() < 1e-9);
+        assert_eq!(pool_utilization(current, &mut previous, now), None);
+        for current in [(0.0, 2), (1.0, 0), (f64::NAN, 2)] {
+            let mut sample = previous;
+            assert_eq!(
+                pool_utilization(current, &mut sample, now + Duration::from_secs(1)),
+                None
+            );
+        }
+        let pressure = |samples, guards| publish_leader_transfer_pressure(samples, guards, 0.9).0;
+        for (samples, expected) in [
+            ([Some(0.0); 3], None),
+            ([resized, Some(0.0), Some(0.0)], Some("unknown")),
+            ([Some(0.95), None, None], Some("scheduler")),
+            ([None, Some(0.95), None], Some("read_pool")),
+            ([None, None, Some(0.95)], Some("cpu")),
+            ([Some(0.95); 3], Some("multiple")),
+            ([Some(f64::NAN); 3], Some("unknown")),
+            ([Some(-1.0); 3], Some("unknown")),
+        ] {
+            assert_eq!(pressure(samples, [false; 4]), expected);
+        }
+        // Existing hard guards remain actionable even when execution data is
+        // missing, and report their own bounded pressure reason.
+        for (index, expected) in ["scheduler", "read_pool", "flow", "memory"]
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            let mut guards = [false; 4];
+            guards[index] = true;
+            assert_eq!(pressure([None; 3], guards), Some(expected));
+        }
+        assert_eq!(pressure([None; 3], [true; 4]), Some("multiple"));
+    }
 
     #[test]
     fn test_startup_config_json_redacts_dfs_credentials() {

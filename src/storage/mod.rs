@@ -4219,6 +4219,7 @@ mod tests {
         let read_pool = ReadPoolHandle::Yatp {
             pool_name: "batch-get-fair-cpu-test".into(),
             remote: pool.remote().clone(),
+            execution_stats: builder.execution_stats(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
             fair_global_cpu_admission_controller: None,
@@ -4316,6 +4317,7 @@ mod tests {
         let read_pool = ReadPoolHandle::Yatp {
             pool_name: "scan-fair-cpu-test".into(),
             remote: pool.remote().clone(),
+            execution_stats: builder.execution_stats(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
             fair_global_cpu_admission_controller: None,
@@ -4422,6 +4424,7 @@ mod tests {
         storage.read_pool = ReadPoolHandle::Yatp {
             pool_name: "scan-lock-fair-cpu-test".into(),
             remote: pool.remote().clone(),
+            execution_stats: builder.execution_stats(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
             fair_global_cpu_admission_controller: None,

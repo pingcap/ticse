@@ -69,6 +69,7 @@ impl SimulatorReadPool {
         let read_pool = ReadPool::Yatp {
             pool_name: "yatp-sim".into(),
             pool,
+            execution_stats: builder.execution_stats(),
             keyspace_fair_queue,
             fairness_use_wall_time: Arc::new(AtomicBool::new(
                 config.keyspace_fairness.use_wall_time,

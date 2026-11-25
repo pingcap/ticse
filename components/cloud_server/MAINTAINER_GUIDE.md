@@ -550,6 +550,34 @@ Where it matters.
 - `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
   read-pool keyspace fairness switch.
 
+### Leader-transfer admission
+
+One target-Store pacer owns the rate, bounded credit and pressure state shared by
+all Regions. Ordinary pre-transfer ACKs consume credit; admitted persistence
+fences finish without another charge. Sources provide no load forecast.
+
+The sampling interval is at least one second. The initial rate is one transfer
+per interval, capped by `max-incoming-leaders-per-minute`. Only a complete fresh
+sample following an actual grant can increase the rate: `min(Rmax * h,
+r * (1 + h))`, where `h` is the tightest execution-resource headroom. Decreases
+apply immediately. Credit is limited to roughly one sampling interval; rate
+increases and idle resets never mint credit.
+
+Each Tick reads process CPU counters directly. Pool pressure includes elapsed
+time in ongoing polls, divided by active workers; suspended I/O and scaling
+pausers are excluded. Per-worker accounting is shared by YATP and Tokio, with
+no lock held across execution. Merged pools count once; resizing invalidates
+the interval. The sampler and ordinary ACK path also check existing Store-wide read admission, write-byte capacity,
+write flow control and process-memory high water. These guards retain their
+existing thresholds; per-keyspace limits are not Store-wide pressure.
+
+Confirmed pressure closes ordinary admission and retains one-per-minute probes.
+Two complete healthy samples restart the small rate. Missing observations use
+small positive pacing without acceleration; after confirmed pressure they do
+not unlock recovery. No business-arrival signal is required for progress.
+This controls additional migration; it neither cancels approved transfers nor
+measures all storage I/O, Apply backlog or asynchronous waiting.
+
 ### Concurrency manager and lock tracking
 ConcurrencyManager is initialized using PD TSO.
 It is used by RaftKv, replica read lock checking, and backup flows.
