@@ -133,7 +133,7 @@ fn test_store_batch_dag_paging_returns_complete_top_and_child_results() {
         conf.server.cop_max_resp_size = ReadableSize(1);
     });
     dag_test.insert_rows(100);
-    let top_range = dag_test.get_key_range(0, 50);
+    let top_range = dag_test.get_key_range(0, 49);
     let mut req = DagSelect::from(&product)
         .start_ts(dag_test.get_ts())
         .key_ranges(vec![top_range.clone()])
@@ -149,7 +149,8 @@ fn test_store_batch_dag_paging_returns_complete_top_and_child_results() {
     let unary = client.coprocessor(&req).unwrap();
     assert!(
         unary.has_range(),
-        "expected response-size paging: {unary:?}"
+        "expected response-size paging: {:?}",
+        unary
     );
 
     // The top request and its child must both finish, even with a paging budget.
@@ -159,7 +160,7 @@ fn test_store_batch_dag_paging_returns_complete_top_and_child_results() {
     child.set_region_id(ctx.get_region_id());
     child.set_peer(ctx.get_peer().clone());
     child.set_region_epoch(ctx.get_region_epoch().clone());
-    child.mut_ranges().push(dag_test.get_key_range(50, 100));
+    child.mut_ranges().push(dag_test.get_key_range(50, 99));
     req.mut_tasks().push(child);
     let response = client.coprocessor(&req).unwrap();
     assert!(!response.has_range());
