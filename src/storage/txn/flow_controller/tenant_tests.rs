@@ -1582,3 +1582,68 @@ async fn test_oversized_txn_file_charge_uses_full_prepared_size() {
     drop(permit);
     assert!(controller.state.lock().policy.drained());
 }
+
+#[tokio::test]
+async fn test_keyspace_capacity_counts_only_rejected_requests() {
+    let controller = new_controller("enforce", 0);
+    let now = Instant::now();
+    // Use a private counter so concurrent tests cannot affect the deltas.
+    let rejected = IntCounter::new("capacity_rejections", "test counter").unwrap();
+    {
+        let mut state = controller.state.lock();
+        state.metadata_capacity_rejected = rejected.clone();
+        for keyspace in 0..MAX_KEYSPACES as u32 {
+            state.policy.record_offered(keyspace, 1, now);
+        }
+    }
+    let missing = MAX_KEYSPACES as u32;
+    for (attempt, &bytes) in [32, 2 << 20, 32].iter().enumerate() {
+        assert!(matches!(
+            controller
+                .acquire(missing, bytes, Instant::now(), deadline())
+                .await,
+            Err(TenantWaitError::Full)
+        ));
+        assert_eq!(rejected.get(), attempt as u64 + 1);
+    }
+
+    let mut known = controller
+        .acquire(0, 32, Instant::now(), deadline())
+        .await
+        .unwrap();
+    known.finish(WriteOutcome::Succeeded);
+    controller.set_mode("observe").unwrap();
+    let mut observed = controller
+        .acquire(missing, 32, Instant::now(), deadline())
+        .await
+        .unwrap();
+    observed.finish(WriteOutcome::Succeeded);
+    assert_eq!(rejected.get(), 3);
+}
+
+#[test]
+fn test_keyspace_capacity_warning_is_shared_across_keyspaces_for_one_minute() {
+    let controller = new_controller("enforce", 0);
+    let now = Instant::now();
+    let minute = Duration::from_secs(60);
+    let initial = controller.state.lock().next_keyspace_capacity_warning;
+    for cause in [QueueFull::Bytes, QueueFull::Requests] {
+        State::queue_full_error(controller.state.lock(), cause, 1, now);
+        assert_eq!(
+            controller.state.lock().next_keyspace_capacity_warning,
+            initial
+        );
+    }
+    for (elapsed, keyspace, next) in [(0, 1, 1), (0, 2, 1), (59, 3, 1), (60, 2, 2)] {
+        State::queue_full_error(
+            controller.state.lock(),
+            QueueFull::Keyspaces,
+            keyspace,
+            now + Duration::from_secs(elapsed),
+        );
+        assert_eq!(
+            controller.state.lock().next_keyspace_capacity_warning,
+            now + minute * next
+        );
+    }
+}

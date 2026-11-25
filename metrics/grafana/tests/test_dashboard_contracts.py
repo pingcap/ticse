@@ -54,6 +54,16 @@ def setUpModule() -> None:
 
 
 class DashboardContractsTest(unittest.TestCase):
+    def test_store_admission_keyspace_capacity_is_per_store(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            with self.subTest(dashboard=path):
+                row = find_row(load_dashboard(path), "Tenant-aware Store Limiter")
+                panel = find_graph_panel(row, "Store Admission Keyspace Capacity")
+                (expr,) = target_expressions(panel)
+                self.assertIn('field=~"tracked_keyspaces|keyspace_capacity"', expr)
+                self.assertIn("by (instance, field)", expr)
+                self.assertNotIn("tenant_store_keyspace", expr)
+
     def test_tenant_store_wait_and_granted_acquisition_p99_are_side_by_side(self):
         for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
             with self.subTest(dashboard=path):

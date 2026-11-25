@@ -4285,6 +4285,19 @@ def TenantStoreLimiter() -> RowPanel:
             ),
         ]
     )
+    layout.row(
+        [
+            panel(
+                "Store Admission Keyspace Capacity",
+                policy_note
+                + "Policy keyspaces tracked per Store and their limit. Once full, "
+                "Enforce rejects writes that need a new entry. Store Control Events "
+                "shows these requests as metadata_capacity_rejected.",
+                UNITS.SHORT,
+                [target(state("tracked_keyspaces|keyspace_capacity"))],
+            )
+        ]
+    )
     return layout.row_panel
 
 

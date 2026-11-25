@@ -29,7 +29,7 @@ use std::{
 use futures::{compat::Future01CompatExt, future::select};
 use kvengine::limiter::StoreLimiter;
 use lazy_static::lazy_static;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use prometheus::{
     GaugeVec, Histogram, HistogramVec, IntCounter, IntCounterVec, exponential_buckets,
     register_gauge_vec, register_histogram_vec, register_int_counter_vec,
@@ -45,7 +45,8 @@ use tokio::sync::{Notify, oneshot};
 use super::{
     WriteOutcome,
     tenant_policy::{
-        EXIT_STATES, Grant, Policy, Pressure, Snapshot, pending_bytes_fit, pending_requests_fit,
+        EXIT_STATES, Grant, MAX_KEYSPACES, Policy, Pressure, QueueFull, Snapshot,
+        pending_bytes_fit, pending_requests_fit,
     },
 };
 
@@ -318,6 +319,8 @@ struct State {
     transition_by_tenant: HashMap<u32, usize>,
     last_metrics: Instant,
     last_reason: &'static str,
+    next_keyspace_capacity_warning: Instant,
+    metadata_capacity_rejected: IntCounter,
 }
 
 impl State {
@@ -334,6 +337,27 @@ impl State {
                 .copied()
                 .unwrap_or(0),
         )
+    }
+
+    /// Count the final admission rejection once. Reserve the next warning under
+    /// the Store lock, then release the lock before logging.
+    fn queue_full_error(
+        mut state: MutexGuard<'_, Self>,
+        cause: QueueFull,
+        keyspace: u32,
+        now: Instant,
+    ) -> TenantWaitError {
+        if cause == QueueFull::Keyspaces {
+            state.metadata_capacity_rejected.inc();
+            if now >= state.next_keyspace_capacity_warning {
+                state.next_keyspace_capacity_warning = now + Duration::from_secs(60);
+                drop(state);
+                warn!("tenant Store admission rejected a write because all keyspace slots are in use";
+                    "keyspace_limit" => MAX_KEYSPACES,
+                    "rejected_keyspace" => keyspace);
+            }
+        }
+        TenantWaitError::Full
     }
 
     fn target_managed(&self) -> bool {
@@ -404,6 +428,9 @@ impl TenantStoreLimiter {
         let mode = Mode::parse(mode).expect("validated tenant-aware mode");
         let policy = Policy::new(burst, max_pending_bytes, now);
         Self::publish_burst_window(&policy);
+        STATE
+            .with_label_values(&["keyspace_capacity"])
+            .set(MAX_KEYSPACES as f64);
         Arc::new(Self {
             store,
             legacy_gate: AtomicUsize::new(if mode == Mode::Legacy { 0 } else { LEGACY_SLOW }),
@@ -418,6 +445,9 @@ impl TenantStoreLimiter {
                 transition_by_tenant: HashMap::new(),
                 last_metrics: now,
                 last_reason: "normal",
+                next_keyspace_capacity_warning: now,
+                metadata_capacity_rejected: EVENTS
+                    .with_label_values(&["metadata_capacity_rejected"]),
             }),
             changed: Notify::new(),
             work: Notify::new(),
@@ -964,10 +994,17 @@ impl TenantStoreLimiter {
                             if state.transition_count != 0 {
                                 return Err(TenantWaitError::Full);
                             }
-                            let grant = state
+                            let grant = match state
                                 .policy
                                 .try_grant_oversized(keyspace, bytes, now, is_cleanup)
-                                .map_err(|_| TenantWaitError::Full)?;
+                            {
+                                Ok(grant) => grant,
+                                Err(cause) => {
+                                    return Err(State::queue_full_error(
+                                        state, cause, keyspace, now,
+                                    ));
+                                }
+                            };
                             metrics.record(ByteEvent::Granted, bytes);
                             metrics.record_wait(WaitPath::managed(grant.limited), Duration::ZERO);
                             return Ok(StorePermit {
@@ -987,10 +1024,15 @@ impl TenantStoreLimiter {
                             state.policy.record_offered(keyspace, bytes, now);
                             return Err(TenantWaitError::Full);
                         }
-                        let id = state
+                        let id = match state
                             .policy
                             .enqueue_with_cleanup(keyspace, bytes, now, is_cleanup)
-                            .map_err(|_| TenantWaitError::Full)?;
+                        {
+                            Ok(id) => id,
+                            Err(cause) => {
+                                return Err(State::queue_full_error(state, cause, keyspace, now));
+                            }
+                        };
                         let (sender, receiver) = oneshot::channel();
                         state.waiting.insert(
                             id,
