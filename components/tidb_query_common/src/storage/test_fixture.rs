@@ -20,6 +20,7 @@ pub struct FixtureStorage {
     is_backward_scan: bool,
     is_key_only: bool,
     scanned_bytes: usize,
+    cacheable: bool,
 }
 
 impl FixtureStorage {
@@ -30,8 +31,25 @@ impl FixtureStorage {
             is_backward_scan: false,
             is_key_only: false,
             scanned_bytes: 0,
+            cacheable: false,
         }
     }
+<<<<<<< HEAD
+=======
+
+    /// Attaches commit timestamps to fixture keys for tests that request MVCC
+    /// metadata.
+    pub fn with_commit_ts(mut self, commit_ts: BTreeMap<Vec<u8>, u64>) -> Self {
+        self.commit_ts = Arc::new(commit_ts);
+        self
+    }
+
+    /// Allows this fixture to produce cacheable responses.
+    pub fn with_cacheable_data(mut self) -> Self {
+        self.cacheable = true;
+        self
+    }
+>>>>>>> 495a151788 (coprocessor: drain partial results before server paging (#7160))
 }
 
 impl<'a, 'b> From<&'b [(&'a [u8], &'a [u8])]> for FixtureStorage {
@@ -126,7 +144,7 @@ impl super::Storage for FixtureStorage {
     }
 
     fn met_uncacheable_data(&self) -> Option<bool> {
-        None
+        self.cacheable.then_some(false)
     }
 }
 

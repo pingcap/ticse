@@ -1,6 +1,6 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use DecodeHandleStrategy::*;
 use api_version::KvFormat;
@@ -44,6 +44,11 @@ impl BatchIndexScanExecutor<Box<dyn Storage<Statistics = ()>>, ()> {
 }
 
 impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
+    pub(super) fn with_paging_drain(mut self, paging_drain: Option<Arc<AtomicBool>>) -> Self {
+        self.0.attach_paging_drain(paging_drain);
+        self
+    }
+
     pub fn new(
         storage: S,
         config: Arc<EvalConfig>,

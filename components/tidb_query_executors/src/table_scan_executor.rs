@@ -1,6 +1,9 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use api_version::KvFormat;
 use async_trait::async_trait;
@@ -41,6 +44,21 @@ impl BatchTableScanExecutor<Box<dyn Storage<Statistics = ()>>, ()> {
 }
 
 impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
+<<<<<<< HEAD
+=======
+    pub(super) fn with_paging_drain(mut self, paging_drain: Option<Arc<AtomicBool>>) -> Self {
+        self.0.attach_paging_drain(paging_drain);
+        self
+    }
+
+    /// Keeps each visible row with probability `keep_rate`, after MVCC
+    /// visibility is resolved and before column vectors are filled. The
+    /// scanner still counts every visible row.
+    pub fn sample_rows(&mut self, keep_rate: f64) {
+        self.0.sample_rows(keep_rate)
+    }
+
+>>>>>>> 495a151788 (coprocessor: drain partial results before server paging (#7160))
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         storage: S,
