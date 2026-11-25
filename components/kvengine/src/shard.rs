@@ -1861,6 +1861,7 @@ impl Shard {
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(CompactionPriority::L0 {
                     score,
+                    size_triggered: false,
                     file_candidate: None,
                 });
                 return;
@@ -1885,6 +1886,7 @@ impl Shard {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 {
                     score,
+                    size_triggered: true,
                     file_candidate: None,
                 }
             } else {
@@ -1913,6 +1915,7 @@ impl Shard {
                     fail::fail_point!("refresh_compaction_priority_for_l0", |_| {
                         Some(CompactionPriority::L0 {
                             score: 2.0,
+                            size_triggered: false,
                             file_candidate: None,
                         })
                     });
@@ -2933,6 +2936,7 @@ impl Shard {
             }
             *priority = Some(CompactionPriority::L0 {
                 score: file_gc_priority_score(ratio),
+                size_triggered: false,
                 file_candidate: Some(candidate_id),
             });
         }
@@ -5499,6 +5503,7 @@ mod tests {
                     tests::{build_table, new_schema},
                 },
                 file::File,
+                fts::FtsPreparedDocCache,
             },
             txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
         };
@@ -5534,6 +5539,7 @@ mod tests {
             columnar_file_cache: None,
             fts_cache: table::fts::FtsCache::disabled(),
             fts_delta_cache: table::fts::FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::Enabled(ia_mgr.clone(), Arc::new(vec![meta_dir.path().into()])),

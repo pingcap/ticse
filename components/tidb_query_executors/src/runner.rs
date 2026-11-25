@@ -988,6 +988,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 scanned_bytes_all = self.out_most_executor.peek_scanned_bytes_sum();
             }
 
+            // Intermediate rows count toward the row budget without a main chunk.
             record_all += record_len;
             if chunk.has_rows_data() {
                 chunks_size += chunk.compute_size() as u64;

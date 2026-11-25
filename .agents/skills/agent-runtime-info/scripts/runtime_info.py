@@ -19,10 +19,12 @@ import argparse
 import json
 import sys
 
+import agy_runtime
 import claude_code_runtime
 import codex_runtime
 
 READERS = {
+    "agy": lambda args: agy_runtime.read_current(),
     "claude-code": lambda args: claude_code_runtime.read_current(args.call_id),
     "codex": lambda args: codex_runtime.read_current(),
 }

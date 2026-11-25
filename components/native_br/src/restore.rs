@@ -474,6 +474,7 @@ pub const DEFAULT_ONLINE_SNAPSHOT_MAX_UNALIGNED_VOTER_PEERS: usize = 10;
 pub const DEFAULT_ONLINE_SNAPSHOT_ATTEMPT_TIMEOUT: ReadableDuration = ReadableDuration::hours(6);
 pub const DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY: usize = 32;
 pub const DEFAULT_ONLINE_SNAPSHOT_PLACEMENT_CONCURRENCY: usize = 64;
+pub const DEFAULT_ONLINE_PACK_MEMTABLE_MEMORY_LIMIT: ReadableSize = ReadableSize::gb(1);
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -519,8 +520,15 @@ pub struct RestoreConfig {
     /// Hard wall-clock timeout for one online snapshot branch attempt.
     pub online_snapshot_attempt_timeout: ReadableDuration,
     /// Maximum number of source Regions captured concurrently by an online
-    /// snapshot branch attempt.
+    /// snapshot branch, or leader Stores captured concurrently by an online
+    /// pack. Each Store sends its capture batches serially. Keyspace
+    /// preparation and metadata requests use a separate internal
+    /// concurrency limit.
     pub online_snapshot_capture_concurrency: usize,
+    /// Maximum retained memtable payload bytes per online pack request. Spill
+    /// captures that do not fit to local disk; zero spills every capture.
+    /// Receive/decode buffers and engine memory are additional to this budget.
+    pub online_pack_memtable_memory_limit: ReadableSize,
     /// Maximum number of target Regions aligned concurrently by an online
     /// snapshot branch attempt.
     pub online_snapshot_placement_concurrency: usize,
@@ -562,6 +570,7 @@ impl Default for RestoreConfig {
                 DEFAULT_ONLINE_SNAPSHOT_MAX_UNALIGNED_VOTER_PEERS,
             online_snapshot_attempt_timeout: DEFAULT_ONLINE_SNAPSHOT_ATTEMPT_TIMEOUT,
             online_snapshot_capture_concurrency: DEFAULT_ONLINE_SNAPSHOT_CAPTURE_CONCURRENCY,
+            online_pack_memtable_memory_limit: DEFAULT_ONLINE_PACK_MEMTABLE_MEMORY_LIMIT,
             online_snapshot_placement_concurrency: DEFAULT_ONLINE_SNAPSHOT_PLACEMENT_CONCURRENCY,
             restore_snapshot_concurrency_factor: DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR,
             lower_memory: false,

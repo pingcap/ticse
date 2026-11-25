@@ -55,6 +55,7 @@ use raftstore::{
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
+    config::ReadableDuration,
     debug, error, info,
     metrics::{ServerIsBusyType, new_server_is_busy},
     spawn_anonymous_thread_with,
@@ -93,7 +94,9 @@ use crate::{
         },
         msg::Callback,
         notify_req_region_removed,
-        peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
+        peer::{
+            ColdPeerState, Peer, ProposalSource, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX,
+        },
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
@@ -340,20 +343,19 @@ fn record_cold_campaign_attempt(reason: ColdCampaignReason) {
     counters.inc();
 }
 
-fn should_send_cold_leader_heartbeat(ctx: &RaftContext, region_id: u64, sweep_id: u64) -> bool {
+fn cold_sweep_due(
+    ctx: &RaftContext,
+    region_id: u64,
+    sweep_id: u64,
+    interval: ReadableDuration,
+) -> bool {
     let cold_tick_interval_ms = ctx
         .cfg
         .cold_region
         .region_heartbeat_interval
         .as_millis()
         .max(1);
-    let phase_count = ctx
-        .cfg
-        .cold_region
-        .leader_heartbeat_interval
-        .as_millis()
-        .div_ceil(cold_tick_interval_ms)
-        .max(1);
+    let phase_count = interval.as_millis().div_ceil(cold_tick_interval_ms).max(1);
     crc32c::crc32c(&region_id.to_be_bytes()) as u64 % phase_count == sweep_id % phase_count
 }
 
@@ -785,13 +787,17 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    let inline_mvcc = cmd.is_inline_mvcc();
+                    let source = if cmd.is_inline_mvcc() {
+                        ProposalSource::InlineMvcc
+                    } else {
+                        ProposalSource::Other
+                    };
                     self.propose_raft_command_impl(
                         cmd.request,
                         cmd.trace_ctx,
                         cmd.callback,
                         None,
-                        inline_mvcc,
+                        source,
                     );
                 }
                 PeerMsg::Tick => self.on_tick(),
@@ -956,6 +962,11 @@ impl<'a> PeerMsgHandler<'a> {
                 });
             return;
         }
+        let region_id = self.fsm.region_id();
+        if cold_sweep_due(self.ctx, region_id, sweep_id, ReadableDuration::hours(1)) {
+            self.fsm.peer.trim_for_cold();
+            self.ctx.apply_msgs.msgs.push(ApplyMsg::TrimForCold);
+        }
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
             self.maybe_clear_empty_keyspace_columnar();
@@ -964,7 +975,12 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm.peer.heartbeat_pd(self.ctx, true);
             let has_lagging_replica = self.fsm.peer.has_lagging_replica();
             if has_lagging_replica
-                || should_send_cold_leader_heartbeat(self.ctx, self.fsm.region_id(), sweep_id)
+                || cold_sweep_due(
+                    self.ctx,
+                    region_id,
+                    sweep_id,
+                    self.ctx.cfg.cold_region.leader_heartbeat_interval,
+                )
             {
                 self.fsm.peer.raft_group.raft.ping();
                 debug!(
@@ -2248,7 +2264,7 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
-        self.propose_raft_command_impl(msg, trace_ctx, cb, store_meta, false);
+        self.propose_raft_command_impl(msg, trace_ctx, cb, store_meta, ProposalSource::Other);
     }
 
     fn propose_raft_command_impl(
@@ -2257,7 +2273,7 @@ impl<'a> PeerMsgHandler<'a> {
         trace_ctx: TraceContext,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
-        inline_mvcc: bool,
+        source: ProposalSource,
     ) {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
@@ -2346,7 +2362,7 @@ impl<'a> PeerMsgHandler<'a> {
         bind_term(&mut resp, term);
         self.fsm
             .peer
-            .propose(self.ctx, trace_ctx, cb, msg, resp, inline_mvcc);
+            .propose(self.ctx, trace_ctx, cb, msg, resp, source);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
@@ -3446,6 +3462,11 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn propose_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
+        let source = if cs.has_initial_flush() || (!cs.has_flush() && !cs.has_compaction()) {
+            ProposalSource::IneligibleChangeSet
+        } else {
+            ProposalSource::Other
+        };
         let tag = self.peer.tag();
         let mut req = self.new_raft_cmd_request();
         let mut builder = CustomBuilder::new();
@@ -3471,7 +3492,7 @@ impl<'a> PeerMsgHandler<'a> {
                 cb.invoke_with_response(resp.response);
             }
         }));
-        self.propose_raft_command(req, TraceContext::default(), propose_cb, None);
+        self.propose_raft_command_impl(req, TraceContext::default(), propose_cb, None, source);
         self.ctx.raft_metrics.propose.change_set.inc();
     }
 
