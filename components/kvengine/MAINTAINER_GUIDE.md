@@ -1351,12 +1351,20 @@ Why:
 - Vector hit projection resolves the newest columnar handle/version first,
   retaining delete markers for outer MVCC filtering. L0/L1 files beyond the
   index SnapVersion are excluded; L2 files remain snapshot-pinned.
-- Sorted hits prune files by inclusive key bounds, then gather physical rows
-  by file and column pack through `LateColumnAccessor`. Accessors are created
-  only for touched files, retain their pack across output batches, and release
-  buffers once sorted hits pass the file's end. Column IO runs on the caller's
-  executor with bounded concurrency, so cancellation drops all in-flight reads
-  with the batch future.
+- ANN selection retains its existing top-k policy; filter its selected hits
+  against the owning snapshot's half-open inner row-key range before projection.
+  A split can retain a shared index while dropping the other child's base files.
+  In-range missing hits are errors identifying the table, index, and handle.
+- Sorted hits prune files by inclusive key bounds, then append selected physical
+  rows directly from per-file column packs, coalescing contiguous runs. Accessors
+  retain their pack across output batches and release buffers once hits pass the
+  file's end. A single synchronous source reuses its full table reader with exact
+  handle checks. Column IO runs on the caller's executor with bounded concurrency.
+- Projection preserves the existing newest-physical-row selection before outer
+  MVCC. At historical timestamps it does not recover an older version if that
+  newest row is too new; do not infer historical-version recovery from batching.
+- Pack segment-cache refills invalidate the old cache range before awaiting IO,
+  so partial writes cannot publish modified bytes under the previous identity.
 
 Why:
 

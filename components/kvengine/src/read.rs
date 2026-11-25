@@ -3066,6 +3066,7 @@ impl SnapAccessCore {
             read_ts,
             start_handle,
             end_handle,
+            DataBound::new(self.get_inner_start(), self.get_inner_end(), false),
             &self.data.col_levels,
             self.encryption_key.clone(),
             metric,
