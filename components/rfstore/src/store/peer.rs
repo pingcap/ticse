@@ -2982,19 +2982,11 @@ impl PreprocessRef<'_> {
             } else {
                 FilePrepareType::from_shard_meta(shard_meta)
             };
-<<<<<<< HEAD
-            if ctx.cfg.enable_kv_engine_meta_diff {
-=======
             // Cleanup's new index and term are not in the original change set;
             // replace the metadata base so diff rewrites retain this boundary.
             if clear_keyspace {
-                write_engine_meta(&mut ctx.writes, peer_id, shard_meta);
-            } else if let (true, PreprocessWriteTarget::Online(batch)) =
-                (independent, &mut ctx.writes.target)
-            {
-                batch.write_peer_maintenance_meta(ctx.raft, peer_id, shard_meta, &cs, ctx.cfg);
+                write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
             } else if ctx.cfg.enable_kv_engine_meta_diff {
->>>>>>> 92a89306cf (kvengine,rfstore: clear shard in apply destroy keyspace range (#7208))
                 write_engine_meta_diff(
                     ctx.raft,
                     ctx.raft_wb,
@@ -3033,30 +3025,15 @@ impl PreprocessRef<'_> {
                 );
             }
         }
-<<<<<<< HEAD
-        if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
-            if let Some(parent_id) = opt_parent_id {
-                ctx.add_remove_dependent(parent_id, self.region_id());
-            }
-=======
         // Prepared output files still use the key from before the cleanup.
         let encryption_state = self.encryption_state.clone();
         if clear_keyspace {
             self.set_encryption_state(EncryptionState::Disabled);
         }
-        let release_cause = if cs.has_initial_flush() {
-            Some("initial_flush")
-        } else if cs.has_restore_shard() {
-            Some("restore_shard")
-        } else if cs.has_snapshot() {
-            Some("change_set_snapshot")
-        } else {
-            None
-        };
-        if let (Some(edge), Some(cause)) = (recovery_dependency, release_cause) {
-            ctx.writes
-                .defer_remove_dependent(DependencyRelease::new(edge, cause));
->>>>>>> 92a89306cf (kvengine,rfstore: clear shard in apply destroy keyspace range (#7208))
+        if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
+            if let Some(parent_id) = opt_parent_id {
+                ctx.add_remove_dependent(parent_id, self.region_id());
+            }
         }
 
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
@@ -5953,10 +5930,8 @@ mod tests {
         mark_shutdown();
     }
 
-<<<<<<< HEAD
-=======
     #[test]
-    fn test_pre_propose_marks_only_inline_mvcc_independently_of_local_fairness() {
+    fn test_pre_propose_keeps_switch_memtable_plaintext() {
         use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
 
         use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};
@@ -5973,106 +5948,34 @@ mod tests {
         write.set_custom_request(builder.build());
 
         let mut builder = CustomBuilder::new();
-        builder.set_change_set(&kvenginepb::ChangeSet::default());
-        let mut metadata = RaftCmdRequest::default();
-        metadata.set_custom_request(builder.build());
-
-        let mut builder = CustomBuilder::new();
-        builder.set_txn_file(&kvenginepb::TxnFileRef::default());
-        let mut txn_file = RaftCmdRequest::default();
-        txn_file.set_custom_request(builder.build());
-
-        let mut builder = CustomBuilder::new();
         builder.set_switch_mem_table(0);
         let mut switch_memtable = RaftCmdRequest::default();
-        let routing = switch_memtable.mut_header();
-        routing.set_region_id(fsm.peer.region().id);
-        routing.set_peer(fsm.peer.peer.clone());
-        routing.set_region_epoch(fsm.peer.region().get_region_epoch().clone());
         switch_memtable.set_custom_request(builder.build());
 
-        let mut malformed = write.clone();
-        malformed.mut_custom_request().mut_data()[1] = 1;
-        let mut one_pc = write.clone();
-        one_pc
-            .mut_header()
-            .set_flags(WriteBatchFlags::ONE_PC.bits());
-        let mut control = write.clone();
-        control
-            .mut_header()
-            .set_flags(WriteBatchFlags::FLASHBACK.bits());
-        let mut mixed_admin = write.clone();
-        mixed_admin
-            .mut_admin_request()
-            .set_cmd_type(AdminCmdType::CompactLog);
-        let mut mixed_request = write.clone();
-        mixed_request.mut_requests().push(Default::default());
-        let mut unknown_field = write.clone();
-        unknown_field.mut_unknown_fields().add_varint(1000, 1);
-        let mut unknown_custom_field = write.clone();
-        unknown_custom_field
-            .mut_custom_request()
-            .mut_unknown_fields()
-            .add_varint(1000, 1);
-
-        for fairness in [false, true] {
-            raft_ctx.cfg.io_worker_keyspace_fairness = fairness;
-            for encrypted in [false, true] {
-                fsm.peer.encryption_state = if encrypted {
-                    EncryptionState::Ready(EncryptionKey::new(
-                        vec![],
-                        vec![0; 32],
-                        cloud_encryption::KEY_TYPE_AES_256_CTR,
-                    ))
-                } else {
-                    EncryptionState::Disabled
-                };
-                let switch_context = fsm
-                    .peer
-                    .pre_propose(&mut raft_ctx, &mut switch_memtable, ProposalSource::Other)
-                    .unwrap();
-                assert_eq!(switch_context, ProposalContext::INDEPENDENT_MEMTABLE_SWITCH);
-                for (mut req, inline_mvcc, allowed) in [
-                    (write.clone(), true, true),
-                    (write.clone(), false, false),
-                    (one_pc.clone(), true, true),
-                    (control.clone(), true, false),
-                    (metadata.clone(), true, false),
-                    (txn_file.clone(), true, false),
-                    (malformed.clone(), true, false),
-                    (mixed_admin.clone(), true, false),
-                    (mixed_request.clone(), true, false),
-                    (unknown_field.clone(), true, false),
-                    (unknown_custom_field.clone(), true, false),
-                ] {
-                    let source = if inline_mvcc {
-                        ProposalSource::InlineMvcc
-                    } else {
-                        ProposalSource::Other
-                    };
-                    let context = fsm
-                        .peer
-                        .pre_propose(&mut raft_ctx, &mut req, source)
-                        .unwrap();
-                    assert_eq!(
-                        context.contains(ProposalContext::INDEPENDENT_PEER_PERSIST),
-                        allowed,
-                        "fairness={fairness}, encrypted={encrypted}, req={req:?}"
-                    );
-                    assert_eq!(
-                        ProposalContext::allows_independent_peer_persist(&context.to_vec()),
-                        allowed
-                    );
-                    if allowed {
-                        assert_eq!(context.contains(ProposalContext::ENCRYPTED), encrypted);
-                    }
-                }
-            }
+        for encrypted in [false, true] {
+            fsm.peer.encryption_state = if encrypted {
+                EncryptionState::Ready(EncryptionKey::new(
+                    vec![],
+                    vec![0; 32],
+                    cloud_encryption::KEY_TYPE_AES_256_CTR,
+                ))
+            } else {
+                EncryptionState::Disabled
+            };
+            let switch_context = fsm
+                .peer
+                .pre_propose(&mut raft_ctx, &mut switch_memtable)
+                .unwrap();
+            assert_eq!(switch_context, ProposalContext::empty());
+            let write_context = fsm.peer.pre_propose(&mut raft_ctx, &mut write).unwrap();
+            assert_eq!(
+                write_context.contains(ProposalContext::ENCRYPTED),
+                encrypted
+            );
         }
         mark_shutdown();
     }
 
->>>>>>> 92a89306cf (kvengine,rfstore: clear shard in apply destroy keyspace range (#7208))
     fn region_with_range(start: &[u8], end: &[u8]) -> Region {
         let mut region = Region::default();
         region.set_start_key(start.to_vec());

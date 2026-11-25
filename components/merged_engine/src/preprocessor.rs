@@ -320,6 +320,7 @@ impl Drop for RecoverTxnFileLocksContext<'_> {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use kvengine::ShardMeta;
     use kvenginepb::{ChangeSet, TxnFileRef};
     use kvproto::raft_cmdpb::{AdminCmdType, AdminRequest, RaftCmdRequest};
     use protobuf::Message;
@@ -342,7 +343,8 @@ mod tests {
         let peer_tag = PeerTag::new(merged_store_id, RegionIdVer::new(7, 0));
         let base_version = 1000;
         let shard_ver = 7;
-        let (prefix, end) = api_version::ApiV2::get_txn_keyspace_range(TEST_KEYSPACE_ID);
+        let keyspace_id = 1;
+        let (prefix, end) = api_version::ApiV2::get_txn_keyspace_range(keyspace_id);
         let mut shard_meta = ShardMeta::default();
         shard_meta.id = 7;
         shard_meta.ver = shard_ver;
@@ -401,7 +403,7 @@ mod tests {
         let mut clear_cs = kvengine::new_change_set(7, shard_ver);
         clear_cs.set_property_key(kvengine::DEL_PREFIXES_KEY.to_string());
         clear_cs.set_property_value(
-            kvengine::DeletePrefixes::new_with_keyspace_id(TEST_KEYSPACE_ID)
+            kvengine::DeletePrefixes::new_with_keyspace_id(keyspace_id)
                 .merge_prefix(&prefix)
                 .marshal(),
         );
