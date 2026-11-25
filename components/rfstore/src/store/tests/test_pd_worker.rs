@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 use txn_types::{ClusterGcStates, GcState, NULL_KEYSPACE_ID};
 use yatp::task::future;
 
+use super::GC_SAFE_POINT_METRICS_TEST_LOCK;
 use crate::{
     RaftRouter,
     store::{Config, CpuUtilCollector, Engines, PdRunner, PdTask, tests::new_test_engines},
@@ -126,6 +127,7 @@ fn test_update_gc_safe_point_avoiding_concurrent_running() {
             })
         }
     }
+    let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
     let (tx, rx) = tokio::sync::mpsc::channel(10);
     let pd = Arc::new(MockPdClient {
         result_rx: Arc::new(Mutex::new(rx)),
