@@ -321,8 +321,13 @@ IO batching.
   writes and completion work. Generic mutable access records a sticky barrier;
   only audited entry, Raft-state, and Ready-continuation methods retain
   eligibility. `pre_propose` forwards the ordinary inline MVCC permission
-  from RaftKv into the replicated entry context before encryption. The
-  generic proposal constructor leaves internal and unclassified work ordered.
+  from RaftKv into the replicated entry context before encryption and marks
+  plain single-peer memtable switches independently of the fairness setting.
+  With fairness enabled, ordinary L0 flushes and size-triggered row rewrites
+  require a marked PRE_PROCESS log and local recovery checks at append and
+  commit. Only the audited peer and index can pass the final stored-header
+  check, and its manifest follows that same peer stream. Other metadata
+  proposals retain their Store fence.
   Append, committed-entry, and stored-header checks reject missing/unknown
   permission. Overwrite, truncation, and batch merging cannot clear a veto.
   Split, merge, snapshots, dependency removal, and unknown ownership remain

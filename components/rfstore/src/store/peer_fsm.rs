@@ -94,7 +94,9 @@ use crate::{
         },
         msg::{Callback, RaftCommandKind},
         notify_req_region_removed,
-        peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
+        peer::{
+            ColdPeerState, Peer, ProposalSource, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX,
+        },
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
@@ -785,12 +787,17 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
+                    let source = match cmd.kind {
+                        RaftCommandKind::Default => ProposalSource::Other,
+                        RaftCommandKind::InlineMvcc => ProposalSource::InlineMvcc,
+                        RaftCommandKind::LoadSplit => ProposalSource::LoadSplit,
+                    };
                     self.propose_raft_command_impl(
                         cmd.request,
                         cmd.trace_ctx,
                         cmd.callback,
                         None,
-                        cmd.kind,
+                        source,
                     );
                 }
                 PeerMsg::Tick => self.on_tick(),
@@ -2258,7 +2265,7 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
-        self.propose_raft_command_impl(msg, trace_ctx, cb, store_meta, RaftCommandKind::Default);
+        self.propose_raft_command_impl(msg, trace_ctx, cb, store_meta, ProposalSource::Other);
     }
 
     fn propose_raft_command_impl(
@@ -2267,7 +2274,7 @@ impl<'a> PeerMsgHandler<'a> {
         trace_ctx: TraceContext,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
-        kind: RaftCommandKind,
+        source: ProposalSource,
     ) {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
@@ -2352,7 +2359,7 @@ impl<'a> PeerMsgHandler<'a> {
         // committed.
 
         // Import mode can change while PD allocates the split IDs.
-        if kind == RaftCommandKind::LoadSplit
+        if source == ProposalSource::LoadSplit
             && self.ctx.global.importer.get_mode() == SwitchMode::Import
         {
             cb.invoke_with_response(message_error("skip load-based split during import mode"));
@@ -2362,14 +2369,9 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm.peer.propose(
-            self.ctx,
-            trace_ctx,
-            cb,
-            msg,
-            resp,
-            kind == RaftCommandKind::InlineMvcc,
-        );
+        self.fsm
+            .peer
+            .propose(self.ctx, trace_ctx, cb, msg, resp, source);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
@@ -3490,6 +3492,11 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn propose_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
+        let source = if cs.has_initial_flush() || (!cs.has_flush() && !cs.has_compaction()) {
+            ProposalSource::IneligibleChangeSet
+        } else {
+            ProposalSource::Other
+        };
         let tag = self.peer.tag();
         let mut req = self.new_raft_cmd_request();
         let mut builder = CustomBuilder::new();
@@ -3515,7 +3522,7 @@ impl<'a> PeerMsgHandler<'a> {
                 cb.invoke_with_response(resp.response);
             }
         }));
-        self.propose_raft_command(req, TraceContext::default(), propose_cb, None);
+        self.propose_raft_command_impl(req, TraceContext::default(), propose_cb, None, source);
         self.ctx.raft_metrics.propose.change_set.inc();
     }
 
