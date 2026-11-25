@@ -151,7 +151,7 @@ fn test_retired_file_gc_covers_removal_on_either_side_of_retirement_collection()
 #[test]
 fn test_retired_file_gc_protects_txn_and_ia_paths_by_file_id() {
     let (engine, _) = new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
-        opts.ia.mem_cap = 0_u64.into();
+        opts.ia.mem_cap = (1_u64 << 20).into();
         opts.ia.disk_cap = (1_u64 << 20).into();
         opts.ia.dynamic_capacity = false;
     });
