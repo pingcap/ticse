@@ -813,6 +813,7 @@ impl Command {
                 | Self::Rollback(_)
                 | Self::PessimisticRollback(_)
                 | Self::CheckTxnStatus(_)
+                | Self::CheckSecondaryLocks(_)
                 | Self::ResolveLock(_)
                 | Self::ResolveLockLite(_)
         )

@@ -3481,13 +3481,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_transaction_cleanup_unlocks_when_ordinary_store_queue_is_full() {
+    fn new_cleanup_reserve_test_scheduler(
+        engine: &TestKvEngine,
+    ) -> Scheduler<TestKvEngine, MockLockManager> {
         use kvengine::{
             ShardTag,
             limiter::{LimiterOptions, StoreLimiter},
-            test_engine::KEYSPACE_ID,
         };
+
+        let store = Arc::new(StoreLimiter::new(LimiterOptions {
+            enable: true,
+            soft_limit: 100,
+            hard_limit: 200,
+            min_speed_limit: 1,
+            max_speed_limit: 1,
+        }));
+        let scheduler = new_test_scheduler_with_engine_and_flow_controller(
+            engine.clone(),
+            Arc::new(FlowController::Cloud(store.clone())),
+        );
+        store.update_usage(&ShardTag::default(), 200, || None);
+        scheduler.set_tenant_store_limiter_mode("enforce").unwrap();
+        scheduler
+    }
+
+    #[test]
+    fn test_transaction_cleanup_unlocks_when_ordinary_store_queue_is_full() {
+        use kvengine::test_engine::KEYSPACE_ID;
         use kvproto::kvrpcpb::CommitRequest;
 
         use crate::storage::{mvcc::SnapshotReader, txn::actions::tests::must_prewrite_put};
@@ -3514,19 +3534,7 @@ mod tests {
         );
         assert_eq!(read_lock_ts(&mut engine, &key), Some(start_ts));
 
-        let store = Arc::new(StoreLimiter::new(LimiterOptions {
-            enable: true,
-            soft_limit: 100,
-            hard_limit: 200,
-            min_speed_limit: 1,
-            max_speed_limit: 1,
-        }));
-        let scheduler = new_test_scheduler_with_engine_and_flow_controller(
-            engine.clone(),
-            Arc::new(FlowController::Cloud(store.clone())),
-        );
-        store.update_usage(&ShardTag::default(), 200, || None);
-        scheduler.set_tenant_store_limiter_mode("enforce").unwrap();
+        let scheduler = new_cleanup_reserve_test_scheduler(&engine);
         let controller = scheduler.inner.tenant_store_limiter.as_ref().unwrap();
         let deadline = Deadline::from_now(Duration::from_secs(10)).inner();
         let ordinary_keyspace = KEYSPACE_ID + 1;
@@ -3626,6 +3634,97 @@ mod tests {
         assert_eq!(read_lock_ts(&mut engine, &key), None);
         assert_eq!(controller.pending_requests(), 1);
         drop(ordinary);
+    }
+
+    #[test]
+    fn test_check_secondary_locks_uses_cleanup_reserve_only_for_unlock() {
+        use kvengine::test_engine::KEYSPACE_ID;
+
+        use crate::storage::{
+            mvcc::tests::{must_get_rollback_ts, must_get_rollback_ts_none, must_unlocked},
+            txn::tests::must_acquire_pessimistic_lock,
+            types::SecondaryLocksStatus,
+        };
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let locked = keyspace_key(KEYSPACE_ID, 8, b'l');
+        let missing = keyspace_key(KEYSPACE_ID, 8, b'm');
+        let raw_locked = locked.to_raw().unwrap();
+        let raw_missing = missing.to_raw().unwrap();
+        let start_ts = TimeStamp::new(10);
+        must_acquire_pessimistic_lock(&mut engine, &raw_locked, &raw_locked, start_ts, start_ts);
+        let scheduler = new_cleanup_reserve_test_scheduler(&engine);
+        let controller = scheduler.inner.tenant_store_limiter.as_ref().unwrap();
+
+        // Occupy the ordinary byte budget and hold token service in debt.
+        let deadline = Deadline::from_now(Duration::from_secs(10)).inner();
+        let acquire =
+            |bytes| controller.acquire(KEYSPACE_ID + 1, bytes, std::time::Instant::now(), deadline);
+        let debt = block_on(acquire(4096)).unwrap();
+        let mut ordinary = Box::pin(acquire(99 << 20));
+        assert!(block_on(async {
+            futures::poll!(ordinary.as_mut()).is_pending()
+        }));
+
+        let check = |key| {
+            let mut ctx = context_with_keyspace_id(KEYSPACE_ID);
+            ctx.set_region_id(1);
+            ctx.set_max_execution_duration_ms(10_000);
+            let cmd = commands::CheckSecondaryLocks::new(vec![key], start_ts, ctx).cmd;
+            let (send, recv) = std_mpsc::channel();
+            scheduler.run_cmd(
+                cmd,
+                StorageCallback::SecondaryLocksStatus(Box::new(move |result| {
+                    let _ = send.send(result);
+                })),
+            );
+            recv
+        };
+
+        // With room at scheduler entry, a rollback-only write still hits the full Store
+        // queue.
+        assert!(matches!(
+            check(missing).recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(StorageError(box StorageErrorInner::SchedTooBusy))
+        ));
+        assert_eq!(controller.pending_requests(), 1);
+        must_get_rollback_ts_none(&mut engine, &raw_missing, start_ts);
+
+        // A real unlock can also pass the scheduler's per-keyspace threshold.
+        let running = scheduler.inner.sched_pending_write_threshold_per_keyspace;
+        scheduler
+            .inner
+            .inc_running_write_bytes(KEYSPACE_ID, running);
+        let result = check(locked);
+        let wait_until = std::time::Instant::now() + Duration::from_secs(5);
+        while controller.pending_requests() != 2 {
+            if let Ok(result) = result.try_recv() {
+                panic!(
+                    "secondary-lock check returned before obtaining cleanup capacity: {:?}",
+                    result
+                );
+            }
+            assert!(
+                std::time::Instant::now() < wait_until,
+                "unlock did not enter the reserve"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(debt);
+        controller.tick();
+        assert_eq!(
+            result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            SecondaryLocksStatus::RolledBack
+        );
+        scheduler
+            .inner
+            .dec_running_write_bytes(KEYSPACE_ID, running);
+        must_unlocked(&mut engine, &raw_locked);
+        must_get_rollback_ts(&mut engine, &raw_locked, start_ts);
+        assert_eq!(controller.pending_requests(), 1);
     }
 
     #[test]
