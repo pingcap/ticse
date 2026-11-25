@@ -2041,7 +2041,7 @@ mod tests {
         // A worker runs the codec under the request's tag.
         let offloaded = handle.dispatch_codec(
             Some(42),
-            RpcTaskType::ClientDecode,
+            RpcTaskType::RemoteCopDecode,
             None,
             Some(new_tag(b"request")),
             7,
@@ -2056,7 +2056,7 @@ mod tests {
         control.0.lock().reject_next = true;
         let fallback = handle.dispatch_codec(
             Some(42),
-            RpcTaskType::ClientDecode,
+            RpcTaskType::RemoteCopDecode,
             None,
             Some(new_tag(b"request")),
             11,

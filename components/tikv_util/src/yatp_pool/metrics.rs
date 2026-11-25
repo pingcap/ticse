@@ -37,40 +37,36 @@ pub const YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS: &[f64] = &[
 ];
 
 /// The metric kind of an RPC worker task.
-///
-/// The numeric value indexes the per-keyspace RPC poll CPU histogram. Keep
-/// existing variants stable and append new ones at the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 pub enum RpcTaskMetricType {
     /// Receives requests from an RPC stream, including any inline decoding.
-    StreamRecv = 0,
+    StreamRecv,
     /// Sends responses to an RPC stream, including any inline encoding.
-    StreamSend = 1,
+    StreamSend,
     /// Decodes a request body in a separate task selected by `heavy-codec`.
-    ServerDecode = 2,
+    ServerDecode,
     /// Encodes a response body in a separate task selected by `heavy-codec`.
-    ServerEncode = 3,
+    ServerEncode,
     /// Decodes a response from a remote coprocessor worker.
-    ClientDecode = 4,
+    RemoteCopDecode,
 }
 
 impl RpcTaskMetricType {
-    /// Number of RPC task metric types.
-    pub const COUNT: usize = 5;
-
-    /// All RPC task metric types, in numeric order.
-    pub const ALL: [RpcTaskMetricType; Self::COUNT] = [
-        RpcTaskMetricType::StreamRecv,
-        RpcTaskMetricType::StreamSend,
-        RpcTaskMetricType::ServerDecode,
-        RpcTaskMetricType::ServerEncode,
-        RpcTaskMetricType::ClientDecode,
+    /// All RPC task metric types.
+    pub const ALL: [Self; 5] = [
+        Self::StreamRecv,
+        Self::StreamSend,
+        Self::ServerDecode,
+        Self::ServerEncode,
+        Self::RemoteCopDecode,
     ];
 
-    /// Returns whether this task records heavy-codec bytes.
+    /// Returns whether this task is an offloaded codec.
     pub fn is_codec(self) -> bool {
-        !matches!(self, Self::StreamRecv | Self::StreamSend)
+        match self {
+            Self::StreamRecv | Self::StreamSend => false,
+            Self::ServerDecode | Self::ServerEncode | Self::RemoteCopDecode => true,
+        }
     }
 
     /// The `type` label value of this metric type.
@@ -80,7 +76,7 @@ impl RpcTaskMetricType {
             RpcTaskMetricType::StreamSend => "stream_send",
             RpcTaskMetricType::ServerDecode => "server_decode",
             RpcTaskMetricType::ServerEncode => "server_encode",
-            RpcTaskMetricType::ClientDecode => "client_decode",
+            RpcTaskMetricType::RemoteCopDecode => "client_decode",
         }
     }
 }
@@ -225,14 +221,6 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
         YATP_POOL_KEYSPACE_FAIR_GROUP_COUNT_GAUGE_VEC.with_label_values(&[pool_name]),
         move |keyspace_label| {
             let labels = [create_pool_name.as_str(), keyspace_label];
-            let rpc_worker_poll_cpu_durations: [Histogram; RpcTaskMetricType::COUNT] =
-                RpcTaskMetricType::ALL.map(|task_type| {
-                    RPC_WORKER_POLL_CPU_DURATION_HISTOGRAM_VEC.with_label_values(&[
-                        create_pool_name.as_str(),
-                        keyspace_label,
-                        task_type.label(),
-                    ])
-                });
             KeyspaceInnerMetrics::new(
                 YATP_POOL_KEYSPACE_FAIR_QUEUE_LENGTH_HISTOGRAM_VEC.with_label_values(&labels),
                 YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAITS_HISTOGRAM_VEC
@@ -244,10 +232,10 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
                 YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.with_label_values(&labels),
                 YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC
                     .with_label_values(&labels),
-                rpc_worker_poll_cpu_durations,
                 RpcWorkerCodecMetrics {
                     pool_name: create_pool_name.clone(),
                     keyspace_label: keyspace_label.to_owned(),
+                    poll_cpu_duration: RPC_WORKER_POLL_CPU_DURATION_HISTOGRAM_VEC.clone(),
                     heavy_codec_permit_wait_duration:
                         RPC_WORKER_HEAVY_CODEC_PERMIT_WAIT_DURATION_HISTOGRAM_VEC.clone(),
                     heavy_codec_backlog_at_entry:

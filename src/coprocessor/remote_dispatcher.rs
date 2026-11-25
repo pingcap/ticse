@@ -1302,7 +1302,7 @@ impl RequestHandler for RemoteDagDispatcher {
             Ok((data, met_newer_ts)) => {
                 let memory_size = data.capacity();
                 let mut resp = self
-                    .run_codec(RpcTaskType::ClientDecode, data)
+                    .run_codec(RpcTaskType::RemoteCopDecode, data)
                     .await?
                     .map_err(|err| {
                         Error::Other(format!("{}: decode response failed: {err}", self.tag))
