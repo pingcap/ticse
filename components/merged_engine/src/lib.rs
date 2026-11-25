@@ -2095,15 +2095,14 @@ impl MergedEngine {
 
             progress.synced_index = log_index;
 
-            let base_version = preprocessor_ref.shard_meta.as_ref().map(|m| m.base_version);
             Self::update_persist_progress(
                 tag,
                 progress,
                 preprocessed_ok,
                 entry_is_empty,
                 preprocess_cmd.as_ref(),
-                log_index,
-                base_version,
+                preprocessor_ref.shard_meta.as_ref(),
+                ctx.apply_msgs.get_last_change_set(),
             );
 
             if log_index + 1 < high
@@ -2301,15 +2300,22 @@ impl MergedEngine {
         preprocessed_ok: bool,
         entry_is_empty: bool,
         cmd: Option<&RaftCmdRequest>,
-        log_idx: u64,
-        base_version: Option<u64>,
+        shard_meta: Option<&ShardMeta>,
+        last_change_set: Option<&kvenginepb::ChangeSet>,
     ) {
-        debug_assert_eq!(progress.synced_index, log_idx);
-        let affect_memtable = if preprocessed_ok && !entry_is_empty {
-            get_affect_memtable(tag, cmd, base_version)
-        } else {
+        let log_idx = progress.synced_index;
+        let affect_memtable = if !preprocessed_ok || entry_is_empty {
             // Conf changes or failed commands.
             AffectMemtable::None
+        } else if is_whole_keyspace_cleanup_checkpoint(
+            progress.region_id,
+            log_idx,
+            shard_meta,
+            last_change_set,
+        ) {
+            AffectMemtable::Persist { data_seq: log_idx }
+        } else {
+            get_affect_memtable(tag, cmd, shard_meta.map(|meta| meta.base_version))
         };
         progress.persist_progress.update(log_idx, affect_memtable);
     }
@@ -2888,6 +2894,24 @@ fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdReques
     Some(cmd)
 }
 
+// Whole-keyspace cleanup checkpoints `shard_meta.data_sequence` at `log_idx`
+// without a flush. Relies on `preprocess_change_set` pushing
+// `ApplyMsg::PrepareChangeSet` as the last message for this entry.
+fn is_whole_keyspace_cleanup_checkpoint(
+    region_id: u64,
+    log_idx: u64,
+    shard_meta: Option<&ShardMeta>,
+    last_change_set: Option<&kvenginepb::ChangeSet>,
+) -> bool {
+    shard_meta.is_some_and(|meta| meta.data_persisted_log_index() == log_idx)
+        && last_change_set.is_some_and(|cs| {
+            cs.shard_id == region_id
+                && cs.sequence == log_idx
+                && cs.has_destroy_range()
+                && cs.get_destroy_range().clear_keyspace
+        })
+}
+
 // Get affect memtable type of the raft command.
 // Depends on the logic of `update_entry`.
 fn get_affect_memtable(
@@ -3313,6 +3337,176 @@ mod regions_raft_progress_tests {
 
     fn new_target_stores(store_ids: &[u64]) -> HashSet<u64> {
         store_ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn test_whole_keyspace_cleanup_advances_truncation_without_flush() {
+        use crate::test_util::{
+            RegionSeed, RegionSpec, build_preprocess_entry, new_raft_state_with_progress,
+            open_test_engine_with_seed,
+        };
+
+        struct Case<'a> {
+            done_prefix: &'a [u8],
+            clear_keyspace: bool,
+            parent_id: Option<u64>,
+            expected_after_cleanup: u64,
+            expected_after_switch: u64,
+        }
+
+        let store_id = 1024;
+        let region_id = 42;
+        let keyspace_id = 1;
+        let checkpoint_before = 100;
+        let delete_index = checkpoint_before + 1;
+        let cleanup_index = delete_index + 1;
+        let switch_index = cleanup_index + 1;
+        let prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+
+        let build_custom_entry = |custom_req, index| {
+            let mut cmd = RaftCmdRequest::default();
+            cmd.set_custom_request(custom_req);
+            let mut entry = build_preprocess_entry(&cmd);
+            entry.set_index(index);
+            entry.set_term(7);
+            entry
+        };
+        let build_cs_entry = |change_set: &ChangeSet, index| {
+            let mut builder = rfstore::store::CustomBuilder::new();
+            builder.set_change_set(change_set);
+            build_custom_entry(builder.build(), index)
+        };
+        let switch_entry = {
+            let mut builder = rfstore::store::CustomBuilder::new();
+            builder.set_switch_mem_table(0);
+            build_custom_entry(builder.build(), switch_index)
+        };
+        let assert_watermark =
+            |engine: &MergedEngine, expected_synced, expected_persisted, has_parent| {
+                let meta =
+                    rfstore::store::load_engine_meta(&engine.raft, store_id, region_id).unwrap();
+                assert_eq!(meta.data_persisted_log_index(), expected_persisted);
+                let progress = &engine.region_progresses[&region_id];
+                assert_eq!(progress.synced_index, expected_synced);
+                assert_eq!(progress.data_persisted_log_index(), expected_persisted);
+                // An unflushed parent registers a self-dependent edge, blocking truncation.
+                let expected_truncated = if has_parent { 0 } else { expected_persisted };
+                assert_eq!(engine.raft.has_dependents(region_id), has_parent);
+                assert_eq!(
+                    engine.raft.get_truncated_index(region_id),
+                    Some(expected_truncated)
+                );
+            };
+
+        let mut partial_prefix = prefix.clone();
+        partial_prefix.push(b't');
+        let cases = [
+            Case {
+                done_prefix: &prefix,
+                clear_keyspace: true,
+                parent_id: None,
+                expected_after_cleanup: cleanup_index,
+                expected_after_switch: switch_index,
+            },
+            Case {
+                done_prefix: &prefix,
+                clear_keyspace: false,
+                parent_id: None,
+                expected_after_cleanup: checkpoint_before,
+                expected_after_switch: checkpoint_before,
+            },
+            Case {
+                done_prefix: &partial_prefix,
+                clear_keyspace: true,
+                parent_id: None,
+                expected_after_cleanup: checkpoint_before,
+                expected_after_switch: checkpoint_before,
+            },
+            Case {
+                done_prefix: &prefix,
+                clear_keyspace: true,
+                parent_id: Some(region_id),
+                expected_after_cleanup: checkpoint_before,
+                expected_after_switch: checkpoint_before,
+            },
+        ];
+
+        for case in cases {
+            // `open_test_engine_with_seed` seeds parent shard metadata at version 1.
+            let region_ver = if case.parent_id.is_some() { 1 } else { 7 };
+            let mut delete = kvengine::new_change_set(region_id, region_ver);
+            delete.set_property_key(kvengine::DEL_PREFIXES_KEY.to_string());
+            delete.set_property_value(prefix.clone());
+            delete.set_property_merge(true);
+
+            let mut cleanup = kvengine::new_change_set(region_id, region_ver);
+            cleanup.set_property_key(kvengine::DEL_PREFIXES_KEY.to_string());
+            cleanup.set_property_value(
+                kvengine::DeletePrefixes::new_with_keyspace_id(keyspace_id)
+                    .merge_prefix(case.done_prefix)
+                    .marshal(),
+            );
+            cleanup
+                .mut_destroy_range()
+                .set_clear_keyspace(case.clear_keyspace);
+
+            let mut env = open_test_engine_with_seed(
+                store_id,
+                "cleanup_watermark",
+                &[RegionSpec {
+                    region_id,
+                    region_ver,
+                    keyspace_id,
+                    state: PeerState::Normal,
+                    parent_id: case.parent_id,
+                }],
+                &[],
+                &[],
+                &[RegionSeed {
+                    region_id,
+                    shard_meta_sequence: Some(checkpoint_before),
+                    parent_shard_meta_sequence: case.parent_id.map(|_| checkpoint_before),
+                    raft_state: Some(new_raft_state_with_progress(
+                        region_id,
+                        cleanup_index,
+                        cleanup_index,
+                        checkpoint_before,
+                    )),
+                    raft_entries: vec![
+                        build_cs_entry(&delete, delete_index),
+                        build_cs_entry(&cleanup, cleanup_index),
+                    ],
+                }],
+            );
+            let engine = &mut env.engine;
+            engine.updated_regions.insert(region_id);
+            let mut apply_ctx =
+                ApplyContext::new(engine.get_kv(), Some(engine.get_router()), None, None);
+            engine.sync_merged(&mut apply_ctx, None).unwrap();
+            assert_watermark(
+                engine,
+                cleanup_index,
+                case.expected_after_cleanup,
+                case.parent_id.is_some(),
+            );
+
+            // A subsequent data-free entry should keep advancing truncation only
+            // when cleanup established a new checkpoint.
+            let progress = engine.region_progresses.get_mut(&region_id).unwrap();
+            progress.entries.insert(
+                switch_index,
+                RaftLogOpWithCounter::from(RaftLogOp::new(&switch_entry)),
+            );
+            progress.update_commit_index(switch_index);
+            engine.updated_regions.insert(region_id);
+            engine.sync_merged(&mut apply_ctx, None).unwrap();
+            assert_watermark(
+                engine,
+                switch_index,
+                case.expected_after_switch,
+                case.parent_id.is_some(),
+            );
+        }
     }
 
     #[test]
