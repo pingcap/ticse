@@ -3004,10 +3004,11 @@ impl PreprocessRef<'_> {
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
-        let (reload_snap, prepare_type) = {
+        let (reload_snap, prepare_type, clear_keyspace) = {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
+            let clear_keyspace = shard_meta.clear_destroyed_keyspace(&cs, entry.term);
             let new_sc_spec = shard_meta.get_storage_class_spec();
             info!(
                 "shard meta apply change set {:?}", &cs;
@@ -3040,7 +3041,11 @@ impl PreprocessRef<'_> {
             } else {
                 FilePrepareType::from_shard_meta(shard_meta)
             };
-            if ctx.cfg.enable_kv_engine_meta_diff {
+            // Cleanup's new index and term are not in the original change set;
+            // replace the metadata base so diff rewrites retain this boundary.
+            if clear_keyspace {
+                write_engine_meta(&mut ctx.writes, peer_id, shard_meta);
+            } else if ctx.cfg.enable_kv_engine_meta_diff {
                 write_engine_meta_diff(
                     ctx.raft,
                     &mut ctx.writes,
@@ -3052,7 +3057,7 @@ impl PreprocessRef<'_> {
             } else {
                 write_engine_meta(&mut ctx.writes, peer_id, shard_meta);
             }
-            (reload_snap, prepare_type)
+            (reload_snap, prepare_type, clear_keyspace)
         };
         // If encryption meta is updated, update the in-memory encryption key
         // immediately at the preprocess stage.
@@ -3079,6 +3084,11 @@ impl PreprocessRef<'_> {
                 );
             }
         }
+        // Prepared output files still use the key from before the cleanup.
+        let encryption_state = self.encryption_state.clone();
+        if clear_keyspace {
+            self.set_encryption_state(EncryptionState::Disabled);
+        }
         let release_cause = if cs.has_initial_flush() {
             Some("initial_flush")
         } else if cs.has_restore_shard() {
@@ -3095,7 +3105,7 @@ impl PreprocessRef<'_> {
 
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
-            encryption_state: self.encryption_state.clone(),
+            encryption_state,
             reload_snap,
             prepare_type,
         });
@@ -4817,7 +4827,7 @@ impl Peer {
                 || rlog::is_txn_file_ref(data)
             {
                 ctx.insert(ProposalContext::PRE_PROCESS);
-            } else if self.has_encryption_key() {
+            } else if self.has_encryption_key() && !rlog::is_switch_mem_table(data) {
                 // only encrypt entry with user data.
                 ctx.insert(ProposalContext::ENCRYPTED);
             }
@@ -6198,6 +6208,15 @@ mod tests {
         let mut txn_file = RaftCmdRequest::default();
         txn_file.set_custom_request(builder.build());
 
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(0);
+        let mut switch_memtable = RaftCmdRequest::default();
+        let routing = switch_memtable.mut_header();
+        routing.set_region_id(fsm.peer.region().id);
+        routing.set_peer(fsm.peer.peer.clone());
+        routing.set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+        switch_memtable.set_custom_request(builder.build());
+
         let mut malformed = write.clone();
         malformed.mut_custom_request().mut_data()[1] = 1;
         let mut one_pc = write.clone();
@@ -6234,6 +6253,11 @@ mod tests {
                 } else {
                     EncryptionState::Disabled
                 };
+                let switch_context = fsm
+                    .peer
+                    .pre_propose(&mut raft_ctx, &mut switch_memtable, false)
+                    .unwrap();
+                assert_eq!(switch_context, ProposalContext::empty());
                 for (mut req, inline_mvcc, allowed) in [
                     (write.clone(), true, true),
                     (write.clone(), false, false),
