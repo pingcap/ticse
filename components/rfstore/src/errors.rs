@@ -259,6 +259,11 @@ impl From<Error> for errorpb::Error {
                     RAFTSTORE_IS_BUSY,
                 ));
             }
+            Error::KvEngineError(kvengine::Error::EncryptionKeyUnavailable(reason)) => {
+                // Online key lookups can start asynchronously on a healthy
+                // cold cache too. Let clients back off and retry the request.
+                errorpb.set_server_is_busy(new_server_is_busy(ServerIsBusyType::Raftstore, reason));
+            }
             Error::Engine(engine_traits::Error::NotInRange {
                 key,
                 region_id,

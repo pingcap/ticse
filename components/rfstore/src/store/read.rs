@@ -3,6 +3,7 @@
 
 use std::{num::NonZeroU64, ops, sync::Arc};
 
+use cloud_encryption::KmsRequestMode;
 use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
 use kvproto::{
@@ -270,7 +271,11 @@ impl ops::Deref for LocalReader {
 
 impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
-        if let Some(snap) = self.kv_engine.try_get_snap_access(region_id, region_ver)? {
+        if let Some(snap) = self.kv_engine.try_get_snap_access_with_mode(
+            region_id,
+            region_ver,
+            KmsRequestMode::Background,
+        )? {
             // LocalReader bypasses raftstore and returns the snapshot directly.
             // Populate `term` from the cached delegate so storage can do term-based checks
             // (e.g. in-memory pessimistic lock table) deterministically.

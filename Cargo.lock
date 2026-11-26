@@ -2188,6 +2188,7 @@ dependencies = [
  "cloud",
  "dashmap 5.5.3",
  "derive_more",
+ "fail 0.5.0",
  "fxhash",
  "gcp",
  "hmac 0.10.1",
