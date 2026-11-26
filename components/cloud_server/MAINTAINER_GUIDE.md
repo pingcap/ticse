@@ -967,7 +967,7 @@ Key behaviors.
   toward the accumulated 256 KiB checkpoint in each direction.
 
   All streams and both codec directions for a keyspace share a semaphore
-  controlled by `heavy-codec-backlog-limit-per-keyspace` (default 64).
+  controlled by `heavy-codec-backlog-limit-per-keyspace` (default 16).
   The registry holds only weak references to keyspace contexts. A stream with a
   keyspace ID holds a strong reference from creation until input EOF or stream
   drop, even if it processes every message inline. Successive single-call heavy

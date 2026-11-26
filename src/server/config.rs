@@ -246,7 +246,7 @@ pub struct RpcWorkerConfig {
     /// shared by all streams and both encoding and decoding. Further
     /// submissions wait when the limit is reached; tasks waiting for
     /// admission are not bounded by this limit. Slots are released before
-    /// codec execution. Must be between 1 and 65535, inclusive. Defaults to 64.
+    /// codec execution. Must be between 1 and 65535, inclusive. Defaults to 16.
     pub heavy_codec_backlog_limit_per_keyspace: usize,
 }
 
@@ -256,7 +256,7 @@ impl Default for RpcWorkerConfig {
             tasks: RpcWorkerTasks::empty(),
             heavy_codec_threshold: ReadableSize::mb(8),
             heavy_codec_max_concurrency: None,
-            heavy_codec_backlog_limit_per_keyspace: 64,
+            heavy_codec_backlog_limit_per_keyspace: 16,
         }
     }
 }

@@ -327,7 +327,7 @@
 ## This is separate from the global execution concurrency limit.
 ## The allowed range is 1 to 65535, inclusive.
 ## This option can be updated online and applies to existing streams.
-# heavy-codec-backlog-limit-per-keyspace = 64
+# heavy-codec-backlog-limit-per-keyspace = 16
 
 [storage]
 ## The path to RocksDB directory.
