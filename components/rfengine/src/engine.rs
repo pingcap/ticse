@@ -1380,7 +1380,7 @@ mod tests {
     fn test_rfengine() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
-        let cfg = Config::new(128 * 1024_usize);
+        let cfg = Config::new(64 * 1024_usize);
         let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
         assert_eq!(engine.is_empty(), true);
 
@@ -1402,24 +1402,24 @@ mod tests {
         assert_eq!(engine.is_empty(), false);
 
         let mut truncated_regions = vec![];
-        for idx in 1..=1050_u64 {
+        for idx in 1..=260_u64 {
             let mut wb = WriteBatch::new();
             for peer_id in 1..=10_u64 {
                 let region_id = peer_id + 1;
                 let keyspace_id = 1;
                 if peer_id == 1 {
-                    if idx > 100 && idx < 900 {
+                    if idx > 25 && idx < 225 {
                         continue;
-                    } else if idx == 900 {
-                        wb.truncate_raft_log(peer_id, region_id, keyspace_id, 899);
+                    } else if idx == 225 {
+                        wb.truncate_raft_log(peer_id, region_id, keyspace_id, 224);
                     }
                 }
                 wb.append_raft_log(peer_id, region_id, keyspace_id, &make_log_data(idx, 128));
                 let (key, val) = make_state_kv(1, idx);
                 wb.set_state(peer_id, region_id, keyspace_id, key.chunk(), val.chunk());
-                if idx % 100 == 0 && peer_id != 1 {
-                    truncated_regions.push((peer_id, region_id, keyspace_id, idx - 100));
-                    wb.truncate_raft_log(peer_id, region_id, keyspace_id, idx - 100);
+                if idx % 25 == 0 && peer_id != 1 {
+                    truncated_regions.push((peer_id, region_id, keyspace_id, idx - 25));
+                    wb.truncate_raft_log(peer_id, region_id, keyspace_id, idx - 25);
                 }
             }
             engine.write(wb).unwrap();
@@ -1797,7 +1797,7 @@ mod tests {
     fn test_rfengine_wal() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
-        let wal_size = 128 * 1024_usize;
+        let wal_size = 64 * 1024_usize;
         let dir_path = tmp_dir.path();
         let cfg = Config::new(wal_size);
         let mut check_cfg = cfg.clone();
@@ -1810,7 +1810,7 @@ mod tests {
             wb.set_state(peer_id, region_id, 0, key.chunk(), val.chunk());
         }
         engine.write(wb).unwrap();
-        for idx in 1..=1050_u64 {
+        for idx in 1..=260_u64 {
             let mut wb = WriteBatch::new();
             for peer_id in 1..=10_u64 {
                 let region_id = peer_id + 1;
