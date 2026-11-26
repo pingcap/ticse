@@ -1409,6 +1409,18 @@ impl<T> ThroughputFairQueue<T> {
             .filter(|queue| !queue.tasks.is_empty())
             .count()
     }
+
+    #[cfg(test)]
+    fn reset_for_test(&mut self) {
+        self.keyspaces.clear();
+        self.pending_peers.clear();
+        self.barriers.clear();
+        self.blocked_heads.clear();
+        self.next_sequence = 0;
+        self.max_throughput = 0;
+        self.len = 0;
+        self.pushes_since_cleanup = 0;
+    }
 }
 
 enum PersistQueue {
@@ -2493,6 +2505,24 @@ mod tests {
             }
         }
 
+        fn is_canonical_owners(owners: &[Option<(u64, u32)>; UNITS]) -> bool {
+            let mut max_peer = 0_u64;
+            let mut next_keyspace = 0_u32;
+            for &(peer, keyspace) in owners.iter().flatten() {
+                if peer > max_peer + 1 {
+                    return false;
+                }
+                max_peer = max_peer.max(peer);
+                if keyspace > next_keyspace {
+                    return false;
+                }
+                if keyspace == next_keyspace {
+                    next_keyspace += 1;
+                }
+            }
+            true
+        }
+
         let mut plans = Vec::new();
         interleavings(0, 0, &mut [false; UNITS * 2], &mut plans);
         assert_eq!(plans.len(), 42);
@@ -2502,6 +2532,12 @@ mod tests {
         let mut observed_refused_unit = false;
         let mut observed_oversized_unit = false;
         let mut observed_exact_fit = false;
+        // Peer IDs and keyspace IDs are symmetric under relabeling (task sequence
+        // numbers are strictly unique, so keyspace ID tie-breaking is never
+        // reached). Testing only canonical owner sequences covers every
+        // distinct interleaving equivalence class.
+        let mut queue = ThroughputFairQueue::new(4, 8);
+        let barrier_now = StdInstant::now();
         for mut encoded in 0..ALPHABET.pow(UNITS as u32) {
             let mut owners = [None; UNITS];
             for owner in &mut owners {
@@ -2511,13 +2547,16 @@ mod tests {
                     *owner = Some((1 + symbol as u64 / 3, symbol as u32 % 3));
                 }
             }
+            if !is_canonical_owners(&owners) {
+                continue;
+            }
             for costs in cost_patterns {
                 for plan in &plans {
                     for limit in [0_u64, 4, 64, 128, u64::MAX] {
                         // Costs straddle both precharge and rejoin-credit thresholds.
                         // The oracle below uses only semantic predecessor relations;
                         // it does not reproduce ledger selection or migration fencing.
-                        let mut queue = ThroughputFairQueue::new(4, 8);
+                        queue.reset_for_test();
                         let mut pushed = 0;
                         let mut batch_bytes = 0_u64;
                         let mut batch_units = 0;
@@ -2574,7 +2613,7 @@ mod tests {
                                 persisted[..selected].contains(&false);
                             persisted[selected] = true;
                             if barrier {
-                                queue.finish_barrier(StdInstant::now());
+                                queue.finish_barrier(barrier_now);
                             }
                             if barrier || batch_bytes >= limit {
                                 batch_bytes = 0;
@@ -2589,7 +2628,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(traces, 10_588_410);
+        assert_eq!(traces, 921_060);
         assert!(observed_refused_unit);
         assert!(observed_oversized_unit);
         assert!(observed_exact_fit);
