@@ -153,10 +153,13 @@ fn tracked_fts_indexes_from_shard_meta(shard_meta: &kvengine::ShardMeta) -> Trac
 
 /// Compare FTS indexes for commit merge.
 ///
-/// The source initial flush can persist legacy `index_fields` filled from
-/// schema at runtime, while the target Raft `ShardMeta` still has empty fields.
-/// Ignore that difference only for matching legacy layouts. Compare all
-/// layout values and populated target fields exactly.
+/// When building runtime `ShardData`, `sync_tracked_index_layouts` can fill
+/// empty legacy `index_fields` from schema. The source initial flush exports
+/// those fields in a change set that updates its persisted Raft `ShardMeta`.
+/// `schedule_merge` serializes that metadata into `CommitMerge.source_meta`.
+/// The target Raft `ShardMeta` can still have empty fields. Ignore that
+/// difference only for matching legacy layouts. Compare all layout values
+/// and populated target fields exactly.
 fn has_consistent_commit_merge_fts_indexes(
     mut source: TrackedFtsIndexMap,
     target: &TrackedFtsIndexMap,
