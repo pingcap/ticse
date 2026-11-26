@@ -7,6 +7,8 @@ description: Review production-critical changes for correctness, regressions, an
 
 Review whether the change solves its intended problem without introducing unacceptable correctness, security, compatibility, reliability, performance, or maintainability risks. Follow the repository's engineering guidance and investigate surrounding code as needed to support the conclusions.
 
+Default to static review. Routine tests can run in GitHub Actions. Run local test commands only when the user explicitly requests them or when a specific issue found during review needs test evidence. In the latter case, run the narrowest test that can resolve the issue.
+
 First assess the approach's benefits and costs, reading only enough code and context to evaluate the design. When the costs are substantial in their own right or the benefits do not significantly outweigh the costs, investigate alternatives that meet the same requirements.
 
 Prefer simpler solutions and the smallest necessary production-code diff when evaluating the current approach, alternatives, and recommended fixes. Preserve correctness and requirements; avoid unnecessary abstractions, refactoring, or scope expansion.
@@ -40,6 +42,7 @@ If the evidence supports a clearly better alternative, stop before detailed impl
 - For each finding, give a confidence level (`high`, `medium`, or `low`) with a brief evidence-based explanation, a recommended fix, and the fix's implementation cost and tradeoffs. Estimate the lines of code that would change as a rough range, separating production code from tests; state key assumptions and avoid false precision.
 - Summarize the approach's benefits and costs, including any alternatives investigated and their tradeoffs.
 - Include material costs, residual risks, and validation gaps where relevant. Distinguish checks actually performed from suggested tests. Avoid empty checklist sections and generic advice.
+- Always include `### Tradeoffs requiring human judgment` immediately before the verdict. Use one short paragraph to state the decision and only the costs or consequences that could change it. If there are none, write only “No material tradeoffs or costs require human judgment.” in the report’s language.
 - End with exactly one verdict, `approved` or `require change`, and a concise rationale. Use `require change` for issues that must be fixed before approval; make any uncertainty that prevents approval explicit.
 
 Choose a concise report structure appropriate to the change. Return a link to the report and its verdict.
