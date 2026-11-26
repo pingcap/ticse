@@ -97,7 +97,8 @@ impl BackupWorker {
 
         let mut worker = LazyWorker::new("backup-worker");
         let scheduler = worker.scheduler();
-        let runner = BackupRunner::new(config, pd_client, periodic_backup_interval, batch_interval);
+        let mut runner =
+            BackupRunner::new(config, pd_client, periodic_backup_interval, batch_interval);
         runner.init();
         let ok = worker.start_with_timer(runner);
         assert!(ok);
@@ -191,6 +192,7 @@ struct BackupRunner {
 
     last_backup_time: Instant, // The `backup_time` of last batch.
     last_backup_ts: u64,       // The `backup_ts` of last successful backup.
+    min_protected_ts: Option<u64>,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<Arc<dyn PdMetaProvider>>,
 
@@ -229,6 +231,7 @@ impl BackupRunner {
             batch_interval,
             last_backup_time: Instant::now() - MIN_BACKUP_INTERVAL,
             last_backup_ts: 0,
+            min_protected_ts: None,
             last_backup_meta: None,
             pd_meta_provider,
             pending_reqs: vec![],
@@ -237,10 +240,11 @@ impl BackupRunner {
         }
     }
 
-    fn init(&self) {
+    fn init(&mut self) {
         if self.periodic_backup_enabled() {
             match backup::init_service_safe_point(self.pd_client.as_ref()) {
                 Ok(safe_point) => {
+                    self.min_protected_ts = Some(safe_point);
                     info!("backup worker: init service safe point: {}", safe_point);
                 }
                 Err(e) => {
@@ -289,6 +293,17 @@ impl BackupRunner {
                 return;
             }
         };
+        if let Some(min_ts) = self.min_protected_ts {
+            if backup_ts < min_ts {
+                info!(
+                    "backup worker: backup_ts is behind pinned global gc barrier, deferring batch";
+                    "backup_ts" => backup_ts,
+                    "barrier_ts" => min_ts,
+                );
+                self.pending_reqs = reqs;
+                return;
+            }
+        }
 
         let batch = BackupBatch {
             reqs,
@@ -388,13 +403,20 @@ impl BackupRunner {
     fn try_update_service_safe_point(&mut self, backup_ts: u64) {
         let pd_client = self.pd_client.as_ref();
         match update_service_safe_point(pd_client, backup_ts) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.min_protected_ts = None;
+            }
             Err(Error::PdError(pd_client::Error::UnsafeGlobalGcBarrier { requested, message })) => {
                 error!("backup worker: backup_ts is behind global gc barrier floor, re-pinning";
                     "backup_ts" => backup_ts, "requested" => %requested, "msg" => %message);
                 NATIVE_BR_BACKUP_ERROR.inc();
-                if let Err(err) = backup::init_service_safe_point(pd_client) {
-                    error!("backup worker: failed to re-pin global gc barrier"; "err" => ?err);
+                match backup::init_service_safe_point(pd_client) {
+                    Ok(new_ts) => {
+                        self.min_protected_ts = Some(new_ts);
+                    }
+                    Err(err) => {
+                        error!("backup worker: failed to re-pin global gc barrier"; "err" => ?err);
+                    }
                 }
             }
             Err(err) => {
@@ -444,6 +466,7 @@ impl RunnableWithTimer for BackupRunner {
 
         if self.periodic_backup_enabled()
             && self.last_backup_time.saturating_elapsed() >= self.periodic_backup_interval
+            && !self.pending_reqs.iter().any(|req| req.cb.is_none())
         {
             self.pending_reqs.push(BackupRequest::new_periodic_backup());
         }
@@ -519,6 +542,7 @@ mod tests {
         runner.init();
         let initial_barrier = pd.global_gc_barrier("native_br").unwrap();
         assert_eq!(initial_barrier.0, ts(2));
+        assert_eq!(runner.min_protected_ts, Some(ts(2)));
 
         pd.advance_global_gc_barrier_clock(Duration::from_secs(1));
         pd.set_tso_window_floor(Some(ts(6)));
@@ -527,19 +551,60 @@ mod tests {
         let renewed = pd.global_gc_barrier("native_br").unwrap();
         assert_eq!(renewed.0, ts(2));
         assert!(renewed.1.unwrap() >= initial_barrier.1.unwrap() + Duration::from_secs(1));
+        assert_eq!(runner.min_protected_ts, Some(ts(2)));
         assert!(NATIVE_BR_BACKUP_ERROR.get() > errors);
 
         runner.try_update_service_safe_point(ts(3));
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, ts(3));
+        assert_eq!(runner.min_protected_ts, None);
 
         pd.advance_global_gc_barrier_clock(Duration::from_secs(12 * 60 * 60 + 1));
         let errors = NATIVE_BR_BACKUP_ERROR.get();
         runner.try_update_service_safe_point(ts(5));
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, ts(6));
+        assert_eq!(runner.min_protected_ts, Some(ts(6)));
         assert!(NATIVE_BR_BACKUP_ERROR.get() > errors);
 
         runner.try_update_service_safe_point(ts(7));
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, ts(7));
+        assert_eq!(runner.min_protected_ts, None);
+    }
+
+    #[test]
+    fn test_periodic_backup_defers_batch_until_backup_ts_reaches_pinned_barrier() {
+        let pd = Arc::new(TestPdClient::new(1, false));
+        pd.set_bootstrap(true);
+        let ts = |seconds: u64| TimeStamp::compose(seconds * 1000, 0).into_inner();
+        pd.set_tso_window_floor(Some(ts(5)));
+        pd.set_group_tso(0, ts(2));
+        let mut runner = BackupRunner::new(
+            BackupConfig::default(),
+            pd.clone(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        runner.init();
+        assert_eq!(runner.min_protected_ts, Some(ts(5)));
+
+        // Repeated ticks while backup_ts < B keep a single deferred periodic request
+        // without creating a batch.
+        runner.on_timeout();
+        runner.on_timeout();
+        assert_eq!(runner.pending_reqs.len(), 1);
+        assert!(runner.pending_batches.is_empty());
+
+        // Once backup_ts catches up to B, gather_batch creates a batch immediately.
+        pd.set_group_tso(0, ts(5));
+        runner.gather_batch();
+        assert!(runner.pending_reqs.is_empty());
+        assert_eq!(runner.pending_batches.len(), 1);
+        assert_eq!(runner.pending_batches[0].backup_ts, ts(5));
+
+        let errors = NATIVE_BR_BACKUP_ERROR.get();
+        runner.try_update_service_safe_point(ts(5));
+        assert_eq!(NATIVE_BR_BACKUP_ERROR.get(), errors);
+        assert_eq!(runner.min_protected_ts, None);
+        assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, ts(5));
     }
 
     #[test]

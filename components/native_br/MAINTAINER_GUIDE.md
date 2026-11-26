@@ -249,8 +249,9 @@ Key design choices:
   - One backup owner writes the shared `"native_br"` ID via `SetGlobalGCBarrier`.
     A PD that returns gRPC `UNIMPLEMENTED` uses the V1 service safepoint path.
   - `backup_cluster` updates protection after a successful backup. The periodic
-    `BackupWorker` also pins it at initialization. If PD rejects an update
-    below its admission floor, the owner asks PD to select a point.
+    `BackupWorker` also pins it at initialization, defers batches until
+    `backup_ts` reaches the pinned barrier, and asks PD to select a new point if
+    an update is rejected below its admission floor.
   - With `periodic_backup_interval == 0`, instant worker requests skip shared
     GC barrier management.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up

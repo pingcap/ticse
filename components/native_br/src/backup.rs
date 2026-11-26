@@ -279,16 +279,7 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
         }
         Err(err) => Err(err),
     };
-    result.map_err(|err| {
-        if matches!(err, pd_client::Error::UnsafeGlobalGcBarrier { .. }) {
-            warn!("unsafe global gc barrier timestamp";
-                "safepoint" => safepoint, "err" => %err);
-        } else {
-            error!("fail to update backup gc protection";
-                "service_id" => BACKUP_GC_SERVICE_NAME, "safepoint" => safepoint, "err" => ?err);
-        }
-        Error::PdError(err)
-    })
+    result.map_err(Error::PdError)
 }
 
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
@@ -891,21 +882,17 @@ mod tests {
 
             pd.set_tso_window_floor(Some(ts(3)));
             pd.set_global_gc_barrier_unimplemented(false);
-            pd.set_retire_v1_native_br(true);
             assert_eq!(init_service_safe_point(&pd).unwrap(), ts(3));
             update_service_safe_point(&pd, ts(4)).unwrap();
             assert_eq!(
                 pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
                 ts(4)
             );
-            assert!(pd.get_gc_service_safe_points().iter().any(|point| {
-                point.service == BACKUP_GC_SERVICE_NAME && point.safe_point == ts(2)
-            }));
         }
     }
 
     #[test]
-    fn test_service_safe_point_retries_native_on_next_call_after_leader_change() {
+    fn test_service_safe_point_switches_to_native_after_mid_call_leader_change() {
         struct SwitchingPd(Arc<TestPdClient>);
 
         impl GetSecurityManager for SwitchingPd {}
@@ -922,7 +909,6 @@ mod tests {
                     let result = inner.set_global_gc_barrier(id, ts, ttl).await;
                     if matches!(result, Err(PdError::RpcUnimplemented(_))) {
                         inner.set_global_gc_barrier_unimplemented(false);
-                        inner.set_retire_v1_native_br(true);
                     }
                     result
                 })
@@ -944,30 +930,30 @@ mod tests {
 
         let floor = TimeStamp::compose(1_000, 0).into_inner();
         let update_ts = TimeStamp::compose(2_000, 0).into_inner();
+        let next_ts = TimeStamp::compose(3_000, 0).into_inner();
         for init in [true, false] {
             let pd = SwitchingPd(Arc::new(bootstrapped_pd()));
             pd.0.set_tso_window_floor(Some(floor));
             pd.0.set_global_gc_barrier_unimplemented(true);
-            let pin = || {
-                if init {
-                    init_service_safe_point(&pd)
-                } else {
-                    update_service_safe_point(&pd, update_ts).map(|()| update_ts)
-                }
+            let expected = if init {
+                assert_eq!(init_service_safe_point(&pd).unwrap(), floor);
+                floor
+            } else {
+                update_service_safe_point(&pd, update_ts).unwrap();
+                update_ts
             };
-            let err = pin().unwrap_err();
-            assert!(matches!(err, Error::PdError(PdError::Other(_))));
-            assert!(
-                err.to_string()
-                    .contains("global native_br service safe point is retired")
-            );
-            assert!(pd.0.global_gc_barrier(BACKUP_GC_SERVICE_NAME).is_none());
-            let expected = if init { floor } else { update_ts };
-            assert_eq!(pin().unwrap(), expected);
             assert_eq!(
                 pd.0.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
                 expected
             );
+
+            // Subsequent calls go directly through native SetGlobalGCBarrier.
+            update_service_safe_point(&pd, next_ts).unwrap();
+            assert_eq!(
+                pd.0.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
+                next_ts
+            );
+            assert_eq!(init_service_safe_point(&pd).unwrap(), next_ts);
         }
     }
 
@@ -996,9 +982,10 @@ mod tests {
                 requested,
                 message: "unsafe barrier".to_owned(),
             },
-            |requested| PdError::GlobalGcBarrierBehindTxnSafePoint {
-                requested,
-                message: "behind txn safe point".to_owned(),
+            |_| {
+                PdError::Other(
+                    "[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint] behind txn safe point".into(),
+                )
             },
             |_| {
                 PdError::Grpc(grpcio::Error::RpcFailure(grpcio::RpcStatus::new(
