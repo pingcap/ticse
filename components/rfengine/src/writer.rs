@@ -947,7 +947,7 @@ mod tests {
     fn test_double_writer() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
-        let wal_size = 512 * 1024_usize;
+        let wal_size = 128 * 1024_usize;
         let dir_path = tmp_dir.path();
         let sync_wal_path = dir_path.join("wal-sync");
         let wal_secondary_path = dir_path.join("wal-secondary");
@@ -956,11 +956,13 @@ mod tests {
         cfg.wal_secondary_dir = wal_secondary_path.to_str().unwrap().to_owned();
         let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
         prepare_rfengine(&engine);
-        // Stop the worker to make compaction fall behind, to cover the case that two
-        // writers on different epoch.
-        engine.stop_worker(true);
+        // Drain pending compaction before stopping the worker so `compacted_epoch`
+        // starts at `epoch - 1` and subsequent uncompacted writes stay below
+        // `epoch_rotate_len`, avoiding a rotation deadlock while still covering
+        // two writers across different epochs.
+        engine.stop_worker(false);
         let mut rnd = rand::thread_rng();
-        prepare_rfengine_with_idx(&engine, 1051, 1051 + rnd.gen_range(0..300));
+        prepare_rfengine_with_idx(&engine, 261, 261 + rnd.gen_range(0..60));
         let (epoch, file_off) = get_epoch_file_off(&engine);
         let manifest_epoch = engine.compacted_epoch.load(SeqCst);
         info!(
