@@ -139,8 +139,7 @@ impl<E: Engine> Endpoint<E> {
             is_remote = tracker.req_info.is_remote;
         });
         if is_remote {
-            // An offloaded codec adds its CPU to this task's recorder, which
-            // reports it with the task's own poll CPU when the task finishes.
+            // Share the request's CPU recorder with offloaded decodes.
             handler.set_codec_metering(CodecTaskMetering {
                 resource_tag,
                 cpu_recorder: poll_cpu_recorder

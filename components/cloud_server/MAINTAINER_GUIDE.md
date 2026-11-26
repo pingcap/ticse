@@ -1057,12 +1057,12 @@ pool, with the same per-keyspace backlog and execution capacity, as
 BatchCommands. Eligibility uses the received body length, the wait shares the
 request deadline, and the codec metrics label it `client_decode`. An offloaded
 decode runs under the tag of the request's read-pool task, so TopSQL and
-load-based split still charge its CPU to the request. The worker also adds the
-decode's CPU time to that task's poll CPU recorder before returning the result,
-so resource control counts it once with the request, as for an inline decode.
-A body waits for codec capacity only while it is charged to the coprocessor
-memory quota (`server.end-point-memory-quota`), so queued bodies stay within
-that quota; a body the quota cannot cover is decoded inline.
+load-based split still charge its CPU to the request. Resource control reports
+the combined CPU once the request and its decode release their shared recorder.
+The endpoint memory reservation (`server.end-point-memory-quota`) follows the
+queued body and its result through delivery or cancellation. If a body exceeds
+the available quota, the caller tries the shared codec permit once. It decodes
+inline on success and returns the memory quota error when the permit is busy.
 
 TiKV builds the request body on the request's read-pool task and reuses it
 across HTTP retries.

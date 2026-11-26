@@ -27,6 +27,7 @@ use std::{
 
 use cpu_time::ThreadTime;
 use futures::{
+    FutureExt,
     channel::oneshot,
     future,
     stream::{self, Stream, StreamExt},
@@ -62,8 +63,8 @@ pub struct CodecTaskMetering {
     pub resource_tag: ResourceMeteringTag,
     /// The originating read-pool task's CPU recorder, if the task records its
     /// poll CPU. A worker adds the codec's thread CPU time to it before
-    /// returning the result, so the task reports that time once, together with
-    /// its own poll CPU, when it finishes.
+    /// returning the result. The recorder combines it with the request's own
+    /// poll CPU, including when the request times out during decoding.
     pub cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
 }
 
@@ -551,6 +552,18 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
         }
     }
 
+    /// Runs a synchronous codec on the caller if the keyspace can acquire
+    /// shared execution capacity immediately. An uncharged body cannot wait.
+    pub(crate) fn try_run_inline<T>(
+        &self,
+        keyspace_id: u32,
+        codec: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let ctx = self.registry.get(keyspace_id);
+        let (_permit, _) = ctx.heavy_codec_limiter.acquire().now_or_never()?;
+        Some(codec())
+    }
+
     /// Runs a codec over stream inputs and returns outputs with processed
     /// bytes.
     ///
@@ -835,9 +848,6 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
                         };
                         let timer = ThreadTime::now();
                         let result = C::codec(input);
-                        // Record before the caller receives the result and
-                        // can finish. A caller that has already finished,
-                        // for example on its deadline, no longer reports.
                         cpu_recorder.observe_poll_cpu_time(timer.elapsed());
                         result
                     })
