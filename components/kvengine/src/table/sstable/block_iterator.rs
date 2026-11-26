@@ -153,7 +153,10 @@ impl BlockIterator {
 
     /// Returns the logical payload length, excluding user metadata.
     pub(super) fn value_len(&self) -> usize {
-        self.val_addr.len() - self.user_meta_len as usize
+        self.val_addr
+            .len()
+            .checked_sub(self.user_meta_len as usize)
+            .expect("block value is shorter than user metadata")
     }
 
     pub(super) fn value(&self) -> Value {
