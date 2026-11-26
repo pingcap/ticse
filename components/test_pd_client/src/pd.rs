@@ -422,9 +422,7 @@ struct PdCluster {
     global_gc_barriers: HashMap<String, (u64, Option<StdInstant>)>,
     global_gc_barrier_clock_offset: Duration,
     tso_window_floor: Option<u64>,
-    unified_txn_safe_point: u64,
     global_gc_barrier_unimplemented: bool,
-    retire_v1_native_br: bool,
     keyspace_service_safe_points: HashMap<u32, HashMap<String, GcServiceSafePoint>>,
     min_resolved_ts: u64,
     keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>,
@@ -475,9 +473,7 @@ impl PdCluster {
             global_gc_barriers: HashMap::default(),
             global_gc_barrier_clock_offset: Duration::ZERO,
             tso_window_floor: Some(0),
-            unified_txn_safe_point: 0,
             global_gc_barrier_unimplemented: false,
-            retire_v1_native_br: false,
             keyspace_service_safe_points: HashMap::default(),
             keyspace_info_provider: None,
             keyspace_gc_states: HashMap::default(),
@@ -943,6 +939,20 @@ impl PdCluster {
             .min()
     }
 
+    fn global_gc_barrier_floor(&self, now: StdInstant) -> Result<u64> {
+        if let Some(ts) = self.min_active_global_gc_barrier(now) {
+            return Ok(ts);
+        }
+        let window = self
+            .tso_window_floor
+            .ok_or_else(|| -> Error { box_err!("missing persisted TSO window") })?;
+        let unified_txn_safe_point = self
+            .keyspace_gc_states
+            .get(&NULL_KEYSPACE_ID)
+            .map_or(0, |state| state.txn_safe_point.into_inner());
+        Ok(window.max(unified_txn_safe_point).max(self.gc_safe_point))
+    }
+
     fn set_global_gc_barrier(
         &mut self,
         barrier_id: String,
@@ -962,24 +972,7 @@ impl PdCluster {
         }
 
         let now = self.global_gc_barrier_now();
-        let floor = match self.min_active_global_gc_barrier(now) {
-            Some(ts) => ts,
-            None => {
-                let window = self
-                    .tso_window_floor
-                    .ok_or_else(|| -> Error { box_err!("missing persisted TSO window") })?;
-                window
-                    .max(self.unified_txn_safe_point)
-                    .max(self.gc_safe_point)
-                    .max(
-                        self.keyspace_gc_states
-                            .values()
-                            .map(|state| state.txn_safe_point.into_inner())
-                            .max()
-                            .unwrap_or(0),
-                    )
-            }
-        };
+        let floor = self.global_gc_barrier_floor(now)?;
         let ts = if requested.is_zero() {
             floor
         } else {
@@ -1086,9 +1079,6 @@ impl PdCluster {
             .max(old_txn_safe_point);
         state.txn_safe_point = new_txn_safe_point;
         let changed = state.clone();
-        if keyspace_id == NULL_KEYSPACE_ID {
-            self.unified_txn_safe_point = new_txn_safe_point.into_inner();
-        }
         if old_txn_safe_point != new_txn_safe_point {
             self.publish_gc_state(changed);
         }
@@ -1928,11 +1918,6 @@ impl TestPdClient {
         self.cluster.wl().global_gc_barrier_unimplemented = unimplemented;
     }
 
-    /// Toggle the retirement of the V1 `native_br` service safe point.
-    pub fn set_retire_v1_native_br(&self, retired: bool) {
-        self.cluster.wl().retire_v1_native_br = retired;
-    }
-
     /// Advance the clock used to check global barrier expiration.
     pub fn advance_global_gc_barrier_clock(&self, offset: Duration) {
         self.cluster.wl().global_gc_barrier_clock_offset += offset;
@@ -1950,8 +1935,35 @@ impl TestPdClient {
         ttl: Duration,
     ) -> Result<u64> {
         let mut cluster = self.cluster.wl();
-        if cluster.retire_v1_native_br && name == "native_br" {
-            return Err(box_err!("global native_br service safe point is retired"));
+        if !cluster.global_gc_barrier_unimplemented && name == "native_br" {
+            if !cluster.is_bootstraped {
+                return Err(Error::ClusterNotBootstrapped(cluster.meta.get_id()));
+            }
+            if ttl.is_zero() {
+                cluster.global_gc_barriers.remove(&name);
+                cluster.refresh_gc_safe_point();
+                return Ok(0);
+            }
+            return match cluster.set_global_gc_barrier(name, safe_point, ttl) {
+                Ok(ts) => {
+                    if ts > safe_point {
+                        Err(Error::UnsafeServiceGcSafePoint {
+                            requested: safe_point,
+                            current_minimal: ts,
+                        })
+                    } else {
+                        Ok(ts.into_inner())
+                    }
+                }
+                Err(Error::UnsafeGlobalGcBarrier { requested, .. }) => {
+                    let floor = cluster.global_gc_barrier_floor(cluster.global_gc_barrier_now())?;
+                    Err(Error::UnsafeServiceGcSafePoint {
+                        requested,
+                        current_minimal: floor.into(),
+                    })
+                }
+                Err(err) => Err(err),
+            };
         }
         if ttl.is_zero() {
             cluster.remove_gc_service_safe_point(&name);
@@ -3393,7 +3405,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_global_gc_barrier_floor_includes_keyspace_txn_safe_point() {
+    async fn test_global_gc_barrier_floor_uses_window_without_scanning_keyspaces() {
         let pd = TestPdClient::new(1, false);
         pd.set_bootstrap(true);
         let keyspace_id = 1;
@@ -3414,6 +3426,9 @@ mod tests {
         );
         let ttl = Duration::from_secs(60);
 
+        // Admission does not scan keyspace-level txn safe points; it relies on
+        // the persisted TSO window and the unified GC scope.
+        pd.set_tso_window_floor(Some(45));
         assert!(matches!(
             pd.set_global_gc_barrier("backup".to_owned(), 40.into(), ttl)
                 .await,
@@ -3423,7 +3438,35 @@ mod tests {
             .set_global_gc_barrier("backup".to_owned(), TimeStamp::zero(), ttl)
             .await
             .unwrap();
-        assert_eq!(selected.into_inner(), 60);
+        assert_eq!(selected.into_inner(), 45);
+    }
+
+    #[tokio::test]
+    async fn test_v1_native_br_routes_to_global_gc_barrier_when_native_is_enabled() {
+        let pd = TestPdClient::new(1, false);
+        pd.set_bootstrap(true);
+        let ttl = Duration::from_secs(60);
+        pd.set_tso_window_floor(Some(50));
+
+        assert!(matches!(
+            pd.update_service_safe_point("native_br".to_owned(), 40.into(), ttl)
+                .await,
+            Err(Error::UnsafeServiceGcSafePoint {
+                requested,
+                current_minimal,
+            }) if requested.into_inner() == 40 && current_minimal.into_inner() == 50
+        ));
+        assert!(pd.global_gc_barrier("native_br").is_none());
+
+        pd.update_service_safe_point("native_br".to_owned(), 60.into(), ttl)
+            .await
+            .unwrap();
+        assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, 60);
+
+        pd.update_service_safe_point("native_br".to_owned(), TimeStamp::zero(), Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(pd.global_gc_barrier("native_br").is_none());
     }
 
     #[tokio::test]

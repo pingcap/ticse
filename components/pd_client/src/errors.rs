@@ -22,11 +22,6 @@ pub enum Error {
         requested: txn_types::TimeStamp,
         message: String,
     },
-    #[error("global gc barrier ts {requested} is behind txn safe point: {message}")]
-    GlobalGcBarrierBehindTxnSafePoint {
-        requested: txn_types::TimeStamp,
-        message: String,
-    },
     #[error("keyspace not found: {0}")]
     KeyspaceNotFound(u32),
     #[error("keyspace not found: requested {requested}, got {returned}")]
@@ -84,7 +79,6 @@ impl Error {
             | Error::Incompatible
             | Error::RpcUnimplemented(_)
             | Error::UnsafeGlobalGcBarrier { .. }
-            | Error::GlobalGcBarrierBehindTxnSafePoint { .. }
             | Error::UnsafeServiceGcSafePoint { .. } => false,
             e @ Error::SplitRegionsNotFinished { .. } => {
                 debug_assert!(false, "unreachable: {:?}", e);
@@ -116,9 +110,7 @@ impl ErrorCodeExt for Error {
             Error::StoreTombstone(_) => error_code::pd::STORE_TOMBSTONE,
             Error::GlobalConfigNotFound(_) => error_code::pd::GLOBAL_CONFIG_NOT_FOUND,
             Error::DataCompacted(_) => error_code::pd::DATA_COMPACTED,
-            Error::UnsafeServiceGcSafePoint { .. }
-            | Error::UnsafeGlobalGcBarrier { .. }
-            | Error::GlobalGcBarrierBehindTxnSafePoint { .. } => {
+            Error::UnsafeServiceGcSafePoint { .. } | Error::UnsafeGlobalGcBarrier { .. } => {
                 error_code::pd::STALE_SERVICE_GC_SAFE_POINT
             }
             Error::ChannelDrop => error_code::pd::CHANNEL_DROP,

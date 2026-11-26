@@ -90,12 +90,6 @@ fn decode_set_global_gc_barrier_response(
                 message: message.to_owned(),
             });
         }
-        if message.contains("[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint]") {
-            return Err(Error::GlobalGcBarrierBehindTxnSafePoint {
-                requested,
-                message: message.to_owned(),
-            });
-        }
     }
 
     check_resp_header(header)?;
@@ -1614,7 +1608,6 @@ impl PdClient for RpcClient {
         ttl: Duration,
     ) -> PdFuture<()> {
         let begin = Instant::now();
-        let is_native_br = name == "native_br";
         let mut req = pdpb::UpdateServiceGcSafePointRequest::default();
         req.set_header(self.header());
         req.set_service_id(name.into());
@@ -1634,18 +1627,7 @@ impl PdClient for RpcClient {
                     })
             };
             Box::pin(async move {
-                let resp = handler.await.map_err(|err| match err {
-                    grpcio::Error::RpcFailure(status)
-                        if is_native_br
-                            && status.code() == grpcio::RpcStatusCode::UNKNOWN
-                            && status
-                                .message()
-                                .contains("global native_br service safe point is retired") =>
-                    {
-                        Error::Other(status.message().to_owned().into())
-                    }
-                    err => Error::Grpc(err),
-                })?;
+                let resp = handler.await?;
                 PD_REQUEST_HISTOGRAM_VEC
                     .with_label_values(&["update_service_safe_point"])
                     .observe(duration_to_sec(begin.saturating_elapsed()));
@@ -2215,43 +2197,39 @@ mod tests {
         ));
 
         resp.mut_header().mut_error().set_type(ErrorType::Unknown);
-        for (message, unsafe_barrier) in [
-            ("[PD:gc:ErrGlobalGCBarrierTSUnsafe] unsafe timestamp", true),
-            (
-                "[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint] behind txn safe point",
-                false,
-            ),
+        let unsafe_message = "[PD:gc:ErrGlobalGCBarrierTSUnsafe] unsafe timestamp";
+        resp.mut_header()
+            .mut_error()
+            .set_message(unsafe_message.to_owned());
+        let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();
+        match &err {
+            Error::UnsafeGlobalGcBarrier {
+                requested: ts,
+                message,
+            } => {
+                assert_eq!(*ts, requested);
+                assert_eq!(message, unsafe_message);
+            }
+            _ => panic!("unexpected error: {:?}", err),
+        }
+        assert!(!err.retryable());
+        assert_eq!(
+            err.error_code(),
+            error_code::pd::STALE_SERVICE_GC_SAFE_POINT
+        );
+
+        for message in [
+            "[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint] behind txn safe point",
+            "unknown",
         ] {
             resp.mut_header()
                 .mut_error()
                 .set_message(message.to_owned());
             let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();
-            let (ts, actual_message) = match &err {
-                Error::UnsafeGlobalGcBarrier { requested, message } if unsafe_barrier => {
-                    (requested, message)
-                }
-                Error::GlobalGcBarrierBehindTxnSafePoint { requested, message }
-                    if !unsafe_barrier =>
-                {
-                    (requested, message)
-                }
-                _ => panic!("unexpected error: {:?}", err),
-            };
-            assert_eq!(*ts, requested);
-            assert_eq!(actual_message, message);
+            assert!(matches!(err, Error::Other(_)));
             assert!(!err.retryable());
-            assert_eq!(
-                err.error_code(),
-                error_code::pd::STALE_SERVICE_GC_SAFE_POINT
-            );
+            assert!(err.to_string().contains(message));
         }
-
-        resp.mut_header()
-            .mut_error()
-            .set_message("unknown".to_owned());
-        let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();
-        assert!(matches!(err, Error::Other(_)));
-        assert!(err.to_string().contains("unknown"));
 
         resp.mut_header().clear_error();
         let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();

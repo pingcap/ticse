@@ -450,15 +450,20 @@ impl PdMocker for Service {
             }) => resp.set_min_safe_point(current_minimal.into_inner()),
             Err(e) => return Some(Err(e.to_string())),
         }
-        let service_id = self
-            .inner
-            .get_gc_service_safe_points()
-            .into_iter()
-            .min_by_key(|point| point.safe_point)
-            .map_or_else(
-                || req.get_service_id().to_vec(),
-                |point| point.service.into_bytes(),
-            );
+        let service_id = if req.get_service_id() == b"native_br"
+            && self.inner.global_gc_barrier("native_br").is_some()
+        {
+            b"gc_worker".to_vec()
+        } else {
+            self.inner
+                .get_gc_service_safe_points()
+                .into_iter()
+                .min_by_key(|point| point.safe_point)
+                .map_or_else(
+                    || req.get_service_id().to_vec(),
+                    |point| point.service.into_bytes(),
+                )
+        };
         resp.set_service_id(service_id);
         resp.set_ttl(req.get_ttl());
         Some(Ok(resp))
@@ -507,6 +512,10 @@ mod tests {
 
         pd.set_bootstrap(true);
         pd.set_gc_safe_point(50).unwrap();
+
+        // On legacy Starter PD (without SetGlobalGCBarrier), V1 native_br updates
+        // the legacy service safe point table.
+        pd.set_global_gc_barrier_unimplemented(true);
         let resp = service.update_service_gc_safe_point(&req).unwrap().unwrap();
         assert!(!resp.get_header().has_error());
         assert_eq!(resp.get_min_safe_point(), 50);
@@ -519,15 +528,22 @@ mod tests {
         assert_eq!(resp.get_min_safe_point(), 50);
         assert_eq!(resp.get_service_id(), b"gc_worker");
 
-        pd.set_retire_v1_native_br(true);
+        // On Nextgen PD, V1 native_br shares admission with the global GC barrier.
+        pd.set_global_gc_barrier_unimplemented(false);
+        pd.set_tso_window_floor(Some(70));
         req.set_service_id(b"native_br".to_vec());
-        let err = service
-            .update_service_gc_safe_point(&req)
-            .unwrap()
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("global native_br service safe point is retired")
-        );
+        req.set_safe_point(60);
+        let resp = service.update_service_gc_safe_point(&req).unwrap().unwrap();
+        assert!(!resp.get_header().has_error());
+        assert_eq!(resp.get_min_safe_point(), 70);
+        assert_eq!(resp.get_service_id(), b"gc_worker");
+        assert!(pd.global_gc_barrier("native_br").is_none());
+
+        req.set_safe_point(80);
+        let resp = service.update_service_gc_safe_point(&req).unwrap().unwrap();
+        assert!(!resp.get_header().has_error());
+        assert_eq!(resp.get_min_safe_point(), 80);
+        assert_eq!(resp.get_service_id(), b"gc_worker");
+        assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, 80);
     }
 }
