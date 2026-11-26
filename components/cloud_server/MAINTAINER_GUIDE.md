@@ -1057,7 +1057,9 @@ pool, with the same per-keyspace backlog and execution capacity, as
 BatchCommands. Eligibility uses the received body length, the wait shares the
 request deadline, and the codec metrics label it `client_decode`. An offloaded
 decode runs under the tag of the request's read-pool task, so TopSQL and
-load-based split still charge its CPU to the request.
+load-based split still charge its CPU to the request. The worker also adds the
+decode's CPU time to that task's poll CPU recorder before returning the result,
+so resource control counts it once with the request, as for an inline decode.
 
 TiKV builds the request body on the request's read-pool task and reuses it
 across HTTP retries.

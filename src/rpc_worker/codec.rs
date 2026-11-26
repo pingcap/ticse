@@ -46,7 +46,7 @@ use super::pool::{
     RpcTaskType, RpcWorkerError, RpcWorkerPool, RpcWorkerPoolInner, get_keyspace_metrics,
 };
 use crate::{
-    read_pool::ReadPoolHandle,
+    read_pool::{ReadPoolHandle, ReadPoolTaskPollCpuRecorder},
     server::{
         config::RpcWorkerRuntimeConfig, metrics::RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC,
     },
@@ -60,8 +60,11 @@ const CODEC_CHECKPOINT_BYTES: usize = 256 * 1024;
 pub struct CodecTaskMetering {
     /// The originating request's resource metering tag.
     pub resource_tag: ResourceMeteringTag,
-    /// Reports codec CPU independently of the originating task's lifetime.
-    pub report_cpu_time: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
+    /// The originating read-pool task's CPU recorder, if the task records its
+    /// poll CPU. A worker adds the codec's thread CPU time to it before
+    /// returning the result, so the task reports that time once, together with
+    /// its own poll CPU, when it finishes.
+    pub cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
 }
 
 /// A shared semaphore that applies online limit changes during acquisition.
@@ -672,9 +675,10 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// `codec`. Dropping it closes the oneshot receiver so queued workers and
     /// workers waiting for execution capacity can cancel before running.
     ///
-    /// A worker attaches the metering tag while it runs the codec and reports
-    /// its codec CPU to Resource Control if a callback is provided. Inline and
-    /// fallback execution use the caller's own accounting.
+    /// A worker attaches the metering tag while it runs the codec and adds the
+    /// codec's CPU time to the metering CPU recorder, if any. Inline and
+    /// fallback execution run in the caller's polls, which the caller's own
+    /// accounting already covers.
     pub fn dispatch_codec<C, I, O>(
         &self,
         keyspace_id: Option<u32>,
@@ -811,31 +815,34 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             let permit = (ctx, permit);
             // Only the worker receives metering. Fallback uses the caller's
             // own tag and CPU accounting.
-            let run_codec =
-                move |guard: CodecGuard<I, O>, metering: Option<CodecTaskMetering>| async move {
-                    guard
-                        .codec(waited_permit_duration, move |input| {
-                            // Shared execution capacity has been acquired. Release the
-                            // keyspace backlog permit and context before running the codec.
-                            drop(permit);
-                            let tag_guard = metering
-                                .as_ref()
-                                .map(|metering| metering.resource_tag.attach());
-                            let report_cpu_time = metering
-                                .as_ref()
-                                .and_then(|metering| metering.report_cpu_time.as_deref());
-                            let Some(report_cpu_time) = report_cpu_time else {
-                                return C::codec(input);
-                            };
-                            let timer = ThreadTime::now();
-                            let result = C::codec(input);
-                            let cpu_time = timer.elapsed();
-                            drop(tag_guard);
-                            report_cpu_time(cpu_time);
-                            result
-                        })
-                        .await
-                };
+            let run_codec = move |guard: CodecGuard<I, O>, metering: Option<CodecTaskMetering>| async move {
+                guard
+                    .codec(waited_permit_duration, move |input| {
+                        // Shared execution capacity has been acquired. Release the
+                        // keyspace backlog permit and context before running the codec.
+                        drop(permit);
+                        let Some(CodecTaskMetering {
+                            resource_tag,
+                            cpu_recorder,
+                        }) = metering
+                        else {
+                            return C::codec(input);
+                        };
+                        // Detach before the result is delivered to the caller.
+                        let _tag_guard = resource_tag.attach();
+                        let Some(cpu_recorder) = cpu_recorder else {
+                            return C::codec(input);
+                        };
+                        let timer = ThreadTime::now();
+                        let result = C::codec(input);
+                        // Record before the caller receives the result and
+                        // can finish. A caller that has already finished,
+                        // for example on its deadline, no longer reports.
+                        cpu_recorder.observe_poll_cpu_time(timer.elapsed());
+                        result
+                    })
+                    .await
+            };
 
             let Some(pool) = this.upgrade() else {
                 RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC
@@ -2038,8 +2045,17 @@ mod tests {
         }
     }
 
+    /// Counts the CPU samples recorded for a request.
+    #[derive(Debug, Default)]
+    struct CpuSampleCounter(AtomicUsize);
+    impl ReadPoolTaskPollCpuRecorder for CpuSampleCounter {
+        fn observe_poll_cpu_time(&self, _: Duration) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     #[test]
-    fn test_offloaded_codec_is_charged_to_the_request_resource_tag() {
+    fn test_offloaded_codec_is_charged_to_the_request() {
         let (_, registration, tag_factory, recorder) =
             resource_metering::init_recorder(10, true, true);
         let _stop_recorder = tikv_util::DeferContext::new(move || recorder.stop_worker());
@@ -2060,11 +2076,13 @@ mod tests {
 
         let (control, rpc) = pool(1, 1);
         let handle = rpc.codec_handle();
+        let cpu_samples = Arc::new(CpuSampleCounter::default());
         let metering = CodecTaskMetering {
             resource_tag: new_tag(b"request"),
-            report_cpu_time: None,
+            cpu_recorder: Some(cpu_samples.clone()),
         };
-        // A worker runs the codec under the request's tag.
+        // A worker runs the codec under the request's tag and records its CPU
+        // for the request.
         let offloaded = handle.dispatch_codec(
             Some(42),
             RpcTaskType::RemoteCopDecode,
@@ -2075,9 +2093,12 @@ mod tests {
         );
         drive(&control, offloaded).unwrap();
         assert_eq!(control.0.lock().submissions.len(), 1);
+        assert_eq!(cpu_samples.0.load(Ordering::SeqCst), 1);
 
-        // A rejected submission runs on the caller, which keeps its own tag.
-        // Attaching the request's tag there would nest tags and panic.
+        // A rejected submission runs on the caller, which keeps its own tag
+        // and records the CPU in its own polls. Attaching the request's tag
+        // there would nest tags and panic, and recording the CPU again would
+        // count it twice.
         let caller = new_tag(b"caller").attach();
         control.0.lock().reject_next = true;
         let fallback = handle.dispatch_codec(
@@ -2091,6 +2112,7 @@ mod tests {
         drive(&control, fallback).unwrap();
         drop(caller);
         assert_eq!(control.0.lock().submissions.len(), 2);
+        assert_eq!(cpu_samples.0.load(Ordering::SeqCst), 1);
 
         collector.wait_for(b"request", 7);
         collector.wait_for(b"caller", 11);

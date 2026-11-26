@@ -139,20 +139,13 @@ impl<E: Engine> Endpoint<E> {
             is_remote = tracker.req_info.is_remote;
         });
         if is_remote {
-            let report_cpu_time = poll_cpu_recorder.as_ref().map(|recorder| {
-                let keyspace_id = recorder.keyspace_id;
-                let publisher = recorder.resource_publisher.clone();
-                Arc::new(move |cpu_time: Duration| {
-                    publish_read_pool_cpu_usage(
-                        publisher.as_ref(),
-                        keyspace_id,
-                        cpu_time.as_secs_f64(),
-                    );
-                }) as Arc<dyn Fn(Duration) + Send + Sync>
-            });
+            // An offloaded codec adds its CPU to this task's recorder, which
+            // reports it with the task's own poll CPU when the task finishes.
             handler.set_codec_metering(CodecTaskMetering {
                 resource_tag,
-                report_cpu_time,
+                cpu_recorder: poll_cpu_recorder
+                    .clone()
+                    .map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
             });
             if let Some(recorder) = &poll_cpu_recorder {
                 let recorder = recorder.clone();
