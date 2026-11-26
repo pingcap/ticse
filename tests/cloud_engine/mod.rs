@@ -52,6 +52,7 @@ mod small_keyspace_memory;
 mod split;
 mod status_server;
 mod storage_class;
+mod tenant_store_placement;
 mod transaction;
 mod unsafe_recover;
 mod write_sst;
