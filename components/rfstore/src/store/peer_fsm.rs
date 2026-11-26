@@ -26,6 +26,7 @@ use kvengine::{
     },
     table_id::{has_consistent_tracked_fts_indexes, is_table_boundary_key},
 };
+use kvenginepb::fts::FtsFieldLayout;
 use kvproto::{
     import_sstpb::SwitchMode,
     kvrpcpb::{self, KeyRange},
@@ -153,6 +154,46 @@ fn tracked_fts_indexes_from_shard_meta(shard_meta: &kvengine::ShardMeta) -> Trac
             .or_insert_with(|| new_legacy_tracked_index_meta(table_id, index_id));
     }
     tracked_indexes
+}
+
+/// Compare FTS indexes for commit merge.
+///
+/// Reading the source snapshot runs `sync_tracked_index_layouts`, which fills
+/// empty legacy `index_fields` from schema and does not persist them. The
+/// target is Raft `ShardMeta`, so the same index can still have empty fields.
+/// `UNSPECIFIED` and `LEGACY_BODY` are one layout: empty target fields match
+/// that fill. Stored target fields and ordinal layouts must match exactly.
+fn has_consistent_commit_merge_fts_indexes(
+    mut source: TrackedFtsIndexMap,
+    mut target: TrackedFtsIndexMap,
+    source_bound: DataBound<'_>,
+    target_bound: DataBound<'_>,
+) -> bool {
+    let is_legacy = |layout| {
+        matches!(
+            layout,
+            FtsFieldLayout::FtsFieldLayoutUnspecified | FtsFieldLayout::FtsFieldLayoutLegacyBody
+        )
+    };
+    for (table_id, source_indexes) in &mut source {
+        let Some(target_indexes) = target.get_mut(table_id) else {
+            continue;
+        };
+        for (index_id, source_meta) in source_indexes {
+            let Some(target_meta) = target_indexes.get_mut(index_id) else {
+                continue;
+            };
+            if is_legacy(source_meta.get_field_layout())
+                && is_legacy(target_meta.get_field_layout())
+            {
+                target_meta.set_field_layout(source_meta.get_field_layout());
+                if target_meta.get_index_fields().is_empty() {
+                    source_meta.clear_index_fields();
+                }
+            }
+        }
+    }
+    has_consistent_tracked_fts_indexes(&source, &target, source_bound, target_bound)
 }
 
 fn new_read_index_request(
@@ -2104,9 +2145,9 @@ impl<'a> PeerMsgHandler<'a> {
             );
             if !clear_source
                 && !clear_target
-                && !has_consistent_tracked_fts_indexes(
-                    &source_fts_indexes,
-                    &target_fts_indexes,
+                && !has_consistent_commit_merge_fts_indexes(
+                    source_fts_indexes,
+                    target_fts_indexes,
                     source_data_bound,
                     target_data_bound,
                 )
@@ -5359,5 +5400,95 @@ mod tests {
             tracked_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
+    }
+
+    #[test]
+    fn test_commit_merge_fts_indexes_legacy_compatibility() {
+        // Construct persisted metadata directly: the normal constructor converts
+        // unspecified layout to legacy and rejects empty ordinal definitions.
+        let persisted_meta = |fields: Vec<FullTextIndexFieldDef>, layout| {
+            let mut meta = new_legacy_tracked_index_meta(7, 9);
+            meta.set_index_fields(fields.into());
+            meta.set_field_layout(layout);
+            meta
+        };
+        let layouts = [
+            FtsFieldLayout::FtsFieldLayoutUnspecified,
+            FtsFieldLayout::FtsFieldLayoutLegacyBody,
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        ];
+        let bound = DataBound::new(
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(b""),
+            true,
+        );
+        // Exercise both legacy spellings, ordinal layout, and the asymmetric
+        // exception for empty target fields. Nonempty definitions must match.
+        for (source_layout_id, &source_layout) in layouts.iter().enumerate() {
+            for (target_layout_id, &target_layout) in layouts.iter().enumerate() {
+                for source_fields in [vec![], vec![tracked_field(2)]] {
+                    for target_fields in [vec![], vec![tracked_field(2)], vec![tracked_field(7)]] {
+                        let mut snapshot = kvenginepb::Snapshot::default();
+                        snapshot
+                            .mut_fts_index_metas()
+                            .push(persisted_meta(source_fields.clone(), source_layout));
+                        let source = tracked_fts_indexes_from_snapshot(&snapshot);
+                        let mut shard_meta = kvengine::ShardMeta::default();
+                        shard_meta
+                            .fts_index_metas
+                            .entry(7)
+                            .or_default()
+                            .insert(9, persisted_meta(target_fields.clone(), target_layout));
+                        let target = tracked_fts_indexes_from_shard_meta(&shard_meta);
+                        let both_legacy = source_layout_id < 2 && target_layout_id < 2;
+                        let expected = (both_legacy || source_layout == target_layout)
+                            && (source_fields == target_fields
+                                || (both_legacy && target_fields.is_empty()));
+                        assert_eq!(
+                            has_consistent_commit_merge_fts_indexes(source, target, bound, bound,),
+                            expected,
+                            "source={:?}/{:?}, target={:?}/{:?}",
+                            source_layout,
+                            source_fields,
+                            target_layout,
+                            target_fields
+                        );
+                    }
+                }
+            }
+        }
+
+        // ID-only target metadata uses the same legacy compatibility rule.
+        let mut snapshot = kvenginepb::Snapshot::default();
+        snapshot.mut_fts_index_metas().push(new_tracked_index_meta(
+            7,
+            9,
+            vec![tracked_field(2)],
+            FtsFieldLayout::FtsFieldLayoutLegacyBody,
+        ));
+        let source = tracked_fts_indexes_from_snapshot(&snapshot);
+        let mut shard_meta = kvengine::ShardMeta::default();
+        shard_meta.fts_indexes.insert((7, 9));
+        assert!(has_consistent_commit_merge_fts_indexes(
+            source.clone(),
+            tracked_fts_indexes_from_shard_meta(&shard_meta),
+            bound,
+            bound,
+        ));
+        // Compatibility must not hide missing or additional indexes.
+        shard_meta.fts_indexes.clear();
+        assert!(!has_consistent_commit_merge_fts_indexes(
+            source.clone(),
+            tracked_fts_indexes_from_shard_meta(&shard_meta),
+            bound,
+            bound,
+        ));
+        shard_meta.fts_indexes.extend([(7, 9), (7, 10)]);
+        assert!(!has_consistent_commit_merge_fts_indexes(
+            source,
+            tracked_fts_indexes_from_shard_meta(&shard_meta),
+            bound,
+            bound,
+        ));
     }
 }
