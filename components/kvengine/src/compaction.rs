@@ -9928,37 +9928,6 @@ mod tests {
         );
     }
 
-<<<<<<< HEAD
-=======
-    #[test]
-    fn test_clear_keeps_running_slot_until_finish() {
-        let (engine, _) =
-            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
-                opts.num_compactors = 1;
-            });
-        let (_tx, rx) = tikv_util::mpsc::unbounded();
-        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
-        let id_ver = IdVer::new(42, 7);
-
-        runner.running.insert(
-            id_ver,
-            RunningCompaction {
-                task_id: 1,
-                obsolete: false,
-            },
-        );
-        assert!(runner.is_full());
-
-        runner.clear(id_ver);
-        assert!(runner.is_full());
-        assert!(runner.running.get(&id_ver).unwrap().obsolete);
-
-        runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
-        assert!(!runner.is_full());
-        assert!(!runner.running.contains_key(&id_ver));
-        assert!(!runner.notified.contains(&id_ver));
-    }
-
     #[test]
     fn test_columnar_sync_metrics_gate_keyspace_breakdown() {
         let total_before = ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get();
@@ -9988,9 +9957,10 @@ mod tests {
             assert_eq!(runner.columnar_sync_bytes_to_report(id_ver, &result), None);
             shard.set_active(true);
             for (task_id, obsolete) in [(1, true), (2, false)] {
-                runner
-                    .running
-                    .insert(id_ver, RunningCompaction { task_id, obsolete });
+                runner.running.insert(id_ver, task_id);
+                if obsolete {
+                    runner.clear(id_ver);
+                }
                 runner.compaction_finished(id_ver, task_id, Some(Ok(result.clone())));
                 let family = prometheus::gather().into_iter().find(|family| {
                     family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"
@@ -10012,7 +9982,6 @@ mod tests {
         assert!(ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get() >= total_before + 246);
     }
 
->>>>>>> e3ac973a96 (kvengine: add metrics to collect data bytes to columnar (#7110))
     fn empty_compaction_request() -> CompactionRequest {
         CompactionRequest {
             engine_id: 1,
