@@ -3,7 +3,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -15,6 +15,7 @@ use error_code::ErrorCodeExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Error as GrpcError, RpcStatus, RpcStatusCode};
 use kvproto::{metapb, pdpb};
+use native_br::{backup, error::Error as BackupError};
 use pd_client::{Error as PdError, Feature, PdClient, PdConnector, RegionStat, RpcClient};
 use raftstore::store;
 use security::{SecurityConfig, SecurityManager};
@@ -733,4 +734,339 @@ fn test_update_service_gc_safepoint() {
     assert_is_unsafe_safepoint(update_gc_safepoint(41.into()), 42, 41);
     update_gc_safepoint(43.into()).unwrap();
     assert_is_unsafe_safepoint(update_gc_safepoint(42.into()), 43, 42);
+}
+
+struct GlobalGcBarrierCase<F> {
+    reply: F,
+    native_requests: Mutex<Vec<pdpb::SetGlobalGcBarrierRequest>>,
+    v1_requests: Mutex<Vec<pdpb::UpdateServiceGcSafePointRequest>>,
+    v1_gc_safe_point: Option<u64>,
+    v1_get_calls: AtomicUsize,
+    v1_update_error: Option<&'static str>,
+}
+
+impl<F> GlobalGcBarrierCase<F>
+where
+    F: Fn(
+        &pdpb::SetGlobalGcBarrierRequest,
+        usize,
+    ) -> Option<test_pd::Result<pdpb::SetGlobalGcBarrierResponse>>,
+{
+    fn new(reply: F) -> Self {
+        Self {
+            reply,
+            native_requests: Mutex::default(),
+            v1_requests: Mutex::default(),
+            v1_gc_safe_point: None,
+            v1_get_calls: AtomicUsize::new(0),
+            v1_update_error: None,
+        }
+    }
+
+    fn assert_call_counts(&self, native: usize, v1_get: usize, v1_update: usize) {
+        assert_eq!(self.native_requests.lock().unwrap().len(), native);
+        assert_eq!(self.v1_get_calls.load(Ordering::SeqCst), v1_get);
+        assert_eq!(self.v1_requests.lock().unwrap().len(), v1_update);
+    }
+
+    fn assert_native_request(&self, index: usize, cluster_id: u64, ts: u64, ttl: i64) {
+        let requests = self.native_requests.lock().unwrap();
+        let req = &requests[index];
+        assert_eq!(req.get_header().get_cluster_id(), cluster_id);
+        assert_eq!(req.get_barrier_id(), "native_br");
+        assert_eq!(req.get_barrier_ts(), ts);
+        assert_eq!(req.get_ttl_seconds(), ttl);
+    }
+}
+
+impl<F> PdMocker for GlobalGcBarrierCase<F>
+where
+    F: Fn(
+            &pdpb::SetGlobalGcBarrierRequest,
+            usize,
+        ) -> Option<test_pd::Result<pdpb::SetGlobalGcBarrierResponse>>
+        + Send
+        + Sync,
+{
+    fn set_global_gc_barrier(
+        &self,
+        req: &pdpb::SetGlobalGcBarrierRequest,
+    ) -> Option<test_pd::Result<pdpb::SetGlobalGcBarrierResponse>> {
+        let mut requests = self.native_requests.lock().unwrap();
+        let index = requests.len();
+        requests.push(req.clone());
+        (self.reply)(req, index)
+    }
+
+    fn get_gc_safe_point(
+        &self,
+        _: &pdpb::GetGcSafePointRequest,
+    ) -> Option<test_pd::Result<pdpb::GetGcSafePointResponse>> {
+        self.v1_get_calls.fetch_add(1, Ordering::SeqCst);
+        let mut resp = pdpb::GetGcSafePointResponse::default();
+        resp.set_safe_point(self.v1_gc_safe_point?);
+        Some(Ok(resp))
+    }
+
+    fn update_service_gc_safe_point(
+        &self,
+        req: &pdpb::UpdateServiceGcSafePointRequest,
+    ) -> Option<test_pd::Result<pdpb::UpdateServiceGcSafePointResponse>> {
+        self.v1_requests.lock().unwrap().push(req.clone());
+        if let Some(err) = self.v1_update_error {
+            return Some(Err(err.into()));
+        }
+        let mut resp = pdpb::UpdateServiceGcSafePointResponse::default();
+        resp.set_min_safe_point(req.get_safe_point());
+        resp.set_ttl(req.get_ttl());
+        resp.set_service_id(req.get_service_id().to_vec());
+        Some(Ok(resp))
+    }
+}
+
+fn barrier_response(
+    req: &pdpb::SetGlobalGcBarrierRequest,
+    ts: u64,
+) -> pdpb::SetGlobalGcBarrierResponse {
+    let mut resp = pdpb::SetGlobalGcBarrierResponse::default();
+    resp.mut_header()
+        .set_cluster_id(req.get_header().get_cluster_id());
+    let info = resp.mut_new_barrier_info();
+    info.set_barrier_id(req.get_barrier_id().to_owned());
+    info.set_barrier_ts(ts);
+    info.set_ttl_seconds(req.get_ttl_seconds());
+    resp
+}
+
+#[test]
+fn test_set_global_gc_barrier_wire_round_trip() {
+    let case = Arc::new(GlobalGcBarrierCase::new(|req, _| {
+        Some(Ok(barrier_response(req, req.get_barrier_ts().max(42))))
+    }));
+    let server = MockServer::with_case(1, case.clone());
+    let client = new_client(server.bind_addrs(), None);
+    let cluster_id = client.get_cluster_id().unwrap();
+
+    for (index, (ts, ttl, encoded_ttl)) in [
+        (0, Duration::from_millis(1), 1),
+        (43, Duration::new(1, 1), 2),
+        (44, Duration::from_secs(43200), 43200),
+    ]
+    .iter()
+    .copied()
+    .enumerate()
+    {
+        let selected =
+            block_on(client.set_global_gc_barrier("native_br".to_owned(), ts.into(), ttl)).unwrap();
+        assert_eq!(selected.into_inner(), ts.max(42));
+        case.assert_native_request(index, cluster_id, ts, encoded_ttl);
+        case.assert_call_counts(index + 1, 0, 0);
+    }
+
+    assert!(matches!(
+        backup::update_service_safe_point(&client, 41),
+        Err(BackupError::BackupError(msg)) if msg.contains("returned timestamp")
+    ));
+    case.assert_native_request(3, cluster_id, 41, 43200);
+    case.assert_call_counts(4, 0, 0);
+}
+
+#[test]
+fn test_set_global_gc_barrier_unimplemented_falls_back_to_v1() {
+    for gc_safe_point in [0, 42] {
+        let mut case = GlobalGcBarrierCase::new(|_, _| None);
+        case.v1_gc_safe_point = Some(gc_safe_point);
+        let case = Arc::new(case);
+        let server = MockServer::with_case(1, case.clone());
+        let client = new_client(server.bind_addrs(), None);
+        let cluster_id = client.get_cluster_id().unwrap();
+
+        let err = block_on(client.set_global_gc_barrier(
+            "native_br".to_owned(),
+            TimeStamp::zero(),
+            Duration::from_secs(43200),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(err, PdError::RpcUnimplemented(ref rpc) if rpc == "set_global_gc_barrier")
+        );
+        case.assert_call_counts(1, 0, 0);
+
+        assert_eq!(
+            backup::init_service_safe_point(&client).unwrap(),
+            gc_safe_point
+        );
+        case.assert_call_counts(2, 1, 1);
+        backup::update_service_safe_point(&client, 43).unwrap();
+        case.assert_call_counts(3, 1, 2);
+
+        case.assert_native_request(0, cluster_id, 0, 43200);
+        case.assert_native_request(1, cluster_id, 0, 43200);
+        case.assert_native_request(2, cluster_id, 43, 43200);
+        for (req, ts) in case
+            .v1_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .zip([gc_safe_point, 43])
+        {
+            assert_eq!(req.get_header().get_cluster_id(), cluster_id);
+            assert_eq!(req.get_service_id(), b"native_br");
+            assert_eq!(req.get_safe_point(), ts);
+            assert_eq!(req.get_ttl(), 43200);
+        }
+    }
+}
+
+#[test]
+fn test_set_global_gc_barrier_reports_v1_retirement_after_leader_change() {
+    const RETIRED: &str = "global native_br service safe point is retired: use SetGlobalGCBarrier or DeleteGlobalGCBarrier";
+
+    for init in [true, false] {
+        let mut case = GlobalGcBarrierCase::new(|req, index| {
+            if index == 0 {
+                None
+            } else {
+                Some(Ok(barrier_response(req, req.get_barrier_ts().max(43))))
+            }
+        });
+        case.v1_gc_safe_point = Some(42);
+        case.v1_update_error = Some(RETIRED);
+        let case = Arc::new(case);
+        let server = MockServer::with_case(1, case.clone());
+        let client = new_client(server.bind_addrs(), None);
+
+        // The old leader lacks the native RPC. The new leader rejects the V1 write.
+        let result = if init {
+            backup::init_service_safe_point(&client).map(|_| ())
+        } else {
+            backup::update_service_safe_point(&client, 43)
+        };
+        assert!(
+            matches!(
+                result,
+                Err(BackupError::PdError(PdError::Other(ref err))) if err.to_string().contains(RETIRED)
+            ),
+            "unexpected result: {:?}",
+            result
+        );
+        case.assert_call_counts(1, usize::from(init), 1);
+        {
+            let requests = case.v1_requests.lock().unwrap();
+            assert_eq!(requests[0].get_service_id(), b"native_br");
+            assert_eq!(requests[0].get_safe_point(), if init { 42 } else { 43 });
+        }
+
+        // The next call tries the native RPC again and succeeds.
+        let ts = if init {
+            assert_eq!(backup::init_service_safe_point(&client).unwrap(), 43);
+            0
+        } else {
+            backup::update_service_safe_point(&client, 43).unwrap();
+            43
+        };
+        case.assert_call_counts(2, usize::from(init), 1);
+        let cluster_id = client.get_cluster_id().unwrap();
+        case.assert_native_request(0, cluster_id, ts, 43200);
+        case.assert_native_request(1, cluster_id, ts, 43200);
+    }
+}
+
+#[test]
+fn test_set_global_gc_barrier_header_errors_do_not_fall_back_or_retry() {
+    let request_ts = TimeStamp::from(42);
+    for (error_type, message) in [
+        (
+            Some(pdpb::ErrorType::IncompatibleVersion),
+            "[PD:gc:ErrGlobalGCBarrierTSUnsafe] incompatible version",
+        ),
+        (
+            Some(pdpb::ErrorType::Unknown),
+            "[PD:gc:ErrGlobalGCBarrierTSUnsafe] unsafe ts",
+        ),
+        (
+            Some(pdpb::ErrorType::Unknown),
+            "[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint] behind txn safe point",
+        ),
+        (Some(pdpb::ErrorType::Unknown), "ordinary unknown"),
+        (None, "lacks new_barrier_info"),
+    ] {
+        let case = Arc::new(GlobalGcBarrierCase::new(move |_, _| {
+            let mut resp = pdpb::SetGlobalGcBarrierResponse::default();
+            if let Some(error_type) = error_type {
+                let err = resp.mut_header().mut_error();
+                err.set_type(error_type);
+                err.set_message(message.to_owned());
+            }
+            Some(Ok(resp))
+        }));
+        let server = MockServer::with_case(1, case.clone());
+        let client = new_client(server.bind_addrs(), None);
+
+        let result = backup::update_service_safe_point(&client, request_ts.into_inner());
+        let Err(BackupError::PdError(err)) = result else {
+            panic!("expected PD error, got {:?}", result);
+        };
+        match (error_type, err) {
+            (Some(pdpb::ErrorType::IncompatibleVersion), PdError::Incompatible) => {}
+            (
+                Some(pdpb::ErrorType::Unknown),
+                PdError::UnsafeGlobalGcBarrier {
+                    requested,
+                    message: actual,
+                },
+            ) => {
+                assert_eq!(requested, request_ts);
+                assert!(message.starts_with("[PD:gc:ErrGlobalGCBarrierTSUnsafe]"));
+                assert_eq!(actual, message);
+            }
+            (
+                Some(pdpb::ErrorType::Unknown),
+                PdError::GlobalGcBarrierBehindTxnSafePoint {
+                    requested,
+                    message: actual,
+                },
+            ) => {
+                assert_eq!(requested, request_ts);
+                assert!(message.starts_with("[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint]"));
+                assert_eq!(actual, message);
+            }
+            (None, PdError::Other(err)) => assert!(err.to_string().contains(message)),
+            (Some(pdpb::ErrorType::Unknown), PdError::Other(err))
+                if message == "ordinary unknown" =>
+            {
+                assert!(err.to_string().contains(message));
+            }
+            (_, err) => panic!(
+                "unexpected error for {:?} {:?}: {:?}",
+                error_type, message, err
+            ),
+        }
+        case.assert_native_request(
+            0,
+            client.get_cluster_id().unwrap(),
+            request_ts.into_inner(),
+            43200,
+        );
+        case.assert_call_counts(1, 0, 0);
+    }
+}
+
+#[test]
+fn test_set_global_gc_barrier_retries_transient_transport_error() {
+    let case = Arc::new(GlobalGcBarrierCase::new(|req, index| {
+        if index == 0 {
+            Some(Err("transient".into()))
+        } else {
+            Some(Ok(barrier_response(req, req.get_barrier_ts())))
+        }
+    }));
+    let server = MockServer::with_case(1, case.clone());
+    let client = new_client(server.bind_addrs(), None);
+
+    backup::update_service_safe_point(&client, 42).unwrap();
+    case.assert_call_counts(2, 0, 0);
+    for index in 0..2 {
+        case.assert_native_request(index, client.get_cluster_id().unwrap(), 42, 43200);
+    }
 }

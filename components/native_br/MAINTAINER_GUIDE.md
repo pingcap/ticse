@@ -246,12 +246,13 @@ Key design choices:
 - **Backup_ts from PD**: The backup timestamp is anchored on PD's TSO
   so all stores share a consistent time boundary.
 - **GC protection follows the entry point**:
-  - `backup_cluster` advances the shared native-BR service safepoint only after
-    a successful backup.
-  - A periodic `BackupWorker` attempts to pin that shared service at
-    initialization and advances it after successful batches. When periodic
-    backup is disabled, instant requests do not manage the shared service
-    safepoint.
+  - One backup owner writes the shared `"native_br"` ID via `SetGlobalGCBarrier`.
+    A PD that returns gRPC `UNIMPLEMENTED` uses the V1 service safepoint path.
+  - `backup_cluster` updates protection after a successful backup. The periodic
+    `BackupWorker` also pins it at initialization. If PD rejects an update
+    below its admission floor, the owner asks PD to select a point.
+  - With `periodic_backup_interval == 0`, instant worker requests skip shared
+    GC barrier management.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
