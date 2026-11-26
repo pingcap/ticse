@@ -135,6 +135,11 @@ impl VectorIndexCache {
         None
     }
 
+    /// Probe retained data without counting a speculative prefetch as a lookup.
+    pub fn contains(&self, file_id: u64) -> bool {
+        self.cache.contains_key(&file_id)
+    }
+
     pub fn insert(
         &self,
         file_id: u64,

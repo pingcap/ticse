@@ -26,6 +26,7 @@ use tipb::VectorDistanceMetric;
 use usearch::IndexOptions;
 
 use crate::{
+    dfs::FileType,
     ia::types::FileSegmentIdent,
     table::{
         self, BoundedDataSet, DataBound, Error,
@@ -33,7 +34,8 @@ use crate::{
         InnerKey, Result, SnapVersion,
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarLevels, ColumnarMergeReader,
-            ColumnarReader, ColumnarRuntimeStats, ColumnarTableReader, get_fixed_size,
+            ColumnarReader, ColumnarRemoteSegments, ColumnarRuntimeStats, ColumnarTableReader,
+            get_fixed_size,
         },
         file::{File, MmapData},
         schema_file::Schema,
@@ -1201,12 +1203,38 @@ impl ColumnarReader for VectorItemsReader {
         }
     }
 
-    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
-        if let Some(inner_reader) = &self.inner_reader {
-            inner_reader.get_remote_segments()
+    fn get_remote_segments(&self) -> crate::table::Result<ColumnarRemoteSegments> {
+        let (mut segments, mut total) = if let Some(inner_reader) = &self.inner_reader {
+            inner_reader.get_remote_segments()?
         } else {
-            Ok((vec![], 0))
+            (vec![], 0)
+        };
+        for file in &self.vector_index.files {
+            if file.file.is_sync() {
+                continue;
+            }
+            if file.is_loaded()
+                || file
+                    .vector_index_cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.contains(file.file_id()))
+            {
+                total += 1;
+                continue;
+            }
+            // IA vector files have one data segment, [0, table_meta_off),
+            // exactly as mmap_async reads it. Ask the File for its boundary so
+            // legacy files with a zero metadata offset also use the recovered
+            // offset instead of requesting an empty or mismatched segment.
+            let (idents, count) = file.file.get_remote_segments(&[(0, 1)])?;
+            segments.extend(
+                idents
+                    .into_iter()
+                    .map(|ident| (ident, FileType::VectorIndex)),
+            );
+            total += count;
         }
+        Ok((segments, total))
     }
 
     fn runtime_stats(&self) -> ColumnarRuntimeStats {
@@ -1541,18 +1569,124 @@ mod tests {
     };
     use tipb::ColumnInfo;
 
-    use crate::table::{
-        SnapVersion,
-        columnar::{
-            Block, new_common_handle_column_info, new_int_handle_column_info,
-            new_version_column_info,
+    use super::*;
+    use crate::{
+        FileMeta,
+        dfs::{InMemFs, Options},
+        ia::{ia_file::IaFile, manager::IaManager, util::IaManagerOptionsBuilder},
+        table::{
+            SnapVersion,
+            columnar::{
+                Block, new_common_handle_column_info, new_int_handle_column_info,
+                new_version_column_info, tests::new_schema,
+            },
+            file::{InMemFile, LocalFile},
+            schema_file::{Schema, SchemaBuf},
+            vector_index::{VectorIndex, VectorIndexBuilder, VectorIndexFile},
         },
-        file::LocalFile,
-        schema_file::{Schema, SchemaBuf},
-        vector_index::{VectorIndex, VectorIndexBuilder, VectorIndexFile},
     };
 
     const TEST_DIMENSION: usize = 3;
+
+    #[test]
+    fn test_vector_items_reader_get_remote_segments() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mgr = IaManager::new(
+            IaManagerOptionsBuilder::default().build().unwrap(),
+            Arc::new(InMemFs::new()),
+            None,
+            runtime.handle().clone().into(),
+        )
+        .unwrap();
+        let cache =
+            VectorIndexCache::new(Default::default(), runtime.handle().clone(), mgr.clone());
+        runtime.block_on(cache.stop_cleanup_task());
+
+        let local = build_vector_index_file(false, 100, 104, 1.into());
+        let data = local.file.read_all().unwrap();
+        let meta_offset = data.len() - local.footer.props_size() - VectorIndexFileFooter::size();
+        runtime
+            .block_on(mgr.get_dfs().create(1, data.clone(), Options::default()))
+            .unwrap();
+        let fm = FileMeta {
+            file_type: FileType::VectorIndex,
+            table_meta_off: meta_offset as u32,
+            ..Default::default()
+        };
+        let ia_file = Arc::new(
+            IaFile::open(
+                1,
+                &fm,
+                Arc::new(InMemFile::new(1, data.slice(meta_offset..))),
+                mgr.clone(),
+                true,
+            )
+            .unwrap(),
+        );
+        let vector_file =
+            VectorIndexFile::new(ia_file.clone(), fm.table_meta_off, Some(cache.clone())).unwrap();
+        let mut index = VectorIndex::new(1, 1, 1);
+        index.files.push(vector_file.clone());
+        index.files.push(local);
+        let mut reader = VectorItemsReader {
+            schema: new_schema(1, false),
+            vector_col_idx: Some(0),
+            items: None,
+            idx: 0,
+            inner_reader: None,
+            vector_index: index,
+            target: vec![0.0; TEST_DIMENSION],
+            top_k: 1,
+            read_ts: u64::MAX,
+            start_handle: None,
+            end_handle: None,
+            metric: VectorDistanceMetric::L2,
+            enable_distance_proj: false,
+        };
+
+        let ident = FileSegmentIdent::new(1, 0, meta_offset as u64);
+        assert_eq!(
+            reader.get_remote_segments().unwrap(),
+            (vec![(ident, FileType::VectorIndex)], 1)
+        );
+        runtime.block_on(async {
+            mgr.prefetch_segment(
+                ident,
+                FileType::VectorIndex,
+                9,
+                tikv_util::deadline::Deadline::from_now(std::time::Duration::from_secs(5)),
+                None,
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+            mgr.get_dfs()
+                .permanently_remove(1, Options::default())
+                .await
+                .unwrap();
+            vector_file.load_data().await.unwrap();
+        });
+        // Loaded file skips remote prefetch.
+        assert_eq!(reader.get_remote_segments().unwrap(), (vec![], 1));
+
+        // Fresh wrapper skips remote prefetch via VectorIndexCache without bumping
+        // cache_hit.
+        let fresh = VectorIndexFile::new(ia_file, fm.table_meta_off, Some(cache.clone())).unwrap();
+        reader.vector_index.files[0] = fresh;
+        let before = cache
+            .stats()
+            .cache_hit
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(reader.get_remote_segments().unwrap(), (vec![], 1));
+        assert_eq!(
+            cache
+                .stats()
+                .cache_hit
+                .load(std::sync::atomic::Ordering::Relaxed),
+            before
+        );
+    }
 
     #[test]
     fn test_update_snap_version_create_empty_index() {

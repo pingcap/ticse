@@ -436,7 +436,7 @@ impl IaFile {
                 size: file_size,
                 ftype: FileType::VectorIndex,
                 table_meta_off: meta_offset,
-                segment_offsets: vec![meta_offset],
+                segment_offsets: vec![0, meta_offset],
                 table_meta_file,
                 mgr,
             }),
