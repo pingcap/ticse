@@ -496,6 +496,13 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
             }));
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DagPaging {
+    Enabled,
+    Disabled,
+}
+
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
 pub struct Endpoint<E: Engine> {
@@ -900,6 +907,7 @@ impl<E: Engine> Endpoint<E> {
         req: coppb::Request,
         peer: Option<String>,
         is_streaming: bool,
+        dag_paging: DagPaging,
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         let api_version = req.get_context().get_api_version();
@@ -908,6 +916,7 @@ impl<E: Engine> Endpoint<E> {
                 req,
                 peer,
                 is_streaming,
+                dag_paging,
                 max_resp_size,
             )
         })
@@ -922,6 +931,7 @@ impl<E: Engine> Endpoint<E> {
         mut req: coppb::Request,
         peer: Option<String>,
         is_streaming: bool,
+        dag_paging: DagPaging,
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
@@ -982,8 +992,15 @@ impl<E: Engine> Endpoint<E> {
                 } else {
                     ReqTag::index
                 };
-                let lazy_remote_pattern = self
-                    .remote_ctx
+                // Batch children cannot return a continuation, and retrying a
+                // child can interrupt the top request's continuation.
+                let allow_paging = dag_paging == DagPaging::Enabled;
+                let remote_ctx = if allow_paging {
+                    self.remote_ctx.clone()
+                } else {
+                    None
+                };
+                let lazy_remote_pattern = remote_ctx
                     .as_ref()
                     .filter(|ctx| {
                         ctx.cop_worker_provider
@@ -1010,14 +1027,13 @@ impl<E: Engine> Endpoint<E> {
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
-                let remote_ctx = self.remote_ctx.clone();
                 let paging_size = match req.get_paging_size() {
-                    0 => None,
-                    i => Some(i),
+                    i if i != 0 && allow_paging => Some(i),
+                    _ => None,
                 };
                 let paging_size_bytes = match req.get_paging_size_bytes() {
-                    0 => None,
-                    i => Some(i),
+                    i if i != 0 && allow_paging => Some(i),
+                    _ => None,
                 };
                 remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
                     &dag,
@@ -1061,7 +1077,11 @@ impl<E: Engine> Endpoint<E> {
                     let local_concurrency_manager = concurrency_manager.clone();
                     let local_scan_limiter = scan_limiter.clone();
                     let local_quota_limiter = quota_limiter.clone();
-                    let local_max_resp_size = max_resp_size;
+                    let local_max_resp_size = if allow_paging {
+                        max_resp_size
+                    } else {
+                        u64::MAX
+                    };
                     let local_paging_size = paging_size;
                     let local_paging_size_bytes = paging_size_bytes;
                     let local_is_cache_enabled = req.get_is_cache_enabled();
@@ -1872,6 +1892,13 @@ impl<E: Engine> Endpoint<E> {
             RequestType::Unknown,
             req.start_ts,
         )));
+        let client_requested_paging =
+            req.get_paging_size() != 0 || req.get_paging_size_bytes() != 0;
+        let dag_paging = if req.get_tasks().is_empty() {
+            DagPaging::Enabled
+        } else {
+            DagPaging::Disabled
+        };
         let result_of_batch = self.process_batch_tasks(&mut req, &peer);
         set_tls_tracker_token(tracker);
         with_tls_tracker(|tracker| {
@@ -1882,6 +1909,7 @@ impl<E: Engine> Endpoint<E> {
                 req,
                 peer,
                 false,
+                dag_paging,
                 self.max_resp_size.load(Ordering::Relaxed),
             )
             .map(|r| self.handle_unary_request(r));
@@ -1896,6 +1924,11 @@ impl<E: Engine> Endpoint<E> {
                 Ok(handle_fut) => {
                     let (handle_res, batch_res) = futures::join!(handle_fut, result_of_batch);
                     let mut res = handle_res.unwrap_or_else(|e| make_error_response(e).into());
+                    // Remote execution can add a paging budget. TiDB restores
+                    // cached continuations only when the client requested paging.
+                    if !client_requested_paging && res.has_range() {
+                        res.set_can_be_cached(false);
+                    }
                     res.set_batch_responses(batch_res.into());
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         let exec_details_v2 = res.mut_exec_details_v2();
@@ -1945,6 +1978,7 @@ impl<E: Engine> Endpoint<E> {
                 cur_req,
                 peer.clone(),
                 false,
+                DagPaging::Disabled,
                 self.max_resp_size.load(Ordering::Relaxed),
             );
             let mut response = coppb::StoreBatchTaskResponse::new();
@@ -2183,7 +2217,7 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
         let result_of_stream = self
-            .parse_request_and_check_memory_locks(req, peer, true, u64::MAX)
+            .parse_request_and_check_memory_locks(req, peer, true, DagPaging::Enabled, u64::MAX)
             .and_then(|r| self.handle_stream_request(r)); // Result<Stream<Resp, Error>, Error>
 
         futures::stream::once(futures::future::ready(result_of_stream))
@@ -4091,7 +4125,13 @@ mod tests {
         let (resume_tx, resume_rx) = mpsc::channel();
 
         let mut large_request = copr
-            .parse_request_and_check_memory_locks(index_request(25_000, 10), None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                index_request(25_000, 10),
+                None,
+                false,
+                DagPaging::Enabled,
+                u64::MAX,
+            )
             .unwrap();
         let large_snapshot = snapshot.clone();
         let completed = completed_tx.clone();
@@ -4117,7 +4157,13 @@ mod tests {
         started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
         let mut small_request = copr
-            .parse_request_and_check_memory_locks(index_request(1, 20), None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                index_request(1, 20),
+                None,
+                false,
+                DagPaging::Enabled,
+                u64::MAX,
+            )
             .unwrap();
         small_request.handler_builder = Box::new(move |_, ctx| {
             Ok(RecordCompletion {

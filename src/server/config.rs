@@ -195,7 +195,7 @@ pub struct Config {
     /// Close idle gRPC connections after this duration. 0 disables it.
     #[online_config(skip)]
     pub grpc_connection_idle_time: ReadableDuration,
-    // When the coprocessor response reached this value, we update paging_size to return early.
+    // Response-size threshold for asking a resumable coprocessor DAG to finish its page.
     pub cop_max_resp_size: ReadableSize,
     // Deprecated for nextgen.
     #[online_config(skip)]
