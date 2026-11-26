@@ -374,7 +374,7 @@ impl RaftLogBackupRegionState {
         ::std::mem::replace(&mut self.dependency_objects, ::protobuf::RepeatedField::new())
     }
 
-    // uint64 epoch_version = 5;
+    // uint64 epoch_version = 4;
 
 
     pub fn get_epoch_version(&self) -> u64 {
@@ -389,7 +389,7 @@ impl RaftLogBackupRegionState {
         self.epoch_version = v;
     }
 
-    // uint64 nop_after_index = 7;
+    // uint64 nop_after_index = 5;
 
 
     pub fn get_nop_after_index(&self) -> u64 {
@@ -437,14 +437,14 @@ impl ::protobuf::Message for RaftLogBackupRegionState {
                 3 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.dependency_objects)?;
                 },
-                5 => {
+                4 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
                     self.epoch_version = tmp;
                 },
-                7 => {
+                5 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
@@ -475,10 +475,10 @@ impl ::protobuf::Message for RaftLogBackupRegionState {
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
         if self.epoch_version != 0 {
-            my_size += ::protobuf::rt::value_size(5, self.epoch_version, ::protobuf::wire_format::WireTypeVarint);
+            my_size += ::protobuf::rt::value_size(4, self.epoch_version, ::protobuf::wire_format::WireTypeVarint);
         }
         if self.nop_after_index != 0 {
-            my_size += ::protobuf::rt::value_size(7, self.nop_after_index, ::protobuf::wire_format::WireTypeVarint);
+            my_size += ::protobuf::rt::value_size(5, self.nop_after_index, ::protobuf::wire_format::WireTypeVarint);
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -500,10 +500,10 @@ impl ::protobuf::Message for RaftLogBackupRegionState {
             v.write_to_with_cached_sizes(os)?;
         };
         if self.epoch_version != 0 {
-            os.write_uint64(5, self.epoch_version)?;
+            os.write_uint64(4, self.epoch_version)?;
         }
         if self.nop_after_index != 0 {
-            os.write_uint64(7, self.nop_after_index)?;
+            os.write_uint64(5, self.nop_after_index)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -691,7 +691,7 @@ impl InitialSnapshot {
         self.index = v;
     }
 
-    // uint64 created_at = 4;
+    // uint64 created_at = 2;
 
 
     pub fn get_created_at(&self) -> u64 {
@@ -706,7 +706,7 @@ impl InitialSnapshot {
         self.created_at = v;
     }
 
-    // bytes snapshot_data = 2;
+    // bytes snapshot_data = 3;
 
 
     pub fn get_snapshot_data(&self) -> &[u8] {
@@ -755,7 +755,7 @@ impl InitialSnapshot {
         }
     }
 
-    // .rfpb.SnapshotPosition in_segment = 3;
+    // .rfpb.SnapshotPosition in_segment = 4;
 
 
     pub fn get_in_segment(&self) -> &SnapshotPosition {
@@ -826,20 +826,20 @@ impl ::protobuf::Message for InitialSnapshot {
                     let tmp = is.read_uint64()?;
                     self.index = tmp;
                 },
-                4 => {
+                2 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
                     self.created_at = tmp;
                 },
-                2 => {
+                3 => {
                     if wire_type != ::protobuf::wire_format::WireTypeLengthDelimited {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     self.data = ::std::option::Option::Some(InitialSnapshot_oneof_data::SnapshotData(is.read_carllerche_bytes()?));
                 },
-                3 => {
+                4 => {
                     if wire_type != ::protobuf::wire_format::WireTypeLengthDelimited {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
@@ -861,12 +861,12 @@ impl ::protobuf::Message for InitialSnapshot {
             my_size += ::protobuf::rt::value_size(1, self.index, ::protobuf::wire_format::WireTypeVarint);
         }
         if self.created_at != 0 {
-            my_size += ::protobuf::rt::value_size(4, self.created_at, ::protobuf::wire_format::WireTypeVarint);
+            my_size += ::protobuf::rt::value_size(2, self.created_at, ::protobuf::wire_format::WireTypeVarint);
         }
         if let ::std::option::Option::Some(ref v) = self.data {
             match v {
                 &InitialSnapshot_oneof_data::SnapshotData(ref v) => {
-                    my_size += ::protobuf::rt::bytes_size(2, &v);
+                    my_size += ::protobuf::rt::bytes_size(3, &v);
                 },
                 &InitialSnapshot_oneof_data::InSegment(ref v) => {
                     let len = v.compute_size();
@@ -884,15 +884,15 @@ impl ::protobuf::Message for InitialSnapshot {
             os.write_uint64(1, self.index)?;
         }
         if self.created_at != 0 {
-            os.write_uint64(4, self.created_at)?;
+            os.write_uint64(2, self.created_at)?;
         }
         if let ::std::option::Option::Some(ref v) = self.data {
             match v {
                 &InitialSnapshot_oneof_data::SnapshotData(ref v) => {
-                    os.write_bytes(2, v)?;
+                    os.write_bytes(3, v)?;
                 },
                 &InitialSnapshot_oneof_data::InSegment(ref v) => {
-                    os.write_tag(3, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+                    os.write_tag(4, ::protobuf::wire_format::WireTypeLengthDelimited)?;
                     os.write_raw_varint32(v.get_cached_size())?;
                     v.write_to_with_cached_sizes(os)?;
                 },
@@ -4269,11 +4269,11 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     tLogBackupRegionState\x121\n\x10initial_snapshot\x18\x01\x20\x01(\x0b2\
     \x15.rfpb.InitialSnapshotB\0\x12\x18\n\x0eexported_index\x18\x02\x20\x01\
     (\x04B\0\x122\n\x12dependency_objects\x18\x03\x20\x03(\x0b2\x14.rfpb.Fil\
-    eDependencyB\0\x12\x17\n\repoch_version\x18\x05\x20\x01(\x04B\0\x12\x19\
-    \n\x0fnop_after_index\x18\x07\x20\x01(\x04B\0:\0\"\x8d\x01\n\x0fInitialS\
+    eDependencyB\0\x12\x17\n\repoch_version\x18\x04\x20\x01(\x04B\0\x12\x19\
+    \n\x0fnop_after_index\x18\x05\x20\x01(\x04B\0:\0\"\x8d\x01\n\x0fInitialS\
     napshot\x12\x0f\n\x05index\x18\x01\x20\x01(\x04B\0\x12\x14\n\ncreated_at\
-    \x18\x04\x20\x01(\x04B\0\x12\x19\n\rsnapshot_data\x18\x02\x20\x01(\x0cH\
-    \0B\0\x12.\n\nin_segment\x18\x03\x20\x01(\x0b2\x16.rfpb.SnapshotPosition\
+    \x18\x02\x20\x01(\x04B\0\x12\x19\n\rsnapshot_data\x18\x03\x20\x01(\x0cH\
+    \0B\0\x12.\n\nin_segment\x18\x04\x20\x01(\x0b2\x16.rfpb.SnapshotPosition\
     H\0B\0B\x06\n\x04data:\0\"@\n\x10SnapshotPosition\x12\x19\n\x0fsegment_m\
     eta_id\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\
     \0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\x01\x20\
