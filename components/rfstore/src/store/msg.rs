@@ -392,15 +392,7 @@ pub struct RaftCommand {
     pub trace_ctx: TraceContext,
     pub callback: Callback,
     request_size: usize,
-    pub(crate) kind: RaftCommandKind,
-}
-
-/// Local proposal metadata; it is not part of the replicated command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RaftCommandKind {
-    Default,
-    InlineMvcc,
-    LoadSplit,
+    pub(crate) inline_mvcc: bool,
 }
 
 impl RaftCommand {
@@ -413,7 +405,7 @@ impl RaftCommand {
             callback,
             send_time,
             request_size,
-            kind: RaftCommandKind::Default,
+            inline_mvcc: false,
         }
     }
 
@@ -426,7 +418,7 @@ impl RaftCommand {
         callback: Callback,
     ) -> Self {
         Self {
-            kind: RaftCommandKind::InlineMvcc,
+            inline_mvcc: true,
             ..Self::new(request, trace_ctx, callback)
         }
     }

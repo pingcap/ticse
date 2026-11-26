@@ -2546,6 +2546,23 @@ fn test_load_split_revalidates_current_peer_state() {
     assert!(rx.try_recv().is_err());
     assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
 
+    let fallback_failed = LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange {
+            peer_id: 1,
+            region_epoch: current_region.get_region_epoch().clone(),
+            key_range: raftstore::store::util::build_key_range(b"a", b"z", false),
+        })],
+    );
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+        fallback_failed + 1
+    );
+
     fsm.peer.raft_group.raft.state = Follower;
     handle_peer_msgs(
         &mut fsm,
