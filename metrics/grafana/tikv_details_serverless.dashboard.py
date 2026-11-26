@@ -109,6 +109,18 @@ def ServerlessTemplates() -> Templating:
                 multi=True,
                 include_all=True,
             ),
+            template(
+                name="tenant_store_keyspace",
+                label="Store Limiter Keyspace",
+                type="query",
+                query='label_values({__name__=~"tikv_tenant_store_limiter_bytes_total|tikv_tenant_store_limiter_keyspace_state", instance=~"${instance:regex}"}, keyspace)',
+                data_source=DATASOURCE,
+                hide=SHOW,
+                multi=True,
+                include_all=True,
+                all_value=".*",
+                refresh=2,
+            ),
         ]
     )
 
