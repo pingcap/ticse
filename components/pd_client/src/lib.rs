@@ -660,6 +660,25 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!()
     }
 
+    /// Set or update a global GC barrier and return the timestamp stored by PD.
+    ///
+    /// Passing `TimeStamp::zero()` asks PD to select the protection timestamp.
+    /// Fractional TTLs are rounded up to whole seconds.
+    /// `Error::RpcUnimplemented` indicates that the remote PD returned gRPC
+    /// `UNIMPLEMENTED` for this RPC.
+    fn set_global_gc_barrier(
+        &self,
+        _barrier_id: String,
+        _barrier_ts: TimeStamp,
+        _ttl: Duration,
+    ) -> PdFuture<TimeStamp> {
+        Box::pin(async {
+            Err(tikv_util::box_err!(
+                "set_global_gc_barrier is not implemented for this PdClient"
+            ))
+        })
+    }
+
     /// Set a service safe point.
     fn update_service_safe_point(
         &self,

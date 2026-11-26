@@ -181,6 +181,13 @@ pub trait PdMocker {
         None
     }
 
+    fn set_global_gc_barrier(
+        &self,
+        _: &SetGlobalGcBarrierRequest,
+    ) -> Option<Result<SetGlobalGcBarrierResponse>> {
+        None
+    }
+
     fn update_service_gc_safe_point(
         &self,
         _: &UpdateServiceGcSafePointRequest,
