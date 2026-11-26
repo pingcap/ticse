@@ -294,9 +294,8 @@ When `backup_pd_meta_watch_cache_enabled` is enabled for the worker,
 `BackupRunner` owns a long-lived PD metadata watch cache and asks it for a
 complete snapshot before falling back to the scan path.
 The cache:
-- Bootstraps from the latest backup meta when it has `keyspace_meta` and a
-  non-zero `meta_revision`; otherwise it takes a full etcd snapshot at one
-  fixed revision.
+- Bootstraps from a full etcd snapshot at one fixed revision. Older backup
+  images may retain deleted keys, so they cannot seed a new cache.
 - Watches all etcd keys on one stream, but applies only put/delete events
   whose keys are under the same raw prefixes as the scan path.
 - Tracks the resume-safe revision, not merely the response header revision:
@@ -306,14 +305,13 @@ The cache:
   be proven before the configured timeout, the backup falls back to scanning.
 - Marks itself stale and resyncs on compacted/canceled watch, stream EOF, or
   stream errors. Stream EOF/errors restart from the local snapshot revision.
-  A compacted watch cannot restart from that old revision, so it first performs
-  an incremental scan with `min_mod_revision` from the local snapshot revision
-  and then watches from the scan revision.
+  A compacted watch rebuilds a full snapshot before restarting the stream;
+  its missing deletion events cannot be recovered by scanning modified keys.
 
-Scan-mode incremental behavior is driven by `meta_revision`:
-- Only keys with modification revision >= last revision are included.
-- Deleted keys are not special-cased because keyspace meta is append-only
-  in practice for this deployment model.
+Scan mode reads all known prefixes at one fixed revision and replaces the
+previous image only after every page succeeds. Keyspace reclamation deletes
+metadata, name mappings and other records; an incremental range scan would
+retain those deleted entries. Existing historical backup files stay unchanged.
 
 Why use several explicit PD paths?
 - Keyspace metadata spans several logical features (rules, labels, groups).

@@ -18,16 +18,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use etcd_client::{Client as EtcdClient, GetOptions};
+use etcd_client::{Client as EtcdClient, GetOptions, Txn, TxnOp};
 use native_br::{
     backup::BackupConfig,
     pd_meta::{
-        PdMetaProvider, PdMetaSnapshot, PdMetaWatchCache, get_prefix_range_end_for_test,
-        pd_keyspace_meta_prefixes_for_test,
+        PdMetaProvider, PdMetaSnapshot, PdMetaWatchCache, backup_pd_keyspace_meta,
+        get_prefix_range_end_for_test, pd_keyspace_meta_prefixes_for_test,
     },
 };
 use pd_client::{PdClient, pd_control::PdScheduleConfig};
 use rand::{Rng, prelude::SliceRandom};
+use rfenginepb::ClusterBackupMeta;
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_cloud_server::{
@@ -49,6 +50,143 @@ const CACHE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
 const ETCD_OP_TIMEOUT: Duration = Duration::from_secs(10);
 const SCAN_BATCH_LIMIT: i64 = 128;
+
+/// Exercise raw metadata deletion and ID reuse through both backup collection
+/// modes, including records that disappear entirely between two backups.
+#[test]
+fn test_pd_meta_backup_removes_deleted_records() {
+    struct UnavailableProvider;
+    impl PdMetaProvider for UnavailableProvider {
+        fn snapshot(&self, _: Duration) -> native_br::backup::Result<PdMetaSnapshot> {
+            Err(native_br::error::PdMetaWatchCacheError::ProgressTimeout.into())
+        }
+    }
+
+    init_logger();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let security = new_security_config();
+    let pd = PdServerGuard::new(&security).unwrap();
+    runtime.block_on(async {
+        pd.start().await;
+        let config = BackupConfig {
+            security,
+            pd: pd_client::Config::new(pd.servers.endpoints()),
+            ..Default::default()
+        };
+        let pd_client = Arc::new(pd.servers.get_client()) as Arc<dyn PdClient>;
+        let cluster_id = pd_client.get_cluster_id().unwrap();
+        let prefixes = pd_keyspace_meta_prefixes_for_test(cluster_id);
+        let mut etcd = connect_etcd(&config.pd.endpoints).await.unwrap();
+        // Use a test subdirectory: these are opaque backup records, not PD API
+        // requests that create tenants or start Region scheduling.
+        let prefix = format!("/pd/{cluster_id}/keyspaces/backup-test/");
+        let meta_key = format!("{prefix}meta/42").into_bytes();
+        let old_name = format!("{prefix}names/old-tenant").into_bytes();
+        let new_name = format!("{prefix}names/new-tenant").into_bytes();
+        let free_bucket = format!("{prefix}free/0").into_bytes();
+        etcd.txn(Txn::new().and_then(vec![
+            TxnOp::put(meta_key.clone(), "old-meta", None),
+            TxnOp::put(old_name.clone(), "42", None),
+        ]))
+        .await
+        .unwrap();
+        // Force more than one scan page and retain unchanged records across
+        // backups, so replacing the image must preserve them too.
+        for batch in 0..33 {
+            let ops: Vec<_> = (0..32)
+                .map(|i| {
+                    TxnOp::put(
+                        format!("{prefix}unchanged/{:04}", batch * 32 + i),
+                        "keep",
+                        None,
+                    )
+                })
+                .collect();
+            etcd.txn(Txn::new().and_then(ops)).await.unwrap();
+        }
+        let mut backup = ClusterBackupMeta::new();
+        backup.set_cluster_id(cluster_id);
+        backup_pd_keyspace_meta(&config, &mut backup, None)
+            .await
+            .unwrap();
+        let historical_backup = backup.clone();
+
+        // Reclamation deletes the old owner; the free bit is persisted instead.
+        etcd.txn(Txn::new().and_then(vec![
+            TxnOp::delete(meta_key.clone(), None),
+            TxnOp::delete(old_name.clone(), None),
+            TxnOp::put(free_bucket.clone(), "free-bit", None),
+        ]))
+        .await
+        .unwrap();
+        backup_pd_keyspace_meta(&config, &mut backup, Some(&UnavailableProvider))
+            .await
+            .unwrap();
+        assert!(!backup.keyspace_meta.contains_key(&old_name));
+        assert!(!backup.keyspace_meta.contains_key(&meta_key));
+        assert!(backup.keyspace_meta.contains_key(&free_bucket));
+        let cache = start_watch_cache(&config, pd_client.clone()).unwrap();
+        wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT)
+            .await
+            .unwrap();
+
+        // Reuse installs a new owner for the same numeric ID and removes an
+        // exhausted free bucket. Neither deleted key may survive in the backup.
+        etcd.txn(Txn::new().and_then(vec![
+            TxnOp::put(meta_key.clone(), "new-meta", None),
+            TxnOp::put(new_name.clone(), "42", None),
+            TxnOp::delete(free_bucket.clone(), None),
+        ]))
+        .await
+        .unwrap();
+        backup_pd_keyspace_meta(&config, &mut backup, None)
+            .await
+            .unwrap();
+        assert!(!backup.keyspace_meta.contains_key(&old_name));
+        assert!(!backup.keyspace_meta.contains_key(&free_bucket));
+        assert_eq!(backup.keyspace_meta.get(&meta_key).unwrap(), b"new-meta");
+        assert!(backup.keyspace_meta.contains_key(&new_name));
+        let scanned = scan_pd_meta_at_revision(&config, &prefixes, backup.meta_revision)
+            .await
+            .unwrap();
+        assert_eq!(backup.keyspace_meta, scanned.kvs);
+
+        let watched = wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(!watched.kvs.contains_key(&free_bucket));
+        assert_eq!(watched.kvs.get(&meta_key).unwrap(), b"new-meta");
+
+        // A fresh cache must recover the current image after deletion history
+        // is compacted. The provider must replace a previous backup's image.
+        drop(cache);
+        etcd.compact(backup.meta_revision, None).await.unwrap();
+        let cache = start_watch_cache(&config, pd_client).unwrap();
+        wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT)
+            .await
+            .unwrap();
+        let mut cached_backup = historical_backup.clone();
+        backup_pd_keyspace_meta(&config, &mut cached_backup, Some(cache.as_ref()))
+            .await
+            .unwrap();
+        let scanned = scan_pd_meta_at_revision(&config, &prefixes, cached_backup.meta_revision)
+            .await
+            .unwrap();
+        assert_eq!(cached_backup.keyspace_meta, scanned.kvs);
+        assert!(!cached_backup.keyspace_meta.contains_key(&old_name));
+        assert!(!cached_backup.keyspace_meta.contains_key(&free_bucket));
+        assert_eq!(
+            cached_backup.keyspace_meta.get(&meta_key).unwrap(),
+            b"new-meta"
+        );
+        assert!(historical_backup.keyspace_meta.contains_key(&old_name));
+        assert!(!historical_backup.keyspace_meta.contains_key(&new_name));
+    });
+}
 
 #[test]
 fn test_random_pd_meta_watch_cache() {

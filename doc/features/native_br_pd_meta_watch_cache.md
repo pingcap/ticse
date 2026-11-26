@@ -6,10 +6,11 @@
 `backup_pd_keyspace_meta` to copy PD metadata into
 `ClusterBackupMeta.keyspace_meta`.
 
-The current implementation already reuses the last backup meta and uses
-`with_min_mod_revision(old_revision)`, but every backup still issues range
-reads over the raw PD/etcd metadata prefixes. With many keyspaces and a short
-backup interval, these repeated range scans can put avoidable pressure on PD.
+Each scan reads a complete PD/etcd metadata image at one fixed revision.
+This includes deletion: an old name mapping or keyspace record must disappear
+from subsequent backups after reclamation. Reading only modified live keys
+would leave deleted records in the previous image. With many keyspaces and a
+short backup interval, repeated full scans can put avoidable pressure on PD.
 
 Current path:
 
@@ -79,11 +80,7 @@ NativeBrManager -> BackupWorker
     v
 PdMetaWatchCache bootstrap
     |
-    +-- seed from latest backup meta when possible
-    |       |
-    |       +-- watch all keys from meta_revision + 1
-    |
-    +-- otherwise full snapshot at a fixed revision
+    +-- full snapshot at a fixed revision
             |
             +-- watch all keys from snapshot_revision + 1
 
@@ -124,20 +121,8 @@ new config flag is enabled.
 
 ## Bootstrap
 
-The cache supports two bootstrap modes.
-
-### Seed From Latest Backup
-
-If the latest backup meta exists and contains `keyspace_meta` plus a non-zero
-`meta_revision`, initialize the cache from it and start watching from
-`meta_revision + 1`.
-
-If that revision has already been compacted, discard the seed and take a full
-snapshot.
-
-### Full Snapshot
-
-When no usable seed exists:
+The cache starts from a full etcd snapshot. Older backup images may contain
+stale records from the former incremental scan, so they are not used as seeds.
 
 1. Read one metadata prefix at the latest revision and record the response
    header revision as `snapshot_revision`.
@@ -164,9 +149,8 @@ For each watch response:
 - In-scope put event: insert or update `kvs[key] = value`.
 - In-scope delete event: remove `key`.
 - Out-of-scope event: ignore the key/value payload.
-- Compacted watch: mark cache stale, incrementally scan live keys modified
-  since the local snapshot revision, and restart the watch from the scan
-  revision.
+- Compacted watch: mark cache stale, replace the image with a full snapshot,
+  and restart the watch from the snapshot revision plus one.
 - Canceled watch: mark cache stale and reconnect from the local snapshot
   revision when possible.
 - Stream error or EOF: reconnect from `applied_revision + 1`.
@@ -192,9 +176,8 @@ The cache must satisfy these invariants:
   never be stored in the backup metadata map.
 - If watch progress cannot be proven, backup must fall back to range scan.
 - Delete events observed by the watch must be reflected in the cache.
-- A compacted watch gap follows the same append-only metadata assumption as the
-  existing scan path, because an etcd range scan with `min_mod_revision` cannot
-  report keys that were deleted during the gap.
+- A compacted watch gap requires a full snapshot: a range scan of modified
+  live keys cannot recover the missing deletion events.
 - Full snapshot resync must replace the local map atomically from backup
   callers' perspective.
 
@@ -280,21 +263,23 @@ Unit tests:
 - full snapshot pagination builds a complete map;
 - put and delete events update the cache correctly;
 - out-of-scope watch events are ignored and not stored in the cache;
-- compacted watch marks cache stale and triggers incremental scan resync;
+- compacted watch marks cache stale and triggers full snapshot resync;
 - full snapshot resync replaces the map atomically;
-- latest-backup seed starts from `meta_revision + 1`;
-- compacted seed falls back to full snapshot.
+- reconnect resumes from the in-memory image when watch history is available.
 
 Backup-path tests with a fake provider:
 
-- provider snapshot populates `keyspace_meta` and `meta_revision`;
+- provider snapshot replaces `keyspace_meta` and `meta_revision`, including
+  removal of records present only in the previous backup;
 - provider failure falls back to existing scan;
 - `skip_keyspace_meta` still skips metadata backup in test builds.
 
 Integration/manual tests:
 
+- reclamation and reuse remove old names, metadata and exhausted free buckets
+  from both scan and watch snapshots, including multi-page scans;
 - many-keyspace periodic backup with cache disabled vs enabled;
-- tikv-worker restart with latest-backup seed;
+- tikv-worker restart after deletion history has been compacted;
 - forced watch compaction and resync;
 - unrelated etcd key churn while the cache is enabled;
 - restore from backups produced by both paths.
