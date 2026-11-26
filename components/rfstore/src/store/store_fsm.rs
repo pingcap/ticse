@@ -4,6 +4,7 @@
 use core::panic;
 use std::{
     collections::{HashMap, HashSet, btree_map::BTreeMap},
+    convert::TryInto,
     ops::{
         Bound::{Excluded, Included, Unbounded},
         Deref, DerefMut,
@@ -600,7 +601,7 @@ impl RaftBatchSystem {
                 info!("{} region is merging", peer.peer.tag());
                 peer.peer.pending_merge_state = Some(local_state.get_merge_state().to_owned());
             }
-            store_meta.region_map.put(region.clone());
+            store_meta.put_region(region.clone(), RegionChangeReason::Other);
             store_meta
                 .region_read_progress
                 .insert(region.id, peer.peer.read_progress.clone());
@@ -887,6 +888,9 @@ pub struct StoreMeta {
     pub store_id: Option<u64>,
 
     pub region_map: RegionMap,
+    // Count local Regions contained within one keyspace, including followers.
+    // Cross-keyspace merged Regions have no tenant name to keep cached.
+    keyspace_region_counts: HashMap<u32, usize>,
 
     pub cop_host: Option<CoprocessorHost>,
     /// region_id -> reader
@@ -908,12 +912,76 @@ impl StoreMeta {
         StoreMeta {
             store_id: None,
             region_map: Default::default(),
+            keyspace_region_counts: HashMap::new(),
             cop_host: None,
             readers: Arc::new(papaya::HashMap::new()),
             region_read_progress: RegionReadProgressRegistry::new(),
             pending_msgs: RingQueue::with_capacity(vote_capacity),
             black_list: None,
         }
+    }
+
+    fn keyspace_end_key(id: u32) -> Vec<u8> {
+        let prefix = ApiV2::get_txn_keyspace_prefix(id);
+        // Increment the whole prefix, including the last 24-bit ID.
+        let next = u32::from_be_bytes(prefix.try_into().unwrap()) + 1;
+        encode_bytes(&next.to_be_bytes())
+    }
+
+    // A merged Region spanning keyspaces has no single tenant name. In
+    // particular, it must not keep the first keyspace's old cache entry alive.
+    fn region_keyspace_id(region: &Region) -> Option<u32> {
+        let id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key())?;
+        let upper_bound = Self::keyspace_end_key(id);
+        if region.get_end_key().is_empty() || region.get_end_key() > upper_bound.as_slice() {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn remove_keyspace_region(&mut self, keyspace_id: u32) {
+        let count = self.keyspace_region_counts.get_mut(&keyspace_id).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            self.keyspace_region_counts.remove(&keyspace_id);
+            pd_client::keyspace::invalidate_keyspace_name(keyspace_id);
+        }
+    }
+
+    // Used both when loading peers after restart and when applying Region
+    // changes, so split, merge and snapshot paths share the same accounting.
+    fn put_region(&mut self, region: Region, reason: RegionChangeReason) {
+        let old_keyspace = self
+            .region_map
+            .get(region.get_id())
+            .and_then(Self::region_keyspace_id);
+        let new_keyspace = Self::region_keyspace_id(&region);
+        let mut refresh_name = false;
+        if old_keyspace != new_keyspace {
+            if let Some(id) = old_keyspace {
+                self.remove_keyspace_region(id);
+            }
+            if let Some(id) = new_keyspace {
+                let count = self.keyspace_region_counts.entry(id).or_default();
+                *count += 1;
+                refresh_name = *count == 1;
+            }
+        }
+        if let Some(id) = new_keyspace {
+            // A snapshot can skip the intermediate merged range. A split can
+            // form the new tenant's Region before an old local peer is removed.
+            // Refresh these paths even when the count has not reached zero.
+            let complete_keyspace_split = reason == RegionChangeReason::Split
+                && region.get_start_key() == encode_bytes(&ApiV2::get_txn_keyspace_prefix(id))
+                && region.get_end_key() == Self::keyspace_end_key(id);
+            if refresh_name
+                || complete_keyspace_split
+                || reason == RegionChangeReason::RestoreSnapshot
+            {
+                pd_client::keyspace::refresh_keyspace_name(id);
+            }
+        }
+        self.region_map.put(region);
     }
 
     #[inline]
@@ -924,7 +992,7 @@ impl StoreMeta {
         reason: RegionChangeReason,
     ) {
         let region_id = region.get_id();
-        self.region_map.put(region.clone());
+        self.put_region(region.clone(), reason);
         let mut reader = ReadDelegate::from_peer(peer).as_ref().clone_for_update();
         peer.set_region(self.cop_host.as_ref().unwrap(), &mut reader, region, reason);
         let readers = self.readers.pin();
@@ -932,6 +1000,13 @@ impl StoreMeta {
     }
 
     pub(crate) fn destroy_region(&mut self, region: &Region, merged_target: Option<&Region>) {
+        if let Some(id) = self
+            .region_map
+            .get(region.id)
+            .and_then(Self::region_keyspace_id)
+        {
+            self.remove_keyspace_region(id);
+        }
         self.region_map.remove(region.id);
         let readers = self.readers.pin();
         readers.remove(&region.id);
@@ -3106,7 +3181,7 @@ impl<'a> StoreMsgHandler<'a> {
             );
             {
                 let mut store_meta = self.ctx.store_meta.lock().unwrap();
-                store_meta.region_map.put(new_region.clone());
+                store_meta.put_region(new_region.clone(), RegionChangeReason::Split);
                 let read_delegate = ReadDelegate::from_peer(new_peer.get_peer());
                 let readers = store_meta.readers.pin();
                 readers.insert(new_region_id, read_delegate);
@@ -3862,6 +3937,84 @@ impl<'a> StoreMsgHandler<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_keyspace_region_classification() {
+        for id in [0, 42, 255, 65535, 0xffffff] {
+            let mut region = Region::default();
+            region.set_start_key(encode_bytes(&ApiV2::get_txn_keyspace_prefix(id)));
+            let next_prefix = ((u32::from(b'x') << 24) + id + 1).to_be_bytes();
+            region.set_end_key(encode_bytes(&next_prefix));
+            assert_eq!(StoreMeta::region_keyspace_id(&region), Some(id));
+
+            let mut interior = ApiV2::get_txn_keyspace_prefix(id);
+            interior.extend_from_slice(b"row");
+            region.set_start_key(encode_bytes(&interior));
+            assert_eq!(StoreMeta::region_keyspace_id(&region), Some(id));
+
+            let mut beyond = next_prefix.to_vec();
+            beyond.extend_from_slice(b"row");
+            region.set_end_key(encode_bytes(&beyond));
+            assert_eq!(StoreMeta::region_keyspace_id(&region), None);
+            region.clear_end_key();
+            assert_eq!(StoreMeta::region_keyspace_id(&region), None);
+        }
+        assert_eq!(StoreMeta::region_keyspace_id(&Region::default()), None);
+    }
+
+    #[test]
+    fn test_local_keyspace_region_counts_follow_split_merge_and_restart() {
+        fn region(id: u64, start: u32, end: u32) -> Region {
+            let mut region = Region::default();
+            region.set_id(id);
+            region.set_start_key(encode_bytes(&ApiV2::get_txn_keyspace_prefix(start)));
+            region.set_end_key(encode_bytes(&ApiV2::get_txn_keyspace_prefix(end)));
+            region
+        }
+        let mut meta = StoreMeta::new(0);
+        let first = region(10, 42, 43);
+        let second = region(20, 43, 44);
+        meta.put_region(first.clone(), RegionChangeReason::Other);
+        meta.put_region(first.clone(), RegionChangeReason::Other);
+        meta.put_region(second.clone(), RegionChangeReason::Other);
+        assert_eq!(meta.keyspace_region_counts.get(&42), Some(&1));
+        assert_eq!(meta.keyspace_region_counts.get(&43), Some(&1));
+
+        // Losing one of several local Regions must keep the name cached.
+        let mut left = first.clone();
+        let mut middle = ApiV2::get_txn_keyspace_prefix(42);
+        middle.extend_from_slice(b"middle");
+        left.set_end_key(encode_bytes(&middle));
+        let mut right = first.clone();
+        right.set_id(30);
+        right.set_start_key(left.get_end_key().to_vec());
+        meta.put_region(left, RegionChangeReason::Other);
+        meta.put_region(right.clone(), RegionChangeReason::Other);
+        assert_eq!(meta.keyspace_region_counts.get(&42), Some(&2));
+        meta.destroy_region(&right, None);
+        assert_eq!(meta.keyspace_region_counts.get(&42), Some(&1));
+        meta.put_region(first.clone(), RegionChangeReason::Other);
+
+        // Updating the retained merge target removes its old tenant ownership.
+        meta.put_region(region(10, 42, 44), RegionChangeReason::CommitMerge);
+        meta.destroy_region(&second, Some(&first));
+        assert!(meta.keyspace_region_counts.is_empty());
+        meta.destroy_region(&second, Some(&first));
+
+        // A later split reintroduces both keyspaces, even with a retained ID.
+        meta.put_region(first.clone(), RegionChangeReason::Other);
+        meta.put_region(second.clone(), RegionChangeReason::Other);
+        let mut restarted = StoreMeta::new(0);
+        restarted.put_region(first.clone(), RegionChangeReason::Other);
+        restarted.put_region(second, RegionChangeReason::Other);
+        assert_eq!(
+            meta.keyspace_region_counts,
+            restarted.keyspace_region_counts
+        );
+        meta.destroy_region(&first, None);
+        assert!(!meta.keyspace_region_counts.contains_key(&42));
+        assert_eq!(meta.keyspace_region_counts.get(&43), Some(&1));
+    }
 
     fn store(id: u64, last_heartbeat: i64) -> metapb::Store {
         let mut store = metapb::Store::default();

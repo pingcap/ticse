@@ -399,6 +399,13 @@ Store initialization.
 
 `StoreMeta` is the shared metadata cache.
 - `RegionMap` indexes regions by id and by end key.
+- Store-local counts include every peer whose Region is contained within one
+  transactional keyspace. Cross-keyspace merged Regions are excluded. Removing
+  the last such Region invalidates its cached name across threads; the first
+  arrival refreshes it asynchronously from PD. Complete-keyspace splits and
+  snapshots also refresh because a peer may skip the intermediate merged range.
+  Route local Region insertions through `StoreMeta::put_region` to keep the
+  counts consistent; startup rebuilds them from loaded peers.
 - `readers` is a concurrent map of `ReadDelegate` for local reads.
 - `pending_msgs` keeps early vote or append messages for newly split regions.
 - `black_list` optionally filters regions, keyspaces, or tables.
