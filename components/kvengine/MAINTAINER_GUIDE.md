@@ -1685,8 +1685,13 @@ Why:
   PD keyspace meta (0 to 1; other values count as unset; kept in sync by cloud_server through `WatchKeyspaces`,
   which keyspace isolation starts itself; TiKV panics if PD does not support
   it) or the global ratio. The
-  node target is the wanted total clamped by disk-cap, and each keyspace's
-  target is its proportional share. The FIFO thread moves each queue toward its
+  node target is the wanted total clamped by disk-cap. Each keyspace keeps
+  `min(wanted, current cap)`; the rest of the node target goes to keyspaces
+  below their wanted capacity in proportion to their shortfall, so a ratio
+  raise, IA data growth or a new keyspace never shrinks another keyspace and
+  waits for the control plane to expand the disk instead. Only when the node
+  target drops below the kept total (non-cache data growth, a lower
+  disk-cap) do all keyspaces shrink in proportion. The FIFO thread moves each queue toward its
   target: a shrink is at most `cache-capacity-shrink-step` per keyspace per
   round, and growth only uses room under `max(target total, current total)`,
   so no keyspace grows past its target while another is still shrinking. The

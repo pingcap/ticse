@@ -143,20 +143,23 @@ impl S3FifoHandle {
         Ok(())
     }
 
-    /// Move keyspace main-queue capacities toward `targets` and trim to them.
-    /// Each queue shrinks by at most `shrink_step` per call. A keyspace queue
-    /// missing from `targets` has no IA data on this node and moves toward 0.
-    pub(crate) fn set_keyspace_targets(
+    /// Split `target_total` into keyspace targets by `split_keyspace_caps`,
+    /// then move keyspace main-queue capacities toward them and trim. Each
+    /// queue shrinks by at most `shrink_step` per call. A keyspace queue
+    /// missing from `wanted` has no IA data on this node and moves toward 0.
+    pub(crate) fn reconcile_keyspace_caps(
         &self,
-        targets: HashMap<u32, i64>,
+        wanted: HashMap<u32, i64>,
+        target_total: i64,
         shrink_step: i64,
     ) -> Result<()> {
         self.task_tx
-            .send(FifoTask::SetKeyspaceTargets {
-                targets,
+            .send(FifoTask::ReconcileKeyspaceCaps {
+                wanted,
+                target_total,
                 shrink_step,
             })
-            .map_err(|e| Error::IaMgr(format!("set keyspace targets: send failed: {e:?}")))?;
+            .map_err(|e| Error::IaMgr(format!("reconcile keyspace caps: send failed: {e:?}")))?;
         Ok(())
     }
 
@@ -265,8 +268,9 @@ enum FifoTask {
     },
     FinishRestore(Arc<AtomicBool>),
     RestoreKeyspaces(Vec<(FileSegmentIdent, Option<u32>)>),
-    SetKeyspaceTargets {
-        targets: HashMap<u32, i64>,
+    ReconcileKeyspaceCaps {
+        wanted: HashMap<u32, i64>,
+        target_total: i64,
         shrink_step: i64,
     },
     SavedToMainStore(FileSegmentIdent, Arc<()> /* task counter */),
@@ -307,12 +311,14 @@ impl fmt::Debug for FifoTask {
                 .debug_struct("RestoreKeyspaces")
                 .field("segments", &segments.len())
                 .finish(),
-            FifoTask::SetKeyspaceTargets {
-                targets,
+            FifoTask::ReconcileKeyspaceCaps {
+                wanted,
+                target_total,
                 shrink_step,
             } => f
-                .debug_struct("SetKeyspaceTargets")
-                .field("targets", targets)
+                .debug_struct("ReconcileKeyspaceCaps")
+                .field("wanted", wanted)
+                .field("target_total", target_total)
                 .field("shrink_step", shrink_step)
                 .finish(),
             FifoTask::SavedToMainStore(ident, _) => f
@@ -408,10 +414,14 @@ impl S3Fifo {
                 }
                 FifoTask::FinishRestore(ready) => ready.store(true, Ordering::Release),
                 FifoTask::RestoreKeyspaces(segments) => self.restore_keyspaces(segments),
-                FifoTask::SetKeyspaceTargets {
-                    targets,
+                FifoTask::ReconcileKeyspaceCaps {
+                    wanted,
+                    target_total,
                     shrink_step,
-                } => self.set_keyspace_targets(&targets, shrink_step),
+                } => {
+                    let targets = split_keyspace_caps(&self.keyspace_caps(), &wanted, target_total);
+                    self.set_keyspace_targets(&targets, shrink_step);
+                }
                 FifoTask::SavedToMainStore(ident, _task_counter) => {
                     self.post_move_item_to_store(ident);
                 }
@@ -696,15 +706,17 @@ impl S3Fifo {
         self.update_main_queue_metrics();
     }
 
-    fn set_keyspace_targets(&mut self, targets: &HashMap<u32, i64>, shrink_step: i64) {
-        let current = self
-            .queue_state
+    fn keyspace_caps(&self) -> HashMap<u32, i64> {
+        self.queue_state
             .main_queues
             .iter()
             .filter(|&(&keyspace_id, _)| keyspace_id != SHARED_MAIN_QUEUE)
             .map(|(&keyspace_id, queue)| (keyspace_id, queue.capacity()))
-            .collect();
-        let next = next_keyspace_caps(&current, targets, shrink_step);
+            .collect()
+    }
+
+    fn set_keyspace_targets(&mut self, targets: &HashMap<u32, i64>, shrink_step: i64) {
+        let next = next_keyspace_caps(&self.keyspace_caps(), targets, shrink_step);
         for (keyspace_id, cap) in next {
             self.queue_state.main_queues[&keyspace_id]
                 .cap
@@ -899,6 +911,43 @@ fn next_keyspace_caps(
     // Each cap stays within `[0, max(current, target)]`, so it fits in i64.
     next.into_iter()
         .map(|(keyspace_id, cap)| (keyspace_id, cap as i64))
+        .collect()
+}
+
+/// Splits `target_total` into keyspace targets without taking capacity from
+/// one keyspace to serve another's growth. Each keyspace keeps
+/// `min(wanted, current)`, and the rest goes to keyspaces below their wanted
+/// capacity in proportion to their shortfall. Only when the kept total exceeds
+/// `target_total` does every keyspace shrink in proportion.
+fn split_keyspace_caps(
+    current: &HashMap<u32, i64>,
+    wanted: &HashMap<u32, i64>,
+    target_total: i64,
+) -> HashMap<u32, i64> {
+    let target_total = i128::from(target_total);
+    let kept: HashMap<u32, i128> = wanted
+        .iter()
+        .map(|(&keyspace_id, &cap)| {
+            let current_cap = current.get(&keyspace_id).copied().unwrap_or(0);
+            (keyspace_id, i128::from(cap.min(current_cap)))
+        })
+        .collect();
+    let kept_total: i128 = kept.values().sum();
+    let shortfall_of = |keyspace_id: u32| i128::from(wanted[&keyspace_id]) - kept[&keyspace_id];
+    let shortfall_total: i128 = wanted.keys().map(|&id| shortfall_of(id)).sum();
+    let room = target_total - kept_total;
+    // Each target stays within `[0, wanted]`, so it fits in i64.
+    kept.iter()
+        .map(|(&keyspace_id, &kept_cap)| {
+            let target = if room < 0 {
+                kept_cap * target_total / kept_total
+            } else if shortfall_total == 0 {
+                kept_cap
+            } else {
+                kept_cap + shortfall_of(keyspace_id) * room.min(shortfall_total) / shortfall_total
+            };
+            (keyspace_id, target as i64)
+        })
         .collect()
 }
 
@@ -1990,6 +2039,48 @@ mod tests {
             8,
         );
         assert_eq!(caps, HashMap::from([(1, 92), (2, 6), (3, 2)]));
+    }
+
+    #[test]
+    fn test_split_keyspace_caps_keeps_other_keyspaces_when_one_grows() {
+        let current = HashMap::from([(1, 60), (2, 40)]);
+
+        // With enough room every keyspace gets what it wants.
+        let wanted = HashMap::from([(1, 60), (2, 30)]);
+        assert_eq!(split_keyspace_caps(&current, &wanted, 90), wanted);
+
+        // Keyspace 1 raises its ratio on a full node: keyspace 2 keeps its
+        // capacity and keyspace 1 waits for more room.
+        let wanted = HashMap::from([(1, 90), (2, 40)]);
+        assert_eq!(
+            split_keyspace_caps(&current, &wanted, 100),
+            HashMap::from([(1, 60), (2, 40)])
+        );
+
+        // A new keyspace on a full node takes nothing from existing ones.
+        let wanted = HashMap::from([(1, 60), (2, 40), (3, 10)]);
+        assert_eq!(
+            split_keyspace_caps(&current, &wanted, 100),
+            HashMap::from([(1, 60), (2, 40), (3, 0)])
+        );
+
+        // Free room goes to keyspaces below their wanted capacity in
+        // proportion to their shortfall.
+        let current = HashMap::from([(1, 60), (2, 20)]);
+        let wanted = HashMap::from([(1, 60), (2, 50), (3, 10)]);
+        assert_eq!(
+            split_keyspace_caps(&current, &wanted, 100),
+            HashMap::from([(1, 60), (2, 35), (3, 5)])
+        );
+
+        // When the node total itself drops, kept capacities shrink in
+        // proportion.
+        let current = HashMap::from([(1, 60), (2, 40)]);
+        let wanted = HashMap::from([(1, 60), (2, 40)]);
+        assert_eq!(
+            split_keyspace_caps(&current, &wanted, 80),
+            HashMap::from([(1, 48), (2, 32)])
+        );
     }
 
     #[test]

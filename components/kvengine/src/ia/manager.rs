@@ -1472,10 +1472,11 @@ impl IaManagerCore {
     /// `data_sizes` holds the IA data size of every keyspace with IA data on
     /// this node; other keyspace queues move toward zero. Each keyspace wants
     /// `max(size * ratio, floor)`. The node target is the wanted total capped
-    /// by the disk budget, and each keyspace's target is its proportional
-    /// share. The FIFO moves each keyspace queue toward its target, shrinking
-    /// it by at most the shrink step per round, and publishes the node total.
-    /// Skipped until restore finishes and keyspace ratios are synced.
+    /// by the disk budget; the FIFO splits it by `split_keyspace_caps` so one
+    /// keyspace's growth never shrinks another. It moves each queue toward its
+    /// target, shrinking it by at most the shrink step per round, and
+    /// publishes the node total. Skipped until restore finishes and
+    /// keyspace ratios are synced.
     fn notify_keyspace_data_sizes(
         &self,
         data_sizes: &HashMap<u32, u64>,
@@ -1503,8 +1504,8 @@ impl IaManagerCore {
         let target_total =
             self.apply_keyspace_isolation_capacity(wanted_total, main_queue_max_cap)?;
         let shrink_step = Self::shrink_step_as_i64(self.opts.cache_capacity_shrink_step.load());
-        let targets = Self::split_keyspace_caps(wanted, wanted_total, target_total);
-        self.fifo.set_keyspace_targets(targets, shrink_step)?;
+        self.fifo
+            .reconcile_keyspace_caps(wanted, target_total, shrink_step)?;
         self.persist_manifest();
         Ok(())
     }
@@ -1523,21 +1524,6 @@ impl IaManagerCore {
                 let ratio = ratio_of(keyspace_id).unwrap_or(global_ratio);
                 let cap = Self::desired_cache_bytes(size, ratio).max(floor);
                 (keyspace_id, cap)
-            })
-            .collect()
-    }
-
-    /// Split the node target in proportion to the wanted capacities.
-    fn split_keyspace_caps(
-        wanted: HashMap<u32, i64>,
-        wanted_total: i64,
-        target_total: i64,
-    ) -> HashMap<u32, i64> {
-        wanted
-            .into_iter()
-            .map(|(keyspace_id, cap)| {
-                let share = i128::from(cap) * i128::from(target_total) / i128::from(wanted_total);
-                (keyspace_id, share as i64)
             })
             .collect()
     }
@@ -5489,7 +5475,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_keyspace_caps_split_node_total_by_wanted_capacity() {
+    fn test_wanted_keyspace_caps_use_keyspace_or_global_ratio_and_floor() {
         let gib = GIB as i64;
         let sizes = HashMap::from([(1, 800 * GIB), (2, 100 * GIB), (3, 10 * GIB), (4, 1)]);
         let ratios = HashMap::from([(1, 0.5), (2, 0.2)]);
@@ -5500,16 +5486,6 @@ pub mod tests {
         assert_eq!(
             wanted,
             HashMap::from([(1, 400 * gib), (2, 20 * gib), (3, gib), (4, 256)])
-        );
-
-        let wanted = HashMap::from([(1, 400 * gib), (2, 20 * gib)]);
-        assert_eq!(
-            IaManagerCore::split_keyspace_caps(wanted.clone(), 420 * gib, 420 * gib),
-            wanted
-        );
-        assert_eq!(
-            IaManagerCore::split_keyspace_caps(wanted, 420 * gib, 210 * gib),
-            HashMap::from([(1, 200 * gib), (2, 10 * gib)])
         );
     }
 
