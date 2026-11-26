@@ -446,22 +446,38 @@ mod tests {
 
         assert_eq!(pool.get_running_task_count(), 0);
 
-        spawn_future_without_wait(&pool, Duration::from_millis(500)); // f1
+        let spawn_gated = || {
+            let (tx, rx) = mpsc::channel();
+            let handle = pool
+                .spawn_handle(async move {
+                    rx.recv().unwrap();
+                })
+                .unwrap();
+            (tx, handle)
+        };
+
+        let (tx1, h1) = spawn_gated(); // f1
         assert_eq!(pool.get_running_task_count(), 1);
 
-        spawn_future_without_wait(&pool, Duration::from_millis(1000)); // f2
+        let (tx2, h2) = spawn_gated(); // f2
         assert_eq!(pool.get_running_task_count(), 2);
 
-        spawn_future_without_wait(&pool, Duration::from_millis(1500));
+        let (tx3, h3) = spawn_gated(); // f3 (queued)
         assert_eq!(pool.get_running_task_count(), 3);
 
-        thread::sleep(Duration::from_millis(700)); // f1 completed, f2 elapsed 700
+        tx1.send(()).unwrap();
+        block_on(h1).unwrap();
         assert_eq!(pool.get_running_task_count(), 2);
 
-        spawn_future_without_wait(&pool, Duration::from_millis(1500));
+        let (tx4, h4) = spawn_gated(); // f4
         assert_eq!(pool.get_running_task_count(), 3);
 
-        thread::sleep(Duration::from_millis(2700));
+        tx2.send(()).unwrap();
+        tx3.send(()).unwrap();
+        tx4.send(()).unwrap();
+        block_on(h2).unwrap();
+        block_on(h3).unwrap();
+        block_on(h4).unwrap();
         assert_eq!(pool.get_running_task_count(), 0);
     }
 

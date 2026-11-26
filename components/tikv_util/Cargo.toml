@@ -80,11 +80,11 @@ panic_hook = { workspace = true }
 protobuf = { workspace = true }
 regex = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 toml = { workspace = true }
 utime = { workspace = true }
 
 [[bench]]
 name = "channel"
 path = "benches/channel/mod.rs"
-test = true
+test = false

@@ -232,7 +232,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_failure() {
         fail::cfg("retry_count", "return(2)").unwrap();
         let r = retry(gen_action_fail_for(3)).await;

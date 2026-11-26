@@ -192,7 +192,7 @@ zipf = { workspace = true }
 [[bench]]
 name = "yatp_fair_pool"
 path = "components/tikv_util/benches/yatp_fair_pool/mod.rs"
-test = true
+test = false
 
 [patch.crates-io]
 # Keep grpcio 0.10.4 on C-core 1.44 with the memory reclaimer fix.

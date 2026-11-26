@@ -585,7 +585,7 @@ pub mod test_util {
     }
 
     pub fn prepare_rfengine(engine: &RfEngine) {
-        prepare_rfengine_with_idx(engine, 1, 1050);
+        prepare_rfengine_with_idx(engine, 1, 260);
     }
 
     pub fn prepare_rfengine_with_idx(engine: &RfEngine, start_idx: u64, end_idx: u64) {

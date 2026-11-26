@@ -11,8 +11,8 @@ use kvproto::{kvrpcpb::Context, resource_usage_agent::ResourceUsageRecord};
 use resource_metering::{Config, DataSink, error::Result, init_recorder, init_reporter};
 use tikv_util::config::ReadableDuration;
 
-const PRECISION_MS: u64 = 1000;
-const REPORT_INTERVAL_MS: u64 = 3000;
+const PRECISION_MS: u64 = 200;
+const REPORT_INTERVAL_MS: u64 = 600;
 
 #[derive(Default, Clone)]
 struct MockDataSink {

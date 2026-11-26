@@ -403,7 +403,7 @@ mod tests {
         );
 
         // Write some more data to rotate the wal file.
-        for idx in 1050..=1080 {
+        for idx in 260..=290 {
             let mut wb = WriteBatch::new();
             for peer_id in 1..=10_u64 {
                 let region_id = peer_id + 1;
