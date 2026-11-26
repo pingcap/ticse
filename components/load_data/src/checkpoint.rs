@@ -481,86 +481,89 @@ impl LoadDataCleanupWorker {
         }
     }
 
-    pub fn run(&mut self) {
-        let interval = Duration::from_secs(self.cleanup_interval_secs);
-        info!("start to run cleanup worker");
-        loop {
-            let task_states: Vec<LoadTaskStates> = self
-                .running_tasks
-                .iter()
-                .map(|x| {
-                    x.check_task_thread_finished();
-                    x.states.read().unwrap().clone()
-                })
-                .collect();
+    fn cleanup_once(&mut self, now_timestamp: i64) {
+        let task_states: Vec<LoadTaskStates> = self
+            .running_tasks
+            .iter()
+            .map(|x| {
+                x.check_task_thread_finished();
+                x.states.read().unwrap().clone()
+            })
+            .collect();
 
-            let now_timestamp = chrono::Utc::now().timestamp();
-            for task_state in task_states {
-                let task_id = task_state.task_id;
-                let tracing_task_state =
-                    self.tracing_task_states
-                        .entry(task_id.clone())
-                        .or_insert(TracingTaskState {
-                            updated_at: now_timestamp,
-                            canceled_at: 0,
-                            canceled: false,
-                            flushed_files: 0,
-                            created_files: 0,
-                            ingested_regions: 0,
-                        });
+        for task_state in task_states {
+            let task_id = task_state.task_id;
+            let tracing_task_state =
+                self.tracing_task_states
+                    .entry(task_id.clone())
+                    .or_insert(TracingTaskState {
+                        updated_at: now_timestamp,
+                        canceled_at: 0,
+                        canceled: false,
+                        flushed_files: 0,
+                        created_files: 0,
+                        ingested_regions: 0,
+                    });
 
-                if tracing_task_state.flushed_files != task_state.flushed_files
-                    || tracing_task_state.created_files != task_state.created_files
-                    || tracing_task_state.ingested_regions != task_state.ingested_regions
+            if tracing_task_state.flushed_files != task_state.flushed_files
+                || tracing_task_state.created_files != task_state.created_files
+                || tracing_task_state.ingested_regions != task_state.ingested_regions
+            {
+                tracing_task_state.flushed_files = task_state.flushed_files;
+                tracing_task_state.created_files = task_state.created_files;
+                tracing_task_state.ingested_regions = task_state.ingested_regions;
+                tracing_task_state.updated_at = now_timestamp;
+            }
+
+            if tracing_task_state.canceled != task_state.canceled {
+                tracing_task_state.canceled = task_state.canceled;
+                tracing_task_state.canceled_at = now_timestamp;
+            }
+
+            if tracing_task_state.canceled_at > 0 {
+                let duration = now_timestamp - tracing_task_state.canceled_at;
+                if (task_state.finished && duration > self.finished_task_expire_secs)
+                    || duration > self.cancelled_task_expire_secs
                 {
-                    tracing_task_state.flushed_files = task_state.flushed_files;
-                    tracing_task_state.created_files = task_state.created_files;
-                    tracing_task_state.ingested_regions = task_state.ingested_regions;
-                    tracing_task_state.updated_at = now_timestamp;
-                }
-
-                if tracing_task_state.canceled != task_state.canceled {
-                    tracing_task_state.canceled = task_state.canceled;
-                    tracing_task_state.canceled_at = now_timestamp;
-                }
-
-                if tracing_task_state.canceled_at > 0 {
-                    let duration = now_timestamp - tracing_task_state.canceled_at;
-                    if (task_state.finished && duration > self.finished_task_expire_secs)
-                        || duration > self.cancelled_task_expire_secs
-                    {
-                        let log_msg = if task_state.finished {
-                            "finished"
-                        } else {
-                            "canceled"
-                        };
-                        info!("clean up {} task {}", log_msg, task_id);
-                        if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
-                            scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
-                        }
-                    }
-                }
-
-                if now_timestamp - tracing_task_state.updated_at > self.idle_task_expire_secs {
-                    info!("clean up idle task {}", task_id,);
+                    let log_msg = if task_state.finished {
+                        "finished"
+                    } else {
+                        "canceled"
+                    };
+                    info!("clean up {} task {}", log_msg, task_id);
                     if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
-                        scheduler.cancel("gc by cleanup worker".to_string());
                         scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
                     }
                 }
             }
 
-            let task_ids: Vec<String> = self
-                .tracing_task_states
-                .iter()
-                .map(|x| x.0.clone())
-                .collect();
-            for task_id in &task_ids {
-                if !self.running_tasks.contains_key(task_id) {
-                    self.tracing_task_states.remove(task_id);
+            if now_timestamp - tracing_task_state.updated_at > self.idle_task_expire_secs {
+                info!("clean up idle task {}", task_id,);
+                if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
+                    scheduler.cancel("gc by cleanup worker".to_string());
+                    scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
                 }
             }
-            set_running_tasks_gauge(self.running_tasks.len());
+        }
+
+        let task_ids: Vec<String> = self
+            .tracing_task_states
+            .iter()
+            .map(|x| x.0.clone())
+            .collect();
+        for task_id in &task_ids {
+            if !self.running_tasks.contains_key(task_id) {
+                self.tracing_task_states.remove(task_id);
+            }
+        }
+        set_running_tasks_gauge(self.running_tasks.len());
+    }
+
+    pub fn run(&mut self) {
+        let interval = Duration::from_secs(self.cleanup_interval_secs);
+        info!("start to run cleanup worker");
+        loop {
+            self.cleanup_once(chrono::Utc::now().timestamp());
             std::thread::sleep(interval);
         }
     }
@@ -769,16 +772,14 @@ mod tests {
         running_tasks.insert(task_id.to_owned(), scheduler4.clone());
 
         let mut cleanup_worker = LoadDataCleanupWorker::new(running_tasks.clone(), 1, 10, 5, 10);
-        std::thread::spawn(move || {
-            cleanup_worker.run();
-        });
-
-        for i in 0..10 {
-            let mut states = scheduler3.states.write().unwrap();
-            states.flushed_files += i;
-            drop(states);
-            std::thread::sleep(Duration::from_secs(2));
-        } // takes 20s = 10 * 2s
+        let base_ts = 1_000;
+        for sec in 0..=20 {
+            if sec % 2 == 0 {
+                let mut states = scheduler3.states.write().unwrap();
+                states.flushed_files += (sec / 2) as usize;
+            }
+            cleanup_worker.cleanup_once(base_ts + sec);
+        }
         receiver1.try_recv().unwrap();
         receiver2.try_recv().unwrap();
         let msg = receiver3.try_recv();

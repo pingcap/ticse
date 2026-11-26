@@ -7783,8 +7783,8 @@ mod tests {
     fn test_handle_time() {
         use tikv_util::config::ReadableDuration;
 
-        /// Asserted that the snapshot can be retrieved in 500ms.
-        const SNAPSHOT_DURATION_MS: u64 = 500;
+        /// Asserted that the snapshot can be retrieved in 250ms.
+        const SNAPSHOT_DURATION_MS: u64 = 250;
 
         /// Asserted that the delay caused by OS scheduling other tasks is
         /// smaller than 200ms. This is mostly for CI.
@@ -7796,8 +7796,8 @@ mod tests {
         const COARSE_ERROR_MS: u64 = 50;
 
         /// The duration that payload executes.
-        const PAYLOAD_SMALL: u64 = 3000;
-        const PAYLOAD_LARGE: u64 = 6000;
+        const PAYLOAD_SMALL: u64 = 700;
+        const PAYLOAD_LARGE: u64 = 1200;
 
         let engine = TestEngineBuilder::new().build().unwrap();
 
@@ -7840,11 +7840,14 @@ mod tests {
             let mut wait_time: u64 = 0;
 
             // Request 1: Unary, success response.
-            let handler_builder = Box::new(|_, _: &_| {
-                Ok(
-                    UnaryFixture::new_with_duration(Ok(coppb::Response::default()), PAYLOAD_SMALL)
-                        .into_boxed(),
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let handler_builder = Box::new(move |_, _: &_| {
+                Ok(UnaryFixture::new_with_duration_and_start_signal(
+                    Ok(coppb::Response::default()),
+                    PAYLOAD_SMALL,
+                    started_tx.clone(),
                 )
+                .into_boxed())
             });
             let resp_future_1 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
@@ -7854,8 +7857,9 @@ mod tests {
             });
             let sender = tx.clone();
             thread::spawn(move || sender.send(vec![block_on(resp_future_1).unwrap()]).unwrap());
-            // Sleep a while to make sure that thread is spawn and snapshot is taken.
-            thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
+            // Wait until Request 1 holds the single read-pool worker before submitting
+            // Request 2.
+            started_rx.recv().unwrap();
 
             // Request 2: Unary, error response.
             let handler_builder = Box::new(|_, _: &_| {
@@ -7872,7 +7876,6 @@ mod tests {
             });
             let sender = tx.clone();
             thread::spawn(move || sender.send(vec![block_on(resp_future_2).unwrap()]).unwrap());
-            thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
 
             // Response 1
             let resp = &rx.recv().unwrap()[0];
@@ -7901,7 +7904,7 @@ mod tests {
                     .get_wait_wall_time_ms(),
                 wait_time + HANDLE_ERROR_MS + COARSE_ERROR_MS
             );
-            wait_time += PAYLOAD_SMALL - SNAPSHOT_DURATION_MS;
+            wait_time += PAYLOAD_SMALL;
 
             // Response 2
             let resp = &rx.recv().unwrap()[0];

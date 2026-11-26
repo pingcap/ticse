@@ -62,7 +62,10 @@ use crate::{
     yatp_pool::context::YatpDispatchPrepareContext,
 };
 
+#[cfg(not(test))]
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+pub(crate) const TICK_INTERVAL: Duration = Duration::from_millis(400);
 /// Valid nonzero values of a keyspace fair queue's `max_active_keyspaces`.
 /// The lower bound leaves at least one shared lane. The upper bound keeps the
 /// promotion threshold of `1 / K` usage share high enough that active-set

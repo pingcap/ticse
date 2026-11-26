@@ -1383,8 +1383,8 @@ mod tests {
     #[test]
     fn test_oss_basic() {
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-        oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
-        oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
+        oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT * 2);
+        oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT * 2);
         let s3fs = new_dfs_from_config(dfs_config);
 
         let runtime = s3fs.get_runtime();
@@ -1760,8 +1760,8 @@ mod tests {
         const OBJECT_SIZE: usize = 64 * 1024;
 
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-        oss.set_max_read_bytes_per_sec(48 * 1024);
-        oss.set_max_write_bytes_per_sec(16 * 1024);
+        oss.set_max_read_bytes_per_sec(512 * 1024);
+        oss.set_max_write_bytes_per_sec(256 * 1024);
         let s3fs = new_dfs_from_config(dfs_config);
 
         let mut data = vec![0u8; OBJECT_SIZE];
