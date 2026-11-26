@@ -813,7 +813,7 @@ impl SsTableCore {
         let content = &buf[4..];
         match compression_type {
             LZ4_COMPRESSION => {
-                let block = lz4::block::decompress(content, None)
+                let block = super::super::compression::lz4_decompress_checked(content)
                     .table_ctx(self.file.id(), "sst.read_block.lz4_decompress")?;
                 Ok(Bytes::from(block))
             }
@@ -2714,6 +2714,58 @@ mod tests {
                 assert_eq!(v.get_value(), get_test_value(count).as_bytes());
                 count += 1;
                 next!(it).await;
+            }
+        }
+    }
+
+    #[maybe_async::test]
+    async fn test_lz4_block_read_checks_decoded_length() {
+        let fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut builder = Builder::new(fid, 32768, LZ4_COMPRESSION, 0, ChecksumType::Crc32, None);
+        let encoded_value = Value::encode_buf(0, &[0], 1, b"value");
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"key"),
+                &Value::decode(&encoded_value),
+                None,
+            )
+            .unwrap();
+        let mut encoded = Vec::new();
+        builder.finish(0, &mut encoded).unwrap();
+        let mut footer = Footer::default();
+        footer.unmarshal(&encoded[encoded.len() - FOOTER_SIZE..]);
+        let block_len = footer.data_len();
+        let expected = lz4::block::decompress(&encoded[4..block_len], None).unwrap();
+
+        for malformed in [false, true] {
+            let mut data = encoded.clone();
+            if malformed {
+                LittleEndian::write_u32(&mut data[4..8], expected.len() as u32 + 1);
+                // Keep the checksum valid so the error must come from decoding.
+                let checksum = ChecksumType::Crc32.checksum(&data[4..block_len]);
+                LittleEndian::write_u32(&mut data[..4], checksum);
+            }
+            let file = file::InMemFile::new(fid, data.into()).await;
+            let table =
+                SsTable::new(Arc::new(file), new_test_cache(), EncryptionState::Disabled).unwrap();
+            let result = table
+                .read_block_from_file(
+                    BlockAddress {
+                        origin_fid: fid,
+                        origin_off: 0,
+                        curr_off: 0,
+                    },
+                    block_len,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                )
+                .await;
+            if malformed {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("sst.read_block.lz4_decompress"), "{}", error);
+                assert!(error.contains("decoded length mismatch"), "{}", error);
+            } else {
+                assert_eq!(&result.unwrap()[..], expected.as_slice());
             }
         }
     }

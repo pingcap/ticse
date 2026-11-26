@@ -318,11 +318,16 @@ impl File for LocalFile {
         Some(self.path.clone())
     }
 
+    #[allow(
+        clippy::slow_vector_initialization,
+        reason = "Avoid the allocator's zeroed-allocation path while keeping the IO buffer initialized"
+    )]
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes> {
         fail_point!("local_file_read_io_error", |_| {
             Err(table::Error::Io("injected EIO".to_string()))
         });
-        let mut buf = vec![0; length];
+        let mut buf = Vec::with_capacity(length);
+        buf.resize(length, 0);
         let fd = self.get_file()?;
         fd.read_exact_at(&mut buf, off)
             .table_ctx(self.id(), "local.read")?;
@@ -671,7 +676,26 @@ mod tests {
     use bytes::Bytes;
     use rand::Rng;
 
-    use crate::table::file::{MmapData, TtlCache};
+    use crate::table::file::{File, LocalFile, MmapData, TtlCache};
+
+    #[test]
+    fn test_local_file_read_exact_ranges_and_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("read.sst");
+        let data = (0..65536).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        std::fs::write(&path, &data).unwrap();
+        let file = LocalFile::open(1, path).unwrap();
+
+        for (offset, length) in [(0, 0), (0, 32768), (1, 33810), (32768, 32768), (65536, 0)] {
+            assert_eq!(
+                &file.read(offset as u64, length).unwrap()[..],
+                &data[offset..offset + length]
+            );
+        }
+        // A short read must return an error, never a zero-padded buffer.
+        file.read(65535, 2).unwrap_err();
+        file.read(65536, 1).unwrap_err();
+    }
 
     #[test]
     fn test_mmap_data_to_aligned() {
