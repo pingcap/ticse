@@ -321,8 +321,13 @@ IO batching.
   writes and completion work. Generic mutable access records a sticky barrier;
   only audited entry, Raft-state, and Ready-continuation methods retain
   eligibility. `pre_propose` forwards the ordinary inline MVCC permission
-  from RaftKv into the replicated entry context before encryption. The
-  generic proposal constructor leaves internal and unclassified work ordered.
+  from RaftKv into the replicated entry context before encryption and marks
+  plain single-peer memtable switches independently of the fairness setting.
+  With fairness enabled, ordinary L0 flushes and size-triggered row rewrites
+  require a marked PRE_PROCESS log and local recovery checks at append and
+  commit. Only the audited peer and index can pass the final stored-header
+  check, and its manifest follows that same peer stream. Other metadata
+  proposals retain their Store fence.
   Append, committed-entry, and stored-header checks reject missing/unknown
   permission. Overwrite, truncation, and batch merging cannot clear a veto.
   Split, merge, snapshots, dependency removal, and unknown ownership remain
@@ -1067,6 +1072,13 @@ Encryption flow.
   key should be handled by an explicit unsafe recovery flow rather than hidden
   peer lifecycle shortcuts.
 - Custom logs that are metadata only are not encrypted.
+- `SwitchMemTable` is also plaintext so it can follow a key-clearing
+  DestroyRange. Cleanup requires a replicated marker and full shard coverage.
+  It resets Peer encryption state during preprocessing and Applier state after
+  engine apply. Unmarked entries retain the key for later legacy ciphertext.
+- Pause whole-keyspace `UnsafeDestroyRange` calls and drain pending asynchronous
+  deletions before rolling upgrades or downgrades. Resume after all replicas and
+  metadata replay readers have the same DestroyRange cleanup semantics.
 
 Snapshot and encryption.
 - Snapshot change sets may carry encrypted properties.
@@ -1110,6 +1122,9 @@ Recover handler overview.
 - `RecoverHandler` loads region meta and raft state from rfengine.
 - It replays entries from applied index to last preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
+- Whole-keyspace cleanup persists a full empty checkpoint at its Raft index
+  and term. Replacing the metadata base and diffs together lets normal and
+  parent recovery skip obsolete encrypted logs after the key is removed.
 - If replay reaches an encrypted raft command that cannot be parsed or
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region
@@ -1189,6 +1204,9 @@ GC worker behavior.
   changing, the current GC tick fails instead of looping forever.
 - It removes unused SST, blob, columnar, vector, fts and schema files.
 - It also cleans up importer files and txn chunk files.
+- Retirement notifications expire old ID batches after collection; full GC
+  also expires them before fallible scans. Full GC must collect live references
+  before draining retirements to cover concurrent shard removal.
 
 DFS GC roots.
 - [`collect_dfs_gc_file_ids`](src/store/worker/dfs_gc.rs) backs
@@ -1338,6 +1356,9 @@ Flow stats reporting.
   their resource-metering tags, and the load-split CPU collector ignores records
   without ranges. Dispatch failures before current-Peer split validation are
   counted separately from final Raft split failures.
+- CPU fallback dispatch starts a cooldown of `2 * detect_times` seconds for each `(Region ID, start, end)`.
+  A suppressed candidate yields to the next eligible Region. Cooldowns survive dropped recorders
+  and reset when load split is disabled, its configuration changes, or the Unified Read Pool is resized.
 - Unified Read Pool "busy" is `thread_count * unified_read_pool_thread_cpu_overload_threshold_ratio`
   (default 0.4). It does not use the effective global read CPU budget
   (`max_read_cpu_ratio`). A store whose reads are quota-capped can stay below
@@ -1546,11 +1567,15 @@ Key rfstore specific metrics.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.
-- Per-keyspace GC safe point metrics reuse the same storage-size threshold:
-  `tikv_raftstore_keyspace_gc_safe_points` is reported only for non-null
-  keyspaces whose aggregate storage size reaches the threshold, and stale
-  series are removed when a keyspace falls below it or reports a zero safe
-  point, or disappears from PD GC state responses.
+- `tikv_raftstore_keyspace_gc_safe_points` reports all nonzero keyspace safe
+  points until the known GC scope count, excluding NULL, exceeds
+  `raftstore.gc-safe-point-metrics-keyspace-count-threshold` (restart required).
+  Above it, `skip-storage-size-metrics-threshold` filters local candidates;
+  SYSTEM is exempt and labeled `SYSTEM`. Zero filters every nonempty population.
+  Poll counts its fresh response. Watch reads selected IDs when its approximate
+  count exceeds the threshold. If a cache refill brings the full read over the
+  threshold, Watch stops that read and uses the same selected IDs. All qualifying
+  series are exported. Zero, removed, or filtered scopes lose stale series.
 - The keyspace label for both storage-size metric families is selected at
   startup from PD config: legacy deployments emit `keyspace_id`; Premium emits
   `keyspace_name`.

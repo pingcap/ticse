@@ -772,6 +772,25 @@ impl CompactionRequest {
         ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default()
     }
 
+    /// Check every SST the row compactor will actually read, including L0.
+    fn has_shard_local_row_inputs(&self, bound: DataBound<'_>) -> bool {
+        let (first_level, other_levels) = match &self.compaction_tp {
+            CompactionType::L0(c) => (&c.l0_tables, c.multi_cf_l1_tables.as_slice()),
+            CompactionType::L1Plus(c) => (&c.upper_level, std::slice::from_ref(&c.lower_level)),
+            _ => return false,
+        };
+        let mut ids = first_level
+            .iter()
+            .chain(other_levels.iter().flatten())
+            .peekable();
+        ids.peek().is_some()
+            && ids.all(|id| {
+                self.input_files
+                    .get(id)
+                    .is_some_and(|file| bound.contains_bound(file.data_bound()))
+            })
+    }
+
     /// Every input id the compactor may read by segment must carry a
     /// `FileMeta` with the table's real level. A request-building site that
     /// gets either wrong costs no error of its own — the file is silently read
@@ -1706,8 +1725,54 @@ impl Engine {
         }
     }
 
-    /// Returns the cached scope count; Watch's shard counts are not one atomic
-    /// snapshot.
+    /// Copies raw scope safe points for metrics, stopping with `None` as soon
+    /// as more than `max_keyspaces` non-NULL scopes are observed. Zero values
+    /// count. Watch may refill during this read, after the caller's count
+    /// check.
+    pub fn try_collect_gc_safe_points(&self, max_keyspaces: usize) -> Option<Vec<(u32, u64)>> {
+        let mut remaining = max_keyspaces;
+        let mut take_point = |id, point: TimeStamp| {
+            if id != txn_types::NULL_KEYSPACE_ID {
+                remaining = remaining.checked_sub(1)?;
+            }
+            Some((id, point.into_inner()))
+        };
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => states
+                .iter()
+                .map(|state| take_point(*state.key(), state.gc_safe_point))
+                .collect(),
+            GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
+                snapshot
+                    .keyspace_gc_states
+                    .iter()
+                    .map(|(&id, state)| take_point(id, state.gc_safe_point))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Counts cached GC keyspaces, excluding NULL only when present. Zero safe
+    /// points still count. Watch's shard counts and NULL lookup are not atomic;
+    /// this approximation is for selecting the metric reporting policy only.
+    pub fn gc_keyspace_count(&self) -> usize {
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => states.len().saturating_sub(usize::from(
+                states.contains_key(&txn_types::NULL_KEYSPACE_ID),
+            )),
+            GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
+                snapshot.keyspace_gc_states.len()
+                    - usize::from(
+                        snapshot
+                            .keyspace_gc_states
+                            .contains_key(&txn_types::NULL_KEYSPACE_ID),
+                    )
+            }),
+        }
+    }
+
+    /// Returns the cached scope count, including NULL; Watch's shard counts are
+    /// not one atomic snapshot.
     pub fn gc_states_cache_len(&self) -> usize {
         match &self.cluster_gc_states {
             GcStatesCache::Watch(states) => states.len(),
@@ -1788,12 +1853,17 @@ impl Engine {
             FallbackLocalCompactorDisabled
         )));
         match shard.get_compaction_priority() {
-            Some(CompactionPriority::L0 { file_candidate, .. }) => {
+            Some(CompactionPriority::L0 {
+                file_candidate,
+                size_triggered,
+                ..
+            }) => {
                 let label = l0_compaction_metrics_type(file_candidate);
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
-                self.trigger_l0_compaction(&shard, file_candidate).await
+                self.trigger_l0_compaction(&shard, file_candidate, size_triggered)
+                    .await
             }
             Some(CompactionPriority::L1Plus {
                 cf, level, file_gc, ..
@@ -2021,7 +2091,6 @@ impl Engine {
     }
 
     async fn destroy_range(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
-        let mut direct_destroy_stats = CompactionFileStats::default();
         let del_prefixes = shard.get_del_prefixes();
         if del_prefixes.is_empty() {
             info!(
@@ -2031,6 +2100,7 @@ impl Engine {
             return Ok(None);
         }
         let data = shard.get_data();
+        let mut direct_destroy_stats = CompactionFileStats::default();
         // Tables that full covered by delete-prefixes.
         let mut deletes = vec![];
         // Tables that partially covered by delete-prefixes.
@@ -2168,6 +2238,8 @@ impl Engine {
         cs.set_shard_ver(shard.ver);
         cs.set_property_key(DEL_PREFIXES_KEY.to_string());
         cs.set_property_value(del_prefixes.marshal());
+        cs.mut_destroy_range()
+            .set_clear_keyspace(del_prefixes.covers_keyspace_shard(&shard.range));
         Ok(Some(cs))
     }
 
@@ -2717,6 +2789,7 @@ impl Engine {
         &self,
         shard: &Shard,
         candidate: Option<u64>,
+        size_triggered: bool,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -2828,7 +2901,24 @@ impl Engine {
         req.input_size = total_size;
         req.compaction_tp = CompactionType::L0(l0_compaction);
         info!("{} start compact L0", tag; "input_size" => total_size);
-        Some(self.comp_client.compact(req).await)
+        Some(self.compact_row_files(shard, req, size_triggered).await)
+    }
+
+    // A size-triggered job can still pick a file shared across a split boundary.
+    // Raft IO fairness uses size_driven_rewrite to identify candidates for
+    // cross-peer reordering. Set it only for physical rewrites within this shard.
+    async fn compact_row_files(
+        &self,
+        shard: &Shard,
+        req: CompactionRequest,
+        size_triggered: bool,
+    ) -> Result<pb::ChangeSet> {
+        let independent = size_triggered && req.has_shard_local_row_inputs(shard.data_bound());
+        let mut cs = self.comp_client.compact(req).await?;
+        if cs.has_compaction() {
+            cs.mut_compaction().set_size_driven_rewrite(independent);
+        }
+        Ok(cs)
     }
 
     fn try_move_down_l0(&self, shard: &Shard, shard_data: &ShardData) -> Option<pb::ChangeSet> {
@@ -3102,7 +3192,7 @@ impl Engine {
             "trigger" => trigger_kind,
             "in_place" => is_bottommost_level,
         );
-        Some(self.comp_client.compact(req).await)
+        Some(self.compact_row_files(shard, req, !file_gc).await)
     }
 
     fn sum_tbl_size(tbls: &[sstable::SsTable]) -> u64 {
@@ -4722,6 +4812,11 @@ impl FileGcCompactionTriggerLimiter {
 pub(crate) enum CompactionPriority {
     L0 {
         score: f64,
+        /// Only a normal size/count trigger can grant the row-rewrite
+        /// permission. Split-boundary work and file GC keep Store
+        /// ordering.
+        #[serde(default)]
+        size_triggered: bool,
         /// Candidate L0 file `pick_candidate_l0_input_indices` scopes input
         /// from. `None` runs the existing all-L0 path.
         #[serde(default)]
@@ -9809,6 +9904,53 @@ mod tests {
     }
 
     #[test]
+    fn test_destroy_range_cleanup_uses_recorded_prefixes() {
+        let (engine, _) = crate::test_engine::new_test_engine_api_v2();
+        engine.set_shard_active(1, false);
+        let shard = engine.get_shard(1).unwrap();
+        let prefix = shard.outer_start.to_vec();
+        let partial_prefix = [prefix.as_slice(), b"t"].concat();
+        // Only property handling is under test; there are no encrypted files.
+        shard.set_property(ENCRYPTION_KEY, b"old-key");
+        for cleanup_keyspace in [false, true] {
+            let recorded = if cleanup_keyspace {
+                &prefix
+            } else {
+                &partial_prefix
+            };
+            shard.set_property(
+                DEL_PREFIXES_KEY,
+                &DeletePrefixes::new_with_keyspace_id(shard.keyspace_id)
+                    .merge_prefix(recorded)
+                    .marshal(),
+            );
+            let mut cs = futures::executor::block_on(engine.destroy_range(&shard))
+                .unwrap()
+                .unwrap();
+            assert_eq!(cs.get_destroy_range().clear_keyspace, cleanup_keyspace);
+            cs.set_sequence(shard.get_meta_sequence() + 1);
+            let pending = if cleanup_keyspace {
+                &partial_prefix
+            } else {
+                &prefix
+            };
+            shard.set_property(
+                DEL_PREFIXES_KEY,
+                &DeletePrefixes::new_with_keyspace_id(shard.keyspace_id)
+                    .merge_prefix(pending)
+                    .marshal(),
+            );
+            engine
+                .apply_change_set(&crate::apply::ChangeSet::new(cs))
+                .unwrap();
+            assert_eq!(
+                shard.get_property(ENCRYPTION_KEY).is_none(),
+                cleanup_keyspace
+            );
+        }
+    }
+
+    #[test]
     fn test_shard_table_handle_range_limits_table_at_shard_end() {
         let table_id = 20892;
         let outer_start = encode_row_key(20677, 4_473_260);
@@ -11715,6 +11857,57 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn test_row_rewrite_requires_every_input_sst_inside_shard() {
+        let bound = DataBound::new(
+            InnerKey::from_inner_buf(b"20"),
+            InnerKey::from_inner_buf(b"80"),
+            false,
+        );
+        for compaction_tp in [
+            CompactionType::L0(L0Compaction {
+                l0_tables: vec![1],
+                multi_cf_l1_tables: vec![vec![], vec![2]],
+                ..Default::default()
+            }),
+            CompactionType::L1Plus(L1PlusCompaction {
+                level: 2,
+                upper_level: vec![1],
+                lower_level: vec![2],
+                ..Default::default()
+            }),
+        ] {
+            let mut req = CompactionRequest {
+                compaction_tp,
+                input_files: [
+                    (
+                        1,
+                        FileMeta {
+                            smallest: Bytes::from_static(b"40"),
+                            biggest: Bytes::from_static(b"69"),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        2,
+                        FileMeta {
+                            smallest: Bytes::from_static(b"50"),
+                            biggest: Bytes::from_static(b"79"),
+                            ..Default::default()
+                        },
+                    ),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            assert!(req.has_shard_local_row_inputs(bound));
+            req.input_files.get_mut(&2).unwrap().biggest = Bytes::from_static(b"80");
+            assert!(!req.has_shard_local_row_inputs(bound));
+            req.input_files.remove(&2);
+            assert!(!req.has_shard_local_row_inputs(bound));
+        }
     }
 
     /// The level is what `can_stream_for_compaction` tests, so a wrong one

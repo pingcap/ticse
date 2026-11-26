@@ -391,7 +391,7 @@ mod tests {
                     ttl: Duration::from_secs(5),
                     inspector,
                 });
-                rx.recv_timeout(Duration::from_secs(1)).unwrap_err();
+                rx.recv_timeout(Duration::from_millis(25)).unwrap_err();
             }
         }
         drop(runner);

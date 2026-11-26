@@ -260,16 +260,6 @@ pub struct ApplyMsgs {
 }
 
 impl ApplyMsgs {
-    pub fn get_last_change_set(&self) -> Option<kvenginepb::ChangeSet> {
-        let last = self.msgs.last()?;
-        match last {
-            ApplyMsg::PendingSplit(pending_split) => Some(pending_split.cs.clone()),
-            ApplyMsg::PrepareCommitMerge { source, .. } => Some(source.clone()),
-            ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.clone()),
-            _ => None,
-        }
-    }
-
     pub fn is_empty(&self) -> bool {
         self.msgs.is_empty()
     }
@@ -2279,6 +2269,10 @@ impl Applier {
             );
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
+        } else if cs.has_destroy_range() {
+            if let Some(shard) = ctx.engine.get_shard(cs.shard_id) {
+                self.encryption_state = shard.get_encryption_state();
+            }
         }
     }
 

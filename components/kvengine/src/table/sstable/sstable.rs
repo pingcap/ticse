@@ -20,7 +20,11 @@ use schema::schema::StorageClass;
 use tikv_util::sys::SysQuota;
 use xorf::{BinaryFuse8, Filter};
 
-use super::{builder::*, iterator::TableIterator};
+use super::{
+    TableIterator,
+    builder::*,
+    cache_item::{CacheItem, DataBlockHandle},
+};
 use crate::{
     IoContext, WRITE_CF,
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
@@ -66,6 +70,13 @@ const SMALL_VALUE_SIZE: u64 = 96;
 #[derive(Clone)]
 pub struct SsTable {
     core: Arc<SsTableCore>,
+}
+
+/// Selects the end boundary when loading the last block in a data section.
+#[derive(Clone, Copy)]
+enum DataBlockSection {
+    Current,
+    Old,
 }
 
 impl Deref for SsTable {
@@ -631,53 +642,122 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        let addr = idx.get_block_addr(pos);
-        let length = if pos + 1 < idx.num_blocks() {
-            let next_addr = idx.get_block_addr(pos + 1);
-            (next_addr.curr_off - addr.curr_off) as usize
-        } else {
-            self.start_off as usize + self.footer.data_len() - addr.curr_off as usize
-        };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
+        self.load_current_data_block(idx, pos, buf, decryption_buf, fill_cache)
+            .await?
+            .into_block_v1()
+    }
+
+    /// Loads an owning current-version block handle for a block reader.
+    #[maybe_async::both]
+    pub(super) async fn load_current_data_block(
+        &self,
+        index: &Index,
+        position: usize,
+        buf: &mut Vec<u8>,
+        decryption_buf: &mut Vec<u8>,
+        fill_cache: bool,
+    ) -> Result<DataBlockHandle> {
+        self.load_data_block_from_section(
+            DataBlockSection::Current,
+            index,
+            position,
+            buf,
+            decryption_buf,
+            fill_cache,
+        )
+        .await
+    }
+
+    /// Loads an owning old-version block handle for a block reader.
+    #[maybe_async::both]
+    pub(super) async fn load_old_data_block(
+        &self,
+        index: &Index,
+        position: usize,
+        buf: &mut Vec<u8>,
+        decryption_buf: &mut Vec<u8>,
+        fill_cache: bool,
+    ) -> Result<DataBlockHandle> {
+        self.load_data_block_from_section(
+            DataBlockSection::Old,
+            index,
+            position,
+            buf,
+            decryption_buf,
+            fill_cache,
+        )
+        .await
+    }
+
+    #[maybe_async::both]
+    async fn load_data_block_from_section(
+        &self,
+        section: DataBlockSection,
+        index: &Index,
+        position: usize,
+        buf: &mut Vec<u8>,
+        decryption_buf: &mut Vec<u8>,
+        fill_cache: bool,
+    ) -> Result<DataBlockHandle> {
+        let (address, length) = self.data_block_addr_len(section, index, position);
+        self.load_data_block_by_addr_len(address, length, buf, decryption_buf, fill_cache)
             .await
     }
 
-    fn load_block_by_addr_len(
+    fn data_block_addr_len(
         &self,
-        addr: BlockAddress,
-        length: usize,
-        buf: &mut Vec<u8>,
-        decryption_buf: &mut Vec<u8>,
-        fill_cache: bool,
-    ) -> Result<Bytes> {
-        let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
-        self.cache.try_get_with_ext(
-            cache_key,
-            || self.read_block_from_file(addr, length, buf, decryption_buf),
-            fill_cache,
-        )
+        section: DataBlockSection,
+        index: &Index,
+        position: usize,
+    ) -> (BlockAddress, usize) {
+        let address = index.get_block_addr(position);
+        let end = if position + 1 < index.num_blocks() {
+            index.get_block_addr(position + 1).curr_off as usize
+        } else {
+            self.start_off as usize
+                + match section {
+                    DataBlockSection::Current => self.footer.data_len(),
+                    DataBlockSection::Old => self.footer.index_offset as usize,
+                }
+        };
+        (address, end - address.curr_off as usize)
     }
 
-    async fn load_block_by_addr_len_async(
+    fn load_data_block_by_addr_len(
         &self,
         addr: BlockAddress,
         length: usize,
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
-    ) -> Result<Bytes> {
+    ) -> Result<DataBlockHandle> {
+        let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
+        self.cache
+            .get_or_load_data_block(cache_key, fill_cache, || {
+                self.read_block_from_file(addr, length, buf, decryption_buf)
+            })
+    }
+
+    async fn load_data_block_by_addr_len_async(
+        &self,
+        addr: BlockAddress,
+        length: usize,
+        buf: &mut Vec<u8>,
+        decryption_buf: &mut Vec<u8>,
+        fill_cache: bool,
+    ) -> Result<DataBlockHandle> {
         // A sync-backed table must never reach `File::read_async`. Routing it
         // here lets one async iterator walk mixed inputs — a streamed L1
         // beside a whole-file L0 — which async seek and rewind need.
         if self.file.is_sync() {
-            return self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache);
+            return self.load_data_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache);
         }
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
         self.cache
-            .try_get_with_ext_async(
+            .get_or_load_data_block_async(
                 cache_key,
-                self.read_block_from_file_async(addr, length, buf, decryption_buf),
                 fill_cache,
+                self.read_block_from_file_async(addr, length, buf, decryption_buf),
             )
             .await
     }
@@ -784,15 +864,9 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        let addr = old_idx.get_block_addr(pos);
-        let length = if pos + 1 < old_idx.num_blocks() {
-            let next_addr = old_idx.get_block_addr(pos + 1);
-            (next_addr.curr_off - addr.curr_off) as usize
-        } else {
-            self.start_off as usize + self.footer.index_offset as usize - addr.curr_off as usize
-        };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
-            .await
+        self.load_old_data_block(old_idx, pos, buf, decryption_buf, fill_cache)
+            .await?
+            .into_block_v1()
     }
 
     fn get_filter(&self) -> Arc<BinaryFuse8> {
@@ -1144,7 +1218,7 @@ impl Index {
         OwnedInnerKey::new(buf.freeze())
     }
 
-    fn size(&self) -> usize {
+    pub(super) fn size(&self) -> usize {
         // The four `Bytes` fields are slices of one encoded index block and
         // keep that whole allocation alive. Count the encoded block once, and
         // let the caller add `size_of::<Index>()` for the slice handles.
@@ -1175,7 +1249,7 @@ const BLOCK_CACHE_VALUE_SIZE: usize = std::mem::size_of::<CacheItem>();
 
 #[inline]
 fn block_weight(_k: &BlockCacheKey, v: &CacheItem) -> usize {
-    BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + v.size()
+    BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + v.payload_size()
 }
 
 #[repr(u8)]
@@ -1186,25 +1260,6 @@ pub enum BlockCacheType {
     #[serde(alias = "moka")] // TODO: remove after compatibility period.
     Quick = 1,
     None = 2,
-}
-
-#[derive(Clone)]
-enum CacheItem {
-    Block(Bytes),
-    Filter(Arc<BinaryFuse8>),
-    Index(Arc<Index>),
-}
-
-impl CacheItem {
-    fn size(&self) -> usize {
-        match self {
-            CacheItem::Block(bytes) => bytes.len(),
-            CacheItem::Filter(filter) => {
-                std::mem::size_of::<BinaryFuse8>() + filter.fingerprints.len()
-            }
-            CacheItem::Index(index) => std::mem::size_of::<Index>() + index.size(),
-        }
-    }
 }
 
 /// Returns a block that shares its buffer with no other holder, so caching it
@@ -1271,12 +1326,69 @@ impl BlockCache {
     pub fn get(&self, key: &BlockCacheKey) -> Option<Bytes> {
         self.report_cache_lookup();
         match self {
-            Self::Quick(cache) => match cache.0.get(key) {
-                Some(CacheItem::Block(bytes)) => Some(bytes),
-                _ => None,
-            },
+            Self::Quick(cache) => cache.0.get(key).and_then(CacheItem::into_raw_block),
             Self::None => None,
         }
+    }
+
+    fn get_or_load_data_block(
+        &self,
+        key: BlockCacheKey,
+        fill_cache: bool,
+        load: impl FnOnce() -> Result<Bytes>,
+    ) -> Result<DataBlockHandle> {
+        self.report_cache_lookup();
+        let item = match self {
+            Self::Quick(cache) if fill_cache => cache.0.get_or_insert_with(&key, || {
+                self.report_cache_miss();
+                load().map(|body| CacheItem::from_raw_block(detach_from_shared_buffer(body)))
+            }),
+            Self::Quick(cache) => match cache.0.get(&key) {
+                Some(item) => Ok(item),
+                None => {
+                    self.report_cache_miss();
+                    load().map(CacheItem::from_raw_block)
+                }
+            },
+            Self::None => {
+                self.report_cache_miss();
+                load().map(CacheItem::from_raw_block)
+            }
+        };
+        item.map(DataBlockHandle::from_cache_item)
+    }
+
+    async fn get_or_load_data_block_async(
+        &self,
+        key: BlockCacheKey,
+        fill_cache: bool,
+        load: impl Future<Output = Result<Bytes>>,
+    ) -> Result<DataBlockHandle> {
+        self.report_cache_lookup();
+        let item = match self {
+            Self::Quick(cache) if fill_cache => {
+                cache
+                    .0
+                    .get_or_insert_async(&key, async {
+                        self.report_cache_miss();
+                        load.await
+                            .map(|body| CacheItem::from_raw_block(detach_from_shared_buffer(body)))
+                    })
+                    .await
+            }
+            Self::Quick(cache) => match cache.0.get(&key) {
+                Some(item) => Ok(item),
+                None => {
+                    self.report_cache_miss();
+                    load.await.map(CacheItem::from_raw_block)
+                }
+            },
+            Self::None => {
+                self.report_cache_miss();
+                load.await.map(CacheItem::from_raw_block)
+            }
+        };
+        item.map(DataBlockHandle::from_cache_item)
     }
 
     /// Returns a cached index without inserting on miss. Used by cache-neutral
@@ -1284,10 +1396,7 @@ impl BlockCache {
     fn get_cached_index(&self, key: &BlockCacheKey) -> Option<Arc<Index>> {
         self.report_cache_lookup();
         match self {
-            Self::Quick(cache) => match cache.0.get(key) {
-                Some(CacheItem::Index(index)) => Some(index),
-                _ => None,
-            },
+            Self::Quick(cache) => cache.0.get(key).and_then(CacheItem::into_index),
             Self::None => None,
         }
     }
@@ -1295,7 +1404,7 @@ impl BlockCache {
     #[cfg(test)]
     fn contains_filter(&self, key: &BlockCacheKey) -> bool {
         match self {
-            Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Filter(_))),
+            Self::Quick(cache) => cache.0.peek(key).and_then(CacheItem::into_filter).is_some(),
             Self::None => false,
         }
     }
@@ -1307,23 +1416,22 @@ impl BlockCache {
     ) -> Result<Arc<BinaryFuse8>> {
         let init = || {
             self.report_cache_miss();
-            init().map(|filter| CacheItem::Filter(Arc::new(filter)))
+            init().map(CacheItem::from_filter)
         };
         self.report_cache_lookup();
         let res = match self {
             Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
             Self::None => init(),
         };
-        match res? {
-            CacheItem::Filter(filter) => Ok(filter),
-            _ => unreachable!(),
-        }
+        Ok(res?
+            .into_filter()
+            .unwrap_or_else(|| unreachable!("filter cache key resolved to another item type")))
     }
 
     #[cfg(test)]
     fn contains_index(&self, key: &BlockCacheKey) -> bool {
         match self {
-            Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Index(_))),
+            Self::Quick(cache) => cache.0.peek(key).and_then(CacheItem::into_index).is_some(),
             Self::None => false,
         }
     }
@@ -1335,17 +1443,16 @@ impl BlockCache {
     ) -> Result<Arc<Index>> {
         let init = || {
             self.report_cache_miss();
-            init().map(|index| CacheItem::Index(Arc::new(index)))
+            init().map(CacheItem::from_index)
         };
         self.report_cache_lookup();
         let res = match self {
             Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
             Self::None => init(),
         };
-        match res? {
-            CacheItem::Index(index) => Ok(index),
-            _ => unreachable!(),
-        }
+        Ok(res?
+            .into_index()
+            .unwrap_or_else(|| unreachable!("index cache key resolved to another item type")))
     }
 
     pub fn try_get_with(
@@ -1360,14 +1467,13 @@ impl BlockCache {
         self.report_cache_lookup();
         let res = match self {
             Self::Quick(cache) => cache.0.get_or_insert_with(&key, || {
-                init().map(|block| CacheItem::Block(detach_from_shared_buffer(block)))
+                init().map(|block| CacheItem::from_raw_block(detach_from_shared_buffer(block)))
             }),
             Self::None => return init(),
         };
-        match res? {
-            CacheItem::Block(bytes) => Ok(bytes),
-            _ => unreachable!(),
-        }
+        Ok(res?
+            .into_raw_block()
+            .unwrap_or_else(|| unreachable!("data block cache key resolved to non-block metadata")))
     }
 
     pub fn try_get_with_ext(
@@ -1401,15 +1507,14 @@ impl BlockCache {
             Self::Quick(cache) => {
                 let init = async {
                     init.await
-                        .map(|block| CacheItem::Block(detach_from_shared_buffer(block)))
+                        .map(|block| CacheItem::from_raw_block(detach_from_shared_buffer(block)))
                 };
                 cache.0.get_or_insert_async(&key, init).await
             }
         };
-        match res? {
-            CacheItem::Block(bytes) => Ok(bytes),
-            _ => unreachable!(),
-        }
+        Ok(res?
+            .into_raw_block()
+            .unwrap_or_else(|| unreachable!("data block cache key resolved to non-block metadata")))
     }
 
     pub async fn try_get_with_ext_async(
@@ -1682,6 +1787,10 @@ impl NewSsTableCtx {
         self.footer_and_properties_data = Some((footer, props_data));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/block_read.rs"]
+mod block_read_tests;
 
 #[cfg(test)]
 pub(crate) mod test_util {
@@ -2239,8 +2348,8 @@ mod tests {
     #[test]
     fn test_block_weight_counts_bytes_handle() {
         let key = BlockCacheKey::new(1, 2);
-        let value = CacheItem::Block(Bytes::from_static(b"cached-block"));
-        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.size();
+        let value = CacheItem::from_raw_block(Bytes::from_static(b"cached-block"));
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.payload_size();
 
         assert_eq!(block_weight(&key, &value), expected);
         assert_eq!(
@@ -2252,8 +2361,8 @@ mod tests {
     #[test]
     fn test_block_weight_counts_filter_payload() {
         let key = BlockCacheKey::new(1, 2);
-        let value = CacheItem::Filter(Arc::new(new_test_filter()));
-        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.size();
+        let value = CacheItem::from_filter(new_test_filter());
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.payload_size();
 
         assert_eq!(block_weight(&key, &value), expected);
         assert_eq!(
@@ -2266,10 +2375,13 @@ mod tests {
     fn test_block_weight_counts_index_payload() {
         let encoded_len = 128;
         let key = BlockCacheKey::new(1, 2);
-        let value = CacheItem::Index(Arc::new(new_test_index(encoded_len)));
-        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.size();
+        let value = CacheItem::from_index(new_test_index(encoded_len));
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.payload_size();
 
-        assert_eq!(value.size(), std::mem::size_of::<Index>() + encoded_len);
+        assert_eq!(
+            value.payload_size(),
+            std::mem::size_of::<Index>() + encoded_len
+        );
         assert_eq!(block_weight(&key, &value), expected);
         assert_eq!(
             quick_cache::Weighter::weight(&BlockWeighter, &key, &value),
@@ -2937,6 +3049,125 @@ mod tests {
             }
             assert_eq!(rev_it.value().version, 9);
             assert!(rev_it.key().deref() <= k.as_bytes());
+        }
+    }
+
+    #[maybe_async::test]
+    async fn test_next_version_exhaustion_keeps_last_value() {
+        use crate::table::{BIT_DELETE, BIT_HAS_OLD_VERSION};
+
+        let entries: &[(&[u8], u64, u8, &[u8])] = &[
+            (b"a", 30, 0, b"latest-a"),
+            (b"a", 20, 0, b"older-a"),
+            (b"a", 10, 0, b"oldest-a"),
+            (b"b", 30, 0, b"latest-b"),
+            (b"b", 20, 0, b"older-b"),
+            (b"b", 10, BIT_DELETE, b""),
+        ];
+        let assert_entry = |iter: &TableIterator, index: usize| {
+            let (key, version, meta, payload) = entries[index];
+            let meta = meta
+                | if version == 30 {
+                    BIT_HAS_OLD_VERSION
+                } else {
+                    0
+                };
+            assert!(iter.valid());
+            assert_eq!(iter.key().deref(), key);
+            assert_eq!(iter.version(), version);
+            assert_eq!(iter.meta(), meta);
+            assert_eq!(iter.value_len(), payload.len());
+            let value = iter.value();
+            assert_eq!(value.version, version);
+            assert_eq!(value.meta, meta);
+            assert_eq!(value.user_meta(), &[key[0], version as u8]);
+            assert_eq!(value.get_value(), payload);
+        };
+
+        // Exercise adjacent keys in one old block and at an old-block boundary.
+        for block_size in [1, 4096] {
+            let mut builder = Builder::new(
+                1,
+                block_size,
+                NO_COMPRESSION,
+                0,
+                ChecksumType::default(),
+                None,
+            );
+            for &(key, version, meta, payload) in entries {
+                let encoded = Value::encode_buf(meta, &[key[0], version as u8], version, payload);
+                builder
+                    .add(
+                        InnerKey::from_inner_buf(key),
+                        &Value::decode(&encoded),
+                        None,
+                    )
+                    .unwrap();
+            }
+            let mut data = Vec::new();
+            builder.finish(0, &mut data).unwrap();
+            let table = SsTable::new(
+                Arc::new(file::InMemFile::new(1, data.into()).await),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap();
+            assert_eq!(
+                table.load_old_index(false).num_blocks(),
+                if block_size == 1 { 2 } else { 1 }
+            );
+
+            for reversed in [false, true] {
+                let mut iter = table.new_iterator(reversed, false);
+                iter.rewind().await;
+                for first in if reversed { [3, 0] } else { [0, 3] } {
+                    assert_entry(&iter, first);
+                    for index in first + 1..=first + 2 {
+                        let has_version = next_version!(iter).await;
+                        assert!(has_version);
+                        assert_entry(&iter, index);
+                    }
+                    // Repeated exhaustion must retain both the key and its last value.
+                    for _ in 0..2 {
+                        let has_version = next_version!(iter).await;
+                        assert!(!has_version);
+                        assert_entry(&iter, first + 2);
+                    }
+                    next!(iter).await;
+                }
+                assert!(!iter.valid());
+
+                // Seeking after exhaustion restarts at the latest version.
+                iter.seek(InnerKey::from_inner_buf(b"a")).await;
+                assert_entry(&iter, 0);
+                let has_version = next_version!(iter).await;
+                assert!(has_version);
+                assert_entry(&iter, 1);
+            }
+
+            // Returning to a key restarts its history, even if the old cursor
+            // was left on a later version before changing scan direction.
+            for exhaust_history in [false, true] {
+                let mut iter = table.new_iterator(false, false);
+                iter.rewind().await;
+                for index in 1..=2 {
+                    let has_version = next_version!(iter).await;
+                    assert!(has_version);
+                    assert_entry(&iter, index);
+                }
+                if exhaust_history {
+                    let has_version = next_version!(iter).await;
+                    assert!(!has_version);
+                }
+                next!(iter).await;
+                assert_entry(&iter, 3);
+                iter.set_reversed(true);
+                next!(iter).await;
+                assert_entry(&iter, 0);
+                let has_version = next_version!(iter).await;
+                assert!(has_version);
+                assert_entry(&iter, 1);
+            }
         }
     }
 

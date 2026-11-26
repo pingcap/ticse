@@ -1,7 +1,10 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use api_version::KvFormat;
 use async_trait::async_trait;
@@ -61,6 +64,11 @@ fn check_commit_ts_with_columnar_features(table_scan: &TableScan) -> Result<bool
 }
 
 impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
+    pub(super) fn with_paging_drain(mut self, paging_drain: Option<Arc<AtomicBool>>) -> Self {
+        self.0.attach_paging_drain(paging_drain);
+        self
+    }
+
     /// Keeps each visible row with probability `keep_rate`, after MVCC
     /// visibility is resolved and before column vectors are filled. The
     /// scanner still counts every visible row.
