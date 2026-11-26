@@ -39,7 +39,7 @@ use kvproto::{
 };
 use protobuf::{Message, ProtobufResult};
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
-use resource_metering::{FutureExt, ResourceMeteringTag, ResourceTagFactory};
+use resource_metering::{FutureExt, ResourceTagFactory};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
@@ -61,7 +61,7 @@ use crate::{
         Error, HandlerOutput, MEMTRACE_ANALYZE, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
         ReqContext, RequestHandler, Result, TracedResponse, decode_query_digest, metrics::*,
     },
-    rpc_worker::{CodecHandle, CodecMethod, RpcTaskType},
+    rpc_worker::{CodecHandle, CodecMethod, CodecTaskMetering, RpcTaskType},
     server::config::RpcWorkerRuntimeConfig,
     storage::{Snapshot, mvcc::NewerTsCheckState, txn::check_locks},
 };
@@ -1044,8 +1044,8 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
         self.fallback_cpu_token_observer = Some(observer);
     }
 
-    fn set_resource_tag(&mut self, tag: ResourceMeteringTag) {
-        self.remote.set_resource_tag(tag);
+    fn set_codec_metering(&mut self, metering: CodecTaskMetering) {
+        self.remote.set_codec_metering(metering);
     }
 
     fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
@@ -1140,9 +1140,8 @@ pub struct RemoteDagDispatcher {
     tag: String,
     exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
-    /// The tag of the read-pool task running this request, which RPC workers
-    /// attach while decoding the response. Set by the endpoint before handling.
-    codec_resource_tag: Option<ResourceMeteringTag>,
+    /// The endpoint's resource attribution for offloaded response decoding.
+    codec_metering: Option<CodecTaskMetering>,
 }
 
 impl RemoteDagDispatcher {
@@ -1166,7 +1165,7 @@ impl RemoteDagDispatcher {
             tag,
             exec_details: None,
             deadline,
-            codec_resource_tag: None,
+            codec_metering: None,
         }
     }
 
@@ -1212,7 +1211,7 @@ impl RemoteDagDispatcher {
             Some(self.snap.get_keyspace_id()),
             task_type,
             None,
-            self.codec_resource_tag.clone(),
+            self.codec_metering.clone(),
             input,
             RemoteCopCodec(rpc_codec.config.clone()),
         );
@@ -1339,8 +1338,8 @@ impl RequestHandler for RemoteDagDispatcher {
         }
     }
 
-    fn set_resource_tag(&mut self, tag: ResourceMeteringTag) {
-        self.codec_resource_tag = Some(tag);
+    fn set_codec_metering(&mut self, metering: CodecTaskMetering) {
+        self.codec_metering = Some(metering);
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {

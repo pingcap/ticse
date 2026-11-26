@@ -15,6 +15,7 @@
 use resource_metering::ResourceMeteringTag;
 
 use super::*;
+use crate::rpc_worker::{CodecTaskMetering, KeyspaceCpuPublisher};
 
 impl<E: Engine> Endpoint<E> {
     /// Handles a unary request on the read pool and materializes its response.
@@ -138,9 +139,15 @@ impl<E: Engine> Endpoint<E> {
             is_remote = tracker.req_info.is_remote;
         });
         if is_remote {
-            // A remote handler may offload its codecs to RPC workers, which then
-            // charge their CPU to this task's tag.
-            handler.set_resource_tag(resource_tag);
+            handler.set_codec_metering(CodecTaskMetering {
+                resource_tag,
+                cpu_publisher: poll_cpu_recorder
+                    .as_ref()
+                    .map(|recorder| KeyspaceCpuPublisher {
+                        keyspace_id: recorder.keyspace_id,
+                        publisher: recorder.resource_publisher.clone(),
+                    }),
+            });
             if let Some(recorder) = &poll_cpu_recorder {
                 let recorder = recorder.clone();
                 handler.set_fallback_cpu_token_observer(Box::new(move |handle| {
