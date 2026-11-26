@@ -518,6 +518,13 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
             }));
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DagPaging {
+    Enabled,
+    Disabled,
+}
+
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
 pub struct Endpoint<E: Engine> {
@@ -948,6 +955,7 @@ impl<E: Engine> Endpoint<E> {
         req: coppb::Request,
         peer: Option<String>,
         is_streaming: bool,
+        dag_paging: DagPaging,
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         let api_version = req.get_context().get_api_version();
@@ -958,6 +966,7 @@ impl<E: Engine> Endpoint<E> {
                     req,
                     peer,
                     is_streaming,
+                    dag_paging,
                     max_resp_size,
                 )
             },
@@ -976,6 +985,7 @@ impl<E: Engine> Endpoint<E> {
         mut req: coppb::Request,
         peer: Option<String>,
         is_streaming: bool,
+        dag_paging: DagPaging,
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         // Filter before constructing ReqContext, checking memory locks, or
@@ -1044,8 +1054,15 @@ impl<E: Engine> Endpoint<E> {
                 } else {
                     ReqTag::index
                 };
-                let lazy_remote_pattern = self
-                    .remote_ctx
+                // Batch children cannot return a continuation, and retrying a
+                // child can interrupt the top request's continuation.
+                let allow_paging = dag_paging == DagPaging::Enabled;
+                let remote_ctx = if allow_paging {
+                    self.remote_ctx.clone()
+                } else {
+                    None
+                };
+                let lazy_remote_pattern = remote_ctx
                     .as_ref()
                     .filter(|ctx| {
                         ctx.cop_worker_provider
@@ -1072,14 +1089,13 @@ impl<E: Engine> Endpoint<E> {
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
-                let remote_ctx = self.remote_ctx.clone();
                 let paging_size = match req.get_paging_size() {
-                    0 => None,
-                    i => Some(i),
+                    i if i != 0 && allow_paging => Some(i),
+                    _ => None,
                 };
                 let paging_size_bytes = match req.get_paging_size_bytes() {
-                    0 => None,
-                    i => Some(i),
+                    i if i != 0 && allow_paging => Some(i),
+                    _ => None,
                 };
                 remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
                     &dag,
@@ -1123,7 +1139,11 @@ impl<E: Engine> Endpoint<E> {
                     let local_concurrency_manager = concurrency_manager.clone();
                     let local_scan_limiter = scan_limiter.clone();
                     let local_quota_limiter = quota_limiter.clone();
-                    let local_max_resp_size = max_resp_size;
+                    let local_max_resp_size = if allow_paging {
+                        max_resp_size
+                    } else {
+                        u64::MAX
+                    };
                     let local_paging_size = paging_size;
                     let local_paging_size_bytes = paging_size_bytes;
                     let local_is_cache_enabled = req.get_is_cache_enabled();
@@ -2013,6 +2033,13 @@ impl<E: Engine> Endpoint<E> {
             RequestType::Unknown,
             req.start_ts,
         )));
+        let client_requested_paging =
+            req.get_paging_size() != 0 || req.get_paging_size_bytes() != 0;
+        let dag_paging = if req.get_tasks().is_empty() {
+            DagPaging::Enabled
+        } else {
+            DagPaging::Disabled
+        };
         let result_of_batch = self.process_batch_tasks(&mut req, &peer);
         set_tls_tracker_token(tracker);
         with_tls_tracker(|tracker| {
@@ -2023,6 +2050,7 @@ impl<E: Engine> Endpoint<E> {
                 req,
                 peer,
                 false,
+                dag_paging,
                 self.max_resp_size.load(Ordering::Relaxed),
             )
             .map(|r| self.handle_unary_request(r));
@@ -2037,6 +2065,11 @@ impl<E: Engine> Endpoint<E> {
                 Ok(handle_fut) => {
                     let (handle_res, batch_res) = futures::join!(handle_fut, result_of_batch);
                     let mut res = handle_res.unwrap_or_else(|e| make_error_response(e).into());
+                    // Remote execution can add a paging budget. TiDB restores
+                    // cached continuations only when the client requested paging.
+                    if !client_requested_paging && res.has_range() {
+                        res.set_can_be_cached(false);
+                    }
                     res.set_batch_responses(batch_res.into());
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         let exec_details_v2 = res.mut_exec_details_v2();
@@ -2086,6 +2119,7 @@ impl<E: Engine> Endpoint<E> {
                 cur_req,
                 peer.clone(),
                 false,
+                DagPaging::Disabled,
                 self.max_resp_size.load(Ordering::Relaxed),
             );
             let mut response = coppb::StoreBatchTaskResponse::new();
@@ -2335,7 +2369,13 @@ impl<E: Engine> Endpoint<E> {
             u64::MAX
         };
         let result_of_stream = self
-            .parse_request_and_check_memory_locks(req, peer, true, max_resp_size)
+            .parse_request_and_check_memory_locks(
+                req,
+                peer,
+                true,
+                DagPaging::Enabled,
+                max_resp_size,
+            )
             .and_then(|r| self.handle_stream_request(r)); // Result<Stream<Resp, Error>, Error>
 
         futures::stream::once(futures::future::ready(result_of_stream))
@@ -4500,6 +4540,64 @@ mod tests {
     }
 
     #[test]
+    fn test_store_batch_dag_paging_returns_complete_top_and_child_results() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let mut req = make_remote_test_dag_request(&engine, ExecType::TypeTableScan);
+        let scope =
+            api_version::ApiV2::get_txn_keyspace_prefix(req.get_context().get_keyspace_id());
+        let key = |handle| [scope.clone(), table::encode_row_key(1, handle)].concat();
+        for handle in 0..100 {
+            put_db9_committed_row(&mut engine, key(handle), vec![0], 10, 11);
+        }
+
+        let mut dag = DagRequest::default();
+        dag.merge_from_bytes(req.get_data()).unwrap();
+        let column = &mut dag.mut_executors()[0].mut_tbl_scan().mut_columns()[0];
+        column.set_pk_handle(true);
+        column.set_tp(tidb_query_datatype::FieldTypeTp::LongLong as i32);
+        dag.set_output_offsets(vec![0]);
+        req.set_data(dag.write_to_bytes().unwrap());
+        req.mut_ranges()[0].set_end(key(50));
+
+        let mut config = Config::default();
+        config.cop_max_resp_size = ReadableSize(1);
+        let copr = build_db9_test_endpoint_with_config(
+            engine,
+            config,
+            ConcurrencyManager::new(1.into()),
+            None,
+        );
+        let unary = block_on(copr.parse_and_handle_unary_request(req.clone(), None));
+        assert!(
+            unary.has_range(),
+            "expected the response-size threshold to trigger paging"
+        );
+
+        req.set_paging_size(1);
+        let mut child = coppb::StoreBatchTask::new();
+        child.set_task_id(42);
+        child.set_region_id(req.get_context().get_region_id());
+        child.set_peer(req.get_context().get_peer().clone());
+        child.set_region_epoch(req.get_context().get_region_epoch().clone());
+        child.mut_ranges().push(coppb::KeyRange {
+            start: key(50),
+            end: key(100),
+            ..Default::default()
+        });
+        req.mut_tasks().push(child);
+        let response = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(!response.has_range());
+        assert_eq!(response.get_batch_responses().len(), 1);
+        let child = &response.get_batch_responses()[0];
+        assert_eq!(child.get_task_id(), 42);
+        for data in [response.get_data(), child.get_data()] {
+            let mut output = tipb::SelectResponse::default();
+            output.merge_from_bytes(data).unwrap();
+            assert_eq!(output.get_output_counts(), &[50]);
+        }
+    }
+
+    #[test]
     fn test_remote_cop_scan_stats_distinguish_table_and_index_requests() {
         for (scan_type, expected_kind) in [
             (ExecType::TypeTableScan, RemoteCopRequestKind::Select),
@@ -4561,6 +4659,60 @@ mod tests {
             "mismatched cache version should still exercise the remote path, got: {}",
             remote_resp.get_other_error()
         );
+    }
+
+    #[test]
+    fn test_remote_continuation_cache_admission_uses_client_paging_budget() {
+        let mut page = coppb::Response::default();
+        page.mut_range().set_end(vec![1]);
+        page.set_can_be_cached(true);
+        let body = bytes::Bytes::from(page.write_to_bytes().unwrap());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        runtime.spawn(async move {
+            let service = hyper::service::make_service_fn(move |_| {
+                let body = body.clone();
+                async move {
+                    Ok::<_, std::convert::Infallible>(hyper::service::service_fn(
+                        move |request: hyper::Request<hyper::Body>| {
+                            let response = hyper::Response::new(hyper::Body::from(body.clone()));
+                            async move {
+                                hyper::body::to_bytes(request.into_body()).await.unwrap();
+                                Ok::<_, std::convert::Infallible>(response)
+                            }
+                        },
+                    ))
+                }
+            });
+            hyper::Server::from_tcp(listener)
+                .unwrap()
+                .serve(service)
+                .await
+                .unwrap();
+        });
+        let engine = TestKvEngine::new().unwrap();
+        let mut copr = build_db9_test_endpoint(engine.clone());
+        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_addr: format!("http://{addr}/coprocessor"),
+            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_load_aware: false,
+            ..KvEngineConfig::default()
+        })));
+
+        for (rows, bytes, cacheable) in [(0, 0, false), (1, 0, true), (0, 1, true)] {
+            let mut req = make_remote_cache_test_dag_request(&engine, u64::MAX);
+            req.set_paging_size(rows);
+            req.set_paging_size_bytes(bytes);
+            let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+            assert_eq!(resp.get_range(), page.get_range(), "{:?}", &*resp);
+            assert_eq!(resp.get_can_be_cached(), cacheable);
+        }
     }
 
     #[test]
@@ -5936,7 +6088,7 @@ mod tests {
         req.mut_context().mut_resolved_locks().push(42);
 
         let parsed = copr
-            .parse_request_and_check_memory_locks(req, None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(req, None, false, DagPaging::Enabled, u64::MAX)
             .unwrap();
         assert_eq!(
             parsed.req_ctx.bypass_locks,
@@ -6490,7 +6642,13 @@ mod tests {
         req.set_cache_if_match_version(42);
 
         let parsed = copr
-            .parse_request_and_check_memory_locks(req.clone(), None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                req.clone(),
+                None,
+                false,
+                DagPaging::Enabled,
+                u64::MAX,
+            )
             .unwrap();
         assert!(
             parsed.req_ctx.cache_match_version.is_none(),
@@ -7287,7 +7445,13 @@ mod tests {
         let (resume_tx, resume_rx) = mpsc::channel();
 
         let mut large_request = copr
-            .parse_request_and_check_memory_locks(index_request(25_000, 10), None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                index_request(25_000, 10),
+                None,
+                false,
+                DagPaging::Enabled,
+                u64::MAX,
+            )
             .unwrap();
         let large_builder = large_request.handler_builder;
         let completed = completed_tx.clone();
@@ -7313,7 +7477,13 @@ mod tests {
         started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
         let mut small_request = copr
-            .parse_request_and_check_memory_locks(index_request(1, 20), None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                index_request(1, 20),
+                None,
+                false,
+                DagPaging::Enabled,
+                u64::MAX,
+            )
             .unwrap();
         let small_builder = small_request.handler_builder;
         small_request.handler_builder = Box::new(move |snap, ctx| {
@@ -8112,7 +8282,13 @@ mod tests {
         req.mut_context().set_resolved_locks(vec![10]);
         req.mut_context().set_committed_locks(vec![30]);
         let parsed = copr
-            .parse_request_and_check_memory_locks(req.clone(), None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                req.clone(),
+                None,
+                false,
+                DagPaging::Enabled,
+                u64::MAX,
+            )
             .unwrap();
         assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
         assert_eq!(parsed.req_ctx.access_locks, TsSet::Empty);
@@ -8127,7 +8303,7 @@ mod tests {
         req.mut_context()
             .set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
         let parsed = copr
-            .parse_request_and_check_memory_locks(req, None, false, u64::MAX)
+            .parse_request_and_check_memory_locks(req, None, false, DagPaging::Enabled, u64::MAX)
             .unwrap();
         assert_eq!(parsed.req_ctx.access_locks, TsSet::from_u64s(vec![30]));
         assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));

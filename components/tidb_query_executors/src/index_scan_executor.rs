@@ -1,7 +1,7 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use DecodeHandleStrategy::*;
 use api_version::KvFormat;
@@ -58,6 +58,11 @@ fn check_commit_ts_not_requested(columns_info: &[ColumnInfo]) -> Result<()> {
 }
 
 impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
+    pub(super) fn with_paging_drain(mut self, paging_drain: Option<Arc<AtomicBool>>) -> Self {
+        self.0.attach_paging_drain(paging_drain);
+        self
+    }
+
     pub fn new(
         storage: S,
         config: Arc<EvalConfig>,
