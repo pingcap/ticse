@@ -2013,7 +2013,6 @@ impl MergedEngine {
 
             progress.synced_index = log_index;
 
-            let base_version = preprocessor_ref.shard_meta.as_ref().map(|m| m.base_version);
             Self::update_persist_progress(
                 tag,
                 progress,
@@ -2021,7 +2020,7 @@ impl MergedEngine {
                 entry_is_empty,
                 preprocess_cmd.as_ref(),
                 log_index,
-                base_version,
+                preprocessor_ref.shard_meta.as_ref(),
             );
 
             if log_index + 1 < high
@@ -2220,11 +2219,11 @@ impl MergedEngine {
         entry_is_empty: bool,
         cmd: Option<&RaftCmdRequest>,
         log_idx: u64,
-        base_version: Option<u64>,
+        shard_meta: Option<&ShardMeta>,
     ) {
         debug_assert_eq!(progress.synced_index, log_idx);
         let affect_memtable = if preprocessed_ok && !entry_is_empty {
-            get_affect_memtable(tag, cmd, base_version)
+            get_affect_memtable(tag, cmd, log_idx, shard_meta)
         } else {
             // Conf changes or failed commands.
             AffectMemtable::None
@@ -2646,7 +2645,8 @@ fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdReques
 fn get_affect_memtable(
     tag: PeerTag,
     cmd: Option<&RaftCmdRequest>,
-    base_version: Option<u64>,
+    log_idx: u64,
+    shard_meta: Option<&ShardMeta>,
 ) -> AffectMemtable {
     let Some(cmd) = cmd else {
         // Normal writes (no preprocess).
@@ -2656,7 +2656,7 @@ fn get_affect_memtable(
         // Admin requests.
         return AffectMemtable::None;
     };
-    custom.is_affect_memtable(tag, base_version, None)
+    custom.is_affect_memtable(tag, log_idx, shard_meta, None)
 }
 
 // merged region meta has a single peer with id same as region id.
@@ -2843,6 +2843,236 @@ fn peer_is_stale(
 #[cfg(test)]
 mod regions_raft_progress_tests {
     use super::*;
+
+    #[test]
+    fn test_whole_keyspace_cleanup_advances_truncation_without_flush() {
+        use cloud_encryption::EncryptionKeyManager;
+        use kvengine::dfs::{DFSConfig, new_dfs_from_config};
+        use rfstore::store::{ProposalContext, write_peer_state};
+        use security::GetSecurityManager;
+        use tikv_util::codec::bytes::encode_bytes;
+
+        struct DummyPdClient;
+        impl GetSecurityManager for DummyPdClient {}
+        impl PdClient for DummyPdClient {}
+
+        struct Case<'a> {
+            done_prefix: &'a [u8],
+            clear_keyspace: bool,
+            parent_id: Option<u64>,
+            expected_after_cleanup: u64,
+            expected_after_switch: u64,
+        }
+
+        let store_id = 1024;
+        let region_id = 42;
+        let keyspace_id = 1;
+        let checkpoint_before = 100;
+        let delete_index = checkpoint_before + 1;
+        let cleanup_index = delete_index + 1;
+        let switch_index = cleanup_index + 1;
+        let prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+
+        let build_custom_entry = |custom_req, index| {
+            let mut cmd = RaftCmdRequest::default();
+            cmd.set_custom_request(custom_req);
+            let mut entry = Entry::default();
+            entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+            entry.set_data(cmd.write_to_bytes().unwrap().into());
+            entry.set_index(index);
+            entry.set_term(7);
+            entry
+        };
+        let build_cs_entry = |change_set: &ChangeSet, index| {
+            let mut builder = rfstore::store::CustomBuilder::new();
+            builder.set_change_set(change_set);
+            build_custom_entry(builder.build(), index)
+        };
+        let switch_entry = {
+            let mut builder = rfstore::store::CustomBuilder::new();
+            builder.set_switch_mem_table(0);
+            build_custom_entry(builder.build(), switch_index)
+        };
+        let assert_watermark =
+            |engine: &MergedEngine, expected_synced, expected_persisted, has_parent| {
+                let meta =
+                    rfstore::store::load_engine_meta(&engine.raft, store_id, region_id).unwrap();
+                assert_eq!(meta.data_persisted_log_index(), expected_persisted);
+                let progress = &engine.region_progresses[&region_id];
+                assert_eq!(progress.synced_index, expected_synced);
+                assert_eq!(progress.data_persisted_log_index(), expected_persisted);
+                // An unflushed parent registers a self-dependent edge, blocking truncation.
+                let expected_truncated = if has_parent { 0 } else { expected_persisted };
+                assert_eq!(engine.raft.has_dependents(region_id), has_parent);
+                assert_eq!(
+                    engine.raft.get_truncated_index(region_id),
+                    Some(expected_truncated)
+                );
+            };
+
+        let mut partial_prefix = prefix.clone();
+        partial_prefix.push(b't');
+        let cases = [
+            Case {
+                done_prefix: &prefix,
+                clear_keyspace: true,
+                parent_id: None,
+                expected_after_cleanup: cleanup_index,
+                expected_after_switch: switch_index,
+            },
+            Case {
+                done_prefix: &prefix,
+                clear_keyspace: false,
+                parent_id: None,
+                expected_after_cleanup: checkpoint_before,
+                expected_after_switch: checkpoint_before,
+            },
+            Case {
+                done_prefix: &partial_prefix,
+                clear_keyspace: true,
+                parent_id: None,
+                expected_after_cleanup: checkpoint_before,
+                expected_after_switch: checkpoint_before,
+            },
+            Case {
+                done_prefix: &prefix,
+                clear_keyspace: true,
+                parent_id: Some(region_id),
+                expected_after_cleanup: checkpoint_before,
+                expected_after_switch: checkpoint_before,
+            },
+        ];
+
+        for case in cases {
+            let region_ver = if case.parent_id.is_some() { 1 } else { 7 };
+            let mut delete = kvengine::new_change_set(region_id, region_ver);
+            delete.set_property_key(kvengine::DEL_PREFIXES_KEY.to_string());
+            delete.set_property_value(prefix.clone());
+            delete.set_property_merge(true);
+
+            let mut cleanup = kvengine::new_change_set(region_id, region_ver);
+            cleanup.set_property_key(kvengine::DEL_PREFIXES_KEY.to_string());
+            cleanup.set_property_value(
+                kvengine::DeletePrefixes::new_with_keyspace_id(keyspace_id)
+                    .merge_prefix(case.done_prefix)
+                    .marshal(),
+            );
+            cleanup
+                .mut_destroy_range()
+                .set_clear_keyspace(case.clear_keyspace);
+
+            // Seed a checkpoint and two committed entries before opening the
+            // merged engine, so both recovery and sync use the real rfengine.
+            let dir = tempfile::tempdir().unwrap();
+            let raft = RfEngine::open(
+                &dir.path().join(MERGED_DIR_NAME),
+                &rfengine::RfEngineConfig::default(),
+                None,
+                None,
+            )
+            .unwrap();
+            raft.set_engine_id(store_id);
+            let (_, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+            let mut region = metapb::Region::default();
+            region.set_id(region_id);
+            region.set_start_key(encode_bytes(&prefix));
+            region.set_end_key(encode_bytes(&end));
+            region.mut_region_epoch().set_version(region_ver);
+            region.mut_region_epoch().set_conf_ver(1);
+            let mut peer = Peer::default();
+            peer.set_id(region_id);
+            peer.set_store_id(store_id);
+            region.mut_peers().push(peer);
+            let mut checkpoint = kvengine::new_change_set(region_id, region_ver);
+            checkpoint.set_sequence(checkpoint_before);
+            checkpoint.mut_snapshot().set_outer_start(prefix.clone());
+            checkpoint.mut_snapshot().set_outer_end(end);
+            checkpoint
+                .mut_snapshot()
+                .set_data_sequence(checkpoint_before);
+            let mut meta = ShardMeta::new(store_id, &checkpoint);
+            if case.parent_id.is_some() {
+                meta.parent = Some(Box::new(meta.clone()));
+            }
+            let mut wb = WriteBatch::new();
+            write_peer_state(&mut wb, region_id, &region, PeerState::Normal, None);
+            write_engine_meta(&mut wb, region_id, &meta);
+            // RaftState's persisted layout is term, vote, commit, last index,
+            // and last preprocessed index, all little-endian u64s.
+            let raft_state: Vec<u8> = [
+                7,
+                region_id,
+                cleanup_index,
+                cleanup_index,
+                checkpoint_before,
+            ]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+            wb.set_state(
+                region_id,
+                region_id,
+                keyspace_id,
+                &raft_state_key(region_ver),
+                &raft_state,
+            );
+            for entry in [
+                build_cs_entry(&delete, delete_index),
+                build_cs_entry(&cleanup, cleanup_index),
+            ] {
+                wb.append_raft_log(region_id, region_id, keyspace_id, &entry);
+            }
+            raft.write(wb).unwrap();
+            drop(raft);
+            let mut manifest = Manifest::open(&dir.path().join(MANIFEST_DIR_NAME)).unwrap();
+            manifest.update_store_progress(1, 1, 0);
+            manifest.update_synced_target_ts(TimeStamp::new(1));
+            manifest.persist().unwrap();
+            let ctx = MergedEngineContext {
+                pd: Arc::new(DummyPdClient),
+                fs: new_dfs_from_config(DFSConfig::default()),
+                local_dir: dir.path().to_path_buf(),
+                master_key: MasterKey::new(&[1; 32]),
+                config: MergedEngineConfig {
+                    merged_store_id: store_id,
+                    force_ia: false,
+                    ..Default::default()
+                },
+                security_config: Arc::new(SecurityConfig::default()),
+                encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+                force_stop: Default::default(),
+            };
+            let engine =
+                &mut MergedEngine::new(ctx, None, MergedEngineInitOpts::default()).unwrap();
+            engine.updated_regions.insert(region_id);
+            let mut apply_ctx =
+                ApplyContext::new(engine.get_kv(), Some(engine.get_router()), None, None);
+            engine.sync_merged(&mut apply_ctx, None).unwrap();
+            assert_watermark(
+                engine,
+                cleanup_index,
+                case.expected_after_cleanup,
+                case.parent_id.is_some(),
+            );
+
+            // A subsequent data-free entry should keep advancing truncation only
+            // when cleanup established a new checkpoint.
+            let progress = engine.region_progresses.get_mut(&region_id).unwrap();
+            progress.entries.insert(
+                switch_index,
+                RaftLogOpWithCounter::from(RaftLogOp::new(&switch_entry)),
+            );
+            progress.update_commit_index(switch_index);
+            engine.updated_regions.insert(region_id);
+            engine.sync_merged(&mut apply_ctx, None).unwrap();
+            assert_watermark(
+                engine,
+                switch_index,
+                case.expected_after_switch,
+                case.parent_id.is_some(),
+            );
+        }
+    }
 
     #[test]
     fn test_regions_raft_progress_update_prefers_last_preprocessed_index() {

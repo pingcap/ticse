@@ -177,8 +177,6 @@ impl Preprocessor {
         }
 
         let raft = ctx.raft;
-        let base_version = shard_meta.base_version;
-        let shard_ver = shard_meta.ver;
         let peer_tag = tag.into();
         let mut entry_buf: Vec<Entry> =
             Vec::with_capacity((high_idx - low_idx).min(FETCH_BATCH) as usize);
@@ -210,8 +208,11 @@ impl Preprocessor {
             })?;
             for entry in &entry_buf {
                 let log_index = entry.index;
-                let (affect_memtable, cmd) =
-                    get_affect_memtable_for_recover_entry(entry, peer_tag, base_version, shard_ver);
+                let (affect_memtable, cmd) = get_affect_memtable_for_recover_entry(
+                    entry,
+                    peer_tag,
+                    preprocessor_ref.shard_meta.as_ref().unwrap(),
+                );
                 progress.persist_progress.update(log_index, affect_memtable);
 
                 if let Some(cmd) = cmd
@@ -248,8 +249,7 @@ impl Preprocessor {
 fn get_affect_memtable_for_recover_entry(
     entry: &Entry,
     peer_tag: PeerTag,
-    base_version: u64,
-    shard_ver: u64,
+    shard_meta: &ShardMeta,
 ) -> (AffectMemtable, Option<RaftCmdRequest>) {
     if entry.get_entry_type() != raft_proto::eraftpb::EntryType::EntryNormal
         || entry.get_data().is_empty()
@@ -263,7 +263,12 @@ fn get_affect_memtable_for_recover_entry(
     let Some(custom) = rlog::get_custom_log(&cmd) else {
         return (AffectMemtable::None, Some(cmd));
     };
-    let affect_memtable = custom.is_affect_memtable(peer_tag, Some(base_version), Some(shard_ver));
+    let affect_memtable = custom.is_affect_memtable(
+        peer_tag,
+        entry.index,
+        Some(shard_meta),
+        Some(shard_meta.ver),
+    );
     (affect_memtable, Some(cmd))
 }
 
@@ -315,6 +320,7 @@ impl Drop for RecoverTxnFileLocksContext<'_> {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use kvengine::ShardMeta;
     use kvenginepb::{ChangeSet, TxnFileRef};
     use kvproto::raft_cmdpb::{AdminCmdType, AdminRequest, RaftCmdRequest};
     use protobuf::Message;
@@ -337,6 +343,13 @@ mod tests {
         let peer_tag = PeerTag::new(merged_store_id, RegionIdVer::new(7, 0));
         let base_version = 1000;
         let shard_ver = 7;
+        let keyspace_id = 1;
+        let (prefix, end) = api_version::ApiV2::get_txn_keyspace_range(keyspace_id);
+        let mut shard_meta = ShardMeta::default();
+        shard_meta.id = 7;
+        shard_meta.ver = shard_ver;
+        shard_meta.base_version = base_version;
+        shard_meta.range = kvengine::ShardRange::new(&prefix, &end);
 
         let mut cases = Vec::new();
 
@@ -387,16 +400,37 @@ mod tests {
             build_preprocess_entry(&engine_meta_cmd),
         ));
 
+        let mut clear_cs = kvengine::new_change_set(7, shard_ver);
+        clear_cs.set_property_key(kvengine::DEL_PREFIXES_KEY.to_string());
+        clear_cs.set_property_value(
+            kvengine::DeletePrefixes::new_with_keyspace_id(keyspace_id)
+                .merge_prefix(&prefix)
+                .marshal(),
+        );
+        clear_cs.mut_destroy_range().set_clear_keyspace(true);
+        let mut clear_builder = CustomBuilder::new();
+        clear_builder.set_change_set(&clear_cs);
+        let mut clear_cmd = RaftCmdRequest::default();
+        clear_cmd.set_custom_request(clear_builder.build());
+        let mut clear_entry = build_preprocess_entry(&clear_cmd);
+        clear_entry.set_index(42);
+        cases.push(("custom-engine-meta-clear-keyspace", clear_entry));
+
         for (name, entry) in cases {
             let (recover_affect_memtable, _) =
-                get_affect_memtable_for_recover_entry(&entry, peer_tag, base_version, shard_ver);
+                get_affect_memtable_for_recover_entry(&entry, peer_tag, &shard_meta);
 
             let mut sync_entry = entry.clone();
             let preprocess_cmd = crate::update_entry(&mut sync_entry, merged_store_id);
             let sync_affect_memtable = if sync_entry.get_data().is_empty() {
                 AffectMemtable::None
             } else {
-                crate::get_affect_memtable(peer_tag, preprocess_cmd.as_ref(), Some(base_version))
+                crate::get_affect_memtable(
+                    peer_tag,
+                    preprocess_cmd.as_ref(),
+                    entry.index,
+                    Some(&shard_meta),
+                )
             };
 
             let same = match (&recover_affect_memtable, &sync_affect_memtable) {
@@ -426,12 +460,8 @@ mod tests {
         mismatch_cmd.set_custom_request(mismatch_builder.build());
         let mismatch_entry = build_preprocess_entry(&mismatch_cmd);
 
-        let (affect_memtable, _) = get_affect_memtable_for_recover_entry(
-            &mismatch_entry,
-            peer_tag,
-            base_version,
-            shard_ver,
-        );
+        let (affect_memtable, _) =
+            get_affect_memtable_for_recover_entry(&mismatch_entry, peer_tag, &shard_meta);
         assert!(
             matches!(affect_memtable, AffectMemtable::None),
             "mismatched shard version should be skipped in recover, got: {:?}",

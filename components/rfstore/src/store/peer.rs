@@ -2945,10 +2945,11 @@ impl PreprocessRef<'_> {
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
-        let (reload_snap, prepare_type) = {
+        let (reload_snap, prepare_type, clear_keyspace) = {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
+            let clear_keyspace = shard_meta.clear_destroyed_keyspace(&cs, entry.term);
             let new_sc_spec = shard_meta.get_storage_class_spec();
             info!(
                 "shard meta apply change set {:?}", &cs;
@@ -2981,7 +2982,11 @@ impl PreprocessRef<'_> {
             } else {
                 FilePrepareType::from_shard_meta(shard_meta)
             };
-            if ctx.cfg.enable_kv_engine_meta_diff {
+            // Cleanup's new index and term are not in the original change set;
+            // replace the metadata base so diff rewrites retain this boundary.
+            if clear_keyspace {
+                write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
+            } else if ctx.cfg.enable_kv_engine_meta_diff {
                 write_engine_meta_diff(
                     ctx.raft,
                     ctx.raft_wb,
@@ -2993,7 +2998,7 @@ impl PreprocessRef<'_> {
             } else {
                 write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
             }
-            (reload_snap, prepare_type)
+            (reload_snap, prepare_type, clear_keyspace)
         };
         // If encryption meta is updated, update the in-memory encryption key
         // immediately at the preprocess stage.
@@ -3020,6 +3025,11 @@ impl PreprocessRef<'_> {
                 );
             }
         }
+        // Prepared output files still use the key from before the cleanup.
+        let encryption_state = self.encryption_state.clone();
+        if clear_keyspace {
+            self.set_encryption_state(EncryptionState::Disabled);
+        }
         if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
             if let Some(parent_id) = opt_parent_id {
                 ctx.add_remove_dependent(parent_id, self.region_id());
@@ -3028,7 +3038,7 @@ impl PreprocessRef<'_> {
 
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
-            encryption_state: self.encryption_state.clone(),
+            encryption_state,
             reload_snap,
             prepare_type,
         });
@@ -4677,7 +4687,7 @@ impl Peer {
                 || rlog::is_txn_file_ref(data)
             {
                 ctx.insert(ProposalContext::PRE_PROCESS);
-            } else if self.has_encryption_key() {
+            } else if self.has_encryption_key() && !rlog::is_switch_mem_table(data) {
                 // only encrypt entry with user data.
                 ctx.insert(ProposalContext::ENCRYPTED);
             }
@@ -5917,6 +5927,52 @@ mod tests {
         assert_eq!(peer.peers_start_pending_time.capacity(), 0);
         assert_eq!(peer.down_peer_ids.capacity(), 0);
         assert_eq!(peer.check_stale_peers.capacity(), 0);
+        mark_shutdown();
+    }
+
+    #[test]
+    fn test_pre_propose_keeps_switch_memtable_plaintext() {
+        use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};
+
+        set_properties(Some(GroupProperties::default()));
+        let (engines, _tmp_dir) = new_test_engines();
+        let mut fsm = new_test_peer_fsm(engines.clone(), &initial_region(1, 1, 1)).unwrap();
+        let mut raft_ctx = new_test_raft_ctx(engines, None);
+
+        let mut builder = CustomBuilder::new();
+        builder.set_type(CustomRaftLogType::PessimisticLock);
+        builder.append_lock(b"key", b"value");
+        let mut write = RaftCmdRequest::default();
+        write.set_custom_request(builder.build());
+
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(0);
+        let mut switch_memtable = RaftCmdRequest::default();
+        switch_memtable.set_custom_request(builder.build());
+
+        for encrypted in [false, true] {
+            fsm.peer.encryption_state = if encrypted {
+                EncryptionState::Ready(EncryptionKey::new(
+                    vec![],
+                    vec![0; 32],
+                    cloud_encryption::KEY_TYPE_AES_256_CTR,
+                ))
+            } else {
+                EncryptionState::Disabled
+            };
+            let switch_context = fsm
+                .peer
+                .pre_propose(&mut raft_ctx, &mut switch_memtable)
+                .unwrap();
+            assert_eq!(switch_context, ProposalContext::empty());
+            let write_context = fsm.peer.pre_propose(&mut raft_ctx, &mut write).unwrap();
+            assert_eq!(
+                write_context.contains(ProposalContext::ENCRYPTED),
+                encrypted
+            );
+        }
         mark_shutdown();
     }
 

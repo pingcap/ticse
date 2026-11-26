@@ -15,6 +15,7 @@ mod test_cdc;
 mod test_cold_region;
 mod test_compaction;
 mod test_disk_usage;
+mod test_encryption_auto_rotate;
 mod test_extra_cf_iterator;
 mod test_load_data;
 mod test_merge;

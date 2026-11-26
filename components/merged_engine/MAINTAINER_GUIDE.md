@@ -156,7 +156,8 @@
 - If truncation is skipped because dependents still exist, the region is
   re-queued so truncation is retried in later `sync_merged` rounds even
   without new WAL for that region.
-- Truncation respects the persisted log index and never truncates beyond it.
+- Truncation respects the persisted log index. Whole-keyspace cleanup advances
+  the watermark when preprocessing checkpoints the shard at the cleanup index.
 
 ### Why dependents block truncation
 - Parent regions can depend on child logs during merges or split recovery.

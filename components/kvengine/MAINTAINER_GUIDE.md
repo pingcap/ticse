@@ -345,6 +345,22 @@ Why:
   forces a memtable switch to isolate old data.
 - Destroy range compaction consumes delete prefixes and materializes deletions
   by removing/compacting affected files.
+- For permanently retired keyspaces, compaction marks DestroyRange when its
+  recorded `DEL_PREFIXES_KEY` prefixes fully cover the shard. Preprocessing
+  and apply require both the marker and full coverage to drop remaining file
+  references, encryption state and storage class. Unmarked entries keep their
+  original range-compaction semantics.
+  Retirement assumes no pending transaction-file references in metadata-only
+  memtables. rfstore checkpoints the empty state at the cleanup index and term,
+  replacing the metadata base and diffs together. Normal DeletePrefix memtable
+  switching and live memtable flush versions are preserved.
+  Cleanup runs during preprocessing and is persisted only as a full checkpoint;
+  replaying historical metadata diffs retains their original deletion semantics.
+  Callers must permanently retire the keyspace, with no later writes or restore
+  use. Whole-keyspace `UnsafeDestroyRange` calls must be paused and existing
+  asynchronous deletions drained before rolling upgrades or downgrades; resume
+  only after all replicas and metadata replay readers use the same semantics.
+  Retry historical whole-keyspace deletions to clear residual metadata.
 
 Why:
 
