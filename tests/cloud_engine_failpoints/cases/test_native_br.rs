@@ -1469,6 +1469,22 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         "unexpected restore error: {}",
         error
     );
+
+    // Keep the source allocator behind group 0 and check the scheduled cutoff.
+    let min_tso = client.get_ts().into_inner();
+    pd_client.set_group_tso(1, min_tso);
+    pd_client.set_group_tso(0, min_tso + 1);
+    pd_client.set_keyspace_tso_group(3, 1);
+    runtime
+        .block_on(backup_client.set_backup_interval(3, Some(Duration::from_secs(2))))
+        .unwrap();
+    wait.must_wait(
+        || !backups(3).is_empty(),
+        || "PD policy did not schedule backup with independent TSO groups".into(),
+    );
+    let manifest =
+        native_br::raft_log_backup::load_backup_meta(dfs.as_ref(), &backups(3)[0]).unwrap();
+    assert_eq!(manifest.backup_ts, min_tso);
     worker.shutdown();
 }
 

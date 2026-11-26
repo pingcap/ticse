@@ -1075,9 +1075,12 @@ Set `raft_log_backup_initial_snapshot_interval` to a positive count such as
 missing, zero, or invalid value disables periodic refresh requests. The task
 keeps its count across config changes and starts at zero when recreated. The
 refresh uses durable Region data and can reuse a snapshot at the same index.
-Before capture, an effective GC safe point that has overtaken the retention
-timestamp raises the renewal target and logs an error. Successful manifest
-publication advances the renewal target to the backup timestamp.
+Scheduled capture uses PD's minimum TSO across groups so its cutoff is valid
+even when the source group's clock trails the default group. Unavailable or
+non-advancing timestamps use the backup retry path. Before capture, an effective
+GC safe point that has overtaken the retention timestamp raises the renewal
+target and logs an error. Successful manifest publication advances the renewal
+target to the backup timestamp.
 Each runner uses a unique checkpoint ID so cleanup for a disabled keyspace
 can overlap a new runner. Runner teardown removes the safe point when its
 policy is disabled. With backup enabled, the TTL preserves GC protection

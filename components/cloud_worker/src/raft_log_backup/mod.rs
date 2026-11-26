@@ -13,7 +13,11 @@ use std::{
     time::Duration,
 };
 
-use native_br::{error::Result, gc::SERVICE_SAFE_POINT_TTL, raft_log_backup::RaftLogBackupClient};
+use native_br::{
+    error::{Error, Result},
+    gc::SERVICE_SAFE_POINT_TTL,
+    raft_log_backup::RaftLogBackupClient,
+};
 use pd_client::{PdClient, keyspace_config::KeyspaceConfigProvider};
 use rfstore::store::raft_log_backup::policy::BackupPolicy;
 use tikv_util::{DeferContext, backoff::ExponentialBackoff, error, warn};
@@ -206,7 +210,15 @@ impl KeyspaceBackupRunner {
                 "last_safe_backup_ts" => previous_safe_backup_ts,
                 "pd_gc_safe_point" => pd_gc_safe_point);
         }
-        let backup_ts = self.pd_client.get_tso().await?.into_inner();
+        // A timestamp allocated by the default TSO group can be ahead of the source
+        // group.
+        let backup_ts = self.pd_client.get_min_tso().await?.into_inner();
+        let retained_ts = previous_safe_backup_ts.max(pd_gc_safe_point);
+        if backup_ts <= retained_ts {
+            return Err(Error::BackupError(format!(
+                "minimum TSO {backup_ts} has not advanced past the retained timestamp {retained_ts}"
+            )));
+        }
         self.client
             .backup(keyspace_id, backup_ts, force_generate_initial_snapshot)
             .await?;
