@@ -158,42 +158,38 @@ fn tracked_fts_indexes_from_shard_meta(shard_meta: &kvengine::ShardMeta) -> Trac
 
 /// Compare FTS indexes for commit merge.
 ///
-/// Reading the source snapshot runs `sync_tracked_index_layouts`, which fills
-/// empty legacy `index_fields` from schema and does not persist them. The
-/// target is Raft `ShardMeta`, so the same index can still have empty fields.
-/// `UNSPECIFIED` and `LEGACY_BODY` are one layout: empty target fields match
-/// that fill. Stored target fields and ordinal layouts must match exactly.
+/// The source initial flush can persist legacy `index_fields` filled from
+/// schema at runtime, while the target Raft `ShardMeta` still has empty fields.
+/// Ignore that difference only for matching legacy layouts. Compare all
+/// layout values and populated target fields exactly.
 fn has_consistent_commit_merge_fts_indexes(
     mut source: TrackedFtsIndexMap,
-    mut target: TrackedFtsIndexMap,
+    target: &TrackedFtsIndexMap,
     source_bound: DataBound<'_>,
     target_bound: DataBound<'_>,
 ) -> bool {
-    let is_legacy = |layout| {
-        matches!(
-            layout,
-            FtsFieldLayout::FtsFieldLayoutUnspecified | FtsFieldLayout::FtsFieldLayoutLegacyBody
-        )
-    };
     for (table_id, source_indexes) in &mut source {
-        let Some(target_indexes) = target.get_mut(table_id) else {
+        let Some(target_indexes) = target.get(table_id) else {
             continue;
         };
         for (index_id, source_meta) in source_indexes {
-            let Some(target_meta) = target_indexes.get_mut(index_id) else {
+            let Some(target_meta) = target_indexes.get(index_id) else {
                 continue;
             };
-            if is_legacy(source_meta.get_field_layout())
-                && is_legacy(target_meta.get_field_layout())
+            let layout = source_meta.get_field_layout();
+            if layout == target_meta.get_field_layout()
+                && matches!(
+                    layout,
+                    FtsFieldLayout::FtsFieldLayoutUnspecified
+                        | FtsFieldLayout::FtsFieldLayoutLegacyBody
+                )
+                && target_meta.get_index_fields().is_empty()
             {
-                target_meta.set_field_layout(source_meta.get_field_layout());
-                if target_meta.get_index_fields().is_empty() {
-                    source_meta.clear_index_fields();
-                }
+                source_meta.clear_index_fields();
             }
         }
     }
-    has_consistent_tracked_fts_indexes(&source, &target, source_bound, target_bound)
+    has_consistent_tracked_fts_indexes(&source, target, source_bound, target_bound)
 }
 
 fn new_read_index_request(
@@ -2147,7 +2143,7 @@ impl<'a> PeerMsgHandler<'a> {
                 && !clear_target
                 && !has_consistent_commit_merge_fts_indexes(
                     source_fts_indexes,
-                    target_fts_indexes,
+                    &target_fts_indexes,
                     source_data_bound,
                     target_data_bound,
                 )
@@ -5422,10 +5418,10 @@ mod tests {
             InnerKey::from_inner_buf(b""),
             true,
         );
-        // Exercise both legacy spellings, ordinal layout, and the asymmetric
-        // exception for empty target fields. Nonempty definitions must match.
-        for (source_layout_id, &source_layout) in layouts.iter().enumerate() {
-            for (target_layout_id, &target_layout) in layouts.iter().enumerate() {
+        // Require exact layout equality, including for the two legacy values.
+        // Only matching legacy layouts allow empty target fields to differ.
+        for source_layout in layouts {
+            for target_layout in layouts {
                 for source_fields in [vec![], vec![tracked_field(2)]] {
                     for target_fields in [vec![], vec![tracked_field(2)], vec![tracked_field(7)]] {
                         let mut snapshot = kvenginepb::Snapshot::default();
@@ -5440,12 +5436,13 @@ mod tests {
                             .or_default()
                             .insert(9, persisted_meta(target_fields.clone(), target_layout));
                         let target = tracked_fts_indexes_from_shard_meta(&shard_meta);
-                        let both_legacy = source_layout_id < 2 && target_layout_id < 2;
-                        let expected = (both_legacy || source_layout == target_layout)
+                        let expected = source_layout == target_layout
                             && (source_fields == target_fields
-                                || (both_legacy && target_fields.is_empty()));
+                                || (target_fields.is_empty()
+                                    && target_layout
+                                        != FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString));
                         assert_eq!(
-                            has_consistent_commit_merge_fts_indexes(source, target, bound, bound,),
+                            has_consistent_commit_merge_fts_indexes(source, &target, bound, bound),
                             expected,
                             "source={:?}/{:?}, target={:?}/{:?}",
                             source_layout,
@@ -5471,7 +5468,7 @@ mod tests {
         shard_meta.fts_indexes.insert((7, 9));
         assert!(has_consistent_commit_merge_fts_indexes(
             source.clone(),
-            tracked_fts_indexes_from_shard_meta(&shard_meta),
+            &tracked_fts_indexes_from_shard_meta(&shard_meta),
             bound,
             bound,
         ));
@@ -5479,14 +5476,14 @@ mod tests {
         shard_meta.fts_indexes.clear();
         assert!(!has_consistent_commit_merge_fts_indexes(
             source.clone(),
-            tracked_fts_indexes_from_shard_meta(&shard_meta),
+            &tracked_fts_indexes_from_shard_meta(&shard_meta),
             bound,
             bound,
         ));
         shard_meta.fts_indexes.extend([(7, 9), (7, 10)]);
         assert!(!has_consistent_commit_merge_fts_indexes(
             source,
-            tracked_fts_indexes_from_shard_meta(&shard_meta),
+            &tracked_fts_indexes_from_shard_meta(&shard_meta),
             bound,
             bound,
         ));
