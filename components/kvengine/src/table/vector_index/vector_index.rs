@@ -17,11 +17,17 @@ use std::{collections::HashSet, ops::Deref, sync::Arc};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
+use futures::{
+    StreamExt, TryStreamExt,
+    executor::{ThreadPool, ThreadPoolBuilder},
+    task::SpawnExt,
+};
 use itertools::Itertools;
 use tidb_query_datatype::codec::{
     mysql::{VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
 };
+use tikv_util::sys::{SysQuota, thread::ThreadBuildWrapper};
 use tipb::VectorDistanceMetric;
 use usearch::IndexOptions;
 
@@ -51,6 +57,54 @@ const FORMAT_VERSION_V2: u32 = 2; // Add mvcc delete info.
 const CONNECTIVITY: usize = 16;
 const EXPANSION_ADD: usize = 128;
 const EXPANSION_SEARCH: usize = 64;
+const SEARCH_CONCURRENCY: usize = 8;
+const MIN_FILTER_HANDLES: usize = 256;
+
+/// A cached Bloom filter for cross-file handle probes. Four double-hashed bit
+/// positions give constant lookup cost, with 10..20 bits per distinct handle.
+/// Unlike an XOR filter, construction needs no sorting or graph peeling.
+struct HandleFilter {
+    bits: Vec<u64>,
+}
+
+impl HandleFilter {
+    fn new(hashes: &[u64]) -> Option<Self> {
+        let bit_count = hashes.len().checked_mul(10)?.checked_next_power_of_two()?;
+        let mut filter = Self {
+            bits: vec![0; (bit_count / 64).max(1)],
+        };
+        let mask = (filter.bits.len() * 64 - 1) as u64;
+        for &hash in hashes {
+            let step = hash.rotate_left(32) | 1;
+            for i in 0..4 {
+                let bit = hash.wrapping_add(step.wrapping_mul(i)) & mask;
+                filter.bits[bit as usize / 64] |= 1 << (bit % 64);
+            }
+        }
+        Some(filter)
+    }
+
+    fn contains(&self, hash: u64) -> bool {
+        let mask = (self.bits.len() * 64 - 1) as u64;
+        let step = hash.rotate_left(32) | 1;
+        (0..4).all(|i| {
+            let bit = hash.wrapping_add(step.wrapping_mul(i)) & mask;
+            self.bits[bit as usize / 64] & (1 << (bit % 64)) != 0
+        })
+    }
+
+    fn heap_size(&self) -> usize {
+        std::mem::size_of_val(self.bits.as_slice())
+    }
+}
+
+lazy_static::lazy_static! {
+    static ref SEARCH_POOL: std::io::Result<ThreadPool> = ThreadPoolBuilder::new()
+        .pool_size((SysQuota::cpu_cores_quota() as usize).clamp(1, SEARCH_CONCURRENCY))
+        .name_prefix("vector-search-")
+        .with_sys_hooks()
+        .create();
+}
 
 const QUANTIZATION: usearch::ScalarKind = usearch::ScalarKind::F32;
 
@@ -187,6 +241,21 @@ pub struct VectorIndex {
 }
 
 impl VectorIndex {
+    fn shadowing_files(files: &[VectorIndexFile], i: usize, start_ts: u64) -> Vec<VectorIndexFile> {
+        let file = &files[i];
+        files
+            .iter()
+            .enumerate()
+            .filter(|(j, other)| {
+                *j != i
+                    && other.snap_version() >= file.snap_version()
+                    && other.overlap_bound(file.data_bound())
+                    && other.index_data().min_version <= start_ts
+            })
+            .map(|(_, file)| file.clone())
+            .collect()
+    }
+
     pub(crate) fn new(table_id: i64, index_id: i64, col_id: i64) -> VectorIndex {
         VectorIndex {
             table_id,
@@ -273,19 +342,51 @@ impl VectorIndex {
         is_common_handle: bool,
         enable_distance_proj: bool,
     ) -> Result<Vec<VectorItem>> {
+        if self.files.is_empty() {
+            return Ok(vec![]);
+        }
+        let searches = if self.files.len() == 1 {
+            let file = &self.files[0];
+            file.load_data().await?;
+            vec![file.search_loaded(target, count, start_ts, enable_distance_proj, &[])?]
+        } else {
+            // Load all files before searching so older files can inspect newer
+            // files (and equal-SnapVersion siblings) for MVCC visibility.
+            let files = Arc::new(self.files.clone());
+            futures::stream::iter((0..files.len()).map(|i| {
+                let file = files[i].clone();
+                async move { file.load_data().await }
+            }))
+            .buffered(SEARCH_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?;
+            let pool = SEARCH_POOL.as_ref().map_err(|e| Other(e.to_string()))?;
+            let target: Arc<[f32]> = target.into();
+            futures::stream::iter((0..files.len()).map(|i| {
+                let files = files.clone();
+                let target = target.clone();
+                let job = pool
+                    .spawn_with_handle(async move {
+                        let newer_files = Self::shadowing_files(&files, i, start_ts);
+                        files[i].search_loaded(
+                            &target,
+                            count,
+                            start_ts,
+                            enable_distance_proj,
+                            &newer_files,
+                        )
+                    })
+                    .map_err(|e| Other(e.to_string()));
+                async move { job?.await }
+            }))
+            .buffered(SEARCH_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?
+        };
         let mut results = vec![];
         let mut handles_dedup = HashSet::new();
-        let mut newer_index_files = vec![];
-        for file in &self.files {
-            let (items, deleted_handles) = file
-                .search(
-                    target,
-                    count,
-                    start_ts,
-                    enable_distance_proj,
-                    &newer_index_files,
-                )
-                .await?;
+        for result in searches {
+            let (items, deleted_handles) = result;
             // Add the deleted handles to the dedup set to avoid read the same handle in
             // next VectorIndexFile.
             handles_dedup.extend(deleted_handles);
@@ -297,7 +398,6 @@ impl VectorIndex {
                 handles_dedup.insert(item.handle.clone());
                 results.push(item);
             }
-            newer_index_files.push(file.clone());
         }
 
         // Filter the results by the start_handle and end_handle.
@@ -474,17 +574,40 @@ impl VectorIndexFile {
     }
 
     pub fn contains_handle(&self, handle: &[u8]) -> bool {
-        let len = self.get_versions().len();
+        self.latest_visible_version(handle, u64::MAX, farmhash::fingerprint64(handle))
+            .is_some()
+    }
+
+    /// Handles are ascending and versions of one handle are descending.
+    /// A filter hit is only a hint; the exact lookup must check visibility,
+    /// including tombstones, before hiding a row in an older file.
+    fn latest_visible_version(&self, handle: &[u8], start_ts: u64, hash: u64) -> Option<u64> {
+        let data = self.index_data();
+        if data.min_version > start_ts
+            || data
+                .handle_filter
+                .as_ref()
+                .is_some_and(|f| !f.contains(hash))
+        {
+            return None;
+        }
+        let versions = self.get_versions();
+        let len = versions.len();
         let idx = if self.is_common_handle {
-            search(len, |i| self.get_handle(i as u64) >= handle)
-        } else {
-            let mut handle = handle;
-            let int_handle = handle.get_i64_le();
             search(len, |i| {
-                self.get_handle(i as u64).get_i64_le() >= int_handle
+                let candidate = self.get_handle(i as u64);
+                candidate > handle || (candidate == handle && versions[i] <= start_ts)
+            })
+        } else {
+            let mut int_handle_bytes = handle;
+            let int_handle = int_handle_bytes.get_i64_le();
+            search(len, |i| {
+                let candidate = self.get_handle(i as u64).get_i64_le();
+                candidate > int_handle || (candidate == int_handle && versions[i] <= start_ts)
             })
         };
-        idx < len && self.get_handle(idx as u64) == handle
+        (idx < len && self.get_handle(idx as u64) == handle && versions[idx] <= start_ts)
+            .then(|| versions[idx])
     }
 }
 
@@ -527,18 +650,26 @@ pub struct IndexData {
     handles_end: u32,
     nulls_start: u32,
     nulls_end: u32,
+    min_version: u64,
+    max_version: u64,
+    has_multiple_versions: bool,
+    has_deletes: bool,
+    handle_filter: Option<HandleFilter>,
 }
 
 impl IndexData {
     /// Returns the size of the index data resident in memory.
     pub fn index_size(&self) -> usize {
-        match &self.file_data {
+        let file_size = match &self.file_data {
             // Memory-mapped files don't consume heap memory equal to file size.
-            // The OS pages data in/out on demand. We only count the IndexData struct overhead.
-            MmapData::Local(_) => std::mem::size_of::<IndexData>(),
+            // The OS pages data in/out on demand. Charge Rust metadata and the filter below.
+            MmapData::Local(_) => 0,
             MmapData::InMem(data) => data.len(),
             MmapData::AlignedInMem(data) => data.len(),
-        }
+        };
+        file_size
+            + std::mem::size_of::<IndexData>()
+            + self.handle_filter.as_ref().map_or(0, |f| f.heap_size())
     }
 
     pub fn is_in_mem(&self) -> bool {
@@ -694,7 +825,7 @@ impl VectorIndexFile {
             nulls_end = nulls_start + index.size();
         }
 
-        let index_data = Arc::new(IndexData {
+        let mut index_data = IndexData {
             index,
             file_data,
             versions_start: versions_start as u32,
@@ -703,9 +834,42 @@ impl VectorIndexFile {
             handles_end: handles_end as u32,
             nulls_start: nulls_start as u32,
             nulls_end: nulls_end as u32,
-        });
+            min_version: u64::MAX,
+            max_version: 0,
+            has_multiple_versions: false,
+            has_deletes: false,
+            handle_filter: None,
+        };
+        let file_data = &index_data.file_data;
+        let versions: &[u64] = bytemuck::cast_slice(&file_data[versions_start..versions_end]);
+        let handles = &file_data[handles_start..handles_end];
+        let handle_at = |i: usize| -> &[u8] {
+            if self.is_common_handle {
+                let offsets: &[u32] = bytemuck::cast_slice(&file_data[versions_end..handles_start]);
+                &handles[offsets[i] as usize..offsets[i + 1] as usize]
+            } else {
+                &handles[i * 8..(i + 1) * 8]
+            }
+        };
+        let mut hashes = Vec::new();
+        for (i, &version) in versions.iter().enumerate() {
+            index_data.min_version = index_data.min_version.min(version);
+            index_data.max_version = index_data.max_version.max(version);
+            let repeated = i > 0 && handle_at(i - 1) == handle_at(i);
+            index_data.has_multiple_versions |= repeated;
+            if !repeated && versions.len() >= MIN_FILTER_HANDLES {
+                hashes.push(farmhash::fingerprint64(handle_at(i)));
+            }
+        }
+        index_data.has_deletes =
+            nulls_start != 0 && index_data.file_data[nulls_start..nulls_end].contains(&1);
+        if hashes.len() >= MIN_FILTER_HANDLES {
+            // Bloom collisions only cause extra exact lookups. Repeated handles
+            // are skipped above to keep sizing proportional to distinct handles.
+            index_data.handle_filter = HandleFilter::new(&hashes);
+        }
 
-        Ok(index_data)
+        Ok(Arc::new(index_data))
     }
 
     fn get_versions(&self) -> &[u64] {
@@ -787,9 +951,19 @@ impl VectorIndexFile {
             }
         }
         // Check if there is a newer version in newer indexes.
+        if newer_index_files.is_empty() {
+            return false;
+        }
+        let hash = farmhash::fingerprint64(handle);
+        let version = self.get_versions()[key as usize];
         newer_index_files.iter().any(|file| {
-            // Get the key of the same handle in the newer index.
-            file.contains_handle(handle)
+            file.latest_visible_version(handle, start_ts, hash)
+                .is_some_and(|other_version| {
+                    file.snap_version() > self.snap_version()
+                        || (file.snap_version() == self.snap_version()
+                            && (other_version > version
+                                || (other_version == version && file.file_id() > self.file_id())))
+                })
         })
     }
 
@@ -804,15 +978,42 @@ impl VectorIndexFile {
         if !self.is_loaded() {
             self.load_data().await?;
         }
+        for file in newer_index_files {
+            file.load_data().await?;
+        }
+        self.search_loaded(
+            target,
+            count,
+            start_ts,
+            enable_distance_proj,
+            newer_index_files,
+        )
+    }
+
+    fn can_search_unfiltered(&self, start_ts: u64, newer_index_files: &[VectorIndexFile]) -> bool {
+        let data = self.index_data();
+        !data.has_multiple_versions
+            && !data.has_deletes
+            && data.max_version <= start_ts
+            && newer_index_files.is_empty()
+    }
+
+    fn search_loaded(
+        &self,
+        target: &[f32],
+        count: usize,
+        start_ts: u64,
+        enable_distance_proj: bool,
+        newer_index_files: &[VectorIndexFile],
+    ) -> Result<(Vec<VectorItem>, Vec<Vec<u8>>)> {
         let versions = self.get_versions();
         let mut results = vec![];
-        thread_local! {
-            static DELETED_HANDLES: std::cell::RefCell<Vec<Vec<u8>>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
+        let deleted_handles = std::cell::RefCell::new(vec![]);
         let index = self.index();
-        let matches = index
-            .filtered_search(target, count, |key| {
+        let matches = if self.can_search_unfiltered(start_ts, newer_index_files) {
+            index.search(target, count)
+        } else {
+            index.filtered_search(target, count, |key| {
                 let handle = self.get_handle(key);
                 let version = versions[key as usize];
                 if version > start_ts {
@@ -825,21 +1026,20 @@ impl VectorIndexFile {
                 // This is the latest version to read, if it is mvcc deleted, skip it.
                 if self.is_null(key as usize) {
                     // Return the deleted keys for deduplication.
-                    DELETED_HANDLES.with_borrow_mut(|deleted_handles| {
-                        deleted_handles.push(handle.to_vec());
-                    });
+                    deleted_handles.borrow_mut().push(handle.to_vec());
                     return false;
                 }
                 true
             })
-            .map_err(|e| {
-                Other(format!(
-                    "vector index search error: {}, target length: {}, dimensions: {}",
-                    e,
-                    target.len(),
-                    index.dimensions()
-                ))
-            })?;
+        }
+        .map_err(|e| {
+            Other(format!(
+                "vector index search error: {}, target length: {}, dimensions: {}",
+                e,
+                target.len(),
+                index.dimensions()
+            ))
+        })?;
         if enable_distance_proj {
             // In distance proj, TableScan expects a distance column and expects no vector
             // column. Thus there is no need to read vector data.
@@ -872,9 +1072,7 @@ impl VectorIndexFile {
             }
         }
 
-        let deleted_handles =
-            DELETED_HANDLES.with_borrow_mut(|deleted_handles| std::mem::take(deleted_handles));
-        Ok((results, deleted_handles))
+        Ok((results, deleted_handles.into_inner()))
     }
 
     pub fn to_vector_index_file_pb(&self) -> kvenginepb::VectorIndexFile {
@@ -1687,74 +1885,321 @@ mod tests {
         del_end: i64,
         snap_version: SnapVersion,
     ) -> VectorIndexFile {
-        let mut builder =
-            VectorIndexBuilder::new(3, "cosine", snap_version, 1, 1, 1, common_handle).unwrap();
+        let mut rows = vec![];
+        for i in start..end {
+            if (del_start..del_end).contains(&i) {
+                rows.push((i, snap_version.into_inner() + 1, true));
+            }
+            rows.push((i, snap_version.into_inner(), false));
+        }
+        build_vector_index_rows(common_handle, &rows, snap_version)
+    }
+
+    fn build_vector_index_rows(
+        common_handle: bool,
+        rows: &[(i64, u64, bool)],
+        snap_version: SnapVersion,
+    ) -> VectorIndexFile {
+        build_vector_index_rows_with_id(common_handle, rows, snap_version, 1)
+    }
+
+    fn build_vector_index_rows_with_id(
+        common_handle: bool,
+        rows: &[(i64, u64, bool)],
+        snap_version: SnapVersion,
+        file_id: u64,
+    ) -> VectorIndexFile {
+        let mut builder = VectorIndexBuilder::new(
+            TEST_DIMENSION,
+            "cosine",
+            snap_version,
+            1,
+            1,
+            1,
+            common_handle,
+        )
+        .unwrap();
         let handle_column = if common_handle {
             new_common_handle_column_info()
         } else {
             new_int_handle_column_info()
         };
-        let version_column = new_version_column_info();
         let mut vec_col_info = ColumnInfo::new();
         vec_col_info.set_column_id(1);
         vec_col_info.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
         vec_col_info.set_flen(TEST_DIMENSION as isize);
-        let columns = vec![vec_col_info];
-        let schema_buf = SchemaBuf::new(
+        let schema = Schema::new(SchemaBuf::new(
             1,
             handle_column,
-            version_column,
-            columns,
+            new_version_column_info(),
+            vec![vec_col_info],
             vec![],
             0,
             vec![],
             vec![],
             StorageClassSpec::default(),
             None,
-        );
-        let schema = Schema::new(schema_buf);
+        ));
         let mut block = Block::new(&schema);
-        for i in start..end {
-            if i >= del_start && i < del_end {
-                if common_handle {
-                    block.handles.push_value(&i_to_common_handle(i));
-                } else {
-                    block.handles.push_value(&i.to_le_bytes());
-                }
-                block
-                    .versions
-                    .push_version(snap_version.into_inner() + 1, true);
-            }
+        for &(handle, version, deleted) in rows {
             if common_handle {
-                block.handles.push_value(&i_to_common_handle(i));
+                block.handles.push_value(&i_to_common_handle(handle));
             } else {
-                block.handles.push_value(&i.to_le_bytes());
+                block.handles.push_value(&handle.to_le_bytes());
             }
-            block
-                .versions
-                .push_version(snap_version.into_inner(), false);
-        }
-        let vec_col_buf = &mut block.columns[0];
-        for i in start..end {
-            if i >= del_start && i < del_end {
-                let vec_f32_val = vec![0f32; TEST_DIMENSION];
-                let vec_f32 = VectorFloat32::copy_from_f32(&vec_f32_val);
-                let mut buf = vec![];
-                buf.write_vector_float32(vec_f32.as_ref()).unwrap();
-                vec_col_buf.push_value(&buf);
-            }
-            let vec_f32 =
-                VectorFloat32::copy_from_f32(&[(i - 100) as f32, i as f32, (i + 100) as f32]);
+            block.versions.push_version(version, deleted);
+            let vector = if deleted {
+                vec![0f32; TEST_DIMENSION]
+            } else {
+                vec![(handle - 100) as f32, handle as f32, (handle + 100) as f32]
+            };
+            let vector = VectorFloat32::copy_from_f32(&vector);
             let mut buf = vec![];
-            buf.write_vector_float32(vec_f32.as_ref()).unwrap();
-            vec_col_buf.push_value(&buf);
+            buf.write_vector_float32(vector.as_ref()).unwrap();
+            block.columns[0].push_value(&buf);
         }
         builder.add_block(&block, 0).unwrap();
         let data = builder.build().unwrap();
         let temp_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         fs::write(&temp_path, data).unwrap();
-        let local_file = LocalFile::open(1, temp_path.to_path_buf()).unwrap();
+        let local_file = LocalFile::open(file_id, temp_path.to_path_buf()).unwrap();
         VectorIndexFile::new(Arc::new(local_file), 0, None).unwrap()
+    }
+
+    fn encode_handle(common_handle: bool, i: i64) -> Vec<u8> {
+        if common_handle {
+            i_to_common_handle(i)
+        } else {
+            i.to_le_bytes().to_vec()
+        }
+    }
+
+    #[test]
+    fn test_historical_search_across_files() {
+        for common_handle in [false, true] {
+            let mut index = VectorIndex::new(1, 1, 1);
+            index.files.push(build_vector_index_rows(
+                common_handle,
+                &[(149, 1, false), (150, 1, false), (151, 1, false)],
+                1.into(),
+            ));
+            index.files.push(build_vector_index_rows(
+                common_handle,
+                &[
+                    (150, 30, true),
+                    (150, 20, false),
+                    (150, 10, false),
+                    (151, 40, true),
+                ],
+                2.into(),
+            ));
+            index.sort();
+            let h150 = encode_handle(common_handle, 150);
+            for (ts, expected) in [
+                (0, None),
+                (1, Some(1)),
+                (9, Some(1)),
+                (10, Some(10)),
+                (20, Some(20)),
+                (30, None),
+                (u64::MAX, None),
+            ] {
+                let items = block_on(index.search(
+                    &[50., 150., 250.],
+                    10,
+                    ts,
+                    None,
+                    None,
+                    common_handle,
+                    false,
+                ))
+                .unwrap();
+                assert_eq!(
+                    items
+                        .iter()
+                        .find(|it| it.handle == h150)
+                        .map(|it| it.version),
+                    expected
+                );
+                assert_eq!(
+                    items.len(),
+                    usize::from(ts > 0)
+                        + usize::from(ts > 0 && ts < 40)
+                        + usize::from(expected.is_some())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_equal_snap_version_split_files() {
+        for common_handle in [false, true] {
+            let file = |id, rows: &[(i64, u64, bool)]| {
+                build_vector_index_rows_with_id(common_handle, rows, 100.into(), id)
+            };
+            for deleted in [false, true] {
+                for (new_id, old_id) in [(64, 128), (128, 64)] {
+                    let mut index = VectorIndex::new(1, 1, 1);
+                    index.files = vec![
+                        file(new_id, &[(150, 30, deleted)]),
+                        file(old_id, &[(150, 20, false)]),
+                    ];
+                    index.sort();
+                    for (ts, expected) in
+                        [(19, None), (20, Some(20)), (30, (!deleted).then_some(30))]
+                    {
+                        let rows = block_on(index.search(
+                            &[50., 150., 250.],
+                            5,
+                            ts,
+                            None,
+                            None,
+                            common_handle,
+                            true,
+                        ))
+                        .unwrap();
+                        assert_eq!(rows.first().map(|r| r.version), expected);
+                    }
+
+                    // Equal timestamps tie-break by greater file_id.
+                    index.files = vec![
+                        file(old_id, &[(150, 20, false)]),
+                        file(new_id, &[(150, 20, deleted)]),
+                    ];
+                    index.sort();
+                    let rows = block_on(index.search(
+                        &[50., 150., 250.],
+                        5,
+                        20,
+                        None,
+                        None,
+                        common_handle,
+                        true,
+                    ))
+                    .unwrap();
+                    assert_eq!(rows.len(), usize::from(!(deleted && new_id > old_id)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_handle_filter_and_unfiltered_fast_path() {
+        for common_handle in [false, true] {
+            let start = if common_handle { 0 } else { -10 };
+            let rows: Vec<_> = (start..start + 300)
+                .flat_map(|i| {
+                    if i % 2 == 0 {
+                        vec![(i * 2, 30, true), (i * 2, 10, false)]
+                    } else {
+                        vec![(i * 2, 20, false)]
+                    }
+                })
+                .collect();
+            let dirty = build_vector_index_rows(common_handle, &rows, 1.into());
+            block_on(dirty.load_data()).unwrap();
+            let filter = dirty.index_data().handle_filter.as_ref().unwrap();
+            assert_eq!(
+                dirty.index_data().index_size(),
+                std::mem::size_of::<super::IndexData>() + filter.heap_size()
+            );
+            assert!(!dirty.can_search_unfiltered(u64::MAX, &[]));
+            for i in (start * 2 - 2)..(start * 2 + 20) {
+                let h = encode_handle(common_handle, i);
+                let hash = farmhash::fingerprint64(&h);
+                let in_file = i >= start * 2 && i % 2 == 0;
+                let expected = |ts| {
+                    if !in_file {
+                        None
+                    } else if (i / 2) % 2 == 0 {
+                        (ts >= 30).then_some(30).or((ts >= 10).then_some(10))
+                    } else {
+                        (ts >= 20).then_some(20)
+                    }
+                };
+                for ts in [9, 10, 20, 30] {
+                    assert_eq!(dirty.latest_visible_version(&h, ts, hash), expected(ts));
+                }
+            }
+
+            let clean = build_vector_index_file(common_handle, 100, 150, 10.into());
+            block_on(clean.load_data()).unwrap();
+            assert!(clean.can_search_unfiltered(10, &[]));
+            assert!(!clean.can_search_unfiltered(9, &[]));
+            assert!(!clean.can_search_unfiltered(10, std::slice::from_ref(&clean)));
+        }
+    }
+
+    #[test]
+    fn test_parallel_search_matches_serial() {
+        for common_handle in [false, true] {
+            let mut index = VectorIndex::new(1, 1, 1);
+            for version in 1..=10 {
+                index.files.push(build_vector_index_file_with_deleted(
+                    common_handle,
+                    100 + version as i64,
+                    130 + version as i64,
+                    115,
+                    120,
+                    version.into(),
+                ));
+            }
+            index.sort();
+            let query = &[34.5, 135., 237.];
+            let (start, end) = (
+                encode_handle(common_handle, 110),
+                encode_handle(common_handle, 135),
+            );
+            for ts in [1, 5, u64::MAX] {
+                for projection in [false, true] {
+                    let mut serial = vec![];
+                    let mut seen = std::collections::HashSet::new();
+                    for (i, file) in index.files.iter().enumerate() {
+                        let (items, deleted) =
+                            block_on(file.search(query, 5, ts, projection, &index.files[..i]))
+                                .unwrap();
+                        seen.extend(deleted);
+                        serial.extend(
+                            items
+                                .into_iter()
+                                .filter(|it| seen.insert(it.handle.clone())),
+                        );
+                    }
+                    serial.retain(|it| {
+                        if common_handle {
+                            it.handle >= start && it.handle < end
+                        } else {
+                            (110..135).contains(&it.get_int_handle())
+                        }
+                    });
+                    serial.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+                    serial.truncate(5);
+                    if common_handle {
+                        serial.sort_by(|a, b| a.handle.cmp(&b.handle));
+                    } else {
+                        serial.sort_by_key(|it| it.get_int_handle());
+                    }
+
+                    let parallel = block_on(index.search(
+                        query,
+                        5,
+                        ts,
+                        Some(&start),
+                        Some(&end),
+                        common_handle,
+                        projection,
+                    ))
+                    .unwrap();
+                    let sig = |items: &[super::VectorItem]| {
+                        items
+                            .iter()
+                            .map(|it| (it.handle.clone(), it.version, it.distance.to_bits()))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(sig(&parallel), sig(&serial));
+                }
+            }
+        }
     }
 
     #[test]
