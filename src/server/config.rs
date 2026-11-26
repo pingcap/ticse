@@ -325,14 +325,8 @@ impl RpcWorkerRuntimeConfig {
     #[inline]
     pub fn should_offload_codec(&self, size: usize) -> bool {
         size > 0
-            && self.heavy_codec_enabled()
+            && self.tasks().contains(RpcWorkerTasks::HEAVY_CODEC)
             && size as u64 >= self.heavy_codec_threshold.load(Ordering::Relaxed)
-    }
-
-    /// Returns whether heavy-codec dispatch is enabled.
-    #[inline]
-    pub fn heavy_codec_enabled(&self) -> bool {
-        self.tasks().contains(RpcWorkerTasks::HEAVY_CODEC)
     }
 
     #[inline]

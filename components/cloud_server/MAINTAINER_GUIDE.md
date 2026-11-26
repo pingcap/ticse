@@ -1060,6 +1060,9 @@ decode runs under the tag of the request's read-pool task, so TopSQL and
 load-based split still charge its CPU to the request. The worker also adds the
 decode's CPU time to that task's poll CPU recorder before returning the result,
 so resource control counts it once with the request, as for an inline decode.
+A body waits for codec capacity only while it is charged to the coprocessor
+memory quota (`server.end-point-memory-quota`), so queued bodies stay within
+that quota; a body the quota cannot cover is decoded inline.
 
 TiKV builds the request body on the request's read-pool task and reuses it
 across HTTP retries.

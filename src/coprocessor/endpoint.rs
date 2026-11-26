@@ -851,14 +851,15 @@ impl<E: Engine> Endpoint<E> {
     }
 
     /// Shares the server's RPC codec dispatcher with the configured remote
-    /// coprocessor endpoint.
+    /// coprocessor endpoint. Response bodies that wait for the dispatcher are
+    /// charged to this endpoint's memory quota.
     pub fn set_remote_coprocessor_codec(
         &mut self,
         handle: CodecHandle,
         config: RpcWorkerRuntimeConfig,
     ) {
         if let Some(remote_ctx) = &mut self.remote_ctx {
-            remote_ctx.set_rpc_codec(handle, config);
+            remote_ctx.set_rpc_codec(handle, config, Arc::clone(&self.memory_quota));
         }
     }
 
