@@ -875,9 +875,10 @@ impl S3Fifo {
 /// Returns the next capacity of each keyspace queue in `current`.
 ///
 /// A queue above its target (0 without one) shrinks by at most `shrink_step`.
-/// A queue below its target grows only into the room left under
-/// `max(sum of targets, current total)`, in proportion to its shortfall, so
-/// the node total never rises above the target total or its current value.
+/// A queue below its target grows by shortfall into the room left under
+/// `max(sum of targets, current total)`. So when the node is over its target,
+/// growing queues take what shrinking queues free, and the total only drops
+/// after they are full.
 fn next_keyspace_caps(
     current: &HashMap<u32, i64>,
     targets: &HashMap<u32, i64>,
