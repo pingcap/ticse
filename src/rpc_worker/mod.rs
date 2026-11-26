@@ -39,6 +39,4 @@ mod codec;
 mod pool;
 
 pub use codec::{CodecHandle, CodecMethod, CodecTaskMetering};
-pub use pool::{
-    KeyspaceCpuPublisher, RpcTaskType, RpcWorkerError, RpcWorkerPool, RpcWorkerPoolHandle,
-};
+pub use pool::{RpcTaskType, RpcWorkerError, RpcWorkerPool, RpcWorkerPoolHandle};

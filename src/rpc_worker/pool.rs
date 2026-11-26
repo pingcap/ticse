@@ -17,14 +17,10 @@
 use std::{
     future::Future,
     sync::{Arc, atomic::AtomicBool},
-    time::Duration,
 };
 
 use kvproto::kvrpcpb::CommandPri;
 use rand::prelude::*;
-use resource_control::{
-    CpuType, Metric, Resource, ResourceEvent, ResourcePublisher, Scope, Severity,
-};
 use thiserror::Error;
 use tikv_util::yatp_pool::{
     KeyspaceMetrics, KeyspaceMetricsKeyResolver, RpcTaskMetricType, WeakKeyspaceMetricsHandle,
@@ -85,31 +81,16 @@ impl RpcTaskType {
     }
 }
 
-/// Publishes read-pool CPU usage to the keyspace that owns the RPC work.
-#[derive(Clone)]
-pub struct KeyspaceCpuPublisher {
-    /// The originating request's keyspace.
-    pub keyspace_id: u32,
-    /// The Resource Control publisher used by the originating request.
-    pub publisher: Arc<dyn ResourcePublisher>,
-}
-
-/// Attributes worker poll CPU to RPC metrics and, when enabled, Resource
-/// Control.
+/// Attributes each worker poll's CPU time to its RPC task class and keyspace.
 struct RpcWorkerPollCpuObserver {
     metrics: Option<WeakKeyspaceMetricsHandle>,
     task_type: RpcTaskMetricType,
-    cpu_publisher: Option<KeyspaceCpuPublisher>,
-    cpu_time: Duration,
 }
 
 impl YatpPollEventTracker for RpcWorkerPollCpuObserver {
     fn on_poll_start(&mut self, _profile: &TaskDispatchProfile) {}
 
     fn on_poll_end(&mut self, _task_finished: bool, profile: &TaskPollProfile) {
-        if self.cpu_publisher.is_some() {
-            self.cpu_time += profile.cpu_time;
-        }
         let Some(metrics) = self.metrics.as_mut() else {
             return;
         };
@@ -119,29 +100,6 @@ impl YatpPollEventTracker for RpcWorkerPollCpuObserver {
         metrics
             .get()
             .observe_rpc_worker_poll_cpu_duration(self.task_type, profile.cpu_time);
-    }
-}
-
-impl Drop for RpcWorkerPollCpuObserver {
-    fn drop(&mut self) {
-        if self.cpu_time.is_zero() {
-            return;
-        }
-        // The caller can finish before the worker, for example on timeout.
-        if let Some(cpu_publisher) = &self.cpu_publisher {
-            cpu_publisher
-                .publisher
-                .publish(ResourceEvent::CollectMetric(Metric {
-                    resource: Resource::Cpu {
-                        cpu_type: CpuType::UnifiedReadPool,
-                        cpu_time: self.cpu_time.as_secs_f64(),
-                    },
-                    scope: Scope::Keyspace {
-                        keyspace_id: cpu_publisher.keyspace_id,
-                    },
-                    severity: Severity::Normal,
-                }));
-        }
     }
 }
 
@@ -185,7 +143,7 @@ impl<P: RpcWorkerPool> RpcWorkerPoolHandle<P> {
         F: Future<Output = ()> + Send + 'static,
     {
         self.0
-            .spawn(keyspace_id, task_type, priority, task_id, None, future)
+            .spawn(keyspace_id, task_type, priority, task_id, future)
     }
 
     /// Creates weak dispatch access while sharing admission and metric state.
@@ -207,15 +165,13 @@ impl<P: RpcWorkerPool> RpcWorkerPoolHandle<P> {
 /// The dispatcher uses static dispatch to avoid boxing each submitted future.
 pub trait RpcWorkerPool: Send + Sync + 'static {
     /// Submits a task, choosing backend-specific scheduling and tracking
-    /// options and resolving a missing task ID internally. The optional CPU
-    /// publisher reports CPU measured on this worker to Resource Control.
+    /// options and resolving a missing task ID internally.
     fn spawn<F>(
         &self,
         keyspace_id: u32,
         task_type: RpcTaskType,
         priority: CommandPri,
         task_id: Option<u64>,
-        cpu_publisher: Option<KeyspaceCpuPublisher>,
         future: F,
     ) -> Result<(), RpcWorkerError>
     where
@@ -236,15 +192,14 @@ impl RpcWorkerPool for ReadPoolHandle {
         task_type: RpcTaskType,
         priority: CommandPri,
         task_id: Option<u64>,
-        cpu_publisher: Option<KeyspaceCpuPublisher>,
         future: F,
     ) -> Result<(), RpcWorkerError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
         let task_id = task_id.unwrap_or_else(|| thread_rng().next_u64());
-        // Record RPC metrics by task class and keyspace without inheriting a
-        // request tracker. A remote codec can also report its own CPU usage.
+        // Transport and codec tasks can cover multiple requests. Attribute poll
+        // CPU by task class and keyspace without selecting one request tracker.
         let observer = RpcWorkerPollCpuObserver {
             metrics: get_keyspace_metrics(
                 keyspace_id,
@@ -252,8 +207,6 @@ impl RpcWorkerPool for ReadPoolHandle {
                 self.get_metrics_key_resolver(),
             ),
             task_type: task_type.metric_type(),
-            cpu_publisher,
-            cpu_time: Duration::ZERO,
         };
         let options = ReadPoolTaskOptions::default()
             .with_fair_cpu_admission(task_type.fair_cpu_task_type(), None)
@@ -300,20 +253,13 @@ impl<P: RpcWorkerPool> RpcWorkerPoolInner<P> {
         task_type: RpcTaskType,
         priority: CommandPri,
         task_id: Option<u64>,
-        cpu_publisher: Option<KeyspaceCpuPublisher>,
         future: F,
     ) -> Result<(), RpcWorkerError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.read_pool.spawn(
-            keyspace_id,
-            task_type,
-            priority,
-            task_id,
-            cpu_publisher,
-            future,
-        )
+        self.read_pool
+            .spawn(keyspace_id, task_type, priority, task_id, future)
     }
 }
 
@@ -462,7 +408,7 @@ mod tests {
             (RpcTaskType::ServerEncode, CommandPri::High, None),
         ] {
             let (tx, rx) = mpsc::channel();
-            RpcWorkerPool::spawn(&backend, 42, kind, priority, id, None, async move {
+            RpcWorkerPool::spawn(&backend, 42, kind, priority, id, async move {
                 tx.send((
                     std::thread::current().id(),
                     tikv_util::task_reschedule::is_reschedule_context_active(),

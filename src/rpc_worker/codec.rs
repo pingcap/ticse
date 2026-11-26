@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cpu_time::ThreadTime;
 use futures::{
     channel::oneshot,
     future,
@@ -42,8 +43,7 @@ use tikv_util::{
 use tokio::sync::{Semaphore, mpsc};
 
 use super::pool::{
-    KeyspaceCpuPublisher, RpcTaskType, RpcWorkerError, RpcWorkerPool, RpcWorkerPoolInner,
-    get_keyspace_metrics,
+    RpcTaskType, RpcWorkerError, RpcWorkerPool, RpcWorkerPoolInner, get_keyspace_metrics,
 };
 use crate::{
     read_pool::ReadPoolHandle,
@@ -60,8 +60,8 @@ const CODEC_CHECKPOINT_BYTES: usize = 256 * 1024;
 pub struct CodecTaskMetering {
     /// The originating request's resource metering tag.
     pub resource_tag: ResourceMeteringTag,
-    /// Resource Control reporting when the request records read-pool CPU.
-    pub cpu_publisher: Option<KeyspaceCpuPublisher>,
+    /// Reports codec CPU independently of the originating task's lifetime.
+    pub report_cpu_time: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
 }
 
 /// A shared semaphore that applies online limit changes during acquisition.
@@ -673,7 +673,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
     /// workers waiting for execution capacity can cancel before running.
     ///
     /// A worker attaches the metering tag while it runs the codec and reports
-    /// its poll CPU to Resource Control if a publisher is provided. Inline and
+    /// its codec CPU to Resource Control if a callback is provided. Inline and
     /// fallback execution use the caller's own accounting.
     pub fn dispatch_codec<C, I, O>(
         &self,
@@ -809,18 +809,30 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
                 ctx.heavy_codec_backlog_limiter.acquire().await
             };
             let permit = (ctx, permit);
-            // Only a worker passes the tag. Fallback runs on the caller under
-            // the caller's own tag, if any, and tags cannot nest.
+            // Only the worker receives metering. Fallback uses the caller's
+            // own tag and CPU accounting.
             let run_codec =
-                move |guard: CodecGuard<I, O>, resource_tag: Option<ResourceMeteringTag>| async move {
+                move |guard: CodecGuard<I, O>, metering: Option<CodecTaskMetering>| async move {
                     guard
                         .codec(waited_permit_duration, move |input| {
                             // Shared execution capacity has been acquired. Release the
                             // keyspace backlog permit and context before running the codec.
                             drop(permit);
-                            // Detach before the result is delivered to the caller.
-                            let _tag_guard = resource_tag.as_ref().map(ResourceMeteringTag::attach);
-                            C::codec(input)
+                            let tag_guard = metering
+                                .as_ref()
+                                .map(|metering| metering.resource_tag.attach());
+                            let report_cpu_time = metering
+                                .as_ref()
+                                .and_then(|metering| metering.report_cpu_time.as_deref());
+                            let Some(report_cpu_time) = report_cpu_time else {
+                                return C::codec(input);
+                            };
+                            let timer = ThreadTime::now();
+                            let result = C::codec(input);
+                            let cpu_time = timer.elapsed();
+                            drop(tag_guard);
+                            report_cpu_time(cpu_time);
+                            result
                         })
                         .await
                 };
@@ -841,10 +853,6 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             let codec_type = guard.codec_type;
             let sync_result = (!guard.has_collector()).then(|| guard.attach_oneshot_collector());
 
-            let (resource_tag, cpu_publisher) = match metering {
-                Some(metering) => (Some(metering.resource_tag), metering.cpu_publisher),
-                None => (None, None),
-            };
             let (fut_tx, fut_rx) = oneshot::channel();
             // Transfer the codec future only after the pool accepts the task.
             let submitted = pool.spawn(
@@ -852,7 +860,6 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
                 codec_type,
                 CommandPri::Low,
                 task_id,
-                cpu_publisher,
                 async move {
                     if let Ok(f) = fut_rx.await {
                         let _ = f.await;
@@ -874,7 +881,7 @@ impl<P: RpcWorkerPool> CodecHandle<P> {
             }
             // If an accepted worker was already dropped, send returns the
             // future. Dropping it releases the guard and reports cancellation.
-            let _ = fut_tx.send(run_codec(guard, resource_tag));
+            let _ = fut_tx.send(run_codec(guard, metering));
             match sync_result {
                 Some(rx) => rx
                     .await
@@ -1619,7 +1626,6 @@ mod tests {
             kind: RpcTaskType,
             priority: CommandPri,
             task_id: Option<u64>,
-            _cpu_publisher: Option<KeyspaceCpuPublisher>,
             future: F,
         ) -> Result<(), RpcWorkerError>
         where
@@ -2056,7 +2062,7 @@ mod tests {
         let handle = rpc.codec_handle();
         let metering = CodecTaskMetering {
             resource_tag: new_tag(b"request"),
-            cpu_publisher: None,
+            report_cpu_time: None,
         };
         // A worker runs the codec under the request's tag.
         let offloaded = handle.dispatch_codec(

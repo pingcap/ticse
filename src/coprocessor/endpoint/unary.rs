@@ -15,7 +15,7 @@
 use resource_metering::ResourceMeteringTag;
 
 use super::*;
-use crate::rpc_worker::{CodecTaskMetering, KeyspaceCpuPublisher};
+use crate::rpc_worker::CodecTaskMetering;
 
 impl<E: Engine> Endpoint<E> {
     /// Handles a unary request on the read pool and materializes its response.
@@ -139,14 +139,20 @@ impl<E: Engine> Endpoint<E> {
             is_remote = tracker.req_info.is_remote;
         });
         if is_remote {
+            let report_cpu_time = poll_cpu_recorder.as_ref().map(|recorder| {
+                let keyspace_id = recorder.keyspace_id;
+                let publisher = recorder.resource_publisher.clone();
+                Arc::new(move |cpu_time: Duration| {
+                    publish_read_pool_cpu_usage(
+                        publisher.as_ref(),
+                        keyspace_id,
+                        cpu_time.as_secs_f64(),
+                    );
+                }) as Arc<dyn Fn(Duration) + Send + Sync>
+            });
             handler.set_codec_metering(CodecTaskMetering {
                 resource_tag,
-                cpu_publisher: poll_cpu_recorder
-                    .as_ref()
-                    .map(|recorder| KeyspaceCpuPublisher {
-                        keyspace_id: recorder.keyspace_id,
-                        publisher: recorder.resource_publisher.clone(),
-                    }),
+                report_cpu_time,
             });
             if let Some(recorder) = &poll_cpu_recorder {
                 let recorder = recorder.clone();

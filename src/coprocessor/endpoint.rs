@@ -488,18 +488,23 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
                 "cpu_time_secs" => cpu_time_secs,
             );
         }
-        self.resource_publisher
-            .publish(ResourceEvent::CollectMetric(Metric {
-                resource: Resource::Cpu {
-                    cpu_type: resource_control::CpuType::UnifiedReadPool,
-                    cpu_time: cpu_time_secs,
-                },
-                scope: Scope::Keyspace {
-                    keyspace_id: self.keyspace_id,
-                },
-                severity: Severity::Normal,
-            }));
+        publish_read_pool_cpu_usage(
+            self.resource_publisher.as_ref(),
+            self.keyspace_id,
+            cpu_time_secs,
+        );
     }
+}
+
+fn publish_read_pool_cpu_usage(publisher: &dyn ResourcePublisher, keyspace_id: u32, cpu_time: f64) {
+    publisher.publish(ResourceEvent::CollectMetric(Metric {
+        resource: Resource::Cpu {
+            cpu_type: resource_control::CpuType::UnifiedReadPool,
+            cpu_time,
+        },
+        scope: Scope::Keyspace { keyspace_id },
+        severity: Severity::Normal,
+    }));
 }
 
 /// Serial mode polls one future to completion before polling the next;
