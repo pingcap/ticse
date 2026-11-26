@@ -2091,7 +2091,6 @@ impl Engine {
     }
 
     async fn destroy_range(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
-        let mut direct_destroy_stats = CompactionFileStats::default();
         let del_prefixes = shard.get_del_prefixes();
         if del_prefixes.is_empty() {
             info!(
@@ -2101,6 +2100,7 @@ impl Engine {
             return Ok(None);
         }
         let data = shard.get_data();
+        let mut direct_destroy_stats = CompactionFileStats::default();
         // Tables that full covered by delete-prefixes.
         let mut deletes = vec![];
         // Tables that partially covered by delete-prefixes.
@@ -2238,6 +2238,8 @@ impl Engine {
         cs.set_shard_ver(shard.ver);
         cs.set_property_key(DEL_PREFIXES_KEY.to_string());
         cs.set_property_value(del_prefixes.marshal());
+        cs.mut_destroy_range()
+            .set_clear_keyspace(del_prefixes.covers_keyspace_shard(&shard.range));
         Ok(Some(cs))
     }
 
@@ -9899,6 +9901,53 @@ mod tests {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
         index_def.mut_index_fields().push(field);
+    }
+
+    #[test]
+    fn test_destroy_range_cleanup_uses_recorded_prefixes() {
+        let (engine, _) = crate::test_engine::new_test_engine_api_v2();
+        engine.set_shard_active(1, false);
+        let shard = engine.get_shard(1).unwrap();
+        let prefix = shard.outer_start.to_vec();
+        let partial_prefix = [prefix.as_slice(), b"t"].concat();
+        // Only property handling is under test; there are no encrypted files.
+        shard.set_property(ENCRYPTION_KEY, b"old-key");
+        for cleanup_keyspace in [false, true] {
+            let recorded = if cleanup_keyspace {
+                &prefix
+            } else {
+                &partial_prefix
+            };
+            shard.set_property(
+                DEL_PREFIXES_KEY,
+                &DeletePrefixes::new_with_keyspace_id(shard.keyspace_id)
+                    .merge_prefix(recorded)
+                    .marshal(),
+            );
+            let mut cs = futures::executor::block_on(engine.destroy_range(&shard))
+                .unwrap()
+                .unwrap();
+            assert_eq!(cs.get_destroy_range().clear_keyspace, cleanup_keyspace);
+            cs.set_sequence(shard.get_meta_sequence() + 1);
+            let pending = if cleanup_keyspace {
+                &partial_prefix
+            } else {
+                &prefix
+            };
+            shard.set_property(
+                DEL_PREFIXES_KEY,
+                &DeletePrefixes::new_with_keyspace_id(shard.keyspace_id)
+                    .merge_prefix(pending)
+                    .marshal(),
+            );
+            engine
+                .apply_change_set(&crate::apply::ChangeSet::new(cs))
+                .unwrap();
+            assert_eq!(
+                shard.get_property(ENCRYPTION_KEY).is_none(),
+                cleanup_keyspace
+            );
+        }
     }
 
     #[test]

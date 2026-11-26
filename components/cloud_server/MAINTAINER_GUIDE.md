@@ -922,6 +922,14 @@ Thread load tracking.
 - KvService receives a ThreadLoadPool used to record gRPC thread load.
 - The load signal is used to report system pressure and guide batching.
 
+`UnsafeDestroyRange` for an exact transaction-keyspace prefix requires permanent
+retirement by the caller. It sends DeletePrefix even to empty shards so retries
+can clean residual encryption and storage-class state. Pause these calls and
+drain asynchronous deletions before rolling upgrades or downgrades, then resume
+after all servers and replay readers have the same cleanup semantics. RPC
+completion confirms logical deletion; physical cleanup still runs asynchronously
+through DestroyRange.
+
 ### Streaming request pattern
 Coprocessor requests use unary responses. BatchCommands and Raft use streams.
 They use async tasks and channels to decouple request handling.

@@ -49,6 +49,18 @@ groups:
       value: '{{ $value }}'
       summary: TiKV channel full
 
+  - alert: TiKV_tenant_store_keyspace_capacity_rejections
+    expr: increase(tikv_tenant_store_limiter_events_total{event="metadata_capacity_rejected"}[2m]) > 0
+    for: 5m
+    labels:
+      env: ENV_LABELS_ENV
+      level: warning
+      expr: increase(tikv_tenant_store_limiter_events_total{event="metadata_capacity_rejected"}[2m]) > 0
+    annotations:
+      description: 'Store {{ $labels.instance }} has sustained write rejections because its tenant admission keyspace table is full. See Store Admission Keyspace Capacity and the TiKV warning log for an affected keyspace.'
+      value: '{{ $value }}'
+      summary: TiKV Store rejects writes at the tenant keyspace limit
+
   - alert: TiKV_write_stall
     expr: delta( tikv_engine_write_stall[10m])  > 0
     for: 1m

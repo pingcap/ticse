@@ -20,7 +20,7 @@ use crate::table::BIT_HAS_OLD_VERSION;
 #[test]
 fn test_block_v1_body_matches_historical_bytes() {
     let first = Value::encode_buf(0, b"m", 9, b"v1");
-    let mut builder = BlockBuilder::default();
+    let mut builder = BlockWriter::<BlockV1Builder>::default();
     // Reuse the writer to verify that finishing resets all per-block state.
     for _ in 0..2 {
         let block_start = builder.get_buf().len();
@@ -69,7 +69,7 @@ fn test_block_v1_soft_rotation_waits_for_next_distinct_key() {
     let latest = Value::new_with_version(b"value", 3);
     let first_old = Value::new_with_version(b"value", 2);
     let second_old = Value::new_with_version(b"value", 1);
-    let mut builder = Builder::new(123, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32c, None);
+    let mut builder = Builder::new(123, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32c, None).0;
 
     builder.add(first_key, &latest, None).unwrap();
     builder.block_size = builder.block_builder.block_size();

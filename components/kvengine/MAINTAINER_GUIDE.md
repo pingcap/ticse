@@ -352,6 +352,22 @@ Why:
   forces a memtable switch to isolate old data.
 - Destroy range compaction consumes delete prefixes and materializes deletions
   by removing/compacting affected files.
+- For permanently retired keyspaces, compaction marks DestroyRange when its
+  recorded `DEL_PREFIXES_KEY` prefixes fully cover the shard. Preprocessing
+  and apply require both the marker and full coverage to drop remaining file
+  references, encryption state and storage class. Unmarked entries keep their
+  original range-compaction semantics.
+  Retirement assumes no pending transaction-file references in metadata-only
+  memtables. rfstore checkpoints the empty state at the cleanup index and term,
+  replacing the metadata base and diffs together. Normal DeletePrefix memtable
+  switching and live memtable flush versions are preserved.
+  Cleanup runs during preprocessing and is persisted only as a full checkpoint;
+  replaying historical metadata diffs retains their original deletion semantics.
+  Callers must permanently retire the keyspace, with no later writes or restore
+  use. Whole-keyspace `UnsafeDestroyRange` calls must be paused and existing
+  asynchronous deletions drained before rolling upgrades or downgrades; resume
+  only after all replicas and metadata replay readers use the same semantics.
+  Retry historical whole-keyspace deletions to clear residual metadata.
 
 Why:
 
@@ -597,7 +613,10 @@ Why:
 
 ### 9.1 Iterator Hierarchy
 
-- TableIterator scans one SSTable (or L0 sub-table).
+- [TableIterator](src/table/sstable/table_iterator.rs) owns SST/L0 block
+  switching, indexes and MVCC state. Its
+  [BlockIterator](src/table/sstable/block_iterator.rs) owns the loaded body,
+  parsing and cursor; table navigation uses block operations, not byte offsets.
 - ConcatIterator stitches files in a level that are already non-overlapping.
 - MergeIterator merges multiple sorted iterators into one stream.
 
@@ -605,6 +624,7 @@ Why:
 
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key.
+- Exhausting old versions retains the last value on that key until navigation.
 - Read path uses `seek_to_version` to find the visible version.
 - Filtering, navigation, and logical-byte accounting use `version`, `meta`, and
   `value_len`; forwarding iterators must delegate all three to their child.
@@ -684,9 +704,10 @@ Each SSTable contains:
 - Index blocks for data and old data.
 - BinaryFuse8 filter for key existence checks.
 - Properties and footer with offsets and magic number.
-- [BlockV1Builder](src/table/sstable/blockv1_builder.rs) owns entry buffering
-  and body encoding; the enclosing `BlockBuilder` owns compression, checksums
-  and indexes. Both retain buffers across blocks.
+- [BlockV1Builder](src/table/sstable/blockv1_builder.rs) implements the internal
+  block-encoding contract. `BlockWriter<B>` owns compression, checksums and
+  indexes; `BuilderImpl<B>` assembles the SST's current/old sections and metadata.
+  The public `Builder` selects BlockV1. Dispatch is static and buffers are reused.
 - BlockV1 rotates before the next distinct key only when its accumulated entry
   estimate exceeds the target. Late old-version links affect encoded offsets but
   not this estimate. Versions of one key stay together; the separate uncompressed
@@ -1940,6 +1961,14 @@ Why:
 - Submitted memtable size and estimated live memory usage are separate stats;
   store/region memory limiters and the memtable-memory gauge use live usage.
 - Throttling uses soft and hard limits with a dynamic speed limit.
+- Foreground tenant-aware control consumes `StoreLimiter::pressure_snapshot`,
+  which pairs one memory observation with the existing rate curve and process
+  pressure. Sampling starts before the memory scan; older samples are rejected,
+  and snapshot/rate publication is serialized. Reads never renew freshness.
+  Refresh memory through
+  `Engine::refresh_store_memtable_pressure`, independently of slow disk/file
+  statistics; this is live usage, not per-tenant allocation/reclamation or an
+  estimate of unapplied writes. Disabled enforcement stays unlimited.
 
 Why:
 

@@ -13,38 +13,43 @@ import argparse
 import json
 from dataclasses import dataclass
 
-from common import (
-    Layout,
-)
-from common import heatmap_panel as common_heatmap_panel
+from common import Layout
+from common import graph_panel as common_graph_panel
 from common import stat_panel as common_stat_panel
 from common import target as common_target
-from common import (
-    timeseries_panel,
-    yaxis,
-)
+from common import timeseries_panel
 from grafanalib._gen import DashboardEncoder
-from grafanalib.core import GridPos, Panel, Target
+from grafanalib.core import GridPos, Legend, Panel, Target, Tooltip, YAxes, YAxis
 
 DS = "${DS_TEST-CLUSTER}"
 DATASOURCE = DS
 RATE = "$__rate_interval"
-TIKV = (
-    'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster",instance=~"$tikv_instance"'
-)
+POOL = 'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster"'
+TIKV = POOL + ',instance=~"$tikv_instance"'
 LOGICAL = 'sharedpool_id="$tidb_cluster",tidb_cluster_id=~"$cluster_id"'
 TIDB_PROCESS = 'sharedpool_id="$tidb_cluster",component=~"worker-tidb|tidb",tidb_cluster_id=~"$cluster_id"'
 PD = 'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster",keyspace_name=~"$cluster_id"'
-FAIR = TIKV + ',name=~"unified-read.*",keyspace_id=~"$keyspace_id"'
+READ_POOL = TIKV + ',name=~"unified-read.*"'
+FAIR = READ_POOL + ',keyspace_id=~"$keyspace_id"'
+TENANT_READ_POOL = (
+    READ_POOL + ',keyspace_id=~"[0-9]+",keyspace_id!~"16777214|16777215|4294967295"'
+)
+TENANT_READ_POOL_SELECTED = TENANT_READ_POOL + ',keyspace_id=~"$keyspace_id"'
+KEYSPACE_NAMES = f'group by (keyspace_id, keyspace_name) ({{{POOL},keyspace_id=~"[0-9]+",keyspace_name=~".+"}})'
+READ_CPU = "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds"
+READ_WALL = "tikv_yatp_pool_keyspace_task_wall_seconds_total"
+RPC_CPU = "tikv_rpc_worker_poll_cpu_duration_seconds"
+STREAM_TASKS = "tikv_grpc_batch_commands_stream_tasks"
+QUANTILES = ("0.5", "0.8", "0.95", "0.99", "0.999", "0.9999", "0.99999", "1")
 
 
-def dispatch_wait_rate(suffix: str) -> str:
+def dispatch_wait_buckets() -> str:
     """Prefer dispatch timing per series before aggregating mixed TiKV versions."""
     prefix = "tikv_yatp_pool_keyspace_"
     selector = "{" + FAIR + "}[" + RATE + "]"
     return (
-        f"(rate({prefix}task_dispatch_wait_duration_seconds_{suffix}{selector})"
-        f" or rate({prefix}fair_queue_task_slice_wait_duration_seconds_{suffix}{selector}))"
+        f"(rate({prefix}task_dispatch_wait_duration_seconds_bucket{selector})"
+        f" or rate({prefix}fair_queue_task_slice_wait_duration_seconds_bucket{selector}))"
     )
 
 
@@ -111,6 +116,47 @@ def panel(
     return set_layout_width(result, width)
 
 
+def graph(
+    title: str,
+    width: int,
+    targets: list[Target],
+    *,
+    unit: str = "short",
+    description: str,
+    axis_label: str | None = None,
+    right_axis: YAxis | None = None,
+    stacked: bool = False,
+    legend_values: bool = True,
+    tooltip_sort: int = 0,
+    overrides: list[dict] | None = None,
+    alias_colors: dict[str, str] | None = None,
+) -> Panel:
+    result = common_graph_panel(
+        title=title,
+        targets=targets,
+        description=description,
+        yaxes=YAxes(
+            left=YAxis(format=unit, label=axis_label, min=0),
+            right=right_axis or YAxis(format="short", show=False),
+        ),
+        legend=Legend(
+            current=legend_values,
+            max=legend_values,
+            values=legend_values,
+            alignAsTable=legend_values,
+            rightSide=True,
+        ),
+        tooltip=Tooltip(shared=True, sort=tooltip_sort, valueType="individual"),
+        fill=4 if stacked else 0,
+        stack=stacked,
+        series_overrides=overrides or [],
+        null_point_mode="null",
+        data_source=DATASOURCE,
+    )
+    result.aliasColors = alias_colors or {}
+    return set_layout_width(result, width)
+
+
 def stat(
     title: str,
     expr: str,
@@ -132,22 +178,6 @@ def stat(
 @dataclass(frozen=True)
 class Section:
     title: str
-
-
-def heatmap_panel(title: str, width: int, expr: str, description: str) -> Panel:
-    """Prometheus native-histogram bucket view used by the #5534 wait-count panel."""
-    heatmap_target = target(expr, "{{le}}")
-    heatmap_target.format = "heatmap"
-    result_panel = common_heatmap_panel(
-        title=title,
-        metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket",
-        description=description,
-        y_axis=yaxis("short", decimals=0),
-        data_source=DATASOURCE,
-        skip_default_instance=True,
-    )
-    result_panel.targets = [heatmap_target]
-    return set_layout_width(result_panel, width)
 
 
 def render_panels(items: list[Section | Panel]) -> list[dict]:
@@ -210,7 +240,471 @@ def render_panels(items: list[Section | Panel]) -> list[dict]:
     return result
 
 
+def rate(metric: str, selector: str) -> str:
+    return f"rate({metric}{{{selector}}}[{RATE}])"
+
+
+def sum_rate(metric: str, selector: str, group_by: str) -> str:
+    return f"sum by ({group_by}) ({rate(metric, selector)})"
+
+
+def quantile(buckets: str) -> str:
+    return f"histogram_quantile($optional_quantile, {buckets})"
+
+
+def tenant_rate(metric: str, matchers: str = "", dimensions: str = "") -> str:
+    """Scope TiDB samples to the pool, then apply the selected keyspace names."""
+    shared = sum_rate(metric, LOGICAL + matchers, "tidb_cluster_id" + dimensions)
+    dedicated = rate(
+        metric,
+        'sharedpool_id="",keyspace_name!="",keyspace_name!="SYSTEM",kubernetes_namespace=~".+"'
+        + matchers,
+    )
+    namespaces = (
+        "group by (k8s_cluster, kubernetes_namespace) "
+        f'(tikv_engine_size_bytes{{{POOL},kubernetes_namespace=~".+"}})'
+    )
+    rates = (
+        f'label_replace({shared}, "tenant", "$1", "tidb_cluster_id", "(.+)")'
+        f" or on() label_replace(sum by (keyspace_name{dimensions}) "
+        f"({dedicated} and on (k8s_cluster, kubernetes_namespace) {namespaces}), "
+        '"tenant", "$1", "keyspace_name", "(.+)")'
+    )
+    # Match the empty source label only when the keyspace selection includes All.
+    all_keyspaces = (
+        'label_replace(vector(1), "selected_keyspace", "yes", "__name__", "$keyspace_id")'
+        ' and on (selected_keyspace) label_replace(vector(1), "selected_keyspace", "yes", "__name__", ".*")'
+    )
+    selected_keyspaces = (
+        f"label_replace(label_replace(({KEYSPACE_NAMES}), "
+        '"selected_keyspace", "yes", "keyspace_id", "$keyspace_id")'
+        ' and on (selected_keyspace) label_replace(vector(1), "selected_keyspace", "yes", "__name__", ".*"), '
+        '"tenant", "$1", "keyspace_name", "(.+)")'
+    )
+    return (
+        f"(({rates}) and on() ({all_keyspaces}))"
+        f" or on (tenant) (({rates}) and on (tenant) {selected_keyspaces})"
+    )
+
+
+def keyspace_target(
+    expr: str, legend: str = "{{keyspace_display}}", ref_id: str = "A"
+) -> Target:
+    display = (
+        f'label_replace(label_replace({expr}, "keyspace_display", "KSID-$1", "keyspace_id", "([0-9]+)"), '
+        '"keyspace_display", "SYSTEM", "keyspace_id", "16777214")'
+    )
+    return target(display, legend, ref_id=ref_id)
+
+
+def keyspace_quantile_panel(
+    title: str,
+    metric: str,
+    description: str,
+    *,
+    unit: str = "s",
+    by_type: bool = False,
+) -> Panel:
+    dimensions = "keyspace_id, type, le" if by_type else "keyspace_id, le"
+    legend = "{{keyspace_display}} · {{type}}" if by_type else "{{keyspace_display}}"
+    return graph(
+        f"{title} ($optional_quantile)",
+        12,
+        [
+            keyspace_target(
+                quantile(sum_rate(metric + "_bucket", FAIR, dimensions)), legend
+            )
+        ],
+        unit=unit,
+        description=description,
+    )
+
+
+def tikv_cpu_breakdown() -> Panel:
+    quota = f"tikv_server_cpu_cores_quota{{{TIKV}}}"
+    cpu = {
+        "Total CPU": sum_rate("process_cpu_seconds_total", TIKV, "instance")
+        + f" and on (instance) {quota}",
+        "Read pool CPU": sum_rate(
+            "tikv_thread_cpu_seconds_total",
+            TIKV + ',name=~"unified[-_]read[-_]pool.*"',
+            "instance",
+        ),
+        "Scheduler pool CPU": sum_rate(
+            "tikv_thread_cpu_seconds_total",
+            TIKV + ',name=~"sched_tokio_pool.*|sched_yatp_pool.*|sched_background.*"',
+            "instance",
+        ),
+        "gRPC pool CPU": sum_rate(
+            "tikv_thread_cpu_seconds_total", TIKV + ',name=~"grpc.*"', "instance"
+        ),
+        "Global CPU ratio": f"avg by (instance) (tikv_cpu_usage_monitor_global_ratio{{{TIKV}}})",
+    }
+    by_instance = " or ".join(
+        f'label_replace({expr}, "metric", "{name}", "instance", ".+")'
+        for name, expr in cpu.items()
+    )
+    return graph(
+        "TiKV CPU",
+        24,
+        [
+            target(by_instance, "{{instance}} · {{metric}}"),
+            target(f"max({quota})", "max-quota", ref_id="B"),
+            target(f"min({quota})", "min-quota", ref_id="C"),
+        ],
+        unit="none",
+        axis_label="CPU (cores)",
+        right_axis=YAxis(format="percentunit", label="Global read CPU ratio", min=0),
+        alias_colors={"max-quota": "#EF843C", "min-quota": "#E24D42"},
+        description="Process, read pool, scheduler and gRPC CPU by TiKV instance, with the maximum and minimum CPU quotas. The right axis shows monitored read CPU relative to the global read CPU budget.",
+        overrides=[
+            {
+                "alias": "/ · Global CPU ratio$/",
+                "yaxis": 2,
+                "dashes": True,
+                "linewidth": 1,
+                "dashLength": 5,
+                "spaceLength": 3,
+            }
+        ],
+    )
+
+
+def read_pool_usage_panels() -> list[Panel]:
+    thread_cpu = rate(
+        "tikv_thread_cpu_seconds_total", TIKV + ',name=~"unified[-_]read[-_]pool.*"'
+    )
+    cpu = sum_rate(READ_CPU + "_sum", TENANT_READ_POOL_SELECTED, "instance")
+    rpc = sum_rate(RPC_CPU + "_sum", TENANT_READ_POOL_SELECTED, "instance")
+    off_cpu = (
+        sum_rate(READ_WALL, TENANT_READ_POOL_SELECTED, "instance, keyspace_id")
+        + " - "
+        + sum_rate(
+            READ_CPU + "_sum", TENANT_READ_POOL_SELECTED, "instance, keyspace_id"
+        )
+    )
+    all_tenant_cpu = sum_rate(READ_CPU + "_sum", TENANT_READ_POOL, "instance")
+    all_read_cpu = sum_rate(READ_CPU + "_sum", READ_POOL, "instance")
+    # Use zero for missing selected RPC series only on stores where RPC CPU is
+    # reported or the BatchCommands streams are known to run on gRPC completion queues.
+    rpc_coverage = (
+        f"(group by (instance) ({rate(RPC_CPU + '_sum', READ_POOL)}) "
+        f'or on (instance) (group by (instance) ({STREAM_TASKS}{{{TIKV},pool="grpc_cq"}}) '
+        f'unless on (instance) (max by (instance) (max_over_time({STREAM_TASKS}{{{TIKV},pool="rpc_worker"}}[{RATE}])) > 0)))'
+    )
+    rpc_by_type = sum_rate(RPC_CPU + "_sum", TENANT_READ_POOL_SELECTED, "type")
+    zero_rpc = (
+        f"(sum(0 * {cpu}) unless on() ({cpu} unless on (instance) {rpc_coverage})) "
+        '* on() group_right() (label_replace(vector(1), "type", "stream_recv", "__name__", ".*") '
+        'or label_replace(vector(1), "type", "stream_send", "__name__", ".*"))'
+    )
+    level = rate("tikv_multilevel_level_elapsed", READ_POOL + ',level="total"')
+    reference_line = {
+        "stack": False,
+        "fill": 0,
+        "linewidth": 2,
+        "zindex": 1,
+    }
+    return [
+        graph(
+            "YATP read pool time by tenant",
+            12,
+            [
+                target(
+                    sum_rate(
+                        READ_CPU + "_sum", TENANT_READ_POOL_SELECTED, "keyspace_id"
+                    ),
+                    "KSID-{{keyspace_id}} · CPU",
+                ),
+                target(
+                    f"sum by (keyspace_id) ({off_cpu})",
+                    "KSID-{{keyspace_id}} · Off-CPU",
+                    ref_id="B",
+                ),
+            ],
+            stacked=True,
+            tooltip_sort=2,
+            axis_label="Time (s/s)",
+            description="CPU and off-CPU time per second by keyspace ID. Off-CPU is poll wall time minus poll CPU time.",
+        ),
+        graph(
+            "YATP read pool time by workload",
+            12,
+            [
+                target(
+                    f"sum({cpu} - ({rpc} or on (instance) ((0 * {cpu}) and on (instance) {rpc_coverage})))",
+                    "Keyspace · Read task CPU",
+                ),
+                target(
+                    f"{rpc_by_type} or on (type) ({zero_rpc})",
+                    "Keyspace · RPC worker CPU · {{type}}",
+                    ref_id="B",
+                ),
+                target(f"sum({off_cpu})", "Keyspace · Off-CPU", ref_id="C"),
+                target(
+                    f"sum(sum by (instance) ({thread_cpu}) - ({all_tenant_cpu} or (0 * {all_read_cpu})))",
+                    "Unattributed · CPU",
+                    ref_id="D",
+                ),
+                target(f"sum({level}) / 1000000", "YATP use level · total", ref_id="E"),
+                target(f"sum({thread_cpu})", "Read pool CPU · total", ref_id="F"),
+            ],
+            stacked=True,
+            tooltip_sort=2,
+            axis_label="Time (s/s)",
+            description="Read-task CPU excludes RPC-worker CPU. Keyspace off-CPU is poll wall time minus poll CPU. Unattributed CPU and both reference lines cover the entire selected read pool.",
+            overrides=[
+                {
+                    "alias": "YATP use level · total",
+                    **reference_line,
+                    "dashes": True,
+                    "dashLength": 5,
+                    "spaceLength": 3,
+                },
+                {"alias": "Read pool CPU · total", **reference_line},
+            ],
+        ),
+    ]
+
+
+def resource_control_panels() -> list[Panel]:
+    sql_latency = "tidb_server_handle_query_duration_seconds_bucket"
+    cpu = sum_rate(READ_CPU + "_sum", FAIR, "keyspace_id")
+    wall = sum_rate(READ_WALL, FAIR, "keyspace_id")
+    polls = sum_rate(READ_CPU + "_count", FAIR, "keyspace_id")
+    # Both CPU histograms have the same bucket boundaries. Subtract RPC polls
+    # within each pool, store and keyspace before combining buckets.
+    breakdown = "instance, name, keyspace_id, le"
+    cpu_buckets = sum_rate(READ_CPU + "_bucket", FAIR, breakdown)
+    rpc_buckets = sum_rate(RPC_CPU + "_bucket", FAIR, breakdown)
+    read_buckets = (
+        f"sum by (keyspace_id, le) (clamp_min({cpu_buckets} "
+        f"- on ({breakdown}) ({rpc_buckets} or on ({breakdown}) (0 * {cpu_buckets})), 0))"
+    )
+    codec_attempts = sum_rate("tikv_rpc_worker_heavy_codec_total", FAIR, "keyspace_id")
+    codec_backlog = sum_rate(
+        "tikv_rpc_worker_heavy_codec_backlog_at_entry_total", FAIR, "keyspace_id"
+    )
+    codec_skips = sum_rate(
+        "tikv_rpc_worker_heavy_codec_offload_skipped_total",
+        TIKV + ',keyspace_id=~"$keyspace_id|^$"',
+        "keyspace_id, type, reason",
+    )
+    codec_skips = (
+        f'label_replace(label_replace({codec_skips}, "keyspace_display", "KSID-$1", "keyspace_id", "([0-9]+)"), '
+        '"keyspace_display", "Unknown keyspace", "keyspace_id", "^$")'
+    )
+    return [
+        tikv_cpu_breakdown(),
+        graph(
+            "QPS by tenant",
+            12,
+            [
+                target(
+                    tenant_rate("tidb_server_query_total", ',result="OK"'), "{{tenant}}"
+                )
+            ],
+            unit="ops",
+            tooltip_sort=2,
+            description="Successful SQL queries per second by tenant.",
+        ),
+        graph(
+            "Latency by tenant ($optional_quantile)",
+            12,
+            [
+                target(
+                    quantile(tenant_rate(sql_latency, dimensions=", le")), "{{tenant}}"
+                )
+            ],
+            unit="s",
+            tooltip_sort=2,
+            description="SQL query latency at the selected quantile by tenant.",
+        ),
+        graph(
+            "SQL Read and Write Latency by tenant ($optional_quantile)",
+            12,
+            [
+                target(
+                    quantile(tenant_rate(sql_latency, ',sql_type="Select"', ", le")),
+                    "{{tenant}} · Read",
+                ),
+                target(
+                    quantile(
+                        tenant_rate(
+                            sql_latency,
+                            ',sql_type=~"Update|Insert|Delete|Commit"',
+                            ", le",
+                        )
+                    ),
+                    "{{tenant}} · Write",
+                    ref_id="B",
+                ),
+            ],
+            unit="s",
+            tooltip_sort=2,
+            description="Read covers Select. Write combines Update, Insert, Delete and Commit samples before calculating the quantile.",
+        ),
+        graph(
+            "TiKV RPC Latency by tenant across All TiKV ($optional_quantile)",
+            12,
+            [
+                target(
+                    quantile(
+                        tenant_rate(
+                            "tidb_tikvclient_request_seconds_bucket",
+                            ',type=~"Cop|Get|BatchGet"',
+                            ", type, le",
+                        )
+                    ),
+                    "{{tenant}} · {{type}}",
+                ),
+                target(
+                    quantile(
+                        tenant_rate(
+                            "tidb_tikvclient_rpc_net_latency_seconds_bucket",
+                            ',scope="false"',
+                            ", le",
+                        )
+                    ),
+                    "{{tenant}} · Network latency",
+                    ref_id="B",
+                ),
+            ],
+            unit="s",
+            tooltip_sort=2,
+            description="Read RPC round-trip latency observed by TiDB across all stores, by tenant and request type. Network latency subtracts TiKV RPC wall time from the duration of non-internal requests that report server timing. The network metric combines RPC types and stores.",
+            overrides=[
+                {
+                    "alias": "/ · Network latency$/",
+                    "dashes": True,
+                    "linewidth": 2,
+                    "dashLength": 5,
+                    "spaceLength": 3,
+                }
+            ],
+        ),
+        *read_pool_usage_panels(),
+        keyspace_quantile_panel(
+            "YATP read pool Fair Queue Length",
+            "tikv_yatp_pool_keyspace_fair_queue_length",
+            "Queued task slices observed when a slice enters the fair queue.",
+            unit="short",
+        ),
+        keyspace_quantile_panel(
+            "YATP read pool Fair Queue Task Slice Waits",
+            "tikv_yatp_pool_keyspace_fair_queue_task_slice_waits",
+            "Number of other task slices popped while a task slice waits in the fair queue.",
+            unit="short",
+        ),
+        graph(
+            "YATP read pool Task Slice CPU Time excluding RPC Workers ($optional_quantile)",
+            12,
+            [keyspace_target(quantile(read_buckets))],
+            unit="s",
+            description="CPU time spent polling a read task. RPC worker poll samples are subtracted from the CPU histogram before calculating the quantile.",
+        ),
+        keyspace_quantile_panel(
+            "YATP read pool Task Slice Schedule Interval",
+            "tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds",
+            "Time from the later of the keyspace’s previous pop and the current enqueue to the current pop.",
+        ),
+        keyspace_quantile_panel(
+            "YATP read pool RPC Worker Slice Poll CPU Time",
+            RPC_CPU,
+            "CPU time spent in one RPC worker poll, by keyspace and task type.",
+            by_type=True,
+        ),
+        graph(
+            "YATP read pool Task Slice Dispatch Wait Time ($optional_quantile)",
+            12,
+            [
+                keyspace_target(
+                    quantile(f"sum by (keyspace_id, le) ({dispatch_wait_buckets()})")
+                )
+            ],
+            unit="s",
+            description="Enqueue-to-worker-dispatch time, including the first dispatch and excluding suspended time. For older TiKV versions, the panel uses fair-queue enqueue-to-pop timing.",
+        ),
+        graph(
+            "YATP read pool Avg Slice Poll Time",
+            12,
+            [
+                keyspace_target(f"{cpu} / ({polls} > 0)", "CPU · {{keyspace_display}}"),
+                keyspace_target(
+                    f"clamp_min({wall} - {cpu}, 0) / ({polls} > 0)",
+                    "Off-CPU · {{keyspace_display}}",
+                    ref_id="B",
+                ),
+            ],
+            unit="s",
+            description="Average CPU and off-CPU time per poll by keyspace. Off-CPU is poll wall time minus poll CPU time.",
+        ),
+        graph(
+            "YATP read pool Heavy Codec Attempt Rate",
+            12,
+            [keyspace_target(codec_attempts)],
+            unit="ops",
+            axis_label="Attempts/s",
+            description="Rate of heavy codec attempts entering offload admission, including later cancellations, submission failures, and inline fallbacks.",
+        ),
+        graph(
+            "YATP read pool Heavy Codec Average Backlog at Entry",
+            12,
+            [keyspace_target(f"{codec_backlog} / ({codec_attempts} > 0)")],
+            axis_label="Tasks",
+            description="Mean number of tasks waiting for or holding a keyspace backlog permit when an offload attempt begins, excluding the entering attempt.",
+        ),
+        keyspace_quantile_panel(
+            "YATP read pool Heavy Codec Permit Wait Time",
+            "tikv_rpc_worker_heavy_codec_permit_wait_duration_seconds",
+            "Combined wait for keyspace backlog and global execution permits, excluding immediate acquisitions and worker queueing.",
+        ),
+        keyspace_quantile_panel(
+            "YATP read pool Heavy Codec Message Size",
+            "tikv_rpc_worker_heavy_codec_bytes",
+            "Actual bytes processed by the heavy codec path, by keyspace and codec type. Decode measures request input and encode measures serialized response size.",
+            unit="bytes",
+            by_type=True,
+        ),
+        graph(
+            "YATP read pool Heavy Codec Offload Skipped Rate",
+            12,
+            [target(codec_skips, "{{keyspace_display}} · {{type}} · {{reason}}")],
+            unit="ops",
+            axis_label="Fallbacks/s",
+            description="Rate of eligible heavy codecs routed to inline execution, by codec type and reason. Unknown keyspace series remain visible for every selection.",
+        ),
+        graph(
+            "BatchCommands Active Streams by Pool and Type",
+            12,
+            [
+                target(
+                    f"sum by (instance, pool, type) ({STREAM_TASKS}{{{TIKV}}})",
+                    "{{instance}} · {{pool}} · {{type}}",
+                )
+            ],
+            axis_label="Active stream tasks",
+            description="Active BatchCommands stream tasks on selected TiKV instances. Each connection can contribute one receive task and one send task.",
+        ),
+        graph(
+            "YATP read pool Active Fair Keyspace Groups",
+            12,
+            [
+                target(
+                    f"max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{{{READ_POOL}}})",
+                    "{{instance}}",
+                )
+            ],
+            legend_values=False,
+            description="Current number of active keyspace groups in each TiKV read pool’s fair queue.",
+        ),
+    ]
+
+
 def dashboard() -> dict:
+    tidb_cluster_query = (
+        'label_values(tikv_engine_size_bytes{k8s_cluster="$k8s_cluster"}, tidb_cluster)'
+    )
     latency_thresholds = [
         {"color": "green", "value": None},
         {"color": "yellow", "value": 0.1},
@@ -618,208 +1112,8 @@ def dashboard() -> dict:
             description="Wait introduced by TiKV rate limiting, grouped by priority class. This is a shared-pool throttling signal.",
             thresholds=latency_thresholds,
         ),
-        Section("TiKV · Unified Read Pool & Fairness"),
-        stat(
-            "Read CPU cores",
-            "sum(rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
-            + FAIR
-            + "}["
-            + RATE
-            + "]))",
-            "cores",
-        ),
-        stat(
-            "Active keyspaces",
-            "count(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
-            + FAIR
-            + "}["
-            + RATE
-            + "])) > 0)",
-        ),
-        stat(
-            "Dispatch wait P99",
-            "histogram_quantile(0.99, sum by (le) ("
-            + dispatch_wait_rate("bucket")
-            + "))",
-            "s",
-        ),
-        stat(
-            "Max groups / TiKV",
-            'max(max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{job="tidb-tikv",tidb_cluster=~"[0-9]+",name=~"unified-read.*"}))',
-        ),
-        panel(
-            "Running tasks",
-            24,
-            [
-                target(
-                    'sum by (instance) (tikv_unified_read_pool_running_tasks{job="tidb-tikv",tidb_cluster=~"[0-9]+"})',
-                    "{{instance}}",
-                )
-            ],
-            unit="short",
-            description="Instantaneous tasks executing in each TiKV unified read pool. This identifies which physical store is busy; it cannot yet attribute CPU to a logical cluster or SQL pattern.",
-        ),
-        panel(
-            "Coprocessor queue P99",
-            12,
-            [
-                target(
-                    'topk(12, histogram_quantile(0.99, sum by (req, le) (rate(tikv_coprocessor_request_wait_seconds_bucket{job="tidb-tikv",tidb_cluster=~"[0-9]+"}['
-                    + RATE
-                    + "]))) )",
-                    "{{req}}",
-                )
-            ],
-            unit="s",
-            description="Request-class queueing in TiKV. This is the current best signal for anomalous internal work (for example analyse/checksum-style classes), but the req label does not establish logical-cluster ownership.",
-            thresholds=latency_thresholds,
-        ),
-        panel(
-            "Coprocessor exec P99",
-            12,
-            [
-                target(
-                    'topk(12, histogram_quantile(0.99, sum by (req, le) (rate(tikv_coprocessor_request_duration_seconds_bucket{job="tidb-tikv",tidb_cluster=~"[0-9]+"}['
-                    + RATE
-                    + "]))) )",
-                    "{{req}}",
-                )
-            ],
-            unit="s",
-            description="Execution latency by bounded TiKV request class. Pair it with the queue-wait panel to distinguish CPU/pool contention from expensive execution.",
-            thresholds=latency_thresholds,
-        ),
-        panel(
-            "CPU / wall · Top 10",
-            12,
-            [
-                target(
-                    "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "])))",
-                    "CPU · KSID-{{keyspace_id}}",
-                ),
-                target(
-                    "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "])))",
-                    "wall · KSID-{{keyspace_id}}",
-                    ref_id="B",
-                ),
-            ],
-            unit="short",
-            description="#5534 CPU and wall time rate for selected unified-read keyspaces. All-keyspace views are capped at Top 10 to control series cardinality.",
-            legend_placement="bottom",
-        ),
-        panel(
-            "Dispatch wait · P99 / avg",
-            12,
-            [
-                target(
-                    "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) ("
-                    + dispatch_wait_rate("bucket")
-                    + ")))",
-                    "P99 · KSID-{{keyspace_id}}",
-                ),
-                target(
-                    "topk(10, sum by (keyspace_id) ("
-                    + dispatch_wait_rate("sum")
-                    + ") / sum by (keyspace_id) ("
-                    + dispatch_wait_rate("count")
-                    + "))",
-                    "avg · KSID-{{keyspace_id}}",
-                    ref_id="B",
-                ),
-            ],
-            unit="s",
-            description="P99 and average enqueue-to-worker-dispatch wait, including the first dispatch and excluding suspended time. Falls back to fair-queue enqueue-to-pop timing for older TiKV versions.",
-            thresholds=latency_thresholds,
-        ),
-        panel(
-            "Queue depth · P99 / avg",
-            12,
-            [
-                target(
-                    "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_length_bucket{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "]))))",
-                    "P99 · KSID-{{keyspace_id}}",
-                ),
-                target(
-                    "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_length_sum{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_length_count{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "])))",
-                    "avg · KSID-{{keyspace_id}}",
-                    ref_id="B",
-                ),
-            ],
-            unit="short",
-            description="#5534 P99 and average queue depth observed when a task slice enters the fair queue.",
-        ),
-        heatmap_panel(
-            "Task slice waits · distribution",
-            12,
-            "sum(increase(tikv_yatp_pool_keyspace_fair_queue_task_slice_waits_bucket{"
-            + FAIR
-            + "}["
-            + RATE
-            + "])) by (le)",
-            "#5534 distribution of other successful task-slice pops seen while selected keyspace slices wait. Multiple selected keyspaces are aggregated.",
-        ),
-        panel(
-            "CPU / wall per dispatch",
-            12,
-            [
-                target(
-                    "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "])) / sum by (keyspace_id) ("
-                    + dispatch_wait_rate("count")
-                    + ")) * 1000",
-                    "CPU · KSID-{{keyspace_id}}",
-                ),
-                target(
-                    "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "])) / sum by (keyspace_id) ("
-                    + dispatch_wait_rate("count")
-                    + ")) * 1000",
-                    "wall · KSID-{{keyspace_id}}",
-                    ref_id="B",
-                ),
-            ],
-            unit="ms",
-            description="Average CPU and wall time per unified-read dispatch. Older TiKV versions use fair-queue pops as the denominator.",
-            legend_placement="bottom",
-        ),
-        panel(
-            "Active groups by TiKV",
-            12,
-            [
-                target(
-                    'max by (instance) (tikv_yatp_pool_keyspace_fair_queue_group_count{job="tidb-tikv",tidb_cluster=~"[0-9]+",name=~"unified-read.*"})',
-                    "{{instance}}",
-                )
-            ],
-            unit="short",
-            description="#5534 active keyspace groups in each TiKV unified-read fair queue. This is a scheduling-scale guardrail, not CPU usage.",
-        ),
+        Section("Resource Control & Fairness"),
+        *resource_control_panels(),
     ]
     return {
         "uid": "shared-resource-diagnosis",
@@ -828,6 +1122,7 @@ def dashboard() -> dict:
         "timezone": "browser",
         "schemaVersion": 41,
         "version": 1,
+        "graphTooltip": 1,
         "refresh": "1m",
         "time": {"from": "now-1h", "to": "now"},
         "templating": {
@@ -844,6 +1139,22 @@ def dashboard() -> dict:
                         "refId": "StandardVariableQuery",
                     },
                     "includeAll": False,
+                    "current": {"selected": True, "text": "", "value": ""},
+                    "refresh": 2,
+                },
+                {
+                    "name": "tidb_cluster",
+                    "label": "tidb_cluster",
+                    "type": "query",
+                    "hide": 2,
+                    "datasource": DATASOURCE,
+                    "definition": tidb_cluster_query,
+                    "query": {
+                        "query": tidb_cluster_query,
+                        "refId": "StandardVariableQuery",
+                    },
+                    "includeAll": False,
+                    "refresh": 2,
                 },
                 {
                     "name": "cluster_id",
@@ -891,6 +1202,20 @@ def dashboard() -> dict:
                     "multi": True,
                     "current": {"text": "All", "value": ["$__all"]},
                     "sort": 1,
+                },
+                {
+                    "name": "optional_quantile",
+                    "label": "Quantile",
+                    "type": "custom",
+                    "hide": 0,
+                    "includeAll": False,
+                    "multi": False,
+                    "query": ",".join(QUANTILES),
+                    "current": {"selected": True, "text": "0.99", "value": "0.99"},
+                    "options": [
+                        {"selected": value == "0.99", "text": value, "value": value}
+                        for value in QUANTILES
+                    ],
                 },
                 {
                     "name": "shared_resource_scope",

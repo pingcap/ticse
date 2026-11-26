@@ -501,6 +501,15 @@
 ## When enabled, it disables kvdb's write stall and raftdb's write stall(except memtable) and vice versa.
 # enable = true
 
+## CSE Store memory throttling: legacy keeps the existing shared limiter;
+## observe computes tenant selection without enforcing it; enforce limits the
+## selected high-load tenants first. This mode can be changed online. Observe
+## and enforce require flow control and a positive soft Store memory limit.
+# tenant-aware-mode = "legacy"
+
+## Online positive credit window, between 1ms and 1s. A legal request
+## larger than this window uses one full byte debt, not an extra token bucket.
+# tenant-aware-burst-window = "10ms"
 ## When the number of immutable memtables of kvdb reaches the threshold, the flow controller begins to work
 # memtables-threshold = 5
 
