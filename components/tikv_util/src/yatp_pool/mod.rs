@@ -1188,25 +1188,35 @@ impl KeyspaceMetrics {
             // Claim the last strong reference atomically. Once `try_unwrap`
             // succeeds, existing weak handles cannot recreate a strong handle
             // for the removed metrics.
-            match Arc::try_unwrap(metrics) {
+            let (removed, keyspace_name) = match Arc::try_unwrap(metrics) {
                 Ok(metrics) => {
                     // A task may have upgraded and dropped its weak handle
                     // after the candidate scan. Recheck activity before
                     // retiring the now-exclusive metrics handle.
                     if metrics.secs_since_last_active(now_secs) > inactive_secs {
-                        let maintenance_metric = metrics.metrics.last_maintain_unix.get();
-                        (self.unregister_keyspace_metrics)(
-                            &key.label(),
-                            maintenance_metric.map(|metric| metric.keyspace_name.as_str()),
-                        );
-                        removed_keyspace_count += 1;
+                        let keyspace_name = metrics
+                            .metrics
+                            .last_maintain_unix
+                            .into_inner()
+                            .map(|metric| metric.keyspace_name);
+                        (true, keyspace_name)
                     } else {
                         self.handles.write().insert(key, Arc::new(metrics));
+                        (false, None)
                     }
                 }
                 Err(metrics) => {
                     self.handles.write().insert(key, metrics);
+                    (false, None)
                 }
+            };
+
+            if removed {
+                (self.unregister_keyspace_metrics)(
+                    &key.label(),
+                    keyspace_name.as_ref().map(|name| name.as_str()),
+                );
+                removed_keyspace_count += 1;
             }
         }
         removed_keyspace_count
