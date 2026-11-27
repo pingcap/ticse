@@ -108,10 +108,11 @@ use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
         AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, ColdStoreLiveness,
-        Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, ReadDelegate, RegionIdVer,
-        RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
-        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
-        raw_start_key,
+        Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RaftCommand, ReadDelegate,
+        RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
+        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas,
+        msg::RaftCommandKind,
+        raw_end_key, raw_start_key,
         worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
@@ -1904,7 +1905,11 @@ impl PdRunner {
                         };
                         header.set_flag_data(flag_data);
                     }
-                    if !router.send_command_checked(req, TraceContext::default(), callback) {
+                    let mut cmd = RaftCommand::new(req, TraceContext::default(), callback);
+                    if is_load_split {
+                        cmd.kind = RaftCommandKind::LoadSplit;
+                    }
+                    if !router.try_send(region_id, PeerMsg::RaftCommand(cmd)) {
                         Self::record_load_split_failed(is_load_split);
                     }
                 }
@@ -4344,6 +4349,123 @@ mod tests {
         );
         assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
         assert_eq!(callback_calls.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_import_mode_rejects_load_split_after_pd_response() {
+        use futures::channel::oneshot;
+        use pd_client::PdFuture;
+        use security::GetSecurityManager;
+        use tikv_util::{
+            codec::bytes::encode_bytes,
+            thread_group::{GroupProperties, mark_shutdown, set_properties},
+            worker::dummy_scheduler,
+        };
+
+        use crate::store::{
+            PeerMsgHandler, initial_region,
+            tests::{new_test_peer_fsm, new_test_raft_ctx, test_pd_worker::with_test_pd_runner},
+        };
+
+        struct SplitPdClient {
+            started: mpsc::SyncSender<SplitReason>,
+            response: Mutex<Option<oneshot::Receiver<pdpb::AskBatchSplitResponse>>>,
+        }
+
+        impl GetSecurityManager for SplitPdClient {}
+
+        #[async_trait::async_trait]
+        impl PdClient for SplitPdClient {
+            fn ask_batch_split(
+                &self,
+                _: Region,
+                _: usize,
+                reason: SplitReason,
+            ) -> PdFuture<pdpb::AskBatchSplitResponse> {
+                let response = self.response.lock().unwrap().take().unwrap();
+                let started = self.started.clone();
+                Box::pin(async move {
+                    started.send(reason).unwrap();
+                    Ok(response.await.unwrap())
+                })
+            }
+
+            fn handle_region_heartbeat_response(
+                &self,
+                _: u64,
+                _: Box<dyn Fn(pdpb::RegionHeartbeatResponse) + Send + 'static>,
+            ) -> PdFuture<()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let timeout = Duration::from_secs(3);
+        set_properties(Some(GroupProperties::default()));
+        with_test_pd_runner(|runner, engines| {
+            let (started, started_rx) = mpsc::sync_channel(1);
+            let (reply, response) = oneshot::channel();
+            runner.pd_client = Arc::new(SplitPdClient {
+                started,
+                response: Mutex::new(Some(response)),
+            });
+            let (peer_tx, peer_rx) = crate::raft_router_peer_channel(0);
+            let (store_tx, _store_rx) = tikv_util::mpsc::unbounded();
+            runner.router = RaftRouter::new(peer_tx, store_tx);
+
+            let (scheduler, mut tasks) = dummy_scheduler();
+            let mut ctx = new_test_raft_ctx(engines.clone(), Some(scheduler));
+            let region = initial_region(1, 1, 1);
+            let mut fsm = new_test_peer_fsm(engines.clone(), &region).unwrap();
+            runner
+                .readers
+                .pin()
+                .insert(1, ReadDelegate::from_peer(&fsm.peer));
+            fsm.peer.raft_group.raft.state = StateRole::Leader;
+            let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
+            let (callback_tx, callback_rx) = mpsc::channel();
+            let request = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                region_epoch: region.get_region_epoch().clone(),
+                split_keys: vec![encode_bytes(b"k1")],
+                callback: Callback::write(Box::new(move |resp| callback_tx.send(resp).unwrap())),
+                source: SplitSource::Load { peer_id: 1 },
+            });
+
+            PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![Box::new(request)]);
+            runner.run(tasks.recv_timeout(timeout).unwrap().unwrap());
+            assert_eq!(started_rx.recv_timeout(timeout).unwrap(), SplitReason::Load);
+
+            // Switch mode while the PD future is still waiting for its reply.
+            ctx.global.importer.enter_import_mode().unwrap();
+            let mut new_ids = pdpb::SplitId::default();
+            new_ids.set_new_region_id(11);
+            new_ids.set_new_peer_ids(vec![12]);
+            let mut response = pdpb::AskBatchSplitResponse::default();
+            response.mut_ids().push(new_ids);
+            reply.send(response).unwrap();
+
+            let (region_id, command) = peer_rx.recv_timeout(timeout).unwrap();
+            assert_eq!(region_id, region.get_id());
+            let failures = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+            PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![command]);
+
+            let response = callback_rx.recv_timeout(timeout).unwrap();
+            assert!(
+                response
+                    .response
+                    .get_header()
+                    .get_error()
+                    .get_message()
+                    .contains("import mode"),
+                "{:?}",
+                response.response
+            );
+            assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), last_index);
+            assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failures + 1);
+        });
+        mark_shutdown();
     }
 
     #[test]

@@ -92,7 +92,7 @@ use crate::{
             INGEST_TRIGGER_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
             TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
         },
-        msg::Callback,
+        msg::{Callback, RaftCommandKind},
         notify_req_region_removed,
         peer::{
             ColdPeerState, Peer, ProposalSource, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX,
@@ -787,10 +787,10 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    let source = if cmd.inline_mvcc {
-                        ProposalSource::InlineMvcc
-                    } else {
-                        ProposalSource::Other
+                    let source = match cmd.kind {
+                        RaftCommandKind::Default => ProposalSource::Other,
+                        RaftCommandKind::InlineMvcc => ProposalSource::InlineMvcc,
+                        RaftCommandKind::LoadSplit => ProposalSource::LoadSplit,
                     };
                     self.propose_raft_command_impl(
                         cmd.request,
@@ -2357,6 +2357,14 @@ impl<'a> PeerMsgHandler<'a> {
         // follower later. It doesn't matter whether the peer is a leader or
         // not. If it's not a leader, the proposing command log entry can't be
         // committed.
+
+        // Import mode can change while PD allocates the split IDs.
+        if source == ProposalSource::LoadSplit
+            && self.ctx.global.importer.get_mode() == SwitchMode::Import
+        {
+            cb.invoke_with_response(message_error("skip load-based split during import mode"));
+            return;
+        }
 
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();

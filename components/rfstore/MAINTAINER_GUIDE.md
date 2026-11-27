@@ -1293,7 +1293,8 @@ Flow stats reporting.
   and forwards the sampled peer ID. Both key and CPU-range candidates retain
   that identity through the peer FSM and asynchronous SST lookup. The FSM
   checks peer identity, leadership, epoch, key range, and import mode before
-  asking PD for split IDs.
+  asking PD for split IDs, and checks import mode again before proposing the
+  split.
 - Candidate dispatch is store local. A hotspot observed only through follower
   reads is rejected by the local leadership check; forwarding such candidates
   to the Region leader is not implemented. Region refreshes are also performed
