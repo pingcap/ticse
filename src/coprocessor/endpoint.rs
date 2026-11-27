@@ -13,7 +13,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -101,7 +101,8 @@ use crate::{
         FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, ReadPoolTaskPollCpuRecorder,
         sync_read_pool_metrics_to_current_tracker,
     },
-    server::Config,
+    rpc_worker::CodecHandle,
+    server::{Config, config::RpcWorkerRuntimeConfig},
     storage::{
         self, Engine, Snapshot,
         config::{ReadRescheduleOptions, StorageRuntimeConfig},
@@ -398,7 +399,6 @@ struct CoprReadPoolPollCpuRecorder {
     resource_debug: bool,
     token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
     poll_cpu_us: AtomicU64,
-    finished: AtomicBool,
     resource_publisher: Arc<dyn ResourcePublisher>,
 }
 
@@ -425,7 +425,6 @@ impl CoprReadPoolPollCpuRecorder {
             resource_debug,
             token_handle: Mutex::new(None),
             poll_cpu_us: AtomicU64::new(0),
-            finished: AtomicBool::new(false),
             resource_publisher,
         }
     }
@@ -440,13 +439,13 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
         self.poll_cpu_us
             .fetch_add(duration_to_us(cpu_time), Ordering::AcqRel);
     }
+}
 
-    fn finish(&self) {
-        if self.finished.swap(true, Ordering::AcqRel) {
-            return;
-        }
-
-        let poll_cpu_us = self.poll_cpu_us.load(Ordering::Acquire);
+impl Drop for CoprReadPoolPollCpuRecorder {
+    fn drop(&mut self) {
+        // A synchronous decode can outlive the request deadline. Both tasks
+        // own this recorder until they have added their last CPU sample.
+        let poll_cpu_us = *self.poll_cpu_us.get_mut();
         if poll_cpu_us == 0 {
             return;
         }
@@ -456,7 +455,7 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
             .with_label_values(&[&keyspace_id])
             .observe(poll_cpu_us as f64 / 1_000_000.0);
 
-        if let Some(token_handle) = self.token_handle.lock().unwrap().clone() {
+        if let Some(token_handle) = self.token_handle.get_mut().unwrap() {
             token_handle.record_actual_usage(poll_cpu_us);
             let actual_cpu_us = token_handle.actual_used();
             if actual_cpu_us > token_handle.allocated() {
@@ -853,6 +852,19 @@ impl<E: Engine> Endpoint<E> {
             self.status_addr.clone(),
         ));
         self.remote_pool = Some(pool);
+    }
+
+    /// Shares the server's RPC codec dispatcher with the configured remote
+    /// coprocessor endpoint. Response bodies that wait for the dispatcher are
+    /// charged to this endpoint's memory quota.
+    pub fn set_remote_coprocessor_codec(
+        &mut self,
+        handle: CodecHandle,
+        config: RpcWorkerRuntimeConfig,
+    ) {
+        if let Some(remote_ctx) = &mut self.remote_ctx {
+            remote_ctx.set_rpc_codec(handle, config, Arc::clone(&self.memory_quota));
+        }
     }
 
     /// Configures the resource controller before building the remote
@@ -3056,6 +3068,7 @@ mod tests {
             None,
             copr.remote_ctx.clone(),
             tracker_token,
+            resource_metering::ResourceTagFactory::new_for_test().new_tag(&Default::default()),
             copr.resource_publisher.clone(),
             poll_cpu_recorder,
             fair_global_cpu_gate_active,
@@ -7111,6 +7124,43 @@ mod tests {
 
         let first_resp = rx.recv().unwrap().unwrap();
         assert!(first_resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_remote_decode_cpu_is_included_after_parent_finishes() {
+        struct Publisher(mpsc::Sender<ResourceEvent>);
+        impl ResourcePublisher for Publisher {
+            fn publish(&self, event: ResourceEvent) {
+                self.0.send(event).unwrap();
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let parent = Arc::new(CoprReadPoolPollCpuRecorder::new(
+            7,
+            0,
+            false,
+            Arc::new(Publisher(tx)),
+        ));
+        let worker = Arc::clone(&parent);
+        parent.observe_poll_cpu_time(Duration::from_millis(250));
+        parent.finish();
+        drop(parent);
+        assert!(rx.try_recv().is_err());
+        worker.observe_poll_cpu_time(Duration::from_millis(500));
+        drop(worker);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ResourceEvent::CollectMetric(Metric {
+                resource: Resource::Cpu {
+                    cpu_type: resource_control::CpuType::UnifiedReadPool,
+                    cpu_time: 0.75
+                },
+                scope: Scope::Keyspace { keyspace_id: 7 },
+                ..
+            }))
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

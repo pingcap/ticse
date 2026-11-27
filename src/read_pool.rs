@@ -276,7 +276,8 @@ pub enum ReadPool {
 
 /// Consumer for read-pool task poll CPU time.
 pub trait ReadPoolTaskPollCpuRecorder: fmt::Debug + Send + Sync {
-    /// Records thread CPU time consumed by one poll call.
+    /// Records thread CPU time consumed by one poll call, or by work that the
+    /// task offloaded to another task and waits for.
     fn observe_poll_cpu_time(&self, cpu_time: Duration);
 
     /// Called when read-pool task observation finishes.
