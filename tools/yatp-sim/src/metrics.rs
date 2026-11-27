@@ -179,7 +179,8 @@ impl KeyspaceMetricStore {
                     },
                 )
             },
-            |_| {},
+            |_, _| {},
+            |_| None,
         );
 
         Ok(Self {

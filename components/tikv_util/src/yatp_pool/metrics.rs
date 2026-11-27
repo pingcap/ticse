@@ -82,6 +82,13 @@ impl RpcTaskMetricType {
 }
 
 lazy_static! {
+    pub static ref YATP_POOL_KEYSPACE_LAST_MAINTAIN_UNIX: IntGaugeVec =
+        register_int_gauge_vec!(
+            "tikv_yatp_pool_keyspace_last_maintain_unix",
+            "Unix time in seconds when a named keyspace's YATP metrics were last maintained.",
+            &["name", "keyspace_id", "keyspace_name"]
+        )
+        .unwrap();
     pub static ref YATP_POOL_KEYSPACE_FAIR_QUEUE_LENGTH_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_yatp_pool_keyspace_fair_queue_length",
@@ -212,9 +219,12 @@ lazy_static! {
 }
 
 /// Creates cached Prometheus handles shared by read and write YATP pools.
-/// The caller must periodically clean inactive handles independently of queue
-/// maintenance, including when fairness is disabled.
-pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
+/// The caller must periodically maintain keyspace metrics independently of
+/// queue maintenance, including when fairness is disabled.
+pub fn create_keyspace_metrics(
+    pool_name: &str,
+    keyspace_name_resolver: impl Fn(u32) -> Option<Arc<String>> + Send + Sync + 'static,
+) -> Arc<KeyspaceMetrics> {
     let create_pool_name = pool_name.to_owned();
     let remove_pool_name = pool_name.to_owned();
     KeyspaceMetrics::new(
@@ -245,7 +255,14 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
                 },
             )
         },
-        move |keyspace_label| {
+        move |keyspace_label, keyspace_name| {
+            if let Some(name) = keyspace_name {
+                let _ = YATP_POOL_KEYSPACE_LAST_MAINTAIN_UNIX.remove_label_values(&[
+                    &remove_pool_name,
+                    keyspace_label,
+                    name,
+                ]);
+            }
             let labels = [remove_pool_name.as_str(), keyspace_label];
             let _ = YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC
                 .remove_label_values(&labels);
@@ -272,5 +289,144 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
                 }
             }
         },
+        keyspace_name_resolver,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use prometheus::core::Collector;
+
+    use super::*;
+    use crate::{
+        time::get_time,
+        yatp_pool::{KeyspaceMetricsKey, set_now_coarse_secs_for_test},
+    };
+
+    #[test]
+    fn test_maintenance_timestamp_is_refreshed_and_removed_with_keyspace_metrics() {
+        const ID: u32 = 71;
+        const NAME: &str = "maintenance-timestamp-test-keyspace";
+        const READ_POOL: &str = "maintenance-timestamp-test-read";
+        const WRITE_POOL: &str = "maintenance-timestamp-test-scheduler";
+        const INTERVAL: u64 = KeyspaceMetrics::KEYSPACE_METRICS_MAINTENANCE_INTERVAL.as_secs();
+        let id_label = ID.to_string();
+        let samples = |pool: &str, keyspace_id: &str, keyspace_name: &str| {
+            YATP_POOL_KEYSPACE_LAST_MAINTAIN_UNIX
+                .collect()
+                .iter()
+                .filter(|family| family.get_name() == "tikv_yatp_pool_keyspace_last_maintain_unix")
+                .flat_map(|family| family.get_metric())
+                .filter(|metric| {
+                    let labels = metric.get_label();
+                    labels
+                        .iter()
+                        .any(|label| label.get_name() == "name" && label.get_value() == pool)
+                        && labels.iter().any(|label| {
+                            label.get_name() == "keyspace_id" && label.get_value() == keyspace_id
+                        })
+                })
+                .map(|metric| {
+                    assert_eq!(metric.get_label().len(), 3);
+                    assert!(metric.get_label().iter().any(|label| {
+                        label.get_name() == "keyspace_name" && label.get_value() == keyspace_name
+                    }));
+                    metric.get_gauge().get_value()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let named_samples = |pool: &str| samples(pool, &id_label, NAME);
+        let tail_samples = || samples(READ_POOL, "tail", "");
+
+        set_now_coarse_secs_for_test(Some(0));
+        defer!(set_now_coarse_secs_for_test(None));
+        let read_name_available = Arc::new(AtomicBool::new(false));
+        let read = create_keyspace_metrics(READ_POOL, {
+            let available = read_name_available.clone();
+            move |id| {
+                assert_eq!(id, ID);
+                available
+                    .load(Ordering::Relaxed)
+                    .then(|| Arc::new(NAME.to_owned()))
+            }
+        });
+        let write = create_keyspace_metrics(WRITE_POOL, |id| {
+            assert_eq!(id, ID);
+            Some(Arc::new(NAME.to_owned()))
+        });
+        let key = KeyspaceMetricsKey::Keyspace(ID);
+        let tail = read.get_keyspace_metrics(KeyspaceMetricsKey::Tail);
+        let read_handle = read.get_keyspace_metrics(key);
+        set_now_coarse_secs_for_test(Some(INTERVAL));
+        let before_maintenance = get_time().sec as f64;
+        read.maintain_keyspace_metrics_if_needed();
+        assert!(named_samples(READ_POOL).is_empty());
+        let registered_tail = tail_samples();
+        assert_eq!(registered_tail.len(), 1);
+        assert!((before_maintenance..=get_time().sec as f64).contains(&registered_tail[0]));
+
+        // Each pool publishes its timestamp once the name is known.
+        let write_handle = write.get_keyspace_metrics(key);
+        assert!(named_samples(WRITE_POOL).is_empty());
+        set_now_coarse_secs_for_test(Some(2 * INTERVAL));
+        read_name_available.store(true, Ordering::Relaxed);
+        read.maintain_keyspace_metrics_if_needed();
+        assert_eq!(named_samples(READ_POOL).len(), 1);
+
+        write.maintain_keyspace_metrics_if_needed();
+        let write_samples = named_samples(WRITE_POOL);
+        assert_eq!(write_samples.len(), 1);
+        let write_last_maintain = write_samples[0];
+
+        // Task activity leaves the timestamp alone. The next maintenance
+        // pass refreshes the registered Gauge without a new name lookup.
+        read_handle
+            .metrics
+            .last_maintain_unix
+            .get()
+            .unwrap()
+            .gauge
+            .set(1);
+        tail.metrics.last_maintain_unix.get().unwrap().gauge.set(1);
+        read_handle.renew_active();
+        assert_eq!(named_samples(READ_POOL), [1.0]);
+        assert_eq!(tail_samples(), [1.0]);
+        set_now_coarse_secs_for_test(Some(3 * INTERVAL));
+        let before_maintenance = get_time().sec as f64;
+        read_name_available.store(false, Ordering::Relaxed);
+        read.maintain_keyspace_metrics_if_needed();
+        let refreshed = named_samples(READ_POOL);
+        assert_eq!(refreshed.len(), 1);
+        assert!((before_maintenance..=get_time().sec as f64).contains(&refreshed[0]));
+        assert_eq!(tail_samples(), refreshed);
+        assert_eq!(named_samples(WRITE_POOL), [write_last_maintain]);
+
+        let inactive_at = 3 * INTERVAL + KeyspaceMetrics::MAX_KEYSPACE_METRICS_INACTIVE_SECS + 1;
+        set_now_coarse_secs_for_test(Some(inactive_at));
+        drop(read_handle);
+        drop(tail);
+        read.maintain_keyspace_metrics_if_needed();
+        assert!(named_samples(READ_POOL).is_empty());
+        assert!(tail_samples().is_empty());
+        assert_eq!(named_samples(WRITE_POOL), [write_last_maintain]);
+        drop(write_handle);
+        write.maintain_keyspace_metrics_if_needed();
+        assert!(named_samples(WRITE_POOL).is_empty());
+
+        let recreated = read.get_keyspace_metrics(key);
+        assert!(named_samples(READ_POOL).is_empty());
+        set_now_coarse_secs_for_test(Some(inactive_at + INTERVAL));
+        read_name_available.store(true, Ordering::Relaxed);
+        read.maintain_keyspace_metrics_if_needed();
+        assert_eq!(named_samples(READ_POOL).len(), 1);
+        drop(recreated);
+        set_now_coarse_secs_for_test(Some(
+            inactive_at + INTERVAL + KeyspaceMetrics::MAX_KEYSPACE_METRICS_INACTIVE_SECS + 1,
+        ));
+        read.maintain_keyspace_metrics_if_needed();
+        assert!(named_samples(READ_POOL).is_empty());
+    }
 }

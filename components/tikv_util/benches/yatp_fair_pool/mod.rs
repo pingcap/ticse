@@ -645,7 +645,8 @@ impl MetricCounters {
                     },
                 )
             },
-            |_| {},
+            |_, _| {},
+            |_| None,
         )
     }
 

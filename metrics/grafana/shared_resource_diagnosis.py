@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import dataclass
+from itertools import count
 
 from common import Layout
 from common import graph_panel as common_graph_panel
@@ -19,23 +20,29 @@ from common import stat_panel as common_stat_panel
 from common import target as common_target
 from common import timeseries_panel
 from grafanalib._gen import DashboardEncoder
-from grafanalib.core import GridPos, Legend, Panel, Target, Tooltip, YAxes, YAxis
+from grafanalib.core import GridPos, Legend, Panel, Table, Target, Tooltip, YAxes, YAxis
 
 DS = "${DS_TEST-CLUSTER}"
 DATASOURCE = DS
 RATE = "$__rate_interval"
 POOL = 'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster"'
 TIKV = POOL + ',instance=~"$tikv_instance"'
+TIKV_ALL = ".*"
 LOGICAL = 'sharedpool_id="$tidb_cluster",tidb_cluster_id=~"$cluster_id"'
 TIDB_PROCESS = 'sharedpool_id="$tidb_cluster",component=~"worker-tidb|tidb",tidb_cluster_id=~"$cluster_id"'
 PD = 'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster",keyspace_name=~"$cluster_id"'
 READ_POOL = TIKV + ',name=~"unified-read.*"'
-FAIR = READ_POOL + ',keyspace_id=~"$keyspace_id"'
+FAIR = READ_POOL + ',keyspace_id=~"$keyspace_id",keyspace_id!="tail"'
 TENANT_READ_POOL = (
     READ_POOL + ',keyspace_id=~"[0-9]+",keyspace_id!~"16777214|16777215|4294967295"'
 )
 TENANT_READ_POOL_SELECTED = TENANT_READ_POOL + ',keyspace_id=~"$keyspace_id"'
-KEYSPACE_NAMES = f'group by (keyspace_id, keyspace_name) ({{{POOL},keyspace_id=~"[0-9]+",keyspace_name=~".+"}})'
+KEYSPACE_MAINTENANCE = "tikv_yatp_pool_keyspace_last_maintain_unix"
+KEYSPACE_ID_QUERY = (
+    'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|'
+    "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count|"
+    f'{KEYSPACE_MAINTENANCE}",{POOL},keyspace_id!="tail"}}, keyspace_id)'
+)
 READ_CPU = "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds"
 READ_WALL = "tikv_yatp_pool_keyspace_task_wall_seconds_total"
 RPC_CPU = "tikv_rpc_worker_poll_cpu_duration_seconds"
@@ -217,18 +224,20 @@ def render_panels(items: list[Section | Panel]) -> list[dict]:
 
     result: list[dict] = []
     next_y = 0
-    next_id = 1
+    reserved_ids = {
+        item.id for item in items if isinstance(item, Panel) and item.id is not None
+    }
+    panel_ids = (panel_id for panel_id in count(1) if panel_id not in reserved_ids)
     for layout in layouts:
         row_panel = layout.row_panel
         children = list(row_panel.panels)
         row_panel.panels = []
-        row_panel.id = next_id
-        next_id += 1
+        row_panel.id = next(panel_ids)
         row_panel.gridPos = GridPos(x=0, y=next_y, w=Layout.ROW_WIDTH, h=1)
         result.append(panel_json(row_panel))
         for child in children:
-            child.id = next_id
-            next_id += 1
+            if child.id is None:
+                child.id = next(panel_ids)
             child.gridPos = GridPos(
                 x=child.gridPos.x,
                 y=child.gridPos.y + next_y + 1,
@@ -252,49 +261,88 @@ def quantile(buckets: str) -> str:
     return f"histogram_quantile($optional_quantile, {buckets})"
 
 
-def tenant_rate(metric: str, matchers: str = "", dimensions: str = "") -> str:
-    """Scope TiDB samples to the pool, then apply the selected keyspace names."""
-    shared = sum_rate(metric, LOGICAL + matchers, "tidb_cluster_id" + dimensions)
+def keyspace_mapping() -> str:
+    """Return one selected KSID per name, with values normalized to one."""
+    scope = POOL + ',keyspace_id=~"[0-9]+",keyspace_name=~".+"'
+    labels = "keyspace_id, keyspace_name"
+    # Deduplicate pools and stores. If a name has two IDs, choose the ID with
+    # the newest maintenance sample before applying the KSID selection.
+    latest = (
+        "topk by (keyspace_name) (1, "
+        f"max by ({labels}) ({KEYSPACE_MAINTENANCE}{{{scope}}}))"
+    )
+    selected = f'{KEYSPACE_MAINTENANCE}{{{scope},keyspace_id=~"$keyspace_id"}}'
+    return f"group by ({labels}) ({latest} and on ({labels}) {selected})"
+
+
+def filter_tikv_stores(rates: str) -> str:
+    """Keep TiDB samples sent to the selected TiKV instances."""
+    # PD addresses start with the TiKV Pod name and can include a DNS suffix and port.
+    stores = (
+        f'group by (store) (pd_scheduler_store_status{{{POOL},type="region_count",'
+        'store!="",address=~"($tikv_instance)([.:].*)?"})'
+    )
+    # All must include stores with RPC samples even when PD has no mapping for them.
+    all_instances = (
+        'label_replace(vector(1), "tikv_selection", "$tikv_instance", "__name__", ".*")'
+        f' and on (tikv_selection) label_replace(vector(1), "tikv_selection", "{TIKV_ALL}", "__name__", ".*")'
+    )
+    return (
+        f"(({rates}) and on() ({all_instances}))"
+        f" or on() (({rates}) and on (store) {stores})"
+    )
+
+
+def tenant_rate(
+    metric: str,
+    matchers: str = "",
+    dimensions: str = "",
+    *,
+    filter_by_tikv: bool = False,
+) -> str:
+    """Scope TiDB samples to the pool and aggregate the mapped KSIDs."""
+    source_dimensions = dimensions + (", store" if filter_by_tikv else "")
+    shared = sum_rate(
+        metric, LOGICAL + matchers, "tidb_cluster_id, keyspace_name" + source_dimensions
+    )
     dedicated = rate(
         metric,
-        'sharedpool_id="",keyspace_name!="",keyspace_name!="SYSTEM",kubernetes_namespace=~".+"'
-        + matchers,
+        'sharedpool_id="",keyspace_name!="",kubernetes_namespace=~".+"' + matchers,
     )
     namespaces = (
         "group by (k8s_cluster, kubernetes_namespace) "
         f'(tikv_engine_size_bytes{{{POOL},kubernetes_namespace=~".+"}})'
     )
+    # TiDB reports the actual SYSTEM keyspace name. Use the logical cluster ID
+    # only for series that lack a keyspace name.
+    shared_names = f'label_join({shared}, "keyspace_lookup", ";", "keyspace_name", "tidb_cluster_id")'
     rates = (
-        f'label_replace({shared}, "tenant", "$1", "tidb_cluster_id", "(.+)")'
-        f" or on() label_replace(sum by (keyspace_name{dimensions}) "
-        f"({dedicated} and on (k8s_cluster, kubernetes_namespace) {namespaces}), "
-        '"tenant", "$1", "keyspace_name", "(.+)")'
+        f'label_replace({shared_names}, "keyspace_name", "$1", "keyspace_lookup", ";(.+)")'
+        f" or on() sum by (keyspace_name{source_dimensions}) "
+        f"({dedicated} and on (k8s_cluster, kubernetes_namespace) {namespaces})"
     )
-    # Match the empty source label only when the keyspace selection includes All.
-    all_keyspaces = (
-        'label_replace(vector(1), "selected_keyspace", "yes", "__name__", "$keyspace_id")'
-        ' and on (selected_keyspace) label_replace(vector(1), "selected_keyspace", "yes", "__name__", ".*")'
-    )
-    selected_keyspaces = (
-        f"label_replace(label_replace(({KEYSPACE_NAMES}), "
-        '"selected_keyspace", "yes", "keyspace_id", "$keyspace_id")'
-        ' and on (selected_keyspace) label_replace(vector(1), "selected_keyspace", "yes", "__name__", ".*"), '
-        '"tenant", "$1", "keyspace_name", "(.+)")'
-    )
+    if filter_by_tikv:
+        rates = filter_tikv_stores(rates)
     return (
-        f"(({rates}) and on() ({all_keyspaces}))"
-        f" or on (tenant) (({rates}) and on (tenant) {selected_keyspaces})"
+        f"sum by (keyspace_id{dimensions}) (({rates}) "
+        f"* on (keyspace_name) group_left (keyspace_id) ({keyspace_mapping()}))"
     )
 
 
 def keyspace_target(
-    expr: str, legend: str = "{{keyspace_display}}", ref_id: str = "A"
+    expr: str,
+    legend: str = "{{keyspace_display}}",
+    ref_id: str = "A",
+    *,
+    hide: bool = False,
 ) -> Target:
     display = (
         f'label_replace(label_replace({expr}, "keyspace_display", "KSID-$1", "keyspace_id", "([0-9]+)"), '
         '"keyspace_display", "SYSTEM", "keyspace_id", "16777214")'
     )
-    return target(display, legend, ref_id=ref_id)
+    result = target(display, legend, ref_id=ref_id)
+    result.hide = hide
+    return result
 
 
 def keyspace_quantile_panel(
@@ -346,7 +394,7 @@ def tikv_cpu_breakdown() -> Panel:
     )
     return graph(
         "TiKV CPU",
-        24,
+        12,
         [
             target(by_instance, "{{instance}} · {{metric}}"),
             target(f"max({quota})", "max-quota", ref_id="B"),
@@ -367,6 +415,34 @@ def tikv_cpu_breakdown() -> Panel:
                 "spaceLength": 3,
             }
         ],
+    )
+
+
+def keyspaces_table() -> Panel:
+    mapping = target(keyspace_mapping(), instant=True)
+    mapping.format = "table"
+    return set_layout_width(
+        Table(
+            # Use a new ID so inserting the table preserves existing panel links.
+            id=48,
+            title="Keyspaces",
+            dataSource=DATASOURCE,
+            targets=[mapping],
+            transformations=[
+                {
+                    "id": "organize",
+                    "options": {
+                        "excludeByName": {"Time": True, "Value": True},
+                        "indexByName": {"keyspace_id": 0, "keyspace_name": 1},
+                        "renameByName": {
+                            "keyspace_id": "Keyspace ID",
+                            "keyspace_name": "Keyspace Name",
+                        },
+                    },
+                }
+            ],
+        ),
+        12,
     )
 
 
@@ -469,6 +545,8 @@ def read_pool_usage_panels() -> list[Panel]:
 
 def resource_control_panels() -> list[Panel]:
     sql_latency = "tidb_server_handle_query_duration_seconds_bucket"
+    rpc_latency = "tidb_tikvclient_request_seconds_bucket"
+    read_rpc_types = "BatchGet|Cop|Get"
     cpu = sum_rate(READ_CPU + "_sum", FAIR, "keyspace_id")
     wall = sum_rate(READ_WALL, FAIR, "keyspace_id")
     polls = sum_rate(READ_CPU + "_count", FAIR, "keyspace_id")
@@ -487,7 +565,7 @@ def resource_control_panels() -> list[Panel]:
     )
     codec_skips = sum_rate(
         "tikv_rpc_worker_heavy_codec_offload_skipped_total",
-        TIKV + ',keyspace_id=~"$keyspace_id|^$"',
+        TIKV + ',keyspace_id=~"$keyspace_id|^$",keyspace_id!="tail"',
         "keyspace_id, type, reason",
     )
     codec_skips = (
@@ -495,13 +573,14 @@ def resource_control_panels() -> list[Panel]:
         '"keyspace_display", "Unknown keyspace", "keyspace_id", "^$")'
     )
     return [
+        keyspaces_table(),
         tikv_cpu_breakdown(),
         graph(
             "QPS by tenant",
             12,
             [
-                target(
-                    tenant_rate("tidb_server_query_total", ',result="OK"'), "{{tenant}}"
+                keyspace_target(
+                    tenant_rate("tidb_server_query_total", ',result="OK"'),
                 )
             ],
             unit="ops",
@@ -512,8 +591,8 @@ def resource_control_panels() -> list[Panel]:
             "Latency by tenant ($optional_quantile)",
             12,
             [
-                target(
-                    quantile(tenant_rate(sql_latency, dimensions=", le")), "{{tenant}}"
+                keyspace_target(
+                    quantile(tenant_rate(sql_latency, dimensions=", le")),
                 )
             ],
             unit="s",
@@ -524,11 +603,11 @@ def resource_control_panels() -> list[Panel]:
             "SQL Read and Write Latency by tenant ($optional_quantile)",
             12,
             [
-                target(
+                keyspace_target(
                     quantile(tenant_rate(sql_latency, ',sql_type="Select"', ", le")),
-                    "{{tenant}} · Read",
+                    "{{keyspace_display}} · Read",
                 ),
-                target(
+                keyspace_target(
                     quantile(
                         tenant_rate(
                             sql_latency,
@@ -536,7 +615,7 @@ def resource_control_panels() -> list[Panel]:
                             ", le",
                         )
                     ),
-                    "{{tenant}} · Write",
+                    "{{keyspace_display}} · Write",
                     ref_id="B",
                 ),
             ],
@@ -545,34 +624,50 @@ def resource_control_panels() -> list[Panel]:
             description="Read covers Select. Write combines Update, Insert, Delete and Commit samples before calculating the quantile.",
         ),
         graph(
-            "TiKV RPC Latency by tenant across All TiKV ($optional_quantile)",
+            "TiKV RPC Latency by tenant ($optional_quantile)",
             12,
             [
-                target(
+                keyspace_target(
                     quantile(
                         tenant_rate(
-                            "tidb_tikvclient_request_seconds_bucket",
-                            ',type=~"Cop|Get|BatchGet"',
+                            rpc_latency,
+                            f',type=~"{read_rpc_types}"',
                             ", type, le",
+                            filter_by_tikv=True,
                         )
                     ),
-                    "{{tenant}} · {{type}}",
+                    "{{keyspace_display}} · {{type}}",
                 ),
-                target(
+                keyspace_target(
                     quantile(
                         tenant_rate(
                             "tidb_tikvclient_rpc_net_latency_seconds_bucket",
                             ',scope="false"',
                             ", le",
+                            filter_by_tikv=True,
                         )
                     ),
-                    "{{tenant}} · Network latency",
+                    "{{keyspace_display}} · Network latency",
                     ref_id="B",
+                    hide=True,
+                ),
+                keyspace_target(
+                    quantile(
+                        tenant_rate(
+                            rpc_latency,
+                            f',type!~"{read_rpc_types}",type!=""',
+                            ", type, le",
+                            filter_by_tikv=True,
+                        )
+                    ),
+                    "{{keyspace_display}} · {{type}}",
+                    ref_id="C",
+                    hide=True,
                 ),
             ],
             unit="s",
             tooltip_sort=2,
-            description="Read RPC round-trip latency observed by TiDB across all stores, by tenant and request type. Network latency subtracts TiKV RPC wall time from the duration of non-internal requests that report server timing. The network metric combines RPC types and stores.",
+            description="RPC round-trip latency observed by TiDB for the selected TiKV instances, by tenant and request type. BatchGet, Cop and Get are shown by default. Other RPC types and network latency can be enabled in the panel queries. Network latency subtracts TiKV RPC wall time from the duration of non-internal requests that report server timing.",
             overrides=[
                 {
                     "alias": "/ · Network latency$/",
@@ -1176,9 +1271,9 @@ def dashboard() -> dict:
                     "label": "Keyspace ID",
                     "type": "query",
                     "datasource": DATASOURCE,
-                    "definition": 'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count",k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                    "definition": KEYSPACE_ID_QUERY,
                     "query": {
-                        "query": 'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count",k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                        "query": KEYSPACE_ID_QUERY,
                         "refId": "StandardVariableQuery",
                     },
                     "includeAll": True,
@@ -1198,7 +1293,7 @@ def dashboard() -> dict:
                         "refId": "StandardVariableQuery",
                     },
                     "includeAll": True,
-                    "allValue": ".*",
+                    "allValue": TIKV_ALL,
                     "multi": True,
                     "current": {"text": "All", "value": ["$__all"]},
                     "sort": 1,
