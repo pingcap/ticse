@@ -1078,6 +1078,7 @@ pub struct LevelStatsLite {
     // The followings are for WRITE_CF & level 2+ only.
     pub lv2plus_max_ts: u64,
     pub lv2plus_tombs: u64,
+    pub lv2plus_latest_tombs: u64,
     pub lv2plus_entries_write_cf: u64,
     pub lv2plus_data_size: u64,
     pub lv2plus_old_data_size: u64,
@@ -1125,7 +1126,28 @@ impl CachedFileMetrics {
     }
 }
 
+/// GC inputs for a single WRITE_CF L2+ layout.
+pub(crate) struct LevelGcStats {
+    pub max_ts: u64,
+    pub latest_tombs: u64,
+    pub entries: u64,
+    pub old_bytes: u64,
+    pub bytes: u64,
+    pub has_obsolete_entries: bool,
+}
+
 impl LevelStatsLite {
+    pub(crate) fn lv2plus_gc_stats(&self) -> LevelGcStats {
+        LevelGcStats {
+            max_ts: self.lv2plus_max_ts,
+            latest_tombs: self.lv2plus_latest_tombs,
+            entries: self.lv2plus_entries_write_cf,
+            old_bytes: self.lv2plus_old_data_size,
+            bytes: self.lv2plus_data_size,
+            has_obsolete_entries: self.lv2plus_tombs != 0 || self.lv2plus_old_entries != 0,
+        }
+    }
+
     pub fn add(&mut self, other: &LevelStatsLite, cf: usize) {
         self.data_size += other.data_size;
         self.blob_size += other.blob_size;
@@ -1137,6 +1159,7 @@ impl LevelStatsLite {
             self.ia_num_tables += other.ia_num_tables;
             self.lv2plus_max_ts = cmp::max(self.lv2plus_max_ts, other.lv2plus_max_ts);
             self.lv2plus_tombs += other.lv2plus_tombs;
+            self.lv2plus_latest_tombs += other.lv2plus_latest_tombs;
             self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
             self.lv2plus_data_size += other.lv2plus_data_size;
             self.lv2plus_old_data_size += other.lv2plus_old_data_size;
