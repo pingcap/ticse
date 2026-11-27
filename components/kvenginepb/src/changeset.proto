@@ -63,6 +63,9 @@ message Compaction {
   repeated uint64 bottomDeletes = 5;
   bool conflicted = 6;
   repeated BlobCreate blobTables = 7;
+  // Set by the scheduling store for size-driven row rewrites only. GC jobs
+  // can produce an otherwise identical input/output list.
+  bool size_driven_rewrite = 8;
 }
 
 message MajorCompaction {
@@ -131,6 +134,8 @@ message Snapshot {
   uint64 columnar_l2_snap_version = 18;
   // BlobRef file ID -> physical blob file ID. Missing entries mean identity.
   map<uint64, uint64> blob_id_map = 19;
+  // Serialized RaftLogBackupRegionState owned by this shard metadata.
+  bytes raft_log_backup_region_state = 20;
 
   // Below are FTS related fields
   repeated TableIndexId fts_indexes = 40;
@@ -220,6 +225,9 @@ message TableChange {
   // Columnar Tables that created by destroy range / truncate ts / compaction /
   // trim over bound.
   repeated ColumnarCreate columnarCreates = 5;
+  // For destroy_range, retire the fully covered keyspace shard.
+  // Unmarked entries retain ordinary range-compaction semantics.
+  bool clear_keyspace = 6;
 }
 
 message TxnFileRefs { repeated TxnFileRef txn_file_refs = 1; }

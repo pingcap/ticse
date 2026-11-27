@@ -8481,6 +8481,7 @@ dependencies = [
 name = "rfenginepb"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "protobuf 2.8.0",
  "protobuf-codegen-pure",
  "workspace-hack",

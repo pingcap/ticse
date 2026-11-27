@@ -1551,6 +1551,9 @@ impl Shard {
 
     pub fn del_property(&self, key: &str) {
         self.properties.remove(key);
+        if key == STORAGE_CLASS_KEY {
+            self.pending_ops.write().unwrap().storage_class_spec = StorageClassSpec::default();
+        }
     }
 
     pub(crate) fn load_mem_table_snap_version(&self) -> SnapVersion {
@@ -1861,6 +1864,7 @@ impl Shard {
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(CompactionPriority::L0 {
                     score,
+                    size_triggered: false,
                     file_candidate: None,
                 });
                 return;
@@ -1885,6 +1889,7 @@ impl Shard {
             let max_pri = if level_with_highest_score == 0 {
                 CompactionPriority::L0 {
                     score,
+                    size_triggered: true,
                     file_candidate: None,
                 }
             } else {
@@ -1913,6 +1918,7 @@ impl Shard {
                     fail::fail_point!("refresh_compaction_priority_for_l0", |_| {
                         Some(CompactionPriority::L0 {
                             score: 2.0,
+                            size_triggered: false,
                             file_candidate: None,
                         })
                     });
@@ -2933,6 +2939,7 @@ impl Shard {
             }
             *priority = Some(CompactionPriority::L0 {
                 score: file_gc_priority_score(ratio),
+                size_triggered: false,
                 file_candidate: Some(candidate_id),
             });
         }
@@ -3776,6 +3783,25 @@ impl ShardDataBuilder {
 
     pub(crate) fn set_persisted_version(&mut self, persisted_version: SnapVersion) {
         self.persisted_version = Some(persisted_version);
+    }
+
+    /// Drops immutable files while preserving memtables and their flush
+    /// versions. Records local GC candidates so existing readers keep their
+    /// file grace period. The transaction chunk manager handles txn chunks.
+    pub(crate) fn clear_files(&mut self, del_files: &mut HashMap<u64, FileType>) {
+        del_files.extend(self.old.get_all_files_with_type().into_iter().filter_map(
+            |(file_type, id)| (file_type != FileType::TxnChunk).then_some((id, file_type)),
+        ));
+        self.set_l0_tbls(vec![]);
+        self.set_cfs([ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)]);
+        self.set_unloaded_tbls(HashMap::new());
+        self.set_blob_tbls(BlobTables::default());
+        self.set_lock_txn_files(vec![]);
+        self.clear_schema(self.old.restore_version);
+        self.set_columnar_levels(ColumnarLevels::new());
+        self.set_vector_indexes(VectorIndexes::default());
+        self.set_columnar_table_ids(vec![]);
+        self.set_fts_levels(FtsLevels::default());
     }
 
     pub(crate) fn build(mut self) -> ShardData {
@@ -5089,6 +5115,17 @@ impl DeletePrefixes {
 
     pub fn is_empty(&self) -> bool {
         self.prefixes.is_empty()
+    }
+
+    /// Returns whether a whole transaction-keyspace deletion covers the shard.
+    /// A shard spanning beyond that keyspace must retain its encryption state.
+    pub fn covers_keyspace_shard(&self, range: &ShardRange) -> bool {
+        self.prefixes.iter().any(|prefix| {
+            ApiV2::get_keyspace_prefix(prefix) == Some(prefix.as_slice())
+                && range.outer_start.starts_with(prefix)
+                && (range.outer_end.starts_with(prefix)
+                    || tidb_query_common::util::is_prefix_next(prefix, &range.outer_end))
+        })
     }
 
     pub fn after_scheduled_time(&self) -> bool {

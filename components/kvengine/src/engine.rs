@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, LinkedList},
     env, fmt,
     fmt::{Debug, Display, Formatter},
     iter::{FromIterator, Iterator},
@@ -30,7 +30,7 @@ use slog_global::info;
 use tikv_util::{
     HandyRwLock, box_err,
     config::{AbsoluteOrPercentSize, ReadableSize},
-    memory::MemoryLimiterGuard,
+    memory::{MemoryLimiter, MemoryLimiterGuard},
     mpsc,
     rolling_retriever::RollingRetriever,
     spawn_anonymous_thread_with,
@@ -223,6 +223,7 @@ impl Engine {
             free_tx,
             loaded: AtomicBool::new(false),
             file_locks,
+            retired_files: Mutex::default(),
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
@@ -464,14 +465,56 @@ impl Engine {
         self.join_workers();
     }
 
-    /// Updates the memtables usages in bytes.
-    pub fn update_memtables_usage(&self, size: u64) {
+    /// Publishes memtable bytes sampled starting at `observed_at`.
+    ///
+    /// Capture the monotonic time with `Instant::now()` before the scan, not at
+    /// publication: slow statistics work must not make an older sample fresh.
+    pub fn update_memtables_usage(&self, size: u64, observed_at: Instant) {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
-        self.store_limiter.update_usage(
+        self.store_limiter.update_store_usage_at(
             &tag,
             size,
+            observed_at,
             tikv_util::sys::memory_usage_over_throttling_level,
         );
+    }
+
+    /// Refreshes the Store limiter from live memtable memory accounting.
+    ///
+    /// This deliberately avoids disk inspection and per-file statistics so a
+    /// foreground controller can refresh memory pressure independently of the
+    /// slower storage-statistics task. If the shard IDs or versions no longer
+    /// match, or a shard is busy replacing its data, keep the previous
+    /// observation and its timestamp.
+    pub fn refresh_store_memtable_pressure(&self) {
+        let observed_at = Instant::now();
+        let versions = self.collect_shard_id_vers();
+        let mut usage = 0u64;
+        for id_ver in &versions {
+            let Some(shard) = self
+                .get_shard(id_ver.id)
+                .filter(|shard| shard.ver == id_ver.ver)
+            else {
+                return;
+            };
+            let Ok(data) = shard.data.try_read() else {
+                return;
+            };
+            for memtable in &data.mem_tbls {
+                usage = usage.saturating_add(memtable.memory_usage());
+            }
+        }
+        let shards = self.shards.pin();
+        if versions.iter().any(|id_ver| {
+            shards
+                .get(&id_ver.id)
+                .is_none_or(|shard| shard.ver != id_ver.ver)
+        }) || versions.len() != shards.len()
+        {
+            return;
+        }
+        drop(shards);
+        self.update_memtables_usage(usage, observed_at);
     }
 
     /// Returns the hard limit of the memory usage of memtables.
@@ -501,6 +544,43 @@ impl Engine {
 /// the shards, which can be thousands for a large keyspace.
 type KeyspaceShardIds = RwLock<HashSet<u64 /* shard_id */>>;
 
+/// Snapshots awaiting enumeration by the local GC worker.
+pub(crate) struct RetiredShards {
+    // Linked nodes avoid copying a growing backlog while a Raft worker holds
+    // the lock. Tokens remain charged after the worker takes this queue.
+    shards: LinkedList<RetiredShard>,
+    pub(crate) memory_usage: MemoryLimiter,
+    notify: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+struct RetiredShard {
+    at: Instant,
+    // Field order releases the snapshot before its accounting token.
+    data: ShardData,
+    _memory: MemoryLimiterGuard,
+}
+
+impl Default for RetiredShards {
+    fn default() -> Self {
+        Self {
+            shards: LinkedList::new(),
+            // Accounting only: retirement must never wait for admission.
+            memory_usage: MemoryLimiter::new(u64::MAX, None),
+            notify: None,
+        }
+    }
+}
+
+impl RetiredShards {
+    fn notify(&self) {
+        if !self.shards.is_empty() {
+            if let Some(notify) = &self.notify {
+                notify();
+            }
+        }
+    }
+}
+
 pub struct EngineCore {
     pub(crate) engine_id: AtomicU64,
     pub(crate) shards: papaya::HashMap<u64, Arc<Shard>>,
@@ -522,6 +602,7 @@ pub struct EngineCore {
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
+    pub(crate) retired_files: Mutex<RetiredShards>,
     pub(crate) shutting_down: AtomicBool,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
@@ -859,10 +940,7 @@ impl EngineCore {
     }
 
     pub fn remove_shard(&self, shard_id: u64) -> bool {
-        let shards = self.shards.pin();
-        let x = shards.remove(&shard_id).cloned();
-        drop(shards);
-        if let Some(shard) = x {
+        if let Some(shard) = self.retire_shard(shard_id) {
             if let Some(shards) = self.keyspace_shard_ids(shard.keyspace_id) {
                 shards.wl().remove(&shard_id);
             }
@@ -878,11 +956,63 @@ impl EngineCore {
         let (_, shards) = self.keyspace_shards.remove(&keyspace_id)?;
         let shard_ids: Vec<u64> = shards.rl().iter().copied().collect();
 
-        let shards = self.shards.pin();
         for shard_id in &shard_ids {
-            shards.remove(shard_id);
+            self.retire_shard(*shard_id);
         }
         Some(shard_ids)
+    }
+
+    // Publish removal and its snapshot atomically relative to the GC drain.
+    fn retire_shard(&self, shard_id: u64) -> Option<Arc<Shard>> {
+        let mut retired = self.retired_files.lock().unwrap();
+        let shard = self.shards.pin().remove(&shard_id).cloned()?;
+        fail_point!("after_remove_shard_before_retire_files");
+        let was_empty = retired.shards.is_empty();
+        // ShardData is an Arc clone; file enumeration and object destruction
+        // happen on the GC worker after it releases this lock.
+        let data = shard.get_data();
+        // Each memtable reads local counters and cached txn sizes; no file walk.
+        let bytes = data.mem_tbls.iter().map(|table| table.memory_usage()).sum();
+        let memory = retired.memory_usage.charge(bytes);
+        retired.shards.push_back(RetiredShard {
+            at: Instant::now_coarse(),
+            data,
+            _memory: memory,
+        });
+        if was_empty {
+            retired.notify();
+        }
+        Some(shard)
+    }
+
+    /// Installs the single GC worker's nonblocking notification callback.
+    /// Called under the retirement mutex; the callback must not call the
+    /// engine. Also wakes the worker for snapshots retired before worker
+    /// startup.
+    pub fn set_retired_file_notifier(&self, notify: impl Fn() + Send + Sync + 'static) {
+        let mut retired = self.retired_files.lock().unwrap();
+        retired.notify = Some(Box::new(notify));
+        retired.notify();
+    }
+
+    /// Takes the pending snapshots, enumerating IDs lazily outside the mutex.
+    /// The single GC worker must retain the returned IDs for the grace period.
+    /// Full GC must collect live files before calling this to cover concurrent
+    /// removal. Each snapshot is released as its IDs are enumerated.
+    pub fn take_retired_file_ids(&self) -> impl Iterator<Item = (Instant, Box<[u64]>)> {
+        let shards = std::mem::take(&mut self.retired_files.lock().unwrap().shards);
+        shards.into_iter().map(|retired| {
+            fail_point!("before_enumerate_retired_shard");
+            let ids = retired
+                .data
+                .get_all_files_with_type()
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect();
+            // Drop the snapshot and token together after enumeration, or when
+            // an unconsumed iterator is dropped.
+            (retired.at, ids)
+        })
     }
 
     pub fn insert_shard(&self, shard: Arc<Shard>) -> Option<Arc<Shard>> {
@@ -1994,6 +2124,82 @@ impl GcStatesCache {
 mod tests {
     use super::*;
 
+    #[rstest::rstest]
+    #[case::arena(false)]
+    #[case::crossbeam(true)]
+    fn test_retired_memory_token_follows_snapshot_lifetime(#[case] crossbeam: bool) {
+        let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
+            false,
+            crate::test_engine::DEF_BLOCK_SIZE,
+            "",
+            |opts| opts.enable_crossbeam_memtable = crossbeam,
+        );
+        let shard = engine.get_shard(1).unwrap();
+        let table = shard.get_writable_mem_table();
+        let mut batch = crate::table::memtable::WriteBatch::new();
+        batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
+        table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
+        let bytes = table.memory_usage();
+        let usage = || engine.collect_store_usage_stats().mem_tables_memory_usage;
+        assert!(bytes > 0);
+        assert_eq!(usage(), bytes);
+
+        // Removal transfers the live charge; repeated removal adds nothing.
+        assert!(engine.remove_shard(1));
+        assert!(!engine.remove_shard(1));
+        assert_eq!(engine.collect_store_usage_stats().num_shards, 0);
+        assert_eq!(usage(), bytes);
+        engine.insert_shard(shard.clone());
+        assert!(engine.remove_shard(1));
+        assert_eq!(usage(), bytes * 2);
+
+        // Shared snapshots keep separate charges across handoff and enumeration.
+        let mut retired = engine.take_retired_file_ids();
+        assert!(engine.retired_files.lock().unwrap().shards.is_empty());
+        assert_eq!(usage(), bytes * 2);
+        let ids = retired.next().unwrap();
+        assert_eq!(usage(), bytes);
+
+        // New arrivals and the worker-owned batch use the same counter.
+        engine.insert_shard(shard);
+        assert!(engine.remove_shard(1));
+        assert_eq!(usage(), bytes * 2);
+        drop(retired);
+        assert_eq!(usage(), bytes);
+        drop(engine.take_retired_file_ids());
+        assert_eq!(usage(), 0);
+        // Readers and enumerated IDs can outlive GC's memory charge.
+        assert_eq!(table.memory_usage(), bytes);
+        drop(ids);
+    }
+
+    #[test]
+    fn test_retired_file_ids_capture_snapshot_and_release_after_enumeration() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        crate::test_engine::install_lock_cf_test_table(&engine, 9001, &[(1, b"value".to_vec())]);
+        let shard = engine.get_shard(1).unwrap();
+        let old_data = Arc::downgrade(&shard.get_data().core);
+        let old_memtable = Arc::downgrade(&shard.get_data().get_writable_mem_table().core);
+        assert!(engine.remove_shard(1));
+        engine.insert_shard(shard);
+        crate::test_engine::install_lock_cf_test_table(&engine, 9002, &[(1, b"new".to_vec())]);
+        let shard = engine.get_shard(1).unwrap();
+        let mut builder = crate::shard::ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![CfTable::new()]);
+        shard.set_data(builder.build());
+        assert!(old_data.upgrade().is_some());
+        assert!(old_memtable.upgrade().is_some());
+        let mut retired = engine.take_retired_file_ids();
+        // Draining moves the snapshot out of the shared lock without releasing it.
+        assert!(old_data.upgrade().is_some());
+        let (_, ids) = retired.next().unwrap();
+        assert_eq!(&*ids, &[9001]);
+        assert!(old_data.upgrade().is_none());
+        assert!(old_memtable.upgrade().is_none());
+        assert!(retired.next().is_none());
+        assert!(engine.take_retired_file_ids().next().is_none());
+    }
+
     #[test]
     fn test_ia_enabled_with_zero_mem_capacity() {
         let dir = tempfile::tempdir().unwrap();
@@ -2011,6 +2217,63 @@ mod tests {
 
         Arc::get_mut(&mut opts).unwrap().ia.disk_cap = 0_u64.into();
         assert!(!create_ia_ctx(opts, fs, FdCache::new(16)).is_enabled());
+    }
+
+    #[test]
+    fn test_refresh_store_memtable_pressure_tracks_live_writes() {
+        let (engine, _applier) = crate::test_engine::new_test_engine();
+        let old_scan_started = Instant::now();
+        let old_stats = engine.collect_store_usage_stats();
+        engine.refresh_store_memtable_pressure();
+        let before = engine.store_limiter.pressure_snapshot().unwrap();
+
+        let mut wb = WriteBatch::new(1);
+        wb.set_sequence(2);
+        wb.put(WRITE_CF, b"pressure", &[1; 4096], 0, &[], 1);
+        engine.write(&mut wb, &[]);
+        engine.refresh_store_memtable_pressure();
+        let after = engine.store_limiter.pressure_snapshot().unwrap();
+
+        assert!(after.usage > before.usage);
+        assert_eq!(
+            after.usage,
+            engine.collect_store_usage_stats().mem_tables_memory_usage
+        );
+        // The test engine deliberately disables enforcement. Refreshing its
+        // source observation must not silently turn throttling on.
+        assert!(after.speed_limit.is_infinite());
+        assert!(!engine.store_limiter.enabled());
+
+        // Reproduce the slow statistics task publishing its old memory sample
+        // after a newer foreground refresh. Its scan time must stay attached.
+        engine.update_memtables_usage(old_stats.mem_tables_memory_usage, old_scan_started);
+        let retained = engine.store_limiter.pressure_snapshot().unwrap();
+        assert_eq!(retained.usage, after.usage);
+        assert_eq!(retained.observed_at, after.observed_at);
+    }
+
+    #[test]
+    fn test_refresh_store_memtable_pressure_skips_busy_shard() {
+        let (engine, _applier) = crate::test_engine::new_test_engine();
+        engine.refresh_store_memtable_pressure();
+        let before = engine.store_limiter.pressure_snapshot().unwrap();
+
+        let mut wb = WriteBatch::new(1);
+        wb.set_sequence(2);
+        wb.put(WRITE_CF, b"pressure", &[1; 4096], 0, &[], 1);
+        engine.write(&mut wb, &[]);
+        let shard = engine.get_shard(1).unwrap();
+        {
+            let _changing_data = shard.data.write().unwrap();
+            engine.refresh_store_memtable_pressure();
+        }
+
+        let after = engine.store_limiter.pressure_snapshot().unwrap();
+        assert_eq!(after.observed_at, before.observed_at);
+        assert_eq!(after.usage, before.usage);
+
+        engine.refresh_store_memtable_pressure();
+        assert!(engine.store_limiter.pressure_snapshot().unwrap().usage > before.usage);
     }
 
     #[test]

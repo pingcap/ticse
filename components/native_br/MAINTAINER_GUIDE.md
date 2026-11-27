@@ -648,6 +648,9 @@ Important invariants:
   publishing a partial view.
 - `raw_metas` is consumed when initializing kvengine and must be
   reconstructed if the keyspace changes.
+- This offline engine has no local GC worker. Each `load_shards` call must
+  release retired parent snapshots on success or error; children retain the
+  parent data they need. See `BackupCluster::setup_kv_engine_with`.
 - `shards_need_flush` and `shards_need_truncate` are computed only
   after shards are loaded and raft state is known.
 - The master key is resolved once for a restore path when `BackupCluster` is
