@@ -37,11 +37,11 @@ TENANT_READ_POOL = (
     READ_POOL + ',keyspace_id=~"[0-9]+",keyspace_id!~"16777214|16777215|4294967295"'
 )
 TENANT_READ_POOL_SELECTED = TENANT_READ_POOL + ',keyspace_id=~"$keyspace_id"'
-KEYSPACE_MAINTENANCE = "tikv_yatp_pool_keyspace_last_maintain_unix"
+KEYSPACE_LAST_ACTIVE_TS = "tikv_yatp_pool_keyspace_last_active_ts"
 KEYSPACE_ID_QUERY = (
     'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|'
     "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count|"
-    f'{KEYSPACE_MAINTENANCE}",{POOL},keyspace_id!="tail"}}, keyspace_id)'
+    f'{KEYSPACE_LAST_ACTIVE_TS}",{POOL},keyspace_id!="tail"}}, keyspace_id)'
 )
 READ_CPU = "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds"
 READ_WALL = "tikv_yatp_pool_keyspace_task_wall_seconds_total"
@@ -266,12 +266,12 @@ def keyspace_mapping() -> str:
     scope = POOL + ',keyspace_id=~"[0-9]+",keyspace_name=~".+"'
     labels = "keyspace_id, keyspace_name"
     # Deduplicate pools and stores. If a name has two IDs, choose the ID with
-    # the newest maintenance sample before applying the KSID selection.
+    # the most recent activity before applying the KSID selection.
     latest = (
         "topk by (keyspace_name) (1, "
-        f"max by ({labels}) ({KEYSPACE_MAINTENANCE}{{{scope}}}))"
+        f"max by ({labels}) ({KEYSPACE_LAST_ACTIVE_TS}{{{scope}}}))"
     )
-    selected = f'{KEYSPACE_MAINTENANCE}{{{scope},keyspace_id=~"$keyspace_id"}}'
+    selected = f'{KEYSPACE_LAST_ACTIVE_TS}{{{scope},keyspace_id=~"$keyspace_id"}}'
     return f"group by ({labels}) ({latest} and on ({labels}) {selected})"
 
 

@@ -126,6 +126,10 @@ impl KeyspaceMetricStore {
             "yatp_sim_keyspace_fair_queue_group_count",
             "Current number of groups in the keyspace fair queue",
         )?;
+        let last_maintain_ts = IntGauge::new(
+            "yatp_sim_keyspace_last_maintain_ts",
+            "Unix timestamp of the last completed keyspace metrics maintenance pass",
+        )?;
 
         // Keep codec collectors unregistered, like the other production metrics
         // installed on the simulated pool. They are not report data sources.
@@ -158,6 +162,7 @@ impl KeyspaceMetricStore {
         let create_queue_length = queue_length.clone();
         let keyspace_metrics = KeyspaceMetrics::new(
             fair_queue_keyspace_count,
+            last_maintain_ts,
             move |keyspace_id: &str| {
                 let labels = [keyspace_id];
                 KeyspaceInnerMetrics::new(

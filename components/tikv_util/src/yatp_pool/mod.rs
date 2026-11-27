@@ -30,7 +30,7 @@ use crossbeam::queue::SegQueue;
 use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
 use lazy_static::lazy_static;
-use metrics::YATP_POOL_KEYSPACE_LAST_MAINTAIN_UNIX;
+use metrics::YATP_POOL_KEYSPACE_LAST_ACTIVE_TS;
 pub use metrics::{
     RpcTaskMetricType, YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS, create_keyspace_metrics,
 };
@@ -1020,6 +1020,8 @@ type KeyspaceNameResolver = dyn Fn(u32) -> Option<Arc<String>> + Send + Sync;
 pub struct KeyspaceMetrics {
     /// Gauge tracking the current number of keyspace groups in the pool.
     fair_queue_keyspace_count_gauge: IntGauge,
+    /// Unix timestamp of the last completed maintenance pass for this pool.
+    last_maintain_ts: IntGauge,
     // keyspace metrics handles
     handles: RwLock<HashMap<KeyspaceMetricsKey, Arc<KeyspaceInnerMetricsHandle>>>,
     // per-slot locks serialize metric create/unregister for mapped keyspaces.
@@ -1042,17 +1044,20 @@ impl KeyspaceMetrics {
     const KEYSPACE_METRICS_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 
     /// Creates a metrics registry whose unregister callback receives the
-    /// keyspace ID label and the name used for its maintenance gauge, if any.
+    /// keyspace ID label and the name used for its last-activity gauge, if any.
     /// The resolver is called during maintenance for keyspaces without a name.
     pub fn new(
         fair_queue_keyspace_count_gauge: IntGauge,
+        last_maintain_ts: IntGauge,
         create_keyspace_metrics: impl Fn(&str) -> KeyspaceInnerMetrics + Send + Sync + 'static,
         unregister_keyspace_metrics: impl Fn(&str, Option<&str>) + Send + Sync + 'static,
         keyspace_name_resolver: impl Fn(u32) -> Option<Arc<String>> + Send + Sync + 'static,
     ) -> Arc<Self> {
         fair_queue_keyspace_count_gauge.set(0);
+        last_maintain_ts.set(0);
         Arc::new(Self {
             fair_queue_keyspace_count_gauge,
+            last_maintain_ts,
             handles: RwLock::new(HashMap::new()),
             slots: array::from_fn(|_| Mutex::new(())),
             create_keyspace_metrics: Box::new(create_keyspace_metrics),
@@ -1092,8 +1097,9 @@ impl KeyspaceMetrics {
         metrics
     }
 
-    /// Periodically removes inactive series, refreshes maintenance timestamps,
-    /// and resolves names for keyspaces that still need a maintenance gauge.
+    /// Periodically removes inactive series, publishes last-activity
+    /// timestamps, and resolves names for keyspaces that still need a
+    /// last-activity gauge.
     pub fn maintain_keyspace_metrics_if_needed(&self) {
         let now_secs = now_coarse_secs();
         let last_maintenance_secs = self.last_metrics_maintenance_secs.load(Ordering::Relaxed);
@@ -1115,18 +1121,25 @@ impl KeyspaceMetrics {
             return;
         }
         self.clear_inactive_keyspace_metrics(now_secs, Self::MAX_KEYSPACE_METRICS_INACTIVE_SECS);
-        self.refresh_keyspace_maintenance_gauges();
+        self.refresh_keyspace_activity_gauges();
+        self.last_maintain_ts.set(get_time().sec);
     }
 
-    fn refresh_keyspace_maintenance_gauges(&self) {
-        let last_maintain_unix = get_time().sec;
+    fn refresh_keyspace_activity_gauges(&self) {
+        // Convert the existing monotonic activity times to Unix seconds once
+        // per pass without reading the wall clock on the task path.
+        let now_secs = now_coarse_secs();
+        let now_unix_secs = get_time().sec as u64;
+        let last_active_ts = |handle: &KeyspaceInnerMetricsHandle| {
+            now_unix_secs.saturating_sub(handle.secs_since_last_active(now_secs)) as i64
+        };
         let unregistered = self
             .handles
             .read()
             .iter()
             .filter_map(|(key, handle)| {
-                if let Some(metric) = handle.metrics.last_maintain_unix.get() {
-                    metric.gauge.set(last_maintain_unix);
+                if let Some(metric) = handle.metrics.last_active_ts.get() {
+                    metric.gauge.set(last_active_ts(handle));
                     return None;
                 }
                 Some((*key, handle.clone()))
@@ -1148,14 +1161,14 @@ impl KeyspaceMetrics {
             };
 
             let metrics = &handle.metrics;
-            metrics.last_maintain_unix.get_or_init(|| {
-                let gauge = YATP_POOL_KEYSPACE_LAST_MAINTAIN_UNIX.with_label_values(&[
+            metrics.last_active_ts.get_or_init(|| {
+                let gauge = YATP_POOL_KEYSPACE_LAST_ACTIVE_TS.with_label_values(&[
                     &metrics.rpc_worker_codec.pool_name,
                     &metrics.rpc_worker_codec.keyspace_label,
                     keyspace_name.as_str(),
                 ]);
-                gauge.set(last_maintain_unix);
-                KeyspaceMaintenanceMetric {
+                gauge.set(last_active_ts(&handle));
+                KeyspaceActivityMetric {
                     keyspace_name,
                     gauge,
                 }
@@ -1200,7 +1213,7 @@ impl KeyspaceMetrics {
                     if metrics.secs_since_last_active(now_secs) > inactive_secs {
                         let keyspace_name = metrics
                             .metrics
-                            .last_maintain_unix
+                            .last_active_ts
                             .into_inner()
                             .map(|metric| metric.keyspace_name);
                         (true, keyspace_name)
@@ -1283,14 +1296,14 @@ pub struct RpcWorkerCodecMetrics {
     pub heavy_codec_bytes: HistogramVec,
 }
 
-struct KeyspaceMaintenanceMetric {
+struct KeyspaceActivityMetric {
     keyspace_name: Arc<String>,
     gauge: IntGauge,
 }
 
 pub struct KeyspaceInnerMetrics {
-    /// The maintenance gauge and its registered keyspace name, if available.
-    last_maintain_unix: OnceLock<KeyspaceMaintenanceMetric>,
+    /// The last-activity gauge and its registered keyspace name, if available.
+    last_active_ts: OnceLock<KeyspaceActivityMetric>,
     /// The queue-length histogram.
     fair_queue_keyspace_queue_len: Histogram,
     /// The task-slice wait count histogram.
@@ -1330,7 +1343,7 @@ impl KeyspaceInnerMetrics {
         let keyspace_label = rpc_worker_codec.keyspace_label.as_str();
         let poll_cpu_duration = &rpc_worker_codec.poll_cpu_duration;
         Self {
-            last_maintain_unix: OnceLock::new(),
+            last_active_ts: OnceLock::new(),
             fair_queue_keyspace_queue_len,
             fair_queue_keyspace_task_slice_waits,
             keyspace_task_dispatch_wait_duration,
@@ -2202,6 +2215,11 @@ mod tests {
         let remove_task_wall_time = task_wall_time.clone();
         KeyspaceMetrics::new(
             group_count,
+            IntGauge::new(
+                "test_keyspace_last_maintain_ts",
+                "Last maintenance timestamp",
+            )
+            .unwrap(),
             move |keyspace_id: &str| {
                 if let Some(count) = &queue_length_resolve_count {
                     count.fetch_add(1, Ordering::Relaxed);
