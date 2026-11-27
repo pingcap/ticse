@@ -601,7 +601,7 @@ impl RaftBatchSystem {
                 info!("{} region is merging", peer.peer.tag());
                 peer.peer.pending_merge_state = Some(local_state.get_merge_state().to_owned());
             }
-            store_meta.put_region(region.clone(), RegionChangeReason::Other);
+            store_meta.load_region(region.clone());
             store_meta
                 .region_read_progress
                 .insert(region.id, peer.peer.read_progress.clone());
@@ -921,6 +921,15 @@ impl StoreMeta {
         }
     }
 
+    // Called once per recovered Region during startup. Preserve names already
+    // preloaded from PD; missing names use the ordinary lazy lookup.
+    fn load_region(&mut self, region: Region) {
+        if let Some(id) = Self::region_keyspace_id(&region) {
+            *self.keyspace_region_counts.entry(id).or_default() += 1;
+        }
+        self.region_map.put(region);
+    }
+
     fn keyspace_end_key(id: u32) -> Vec<u8> {
         let prefix = ApiV2::get_txn_keyspace_prefix(id);
         // Increment the whole prefix, including the last 24-bit ID.
@@ -948,8 +957,8 @@ impl StoreMeta {
         }
     }
 
-    // Loading peers after restart and applying local Region changes share the
-    // same keyspace accounting.
+    // Runtime Region changes also invalidate or refresh the name cache when
+    // local keyspace ownership changes.
     fn put_region(&mut self, region: Region, reason: RegionChangeReason) {
         let old_keyspace = self
             .region_map
@@ -3970,9 +3979,9 @@ mod tests {
         let mut meta = StoreMeta::new(0);
         let first = region(10, 42, 43);
         let second = region(20, 43, 44);
+        meta.load_region(first.clone());
+        meta.load_region(second.clone());
         meta.put_region(first.clone(), RegionChangeReason::Other);
-        meta.put_region(first.clone(), RegionChangeReason::Other);
-        meta.put_region(second.clone(), RegionChangeReason::Other);
         assert_eq!(meta.keyspace_region_counts.get(&42), Some(&1));
         assert_eq!(meta.keyspace_region_counts.get(&43), Some(&1));
 
@@ -4001,15 +4010,16 @@ mod tests {
         meta.put_region(first.clone(), RegionChangeReason::Other);
         meta.put_region(second.clone(), RegionChangeReason::Other);
         let mut restarted = StoreMeta::new(0);
-        restarted.put_region(first.clone(), RegionChangeReason::Other);
-        restarted.put_region(second, RegionChangeReason::Other);
+        restarted.load_region(first.clone());
+        restarted.load_region(second);
         assert_eq!(
             meta.keyspace_region_counts,
             restarted.keyspace_region_counts
         );
-        meta.destroy_region(&first, None);
-        assert!(!meta.keyspace_region_counts.contains_key(&42));
-        assert_eq!(meta.keyspace_region_counts.get(&43), Some(&1));
+        // Runtime removal must use the counts rebuilt at startup.
+        restarted.destroy_region(&first, None);
+        assert!(!restarted.keyspace_region_counts.contains_key(&42));
+        assert_eq!(restarted.keyspace_region_counts.get(&43), Some(&1));
     }
 
     fn store(id: u64, last_heartbeat: i64) -> metapb::Store {

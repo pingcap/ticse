@@ -403,9 +403,9 @@ Store initialization.
   transactional keyspace. Cross-keyspace merged Regions are excluded. Removing
   the last such Region invalidates its cached name across threads; the first
   arrival refreshes it asynchronously from PD. Complete-keyspace splits also
-  refresh even while an old local peer is waiting to be removed. Route local
-  Region insertions through `StoreMeta::put_region` to keep the counts consistent;
-  startup rebuilds them from loaded peers.
+  refresh even while an old local peer is waiting to be removed. Runtime Region
+  updates use `StoreMeta::put_region`. Startup uses `StoreMeta::load_region` to
+  rebuild counts while preserving names freshly preloaded from PD.
 - `readers` is a concurrent map of `ReadDelegate` for local reads.
 - `pending_msgs` keeps early vote or append messages for newly split regions.
 - `black_list` optionally filters regions, keyspaces, or tables.

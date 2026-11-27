@@ -252,8 +252,8 @@ Key design choices:
     initialization and advances it after successful batches. When periodic
     backup is disabled, instant requests do not manage the shared service
     safepoint.
-- **Incremental keyspace meta**: PD keyspace metadata is backed up
-  incrementally by revision to avoid full scans and preserve history.
+- **Complete PD metadata image**: Each backup uses a full fixed-revision scan
+  or a snapshot of the event-maintained watch cache, including deletions.
 
 ### backup_cluster and store fan-out
 
