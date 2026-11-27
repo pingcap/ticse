@@ -998,11 +998,19 @@ Fallback behavior:
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff.
 - Non-permanent remote endpoints can be removed after repeated failures.
+- `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
+  task, regardless of whether that task executes remotely or falls back to local
+  compaction. `Clear` can make a task's result obsolete, but it must not release
+  that task's running slot until the spawned future finishes. Obsolete completion
+  resets the same-version shard's compacting flag and refreshes its state so
+  reactivation requests dropped while the old task ran do not stall compaction.
 
 Why:
 
 - Remote compaction reduces compute pressure on TiKV nodes;
 - ChangeSet boundary keeps metadata deterministic even when work is remote.
+- Fallback must preserve progress without bypassing the existing compaction
+  concurrency limit.
 
 ## 16. Row-Store Compaction Details
 
