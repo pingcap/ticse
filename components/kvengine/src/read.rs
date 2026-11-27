@@ -68,8 +68,8 @@ use crate::{
             is_version_column,
         },
         fts::{
-            FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
-            FtsPreparedDocCache, FtsPreparedDocScope, TrackedIndexLayout, validate_schema,
+            FtsBruteForceCondReader, FtsDeltaCache, FtsJoinReader, FtsPreparedDocCache,
+            FtsPreparedDocScope, TrackedIndexLayout, validate_schema,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
         schema_file::{Schema, SchemaBuf, SchemaFile},
@@ -2678,20 +2678,25 @@ impl SnapAccessCore {
         table_id: i64,
         index_id: i64,
         tracked_index_layout: &TrackedIndexLayout,
-    ) -> Result<Option<Schema>> {
-        let Some(schema_file) = self.data.schema_file.as_ref() else {
-            return Ok(None);
-        };
-        let Some(table_schema) = schema_file.get_table(table_id) else {
-            return Ok(None);
-        };
-        let Some(index_def) = table_schema
+    ) -> Result<Schema> {
+        let table_schema = self
+            .data
+            .schema_file
+            .as_ref()
+            .and_then(|file| file.get_table(table_id))
+            .ok_or_else(|| {
+                Error::Other(format!("fts query: missing schema for table {table_id}").into())
+            })?;
+        let index_def = table_schema
             .fulltext_indexes
             .iter()
             .find(|index_def| index_def.get_index_id() == index_id)
-        else {
-            return Ok(None);
-        };
+            .ok_or_else(|| {
+                Error::Other(
+                    format!("fts query: index {index_id} is missing from table {table_id} schema")
+                        .into(),
+                )
+            })?;
 
         let tracked_index_fields =
             crate::table::fts::tracked_index_fields_from_layout_or_index_def(
@@ -2702,7 +2707,10 @@ impl SnapAccessCore {
         if tracked_index_fields.is_empty()
             || tracked_index_fields.len() != tracked_index_layout.index_layout.fields().len()
         {
-            return Ok(None);
+            return Err(Error::Other(
+                format!("fts query: invalid field count for index {index_id} on table {table_id}")
+                    .into(),
+            ));
         }
 
         let mut seen_col_ids = HashSet::with_capacity(tracked_index_fields.len());
@@ -2712,13 +2720,16 @@ impl SnapAccessCore {
             if !seen_col_ids.insert(col_id) {
                 continue;
             }
-            let Some(col) = table_schema.find_column_by_id(col_id) else {
-                return Ok(None);
-            };
-            columns.push(col.clone());
+            let column = table_schema.find_column_by_id(col_id).ok_or_else(|| {
+                Error::Other(
+                    format!("fts query: source column {col_id} for index {index_id} is missing from table {table_id} schema")
+                        .into(),
+                )
+            })?;
+            columns.push(column.clone());
         }
 
-        Ok(Some(Schema::new(SchemaBuf::new(
+        Ok(Schema::new(SchemaBuf::new(
             table_id,
             table_schema.handle_column.clone(),
             table_schema.version_column.clone(),
@@ -2729,67 +2740,7 @@ impl SnapAccessCore {
             table_schema.fulltext_indexes.clone(),
             table_schema.get_storage_class_spec().clone(),
             table_schema.partitions.clone(),
-        ))))
-    }
-
-    /// Construct a FTS reader for fallback purpose: It will always fulfill the
-    /// FTS query request but the performance is not optimal. This function
-    /// is used when:
-    /// - Columnar storage is disabled.
-    /// - No FTS index is found for the given query.
-    ///
-    /// IMPORTANT: schema and query must be first validated before calling this
-    /// function.
-    fn new_fts_reader_fallback(
-        &self,
-        query: &Query,
-        output_schema: Schema,
-        read_ts: u64,
-    ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
-        let table_schema = self
-            .data
-            .schema_file
-            .as_ref()
-            .and_then(|schema_file| schema_file.get_table(output_schema.table_id))
-            .ok_or_else(|| {
-                Error::Other(
-                    format!(
-                        "missing table schema in schema_file for FTS fallback: table_id {}",
-                        output_schema.table_id
-                    )
-                    .into(),
-                )
-            })?;
-        let schema_row =
-            FtsBruteForceReader::build_inner_schema(&output_schema, table_schema, query)?;
-        let mut r_row = self.collect_column_row_readers(&schema_row, read_ts)?;
-        for columnar_level in &self.data.col_levels.levels {
-            if columnar_level.level == 2 {
-                let concat_reader = ColumnarConcatReader::new(
-                    &columnar_level.files,
-                    schema_row.clone(),
-                    None,
-                    self.encryption_key.clone(),
-                );
-                r_row.push(Box::new(concat_reader));
-            } else {
-                for col_file in &columnar_level.files {
-                    if !col_file.has_table(schema_row.table_id) {
-                        continue;
-                    }
-                    let col_reader = ColumnarTableReader::new(
-                        col_file,
-                        schema_row.clone(),
-                        None,
-                        self.encryption_key.clone(),
-                    )?;
-                    r_row.push(Box::new(col_reader));
-                }
-            }
-        }
-        let r_merged = ColumnarMergeReader::new(schema_row.clone(), r_row);
-        let r_mvcc = ColumnarMvccReader::new(Box::new(r_merged), &schema_row, read_ts);
-        Ok(FtsBruteForceReader::new(r_mvcc, &output_schema, query)?)
+        )))
     }
 
     fn new_fts_prepared_doc_scope(
@@ -2871,18 +2822,12 @@ impl SnapAccessCore {
         // Common handles are raw bytes.
         start_handle: Option<Bytes>,
         end_handle: Option<Bytes>,
-    ) -> Result<Option<Box<dyn ColumnarFilterReader>>> {
-        if !self.read_columnar {
-            return Ok(None);
-        }
-        let Some(delta_index_schema) = self.new_fts_delta_index_schema(
+    ) -> Result<Box<dyn ColumnarFilterReader>> {
+        let delta_index_schema = self.new_fts_delta_index_schema(
             table_id,
             query.info().get_index_id(),
             &tracked_index_layout,
-        )?
-        else {
-            return Ok(None);
-        };
+        )?;
         // FTS reader chain overview (handles are int/common depending on schema):
         //
         //   A) Indexed hits (source columns=ignored placeholders, Score=from index)
@@ -2953,11 +2898,14 @@ impl SnapAccessCore {
             self.encryption_key.clone(),
         )?;
 
-        Ok(Some(Box::new(join)))
+        Ok(Box::new(join))
     }
 
     /// Creates an FTS reader after building a fresh execution query against
     /// this shard snapshot's physical index layout for `table_id`.
+    ///
+    /// Columnar reads must be enabled and the index definition must match the
+    /// tracked layout.
     ///
     /// The request-level [`tipb::FtsQueryInfo`] may be shared by callers, but
     /// the resulting [`Query`] and its lazily prepared BM25 state
@@ -2977,6 +2925,11 @@ impl SnapAccessCore {
         start_handle: Option<Bytes>,
         end_handle: Option<Bytes>,
     ) -> Result<Box<dyn ColumnarFilterReader>> {
+        if !self.read_columnar {
+            return Err(Error::Other(
+                format!("fts query: columnar reads are disabled for table {table_id}").into(),
+            ));
+        }
         let index_id = query_info.get_index_id();
         let tracked_index_layout = self
             .data
@@ -3001,25 +2954,15 @@ impl SnapAccessCore {
         validate_schema(&schema, &query).map_err(|e| {
             Error::Other(format!("fts query: output schema validation failed: {e}").into())
         })?;
-        if let Some(fts_reader) = self.new_fts_reader_inner(
+        self.new_fts_reader_inner(
             table_id,
-            query.clone(),
+            query,
             tracked_index_layout,
-            schema.clone(),
+            schema,
             read_ts,
             start_handle,
             end_handle,
-        )? {
-            Ok(fts_reader)
-        } else {
-            warn!(
-                "{} fallback to brute-force FTS reader for table_id {}",
-                self.tag, table_id
-            );
-            Ok(Box::new(
-                self.new_fts_reader_fallback(&query, schema, read_ts)?,
-            ))
-        }
+        )
     }
 
     pub fn new_vector_index_reader(
