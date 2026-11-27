@@ -3390,9 +3390,7 @@ mod tests {
                 let guard = match task_type {
                     RpcTaskType::StreamRecv => RpcGauge::new_with_recv_stream(pool),
                     RpcTaskType::StreamSend => RpcGauge::new_with_send_stream(pool),
-                    RpcTaskType::ServerDecode | RpcTaskType::ServerEncode => {
-                        unreachable!("codec tasks do not have a stream gauge")
-                    }
+                    _ => unreachable!("codec tasks do not have a stream gauge"),
                 };
                 assert_eq!(value(direction, pool), baseline + 1);
                 drop(guard);

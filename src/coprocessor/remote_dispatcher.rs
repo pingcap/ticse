@@ -24,7 +24,7 @@ use kvproto::{
     kvrpcpb::ExecDetailsV2,
     metapb,
 };
-use protobuf::Message;
+use protobuf::{Message, ProtobufResult};
 use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
@@ -34,10 +34,11 @@ use tikv_kv::Statistics;
 use tikv_util::{
     backoff::ExponentialBackoff,
     config::VersionTrack,
-    deadline::Deadline,
+    deadline::{Deadline, timeout_at},
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
-    memory::HeapSize,
+    memory::{HeapSize, MemoryQuota, OwnedAllocated},
     retry::sleep_async,
+    yatp_pool::RpcTaskMetricType,
 };
 use tipb::{DagRequest, ExecType, Executor, ExprType::ColumnRef};
 use txn_types::{TimeStamp, TsSet};
@@ -46,6 +47,10 @@ use crate::{
     coprocessor::{
         Error, MEMTRACE_ROOT, REQ_TYPE_DAG, ReqContext, RequestHandler, Result,
         decode_query_digest, metrics::*,
+    },
+    rpc_worker::{CodecHandle, CodecMethod, CodecTaskMetering, RpcTaskType},
+    server::{
+        config::RpcWorkerRuntimeConfig, metrics::RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC,
     },
     storage::{mvcc::NewerTsCheckState, txn::check_locks},
 };
@@ -247,6 +252,57 @@ pub async fn remote_handle_request_with_retry(
 #[derive(Clone)]
 pub struct RemoteContext {
     pub core: Arc<RemoteContextCore>,
+    rpc_codec: Option<Arc<RemoteCopRpcCodec>>,
+}
+
+struct RemoteCopRpcCodec {
+    handle: CodecHandle,
+    config: RpcWorkerRuntimeConfig,
+    /// The coprocessor memory quota, charged for response bodies that wait for
+    /// codec capacity.
+    memory_quota: Arc<MemoryQuota>,
+}
+
+impl RemoteCopRpcCodec {
+    /// Decodes a worker response body, offloading it to an RPC worker when
+    /// heavy-codec selects it.
+    ///
+    /// For an eligible body, the quota reservation follows the input and then
+    /// the result. If the quota cannot cover the body, inline decoding
+    /// requires an immediately available execution permit.
+    async fn decode(
+        &self,
+        keyspace_id: u32,
+        metering: Option<CodecTaskMetering>,
+        deadline: Deadline,
+        body: Vec<u8>,
+    ) -> Result<ProtobufResult<Response>> {
+        if !self.config.should_offload_codec(body.len()) {
+            return Ok(decode_remote_response(&body));
+        }
+        let mut queued_body_quota = OwnedAllocated::new(Arc::clone(&self.memory_quota));
+        if queued_body_quota.alloc(body.len()).is_err() {
+            RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC
+                .with_label_values(&[RpcTaskMetricType::RemoteCopDecode.label(), "memory_quota"])
+                .inc();
+            return self
+                .handle
+                .try_run_inline(keyspace_id, || decode_remote_response(&body))
+                .ok_or(Error::MemoryQuotaExceeded);
+        }
+        let dispatch = self.handle.dispatch_codec(
+            Some(keyspace_id),
+            RpcTaskType::RemoteCopDecode,
+            None,
+            metering,
+            (body, queued_body_quota),
+            RemoteCopCodec(self.config.clone()),
+        );
+        let ((output, _quota), _) = timeout_at(deadline, dispatch)
+            .await?
+            .map_err(|err| Error::Other(err.to_string()))?;
+        Ok(output)
+    }
 }
 
 impl Deref for RemoteContext {
@@ -383,7 +439,21 @@ impl RemoteContext {
                 total_cpu_ratio_override: std::sync::RwLock::new(None),
                 status_addr,
             }),
+            rpc_codec: None,
         }
+    }
+
+    pub(super) fn set_rpc_codec(
+        &mut self,
+        handle: CodecHandle,
+        config: RpcWorkerRuntimeConfig,
+        memory_quota: Arc<MemoryQuota>,
+    ) {
+        self.rpc_codec = Some(Arc::new(RemoteCopRpcCodec {
+            handle,
+            config,
+            memory_quota,
+        }));
     }
 
     pub fn active_worker_addr(&self) -> Option<String> {
@@ -925,6 +995,10 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
         self.fallback_cpu_token_observer = Some(observer);
     }
 
+    fn set_codec_metering(&mut self, metering: CodecTaskMetering) {
+        self.remote.set_codec_metering(metering);
+    }
+
     fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
         if let Some(local) = self.local.as_mut() {
             return local.set_copr_runtime_budget(budget);
@@ -992,6 +1066,32 @@ fn set_remote_cache_metadata(
     }
 }
 
+struct RemoteCopCodec(RpcWorkerRuntimeConfig);
+
+fn decode_remote_response(body: &[u8]) -> ProtobufResult<Response> {
+    let mut response = Response::default();
+    response.merge_from_bytes(body)?;
+    Ok(response)
+}
+
+/// The same reservation covers the queued body and the result awaiting
+/// delivery.
+type WithBodyQuota<T> = (T, OwnedAllocated);
+
+impl CodecMethod<WithBodyQuota<Vec<u8>>, WithBodyQuota<ProtobufResult<Response>>>
+    for RemoteCopCodec
+{
+    fn codec(
+        (body, quota): WithBodyQuota<Vec<u8>>,
+    ) -> (WithBodyQuota<ProtobufResult<Response>>, usize) {
+        ((decode_remote_response(&body), quota), body.len())
+    }
+
+    fn estimate_offload(&self, (body, _): &WithBodyQuota<Vec<u8>>) -> bool {
+        self.0.should_offload_codec(body.len())
+    }
+}
+
 pub struct RemoteDagDispatcher {
     req: kvproto::coprocessor::Request,
     snap: SnapAccess,
@@ -1002,6 +1102,8 @@ pub struct RemoteDagDispatcher {
     tag: String,
     exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
+    /// The endpoint's resource attribution for offloaded response decoding.
+    codec_metering: Option<CodecTaskMetering>,
 }
 
 impl RemoteDagDispatcher {
@@ -1025,6 +1127,7 @@ impl RemoteDagDispatcher {
             tag,
             exec_details: None,
             deadline,
+            codec_metering: None,
         }
     }
 
@@ -1047,6 +1150,24 @@ impl RemoteDagDispatcher {
             )?;
         }
         Ok(met_uncacheable_lock == NewerTsCheckState::Met)
+    }
+
+    /// Decodes the worker's response body, through the RPC codec dispatcher
+    /// when the endpoint shares one.
+    async fn decode_response(&self, body: Vec<u8>) -> Result<ProtobufResult<Response>> {
+        match &self.remote_ctx.rpc_codec {
+            Some(rpc_codec) => {
+                rpc_codec
+                    .decode(
+                        self.snap.get_keyspace_id(),
+                        self.codec_metering.clone(),
+                        self.deadline,
+                        body,
+                    )
+                    .await
+            }
+            None => Ok(decode_remote_response(&body)),
+        }
     }
 
     async fn dispatch(&self, deadline: Deadline) -> Result<(Vec<u8>, bool)> {
@@ -1128,8 +1249,9 @@ impl RequestHandler for RemoteDagDispatcher {
         match ret {
             Ok((data, met_newer_ts)) => {
                 let memory_size = data.capacity();
-                let mut resp = kvproto::coprocessor::Response::default();
-                resp.merge_from_bytes(&data).unwrap();
+                let mut resp = self.decode_response(data).await?.map_err(|err| {
+                    Error::Other(format!("{}: decode response failed: {err}", self.tag))
+                })?;
                 // The worker snapshot message does not carry the origin
                 // shard's write sequence. Veto worker-side cache admission if
                 // the origin observed newer data omitted from the serialized
@@ -1164,6 +1286,10 @@ impl RequestHandler for RemoteDagDispatcher {
         &mut self,
     ) -> Result<(Option<kvproto::coprocessor::Response>, bool)> {
         unimplemented!()
+    }
+
+    fn set_codec_metering(&mut self, metering: CodecTaskMetering) {
+        self.codec_metering = Some(metering);
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -2638,5 +2764,116 @@ mod tests {
         let limit_executor = executor.mut_limit();
         limit_executor.set_limit(limit);
         executor
+    }
+
+    #[test]
+    fn test_remote_response_waits_for_decode_only_within_memory_quota() {
+        use futures::{FutureExt as _, executor::block_on};
+        use tikv_util::time::Instant;
+
+        struct BlockingDecode;
+        impl<F: FnOnce()> CodecMethod<F, ()> for BlockingDecode {
+            fn estimate_offload(&self, _: &F) -> bool {
+                true
+            }
+
+            fn codec(block: F) -> ((), usize) {
+                block();
+                ((), 0)
+            }
+        }
+
+        const KEYSPACE_ID: u32 = 7;
+        // One read-pool thread lets the test hold back offloaded decodes.
+        let read_pool = crate::read_pool::build_keyspace_fair_read_pool(
+            "test-remote-cop-decode-quota",
+            &crate::config::UnifiedReadPoolConfig {
+                min_thread_count: 1,
+                max_thread_count: 1,
+                max_tasks_per_worker: 10,
+                auto_adjust_pool_size: false,
+                keyspace_fairness: crate::config::FairnessConfig {
+                    enabled: true,
+                    max_read_cpu_ratio: 0.0,
+                    use_wall_time: false,
+                    slice_precharge_us: 0,
+                    max_tasks_per_keyspace: 10,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            tikv_util::yatp_pool::KeyspaceQueuePolicy::Multilevel,
+        );
+        let rpc_config = RpcWorkerRuntimeConfig::new(
+            &crate::server::config::RpcWorkerConfig {
+                tasks: crate::server::config::RpcWorkerTasks::HEAVY_CODEC,
+                heavy_codec_threshold: tikv_util::config::ReadableSize::kb(1),
+                ..Default::default()
+            },
+            1,
+        );
+        let rpc_pool = crate::rpc_worker::RpcWorkerPoolHandle::new(read_pool.handle(), &rpc_config);
+        let new_codec = |quota_bytes: usize| RemoteCopRpcCodec {
+            handle: rpc_pool.codec_handle(),
+            config: rpc_config.clone(),
+            memory_quota: Arc::new(MemoryQuota::new(quota_bytes)),
+        };
+        let mut response = Response::default();
+        response.set_data(vec![7; 4096]);
+        let body = response.write_to_bytes().unwrap();
+        let deadline = Deadline::from_now(Duration::from_secs(30));
+        let skipped_for_quota = || {
+            RPC_WORKER_HEAVY_CODEC_OFFLOAD_SKIPPED_COUNTER_VEC
+                .with_label_values(&[RpcTaskMetricType::RemoteCopDecode.label(), "memory_quota"])
+                .get()
+        };
+        let skipped_before = skipped_for_quota();
+
+        // A BatchCommands decode in another keyspace holds the only codec permit.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut server_decode = Box::pin(rpc_pool.codec_handle().dispatch_codec(
+            Some(KEYSPACE_ID + 1),
+            RpcTaskType::ServerDecode,
+            None,
+            None,
+            move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            },
+            BlockingDecode,
+        ));
+        assert!(server_decode.as_mut().now_or_never().is_none());
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let small = new_codec(body.len() - 1);
+        let rejected = small
+            .decode(KEYSPACE_ID, None, deadline, body.clone())
+            .now_or_never();
+        assert!(matches!(rejected, Some(Err(Error::MemoryQuotaExceeded))));
+        assert_eq!(skipped_for_quota(), skipped_before + 1);
+        assert_eq!(small.memory_quota.in_use(), 0);
+
+        // Cancel after submission. Only the queued worker can release this body.
+        let large = new_codec(body.len());
+        let mut queued = Box::pin(large.decode(KEYSPACE_ID, None, deadline, body.clone()));
+        assert!(queued.as_mut().now_or_never().is_none());
+        drop(queued);
+        assert_eq!(large.memory_quota.in_use(), body.len());
+        release_tx.send(()).unwrap();
+        block_on(server_decode).unwrap();
+        let wait_start = Instant::now();
+        while large.memory_quota.in_use() != 0 {
+            assert!(wait_start.saturating_elapsed() < Duration::from_secs(10));
+            sleep(Duration::from_millis(10));
+        }
+
+        // With execution capacity available, both inline and offloaded decodes succeed.
+        for codec in [&small, &large] {
+            let decoded = block_on(codec.decode(KEYSPACE_ID, None, deadline, body.clone()));
+            assert_eq!(decoded.unwrap().unwrap(), response);
+        }
+        assert_eq!(large.memory_quota.in_use(), 0);
+        assert_eq!(skipped_for_quota(), skipped_before + 2);
     }
 }
