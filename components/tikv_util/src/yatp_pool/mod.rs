@@ -1115,6 +1115,10 @@ impl KeyspaceMetrics {
             return;
         }
         self.clear_inactive_keyspace_metrics(now_secs, Self::MAX_KEYSPACE_METRICS_INACTIVE_SECS);
+        self.refresh_keyspace_maintenance_gauges();
+    }
+
+    fn refresh_keyspace_maintenance_gauges(&self) {
         let last_maintain_unix = get_time().sec;
         let unregistered = self
             .handles
