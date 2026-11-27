@@ -92,6 +92,15 @@ impl KeyspaceManager {
         }
     }
 
+    fn cache_name(&self, keyspace_id: u32, name: String) {
+        let mut cache = self.global_cache.write().unwrap();
+        if let Some(previous) = cache.insert(keyspace_id, CachedName::new(Arc::new(name))) {
+            // Concurrent misses can trigger successive fetches. Retire the old
+            // flag so thread-local entries remain reachable by invalidation.
+            previous.valid.store(false, Ordering::Release);
+        }
+    }
+
     fn invalidate_name(&self, keyspace_id: u32) {
         if let Some(name) = self.global_cache.write().unwrap().remove(&keyspace_id) {
             name.valid.store(false, Ordering::Release);
@@ -136,8 +145,7 @@ impl KeyspaceManager {
             std::thread::spawn(move || {
                 if let Ok(meta) = pd_client.load_keyspace_by_id(keyspace_id) {
                     let name = meta.get_name().to_string();
-                    let mut cache = manager.global_cache.write().unwrap();
-                    cache.insert(keyspace_id, CachedName::new(Arc::new(name)));
+                    manager.cache_name(keyspace_id, name);
                 } else {
                     // Retired keyspaces and unallocated ranges have no tenant name.
                     info!("keyspace name by id not found"; "keyspace_id" => keyspace_id);
@@ -533,6 +541,26 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
+    }
+
+    #[test]
+    fn test_invalidation_after_repeated_cache_fill() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_global_state_for_test_isolation();
+        let manager = Arc::new(KeyspaceManager::new(Arc::new(MockPdClient::new(
+            vec![],
+            false,
+            false,
+        ))));
+        manager.cache_name(42, "old".to_owned());
+        assert_eq!(*manager.get_keyspace_name(42).unwrap(), "old");
+
+        // Concurrent misses can produce successive fetches of the same name.
+        // The thread-local entry still holds the first fetch's validity flag.
+        manager.cache_name(42, "old".to_owned());
+        manager.invalidate_name(42);
+        manager.cache_name(42, "new".to_owned());
+        assert_eq!(*manager.get_keyspace_name(42).unwrap(), "new");
     }
 
     #[test]
