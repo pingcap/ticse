@@ -1072,6 +1072,13 @@ Encryption flow.
   key should be handled by an explicit unsafe recovery flow rather than hidden
   peer lifecycle shortcuts.
 - Custom logs that are metadata only are not encrypted.
+- `SwitchMemTable` is also plaintext so it can follow a key-clearing
+  DestroyRange. Cleanup requires a replicated marker and full shard coverage.
+  It resets Peer encryption state during preprocessing and Applier state after
+  engine apply. Unmarked entries retain the key for later legacy ciphertext.
+- Pause whole-keyspace `UnsafeDestroyRange` calls and drain pending asynchronous
+  deletions before rolling upgrades or downgrades. Resume after all replicas and
+  metadata replay readers have the same DestroyRange cleanup semantics.
 
 Snapshot and encryption.
 - Snapshot change sets may carry encrypted properties.
@@ -1115,6 +1122,9 @@ Recover handler overview.
 - `RecoverHandler` loads region meta and raft state from rfengine.
 - It replays entries from applied index to last preprocessed index.
 - It uses `PreprocessRef` to keep metadata consistent during replay.
+- Whole-keyspace cleanup persists a full empty checkpoint at its Raft index
+  and term. Replacing the metadata base and diffs together lets normal and
+  parent recovery skip obsolete encrypted logs after the key is removed.
 - If replay reaches an encrypted raft command that cannot be parsed or
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region

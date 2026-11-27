@@ -21,9 +21,9 @@ use tikv_util::sys::SysQuota;
 use xorf::{BinaryFuse8, Filter};
 
 use super::{
+    TableIterator,
     builder::*,
     cache_item::{CacheItem, DataBlockHandle},
-    iterator::TableIterator,
 };
 use crate::{
     IoContext, WRITE_CF,
@@ -3049,6 +3049,125 @@ mod tests {
             }
             assert_eq!(rev_it.value().version, 9);
             assert!(rev_it.key().deref() <= k.as_bytes());
+        }
+    }
+
+    #[maybe_async::test]
+    async fn test_next_version_exhaustion_keeps_last_value() {
+        use crate::table::{BIT_DELETE, BIT_HAS_OLD_VERSION};
+
+        let entries: &[(&[u8], u64, u8, &[u8])] = &[
+            (b"a", 30, 0, b"latest-a"),
+            (b"a", 20, 0, b"older-a"),
+            (b"a", 10, 0, b"oldest-a"),
+            (b"b", 30, 0, b"latest-b"),
+            (b"b", 20, 0, b"older-b"),
+            (b"b", 10, BIT_DELETE, b""),
+        ];
+        let assert_entry = |iter: &TableIterator, index: usize| {
+            let (key, version, meta, payload) = entries[index];
+            let meta = meta
+                | if version == 30 {
+                    BIT_HAS_OLD_VERSION
+                } else {
+                    0
+                };
+            assert!(iter.valid());
+            assert_eq!(iter.key().deref(), key);
+            assert_eq!(iter.version(), version);
+            assert_eq!(iter.meta(), meta);
+            assert_eq!(iter.value_len(), payload.len());
+            let value = iter.value();
+            assert_eq!(value.version, version);
+            assert_eq!(value.meta, meta);
+            assert_eq!(value.user_meta(), &[key[0], version as u8]);
+            assert_eq!(value.get_value(), payload);
+        };
+
+        // Exercise adjacent keys in one old block and at an old-block boundary.
+        for block_size in [1, 4096] {
+            let mut builder = Builder::new(
+                1,
+                block_size,
+                NO_COMPRESSION,
+                0,
+                ChecksumType::default(),
+                None,
+            );
+            for &(key, version, meta, payload) in entries {
+                let encoded = Value::encode_buf(meta, &[key[0], version as u8], version, payload);
+                builder
+                    .add(
+                        InnerKey::from_inner_buf(key),
+                        &Value::decode(&encoded),
+                        None,
+                    )
+                    .unwrap();
+            }
+            let mut data = Vec::new();
+            builder.finish(0, &mut data).unwrap();
+            let table = SsTable::new(
+                Arc::new(file::InMemFile::new(1, data.into()).await),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap();
+            assert_eq!(
+                table.load_old_index(false).num_blocks(),
+                if block_size == 1 { 2 } else { 1 }
+            );
+
+            for reversed in [false, true] {
+                let mut iter = table.new_iterator(reversed, false);
+                iter.rewind().await;
+                for first in if reversed { [3, 0] } else { [0, 3] } {
+                    assert_entry(&iter, first);
+                    for index in first + 1..=first + 2 {
+                        let has_version = next_version!(iter).await;
+                        assert!(has_version);
+                        assert_entry(&iter, index);
+                    }
+                    // Repeated exhaustion must retain both the key and its last value.
+                    for _ in 0..2 {
+                        let has_version = next_version!(iter).await;
+                        assert!(!has_version);
+                        assert_entry(&iter, first + 2);
+                    }
+                    next!(iter).await;
+                }
+                assert!(!iter.valid());
+
+                // Seeking after exhaustion restarts at the latest version.
+                iter.seek(InnerKey::from_inner_buf(b"a")).await;
+                assert_entry(&iter, 0);
+                let has_version = next_version!(iter).await;
+                assert!(has_version);
+                assert_entry(&iter, 1);
+            }
+
+            // Returning to a key restarts its history, even if the old cursor
+            // was left on a later version before changing scan direction.
+            for exhaust_history in [false, true] {
+                let mut iter = table.new_iterator(false, false);
+                iter.rewind().await;
+                for index in 1..=2 {
+                    let has_version = next_version!(iter).await;
+                    assert!(has_version);
+                    assert_entry(&iter, index);
+                }
+                if exhaust_history {
+                    let has_version = next_version!(iter).await;
+                    assert!(!has_version);
+                }
+                next!(iter).await;
+                assert_entry(&iter, 3);
+                iter.set_reversed(true);
+                next!(iter).await;
+                assert_entry(&iter, 0);
+                let has_version = next_version!(iter).await;
+                assert!(has_version);
+                assert_entry(&iter, 1);
+            }
         }
     }
 

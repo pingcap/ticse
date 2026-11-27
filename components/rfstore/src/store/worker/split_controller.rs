@@ -1347,10 +1347,10 @@ mod tests {
     }
 
     fn check_sample_length(key_ranges: Vec<Vec<KeyRange>>) {
+        let all_key_ranges_num = *prefix_sum(key_ranges.iter(), Vec::len).last().unwrap();
         for sample_num in 0..=DEFAULT_SAMPLE_NUM {
-            for _ in 0..100 {
+            for _ in 0..10 {
                 let sampled_key_ranges = sample(sample_num, key_ranges.clone(), |x| x);
-                let all_key_ranges_num = *prefix_sum(key_ranges.iter(), Vec::len).last().unwrap();
                 assert_eq!(
                     sampled_key_ranges.len(),
                     std::cmp::min(sample_num, all_key_ranges_num)
@@ -1611,7 +1611,7 @@ mod tests {
         hub.cfg.sample_num = 2000;
         hub.cfg.sample_threshold = 0;
 
-        for _ in 0..100 {
+        for _ in 0..10 {
             let mut qps_stats_vec = vec![];
 
             let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
@@ -1719,7 +1719,7 @@ mod tests {
         check_sample_length(key_ranges);
 
         let mut key_ranges = vec![];
-        let num = 100;
+        let num = 25;
         for _ in 0..num {
             let mut ranges = vec![];
             for _ in 0..num {

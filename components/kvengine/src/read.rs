@@ -2036,6 +2036,14 @@ impl SnapAccessCore {
         self.data.keyspace_id
     }
 
+    /// Returns the API V2 keyspace only when it covers the snapshot's full
+    /// range. The cached ID alone identifies the start of the range.
+    pub fn single_txn_keyspace_id(&self) -> Option<u32> {
+        let start = ApiV2::get_u32_keyspace_id_by_key(self.get_start_key())?;
+        ApiV2::get_u32_keyspace_id_by_key(self.get_end_key())?;
+        (start == self.data.range.get_end_keyspace_id()).then_some(start)
+    }
+
     #[maybe_async::both]
     async fn seek_txn_file(&self, iter: &mut Box<dyn table::Iterator>, txn_file: &TxnFile) {
         if txn_file.smallest() < self.data.inner_start() {
@@ -2262,8 +2270,14 @@ impl SnapAccessCore {
         &self.data.limiter
     }
 
+    /// Returns whether columnar reads are enabled and the snapshot tracks this
+    /// table.
+    pub fn can_read_columnar_table(&self, table_id: i64) -> bool {
+        self.read_columnar && self.data.columnar_table_ids.contains(&table_id)
+    }
+
     pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
-        if !self.read_columnar || !self.data.columnar_table_ids.contains(&table_id) {
+        if !self.can_read_columnar_table(table_id) {
             return None;
         }
         let schema_file = self.data.schema_file.as_ref()?;

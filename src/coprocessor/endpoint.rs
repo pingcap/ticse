@@ -13,7 +13,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -100,7 +100,8 @@ use crate::{
         FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, ReadPoolTaskPollCpuRecorder,
         sync_read_pool_metrics_to_current_tracker,
     },
-    server::Config,
+    rpc_worker::CodecHandle,
+    server::{Config, config::RpcWorkerRuntimeConfig},
     storage::{
         self, Engine, Snapshot,
         config::{ReadRescheduleOptions, StorageRuntimeConfig},
@@ -415,7 +416,6 @@ struct CoprReadPoolPollCpuRecorder {
     resource_debug: bool,
     token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
     poll_cpu_us: AtomicU64,
-    finished: AtomicBool,
     resource_publisher: Arc<dyn ResourcePublisher>,
 }
 
@@ -442,7 +442,6 @@ impl CoprReadPoolPollCpuRecorder {
             resource_debug,
             token_handle: Mutex::new(None),
             poll_cpu_us: AtomicU64::new(0),
-            finished: AtomicBool::new(false),
             resource_publisher,
         }
     }
@@ -457,13 +456,13 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
         self.poll_cpu_us
             .fetch_add(duration_to_us(cpu_time), Ordering::AcqRel);
     }
+}
 
-    fn finish(&self) {
-        if self.finished.swap(true, Ordering::AcqRel) {
-            return;
-        }
-
-        let poll_cpu_us = self.poll_cpu_us.load(Ordering::Acquire);
+impl Drop for CoprReadPoolPollCpuRecorder {
+    fn drop(&mut self) {
+        // A synchronous decode can outlive the request deadline. Both tasks
+        // own this recorder until they have added their last CPU sample.
+        let poll_cpu_us = *self.poll_cpu_us.get_mut();
         if poll_cpu_us == 0 {
             return;
         }
@@ -473,7 +472,7 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
             .with_label_values(&[&keyspace_id])
             .observe(poll_cpu_us as f64 / 1_000_000.0);
 
-        if let Some(token_handle) = self.token_handle.lock().unwrap().clone() {
+        if let Some(token_handle) = self.token_handle.get_mut().unwrap() {
             token_handle.record_actual_usage(poll_cpu_us);
             let actual_cpu_us = token_handle.actual_used();
             if actual_cpu_us > token_handle.allocated() {
@@ -549,6 +548,12 @@ where
     } else {
         futures::join!(top, batch.collect())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopRequestMode {
+    Unary,
+    StoreBatch,
 }
 
 /// A pool to build and run Coprocessor request handlers.
@@ -866,6 +871,19 @@ impl<E: Engine> Endpoint<E> {
         self.remote_pool = Some(pool);
     }
 
+    /// Shares the server's RPC codec dispatcher with the configured remote
+    /// coprocessor endpoint. Response bodies that wait for the dispatcher are
+    /// charged to this endpoint's memory quota.
+    pub fn set_remote_coprocessor_codec(
+        &mut self,
+        handle: CodecHandle,
+        config: RpcWorkerRuntimeConfig,
+    ) {
+        if let Some(remote_ctx) = &mut self.remote_ctx {
+            remote_ctx.set_rpc_codec(handle, config, Arc::clone(&self.memory_quota));
+        }
+    }
+
     /// Configures the resource controller before building the remote
     /// coprocessor context.
     ///
@@ -914,12 +932,20 @@ impl<E: Engine> Endpoint<E> {
         &self,
         req: coppb::Request,
         peer: Option<String>,
+        mode: CopRequestMode,
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         let api_version = req.get_context().get_api_version();
         dispatch_api_version!(
             api_version,
-            self.parse_request_and_check_memory_locks_impl::<API>(req, peer, max_resp_size),
+            {
+                self.parse_request_and_check_memory_locks_impl::<API>(
+                    req,
+                    peer,
+                    mode,
+                    max_resp_size,
+                )
+            },
             Err(box_err!(
                 "API V3 is not supported on the cloud-engine branch"
             ))
@@ -934,6 +960,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         mut req: coppb::Request,
         peer: Option<String>,
+        mode: CopRequestMode,
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         // Filter before constructing ReqContext, checking memory locks, or
@@ -1003,8 +1030,17 @@ impl<E: Engine> Endpoint<E> {
                 } else {
                     ReqTag::index
                 };
-                let lazy_remote_pattern = self
-                    .remote_ctx
+                // Store batch children cannot carry a continuation. TiDB
+                // can also return early from top-task paging when it must
+                // retry a child, so hold the entire DAG batch local and
+                // build its handlers without paging.
+                let allow_paging = mode != CopRequestMode::StoreBatch;
+                let remote_ctx = if allow_paging {
+                    self.remote_ctx.clone()
+                } else {
+                    None
+                };
+                let lazy_remote_pattern = remote_ctx
                     .as_ref()
                     .filter(|ctx| {
                         ctx.cop_worker_provider
@@ -1029,14 +1065,15 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
-                let remote_ctx = self.remote_ctx.clone();
                 let paging_size = match req.get_paging_size() {
                     0 => None,
-                    i => Some(i),
+                    i if allow_paging => Some(i),
+                    _ => None,
                 };
                 let paging_size_bytes = match req.get_paging_size_bytes() {
                     0 => None,
-                    i => Some(i),
+                    i if allow_paging => Some(i),
+                    _ => None,
                 };
                 remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
                     &dag,
@@ -1077,7 +1114,11 @@ impl<E: Engine> Endpoint<E> {
                     let local_req_ctx = req_ctx.clone();
                     let local_region_info_accessor = region_info_accessor.clone();
                     let local_concurrency_manager = concurrency_manager.clone();
-                    let local_max_resp_size = max_resp_size;
+                    let local_max_resp_size = if allow_paging {
+                        max_resp_size
+                    } else {
+                        u64::MAX
+                    };
                     let local_paging_size = paging_size;
                     let local_paging_size_bytes = paging_size_bytes;
                     let local_is_cache_enabled = req.get_is_cache_enabled();
@@ -1508,8 +1549,15 @@ impl<E: Engine> Endpoint<E> {
     ) -> future::BoxFuture<'static, MemoryTraceGuard<coppb::Response>> {
         let tracker_guard = RequestTrackerGuard::new(&req);
         let tracker = tracker_guard.token;
+        let client_requested_paging =
+            req.get_paging_size() != 0 || req.get_paging_size_bytes() != 0;
+        let mode = if req.get_tasks().is_empty() {
+            CopRequestMode::Unary
+        } else {
+            CopRequestMode::StoreBatch
+        };
         let execute_batch_tasks_serially =
-            req.get_execute_batch_tasks_serially() && !req.get_tasks().is_empty();
+            req.get_execute_batch_tasks_serially() && mode == CopRequestMode::StoreBatch;
         let result_of_batch =
             self.process_batch_tasks(&mut req, &peer, execute_batch_tasks_serially);
         set_tls_tracker_token(tracker);
@@ -1520,6 +1568,7 @@ impl<E: Engine> Endpoint<E> {
             .parse_request_and_check_memory_locks(
                 req,
                 peer,
+                mode,
                 self.max_resp_size.load(Ordering::Relaxed),
             )
             .map(|parsed| self.handle_unary_request(parsed));
@@ -1539,6 +1588,11 @@ impl<E: Engine> Endpoint<E> {
                     )
                     .await;
                     let mut res = handle_res.unwrap_or_else(|e| make_error_response(e).into());
+                    // Remote execution can add a paging budget. TiDB restores
+                    // cached continuations only when the client requested paging.
+                    if !client_requested_paging && res.has_range() {
+                        res.set_can_be_cached(false);
+                    }
                     Self::fill_store_exec_details(&mut res, tracker);
                     attach_batch_task_outputs(res, batch_res)
                 }
@@ -1613,6 +1667,7 @@ impl<E: Engine> Endpoint<E> {
         let parsed = self.parse_request_and_check_memory_locks(
             request,
             peer,
+            CopRequestMode::StoreBatch,
             self.max_resp_size.load(Ordering::Relaxed),
         );
         (tracker_guard, parsed)
@@ -3037,6 +3092,7 @@ mod tests {
             None,
             copr.remote_ctx.clone(),
             tracker_token,
+            resource_metering::ResourceTagFactory::new_for_test().new_tag(&Default::default()),
             copr.resource_publisher.clone(),
             poll_cpu_recorder,
             fair_global_cpu_gate_active,
@@ -3947,6 +4003,63 @@ mod tests {
     }
 
     #[test]
+    fn test_store_batch_dag_paging_returns_complete_top_and_child_results() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let mut req = make_remote_test_dag_request(&engine, ExecType::TypeTableScan);
+        let scope =
+            api_version::ApiV2::get_txn_keyspace_prefix(req.get_context().get_keyspace_id());
+        let key = |handle| [scope.clone(), table::encode_row_key(1, handle)].concat();
+        for handle in 0..100 {
+            put_db9_committed_row(&mut engine, key(handle), vec![0], 10, 11);
+        }
+
+        let mut dag = DagRequest::default();
+        dag.merge_from_bytes(req.get_data()).unwrap();
+        let column = &mut dag.mut_executors()[0].mut_tbl_scan().mut_columns()[0];
+        column.set_pk_handle(true);
+        column.set_tp(tidb_query_datatype::FieldTypeTp::LongLong as i32);
+        dag.set_output_offsets(vec![0]);
+        req.set_data(dag.write_to_bytes().unwrap());
+        req.mut_ranges()[0].set_end(key(50));
+
+        let mut config = Config::default();
+        config.cop_max_resp_size = ReadableSize(1);
+        let copr = build_db9_test_endpoint_with_config(
+            engine,
+            config,
+            ConcurrencyManager::new(1.into()),
+            None,
+        );
+        let unary = block_on(copr.parse_and_handle_unary_request(req.clone(), None));
+        assert!(
+            unary.has_range(),
+            "expected the response-size threshold to trigger paging"
+        );
+
+        let mut child = coppb::StoreBatchTask::new();
+        child.set_task_id(42);
+        child.set_region_id(req.get_context().get_region_id());
+        child.set_peer(req.get_context().get_peer().clone());
+        child.set_region_epoch(req.get_context().get_region_epoch().clone());
+        child.mut_ranges().push(coppb::KeyRange {
+            start: key(50),
+            end: key(100),
+            ..Default::default()
+        });
+        req.mut_tasks().push(child);
+        let response = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(!response.has_range());
+        assert_eq!(response.get_batch_responses().len(), 1);
+        let child = &response.get_batch_responses()[0];
+        assert_eq!(child.get_task_id(), 42);
+        for data in [response.get_data(), child.get_data()] {
+            let mut output = tipb::SelectResponse::default();
+            output.merge_from_bytes(data).unwrap();
+            assert_eq!(output.get_output_counts(), &[50]);
+        }
+    }
+
+    #[test]
     fn test_remote_cop_scan_stats_distinguish_table_and_index_requests() {
         for (scan_type, expected_kind) in [
             (ExecType::TypeTableScan, RemoteCopRequestKind::Select),
@@ -4048,6 +4161,34 @@ mod tests {
             "mismatched cache version should still exercise the remote path, got: {}",
             remote_resp.get_other_error()
         );
+    }
+
+    #[test]
+    fn test_remote_continuation_cache_admission_uses_client_paging_budget() {
+        let mut page = coppb::Response::default();
+        page.mut_range().set_end(vec![1]);
+        page.set_can_be_cached(true);
+        let worker = ScriptedWorker::start(
+            vec![],
+            vec![(http::StatusCode::OK, page.write_to_bytes().unwrap())],
+        );
+        let engine = TestKvEngine::new().unwrap();
+        let mut copr = build_db9_test_endpoint(engine.clone());
+        copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_addr: worker.url.clone(),
+            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_load_aware: false,
+            ..KvEngineConfig::default()
+        })));
+
+        for (rows, bytes, cacheable) in [(0, 0, false), (1, 0, true), (0, 1, true)] {
+            let mut req = make_remote_cache_test_dag_request(&engine, u64::MAX);
+            req.set_paging_size(rows);
+            req.set_paging_size_bytes(bytes);
+            let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+            assert_eq!(resp.get_range(), page.get_range());
+            assert_eq!(resp.get_can_be_cached(), cacheable);
+        }
     }
 
     fn put_db9_committed_row<E: crate::storage::Engine>(
@@ -5388,7 +5529,7 @@ mod tests {
         req.mut_context().mut_resolved_locks().push(42);
 
         let parsed = copr
-            .parse_request_and_check_memory_locks(req, None, u64::MAX)
+            .parse_request_and_check_memory_locks(req, None, CopRequestMode::Unary, u64::MAX)
             .unwrap();
         assert_eq!(
             parsed.req_ctx.bypass_locks,
@@ -5817,7 +5958,12 @@ mod tests {
         req.set_cache_if_match_version(42);
 
         let parsed = copr
-            .parse_request_and_check_memory_locks(req.clone(), None, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                req.clone(),
+                None,
+                CopRequestMode::Unary,
+                u64::MAX,
+            )
             .unwrap();
         assert!(
             parsed.req_ctx.cache_match_version.is_none(),
@@ -6436,7 +6582,12 @@ mod tests {
         let (resume_tx, resume_rx) = mpsc::channel();
 
         let mut large_request = copr
-            .parse_request_and_check_memory_locks(index_request(25_000, 10), None, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                index_request(25_000, 10),
+                None,
+                CopRequestMode::Unary,
+                u64::MAX,
+            )
             .unwrap();
         let large_builder = large_request.execution_builder;
         let completed = completed_tx.clone();
@@ -6464,7 +6615,12 @@ mod tests {
         started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
         let mut small_request = copr
-            .parse_request_and_check_memory_locks(index_request(1, 20), None, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                index_request(1, 20),
+                None,
+                CopRequestMode::Unary,
+                u64::MAX,
+            )
             .unwrap();
         let small_builder = small_request.execution_builder;
         small_request.execution_builder = Box::new(move |snap, ctx| {
@@ -6547,8 +6703,8 @@ mod tests {
     fn test_handle_time() {
         use tikv_util::config::ReadableDuration;
 
-        /// Asserted that the snapshot can be retrieved in 500ms.
-        const SNAPSHOT_DURATION_MS: u64 = 500;
+        /// Asserted that the snapshot can be retrieved in 250ms.
+        const SNAPSHOT_DURATION_MS: u64 = 250;
 
         /// Asserted that the delay caused by OS scheduling other tasks is
         /// smaller than 200ms. This is mostly for CI.
@@ -6560,8 +6716,8 @@ mod tests {
         const COARSE_ERROR_MS: u64 = 50;
 
         /// The duration that payload executes.
-        const PAYLOAD_SMALL: u64 = 3000;
-        const PAYLOAD_LARGE: u64 = 6000;
+        const PAYLOAD_SMALL: u64 = 700;
+        const PAYLOAD_LARGE: u64 = 1200;
 
         let engine = TestEngineBuilder::new().build().unwrap();
 
@@ -6604,11 +6760,14 @@ mod tests {
             let mut wait_time: u64 = 0;
 
             // Request 1: Unary, success response.
-            let handler_builder = Box::new(|_, _: &_| {
-                Ok(
-                    UnaryFixture::new_with_duration(Ok(coppb::Response::default()), PAYLOAD_SMALL)
-                        .into_boxed(),
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let handler_builder = Box::new(move |_, _: &_| {
+                Ok(UnaryFixture::new_with_duration_and_start_signal(
+                    Ok(coppb::Response::default()),
+                    PAYLOAD_SMALL,
+                    started_tx.clone(),
                 )
+                .into_boxed())
             });
             let resp_future_1 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
@@ -6618,8 +6777,9 @@ mod tests {
             });
             let sender = tx.clone();
             thread::spawn(move || sender.send(block_on(resp_future_1).unwrap()).unwrap());
-            // Sleep a while to make sure that thread is spawn and snapshot is taken.
-            thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
+            // Wait until Request 1 holds the single read-pool worker before submitting
+            // Request 2.
+            started_rx.recv().unwrap();
 
             // Request 2: Unary, error response.
             let handler_builder = Box::new(|_, _: &_| {
@@ -6636,7 +6796,6 @@ mod tests {
             });
             let sender = tx.clone();
             thread::spawn(move || sender.send(block_on(resp_future_2).unwrap()).unwrap());
-            thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
 
             // Response 1
             let resp = rx.recv().unwrap();
@@ -6665,7 +6824,7 @@ mod tests {
                     .get_wait_wall_time_ms(),
                 wait_time + HANDLE_ERROR_MS + COARSE_ERROR_MS
             );
-            wait_time += PAYLOAD_SMALL - SNAPSHOT_DURATION_MS;
+            wait_time += PAYLOAD_SMALL;
 
             // Response 2
             let resp = rx.recv().unwrap();
@@ -6902,7 +7061,12 @@ mod tests {
         req.mut_context().set_resolved_locks(vec![10]);
         req.mut_context().set_committed_locks(vec![30]);
         let parsed = copr
-            .parse_request_and_check_memory_locks(req.clone(), None, u64::MAX)
+            .parse_request_and_check_memory_locks(
+                req.clone(),
+                None,
+                CopRequestMode::Unary,
+                u64::MAX,
+            )
             .unwrap();
         assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
         assert_eq!(parsed.req_ctx.access_locks, TsSet::Empty);
@@ -6917,7 +7081,7 @@ mod tests {
         req.mut_context()
             .set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
         let parsed = copr
-            .parse_request_and_check_memory_locks(req, None, u64::MAX)
+            .parse_request_and_check_memory_locks(req, None, CopRequestMode::Unary, u64::MAX)
             .unwrap();
         assert_eq!(parsed.req_ctx.access_locks, TsSet::from_u64s(vec![30]));
         assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
@@ -7024,6 +7188,43 @@ mod tests {
 
         let first_resp = rx.recv().unwrap().unwrap();
         assert!(first_resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_remote_decode_cpu_is_included_after_parent_finishes() {
+        struct Publisher(mpsc::Sender<ResourceEvent>);
+        impl ResourcePublisher for Publisher {
+            fn publish(&self, event: ResourceEvent) {
+                self.0.send(event).unwrap();
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let parent = Arc::new(CoprReadPoolPollCpuRecorder::new(
+            7,
+            0,
+            false,
+            Arc::new(Publisher(tx)),
+        ));
+        let worker = Arc::clone(&parent);
+        parent.observe_poll_cpu_time(Duration::from_millis(250));
+        parent.finish();
+        drop(parent);
+        assert!(rx.try_recv().is_err());
+        worker.observe_poll_cpu_time(Duration::from_millis(500));
+        drop(worker);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ResourceEvent::CollectMetric(Metric {
+                resource: Resource::Cpu {
+                    cpu_type: resource_control::CpuType::UnifiedReadPool,
+                    cpu_time: 0.75
+                },
+                scope: Scope::Keyspace { keyspace_id: 7 },
+                ..
+            }))
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -71,7 +71,10 @@ pub use self::{
     endpoint::Endpoint,
     error::{Error, Result},
 };
-use crate::storage::{Statistics, mvcc::TimeStamp};
+use crate::{
+    rpc_worker::CodecTaskMetering,
+    storage::{Statistics, mvcc::TimeStamp},
+};
 
 pub const REQ_TYPE_DAG: i64 = 103;
 pub const REQ_TYPE_ANALYZE: i64 = 104;
@@ -229,6 +232,9 @@ pub trait RequestHandler: Send {
         _observer: Box<dyn FnOnce(Arc<CpuTokenHandle>) + Send>,
     ) {
     }
+
+    /// Installs the request's resource attribution for offloaded codec work.
+    fn set_codec_metering(&mut self, _metering: CodecTaskMetering) {}
 
     /// Collects executor inputs for RUV2 billing.
     fn collect_executor_inputs(&self, _dest: &mut kvproto::kvrpcpb::ExecutorInputs) {

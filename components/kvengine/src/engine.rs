@@ -465,14 +465,56 @@ impl Engine {
         self.join_workers();
     }
 
-    /// Updates the memtables usages in bytes.
-    pub fn update_memtables_usage(&self, size: u64) {
+    /// Publishes memtable bytes sampled starting at `observed_at`.
+    ///
+    /// Capture the monotonic time with `Instant::now()` before the scan, not at
+    /// publication: slow statistics work must not make an older sample fresh.
+    pub fn update_memtables_usage(&self, size: u64, observed_at: Instant) {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
-        self.store_limiter.update_usage(
+        self.store_limiter.update_store_usage_at(
             &tag,
             size,
+            observed_at,
             tikv_util::sys::memory_usage_over_throttling_level,
         );
+    }
+
+    /// Refreshes the Store limiter from live memtable memory accounting.
+    ///
+    /// This deliberately avoids disk inspection and per-file statistics so a
+    /// foreground controller can refresh memory pressure independently of the
+    /// slower storage-statistics task. If the shard IDs or versions no longer
+    /// match, or a shard is busy replacing its data, keep the previous
+    /// observation and its timestamp.
+    pub fn refresh_store_memtable_pressure(&self) {
+        let observed_at = Instant::now();
+        let versions = self.collect_shard_id_vers();
+        let mut usage = 0u64;
+        for id_ver in &versions {
+            let Some(shard) = self
+                .get_shard(id_ver.id)
+                .filter(|shard| shard.ver == id_ver.ver)
+            else {
+                return;
+            };
+            let Ok(data) = shard.data.try_read() else {
+                return;
+            };
+            for memtable in &data.mem_tbls {
+                usage = usage.saturating_add(memtable.memory_usage());
+            }
+        }
+        let shards = self.shards.pin();
+        if versions.iter().any(|id_ver| {
+            shards
+                .get(&id_ver.id)
+                .is_none_or(|shard| shard.ver != id_ver.ver)
+        }) || versions.len() != shards.len()
+        {
+            return;
+        }
+        drop(shards);
+        self.update_memtables_usage(usage, observed_at);
     }
 
     /// Returns the hard limit of the memory usage of memtables.
@@ -2175,6 +2217,63 @@ mod tests {
 
         Arc::get_mut(&mut opts).unwrap().ia.disk_cap = 0_u64.into();
         assert!(!create_ia_ctx(opts, fs, FdCache::new(16)).is_enabled());
+    }
+
+    #[test]
+    fn test_refresh_store_memtable_pressure_tracks_live_writes() {
+        let (engine, _applier) = crate::test_engine::new_test_engine();
+        let old_scan_started = Instant::now();
+        let old_stats = engine.collect_store_usage_stats();
+        engine.refresh_store_memtable_pressure();
+        let before = engine.store_limiter.pressure_snapshot().unwrap();
+
+        let mut wb = WriteBatch::new(1);
+        wb.set_sequence(2);
+        wb.put(WRITE_CF, b"pressure", &[1; 4096], 0, &[], 1);
+        engine.write(&mut wb, &[]);
+        engine.refresh_store_memtable_pressure();
+        let after = engine.store_limiter.pressure_snapshot().unwrap();
+
+        assert!(after.usage > before.usage);
+        assert_eq!(
+            after.usage,
+            engine.collect_store_usage_stats().mem_tables_memory_usage
+        );
+        // The test engine deliberately disables enforcement. Refreshing its
+        // source observation must not silently turn throttling on.
+        assert!(after.speed_limit.is_infinite());
+        assert!(!engine.store_limiter.enabled());
+
+        // Reproduce the slow statistics task publishing its old memory sample
+        // after a newer foreground refresh. Its scan time must stay attached.
+        engine.update_memtables_usage(old_stats.mem_tables_memory_usage, old_scan_started);
+        let retained = engine.store_limiter.pressure_snapshot().unwrap();
+        assert_eq!(retained.usage, after.usage);
+        assert_eq!(retained.observed_at, after.observed_at);
+    }
+
+    #[test]
+    fn test_refresh_store_memtable_pressure_skips_busy_shard() {
+        let (engine, _applier) = crate::test_engine::new_test_engine();
+        engine.refresh_store_memtable_pressure();
+        let before = engine.store_limiter.pressure_snapshot().unwrap();
+
+        let mut wb = WriteBatch::new(1);
+        wb.set_sequence(2);
+        wb.put(WRITE_CF, b"pressure", &[1; 4096], 0, &[], 1);
+        engine.write(&mut wb, &[]);
+        let shard = engine.get_shard(1).unwrap();
+        {
+            let _changing_data = shard.data.write().unwrap();
+            engine.refresh_store_memtable_pressure();
+        }
+
+        let after = engine.store_limiter.pressure_snapshot().unwrap();
+        assert_eq!(after.observed_at, before.observed_at);
+        assert_eq!(after.usage, before.usage);
+
+        engine.refresh_store_memtable_pressure();
+        assert!(engine.store_limiter.pressure_snapshot().unwrap().usage > before.usage);
     }
 
     #[test]

@@ -60,6 +60,7 @@ pub const MAX_THREAD_REGISTER_RETRY: u32 = 10;
 /// specified future context. It is used in the main business logic of TiKV.
 ///
 /// [Future]: futures::Future
+#[derive(Clone)]
 pub struct ResourceMeteringTag {
     infos: Arc<TagInfos>,
     resource_tag_factory: ResourceTagFactory,
