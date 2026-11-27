@@ -175,7 +175,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         cfg: &Arc<VersionTrack<Config>>,
         security_mgr: &Arc<SecurityManager>,
         storage: Storage<RaftKv, L, F>,
-        copr: Endpoint<RaftKv>,
+        mut copr: Endpoint<RaftKv>,
         raft_router: T,
         resolver: S,
         env: Arc<Environment>,
@@ -214,6 +214,10 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             rpc_read_pool.get_normal_pool_size(),
         );
         let rpc_worker_pool = RpcWorkerPoolHandle::new(rpc_read_pool, &rpc_worker_runtime_config);
+        copr.set_remote_coprocessor_codec(
+            rpc_worker_pool.codec_handle(),
+            rpc_worker_runtime_config.clone(),
+        );
         let kv_service = KvService::new(
             store_id,
             storage,

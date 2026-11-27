@@ -1205,6 +1205,8 @@ pub struct RpcWorkerCodecMetrics {
     pub pool_name: String,
     /// Cached keyspace label used by all codec metric labels.
     pub keyspace_label: String,
+    /// Poll CPU histogram shared by stream and codec tasks.
+    pub poll_cpu_duration: HistogramVec,
     /// Combined async wait for keyspace backlog and global execution permits,
     /// in seconds. Excludes uncontended acquisitions and worker queueing.
     pub heavy_codec_permit_wait_duration: HistogramVec,
@@ -1214,7 +1216,7 @@ pub struct RpcWorkerCodecMetrics {
     /// Heavy-codec offload entries, including attempts later cancelled or
     /// failing to spawn.
     pub heavy_codec: IntCounterVec,
-    /// Actual bytes processed by server offloads, labeled by codec type.
+    /// Actual bytes processed by offloaded codecs, labeled by codec type.
     pub heavy_codec_bytes: HistogramVec,
 }
 
@@ -1233,15 +1235,17 @@ pub struct KeyspaceInnerMetrics {
     keyspace_task_wall_time_counter: Counter,
     /// Total time inside all polls of a completed task.
     keyspace_task_active_wall_duration: Histogram,
-    /// Per-type CPU time of one RPC worker task poll, indexed by task type.
-    rpc_worker_poll_cpu_duration: [Histogram; RpcTaskMetricType::COUNT],
-    /// Admission wait and processed-byte metrics for offloaded RPC codecs.
+    /// CPU time of each RPC receive task poll.
+    rpc_worker_stream_recv_poll_cpu_duration: Histogram,
+    /// CPU time of each RPC send task poll.
+    rpc_worker_stream_send_poll_cpu_duration: Histogram,
+    /// Metrics for offloaded RPC codecs.
     rpc_worker_codec: RpcWorkerCodecMetrics,
 }
 
 impl KeyspaceInnerMetrics {
-    /// Creates the complete per-keyspace metric set. Metric enablement is
-    /// controlled by installing `KeyspaceMetrics` on the pool.
+    /// Creates the per-keyspace metric set and caches the two stream poll
+    /// histograms. Codec histograms are created on first observation.
     pub fn new(
         fair_queue_keyspace_queue_len: Histogram,
         fair_queue_keyspace_task_slice_waits: Histogram,
@@ -1250,9 +1254,11 @@ impl KeyspaceInnerMetrics {
         keyspace_task_slice_cpu_duration: Histogram,
         keyspace_task_wall_time_counter: Counter,
         keyspace_task_active_wall_duration: Histogram,
-        rpc_worker_poll_cpu_duration: [Histogram; RpcTaskMetricType::COUNT],
         rpc_worker_codec: RpcWorkerCodecMetrics,
     ) -> Self {
+        let pool_name = rpc_worker_codec.pool_name.as_str();
+        let keyspace_label = rpc_worker_codec.keyspace_label.as_str();
+        let poll_cpu_duration = &rpc_worker_codec.poll_cpu_duration;
         Self {
             fair_queue_keyspace_queue_len,
             fair_queue_keyspace_task_slice_waits,
@@ -1261,7 +1267,16 @@ impl KeyspaceInnerMetrics {
             keyspace_task_slice_cpu_duration,
             keyspace_task_wall_time_counter,
             keyspace_task_active_wall_duration,
-            rpc_worker_poll_cpu_duration,
+            rpc_worker_stream_recv_poll_cpu_duration: poll_cpu_duration.with_label_values(&[
+                pool_name,
+                keyspace_label,
+                RpcTaskMetricType::StreamRecv.label(),
+            ]),
+            rpc_worker_stream_send_poll_cpu_duration: poll_cpu_duration.with_label_values(&[
+                pool_name,
+                keyspace_label,
+                RpcTaskMetricType::StreamSend.label(),
+            ]),
             rpc_worker_codec,
         }
     }
@@ -1328,8 +1343,30 @@ impl KeyspaceInnerMetricsHandle {
         cpu_duration: Duration,
     ) {
         self.renew_active();
-        self.metrics.rpc_worker_poll_cpu_duration[task_type as usize]
-            .observe(cpu_duration.as_secs_f64());
+        let seconds = cpu_duration.as_secs_f64();
+        match task_type {
+            RpcTaskMetricType::StreamRecv => self
+                .metrics
+                .rpc_worker_stream_recv_poll_cpu_duration
+                .observe(seconds),
+            RpcTaskMetricType::StreamSend => self
+                .metrics
+                .rpc_worker_stream_send_poll_cpu_duration
+                .observe(seconds),
+            RpcTaskMetricType::ServerDecode
+            | RpcTaskMetricType::ServerEncode
+            | RpcTaskMetricType::RemoteCopDecode => {
+                let codec = &self.metrics.rpc_worker_codec;
+                codec
+                    .poll_cpu_duration
+                    .with_label_values(&[
+                        &codec.pool_name,
+                        &codec.keyspace_label,
+                        task_type.label(),
+                    ])
+                    .observe(seconds);
+            }
+        }
     }
 
     /// Records the combined async permit wait once before codec execution.
@@ -1361,14 +1398,11 @@ impl KeyspaceInnerMetricsHandle {
         codec.heavy_codec.with_label_values(&labels).inc();
     }
 
-    /// Records actual bytes processed by `ServerDecode` or `ServerEncode`.
+    /// Records actual bytes processed by heavy-codec tasks.
     /// Stream receive/send task types do not record codec-byte samples.
     #[inline]
     pub fn observe_rpc_worker_heavy_codec_bytes(&self, task_type: RpcTaskMetricType, bytes: usize) {
-        if !matches!(
-            task_type,
-            RpcTaskMetricType::ServerDecode | RpcTaskMetricType::ServerEncode
-        ) {
+        if !task_type.is_codec() {
             return;
         }
         self.renew_active();
@@ -2110,16 +2144,10 @@ mod tests {
                     task_slice_cpu_duration.with_label_values(&[pool_name, keyspace_id]),
                     task_wall_time.with_label_values(&[pool_name, keyspace_id]),
                     task_active_wall_duration.with_label_values(&[pool_name, keyspace_id]),
-                    RpcTaskMetricType::ALL.map(|task_type| {
-                        rpc_worker_poll_cpu_duration.with_label_values(&[
-                            pool_name,
-                            keyspace_id,
-                            task_type.label(),
-                        ])
-                    }),
                     RpcWorkerCodecMetrics {
                         pool_name: pool_name.to_owned(),
                         keyspace_label: keyspace_id.to_owned(),
+                        poll_cpu_duration: rpc_worker_poll_cpu_duration.clone(),
                         heavy_codec_permit_wait_duration: heavy_codec_permit_wait_duration.clone(),
                         heavy_codec_backlog_at_entry: heavy_codec_backlog_at_entry.clone(),
                         heavy_codec: heavy_codec.clone(),
@@ -2142,22 +2170,12 @@ mod tests {
                 let _ = remove_heavy_codec_permit_wait_duration.remove_label_values(&labels);
                 let _ = remove_heavy_codec_backlog_at_entry.remove_label_values(&labels);
                 let _ = remove_heavy_codec.remove_label_values(&labels);
-                for task_type in [
-                    RpcTaskMetricType::ServerDecode,
-                    RpcTaskMetricType::ServerEncode,
-                ] {
-                    let _ = remove_heavy_codec_bytes.remove_label_values(&[
-                        pool_name,
-                        keyspace_id,
-                        task_type.label(),
-                    ]);
-                }
                 for task_type in RpcTaskMetricType::ALL {
-                    let _ = remove_rpc_worker_poll_cpu_duration.remove_label_values(&[
-                        pool_name,
-                        keyspace_id,
-                        task_type.label(),
-                    ]);
+                    let labels = [pool_name, keyspace_id, task_type.label()];
+                    let _ = remove_rpc_worker_poll_cpu_duration.remove_label_values(&labels);
+                    if task_type.is_codec() {
+                        let _ = remove_heavy_codec_bytes.remove_label_values(&labels);
+                    }
                 }
             },
         )
@@ -3863,18 +3881,16 @@ mod tests {
     }
 
     #[test]
-    fn test_rpc_task_metric_type_labels_and_enumeration() {
-        assert_eq!(RpcTaskMetricType::COUNT, 4);
+    fn test_rpc_task_metric_type_labels() {
         assert_eq!(
-            RpcTaskMetricType::ALL,
+            RpcTaskMetricType::ALL.map(RpcTaskMetricType::label),
             [
-                RpcTaskMetricType::StreamRecv,
-                RpcTaskMetricType::StreamSend,
-                RpcTaskMetricType::ServerDecode,
-                RpcTaskMetricType::ServerEncode,
+                "stream_recv",
+                "stream_send",
+                "server_decode",
+                "server_encode",
+                "client_decode",
             ]
         );
-        assert_eq!(RpcTaskMetricType::StreamRecv.label(), "stream_recv");
-        assert_eq!(RpcTaskMetricType::StreamSend.label(), "stream_send");
     }
 }
