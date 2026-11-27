@@ -3602,7 +3602,7 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
+        self.fsm.peer.on_persist_ready(self.ctx, ready);
     }
 
     pub(crate) fn on_prepared_change_set(

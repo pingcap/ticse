@@ -4424,9 +4424,14 @@ fn test_check_merge_once_after_initial_flush_ready_persists() {
         fsm.peer.handle_raft_ready(ctx, None);
         std::mem::take(&mut ctx.persist)
     };
+    let acknowledge = |fsm: &mut PeerFsm, ctx: &mut RaftContext, batch: PersistBatch| {
+        let ready = batch.persist_single_ready(&ctx.global.engines.raft);
+        let number = ready.ready_number;
+        PeerMsgHandler::new(fsm, ctx).handle_msgs(&mut vec![Box::new(PeerMsg::Persisted(ready))]);
+        number
+    };
     let batch = receive(&mut fsm, &mut ctx, append);
-    let append_ready = batch.persist_single_ready(&ctx.global.engines.raft);
-    fsm.peer.on_persist_ready(&mut ctx, append_ready);
+    acknowledge(&mut fsm, &mut ctx, batch);
     let earlier = receive(&mut fsm, &mut ctx, heartbeat.clone());
     let commit_flush = RaftMsg {
         commit: flush_index,
@@ -4439,16 +4444,14 @@ fn test_check_merge_once_after_initial_flush_ready_persists() {
         "preprocessing must wait for persistence"
     );
 
-    let earlier_ready = earlier.persist_single_ready(&ctx.global.engines.raft);
-    fsm.peer.on_persist_ready(&mut ctx, earlier_ready);
+    let earlier_ready = acknowledge(&mut fsm, &mut ctx, earlier);
     assert!(
         store_rx.is_empty(),
         "an earlier Ready cannot release the check"
     );
 
-    let flush_ready = flush.persist_single_ready(&ctx.global.engines.raft);
+    let flush_ready = acknowledge(&mut fsm, &mut ctx, flush);
     assert!(earlier_ready < flush_ready);
-    fsm.peer.on_persist_ready(&mut ctx, flush_ready);
     assert!(
         matches!(store_rx.try_recv(), Ok(StoreMsg::CheckMerge(id)) if id == region_id),
         "persisting the flush Ready must notify the source Region"
@@ -4456,9 +4459,8 @@ fn test_check_merge_once_after_initial_flush_ready_persists() {
     assert!(store_rx.is_empty(), "the flush must send exactly one check");
 
     let later = receive(&mut fsm, &mut ctx, commit_flush);
-    let later_ready = later.persist_single_ready(&ctx.global.engines.raft);
+    let later_ready = acknowledge(&mut fsm, &mut ctx, later);
     assert!(flush_ready < later_ready);
-    fsm.peer.on_persist_ready(&mut ctx, later_ready);
     assert!(
         store_rx.is_empty(),
         "a later Ready must not repeat the check"
