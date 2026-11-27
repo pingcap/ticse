@@ -191,10 +191,10 @@ pub fn invalidate_keyspace_name(keyspace_id: u32) {
     }
 }
 
-/// Refresh a keyspace name after local peer arrival, keyspace split, or
-/// snapshot. Fetching uses the existing asynchronous cache-miss path with one
-/// PD request in flight. If another fetch is running, the next lookup retries
-/// the miss.
+/// Refresh a keyspace name after local peer arrival or a complete-keyspace
+/// split. Fetching uses the existing asynchronous cache-miss path with one PD
+/// request in flight. If another fetch is running, the next lookup retries the
+/// miss.
 pub fn refresh_keyspace_name(keyspace_id: u32) {
     if let Some(manager) = KEYSPACE_MANAGER.read().unwrap().as_ref() {
         manager.refresh_name(keyspace_id);

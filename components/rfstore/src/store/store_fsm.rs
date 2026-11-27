@@ -948,8 +948,8 @@ impl StoreMeta {
         }
     }
 
-    // Used both when loading peers after restart and when applying Region
-    // changes, so split, merge and snapshot paths share the same accounting.
+    // Loading peers after restart and applying local Region changes share the
+    // same keyspace accounting.
     fn put_region(&mut self, region: Region, reason: RegionChangeReason) {
         let old_keyspace = self
             .region_map
@@ -968,16 +968,12 @@ impl StoreMeta {
             }
         }
         if let Some(id) = new_keyspace {
-            // A snapshot can skip the intermediate merged range. A split can
-            // form the new tenant's Region before an old local peer is removed.
-            // Refresh these paths even when the count has not reached zero.
+            // A split can form the new tenant's Region before an old local peer
+            // is removed. Refresh even when the count has not reached zero.
             let complete_keyspace_split = reason == RegionChangeReason::Split
                 && region.get_start_key() == encode_bytes(&ApiV2::get_txn_keyspace_prefix(id))
                 && region.get_end_key() == Self::keyspace_end_key(id);
-            if refresh_name
-                || complete_keyspace_split
-                || reason == RegionChangeReason::RestoreSnapshot
-            {
+            if refresh_name || complete_keyspace_split {
                 pd_client::keyspace::refresh_keyspace_name(id);
             }
         }
