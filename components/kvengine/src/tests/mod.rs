@@ -2660,9 +2660,9 @@ fn test_refresh_stats() {
     assert_eq!(load_u64(&shard.sst_max_ts), 150); // max(WRITE_CF, EXTRA_CF). TODO: test with mem tables.
     assert_eq!(shard.get_max_ts(), 150); // max(WRITE_CF, EXTRA_CF)
     assert_eq!(shard.get_estimated_kv_size(), 3780); // 100*27 + 120*9
-    assert_eq!(load_u64(&shard.lv2plus_max_ts), 102); // max(WRITE_CF & Level 2+)
-    assert_eq!(load_u64(&shard.lv2plus_tombs), 100); // WRITE_CF & Level 2+ only
-    assert_eq!(load_u64(&shard.lv2plus_entries_write_cf), 200); // WRITE_CF & Level 2+ only
+    let data = shard.get_data();
+    let gc = data.lv2plus_gc_stats();
+    assert_eq!((gc.max_ts, gc.latest_tombs, gc.entries), (102, 100, 200));
 }
 
 #[test]

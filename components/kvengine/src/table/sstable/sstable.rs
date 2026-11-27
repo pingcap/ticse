@@ -327,6 +327,8 @@ pub struct SsTableCore {
     pub entries: u32,
     pub old_entries: u32,
     pub tombs: u32,
+    /// Lower bound on deletions in the main (latest-version) records.
+    pub(crate) latest_tombs: u32,
     pub kv_size: u64,
     pub in_use_total_blob_size: u64,
     /// The bytes of inline values at least `min_blob_size` long, or `None` for
@@ -388,7 +390,8 @@ impl SsTableCore {
         let mut max_lock_ts = 0;
         let mut entries = 0;
         let mut old_entries = 0;
-        let mut tombs = 0;
+        let mut tombs: u32 = 0;
+        let mut latest_only_tombs = false;
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
         let mut blob_eligible_inline_size = None;
@@ -411,6 +414,9 @@ impl SsTableCore {
                 old_entries = parse_u32_property(val)?;
             } else if key == PROP_KEY_TOMBS {
                 tombs = parse_u32_property(val)?;
+            } else if key == PROP_KEY_OLD_KV_SIZE {
+                // This property postdates #5410, which excluded historical deletes from tombs.
+                latest_only_tombs = true;
             } else if key == PROP_KEY_KV_SIZE {
                 kv_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
@@ -424,6 +430,11 @@ impl SsTableCore {
             }
         }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
+        let latest_tombs = if latest_only_tombs {
+            tombs
+        } else {
+            tombs.saturating_sub(old_entries)
+        };
         let core = Self {
             file,
             cache,
@@ -437,6 +448,11 @@ impl SsTableCore {
             entries,
             old_entries,
             tombs,
+            latest_tombs: if latest_tombs <= entries {
+                latest_tombs
+            } else {
+                0
+            },
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
             blob_eligible_inline_size,
