@@ -2807,12 +2807,7 @@ impl Engine {
             info!("{} no upper level {} table", tag, level - 1);
             return None;
         }
-        let no_lower_tables: [sstable::SsTable; 0] = [];
-        let lower_tables: &[sstable::SsTable] = if is_bottommost_level {
-            &no_lower_tables
-        } else {
-            &scf.levels[level].tables
-        };
+        let lower_tables = scf.next_level_tables(level);
         let shard_bound = shard.data_bound();
         let upper_level_bound = upper_level.get_data_bound().unwrap();
         let upper_level_candidates = if file_gc {
@@ -2833,24 +2828,19 @@ impl Engine {
         };
 
         // Fork on trigger source so the size-driven pick keeps its
-        // max-ratio semantics; the shared expansion runs for both.
-        let mut pick = if file_gc {
-            self.pick_file_gc_l1_plus_input(
-                shard,
-                &upper_level_candidates,
-                lower_tables,
-                tag,
-                cf,
-                level,
-            )?
+        // max-ratio semantics.
+        let (mut pick, expand_neighbors) = if file_gc {
+            self.pick_file_gc_l1_plus_input(shard, scf, tag, cf, level)?
         } else {
-            Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?
+            let pick =
+                Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?;
+            (pick, true)
         };
         let trigger_kind = if file_gc { "file_gc" } else { "size" };
         // Skip the expansion for the in-place pick: with no lower tables its
         // ratio test degenerates and would swallow the whole level. One
         // reclaimable candidate per trigger is enough — the tick re-triggers.
-        if !is_bottommost_level {
+        if !is_bottommost_level && expand_neighbors {
             Self::expand_l1_plus_input(
                 &mut pick,
                 &upper_level_candidates,
@@ -2868,14 +2858,10 @@ impl Engine {
             lower_size,
             ..
         } = pick;
-        let upper_level_table_ids: Vec<_> = upper_level_candidates[upper_left_idx..upper_right_idx]
-            .iter()
-            .map(|t| t.id())
-            .collect();
-        let lower_level_table_ids: Vec<_> = lower_tables[lower_left_idx..lower_right_idx]
-            .iter()
-            .map(|t| t.id())
-            .collect();
+        let upper_tables = &upper_level_candidates[upper_left_idx..upper_right_idx];
+        let lower_tables = &lower_tables[lower_left_idx..lower_right_idx];
+        let upper_level_table_ids: Vec<_> = upper_tables.iter().map(|t| t.id()).collect();
+        let lower_level_table_ids: Vec<_> = lower_tables.iter().map(|t| t.id()).collect();
         // A file-level GC pick above `bottommost_level - 1` takes the
         // metadata-only move-down: the moved file stays inside the tick's
         // scan range and is re-picked one level lower on the next trigger.
@@ -2893,7 +2879,7 @@ impl Engine {
             comp.set_cf(cf as i32);
             comp.set_level(level as u32);
             comp.set_top_deletes(upper_level_table_ids);
-            let tbl_creates = upper_level_candidates[upper_left_idx..upper_right_idx]
+            let tbl_creates = upper_tables
                 .iter()
                 .map(|top_tbl| top_tbl.to_table_create(cf as usize, level + 1))
                 .collect::<Vec<_>>();
@@ -2902,24 +2888,11 @@ impl Engine {
             cs.set_compaction(comp);
             return Some(Ok(cs));
         }
-        let mut has_overlap = false;
-        let mut kr = KeyRange::default();
-        // The range for overlapping check should include both upper level and lower
-        // level.
-        kr.update(&upper_level_candidates[upper_left_idx..upper_right_idx]);
-        kr.update(&lower_tables[lower_left_idx..lower_right_idx]);
-        for lvl_idx in (level + 1)..scf.levels.len() {
-            let lh = &scf.levels[lvl_idx];
-            let (left, right) = kr.data_bound().get_overlap_data_sets(&lh.tables);
-            if left < right {
-                has_overlap = true;
-            }
-        }
         let bt_config = if cf as usize == WRITE_CF {
             let min_blob_size = self.opts.blob_table_build_options.min_blob_size;
-            let estimated_blob_size = upper_level_candidates[upper_left_idx..upper_right_idx]
+            let estimated_blob_size = upper_tables
                 .iter()
-                .chain(&lower_tables[lower_left_idx..lower_right_idx])
+                .chain(lower_tables)
                 .map(|t| estimate_blob_size(t, min_blob_size))
                 .sum();
             self.get_blob_table_build_options_for_inputs(shard, estimated_blob_size)
@@ -2931,13 +2904,13 @@ impl Engine {
         // wire slot an id goes into, so `FileMeta.level` must stay the table's real
         // level, which is what `can_use_ia()` tests. `upper_level` is
         // `scf.levels[level - 1]`, which holds level `level`.
-        for tbl in &upper_level_candidates[upper_left_idx..upper_right_idx] {
+        for tbl in upper_tables {
             req.input_files.insert(
                 tbl.id(),
                 FileMeta::from_table(&tbl.to_table_create(cf as usize, level)),
             );
         }
-        for tbl in &lower_tables[lower_left_idx..lower_right_idx] {
+        for tbl in lower_tables {
             req.input_files.insert(
                 tbl.id(),
                 FileMeta::from_table(&tbl.to_table_create(cf as usize, level + 1)),
@@ -2966,7 +2939,11 @@ impl Engine {
             cf,
             level: req_level,
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
-            keep_latest_obsolete_tombstone: has_overlap,
+            keep_latest_obsolete_tombstone: scf.has_overlap_below_inputs(
+                level,
+                upper_tables,
+                lower_tables,
+            ),
             upper_level: req_upper_ids,
             lower_level: req_lower_ids,
             sst_config,
@@ -2988,7 +2965,7 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
-    fn sum_tbl_size(tbls: &[sstable::SsTable]) -> u64 {
+    pub(crate) fn sum_tbl_size(tbls: &[sstable::SsTable]) -> u64 {
         tbls.iter().map(|tbl| tbl.size()).sum()
     }
 
@@ -3008,37 +2985,17 @@ impl Engine {
     fn pick_file_gc_l1_plus_input(
         &self,
         shard: &Shard,
-        candidates: &[sstable::SsTable],
-        lower_tables: &[sstable::SsTable],
+        scf: &ShardCf,
         tag: ShardTag,
         cf: isize,
         level: usize,
-    ) -> Option<L1PlusInputPick> {
+    ) -> Option<(L1PlusInputPick, bool)> {
+        let candidates = &scf.get_level(level).tables;
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
-        let ratio_threshold = self.opts.file_gc_compaction_ratio();
-        let max_overlap_ratio = self.opts.file_gc_compaction_max_overlap_ratio();
-        let mut best_idx: Option<usize> = None;
-        let mut best_ratio = 0.0_f64;
-        for (i, tbl) in candidates.iter().enumerate() {
-            if tbl.max_ts > gc_safe_point {
-                continue;
-            }
-            let Some(ratio) = file_gc_ratio(tbl) else {
-                continue;
-            };
-            if ratio < ratio_threshold {
-                continue;
-            }
-            if file_gc_overlap_ratio(tbl.data_bound(), tbl.size(), lower_tables) > max_overlap_ratio
-            {
-                continue;
-            }
-            if ratio > best_ratio {
-                best_ratio = ratio;
-                best_idx = Some(i);
-            }
-        }
-        let Some(candidate_idx) = best_idx else {
+        let lower_tables = scf.next_level_tables(level);
+        let Some((candidate_idx, candidate)) =
+            shard.pick_file_gc_candidate(scf, level, gc_safe_point)
+        else {
             debug!(
                 "{} file-gc candidate disappeared between tick and pick L{} CF{}",
                 tag, level, cf;
@@ -3054,9 +3011,9 @@ impl Engine {
             "{} pick file-gc candidate L{} CF{}",
             tag, level, cf;
             "candidate_id" => tbl.id(),
-            "ratio" => best_ratio,
+            "ratio" => candidate.reclaim_ratio,
         );
-        Some(L1PlusInputPick {
+        let pick = L1PlusInputPick {
             upper_left_idx: candidate_idx,
             upper_right_idx: candidate_idx + 1,
             upper_size,
@@ -3064,7 +3021,8 @@ impl Engine {
             lower_right_idx: right,
             lower_size,
             ratio: Self::calc_ratio(upper_size, lower_size),
-        })
+        };
+        Some((pick, candidate.expand_neighbors))
     }
 
     /// Size-driven seed pick for L1Plus: the upper-level table with max
@@ -4519,16 +4477,22 @@ struct L1PlusInputPick {
 }
 
 /// Overlap ratio of a file-GC candidate against `lower_tables`:
-/// `overlap-size / candidate-size`. Shared by the overlap gate, the picker
-/// re-check, and the obsolete-file diagnostic so all read the identical value.
+/// `overlap-size / candidate-size`. Counts each intersecting SST in full.
 pub(crate) fn file_gc_overlap_ratio(
     bound: DataBound<'_>,
     candidate_size: u64,
     lower_tables: &[SsTable],
 ) -> f64 {
     let (left, right) = bound.get_overlap_data_sets(lower_tables);
-    let overlap_size: u64 = lower_tables[left..right].iter().map(|t| t.size()).sum();
-    overlap_size as f64 / candidate_size.max(1) as f64
+    file_gc_overlap_byte_ratio(
+        candidate_size,
+        Engine::sum_tbl_size(&lower_tables[left..right]),
+    )
+}
+
+/// Shared byte ratio for candidate selection and obsolete-file diagnostics.
+pub(crate) fn file_gc_overlap_byte_ratio(candidate_size: u64, overlap_bytes: u64) -> f64 {
+    overlap_bytes as f64 / candidate_size.max(1) as f64
 }
 
 /// File-level reclaimable ratio of an L1+ SSTable: the share of physical
@@ -4551,7 +4515,8 @@ pub(crate) fn l0_file_gc_ratio(tbl: &sstable::L0Table) -> Option<f64> {
 /// Scheduling score for a file-level GC compaction, strictly below foreground
 /// L0/L1 (score > 1.0): with ratio in [0.3, 1.0] this lands in [0.69, 0.90].
 pub(crate) fn file_gc_priority_score(ratio: f64) -> f64 {
-    0.6 + 0.3 * ratio
+    // Legacy SSTs can count a historical deletion in both tombs and old entries.
+    0.6 + 0.3 * ratio.min(1.0)
 }
 
 /// Per-node rate limiter for file-level GC compaction triggers. One bucket for
@@ -4779,42 +4744,6 @@ impl PartialEq for CompactionPriority {
 }
 
 impl Eq for CompactionPriority {}
-
-#[derive(Clone, Default)]
-pub(crate) struct KeyRange {
-    pub left: Bytes,
-    pub right: Bytes,
-}
-
-impl KeyRange {
-    pub(crate) fn left_key(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.left)
-    }
-
-    pub(crate) fn right_key(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.right)
-    }
-
-    pub(crate) fn update(&mut self, tables: &[SsTable]) {
-        if tables.is_empty() {
-            return;
-        }
-        let lower_smallest = tables.first().unwrap().smallest();
-        if self.left.is_empty() || lower_smallest < self.left_key() {
-            self.left = Bytes::copy_from_slice(lower_smallest.deref());
-        }
-        let lower_biggest = tables.last().unwrap().biggest();
-        if lower_biggest > self.right_key() {
-            self.right = Bytes::copy_from_slice(lower_biggest.deref());
-        }
-    }
-}
-
-impl BoundedDataSet for KeyRange {
-    fn data_bound(&self) -> DataBound<'_> {
-        DataBound::new(self.left_key(), self.right_key(), true)
-    }
-}
 
 /// `streamed_inputs` is `Some` only when `tbl_ids` form ONE SST level in key
 /// order, the group `open_inputs` opened them as. Ids it did not open, and
