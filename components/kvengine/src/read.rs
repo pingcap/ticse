@@ -2704,14 +2704,6 @@ impl SnapAccessCore {
                 index_def,
             )
             .map_err(|e| Error::Other(e.into()))?;
-        if tracked_index_fields.is_empty()
-            || tracked_index_fields.len() != tracked_index_layout.index_layout.fields().len()
-        {
-            return Err(Error::Other(
-                format!("fts query: invalid field count for index {index_id} on table {table_id}")
-                    .into(),
-            ));
-        }
 
         let mut seen_col_ids = HashSet::with_capacity(tracked_index_fields.len());
         let mut columns = Vec::with_capacity(tracked_index_fields.len());
@@ -2808,11 +2800,20 @@ impl SnapAccessCore {
         ))
     }
 
-    fn new_fts_reader_inner(
+    /// Creates an FTS reader after building a fresh execution query against
+    /// this shard snapshot's physical index layout for `table_id`.
+    ///
+    /// Columnar reads must be enabled and the index definition must match the
+    /// tracked layout.
+    ///
+    /// The request-level [`tipb::FtsQueryInfo`] may be shared by callers, but
+    /// the resulting [`Query`] and its lazily prepared BM25 state
+    /// are scoped to this reader construction.
+    pub fn new_fts_reader(
         &self,
+        _runtime: &Handle,
         table_id: i64,
-        query: Query,
-        tracked_index_layout: TrackedIndexLayout,
+        query_info: &tipb::FtsQueryInfo,
         output_schema: Schema,
         read_ts: u64,
         // Optional handle bounds for pruning FTS index search.
@@ -2823,11 +2824,38 @@ impl SnapAccessCore {
         start_handle: Option<Bytes>,
         end_handle: Option<Bytes>,
     ) -> Result<Box<dyn ColumnarFilterReader>> {
-        let delta_index_schema = self.new_fts_delta_index_schema(
-            table_id,
-            query.info().get_index_id(),
-            &tracked_index_layout,
-        )?;
+        if !self.read_columnar {
+            return Err(Error::Other(
+                format!("fts query: columnar reads are disabled for table {table_id}").into(),
+            ));
+        }
+        let index_id = query_info.get_index_id();
+        let tracked_index_layout = self
+            .data
+            .fts_levels
+            .tracked_index_layout(table_id, index_id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::Other(
+                    format!(
+                        "fts query: layout resolution failed: unresolved tracked FTS layout for query: table_id {}, index_id {}",
+                        table_id, index_id
+                    )
+                    .into(),
+                )
+            })?;
+        let query = Query::new_with_index_layout(
+            query_info.clone(),
+            &tracked_index_layout.index_fields,
+            &tracked_index_layout.index_layout,
+        )
+        .map_err(|e| Error::Other(format!("fts query: construction failed: {e}").into()))?;
+        validate_schema(&output_schema, &query).map_err(|e| {
+            Error::Other(format!("fts query: output schema validation failed: {e}").into())
+        })?;
+        let delta_index_schema =
+            self.new_fts_delta_index_schema(table_id, index_id, &tracked_index_layout)?;
+
         // FTS reader chain overview (handles are int/common depending on schema):
         //
         //   A) Indexed hits (source columns=ignored placeholders, Score=from index)
@@ -2899,70 +2927,6 @@ impl SnapAccessCore {
         )?;
 
         Ok(Box::new(join))
-    }
-
-    /// Creates an FTS reader after building a fresh execution query against
-    /// this shard snapshot's physical index layout for `table_id`.
-    ///
-    /// Columnar reads must be enabled and the index definition must match the
-    /// tracked layout.
-    ///
-    /// The request-level [`tipb::FtsQueryInfo`] may be shared by callers, but
-    /// the resulting [`Query`] and its lazily prepared BM25 state
-    /// are scoped to this reader construction.
-    pub fn new_fts_reader(
-        &self,
-        _runtime: &Handle,
-        table_id: i64,
-        query_info: &tipb::FtsQueryInfo,
-        schema: Schema,
-        read_ts: u64,
-        // Optional handle bounds for pruning FTS index search.
-        //
-        // NOTE: int handles are encoded in TiDB row-key format (memcomparable i64,
-        // i.e. `IntPk::encode`), NOT the columnar in-block format (i64 little-endian).
-        // Common handles are raw bytes.
-        start_handle: Option<Bytes>,
-        end_handle: Option<Bytes>,
-    ) -> Result<Box<dyn ColumnarFilterReader>> {
-        if !self.read_columnar {
-            return Err(Error::Other(
-                format!("fts query: columnar reads are disabled for table {table_id}").into(),
-            ));
-        }
-        let index_id = query_info.get_index_id();
-        let tracked_index_layout = self
-            .data
-            .fts_levels
-            .tracked_index_layout(table_id, index_id)
-            .cloned()
-            .ok_or_else(|| {
-                Error::Other(
-                    format!(
-                        "fts query: layout resolution failed: unresolved tracked FTS layout for query: table_id {}, index_id {}",
-                        table_id, index_id
-                    )
-                    .into(),
-                )
-            })?;
-        let query = Query::new_with_index_layout(
-            query_info.clone(),
-            &tracked_index_layout.index_fields,
-            &tracked_index_layout.index_layout,
-        )
-        .map_err(|e| Error::Other(format!("fts query: construction failed: {e}").into()))?;
-        validate_schema(&schema, &query).map_err(|e| {
-            Error::Other(format!("fts query: output schema validation failed: {e}").into())
-        })?;
-        self.new_fts_reader_inner(
-            table_id,
-            query,
-            tracked_index_layout,
-            schema,
-            read_ts,
-            start_handle,
-            end_handle,
-        )
     }
 
     pub fn new_vector_index_reader(
