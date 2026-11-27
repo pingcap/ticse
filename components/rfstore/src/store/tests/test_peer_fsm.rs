@@ -2960,7 +2960,8 @@ fn test_half_split_range_respects_auto_split_disable_but_admin_can_split() {
     let check_split = CHECK_SPLIT_COUNTER_VEC.with_label_values(&["all"]);
     let checked = check_split.get();
     let bucket = LOAD_BASE_SPLIT_EVENT.fallback_bucket.get();
-    let failed = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+    let dispatch_failed = LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get();
+    let split_failed = LOAD_BASE_SPLIT_EVENT.split_failed.get();
     // With no buckets the range would dispatch SST work. With buckets it would
     // split at m.
     PeerMsgHandler::new(&mut fsm, &mut ctx)
@@ -2974,7 +2975,11 @@ fn test_half_split_range_respects_auto_split_disable_but_admin_can_split() {
     CHECK_SPLIT_COUNTER.flush();
     assert_eq!(check_split.get(), checked);
     assert_eq!(LOAD_BASE_SPLIT_EVENT.fallback_bucket.get(), bucket);
-    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed + 2);
+    assert_eq!(
+        LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+        dispatch_failed + 2
+    );
+    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), split_failed);
 
     handler.on_schedule_half_split_region(
         epoch.clone(),

@@ -2486,7 +2486,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         if self.ctx.global.split_validator.is_disabled(region_id) {
-            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
             return;
         }
 
