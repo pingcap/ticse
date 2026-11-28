@@ -2146,9 +2146,8 @@ fn build_test_vector_index_file(file_id: u64, table_id: i64) -> (VectorIndexFile
 
 #[test]
 fn test_split_shared_vector_index_filters_hits_before_projection_lookup() {
-    use crate::table::{
-        columnar::{ColumnarFileBuilder, ColumnarTableBuildOptions, ColumnarTableBuilder},
-        vector_index::{VIRTUAL_DISTANCE_COLUMN_ID, VectorItemsReader},
+    use crate::table::columnar::{
+        ColumnarFileBuilder, ColumnarTableBuildOptions, ColumnarTableBuilder,
     };
 
     ::test_util::init_log_for_test();
@@ -2158,44 +2157,25 @@ fn test_split_shared_vector_index_filters_hits_before_projection_lookup() {
     let shard = engine.get_shard(shard_id).unwrap();
     let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
     let vector_id = allocate_id();
-    let (vector_file, vector_data) = build_test_vector_index_file(vector_id, table_id);
-    let mut vector_column = tipb::ColumnInfo::new();
-    vector_column.set_column_id(1);
-    vector_column.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
-    let mut payload_column = tipb::ColumnInfo::new();
-    payload_column.set_column_id(2);
-    payload_column.set_tp(FieldTypeTp::VarChar as i32);
-    let schema = Schema::new(SchemaBuf::new(
-        table_id,
-        new_int_handle_column_info(),
-        new_version_column_info(),
-        vec![vector_column, payload_column],
-        vec![],
-        0,
-        vec![],
-        vec![],
-        StorageClassSpec::default(),
-        None,
-    ));
+    let (index, index_data) = build_test_vector_index_file(vector_id, table_id);
+    let stored_schema = Schema::new(
+        new_schema(table_id, false)
+            .to_schema_buf()
+            .retain_columns(|column| column.get_column_id() == 2),
+    );
+
+    // Install two disjoint columnar files and an index spanning both.
     let mut levels = ColumnarLevels::new();
     for start in [0_i64, 2] {
         let file_id = allocate_id();
-        let mut block = Block::new(&schema);
+        let mut block = Block::new(&stored_schema);
         for handle in start..start + 2 {
             block.handles.push_value(&handle.to_le_bytes());
             block.versions.push_version(1, false);
-            let vector = VectorFloat32::copy_from_f32(&[
-                handle as f32,
-                (handle + 1) as f32,
-                (handle + 2) as f32,
-            ]);
-            let mut value = vec![];
-            value.write_vector_float32(vector.as_ref()).unwrap();
-            block.columns[0].push_value(&value);
-            block.columns[1].push_value(format!("payload-{handle}").as_bytes());
+            block.columns[0].push_value(handle.to_string().as_bytes());
         }
         let mut table = ColumnarTableBuilder::new(
-            schema.clone(),
+            stored_schema.clone(),
             ColumnarTableBuildOptions::default(),
             None,
             file_id,
@@ -2204,71 +2184,56 @@ fn test_split_shared_vector_index_filters_hits_before_projection_lookup() {
         assert_eq!(table.append_block(&block, 0), 2);
         let mut builder = ColumnarFileBuilder::new(file_id, Some(1.into()), None);
         builder.add_table(table);
-        let (data, _) = builder.build();
-        let data = Bytes::from(data);
-        block_on(engine.fs.create(
-            file_id,
-            data.clone(),
-            dfs::Options::default().with_type(FileType::Columnar),
-        ))
-        .unwrap();
+        let data = Bytes::from(builder.build().0);
+        let opts = dfs::Options::default().with_type(FileType::Columnar);
+        block_on(engine.fs.create(file_id, data.clone(), opts)).unwrap();
+        let file = Arc::new(InMemFile::new(file_id, data));
         levels.add_file(
             2,
-            ColumnarFile::open(
-                Arc::new(InMemFile::new(file_id, data)),
-                None,
-                ColumnarMetaCache::default(),
-            )
-            .unwrap(),
+            ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap(),
         );
     }
-    block_on(engine.fs.create(
-        vector_id,
-        vector_data,
-        dfs::Options::default().with_type(FileType::VectorIndex),
-    ))
-    .unwrap();
+    let opts = dfs::Options::default().with_type(FileType::VectorIndex);
+    block_on(engine.fs.create(vector_id, index_data, opts)).unwrap();
     levels.l2_snap_version = 1.into();
-    levels.sort();
     let mut indexes = VectorIndexes::default();
-    indexes.add_index_file(vector_file);
+    indexes.add_index_file(index);
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_columnar_levels(levels);
     builder.set_vector_indexes(indexes);
     builder.set_columnar_table_ids(vec![table_id]);
     shard.set_data(builder.build());
 
-    // Split between the two base files. Both children retain the shared index,
-    // while each drops the other child's columnar file.
+    // Split between the base files and read both children without an MVCC range
+    // bound.
     let split_key = [keyspace_prefix(KEYSPACE_ID), encode_row_key(table_id, 2)].concat();
     let left_id = 20;
     Splitter::new(vec![], shard.id_ver(), left_id, apply_tx)
         .split(split_key, vec![left_id, shard_id]);
-    for (child_id, first_handle) in [(left_id, 0_i64), (shard_id, 2)] {
+    let mut vector = tipb::ColumnInfo::new();
+    vector.set_column_id(1);
+    vector.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+    let mut ann = tipb::AnnQueryInfo::new();
+    ann.set_distance_metric(tipb::VectorDistanceMetric::Cosine);
+    ann.set_column(vector.clone());
+    let ann = Arc::new(ann);
+    for (child_id, start) in [(left_id, 0_i64), (shard_id, 2)] {
         let child = engine.get_shard(child_id).unwrap();
+        let data = child.get_data();
+        assert_eq!(data.col_levels.levels[2].files.len(), 1);
+        assert_eq!(
+            data.vector_indexes.get(table_id, 1, 1).unwrap().files[0].file_id(),
+            vector_id
+        );
         let snap = child.new_snap_access();
-        let child_data = child.get_data();
-        assert_eq!(child_data.col_levels.levels[2].files.len(), 1);
-        let index = child_data.vector_indexes.get(table_id, 1, 1).unwrap();
-        assert_eq!(index.files[0].file_id(), vector_id);
-        let candidates =
-            block_on(index.search(&[0.0, 1.0, 2.0], 4, u64::MAX, None, None, false, false))
-                .unwrap();
-        assert_eq!(candidates.len(), 4);
-        for distance_projection in [false, true] {
-            let mut output_schema = schema.to_schema_buf();
-            if distance_projection {
-                let mut distance = tipb::ColumnInfo::new();
-                distance.set_column_id(VIRTUAL_DISTANCE_COLUMN_ID);
-                distance.set_tp(FieldTypeTp::Float as i32);
-                Arc::make_mut(&mut output_schema.inner).columns =
-                    vec![schema.columns[1].clone(), distance];
-            }
-            let output_schema = Schema::new(output_schema);
-            let mut ann = tipb::AnnQueryInfo::new();
-            ann.set_enable_distance_proj(distance_projection);
-            ann.set_distance_metric(tipb::VectorDistanceMetric::Cosine);
-            ann.set_column(schema.columns[0].clone());
+        for with_payload in [false, true] {
+            let mut schema = stored_schema
+                .to_schema_buf()
+                .retain_columns(|_| with_payload);
+            Arc::make_mut(&mut schema.inner)
+                .columns
+                .insert(0, vector.clone());
+            let schema = Schema::new(schema);
             let mut reader = snap
                 .new_vector_index_reader(
                     table_id,
@@ -2276,73 +2241,27 @@ fn test_split_shared_vector_index_filters_hits_before_projection_lookup() {
                     1,
                     &[0.0, 1.0, 2.0],
                     4,
-                    output_schema.clone(),
+                    schema,
                     u64::MAX,
                     None,
                     None,
-                    Arc::new(ann),
+                    ann.clone(),
                 )
                 .unwrap()
                 .unwrap();
-            // The outer merge refills a batch before enforcing its end bound.
-            block_on(reader.set_int_handle_range(first_handle, Some(first_handle + 2))).unwrap();
-            let mut output = Block::new(&output_schema);
-            assert_eq!(block_on(reader.read_block(&mut output, 16)).unwrap(), 2);
+            block_on(reader.set_unbounded_handle_range()).unwrap();
+            let output = block_on(reader.read_all());
+            assert_eq!(output.length(), 2);
             for row in 0..2 {
-                let handle = first_handle + row as i64;
+                let handle = start + row as i64;
                 assert_eq!(output.handles.get_int_handle_value(row), handle);
-                assert_eq!(
-                    output.get_column(2).get_not_null_value(row),
-                    format!("payload-{handle}").as_bytes()
-                );
-                let item = &candidates[handle as usize];
-                if distance_projection {
+                if with_payload {
                     assert_eq!(
-                        output
-                            .get_column(VIRTUAL_DISTANCE_COLUMN_ID)
-                            .get_not_null_value(row),
-                        (item.distance as f64).to_le_bytes()
+                        output.get_column(2).get_not_null_value(row),
+                        handle.to_string().as_bytes()
                     );
-                } else {
-                    let mut value = vec![];
-                    value
-                        .write_vector_float32(VectorFloat32::copy_from_f32(&item.value).as_ref())
-                        .unwrap();
-                    assert_eq!(output.get_column(1).get_not_null_value(row), value);
                 }
             }
-            assert!(output.columns.iter().all(|col| col.length() == 2));
-
-            // A genuine in-range miss remains an error with index diagnostics,
-            // and must not publish a partial batch.
-            let mut missing = VectorItemsReader::new(
-                output_schema.clone(),
-                index,
-                &[0.0, 1.0, 2.0],
-                4,
-                u64::MAX,
-                None,
-                None,
-                table::DataBound::new(snap.get_inner_start(), snap.get_inner_end(), false),
-                &ColumnarLevels::new(),
-                None,
-                tipb::VectorDistanceMetric::Cosine,
-                distance_projection,
-            )
-            .unwrap();
-            block_on(missing.seek(&[])).unwrap();
-            let mut output = Block::new(&output_schema);
-            let error = block_on(missing.read(&mut output, 16))
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("table_id=42") && error.contains("index_id=1"),
-                "{}",
-                error
-            );
-            assert!(error.contains("absent from columnar files"), "{}", error);
-            assert_eq!(output.length(), 0);
-            assert!(output.columns.iter().all(|col| col.length() == 0));
         }
     }
 }

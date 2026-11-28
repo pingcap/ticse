@@ -1354,10 +1354,12 @@ Why:
 - ANN selection retains its existing top-k policy; filter its selected hits
   against the owning snapshot's half-open inner row-key range before projection.
   A split can retain a shared index while dropping the other child's base files.
-  In-range missing hits are errors identifying the table, index, and handle.
+  Columnar GC can also remove the last physical row for an indexed handle.
+  Projection skips exact misses and keeps ANN values aligned with matched rows.
 - Sorted hits prune files by inclusive key bounds, then append selected physical
-  rows directly from per-file column packs, coalescing contiguous runs. Accessors
-  retain their pack across output batches while the file can supply later hits.
+  rows directly from per-file column packs, coalescing contiguous runs. Only
+  files with selected rows acquire accessors. Accessors retain their pack across
+  batches while the file can supply later hits.
   Exhausted files release buffers immediately after their final selected run,
   including when winners from overlapping files interleave. A single synchronous
   source reuses its full table reader with exact handle checks. Column IO runs on

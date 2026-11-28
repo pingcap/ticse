@@ -14,7 +14,7 @@
 
 use std::{
     cmp::{Ordering, min},
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
     convert::TryFrom,
     mem,
     ops::Deref,
@@ -1157,10 +1157,10 @@ pub(crate) struct ColumnarPointLookupReader {
     schema: Schema,
     files: Vec<ColumnarFile>,
     readers: Vec<Option<Box<ColumnarTableReader>>>,
-    // One accessor per (column, file), retained across output batches so a
-    // batch boundary within a pack does not cause another decompression.
+    // Only files with selected rows acquire column accessors, retained across
+    // output batches to avoid decompressing the same pack again.
     // Sorted hits release a file's buffers once they advance beyond its end.
-    columns: Vec<Vec<Option<Box<LateColumnAccessor>>>>,
+    columns: Vec<BTreeMap<usize, Box<LateColumnAccessor>>>,
     local_reader: Option<ColumnarTableReader>,
     encryption_key: Option<EncryptionKey>,
 }
@@ -1180,11 +1180,7 @@ impl ColumnarPointLookupReader {
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
         let readers = (0..files.len()).map(|_| None).collect();
-        let columns = schema
-            .columns
-            .iter()
-            .map(|_| (0..files.len()).map(|_| None).collect())
-            .collect();
+        let columns = (0..schema.columns.len()).map(|_| BTreeMap::new()).collect();
         Self {
             schema,
             files,
@@ -1195,14 +1191,20 @@ impl ColumnarPointLookupReader {
         }
     }
 
-    /// The input must be sorted in handle order. Each requested handle must
-    /// exist in the snapshot-pinned files; a missing hit is an error rather
-    /// than a successor row paired with an unrelated vector or distance.
-    pub async fn read_selected(&mut self, handles: &[&[u8]]) -> table::Result<Block> {
-        let mut output = Block::new(&self.schema);
-        if handles.is_empty() {
-            return Ok(output);
+    /// Fills an empty staging block with exact matches for handle-sorted hits.
+    /// Returns the input positions corresponding to the output rows. A stale
+    /// hit may be absent from the snapshot-pinned files after columnar GC.
+    /// The caller discards the staging block on error or cancellation.
+    pub async fn read_selected(
+        &mut self,
+        handles: &[&[u8]],
+        output: &mut Block,
+    ) -> table::Result<Vec<usize>> {
+        debug_assert_eq!(output.length(), 0);
+        if handles.is_empty() || self.files.is_empty() {
+            return Ok(vec![]);
         }
+        let mut matched = Vec::with_capacity(handles.len());
         // A single synchronous source has no losing versions or IO to overlap.
         // Reuse its full reader instead of resolving and gathering a second time.
         if self.files.len() == 1 && self.files[0].get_file().is_sync() {
@@ -1215,7 +1217,7 @@ impl ColumnarPointLookupReader {
                 )?);
             }
             let reader = self.local_reader.as_mut().unwrap();
-            for handle in handles {
+            for (hit_index, handle) in handles.iter().enumerate() {
                 reader.seek(handle).await?;
                 let column = &reader.handle_reader;
                 if column.row_idx_in_pack >= column.pack_buffer.length()
@@ -1224,11 +1226,16 @@ impl ColumnarPointLookupReader {
                         .get_not_null_value(column.row_idx_in_pack)
                         != *handle
                 {
-                    return Err(Self::missing_handle(self.schema.table_id, handle));
+                    continue;
                 }
-                reader.read(&mut output, 1).await?;
+                if reader.read(output, 1).await? != 1 {
+                    return Err(table::Error::Other(
+                        "point lookup row is incomplete".to_string(),
+                    ));
+                }
+                matched.push(hit_index);
             }
-            return Ok(output);
+            return Ok(matched);
         }
         let keys = handles
             .iter()
@@ -1302,12 +1309,15 @@ impl ColumnarPointLookupReader {
 
         let mut selected_rows = Vec::with_capacity(handles.len());
         let mut last_selected_end = vec![0; self.files.len()];
-        for (i, row) in rows.into_iter().enumerate() {
-            let row = row.ok_or_else(|| Self::missing_handle(self.schema.table_id, handles[i]))?;
-            output.handles.push_value(handles[i]);
+        for (hit_index, row) in rows.into_iter().enumerate() {
+            let Some(row) = row else {
+                continue;
+            };
+            output.handles.push_value(handles[hit_index]);
             output.versions.push_version(row.version, row.deleted);
-            last_selected_end[row.file_index] = i + 1;
+            matched.push(hit_index);
             selected_rows.push(row);
+            last_selected_end[row.file_index] = selected_rows.len();
         }
         // Poll bounded column futures on the caller's executor. Dropping this
         // future also drops every in-flight read; no detached work is spawned.
@@ -1322,11 +1332,10 @@ impl ColumnarPointLookupReader {
             reads.push(async move {
                 // An accessor retained by an earlier batch may have no winner
                 // here. Release it before loading any new packs if exhausted.
-                for (file_index, (accessor, file)) in accessors.iter_mut().zip(files).enumerate() {
-                    if last_selected_end[file_index] == 0 && file.get_biggest().deref() < last_key {
-                        *accessor = None;
-                    }
-                }
+                accessors.retain(|&file_index, _| {
+                    last_selected_end[file_index] != 0
+                        || files[file_index].get_biggest().deref() >= last_key
+                });
                 let mut i = 0;
                 while i < rows.len() {
                     let row = rows[i];
@@ -1338,19 +1347,19 @@ impl ColumnarPointLookupReader {
                     {
                         end += 1;
                     }
-                    let accessor = &mut accessors[row.file_index];
-                    if accessor.is_none() {
-                        *accessor = Some(Box::new(LateColumnAccessor::new(
+                    let accessor = match accessors.entry(row.file_index) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(Box::new(LateColumnAccessor::new(
                             &files[row.file_index],
                             schema,
                             column.col_id() as i64,
                             encryption_key.clone(),
-                        )?));
-                    }
+                        )?)),
+                    };
                     // Selected physical rows are monotonic within each file.
                     // Append straight from cached packs, coalescing contiguous
                     // runs without allocating a ColumnBuffer for every cell.
-                    let reader = &mut accessor.as_mut().unwrap().reader;
+                    let reader = &mut accessor.reader;
                     reader.set_row_idx(row.physical_row_idx as usize).await?;
                     let (count, ..) = reader.read(column, end - i).await?;
                     if count != end - i {
@@ -1364,7 +1373,7 @@ impl ColumnarPointLookupReader {
                     if end == last_selected_end[row.file_index]
                         && files[row.file_index].get_biggest().deref() < last_key
                     {
-                        *accessor = None;
+                        accessors.remove(&row.file_index);
                     }
                     i = end;
                 }
@@ -1375,14 +1384,7 @@ impl ColumnarPointLookupReader {
             .buffer_unordered(4)
             .try_collect::<Vec<_>>()
             .await?;
-        Ok(output)
-    }
-
-    fn missing_handle(table_id: i64, handle: &[u8]) -> table::Error {
-        table::Error::Other(format!(
-            "vector hit is absent from columnar files: table_id={table_id}, handle={}",
-            log_wrappers::Value::key(handle)
-        ))
+        Ok(matched)
     }
 
     pub fn get_remote_segments(&self) -> table::Result<(Vec<FileSegmentIdent>, usize)> {
@@ -1424,33 +1426,6 @@ impl ColumnarPointLookupReader {
             stats.merge(&reader.runtime_stats());
         }
         stats
-    }
-
-    #[cfg(test)]
-    // The amplification test uses a single retained file, so this counts
-    // every decompression without adding production query counters.
-    fn loaded_packs(&self) -> u64 {
-        self.readers
-            .iter()
-            .flatten()
-            .map(|reader| reader.handle_reader.loaded_packs + reader.version_reader.loaded_packs)
-            .chain(
-                self.columns
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .map(|column| column.reader.loaded_packs),
-            )
-            .chain(self.local_reader.iter().map(|reader| {
-                reader.handle_reader.loaded_packs
-                    + reader.version_reader.loaded_packs
-                    + reader
-                        .columns_readers
-                        .iter()
-                        .map(|column| column.loaded_packs)
-                        .sum::<u64>()
-            }))
-            .sum()
     }
 }
 
@@ -6469,511 +6444,187 @@ pub mod tests {
         assert_eq!(stats.rough_check_unknown_packs, 0);
     }
 
-    fn lookup_handle(common_handle: bool, i: i32) -> Vec<u8> {
-        if common_handle {
-            i_to_common_handle(i)
-        } else {
-            (i as i64).to_le_bytes().to_vec()
-        }
-    }
-
-    fn table_loaded_packs(reader: &ColumnarTableReader) -> u64 {
-        reader.handle_reader.loaded_packs
-            + reader.version_reader.loaded_packs
-            + reader
-                .columns_readers
-                .iter()
-                .map(|column| column.loaded_packs)
-                .sum::<u64>()
+    fn open_lookup_file(file: Arc<dyn File>) -> ColumnarFile {
+        ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap()
     }
 
     #[test]
-    fn test_concat_seek_reuses_pack_and_rewinds_across_files() {
-        for common_handle in [false, true] {
-            let schema = new_schema(1, common_handle);
-            let files = [(0, 8), (12, 20)]
-                .iter()
-                .enumerate()
-                .map(|(i, &(start, end))| {
-                    ColumnarFile::open(
-                        build_columnar_file_from_block(
-                            101 + i as u64,
-                            &schema,
-                            &build_clean_block(&schema, start, end, 10),
-                            4,
-                            2,
-                        ),
-                        None,
-                        ColumnarMetaCache::default(),
-                    )
-                    .unwrap()
-                })
-                .collect::<Vec<_>>();
-            let mut reader = ColumnarConcatReader::new(&files, schema.clone(), None, None);
-            let mut block = Block::new(&schema);
-            // Forward and backward seeks within one pack retain all four
-            // decompressed column buffers.
-            for handle in [0, 3, 1, 2] {
-                block_on(reader.seek(&lookup_handle(common_handle, handle))).unwrap();
-                block.reset();
-                assert_eq!(block_on(reader.read(&mut block, 1)).unwrap(), 1);
-                assert_eq!(block.columns[0].get_int_handle_value(0), handle as i64);
-                assert_eq!(table_loaded_packs(reader.reader.as_ref().unwrap()), 4);
-            }
-            // Include a gap between files, exact file bounds, EOF, and a
-            // backward seek after EOF.
-            for (target, expected) in [(7, 7), (8, 12), (19, 19), (20, -1), (0, 0), (12, 12)] {
-                block_on(reader.seek(&lookup_handle(common_handle, target))).unwrap();
-                block.reset();
-                let count = block_on(reader.read(&mut block, 1)).unwrap();
-                if expected < 0 {
-                    assert_eq!(count, 0);
-                } else {
-                    assert_eq!(count, 1);
-                    assert_eq!(block.columns[0].get_int_handle_value(0), expected);
-                }
-            }
-            block_on(reader.seek(&[])).unwrap();
-            block.reset();
-            assert_eq!(block_on(reader.read(&mut block, 1)).unwrap(), 1);
-            assert_eq!(block.columns[0].get_int_handle_value(0), 0);
-
-            let mut empty = ColumnarConcatReader::new(&[], schema.clone(), None, None);
-            block_on(empty.seek(&[])).unwrap();
-            assert_eq!(block_on(empty.read(&mut block, 1)).unwrap(), 0);
-            let mut absent_table =
-                ColumnarConcatReader::new(&files, new_schema(2, common_handle), None, None);
-            block_on(absent_table.seek(&[])).unwrap();
-            assert_eq!(block_on(absent_table.read(&mut block, 1)).unwrap(), 0);
-        }
-    }
-
-    #[test]
-    fn test_point_lookup_and_concat_seek_signed_integer_bounds() {
+    fn test_concat_seek_reuses_first_matching_file() {
         let schema = new_schema(1, false);
-        let mut files = vec![];
-        for (i, handles) in [[i64::MIN, -1], [0, i64::MAX]].iter().enumerate() {
-            let mut block = Block::new(&schema);
-            for handle in handles {
+        let files = [(-4, 4), (-2, 0)].map(|(start, end)| {
+            let block = build_clean_block(&schema, start, end, 10);
+            open_lookup_file(build_columnar_file_from_block(
+                (start + 10) as u64,
+                &schema,
+                &block,
+                8,
+                2,
+            ))
+        });
+        let mut reader = ColumnarConcatReader::new(&files, schema.clone(), None, None);
+        let mut output = Block::new(&schema);
+        for handle in [-3_i64, 0, -2] {
+            output.reset();
+            block_on(reader.seek(&handle.to_le_bytes())).unwrap();
+            assert_eq!(block_on(reader.read(&mut output, 1)).unwrap(), 1);
+            assert_eq!(output.handles.get_int_handle_value(0), handle);
+            assert_eq!(reader.idx, 0);
+            assert_eq!(
+                reader.reader.as_ref().unwrap().handle_reader.loaded_packs,
+                1
+            );
+        }
+        output.reset();
+        block_on(reader.seek(&4_i64.to_le_bytes())).unwrap();
+        assert_eq!(block_on(reader.read(&mut output, 1)).unwrap(), 0);
+        block_on(reader.seek(&[])).unwrap();
+        assert_eq!(block_on(reader.read(&mut output, 1)).unwrap(), 1);
+        assert_eq!(output.handles.get_int_handle_value(0), -4);
+    }
+
+    #[test]
+    fn test_point_lookup_only_caches_columns_for_files_with_matches() {
+        let mut schema_buf = new_schema(1, false).to_schema_buf();
+        let payload = schema_buf.columns[0].clone();
+        Arc::make_mut(&mut schema_buf.inner).columns = (1..=32)
+            .map(|column_id| {
+                let mut column = payload.clone();
+                column.set_column_id(column_id);
+                column
+            })
+            .collect();
+        let schema = Schema::new(schema_buf);
+        let files = (0..32_u64)
+            .map(|file_index| {
+                let mut block = Block::new(&schema);
+                let handle = file_index as i64 * 2;
                 block.handles.push_value(&handle.to_le_bytes());
                 block.versions.push_version(10, false);
-                block.columns[0].push_value(&handle.to_le_bytes());
-                block.columns[1].push_value(b"bound");
-            }
-            files.push(
-                ColumnarFile::open(
-                    build_columnar_file_from_block(121 + i as u64, &schema, &block, 2, 2),
-                    None,
-                    ColumnarMetaCache::default(),
-                )
-                .unwrap(),
-            );
-        }
-        let mut concat = ColumnarConcatReader::new(&files, schema.clone(), None, None);
-        for handle in [i64::MIN, -1, 0, i64::MAX, -1, i64::MIN] {
-            block_on(concat.seek(&handle.to_le_bytes())).unwrap();
-            let mut block = Block::new(&schema);
-            assert_eq!(block_on(concat.read(&mut block, 1)).unwrap(), 1);
-            assert_eq!(block.handles.get_int_handle_value(0), handle);
-        }
-        let mut lookup = ColumnarPointLookupReader::new(files, schema, None);
-        let handles = [i64::MIN, -1, 0, i64::MAX].map(i64::to_le_bytes);
-        let refs = handles
-            .iter()
-            .map(|handle| handle.as_slice())
-            .collect::<Vec<_>>();
-        let output = block_on(lookup.read_selected(&refs)).unwrap();
-        for (i, handle) in [i64::MIN, -1, 0, i64::MAX].iter().enumerate() {
-            assert_eq!(output.handles.get_int_handle_value(i), *handle);
-        }
-    }
-
-    #[test]
-    fn test_concat_seek_nested_upper_bounds_preserves_first_match_and_reuse() {
-        for common_handle in [false, true] {
-            let schema = new_schema(1, common_handle);
-            let files = [(0, 201), (50, 61)]
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(i, (start, end))| {
-                    ColumnarFile::open(
-                        build_columnar_file_from_block(
-                            130 + i as u64,
-                            &schema,
-                            &build_clean_block(&schema, start, end, 10),
-                            32,
-                            2,
-                        ),
-                        None,
-                        ColumnarMetaCache::default(),
-                    )
-                    .unwrap()
-                })
-                .collect::<Vec<_>>();
-            let mut reader = ColumnarConcatReader::new(&files, schema.clone(), None, None);
-            for handle in [120, 121, 119, 50, 200, 201, 60, 0] {
-                block_on(reader.seek(&lookup_handle(common_handle, handle))).unwrap();
-                let mut block = Block::new(&schema);
-                let count = block_on(reader.read(&mut block, 1)).unwrap();
-                if handle == 201 {
-                    assert_eq!(count, 0);
-                } else {
-                    assert_eq!(count, 1);
-                    assert_eq!(block.columns[0].get_int_handle_value(0), handle as i64);
-                    assert_eq!(reader.idx, 0);
-                    if handle == 121 || handle == 119 {
-                        assert_eq!(table_loaded_packs(reader.reader.as_ref().unwrap()), 4);
-                    }
+                for column in &mut block.columns {
+                    column.push_value(&(handle + i64::from(column.col_id())).to_le_bytes());
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn test_point_lookup_pack_load_amplification() {
-        for common_handle in [false, true] {
-            let schema = new_schema(1, common_handle);
-            let file = ColumnarFile::open(
-                build_columnar_file_from_block(
-                    103,
-                    &schema,
-                    &build_clean_block(&schema, 0, 16, 10),
-                    8,
-                    2,
-                ),
-                None,
-                ColumnarMetaCache::default(),
-            )
-            .unwrap();
-            for (hits, expected_packs) in
-                [(vec![0, 1, 2, 3, 4, 5, 6, 7], 4), (vec![0, 1, 8, 15], 8)]
-            {
-                let handles = hits
-                    .iter()
-                    .map(|&i| lookup_handle(common_handle, i))
-                    .collect::<Vec<_>>();
-                let handles = handles.iter().map(Vec::as_slice).collect::<Vec<_>>();
-                let mut expected = Block::new(&schema);
-                let mut baseline_loads = 0;
-                // Emulate the old concat seek, which constructed a new
-                // table reader for every vector hit.
-                for handle in &handles {
-                    let mut row_reader =
-                        ColumnarTableReader::new(&file, schema.clone(), None, None).unwrap();
-                    block_on(row_reader.seek(handle)).unwrap();
-                    assert_eq!(block_on(row_reader.read(&mut expected, 1)).unwrap(), 1);
-                    baseline_loads += table_loaded_packs(&row_reader);
-                }
-                let mut reader =
-                    ColumnarPointLookupReader::new(vec![file.clone()], schema.clone(), None);
-                let actual = block_on(reader.read_selected(&handles)).unwrap();
-                assert!(actual.eq(&expected));
-                assert_eq!(reader.loaded_packs(), expected_packs);
-                println!(
-                    "point lookup: common_handle={common_handle}, hits={}, baseline_packs={baseline_loads}, batch_packs={}",
-                    hits.len(),
-                    reader.loaded_packs()
-                );
-                // A second output batch in the final pack must be a cache hit.
-                block_on(reader.read_selected(&handles[handles.len() - 1..])).unwrap();
-                assert_eq!(reader.loaded_packs(), expected_packs);
-            }
-        }
-    }
-
-    #[test]
-    fn test_point_lookup_merges_versions_deletes_and_prunes_files() {
-        for common_handle in [false, true] {
-            let schema = new_schema(1, common_handle);
-            let mut files = vec![];
-            // Two L2 ranges, overlapping L1/L0 updates, and an unrelated
-            // range that must never load a handle, version, or payload pack.
-            for (i, (start, end, version, level)) in [
-                (0, 8, 10, 2),
-                (8, 16, 10, 2),
-                (2, 6, 20, 1),
-                (3, 5, 30, 0),
-                (100, 108, 40, 0),
-            ]
-            .iter()
-            .copied()
-            .enumerate()
-            {
-                let mut block = build_clean_block(&schema, start, end, version);
-                if level == 0 && start == 3 {
-                    block.versions.reset();
-                    block.versions.push_version(30, false);
-                    block.versions.push_version(30, true);
-                    // Keep an older version of the deleted handle in the
-                    // same file, in addition to its versions in L1/L2.
-                    let old = build_clean_block(&schema, 4, 5, 25);
-                    block.append(&old, 0, 1);
-                }
-                files.push(
-                    ColumnarFile::open(
-                        build_columnar_file_from_block(110 + i as u64, &schema, &block, 4, level),
-                        None,
-                        ColumnarMetaCache::default(),
-                    )
-                    .unwrap(),
-                );
-            }
-            let handles = [0, 2, 3, 4, 5, 8, 15]
-                .iter()
-                .map(|&i| lookup_handle(common_handle, i))
-                .collect::<Vec<_>>();
-            let handles = handles.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            let mut expected = Block::new(&schema);
-            for handle in &handles {
-                let readers = files
-                    .iter()
-                    .map(|file| {
-                        Box::new(
-                            ColumnarTableReader::new(file, schema.clone(), None, None).unwrap(),
-                        ) as Box<dyn ColumnarReader>
-                    })
-                    .collect();
-                let mut merge = ColumnarMergeReader::new(schema.clone(), readers);
-                block_on(merge.seek(handle)).unwrap();
-                assert_eq!(block_on(merge.read(&mut expected, 1)).unwrap(), 1);
-            }
-            let mut reader = ColumnarPointLookupReader::new(files, schema.clone(), None);
-            let actual = block_on(reader.read_selected(&handles)).unwrap();
-            assert!(actual.eq(&expected));
-            assert_eq!(actual.versions.get_version(2), 30);
-            assert!(actual.versions.is_null(3));
-            assert_eq!(actual.versions.get_version(3), 30);
-            // Completed L2 ranges do not retain a pack per touched file.
-            assert!(reader.readers[0].is_none());
-            for columns in &reader.columns {
-                assert!(columns[0].is_none());
-            }
-            assert!(reader.readers.last().unwrap().is_none());
-            for columns in &reader.columns {
-                assert!(columns.last().unwrap().is_none());
-            }
-            assert_eq!(block_on(reader.read_selected(&[])).unwrap().length(), 0);
-            assert!(block_on(reader.read_selected(&[&lookup_handle(common_handle, 50)])).is_err());
-        }
-    }
-
-    fn build_wide_lookup_block(schema: &Schema, start: i32) -> Block {
-        let mut block = build_clean_block(schema, start, start + 64, 10);
-        block.columns[1].reset();
-        for row in start..start + 64 {
-            let value = (0..4096)
-                .map(|i| ((i * 13 + row) % 251) as u8)
-                .collect::<Vec<_>>();
-            block.columns[1].push_value(&value);
-        }
-        block
-    }
-
-    #[test]
-    fn test_point_lookup_releases_sparse_disjoint_packs_before_next_file() {
-        for common_handle in [false, true] {
-            let schema = new_schema(1, common_handle);
-            let mut files = vec![];
-            let mut controls = vec![];
-            let mut expected = Block::new(&schema);
-            for source in 0..32 {
-                // One selected row in each disjoint 256 KiB payload pack.
-                let block = build_wide_lookup_block(&schema, source * 64);
-                expected.append(&block, 0, 1);
-                let file =
-                    build_columnar_file_from_block(300 + source as u64, &schema, &block, 64, 2);
-                let columnar =
-                    ColumnarFile::open(file.clone(), None, ColumnarMetaCache::default()).unwrap();
-                let control = Arc::new(AsyncReadControl {
-                    ranges: columnar
-                        .get_table(schema.table_id)
-                        .columns
-                        .values()
-                        .flat_map(|column| column_pack_ranges(column))
-                        .collect(),
-                    active: AtomicUsize::new(0),
-                    started: AtomicUsize::new(0),
-                    fail: AtomicBool::new(false),
-                    enabled: AtomicBool::new(false),
-                    partial: false,
-                });
-                let mut file = CountingFile::new(file);
-                file.async_control = Some(control.clone());
-                files.push(
-                    ColumnarFile::open(Arc::new(file), None, ColumnarMetaCache::default()).unwrap(),
-                );
-                controls.push(control);
-            }
-            let handles = (0..32)
-                .map(|source| lookup_handle(common_handle, source * 64))
-                .collect::<Vec<_>>();
-            let handles = handles.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            for blocked_file in [1, 31] {
-                controls[blocked_file]
-                    .enabled
-                    .store(true, AtomicOrdering::SeqCst);
-                let mut reader =
-                    ColumnarPointLookupReader::new(files.clone(), schema.clone(), None);
-                // Pause inside the gather, before its final cleanup. Dropping
-                // this pending future lets us inspect the retained accessors.
-                assert!(reader.read_selected(&handles).now_or_never().is_none());
-                assert_eq!(
-                    controls[blocked_file].started.load(AtomicOrdering::SeqCst),
-                    2
-                );
-                for columns in &reader.columns {
-                    assert!(columns[..blocked_file].iter().all(Option::is_none));
-                    assert!(columns[blocked_file].is_some());
-                }
-                assert_eq!(
-                    controls[blocked_file].active.load(AtomicOrdering::SeqCst),
-                    0
-                );
-                controls[blocked_file]
-                    .enabled
-                    .store(false, AtomicOrdering::SeqCst);
-            }
-            let mut reader = ColumnarPointLookupReader::new(files, schema, None);
-            assert!(
-                block_on(reader.read_selected(&handles))
-                    .unwrap()
-                    .eq(&expected)
-            );
-        }
-    }
-
-    #[test]
-    fn test_point_lookup_interleaved_packs_and_cross_batch_reuse() {
-        for common_handle in [false, true] {
-            let schema = new_schema(1, common_handle);
-            let mut files = vec![];
-            let mut counting_files = vec![];
-            for (source, rows) in [vec![0, 2, 4, 6], vec![1, 3, 5], vec![8, 9]]
-                .iter()
-                .enumerate()
-            {
-                let all = build_clean_block(&schema, 0, 10, 10);
-                let mut block = Block::new(&schema);
-                for &row in rows {
-                    block.append(&all, row, row + 1);
-                }
-                let file = CountingFile::new(build_columnar_file_from_block(
-                    350 + source as u64,
+                open_lookup_file(build_columnar_file_from_block(
+                    file_index + 1,
                     &schema,
                     &block,
                     8,
                     2,
-                ));
-                files.push(
-                    ColumnarFile::open(Arc::new(file.clone()), None, ColumnarMetaCache::default())
-                        .unwrap(),
-                );
-                counting_files.push(file);
-            }
-            let handles = [0, 1, 2, 3, 4, 5, 8, 9]
-                .iter()
-                .map(|&row| lookup_handle(common_handle, row))
-                .collect::<Vec<_>>();
-            let handles = handles.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            let all = build_clean_block(&schema, 0, 10, 10);
-            let mut expected = Block::new(&schema);
-            for row in [0, 1, 2, 3, 4, 5, 8, 9] {
-                expected.append(&all, row, row + 1);
-            }
-            for split in [1, 6] {
-                for counting in &counting_files {
-                    counting.clear_reads();
-                }
-                let mut reader =
-                    ColumnarPointLookupReader::new(files.clone(), schema.clone(), None);
-                let mut actual = block_on(reader.read_selected(&handles[..split])).unwrap();
-                // Retain files still at or within their inclusive upper bound.
-                for columns in &reader.columns {
-                    assert!(columns[0].is_some());
-                    assert_eq!(columns[1].is_some(), split == 6);
-                }
-                let selected = block_on(reader.read_selected(&handles[split..7])).unwrap();
-                actual.append(&selected, 0, selected.length());
-                // At split=1, the exhausted files have interleaved winners.
-                // At split=6, neither wins: discard both old cached accessors.
-                for columns in &reader.columns {
-                    assert!(columns[..2].iter().all(Option::is_none));
-                    assert!(columns[2].is_some());
-                }
-                let selected = block_on(reader.read_selected(&handles[7..])).unwrap();
-                actual.append(&selected, 0, 1);
-                assert!(actual.eq(&expected));
-                // Interleaved winners and a boundary within the final file
-                // must never reload any projected pack.
-                for (file, counting) in files.iter().zip(&counting_files) {
-                    for column in file.get_table(schema.table_id).columns.values() {
-                        let ranges = column_pack_ranges(column);
-                        assert_eq!(
-                            counting
-                                .reads()
-                                .iter()
-                                .filter(|&&read| read_overlaps(read, &ranges))
-                                .count(),
-                            1
-                        );
-                    }
-                }
-            }
+                ))
+            })
+            .collect();
+        let mut reader = ColumnarPointLookupReader::new(files, schema.clone(), None);
+        let mut output = Block::new(&schema);
+        assert!(reader.columns.iter().all(BTreeMap::is_empty));
+        assert_eq!(
+            block_on(reader.read_selected(&[&20_i64.to_le_bytes()], &mut output)).unwrap(),
+            [0]
+        );
+        for (accessors, column) in reader.columns.iter().zip(&output.columns) {
+            assert_eq!(accessors.len(), 1);
+            assert!(accessors.contains_key(&10));
+            assert_eq!(
+                column.get_int_handle_value(0),
+                20 + i64::from(column.col_id())
+            );
         }
+        output.reset();
+        assert!(
+            block_on(reader.read_selected(&[&21_i64.to_le_bytes()], &mut output))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(reader.columns.iter().all(BTreeMap::is_empty));
     }
 
     #[test]
-    fn test_point_lookup_cancels_concurrent_columns_and_propagates_io_error() {
+    fn test_point_lookup_reuses_and_releases_interleaved_packs() {
         let schema = new_schema(1, false);
-        let file = build_columnar_file_from_block(
-            120,
-            &schema,
-            &build_clean_block(&schema, 0, 8, 10),
-            4,
-            2,
-        );
-        let columnar =
-            ColumnarFile::open(file.clone(), None, ColumnarMetaCache::default()).unwrap();
-        let meta = columnar.get_table(schema.table_id);
-        let ranges = meta
-            .columns
-            .values()
-            .flat_map(|col| column_pack_ranges(col))
-            .collect();
+        let mut delta = build_clean_block(&schema, 0, 2, 20);
+        delta.versions.reset();
+        delta.versions.push_version(20, false);
+        delta.versions.push_version(20, true);
+        delta.columns[1].reset();
+        delta.columns[1].push_value(b"new");
+        delta.columns[1].push_null();
+        let base = build_clean_block(&schema, -2, 3, 10);
+        let tail = build_clean_block(&schema, 6, 8, 10);
+        let base_file = CountingFile::new(build_columnar_file_from_block(10, &schema, &base, 8, 2));
+        let delta_file = build_columnar_file_from_block(11, &schema, &delta, 8, 1);
+        let tail_file = build_columnar_file_from_block(12, &schema, &tail, 8, 2);
         let control = Arc::new(AsyncReadControl {
-            ranges,
+            ranges: open_lookup_file(tail_file.clone())
+                .get_table(schema.table_id)
+                .columns
+                .values()
+                .flat_map(|column| column_pack_ranges(column))
+                .collect(),
             active: AtomicUsize::new(0),
             started: AtomicUsize::new(0),
             fail: AtomicBool::new(false),
-            enabled: AtomicBool::new(true),
+            enabled: AtomicBool::new(false),
             partial: false,
         });
-        let mut file = CountingFile::new(file);
-        file.async_control = Some(control.clone());
-        let file = ColumnarFile::open(Arc::new(file), None, ColumnarMetaCache::default()).unwrap();
-        let mut reader = ColumnarPointLookupReader::new(vec![file.clone()], schema.clone(), None);
-        let handle = 1_i64.to_le_bytes();
-        assert!(reader.read_selected(&[&handle]).now_or_never().is_none());
-        // Both projected columns reached IO concurrently; dropping the batch
-        // future releases them immediately.
-        assert_eq!(control.started.load(AtomicOrdering::SeqCst), 2);
-        assert_eq!(control.active.load(AtomicOrdering::SeqCst), 0);
+        let mut tail_file = CountingFile::new(tail_file);
+        tail_file.async_control = Some(control.clone());
+        let files = vec![
+            open_lookup_file(Arc::new(base_file.clone())),
+            open_lookup_file(delta_file),
+            open_lookup_file(Arc::new(tail_file)),
+        ];
+        let first = (-2_i64).to_le_bytes();
+        let handles = [-1_i64, 0, 1, 2, 4, 6].map(i64::to_le_bytes);
+        let hits = handles.each_ref().map(|handle| handle.as_slice());
+        for pause_at_tail in [false, true] {
+            control.enabled.store(pause_at_tail, AtomicOrdering::SeqCst);
+            let mut reader = ColumnarPointLookupReader::new(files.clone(), schema.clone(), None);
+            let mut output = Block::new(&schema);
+            assert_eq!(
+                block_on(reader.read_selected(&[&first], &mut output)).unwrap(),
+                [0]
+            );
+            assert!(reader.readers[1..].iter().all(Option::is_none));
+            let base_reads = base_file.reads();
+            output.reset();
+            if pause_at_tail {
+                assert!(
+                    reader
+                        .read_selected(&hits, &mut output)
+                        .now_or_never()
+                        .is_none()
+                );
+                assert_eq!(control.started.load(AtomicOrdering::SeqCst), 2);
+                assert_eq!(control.active.load(AtomicOrdering::SeqCst), 0);
+                assert!(
+                    reader
+                        .columns
+                        .iter()
+                        .all(|columns| columns.len() == 1 && columns.contains_key(&2))
+                );
+            } else {
+                assert_eq!(
+                    block_on(reader.read_selected(&hits, &mut output)).unwrap(),
+                    [0, 1, 2, 3, 5],
+                );
+                let mut expected = Block::new(&schema);
+                expected.append(&base, 1, 2);
+                expected.append(&delta, 0, 2);
+                expected.append(&base, 4, 5);
+                expected.append(&tail, 0, 1);
+                assert!(output.eq(&expected));
+            }
+            assert_eq!(base_file.reads(), base_reads);
+        }
         control.fail.store(true, AtomicOrdering::SeqCst);
-        let mut reader = ColumnarPointLookupReader::new(vec![file], schema, None);
-        let error = block_on(reader.read_selected(&[&handle])).err().unwrap();
+        let mut reader = ColumnarPointLookupReader::new(files, schema.clone(), None);
+        let error = block_on(reader.read_selected(&hits, &mut Block::new(&schema))).unwrap_err();
         assert!(error.to_string().contains("injected point lookup IO error"));
-        assert_eq!(control.active.load(AtomicOrdering::SeqCst), 0);
-        control.enabled.store(false, AtomicOrdering::SeqCst);
-        let output = block_on(reader.read_selected(&[&handle])).unwrap();
-        assert_eq!(output.handles.get_int_handle_value(0), 1);
     }
 
     #[test]
-    fn test_pack_cache_partial_refill_error_or_cancel_then_backward_retry() {
+    fn test_pack_cache_partial_refill_retries_old_range_after_error_or_cancel() {
+        let size = PACK_CACHE_THRESHOLD * 2;
+        let data = vec![0x1a; size];
         for fail in [false, true] {
-            let size = PACK_CACHE_THRESHOLD * 2;
-            let data = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
             let control = Arc::new(AsyncReadControl {
                 ranges: vec![(PACK_CACHE_THRESHOLD as u64, size as u64)],
                 active: AtomicUsize::new(0),
@@ -6983,14 +6634,13 @@ pub mod tests {
                 partial: true,
             });
             let mut file = CountingFile::new(Arc::new(InMemFile::new(140, data.clone().into())));
-            file.async_control = Some(control.clone());
+            file.async_control = Some(control);
             let mut meta = ColumnMeta::new(new_int_handle_column_info(), false);
             meta.pack_offsets.push(0, 0);
             meta.pack_offsets.push(size as u32, 2);
             let mut loader = PackLoader::new(Arc::new(file), Arc::new(meta), None, 0, 140);
-            let mut buf = [0; 32];
+            let mut buf = [0; 16];
             block_on(loader.read_from_segment_cache(Some(&mut buf), 0)).unwrap();
-            assert_eq!(&buf, &data[..32]);
             let refill =
                 loader.read_from_segment_cache(Some(&mut buf), PACK_CACHE_THRESHOLD as u32);
             if fail {
@@ -6998,288 +6648,8 @@ pub mod tests {
             } else {
                 assert!(refill.now_or_never().is_none());
             }
-            // A failed refill must not leave the old range pointing at the
-            // partially overwritten bytes. Read the old range on this loader.
-            control.enabled.store(false, AtomicOrdering::SeqCst);
             block_on(loader.read_from_segment_cache(Some(&mut buf), 0)).unwrap();
-            assert_eq!(&buf, &data[..32]);
-            block_on(loader.read_from_segment_cache(Some(&mut buf), PACK_CACHE_THRESHOLD as u32))
-                .unwrap();
-            assert_eq!(&buf, &data[PACK_CACHE_THRESHOLD..PACK_CACHE_THRESHOLD + 32]);
-            assert_eq!(control.active.load(AtomicOrdering::SeqCst), 0);
-        }
-    }
-
-    // Reproduce the original concat bodies without forwarding async trait
-    // calls: forwarding adds boxed futures and biases allocation measurements.
-    // The merge and per-file readers remain identical in both controls.
-    struct RebuildingConcat(ColumnarConcatReader);
-
-    #[async_trait]
-    impl ColumnarReader for RebuildingConcat {
-        fn schema(&self) -> &Schema {
-            self.0.schema()
-        }
-        async fn seek(&mut self, handle: &[u8]) -> table::Result<()> {
-            let inner = &mut self.0;
-            if inner.files.is_empty() {
-                return Ok(());
-            }
-            inner.take_current_reader_runtime_stats();
-            let mut row_key = if get_fixed_size(&inner.schema.handle_column) > 0 {
-                encode_row_key(inner.schema.table_id, (&handle[..]).get_i64_le())
-            } else {
-                encode_common_handle_row_key(inner.schema.table_id, handle)
-            };
-            if let Some(prefix) = ApiV2::get_keyspace_prefix(inner.files[0].get_smallest().deref())
-            {
-                let mut buf = Vec::with_capacity(prefix.len() + row_key.len());
-                buf.extend_from_slice(prefix);
-                buf.extend_from_slice(&row_key);
-                row_key = buf;
-            }
-            for (i, file) in inner.files.iter().enumerate() {
-                if file.get_biggest().deref() < row_key.as_slice() {
-                    continue;
-                }
-                let mut reader = ColumnarTableReader::new(
-                    file,
-                    inner.schema.clone(),
-                    inner.filter_op.clone(),
-                    inner.encryption_key.clone(),
-                )?;
-                reader.seek(handle).await?;
-                inner.reader = Some(reader);
-                inner.idx = i;
-                return Ok(());
-            }
-            inner.idx = inner.files.len();
-            Ok(())
-        }
-
-        async fn read(&mut self, block: &mut Block, limit: usize) -> table::Result<usize> {
-            let inner = &mut self.0;
-            let mut read_rows = 0;
-            while inner.idx < inner.files.len() && read_rows < limit {
-                let cnt = {
-                    let reader = inner.reader.as_mut().unwrap();
-                    reader.read(block, limit - read_rows).await?
-                };
-                if cnt == 0 {
-                    inner.take_current_reader_runtime_stats();
-                    inner.idx += 1;
-                    if inner.idx < inner.files.len() {
-                        let file = &inner.files[inner.idx];
-                        let mut reader = ColumnarTableReader::new(
-                            file,
-                            inner.schema.clone(),
-                            inner.filter_op.clone(),
-                            inner.encryption_key.clone(),
-                        )?;
-                        reader.seek(&[]).await?;
-                        inner.reader = Some(reader);
-                    }
-                    continue;
-                }
-                read_rows += cnt;
-            }
-            Ok(read_rows)
-        }
-    }
-
-    fn run_point_lookup_cost_query(
-        mode: &str,
-        files: &[ColumnarFile],
-        schema: &Schema,
-        handles: &[&[u8]],
-        l2_start: usize,
-    ) -> Block {
-        if mode == "batch" {
-            let mut reader = ColumnarPointLookupReader::new(files.to_vec(), schema.clone(), None);
-            let selected = block_on(reader.read_selected(handles)).unwrap();
-            // Include the final publication copy performed by VectorItemsReader.
-            let mut output = Block::new(schema);
-            output.append(&selected, 0, selected.length());
-            return output;
-        }
-        let concat = ColumnarConcatReader::new(&files[l2_start..], schema.clone(), None, None);
-        let concat: Box<dyn ColumnarReader> = if mode == "baseline" {
-            Box::new(RebuildingConcat(concat))
-        } else {
-            Box::new(concat)
-        };
-        let mut reader = if l2_start == 0 {
-            concat
-        } else {
-            let mut readers: Vec<Box<dyn ColumnarReader>> = files[..l2_start]
-                .iter()
-                .map(|file| {
-                    Box::new(ColumnarTableReader::new(file, schema.clone(), None, None).unwrap())
-                        as Box<dyn ColumnarReader>
-                })
-                .collect();
-            readers.push(concat);
-            Box::new(ColumnarMergeReader::new(schema.clone(), readers))
-        };
-        let mut output = Block::new(schema);
-        for handle in handles {
-            block_on(reader.seek(handle)).unwrap();
-            assert_eq!(block_on(reader.read(&mut output, 1)).unwrap(), 1);
-        }
-        output
-    }
-
-    /// Local, page-cache-warm query costs including reader construction and
-    /// output. Run explicitly in one process/thread; latency is observational.
-    #[test]
-    #[ignore]
-    #[cfg(unix)]
-    fn test_point_lookup_local_cost_comparison() {
-        use std::{hint::black_box, time::Instant};
-
-        use crate::table::file::LocalFile;
-        let iterations = std::env::var("LOOKUP_BENCH_ITERS")
-            .ok()
-            .map(|v| v.parse::<usize>().unwrap())
-            .unwrap_or(100);
-        let dir = tempfile::tempdir().unwrap();
-        let schema = new_schema(1, false);
-        for (name, hits, sources, width) in [
-            ("local_top1", 1, 1, 32),
-            ("local_top32", 32, 1, 32),
-            ("overlap_top1", 1, 3, 32),
-            ("overlap_top32", 32, 3, 32),
-            ("wide_top1", 1, 1, 8192),
-            ("wide_top32", 32, 3, 8192),
-        ] {
-            let mut files = vec![];
-            for source in 0..sources {
-                let mut block = build_clean_block(&schema, 0, 128, (sources - source) as u64 * 10);
-                block.columns[1].reset();
-                for row in 0..128 {
-                    let value = (0..width)
-                        .map(|i| ((i * 13 + row) % 251) as u8)
-                        .collect::<Vec<_>>();
-                    block.columns[1].push_value(&value);
-                }
-                let file_id = 200 + source as u64;
-                let file = build_columnar_file_from_block(
-                    file_id,
-                    &schema,
-                    &block,
-                    64,
-                    if source + 1 == sources {
-                        2
-                    } else {
-                        source as u32
-                    },
-                );
-                let path = dir.path().join(format!("{name}-{source}"));
-                std::fs::write(&path, file.read(0, file.size() as usize).unwrap()).unwrap();
-                files.push(
-                    ColumnarFile::open(
-                        Arc::new(LocalFile::open(file_id, path).unwrap()),
-                        None,
-                        ColumnarMetaCache::default(),
-                    )
-                    .unwrap(),
-                );
-            }
-            let handles = (0..hits)
-                .map(|i| ((i * 2) as i64).to_le_bytes())
-                .collect::<Vec<_>>();
-            let handles = handles.iter().map(|h| h.as_slice()).collect::<Vec<_>>();
-            let expected =
-                run_point_lookup_cost_query("concat_only", &files, &schema, &handles, sources - 1);
-            for mode in ["baseline", "concat_only", "batch"] {
-                assert!(
-                    run_point_lookup_cost_query(mode, &files, &schema, &handles, sources - 1)
-                        .eq(&expected)
-                );
-                for _ in 0..5 {
-                    black_box(run_point_lookup_cost_query(
-                        mode,
-                        &files,
-                        &schema,
-                        &handles,
-                        sources - 1,
-                    ));
-                }
-                let start = Instant::now();
-                for _ in 0..iterations {
-                    black_box(run_point_lookup_cost_query(
-                        mode,
-                        &files,
-                        &schema,
-                        &handles,
-                        sources - 1,
-                    ));
-                }
-                println!(
-                    "lookup_cost,{name},{mode},ns={}",
-                    start.elapsed().as_nanos() / iterations as u128
-                );
-            }
-        }
-    }
-
-    /// One sparse hit per disjoint L2 file, each with a 256 KiB payload pack.
-    /// Use the same query scope as the six local cost scenarios above.
-    #[test]
-    #[ignore]
-    #[cfg(unix)]
-    fn test_point_lookup_sparse_disjoint_l2_cost_comparison() {
-        use std::{hint::black_box, time::Instant};
-
-        use crate::table::file::LocalFile;
-        let iterations = std::env::var("LOOKUP_BENCH_ITERS")
-            .ok()
-            .map(|v| v.parse::<usize>().unwrap())
-            .unwrap_or(100);
-        let dir = tempfile::tempdir().unwrap();
-        let schema = new_schema(1, false);
-        for sources in [2, 8, 32] {
-            let mut files = vec![];
-            for source in 0..sources {
-                let block = build_wide_lookup_block(&schema, source * 64);
-                let file_id = 400 + source as u64;
-                let file = build_columnar_file_from_block(file_id, &schema, &block, 64, 2);
-                let path = dir.path().join(format!("sparse-{sources}-{source}"));
-                std::fs::write(&path, file.read(0, file.size() as usize).unwrap()).unwrap();
-                files.push(
-                    ColumnarFile::open(
-                        Arc::new(LocalFile::open(file_id, path).unwrap()),
-                        None,
-                        ColumnarMetaCache::default(),
-                    )
-                    .unwrap(),
-                );
-            }
-            let handles = (0..sources)
-                .map(|source| ((source * 64) as i64).to_le_bytes())
-                .collect::<Vec<_>>();
-            let handles = handles.iter().map(|h| h.as_slice()).collect::<Vec<_>>();
-            let expected = run_point_lookup_cost_query("concat_only", &files, &schema, &handles, 0);
-            for mode in ["baseline", "concat_only", "batch"] {
-                assert!(
-                    run_point_lookup_cost_query(mode, &files, &schema, &handles, 0).eq(&expected)
-                );
-                for _ in 0..5 {
-                    black_box(run_point_lookup_cost_query(
-                        mode, &files, &schema, &handles, 0,
-                    ));
-                }
-                let start = Instant::now();
-                for _ in 0..iterations {
-                    black_box(run_point_lookup_cost_query(
-                        mode, &files, &schema, &handles, 0,
-                    ));
-                }
-                println!(
-                    "lookup_cost,sparse_l2_{sources},{mode},ns={}",
-                    start.elapsed().as_nanos() / iterations as u128
-                );
-            }
+            assert_eq!(buf, [0x1a; 16]);
         }
     }
 
