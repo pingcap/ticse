@@ -975,7 +975,7 @@ Key behaviors.
   toward the accumulated 256 KiB checkpoint in each direction.
 
   All streams and both codec directions for a keyspace share a semaphore
-  controlled by `heavy-codec-backlog-limit-per-keyspace` (default 64).
+  controlled by `heavy-codec-backlog-limit-per-keyspace` (default 16).
   The registry holds only weak references to keyspace contexts. A stream with a
   keyspace ID holds a strong reference from creation until input EOF or stream
   drop, even if it processes every message inline. Successive single-call heavy
@@ -1058,6 +1058,22 @@ Design rationale.
 ### Coprocessor requests
 Coprocessor requests are handled by the Endpoint.
 The endpoint can be configured for remote execution.
+
+With `server.rpc-worker.tasks` selecting `heavy-codec`, TiKV's HTTP DAG and
+DB9 dispatch decode large worker responses in the same keyspace-fair codec
+pool, with the same per-keyspace backlog and execution capacity, as
+BatchCommands. Eligibility uses the received body length, the wait shares the
+request deadline, and the codec metrics label it `client_decode`. An offloaded
+decode runs under the tag of the request's read-pool task, so TopSQL and
+load-based split still charge its CPU to the request. Resource control reports
+the combined CPU once the request and its decode release their shared recorder.
+The endpoint memory reservation (`server.end-point-memory-quota`) follows the
+queued body and its result through delivery or cancellation. If a body exceeds
+the available quota, the caller tries the shared codec permit once. It decodes
+inline on success and returns the memory quota error when the permit is busy.
+
+TiKV builds the request body on the request's read-pool task and reuses it
+across HTTP retries.
 
 Why remote coprocessor.
 - Cloud deployments may offload heavy scans to remote workers.

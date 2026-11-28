@@ -452,6 +452,30 @@ Why this design exists:
   for queue-only comparisons; it does not change read-pool slice semantics.
 - See [the execution and rollout contract](doc/features/scheduler-keyspace-fairness.md).
 
+### 7.6 Tenant-aware Store flow control
+
+- Per-keyspace metrics automatically track at most 128 active tenants. Request
+  lifetimes pin entries through Region waits, handoffs and engine completion.
+  Idle entries are removed from both the registry and Prometheus; overflow uses
+  `other`. Metric reclamation must never change policy ledgers or admission.
+
+- The opt-in tenant policy runs after MVCC preparation and before `async_write`.
+  Its prepared-byte budget follows Store memory feedback and growth protection.
+  Region eligibility precedes tenant byte grants;
+  Apply/flush work does not wait on this queue. It is neither CPU-cost admission
+  nor a hard memory reservation. An over-budget prepared request may own one
+  direct-grant receipt only when pending/handoff waiters are absent and ordinary
+  grant rules allow it. Record demand before granting; retain full
+  in-flight and limited-byte charges without adding pending bytes. Otherwise
+  return Busy. Receipt settlement releases the single oversized slot; unknown
+  stream closure retains it. Queue bounds and cleanup reserves stay unchanged.
+- Request receipts retain their accounting owner across online mode and burst
+  changes. Handoffs drain old requests and debt. Burst changes settle
+  elapsed refill before clamping positive credit, preserving debt. A terminal
+  `Undetermined` retires the receipt and keeps the charge. A submitted stream
+  that closes without a terminal event keeps its receipt and latch until restart.
+- See [the byte-accounting and fallback contract](doc/features/tenant-aware-store-limiter.md).
+
 ## 8. Read path and coprocessor execution
 
 The read path balances latency and consistency with multiple mechanisms.
@@ -628,6 +652,9 @@ Keyspace fairness and admission:
 
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
+
+For HTTP DAG and DB9 offload, TiKV decodes large worker responses with the
+RPC worker codec budget it shares with BatchCommands. See the [cloud_server codec contract](components/cloud_server/MAINTAINER_GUIDE.md#coprocessor-requests).
 
 For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
 while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable

@@ -1,0 +1,158 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package rfpb;
+
+message FileDependency {
+    uint32 file_type = 1;
+    uint64 file_id = 2;
+    // Highest Raft entry index referencing this file.
+    uint64 index = 3;
+}
+
+// Raft-group-scoped export state. Its storage or message envelope supplies the
+// Region identity.
+message RaftLogBackupRegionState {
+    InitialSnapshot initial_snapshot = 1;
+    uint64 exported_index = 2;
+    repeated FileDependency dependency_objects = 3;
+    // Region epoch's range version. Conf changes preserve export progress.
+    uint64 epoch_version = 4;
+    // Idle Region without nop_after_index
+    //
+    // [1] Archive through 100  -> append progress(100) at 101
+    //      |
+    //      v
+    // [2] Next capture archives 101 -> append progress(101) at 102
+    //      |
+    //      v
+    // [3] Next capture archives 102 -> append progress(102) at 103
+    //      |
+    //      v
+    //     Repeat without new user writes
+    uint64 nop_after_index = 5;
+}
+
+message InitialSnapshot {
+    uint64 index = 1;
+    uint64 created_at = 2;
+    oneof data {
+        bytes snapshot_data = 3;
+        SnapshotPosition in_segment = 4;
+    }
+}
+
+// A snapshot ordinal within one immutable segment metadata object.
+message SnapshotPosition {
+    uint64 segment_meta_id = 1;
+    uint64 index = 2;
+}
+
+message RaftEntryRecord {
+    uint64 region_id = 1;
+    uint64 index = 2;
+    uint64 term = 3;
+    uint32 entry_type = 4;
+    uint32 proposal_context = 5;
+    bytes data = 6;
+}
+
+message RaftLogSegmentBlock {
+    uint32 version = 1;
+    repeated RaftEntryRecord entries = 2;
+}
+
+message RaftLogSegmentBlockRef {
+    enum EntryType {
+        // Unspecified class; invalid in published archives.
+        Invalid = 0;
+        // Entries requiring preprocessing.
+        Preprocess = 1;
+        // Entries replayed only during tail apply.
+        Ordinary = 2;
+    }
+
+    uint64 region_id = 1;
+    // Byte range of the independently compressed block in the segment object.
+    uint64 compressed_offset = 2;
+    uint64 compressed_length = 3;
+    // Inclusive Raft index range of this Region block.
+    uint64 first_index = 4;
+    uint64 last_index = 5;
+    // Classified blocks cover the original contiguous range, including indexes
+    // stored in the other class. Empty classes have compressed_length = 0.
+    EntryType entry_type = 6;
+    // Actual payload bounds; zero for empty classes.
+    // These can be narrower than the publication range above.
+    uint64 first_payload_index = 7;
+    uint64 last_payload_index = 8;
+    // CRC32C of this block's compressed bytes in the segment object.
+    uint32 checksum = 9;
+}
+
+message RaftLogSegmentRef {
+    uint32 keyspace_id = 1;
+    uint64 segment_id = 2;
+    // Uses rfengine CompressionType values.
+    uint32 compression_type = 3;
+    // Unordered references to blocks stored contiguously in the segment object.
+    repeated RaftLogSegmentBlockRef block_refs = 4;
+}
+
+message RaftLogSegmentMeta {
+    uint32 version = 1;
+    // Writer cluster/store IDs are for debugging and future use only.
+    // Readers must not validate these IDs.
+    uint64 cluster_id = 2;
+    repeated RaftLogSegmentRef segment_refs = 3;
+    uint64 store_id = 4;
+    // Inline snapshots addressed by their zero-based entry ordinal.
+    repeated InitialSnapshot initial_snapshots = 5;
+}
+
+message RaftLogBackupMeta {
+    uint64 cluster_id = 1;
+    uint64 backup_ts = 2;
+    repeated RegionMeta regions = 3;
+    // Earliest MVCC timestamp retained throughout Region capture.
+    uint64 safe_ts = 4;
+}
+
+// Store RPC response. Every requested Region has a result, including failures.
+message RaftLogBackupResponse {
+    repeated RegionMetaResult results = 1;
+}
+
+message RegionMetaResult {
+    uint64 region_id = 1;
+    oneof result {
+        RegionMeta region_meta = 2;
+        // Serialized errorpb.Error, interpreted by the requesting operation.
+        bytes error = 3;
+    }
+}
+
+// One backup Region and its captured export state.
+message RegionMeta {
+    uint64 region_id = 1;
+    uint64 epoch_version = 2;
+    bytes start_key = 3;
+    bytes end_key = 4;
+    RaftLogBackupRegionState state = 5;
+    // The Store's transaction-marker drain failed before this capture.
+    // Kept with the selected Region coverage across range retries.
+    bool has_missing_commit_record = 6;
+}

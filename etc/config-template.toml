@@ -290,10 +290,9 @@
 ## read pool: "stream-recv" receives and decodes requests; "stream-send" encodes
 ## and sends responses. Task names are comma-separated, for example:
 ## "stream-recv,stream-send".
-## "heavy-codec" spawns encoding or decoding for messages exceeding
-## heavy-codec-threshold as separate RPC worker tasks and waits for the result,
-## independently of the stream selections.
-## The codec selection is checked for each message, including on existing streams.
+## "heavy-codec" runs large BatchCommands codecs and remote coprocessor
+## response decoding on the unified read pool. This selection is independent
+## of stream placement and is checked for each codec operation.
 ## An empty string disables offloading. Whitespace around each name is ignored,
 ## as are duplicate names. "all" enables all current and future task categories
 ## and can be combined with other valid names. Unknown names and empty entries
@@ -303,8 +302,9 @@
 ## keep both directions on the gRPC executor.
 # tasks = ""
 
-## Messages exceeding this protobuf size are offloaded with "heavy-codec";
-## other messages execute locally. The minimum allowed value is 1KiB.
+## Minimum message size for "heavy-codec" offloading. Remote HTTP DAG and DB9
+## response decoding uses the received body length.
+## The minimum allowed value is 1KiB.
 ## This option can be updated online and applies to existing streams.
 # heavy-codec-threshold = "8MiB"
 
@@ -327,7 +327,7 @@
 ## This is separate from the global execution concurrency limit.
 ## The allowed range is 1 to 65535, inclusive.
 ## This option can be updated online and applies to existing streams.
-# heavy-codec-backlog-limit-per-keyspace = 64
+# heavy-codec-backlog-limit-per-keyspace = 16
 
 [storage]
 ## The path to RocksDB directory.
@@ -496,6 +496,15 @@
 ## When enabled, it disables kvdb's write stall and raftdb's write stall(except memtable) and vice versa.
 # enable = true
 
+## CSE Store memory throttling: legacy keeps the existing shared limiter;
+## observe computes tenant selection without enforcing it; enforce limits the
+## selected high-load tenants first. This mode can be changed online. Observe
+## and enforce require flow control and a positive soft Store memory limit.
+# tenant-aware-mode = "legacy"
+
+## Online positive credit window, between 1ms and 1s. A legal request
+## larger than this window uses one full byte debt, not an extra token bucket.
+# tenant-aware-burst-window = "10ms"
 ## When the number of immutable memtables of kvdb reaches the threshold, the flow controller begins to work
 # memtables-threshold = 5
 

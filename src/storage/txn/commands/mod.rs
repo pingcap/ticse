@@ -800,6 +800,25 @@ impl Command {
         !self.readonly() && self.priority() != CommandPri::High
     }
 
+    /// Identifies commands eligible to use the Store cleanup reserve if
+    /// preparing their write confirms that a transaction lock will be removed.
+    pub fn is_lock_cleanup(&self) -> bool {
+        let command = match self {
+            Self::TxnFile(command) => command.inner_cmd.as_deref().unwrap_or(self),
+            _ => self,
+        };
+        matches!(
+            command,
+            Self::Cleanup(_)
+                | Self::Rollback(_)
+                | Self::PessimisticRollback(_)
+                | Self::CheckTxnStatus(_)
+                | Self::CheckSecondaryLocks(_)
+                | Self::ResolveLock(_)
+                | Self::ResolveLockLite(_)
+        )
+    }
+
     pub fn tag(&self) -> metrics::CommandKind {
         self.command_ext().tag()
     }
