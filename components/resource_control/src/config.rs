@@ -144,12 +144,16 @@ pub struct Config {
     pub ignore_keyspace_ids: String,
     /// Startup-only maximum CPU ratio for read operations.
     ///
+    /// TiKV resolves an omitted value from its RPC stream placement before
+    /// initializing resource control: 0.8 with stream-recv or stream-send on
+    /// the read pool, and 0.6 otherwise. Explicit values take precedence.
+    ///
     /// This sizes the global CPU token bucket and is therefore excluded from
     /// online updates. Change it in the static configuration and restart the
     /// process. The keyspace-fair read pool can override it online through
     /// `readpool.unified.keyspace-fairness.max-read-cpu-ratio`.
     #[online_config(skip)]
-    pub max_read_cpu_ratio: f64,
+    pub max_read_cpu_ratio: Option<f64>,
     pub max_read_bytes_per_core_per_second: ReadableSize,
     // transfer leader
     pub transfer_leader_enabled: bool,
@@ -173,7 +177,7 @@ impl Default for Config {
             severity_threshold_exhausted: severity_threshold.exhausted,
             whitelist_keyspace_ids: "[]".to_string(),
             ignore_keyspace_ids: "[]".to_string(),
-            max_read_cpu_ratio: 0.6,
+            max_read_cpu_ratio: None,
             max_read_bytes_per_core_per_second: ReadableSize::mb(64),
             transfer_leader_enabled: false,
             max_transfer_leader_per_second: 64,
@@ -183,13 +187,20 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Returns the startup read CPU ratio, using 0.6 for standalone resource
+    /// control configurations. TiKV resolves its RPC-dependent default before
+    /// initializing resource control.
+    pub fn max_read_cpu_ratio(&self) -> f64 {
+        self.max_read_cpu_ratio.unwrap_or(0.6)
+    }
+
     /// Startup global CPU budget in microseconds per refill interval.
     ///
     /// This is the token-space budget the global bucket is built from. It is
     /// intentionally derived from `max_read_cpu_ratio` only: the keyspace-fair
     /// read-pool override never resizes the bucket, it scales each charge.
     pub fn global_cpu_us_per_interval(&self, refill_interval_ms: u64) -> u64 {
-        Self::global_cpu_us_per_interval_for(self.max_read_cpu_ratio, refill_interval_ms)
+        Self::global_cpu_us_per_interval_for(self.max_read_cpu_ratio(), refill_interval_ms)
     }
 
     /// Shared formula used by both startup and online paths so they cannot
@@ -225,7 +236,8 @@ impl Config {
         {
             return Err("severity-threshold-exhausted must be a float in the range (severity-threshold-critical, 1.0).".into());
         }
-        if self.max_read_cpu_ratio <= 0.0 || self.max_read_cpu_ratio >= 1.0 {
+        let max_read_cpu_ratio = self.max_read_cpu_ratio();
+        if max_read_cpu_ratio <= 0.0 || max_read_cpu_ratio >= 1.0 {
             return Err("max-read-cpu-ratio must be a float in the range (0.0, 1.0).".into());
         }
         if self.max_read_bytes_per_core_per_second.0 == 0 {
@@ -514,10 +526,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_read_cpu_ratio_preserves_standalone_default_and_explicit_values() {
+        let mut config = Config::default();
+        assert_eq!(config.max_read_cpu_ratio(), 0.6);
+        config.validate().unwrap();
+
+        config.max_read_cpu_ratio = Some(0.8);
+        assert_eq!(config.max_read_cpu_ratio(), 0.8);
+        config.validate().unwrap();
+
+        for ratio in [0.0, -0.1, 1.0] {
+            config.max_read_cpu_ratio = Some(ratio);
+            assert!(config.validate().is_err(), "{ratio}");
+        }
+    }
+
+    #[test]
     fn test_max_read_cpu_ratio_online_config_metadata() {
         let config = Config::default();
         let mut changed = config.clone();
-        changed.max_read_cpu_ratio = 0.9;
+        changed.max_read_cpu_ratio = Some(0.9);
 
         let diff = config.diff(&changed);
         assert!(!diff.contains_key("max_read_cpu_ratio"));

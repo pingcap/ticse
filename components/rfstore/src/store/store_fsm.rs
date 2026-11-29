@@ -233,6 +233,7 @@ impl RaftBatchSystem {
             self.conf.value().local_file_gc_timeout.0,
             self.conf.clone().tracker("gc-runner".into()),
         );
+        gc_runner.attach_worker(&gc_worker);
         gc_worker.start(gc_runner);
         let gc_scheduler = gc_worker.scheduler();
 
@@ -696,6 +697,7 @@ impl RaftBatchSystem {
         last_capacity: &mut u64,
         last_available: &mut u64,
     ) {
+        let memtables_observed_at = tikv_util::time::Instant::now();
         let kv_store_usage_stats = engines.kv.collect_store_usage_stats();
         let kv_size = kv_store_usage_stats.row_size;
         let raft_size = engines.raft.get_engine_stats().disk_size;
@@ -742,9 +744,10 @@ impl RaftBatchSystem {
         disk::set_disk_used_size(used_size);
         disk::set_disk_available_size(*last_available);
         engines.kv.set_available_space(*last_available);
-        engines
-            .kv
-            .update_memtables_usage(kv_store_usage_stats.mem_tables_memory_usage);
+        engines.kv.update_memtables_usage(
+            kv_store_usage_stats.mem_tables_memory_usage,
+            memtables_observed_at,
+        );
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
             // Online config only publishes desired IA cache settings. This
             // periodic stats task is the sole runtime reconciler of live caps.
@@ -1922,6 +1925,34 @@ impl<'a> StoreMsgHandler<'a> {
                 }
                 callback(snapshot);
             }
+            #[cfg(feature = "testexport")]
+            StoreMsg::QueryPeerMemory {
+                region_id,
+                callback,
+            } => {
+                let snapshot = self.ctx.try_get_peer(region_id).map(|states| {
+                    let fsm = states.peer_fsm.lock().unwrap();
+                    let applier = states.applier.lock().unwrap();
+                    let tasks = states.apply_task_state.lock().unwrap();
+                    let (decryption_capacity, apply_bytes) = applier.cold_memory_sample();
+                    PeerMemorySnapshot {
+                        peer_id: fsm.peer_id(),
+                        cold: fsm.peer.is_cold(),
+                        apply_idle: !tasks.is_running && tasks.pending_msgs.is_empty(),
+                        vec_allocated_bytes: fsm
+                            .peer
+                            .vec_allocated_bytes()
+                            .zip(apply_bytes)
+                            .map(|(peer, apply)| peer + apply),
+                        encryption_capacity: fsm.peer.encryption_buf.capacity(),
+                        decryption_capacity,
+                        queues_released: fsm.peer.raft_group.raft.inflight_buffers_size() == 0
+                            && tasks.pending_msgs.capacity() == 0
+                            && applier.lock_cache.capacity() == 0,
+                    }
+                });
+                callback(snapshot);
+            }
             #[cfg(any(test, feature = "testexport"))]
             StoreMsg::PdStoreHeartbeatTick => {
                 self.on_pd_heartbeat_tick();
@@ -2381,7 +2412,7 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_local_file_gc(&mut self) {
         fail_point!("on_local_file_gc");
-        if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask {}) {
+        if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask::Gc) {
             error!("local file gc failed";
                 "store_id" => self.ctx.store_id(),
                 "err" => ?e

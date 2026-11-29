@@ -15,6 +15,7 @@
 use resource_metering::ResourceMeteringTag;
 
 use super::*;
+use crate::rpc_worker::CodecTaskMetering;
 
 impl<E: Engine> Endpoint<E> {
     /// Handles a unary request on the read pool and materializes its response.
@@ -72,6 +73,7 @@ impl<E: Engine> Endpoint<E> {
             Some(Arc::clone(&submission.memory_quota_guard)),
             self.remote_ctx.clone(),
             submission.tracker_token,
+            submission.resource_tag.clone(),
             resource_publisher,
             poll_cpu_recorder.clone(),
             fair_global_cpu_gate_active,
@@ -110,6 +112,7 @@ impl<E: Engine> Endpoint<E> {
         request_memory_quota_guard: Option<SharedOwnedAllocated>,
         remote_ctx: Option<RemoteContext>,
         tracker_token: TrackerToken,
+        resource_tag: ResourceMeteringTag,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
         fair_global_cpu_gate_active: bool,
@@ -136,6 +139,13 @@ impl<E: Engine> Endpoint<E> {
             is_remote = tracker.req_info.is_remote;
         });
         if is_remote {
+            // Share the request's CPU recorder with offloaded decodes.
+            handler.set_codec_metering(CodecTaskMetering {
+                resource_tag,
+                cpu_recorder: poll_cpu_recorder
+                    .clone()
+                    .map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
+            });
             if let Some(recorder) = &poll_cpu_recorder {
                 let recorder = recorder.clone();
                 handler.set_fallback_cpu_token_observer(Box::new(move |handle| {
@@ -362,6 +372,15 @@ impl<E: Engine> Endpoint<E> {
         // task suspending duration.
         let processed_time =
             Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns);
+        // Remote runs are skipped: their process time excludes the cop-worker wait.
+        with_tls_tracker(|tls_tracker| {
+            let reason = tls_tracker.req_info.remote_decision_reason;
+            if !reason.is_empty() && !tls_tracker.req_info.is_remote {
+                COPR_REMOTE_DECISION_DURATION_HISTOGRAM
+                    .with_label_values(&[reason])
+                    .observe(processed_time.as_secs_f64());
+            }
+        });
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(

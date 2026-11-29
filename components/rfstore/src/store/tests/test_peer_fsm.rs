@@ -582,6 +582,53 @@ fn test_cold_foreground_read_preempts_leader_probe() {
 }
 
 #[test]
+fn test_cold_sweep_retries_busy_inflight_buffer() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+    raft_ctx.cfg.cold_region.region_heartbeat_interval = ReadableDuration::minutes(5);
+    fsm.peer.raft_group.raft.leader_id = 2;
+    fsm.peer.saturate_election_elapsed();
+    fsm.peer.encryption_buf = vec![1; 4096];
+    fsm.peer.pending_apply_results.reserve(32);
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(2)
+        .unwrap()
+        .ins
+        .add(6);
+    fsm.refresh_cold_state(&raft_ctx);
+    assert!(fsm.peer.is_cold());
+    let phase = crc32c::crc32c(&fsm.region_id().to_be_bytes()) as u64 % 12;
+    let mut tick = |fsm: &mut PeerFsm, sweep| {
+        handle_peer_msgs(fsm, &mut raft_ctx, vec![PeerMsg::ColdRegionTick(sweep)]);
+        std::mem::take(&mut raft_ctx.apply_msgs.msgs)
+    };
+    assert!(tick(&mut fsm, (phase + 1) % 12).is_empty());
+    assert!(fsm.peer.encryption_buf.capacity() > 0);
+    assert!(matches!(
+        tick(&mut fsm, phase).as_slice(),
+        [ApplyMsg::TrimForCold]
+    ));
+    assert_eq!(fsm.peer.encryption_buf.capacity(), 0);
+    assert_eq!(fsm.peer.pending_apply_results.capacity(), 0);
+
+    let ins = &mut fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap().ins;
+    assert_eq!(ins.count(), 1);
+    ins.free_to(6);
+    assert!(ins.buffer_is_allocated());
+    assert!(matches!(
+        tick(&mut fsm, phase + 12).as_slice(),
+        [ApplyMsg::TrimForCold]
+    ));
+    assert_eq!(fsm.peer.raft_group.raft.inflight_buffers_size(), 0);
+    mark_shutdown();
+}
+
+#[test]
 fn test_initialize_cold_state_keeps_progress_in_temp_regular() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
@@ -1973,8 +2020,14 @@ fn test_raft_io_reorder_uncommitted_follower_entries_require_permission() {
             false,
         ),
         (vec![vec![]], false, true),
-        (vec![vec![0x40]], false, true),
-        (vec![vec![allow | 0x40]], false, true),
+        (vec![vec![0x80]], false, true),
+        (
+            vec![vec![
+                allow | ProposalContext::INDEPENDENT_MEMTABLE_SWITCH.bits(),
+            ]],
+            false,
+            true,
+        ),
         (vec![vec![0, allow]], false, true),
         (vec![vec![], vec![allow]], false, true),
         (vec![vec![allow], vec![]], false, true),
@@ -2045,6 +2098,45 @@ fn test_raft_io_reorder_off_keeps_unmarked_follower_append_behavior() {
     assert!(raft_ctx.persist.is_barrier());
     assert!(!raft_ctx.persist.is_empty());
     mark_shutdown();
+}
+
+#[test]
+fn test_maintenance_commit_keeps_barrier_when_recovery_dependency_exists() {
+    // The failpoint test drives a real follower append and later commit. Test
+    // the barrier decision directly here, without unrelated IO queue work.
+    for has_dependent in [false, true] {
+        set_properties(Some(GroupProperties::default()));
+        let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+        ctx.cfg.io_worker_keyspace_fairness = true;
+        ctx.cfg.enable_kv_engine_meta_diff = false;
+        let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+        let mut cs = kvengine::new_change_set(meta.id, meta.ver);
+        cs.mut_flush().version = meta.base_version + meta.data_sequence + 1;
+        cs.mut_flush().mut_l0_create().id = 60;
+
+        let req = engine_meta_request(&fsm, &cs);
+        let entry = Entry {
+            index: fsm.peer.get_store().last_index() + 1,
+            term: fsm.peer.term(),
+            context: (ProposalContext::PRE_PROCESS | ProposalContext::MAINTENANCE_CANDIDATE)
+                .to_vec()
+                .into(),
+            data: req.write_to_bytes().unwrap().into(),
+            ..Default::default()
+        };
+        if has_dependent {
+            ctx.global.engines.raft.add_dependent(meta.id, 100);
+        }
+
+        let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut ctx);
+        let mut peer = PreprocessRef::from_peer(&mut fsm.peer);
+        assert!(matches!(
+            peer.preprocess_committed_entry(&mut preprocess_ctx, &entry),
+            PreprocessResult::Ok
+        ));
+        assert_eq!(ctx.persist.is_barrier(), has_dependent);
+        mark_shutdown();
+    }
 }
 
 #[test]
@@ -2297,15 +2389,19 @@ fn build_engine_meta_change_request(fsm: &PeerFsm, property_key: &str) -> RaftCm
     cs.set_property_key(property_key.to_string());
     cs.set_property_value(vec![1, 2, 3]);
 
+    engine_meta_request(fsm, &cs)
+}
+
+fn engine_meta_request(fsm: &PeerFsm, cs: &kvenginepb::ChangeSet) -> RaftCmdRequest {
     let mut req = RaftCmdRequest::default();
-    req.mut_header().set_region_id(region_id);
+    req.mut_header().set_region_id(fsm.peer.region().id);
     req.mut_header().set_peer(fsm.peer.peer.clone());
     req.mut_header()
         .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
     req.mut_header().set_term(fsm.peer.term());
 
     let mut custom_builder = CustomBuilder::new();
-    custom_builder.set_change_set(&cs);
+    custom_builder.set_change_set(cs);
     req.set_custom_request(custom_builder.build());
     req
 }
@@ -3523,6 +3619,13 @@ fn test_on_check_leader(
     if role == Follower {
         fsm.peer.saturate_election_elapsed();
         fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+    } else {
+        raft_ctx
+            .global
+            .readers
+            .pin()
+            .insert(fsm.region_id(), ReadDelegate::from_peer(&fsm.peer));
+        process_role_change_ready(&mut fsm, &mut raft_ctx);
     }
 
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
@@ -3535,6 +3638,122 @@ fn test_on_check_leader(
     }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[rstest]
+#[case::valid_lease(LeaseState::Valid, false, false)]
+#[case::expired_lease(LeaseState::Expired, false, false)]
+#[case::suspect_lease(LeaseState::Suspect, false, false)]
+#[case::epoch_changes(LeaseState::Expired, true, false)]
+#[case::leader_steps_down(LeaseState::Expired, false, true)]
+fn test_check_leader_requires_valid_lease_or_quorum(
+    #[case] lease_state: LeaseState,
+    #[case] change_epoch: bool,
+    #[case] step_down: bool,
+) {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+    raft_ctx
+        .global
+        .readers
+        .pin()
+        .insert(fsm.region_id(), ReadDelegate::from_peer(&fsm.peer));
+    match lease_state {
+        LeaseState::Valid => {
+            process_role_change_ready(&mut fsm, &mut raft_ctx);
+        }
+        LeaseState::Expired => {}
+        LeaseState::Suspect => fsm.peer.raft_group.raft.check_quorum = false,
+    }
+    assert_eq!(fsm.peer.inspect_lease(), lease_state);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shard_ver = fsm.peer.region().get_region_epoch().version;
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::CasualMessage(CasualMessage::CheckLeader {
+            shard_ver,
+            callback: Callback::write(Box::new(move |res| tx.send(res.response).unwrap())),
+        })],
+    );
+
+    if lease_state != LeaseState::Valid {
+        // The local peer still thinks it is leader, but cannot succeed alone.
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(fsm.peer.raft_group.raft.pending_read_count(), 1);
+        if change_epoch {
+            let mut region = fsm.peer.region().clone();
+            region.mut_region_epoch().version += 1;
+            fsm.peer.mut_store().set_region(region);
+        }
+        if step_down {
+            let term = fsm.peer.term();
+            fsm.peer.raft_group.raft.become_follower(term + 1, 2);
+        } else {
+            // One follower response, together with the leader, forms a quorum.
+            let context = fsm
+                .peer
+                .raft_group
+                .raft
+                .msgs
+                .iter()
+                .find(|msg| msg.get_msg_type() == MessageType::MsgHeartbeat)
+                .unwrap()
+                .get_context()
+                .to_vec();
+            let mut response = raft_proto::eraftpb::Message::default();
+            response.set_msg_type(MessageType::MsgHeartbeatResponse);
+            response.set_from(2);
+            response.set_to(fsm.peer.peer_id());
+            response.set_term(fsm.peer.term());
+            response.set_context(context.into());
+            fsm.peer.raft_group.step(response).unwrap();
+        }
+        fsm.peer.handle_raft_ready(&mut raft_ctx, None);
+    }
+
+    let response = rx.try_recv().unwrap();
+    let header = response.get_header();
+    if step_down {
+        assert!(header.get_error().has_stale_command());
+    } else if change_epoch {
+        assert!(header.get_error().has_epoch_not_match());
+    } else {
+        assert!(!header.has_error(), "{:?}", header.get_error());
+    }
+    assert!(response.get_responses().is_empty());
+    mark_shutdown();
+}
+
+#[test]
+fn test_check_leader_preserves_error_when_read_index_is_unsafe() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.pending_merge_state = Some(Default::default());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx).on_check_leader(
+        0,
+        Callback::read(Box::new(move |res| tx.send(res.response).unwrap())),
+    );
+    let response = rx.try_recv().unwrap();
+    let err = response.get_header().get_error();
+    assert!(err.has_read_index_not_ready());
+    assert!(
+        err.get_message()
+            .contains("can not read index due to merge")
+    );
+    assert_eq!(fsm.peer.raft_group.raft.pending_read_count(), 0);
     mark_shutdown();
 }
 
@@ -4321,10 +4540,6 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_string());
     cs.set_property_value(meta2_bytes.to_vec());
 
-    let mut custom_builder = CustomBuilder::new();
-    custom_builder.set_change_set(&cs);
-    let custom_req = custom_builder.build();
-
     let mut entry = raft::eraftpb::Entry::default();
     entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
     entry.set_term(fsm.peer.term());
@@ -4333,7 +4548,7 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
         assert!(matches!(
-            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req),
+            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, cs, false),
             PreprocessResult::Ok
         ));
     }
@@ -4393,10 +4608,6 @@ fn test_preprocess_change_set_rejects_legacy_ingest_overlap() {
     );
     ingest_files.mut_table_creates().push(new_table(101));
 
-    let mut custom_builder = CustomBuilder::new();
-    custom_builder.set_change_set(&legacy_ingest);
-    let custom_req = custom_builder.build();
-
     let mut entry = raft::eraftpb::Entry::default();
     entry.set_index(meta_seq + 2);
     entry.set_term(fsm.peer.term());
@@ -4405,7 +4616,7 @@ fn test_preprocess_change_set_rejects_legacy_ingest_overlap() {
     let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut raft_ctx);
     let result = {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
-        preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req)
+        preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, legacy_ingest, false)
     };
     assert!(matches!(
         result,
@@ -4572,10 +4783,6 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_string());
     cs.set_property_value(vec![]);
 
-    let mut custom_builder = CustomBuilder::new();
-    custom_builder.set_change_set(&cs);
-    let custom_req = custom_builder.build();
-
     let mut entry = raft::eraftpb::Entry::default();
     entry.set_index(fsm.peer.get_store().shard_meta.as_ref().unwrap().seq + 1);
     entry.set_term(fsm.peer.term());
@@ -4584,7 +4791,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     {
         let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
         assert!(matches!(
-            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, &custom_req),
+            preprocess_ref.preprocess_change_set(&mut preprocess_ctx, &entry, cs, false),
             PreprocessResult::Rejected {
                 reason: RejectedReason::PreprocessError,
                 ..

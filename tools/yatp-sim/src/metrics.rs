@@ -9,12 +9,12 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use prometheus::{
-    Counter, CounterVec, Histogram, HistogramOpts, HistogramVec, IntGauge, core::Collector,
-    exponential_buckets,
+    Counter, CounterVec, Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts,
+    core::Collector, exponential_buckets,
 };
 use serde::Serialize;
 use tikv::read_pool::YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS;
-use tikv_util::yatp_pool::{KeyspaceInnerMetrics, KeyspaceMetrics, RpcTaskMetricType};
+use tikv_util::yatp_pool::{KeyspaceInnerMetrics, KeyspaceMetrics, RpcWorkerCodecMetrics};
 
 use crate::config::SimulatorConfig;
 
@@ -120,11 +120,39 @@ impl KeyspaceMetricStore {
                 "CPU time consumed by each RPC worker task poll",
             )
             .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
-            &["keyspace_id", "type"],
+            &["name", "keyspace_id", "type"],
         )?;
         let fair_queue_keyspace_count = IntGauge::new(
             "yatp_sim_keyspace_fair_queue_group_count",
             "Current number of groups in the keyspace fair queue",
+        )?;
+
+        // Keep codec collectors unregistered, like the other production metrics
+        // installed on the simulated pool. They are not report data sources.
+        let codec_wait_histogram = |name| {
+            HistogramVec::new(
+                HistogramOpts::new(name, "Combined async wait for RPC codec permits")
+                    .buckets(exponential_buckets(5e-4, 2.0, 16)?),
+                &["name", "keyspace_id"],
+            )
+        };
+        let heavy_codec_permit_wait_duration =
+            codec_wait_histogram("yatp_sim_heavy_codec_permit_wait_duration_seconds")?;
+        let codec_counter =
+            |name, help| IntCounterVec::new(Opts::new(name, help), &["name", "keyspace_id"]);
+        let heavy_codec_backlog_at_entry = codec_counter(
+            "yatp_sim_heavy_codec_backlog_at_entry_total",
+            "Sum of keyspace codec backlogs observed at heavy codec entry",
+        )?;
+        let heavy_codec =
+            codec_counter("yatp_sim_heavy_codec_total", "Heavy codec offload entries")?;
+        let heavy_codec_bytes = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_heavy_codec_bytes",
+                "Actual bytes processed by offloaded server codecs",
+            )
+            .buckets(exponential_buckets(2.0 * 1024.0 * 1024.0, 2.0, 10)?),
+            &["name", "keyspace_id", "type"],
         )?;
 
         let create_queue_length = queue_length.clone();
@@ -132,9 +160,6 @@ impl KeyspaceMetricStore {
             fair_queue_keyspace_count,
             move |keyspace_id: &str| {
                 let labels = [keyspace_id];
-                let rpc_poll_cpu_durations = RpcTaskMetricType::ALL.map(|task_type| {
-                    rpc_poll_cpu_duration.with_label_values(&[keyspace_id, task_type.label()])
-                });
                 KeyspaceInnerMetrics::new(
                     create_queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
@@ -143,7 +168,15 @@ impl KeyspaceMetricStore {
                     task_slice_cpu_duration.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
                     task_active_wall_duration.with_label_values(&labels),
-                    rpc_poll_cpu_durations,
+                    RpcWorkerCodecMetrics {
+                        pool_name: "yatp_sim".to_owned(),
+                        keyspace_label: keyspace_id.to_owned(),
+                        poll_cpu_duration: rpc_poll_cpu_duration.clone(),
+                        heavy_codec_permit_wait_duration: heavy_codec_permit_wait_duration.clone(),
+                        heavy_codec_backlog_at_entry: heavy_codec_backlog_at_entry.clone(),
+                        heavy_codec: heavy_codec.clone(),
+                        heavy_codec_bytes: heavy_codec_bytes.clone(),
+                    },
                 )
             },
             |_| {},

@@ -66,6 +66,7 @@ use crate::{
     dfs::FileType,
     engine::{GcStatesCache, WatchedGcState},
     metrics::{
+        ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL, ENGINE_COLUMNAR_SYNC_BYTES_TOTAL,
         ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
         ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
@@ -769,6 +770,25 @@ impl CompactionRequest {
 
     pub fn keyspace_id(&self) -> u32 {
         ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default()
+    }
+
+    /// Check every SST the row compactor will actually read, including L0.
+    fn has_shard_local_row_inputs(&self, bound: DataBound<'_>) -> bool {
+        let (first_level, other_levels) = match &self.compaction_tp {
+            CompactionType::L0(c) => (&c.l0_tables, c.multi_cf_l1_tables.as_slice()),
+            CompactionType::L1Plus(c) => (&c.upper_level, std::slice::from_ref(&c.lower_level)),
+            _ => return false,
+        };
+        let mut ids = first_level
+            .iter()
+            .chain(other_levels.iter().flatten())
+            .peekable();
+        ids.peek().is_some()
+            && ids.all(|id| {
+                self.input_files
+                    .get(id)
+                    .is_some_and(|file| bound.contains_bound(file.data_bound()))
+            })
     }
 
     /// Every input id the compactor may read by segment must carry a
@@ -1705,8 +1725,54 @@ impl Engine {
         }
     }
 
-    /// Returns the cached scope count; Watch's shard counts are not one atomic
-    /// snapshot.
+    /// Copies raw scope safe points for metrics, stopping with `None` as soon
+    /// as more than `max_keyspaces` non-NULL scopes are observed. Zero values
+    /// count. Watch may refill during this read, after the caller's count
+    /// check.
+    pub fn try_collect_gc_safe_points(&self, max_keyspaces: usize) -> Option<Vec<(u32, u64)>> {
+        let mut remaining = max_keyspaces;
+        let mut take_point = |id, point: TimeStamp| {
+            if id != txn_types::NULL_KEYSPACE_ID {
+                remaining = remaining.checked_sub(1)?;
+            }
+            Some((id, point.into_inner()))
+        };
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => states
+                .iter()
+                .map(|state| take_point(*state.key(), state.gc_safe_point))
+                .collect(),
+            GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
+                snapshot
+                    .keyspace_gc_states
+                    .iter()
+                    .map(|(&id, state)| take_point(id, state.gc_safe_point))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Counts cached GC keyspaces, excluding NULL only when present. Zero safe
+    /// points still count. Watch's shard counts and NULL lookup are not atomic;
+    /// this approximation is for selecting the metric reporting policy only.
+    pub fn gc_keyspace_count(&self) -> usize {
+        match &self.cluster_gc_states {
+            GcStatesCache::Watch(states) => states.len().saturating_sub(usize::from(
+                states.contains_key(&txn_types::NULL_KEYSPACE_ID),
+            )),
+            GcStatesCache::Polling { states, .. } => states.read(|snapshot| {
+                snapshot.keyspace_gc_states.len()
+                    - usize::from(
+                        snapshot
+                            .keyspace_gc_states
+                            .contains_key(&txn_types::NULL_KEYSPACE_ID),
+                    )
+            }),
+        }
+    }
+
+    /// Returns the cached scope count, including NULL; Watch's shard counts are
+    /// not one atomic snapshot.
     pub fn gc_states_cache_len(&self) -> usize {
         match &self.cluster_gc_states {
             GcStatesCache::Watch(states) => states.len(),
@@ -1787,12 +1853,17 @@ impl Engine {
             FallbackLocalCompactorDisabled
         )));
         match shard.get_compaction_priority() {
-            Some(CompactionPriority::L0 { file_candidate, .. }) => {
+            Some(CompactionPriority::L0 {
+                file_candidate,
+                size_triggered,
+                ..
+            }) => {
                 let label = l0_compaction_metrics_type(file_candidate);
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
-                self.trigger_l0_compaction(&shard, file_candidate).await
+                self.trigger_l0_compaction(&shard, file_candidate, size_triggered)
+                    .await
             }
             Some(CompactionPriority::L1Plus {
                 cf, level, file_gc, ..
@@ -2020,7 +2091,6 @@ impl Engine {
     }
 
     async fn destroy_range(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
-        let mut direct_destroy_stats = CompactionFileStats::default();
         let del_prefixes = shard.get_del_prefixes();
         if del_prefixes.is_empty() {
             info!(
@@ -2030,6 +2100,7 @@ impl Engine {
             return Ok(None);
         }
         let data = shard.get_data();
+        let mut direct_destroy_stats = CompactionFileStats::default();
         // Tables that full covered by delete-prefixes.
         let mut deletes = vec![];
         // Tables that partially covered by delete-prefixes.
@@ -2167,6 +2238,8 @@ impl Engine {
         cs.set_shard_ver(shard.ver);
         cs.set_property_key(DEL_PREFIXES_KEY.to_string());
         cs.set_property_value(del_prefixes.marshal());
+        cs.mut_destroy_range()
+            .set_clear_keyspace(del_prefixes.covers_keyspace_shard(&shard.range));
         Ok(Some(cs))
     }
 
@@ -2716,6 +2789,7 @@ impl Engine {
         &self,
         shard: &Shard,
         candidate: Option<u64>,
+        size_triggered: bool,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -2827,7 +2901,24 @@ impl Engine {
         req.input_size = total_size;
         req.compaction_tp = CompactionType::L0(l0_compaction);
         info!("{} start compact L0", tag; "input_size" => total_size);
-        Some(self.comp_client.compact(req).await)
+        Some(self.compact_row_files(shard, req, size_triggered).await)
+    }
+
+    // A size-triggered job can still pick a file shared across a split boundary.
+    // Raft IO fairness uses size_driven_rewrite to identify candidates for
+    // cross-peer reordering. Set it only for physical rewrites within this shard.
+    async fn compact_row_files(
+        &self,
+        shard: &Shard,
+        req: CompactionRequest,
+        size_triggered: bool,
+    ) -> Result<pb::ChangeSet> {
+        let independent = size_triggered && req.has_shard_local_row_inputs(shard.data_bound());
+        let mut cs = self.comp_client.compact(req).await?;
+        if cs.has_compaction() {
+            cs.mut_compaction().set_size_driven_rewrite(independent);
+        }
+        Ok(cs)
     }
 
     fn try_move_down_l0(&self, shard: &Shard, shard_data: &ShardData) -> Option<pb::ChangeSet> {
@@ -2923,12 +3014,7 @@ impl Engine {
             info!("{} no upper level {} table", tag, level - 1);
             return None;
         }
-        let no_lower_tables: [sstable::SsTable; 0] = [];
-        let lower_tables: &[sstable::SsTable] = if is_bottommost_level {
-            &no_lower_tables
-        } else {
-            &scf.levels[level].tables
-        };
+        let lower_tables = scf.next_level_tables(level);
         let shard_bound = shard.data_bound();
         let upper_level_bound = upper_level.get_data_bound().unwrap();
         let upper_level_candidates = if file_gc {
@@ -2949,24 +3035,19 @@ impl Engine {
         };
 
         // Fork on trigger source so the size-driven pick keeps its
-        // max-ratio semantics; the shared expansion runs for both.
-        let mut pick = if file_gc {
-            self.pick_file_gc_l1_plus_input(
-                shard,
-                &upper_level_candidates,
-                lower_tables,
-                tag,
-                cf,
-                level,
-            )?
+        // max-ratio semantics.
+        let (mut pick, expand_neighbors) = if file_gc {
+            self.pick_file_gc_l1_plus_input(shard, scf, tag, cf, level)?
         } else {
-            Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?
+            let pick =
+                Self::pick_max_ratio_l1_plus_input(&upper_level_candidates, lower_tables, tag)?;
+            (pick, true)
         };
         let trigger_kind = if file_gc { "file_gc" } else { "size" };
         // Skip the expansion for the in-place pick: with no lower tables its
         // ratio test degenerates and would swallow the whole level. One
         // reclaimable candidate per trigger is enough — the tick re-triggers.
-        if !is_bottommost_level {
+        if !is_bottommost_level && expand_neighbors {
             Self::expand_l1_plus_input(
                 &mut pick,
                 &upper_level_candidates,
@@ -2984,14 +3065,10 @@ impl Engine {
             lower_size,
             ..
         } = pick;
-        let upper_level_table_ids: Vec<_> = upper_level_candidates[upper_left_idx..upper_right_idx]
-            .iter()
-            .map(|t| t.id())
-            .collect();
-        let lower_level_table_ids: Vec<_> = lower_tables[lower_left_idx..lower_right_idx]
-            .iter()
-            .map(|t| t.id())
-            .collect();
+        let upper_tables = &upper_level_candidates[upper_left_idx..upper_right_idx];
+        let lower_tables = &lower_tables[lower_left_idx..lower_right_idx];
+        let upper_level_table_ids: Vec<_> = upper_tables.iter().map(|t| t.id()).collect();
+        let lower_level_table_ids: Vec<_> = lower_tables.iter().map(|t| t.id()).collect();
         // A file-level GC pick above `bottommost_level - 1` takes the
         // metadata-only move-down: the moved file stays inside the tick's
         // scan range and is re-picked one level lower on the next trigger.
@@ -3009,7 +3086,7 @@ impl Engine {
             comp.set_cf(cf as i32);
             comp.set_level(level as u32);
             comp.set_top_deletes(upper_level_table_ids);
-            let tbl_creates = upper_level_candidates[upper_left_idx..upper_right_idx]
+            let tbl_creates = upper_tables
                 .iter()
                 .map(|top_tbl| top_tbl.to_table_create(cf as usize, level + 1))
                 .collect::<Vec<_>>();
@@ -3018,24 +3095,11 @@ impl Engine {
             cs.set_compaction(comp);
             return Some(Ok(cs));
         }
-        let mut has_overlap = false;
-        let mut kr = KeyRange::default();
-        // The range for overlapping check should include both upper level and lower
-        // level.
-        kr.update(&upper_level_candidates[upper_left_idx..upper_right_idx]);
-        kr.update(&lower_tables[lower_left_idx..lower_right_idx]);
-        for lvl_idx in (level + 1)..scf.levels.len() {
-            let lh = &scf.levels[lvl_idx];
-            let (left, right) = kr.data_bound().get_overlap_data_sets(&lh.tables);
-            if left < right {
-                has_overlap = true;
-            }
-        }
         let bt_config = if cf as usize == WRITE_CF {
             let min_blob_size = self.opts.blob_table_build_options.min_blob_size;
-            let estimated_blob_size = upper_level_candidates[upper_left_idx..upper_right_idx]
+            let estimated_blob_size = upper_tables
                 .iter()
-                .chain(&lower_tables[lower_left_idx..lower_right_idx])
+                .chain(lower_tables)
                 .map(|t| estimate_blob_size(t, min_blob_size))
                 .sum();
             self.get_blob_table_build_options_for_inputs(shard, estimated_blob_size)
@@ -3047,13 +3111,13 @@ impl Engine {
         // wire slot an id goes into, so `FileMeta.level` must stay the table's real
         // level, which is what `can_use_ia()` tests. `upper_level` is
         // `scf.levels[level - 1]`, which holds level `level`.
-        for tbl in &upper_level_candidates[upper_left_idx..upper_right_idx] {
+        for tbl in upper_tables {
             req.input_files.insert(
                 tbl.id(),
                 FileMeta::from_table(&tbl.to_table_create(cf as usize, level)),
             );
         }
-        for tbl in &lower_tables[lower_left_idx..lower_right_idx] {
+        for tbl in lower_tables {
             req.input_files.insert(
                 tbl.id(),
                 FileMeta::from_table(&tbl.to_table_create(cf as usize, level + 1)),
@@ -3082,7 +3146,11 @@ impl Engine {
             cf,
             level: req_level,
             gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
-            keep_latest_obsolete_tombstone: has_overlap,
+            keep_latest_obsolete_tombstone: scf.has_overlap_below_inputs(
+                level,
+                upper_tables,
+                lower_tables,
+            ),
             upper_level: req_upper_ids,
             lower_level: req_lower_ids,
             sst_config,
@@ -3101,10 +3169,10 @@ impl Engine {
             "trigger" => trigger_kind,
             "in_place" => is_bottommost_level,
         );
-        Some(self.comp_client.compact(req).await)
+        Some(self.compact_row_files(shard, req, !file_gc).await)
     }
 
-    fn sum_tbl_size(tbls: &[sstable::SsTable]) -> u64 {
+    pub(crate) fn sum_tbl_size(tbls: &[sstable::SsTable]) -> u64 {
         tbls.iter().map(|tbl| tbl.size()).sum()
     }
 
@@ -3124,37 +3192,17 @@ impl Engine {
     fn pick_file_gc_l1_plus_input(
         &self,
         shard: &Shard,
-        candidates: &[sstable::SsTable],
-        lower_tables: &[sstable::SsTable],
+        scf: &ShardCf,
         tag: ShardTag,
         cf: isize,
         level: usize,
-    ) -> Option<L1PlusInputPick> {
+    ) -> Option<(L1PlusInputPick, bool)> {
+        let candidates = &scf.get_level(level).tables;
         let gc_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
-        let ratio_threshold = self.opts.file_gc_compaction_ratio();
-        let max_overlap_ratio = self.opts.file_gc_compaction_max_overlap_ratio();
-        let mut best_idx: Option<usize> = None;
-        let mut best_ratio = 0.0_f64;
-        for (i, tbl) in candidates.iter().enumerate() {
-            if tbl.max_ts > gc_safe_point {
-                continue;
-            }
-            let Some(ratio) = file_gc_ratio(tbl) else {
-                continue;
-            };
-            if ratio < ratio_threshold {
-                continue;
-            }
-            if file_gc_overlap_ratio(tbl.data_bound(), tbl.size(), lower_tables) > max_overlap_ratio
-            {
-                continue;
-            }
-            if ratio > best_ratio {
-                best_ratio = ratio;
-                best_idx = Some(i);
-            }
-        }
-        let Some(candidate_idx) = best_idx else {
+        let lower_tables = scf.next_level_tables(level);
+        let Some((candidate_idx, candidate)) =
+            shard.pick_file_gc_candidate(scf, level, gc_safe_point)
+        else {
             debug!(
                 "{} file-gc candidate disappeared between tick and pick L{} CF{}",
                 tag, level, cf;
@@ -3170,9 +3218,9 @@ impl Engine {
             "{} pick file-gc candidate L{} CF{}",
             tag, level, cf;
             "candidate_id" => tbl.id(),
-            "ratio" => best_ratio,
+            "ratio" => candidate.reclaim_ratio,
         );
-        Some(L1PlusInputPick {
+        let pick = L1PlusInputPick {
             upper_left_idx: candidate_idx,
             upper_right_idx: candidate_idx + 1,
             upper_size,
@@ -3180,7 +3228,8 @@ impl Engine {
             lower_right_idx: right,
             lower_size,
             ratio: Self::calc_ratio(upper_size, lower_size),
-        })
+        };
+        Some((pick, candidate.expand_neighbors))
     }
 
     /// Size-driven seed pick for L1Plus: the upper-level table with max
@@ -4635,16 +4684,22 @@ struct L1PlusInputPick {
 }
 
 /// Overlap ratio of a file-GC candidate against `lower_tables`:
-/// `overlap-size / candidate-size`. Shared by the overlap gate, the picker
-/// re-check, and the obsolete-file diagnostic so all read the identical value.
+/// `overlap-size / candidate-size`. Counts each intersecting SST in full.
 pub(crate) fn file_gc_overlap_ratio(
     bound: DataBound<'_>,
     candidate_size: u64,
     lower_tables: &[SsTable],
 ) -> f64 {
     let (left, right) = bound.get_overlap_data_sets(lower_tables);
-    let overlap_size: u64 = lower_tables[left..right].iter().map(|t| t.size()).sum();
-    overlap_size as f64 / candidate_size.max(1) as f64
+    file_gc_overlap_byte_ratio(
+        candidate_size,
+        Engine::sum_tbl_size(&lower_tables[left..right]),
+    )
+}
+
+/// Shared byte ratio for candidate selection and obsolete-file diagnostics.
+pub(crate) fn file_gc_overlap_byte_ratio(candidate_size: u64, overlap_bytes: u64) -> f64 {
+    overlap_bytes as f64 / candidate_size.max(1) as f64
 }
 
 /// File-level reclaimable ratio of an L1+ SSTable: the share of physical
@@ -4667,7 +4722,8 @@ pub(crate) fn l0_file_gc_ratio(tbl: &sstable::L0Table) -> Option<f64> {
 /// Scheduling score for a file-level GC compaction, strictly below foreground
 /// L0/L1 (score > 1.0): with ratio in [0.3, 1.0] this lands in [0.69, 0.90].
 pub(crate) fn file_gc_priority_score(ratio: f64) -> f64 {
-    0.6 + 0.3 * ratio
+    // Legacy SSTs can count a historical deletion in both tombs and old entries.
+    0.6 + 0.3 * ratio.min(1.0)
 }
 
 /// Per-node rate limiter for file-level GC compaction triggers. One bucket for
@@ -4721,6 +4777,11 @@ impl FileGcCompactionTriggerLimiter {
 pub(crate) enum CompactionPriority {
     L0 {
         score: f64,
+        /// Only a normal size/count trigger can grant the row-rewrite
+        /// permission. Split-boundary work and file GC keep Store
+        /// ordering.
+        #[serde(default)]
+        size_triggered: bool,
         /// Candidate L0 file `pick_candidate_l0_input_indices` scopes input
         /// from. `None` runs the existing all-L0 path.
         #[serde(default)]
@@ -4895,42 +4956,6 @@ impl PartialEq for CompactionPriority {
 }
 
 impl Eq for CompactionPriority {}
-
-#[derive(Clone, Default)]
-pub(crate) struct KeyRange {
-    pub left: Bytes,
-    pub right: Bytes,
-}
-
-impl KeyRange {
-    pub(crate) fn left_key(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.left)
-    }
-
-    pub(crate) fn right_key(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(&self.right)
-    }
-
-    pub(crate) fn update(&mut self, tables: &[SsTable]) {
-        if tables.is_empty() {
-            return;
-        }
-        let lower_smallest = tables.first().unwrap().smallest();
-        if self.left.is_empty() || lower_smallest < self.left_key() {
-            self.left = Bytes::copy_from_slice(lower_smallest.deref());
-        }
-        let lower_biggest = tables.last().unwrap().biggest();
-        if lower_biggest > self.right_key() {
-            self.right = Bytes::copy_from_slice(lower_biggest.deref());
-        }
-    }
-}
-
-impl BoundedDataSet for KeyRange {
-    fn data_bound(&self) -> DataBound<'_> {
-        DataBound::new(self.left_key(), self.right_key(), true)
-    }
-}
 
 /// `streamed_inputs` is `Some` only when `tbl_ids` form ONE SST level in key
 /// order, the group `open_inputs` opened them as. Ids it did not open, and
@@ -6058,10 +6083,10 @@ async fn compact_truncate_ts(
                     iter.rewind();
                     while iter.valid() {
                         let key = iter.key();
-                        let value = iter.value();
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                         // TODO: handle async commit
-                        if cf == LOCK_CF || value.version <= truncate_ts {
+                        if cf == LOCK_CF || iter.version() <= truncate_ts {
+                            let value = iter.value();
                             builder.add(cf, key, &value, None)?;
                             output_rows += 1;
                         }
@@ -6094,10 +6119,10 @@ async fn compact_truncate_ts(
             iter.rewind();
             while iter.valid() {
                 let key = iter.key();
-                let value = iter.value();
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                 // TODO: handle async commit
-                if cf as usize == LOCK_CF || value.version <= truncate_ts {
+                if cf as usize == LOCK_CF || iter.version() <= truncate_ts {
+                    let value = iter.value();
                     builder.add(key, &value, None)?;
                     output_rows += 1;
                 }
@@ -6803,6 +6828,8 @@ struct CompactionFileStats {
     output_rows_from_sst: u64,
     /// Rows written to output columnar files.
     output_rows_from_columnar: u64,
+    /// Original SST KV bytes of entries converted to columnar.
+    converted_kv_bytes: u64,
 }
 
 impl Default for CompactionFileStats {
@@ -6819,6 +6846,7 @@ impl Default for CompactionFileStats {
             input_rows_from_columnar: 0,
             output_rows_from_sst: 0,
             output_rows_from_columnar: 0,
+            converted_kv_bytes: 0,
         }
     }
 }
@@ -7059,7 +7087,6 @@ async fn compact_for_cf_internal(
     let mut skip_same_key = false;
     iter.seek_async(start).await;
     while iter.valid() && iter.key() < end {
-        let mut val = iter.value();
         let key = iter.key();
         // See if we need to skip this key.
         if key.deref() == last_key {
@@ -7104,6 +7131,7 @@ async fn compact_for_cf_internal(
             skip_same_key = false;
         }
 
+        let mut val = iter.value();
         // Only consider the versions which are below the minReadTs, otherwise, we might
         // end up discarding the only valid version for a running transaction.
         if cf == LOCK_CF || val.version <= gc_safe_point {
@@ -7795,6 +7823,7 @@ async fn transform_for_columnar(
             CompactionBytesSource::Sst,
         )
         .await?;
+        stats.converted_kv_bytes += compact_reader.converted_kv_bytes();
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
@@ -8100,6 +8129,7 @@ async fn columnar_major_compact(
             pb::TableChange::new()
         };
 
+    ret.converted_kv_bytes = stats.converted_kv_bytes;
     let columnar_changes = ret.mut_columnar_change();
     columnar_changes.set_columnar_creates(add_table_changes.take_columnar_creates());
     clear_table_changes
@@ -8256,6 +8286,7 @@ async fn convert_row_file_to_columnar_file(
             CompactionBytesSource::Sst,
         )
         .await?;
+        stats.converted_kv_bytes += compact_reader.converted_kv_bytes();
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
@@ -8282,6 +8313,7 @@ async fn convert_row_file_to_columnar_file(
     if !errors.is_empty() {
         return Err(errors.pop().unwrap().into());
     }
+    ret.converted_kv_bytes = stats.converted_kv_bytes;
     Ok(ret)
 }
 
@@ -9584,6 +9616,16 @@ impl CompactRunner {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["success"])
                     .inc();
+                if let Some((keyspace_id, converted_kv_bytes)) =
+                    self.columnar_sync_bytes_to_report(id_ver, &resp)
+                {
+                    ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.inc_by(converted_kv_bytes);
+                    if self.engine.opts.enable_columnar_sync_keyspace_metrics {
+                        ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL
+                            .with_label_values(&[&keyspace_id.to_string()])
+                            .inc_by(converted_kv_bytes);
+                    }
+                }
                 self.engine.handle_compact_response(resp);
                 self.notified.insert(id_ver);
                 self.schedule_pending_compaction();
@@ -9645,6 +9687,19 @@ impl CompactRunner {
                 store_bool(&shard.compacting, false);
             }
         }
+    }
+
+    fn columnar_sync_bytes_to_report(
+        &self,
+        id_ver: IdVer,
+        result: &pb::ChangeSet,
+    ) -> Option<(u32, u64)> {
+        let bytes = result.get_columnar_compaction().converted_kv_bytes;
+        if bytes == 0 {
+            return None;
+        }
+        let shard = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
+        shard.is_active().then_some((shard.keyspace_id, bytes))
     }
 
     fn compaction_applied(&mut self, id_ver: IdVer) {
@@ -9775,6 +9830,53 @@ mod tests {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
         index_def.mut_index_fields().push(field);
+    }
+
+    #[test]
+    fn test_destroy_range_cleanup_uses_recorded_prefixes() {
+        let (engine, _) = crate::test_engine::new_test_engine_api_v2();
+        engine.set_shard_active(1, false);
+        let shard = engine.get_shard(1).unwrap();
+        let prefix = shard.outer_start.to_vec();
+        let partial_prefix = [prefix.as_slice(), b"t"].concat();
+        // Only property handling is under test; there are no encrypted files.
+        shard.set_property(ENCRYPTION_KEY, b"old-key");
+        for cleanup_keyspace in [false, true] {
+            let recorded = if cleanup_keyspace {
+                &prefix
+            } else {
+                &partial_prefix
+            };
+            shard.set_property(
+                DEL_PREFIXES_KEY,
+                &DeletePrefixes::new_with_keyspace_id(shard.keyspace_id)
+                    .merge_prefix(recorded)
+                    .marshal(),
+            );
+            let mut cs = futures::executor::block_on(engine.destroy_range(&shard))
+                .unwrap()
+                .unwrap();
+            assert_eq!(cs.get_destroy_range().clear_keyspace, cleanup_keyspace);
+            cs.set_sequence(shard.get_meta_sequence() + 1);
+            let pending = if cleanup_keyspace {
+                &partial_prefix
+            } else {
+                &prefix
+            };
+            shard.set_property(
+                DEL_PREFIXES_KEY,
+                &DeletePrefixes::new_with_keyspace_id(shard.keyspace_id)
+                    .merge_prefix(pending)
+                    .marshal(),
+            );
+            engine
+                .apply_change_set(&crate::apply::ChangeSet::new(cs))
+                .unwrap();
+            assert_eq!(
+                shard.get_property(ENCRYPTION_KEY).is_none(),
+                cleanup_keyspace
+            );
+        }
     }
 
     #[test]
@@ -10014,6 +10116,59 @@ mod tests {
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
+    }
+
+    #[test]
+    fn test_columnar_sync_metrics_gate_keyspace_breakdown() {
+        let total_before = ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get();
+        for enable_keyspace_metrics in [false, true] {
+            let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
+                true,
+                4096,
+                "",
+                |opts| {
+                    opts.enable_columnar_sync_keyspace_metrics = enable_keyspace_metrics;
+                },
+            );
+            let shard = engine.get_shard(1).unwrap();
+            let id_ver = shard.id_ver();
+            let (_tx, rx) = tikv_util::mpsc::unbounded();
+            let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+            let mut result = pb::ChangeSet::new();
+            result.shard_id = id_ver.id;
+            result.shard_ver = id_ver.ver;
+            result.mut_columnar_compaction().converted_kv_bytes = 123;
+            assert_eq!(
+                runner
+                    .columnar_sync_bytes_to_report(IdVer::new(id_ver.id, id_ver.ver + 1), &result),
+                None
+            );
+            shard.set_active(false);
+            assert_eq!(runner.columnar_sync_bytes_to_report(id_ver, &result), None);
+            shard.set_active(true);
+            for (task_id, obsolete) in [(1, true), (2, false)] {
+                runner
+                    .running
+                    .insert(id_ver, RunningCompaction { task_id, obsolete });
+                runner.compaction_finished(id_ver, task_id, Some(Ok(result.clone())));
+                let family = prometheus::gather().into_iter().find(|family| {
+                    family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"
+                });
+                if enable_keyspace_metrics && !obsolete {
+                    let family = family.unwrap();
+                    let [metric] = family.get_metric() else {
+                        panic!("expected one keyspace series, got {:?}", family);
+                    };
+                    let label = &metric.get_label()[0];
+                    assert_eq!(label.get_name(), "keyspace_id");
+                    assert_eq!(label.get_value(), shard.keyspace_id.to_string());
+                    assert_eq!(metric.get_counter().get_value(), 123.0);
+                } else {
+                    assert!(family.is_none());
+                }
+            }
+        }
+        assert!(ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get() >= total_before + 246);
     }
 
     fn empty_compaction_request() -> CompactionRequest {
@@ -11631,6 +11786,57 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn test_row_rewrite_requires_every_input_sst_inside_shard() {
+        let bound = DataBound::new(
+            InnerKey::from_inner_buf(b"20"),
+            InnerKey::from_inner_buf(b"80"),
+            false,
+        );
+        for compaction_tp in [
+            CompactionType::L0(L0Compaction {
+                l0_tables: vec![1],
+                multi_cf_l1_tables: vec![vec![], vec![2]],
+                ..Default::default()
+            }),
+            CompactionType::L1Plus(L1PlusCompaction {
+                level: 2,
+                upper_level: vec![1],
+                lower_level: vec![2],
+                ..Default::default()
+            }),
+        ] {
+            let mut req = CompactionRequest {
+                compaction_tp,
+                input_files: [
+                    (
+                        1,
+                        FileMeta {
+                            smallest: Bytes::from_static(b"40"),
+                            biggest: Bytes::from_static(b"69"),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        2,
+                        FileMeta {
+                            smallest: Bytes::from_static(b"50"),
+                            biggest: Bytes::from_static(b"79"),
+                            ..Default::default()
+                        },
+                    ),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            assert!(req.has_shard_local_row_inputs(bound));
+            req.input_files.get_mut(&2).unwrap().biggest = Bytes::from_static(b"80");
+            assert!(!req.has_shard_local_row_inputs(bound));
+            req.input_files.remove(&2);
+            assert!(!req.has_shard_local_row_inputs(bound));
+        }
     }
 
     /// The level is what `can_stream_for_compaction` tests, so a wrong one

@@ -68,7 +68,7 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_TRUNCATE_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "raft_engine_truncate_duration_seconds",
-        "Bucketed histogram of Raft Engine truncate duration",
+        "Duration of per-peer in-memory Raft log truncation during apply",
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();

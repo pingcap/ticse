@@ -1215,19 +1215,24 @@ mod tests {
     }
 
     #[test]
-    fn test_ignore_invalid_version() {
+    fn test_ignore_uninitialized_region() {
         let mut c = RegionCollector::default();
+        let uninitialized_region = |id, start_key, end_key| {
+            let mut region = new_region(id, start_key, end_key, 0);
+            region.clear_peers();
+            region
+        };
 
         c.handle_raftstore_event(RaftStoreEvent::CreateRegion {
-            region: new_region(1, b"k1", b"k3", 0),
+            region: uninitialized_region(1, b"k1", b"k3"),
             role: StateRole::Follower,
         });
         c.handle_raftstore_event(RaftStoreEvent::UpdateRegion {
-            region: new_region(2, b"k2", b"k4", 0),
+            region: uninitialized_region(2, b"k2", b"k4"),
             role: StateRole::Follower,
         });
         c.handle_raftstore_event(RaftStoreEvent::RoleChange {
-            region: new_region(1, b"k1", b"k2", 0),
+            region: uninitialized_region(1, b"k1", b"k2"),
             role: StateRole::Leader,
         });
 

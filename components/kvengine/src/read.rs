@@ -17,6 +17,7 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use clara_fts::Query;
 use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY, ToEncryptionState};
 use futures::{StreamExt, TryStreamExt, stream};
 use kvenginepb as pb;
@@ -68,7 +69,7 @@ use crate::{
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
-            validate_schema,
+            FtsPreparedDocCache, FtsPreparedDocScope, TrackedIndexLayout, validate_schema,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
         schema_file::{Schema, SchemaBuf, SchemaFile},
@@ -218,6 +219,21 @@ impl SnapAccess {
     pub fn new_with_fts_delta_cache(shard: &Shard, fts_delta_cache: FtsDeltaCache) -> Self {
         let mut core = SnapAccessCore::new(shard);
         core.fts_delta_cache = fts_delta_cache;
+        Self {
+            core: Arc::new(core),
+        }
+    }
+
+    /// Injects shared FTS caches for direct-snapshot tests.
+    #[cfg(test)]
+    pub fn new_with_fts_caches(
+        shard: &Shard,
+        delta_cache: FtsDeltaCache,
+        prepared_cache: FtsPreparedDocCache,
+    ) -> Self {
+        let mut core = SnapAccessCore::new(shard);
+        core.fts_delta_cache = delta_cache;
+        core.fts_prepared_doc_cache = prepared_cache;
         Self {
             core: Arc::new(core),
         }
@@ -605,6 +621,7 @@ pub struct SnapAccessCore {
     encryption_meta_bytes: Option<Bytes>,
     storage_class_spec: StorageClassSpec,
     fts_delta_cache: FtsDeltaCache,
+    fts_prepared_doc_cache: FtsPreparedDocCache,
     is_sync: bool,
     read_columnar: bool,
 }
@@ -651,6 +668,7 @@ impl SnapAccessCore {
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
             storage_class_spec,
             fts_delta_cache: FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
         }
@@ -666,6 +684,7 @@ impl SnapAccessCore {
         let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, write_cf_only).await?;
         let mut ret = Self::new(&shard);
         ret.fts_delta_cache = ctx.fts_delta_cache.clone();
+        ret.fts_prepared_doc_cache = ctx.fts_prepared_doc_cache.clone();
         Ok(ret)
     }
 
@@ -858,6 +877,7 @@ impl SnapAccessCore {
     /// is none.
     #[maybe_async::both]
     pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
+        let start = Instant::now();
         let mut version = version;
         if version == 0 {
             version = u64::MAX;
@@ -880,6 +900,7 @@ impl SnapAccessCore {
             item.owned_blob = Some(self.fetch_blob(inner_key, item.val.get_blob_ref()).await);
             item.val.fill_in_blob(item.owned_blob.as_ref().unwrap());
         }
+        ENGINE_GET_DURATION.observe(start.saturating_elapsed_secs());
         item
     }
 
@@ -1742,8 +1763,8 @@ impl SnapAccessCore {
             let key = merge_iter.key().to_vec();
             let mut versions = Vec::new();
             loop {
-                let value = merge_iter.value();
-                if max_version.is_none_or(|max_version| value.version <= max_version) {
+                if max_version.is_none_or(|max_version| merge_iter.version() <= max_version) {
+                    let value = merge_iter.value();
                     versions.push(MemTableRowV3 {
                         key: key.clone(),
                         meta: value.meta,
@@ -2015,6 +2036,14 @@ impl SnapAccessCore {
         self.data.keyspace_id
     }
 
+    /// Returns the API V2 keyspace only when it covers the snapshot's full
+    /// range. The cached ID alone identifies the start of the range.
+    pub fn single_txn_keyspace_id(&self) -> Option<u32> {
+        let start = ApiV2::get_u32_keyspace_id_by_key(self.get_start_key())?;
+        ApiV2::get_u32_keyspace_id_by_key(self.get_end_key())?;
+        (start == self.data.range.get_end_keyspace_id()).then_some(start)
+    }
+
     #[maybe_async::both]
     async fn seek_txn_file(&self, iter: &mut Box<dyn table::Iterator>, txn_file: &TxnFile) {
         if txn_file.smallest() < self.data.inner_start() {
@@ -2080,13 +2109,13 @@ impl SnapAccessCore {
             if lock_iter.key() >= upper_bound {
                 return None;
             }
-            let lock_iter_val = lock_iter.value();
-            if !lock_iter_val.is_deleted()
+            if !table::is_deleted(lock_iter.meta())
                 && txn_file
                     .get_value(lock_iter.key(), &mut outer_val_buf)
                     .1
                     .is_valid()
             {
+                let lock_iter_val = lock_iter.value();
                 let conflict_lock = txn_types::parse_lock(lock_iter_val.get_value()).unwrap();
                 // Return outer key.
                 let mut key = self.data.keyspace_prefix().to_vec();
@@ -2119,13 +2148,13 @@ impl SnapAccessCore {
             if write_iter.key() >= upper_bound {
                 break;
             }
-            let write_iter_val = write_iter.value();
-            if !write_iter_val.is_deleted()
+            if !table::is_deleted(write_iter.meta())
                 && txn_file
                     .get_value(write_iter.key(), &mut outer_val_buf)
                     .1
                     .is_valid()
             {
+                let write_iter_val = write_iter.value();
                 debug_assert!(
                     !write_iter_val.user_meta().is_empty(),
                     "write_iter_val: {:?}",
@@ -2241,8 +2270,14 @@ impl SnapAccessCore {
         &self.data.limiter
     }
 
+    /// Returns whether columnar reads are enabled and the snapshot tracks this
+    /// table.
+    pub fn can_read_columnar_table(&self, table_id: i64) -> bool {
+        self.read_columnar && self.data.columnar_table_ids.contains(&table_id)
+    }
+
     pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
-        if !self.read_columnar || !self.data.columnar_table_ids.contains(&table_id) {
+        if !self.can_read_columnar_table(table_id) {
             return None;
         }
         let schema_file = self.data.schema_file.as_ref()?;
@@ -2655,7 +2690,7 @@ impl SnapAccessCore {
         &self,
         table_id: i64,
         index_id: i64,
-        tracked_index_layout: &crate::table::fts::TrackedIndexLayout,
+        tracked_index_layout: &TrackedIndexLayout,
     ) -> Result<Option<Schema>> {
         let Some(schema_file) = self.data.schema_file.as_ref() else {
             return Ok(None);
@@ -2720,7 +2755,7 @@ impl SnapAccessCore {
     /// function.
     fn new_fts_reader_fallback(
         &self,
-        query: &clara_fts::Query,
+        query: &Query,
         output_schema: Schema,
         read_ts: u64,
     ) -> Result<FtsBruteForceReader<ColumnarMvccReader>> {
@@ -2770,12 +2805,77 @@ impl SnapAccessCore {
         Ok(FtsBruteForceReader::new(r_mvcc, &output_schema, query)?)
     }
 
+    fn new_fts_prepared_doc_scope(
+        &self,
+        query: &Query,
+        layout: &TrackedIndexLayout,
+        schema: &Schema,
+    ) -> Result<Option<FtsPreparedDocScope>> {
+        if !self.fts_prepared_doc_cache.is_enabled() {
+            return Ok(None);
+        }
+        let mut namespace = Vec::new();
+        for value in [
+            self.tag.engine_id,
+            self.data.keyspace_id as u64,
+            self.tag.id_ver.id,
+            self.tag.id_ver.ver,
+            schema.table_id as u64,
+            query.info().get_index_id() as u64,
+            self.data.schema_version as u64,
+            self.data.restore_version,
+            schema.is_common_handle() as u64,
+            layout.field_layout as u64,
+        ] {
+            namespace.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut append = |bytes: &[u8]| {
+            namespace.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            namespace.extend_from_slice(bytes);
+        };
+        // Full bytes are retained for equality, not only a potentially colliding
+        // fingerprint. Schema names alone omit analyzer parameters.
+        append(
+            &serde_json::to_vec(query.evaluation_schema())
+                .map_err(|e| Error::Other(Box::new(e)))?,
+        );
+        append(&(layout.index_fields.len() as u64).to_le_bytes());
+        for field in &layout.index_fields {
+            append(
+                &field
+                    .write_to_bytes()
+                    .map_err(|e| Error::Other(Box::new(e)))?,
+            );
+        }
+        let mut columns = schema.columns.iter().collect::<Vec<_>>();
+        columns.sort_unstable_by_key(|column| column.get_column_id());
+        append(&(columns.len() as u64).to_le_bytes());
+        for column in columns {
+            append(
+                &column
+                    .write_to_bytes()
+                    .map_err(|e| Error::Other(Box::new(e)))?,
+            );
+        }
+        let mut bindings = query.document_fields().iter().collect::<Vec<_>>();
+        bindings.sort_unstable_by_key(|binding| (binding.field(), binding.column_id()));
+        append(&(bindings.len() as u64).to_le_bytes());
+        for binding in &bindings {
+            append(&binding.field().field_id().to_le_bytes());
+            append(&binding.column_id().to_le_bytes());
+        }
+        Ok(self.fts_prepared_doc_cache.scope(
+            namespace,
+            bindings.iter().map(|binding| binding.field()).collect(),
+        ))
+    }
+
     fn new_fts_reader_inner(
         &self,
         runtime: &Handle,
         table_id: i64,
-        query: clara_fts::Query,
-        tracked_index_layout: crate::table::fts::TrackedIndexLayout,
+        query: Query,
+        tracked_index_layout: TrackedIndexLayout,
         output_schema: Schema,
         read_ts: u64,
         // Optional handle bounds for pruning FTS index search.
@@ -2823,6 +2923,8 @@ impl SnapAccessCore {
             &delta_index_schema,
             &query,
         )?;
+        let prepared_doc_scope =
+            self.new_fts_prepared_doc_scope(&query, &tracked_index_layout, &read_row_schema)?;
         let readers = crate::table::fts::build_fts_delta_readers(
             &self.fts_delta_cache,
             &self.tag,
@@ -2850,7 +2952,8 @@ impl SnapAccessCore {
         // columns and returns only handle/version plus an optional non-null
         // score. Join then loads all projected physical columns from row
         // storage.
-        let cond = FtsBruteForceCondReader::new(mvcc, &query)?;
+        let cond =
+            FtsBruteForceCondReader::new(mvcc, &query)?.with_prepared_doc_cache(prepared_doc_scope);
 
         let row_iter = runtime.block_on(columnar_cancel::cancellable(
             self.new_table_iterator_async(WRITE_CF, false, false, None),
@@ -2870,7 +2973,7 @@ impl SnapAccessCore {
     /// this shard snapshot's physical index layout for `table_id`.
     ///
     /// The request-level [`tipb::FtsQueryInfo`] may be shared by callers, but
-    /// the resulting [`clara_fts::Query`] and its lazily prepared BM25 state
+    /// the resulting [`Query`] and its lazily prepared BM25 state
     /// are scoped to this reader construction.
     pub fn new_fts_reader(
         &self,
@@ -2902,7 +3005,7 @@ impl SnapAccessCore {
                     .into(),
                 )
             })?;
-        let query = clara_fts::Query::new_with_index_layout(
+        let query = Query::new_with_index_layout(
             query_info.clone(),
             &tracked_index_layout.index_fields,
             &tracked_index_layout.index_layout,
@@ -3364,7 +3467,7 @@ impl Iterator {
         if self.all_versions
             && self.valid()
             && next_version!(self.inner, &mut self.iter_stats).await
-            && !self.inner.value().is_deleted()
+            && !table::is_deleted(self.inner.meta())
         {
             self.update_item();
             self.maybe_resolve_blob_ref().await;
@@ -3388,7 +3491,7 @@ impl Iterator {
     fn record_inner_kv(&mut self) {
         if self.inner.valid() {
             self.iter_stats
-                .record_kv(self.inner.key().len(), self.inner.value().value_len());
+                .record_kv(self.inner.key().len(), self.inner.value_len());
         }
     }
 
@@ -3425,8 +3528,7 @@ impl Iterator {
             if self.is_inner_key_over_bound() {
                 break;
             }
-            let val = self.inner.value();
-            if val.version > self.read_ts {
+            if self.inner.version() > self.read_ts {
                 self.met_newer_ts = true;
                 if !self
                     .inner
@@ -3437,7 +3539,7 @@ impl Iterator {
                     continue;
                 }
             }
-            if self.inner.value().is_deleted() {
+            if table::is_deleted(self.inner.meta()) {
                 self.skipped_tombstones += 1;
                 next!(self.inner, &mut self.iter_stats).await;
                 continue;
@@ -3787,7 +3889,7 @@ impl CloudColumnarReaders {
         };
 
         if let Some(info) = fts_query_info.as_ref() {
-            clara_fts::Query::validate_info(info).map_err(|e| {
+            Query::validate_info(info).map_err(|e| {
                 crate::Error::Other(format!("fts query: validation failed: {e}").into())
             })?;
         }
@@ -5723,7 +5825,7 @@ mod tests {
             blobtable::{BlobRef, blobtable::BlobTable, builder::BlobTableBuilder},
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
-            fts::{FtsCache, FtsDeltaCache},
+            fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
             memtable::{CfTable, MemTableImplementation},
             schema_file::{Schema, SchemaBuf},
             sstable::{
@@ -6239,6 +6341,7 @@ mod tests {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
@@ -6330,6 +6433,7 @@ mod tests {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
@@ -7040,6 +7144,7 @@ mod tests {
                 columnar_file_cache: None,
                 fts_cache: FtsCache::disabled(),
                 fts_delta_cache: FtsDeltaCache::disabled(),
+                fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
                 schema_files: None,
                 txn_chunk_manager,
                 ia_ctx: IaCtx::disabled(&Default::default()),
@@ -7381,6 +7486,7 @@ mod tests {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager: TxnChunkManager::new(
                 vec![],
@@ -7478,6 +7584,7 @@ mod tests {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),

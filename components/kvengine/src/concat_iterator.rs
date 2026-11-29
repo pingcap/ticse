@@ -181,6 +181,18 @@ impl Iterator for ConcatIterator {
         self.iter.as_ref().unwrap().value()
     }
 
+    fn version(&self) -> u64 {
+        self.iter.as_ref().unwrap().version()
+    }
+
+    fn meta(&self) -> u8 {
+        self.iter.as_ref().unwrap().meta()
+    }
+
+    fn value_len(&self) -> usize {
+        self.iter.as_ref().unwrap().value_len()
+    }
+
     fn valid(&self) -> bool {
         match &self.iter {
             Some(x) => x.valid(),

@@ -15,17 +15,21 @@ use kvengine::{
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     table::{
         columnar::ColumnarMetaCache,
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         sstable::BlockCache,
     },
 };
 use kvenginepb::ChangeSet;
-use kvproto::{coprocessor::DelegateResponse, kvrpcpb::Op};
+use kvproto::{coprocessor::DelegateResponse, errorpb, kvrpcpb::Op};
 use protobuf::Message;
 use test_cloud_server::{
     ServerCluster, alloc_node_id, client::TxnMutations, must_wait, util::Mutation,
 };
-use tikv_util::memory::{MemoryLimiter, MemoryQuota};
+use tikv_util::{
+    config::ReadableDuration,
+    http::CONTENT_TYPE_PROTOBUF,
+    memory::{MemoryLimiter, MemoryQuota},
+};
 
 use super::FailpointGuard;
 
@@ -102,6 +106,110 @@ fn pause_once(name: &'static str) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>, 
         }
     });
     (entered_rx, resume_tx, guard)
+}
+
+fn snapshot_leader_check_fixture() -> (ServerCluster, String, u64, u64) {
+    let node_id = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node_id], |_, config| {
+        config.raft_store.raft_store_max_leader_lease = ReadableDuration::secs(0);
+    });
+    // A committed write ensures the leader has applied its current term.
+    let mut client = cluster.new_client();
+    let keyspace_id = 42;
+    client.split_keyspace(keyspace_id);
+    let key = [
+        ApiV2::get_txn_keyspace_prefix(keyspace_id).as_slice(),
+        b"key",
+    ]
+    .concat();
+    client
+        .kv_mutate(vec![Mutation {
+            op: Op::Put,
+            key: key.clone().into(),
+            value: b"value".as_slice().into(),
+            ..Default::default()
+        }])
+        .unwrap();
+    let shard_id = client.get_region_id(&key);
+    let shard = cluster.get_kvengine(node_id).get_shard(shard_id).unwrap();
+    let addr = cluster.status_addr(node_id);
+    (cluster, addr, shard_id, shard.ver)
+}
+
+#[test]
+fn test_snapshot_read_index_error_uses_http_error() {
+    let (_cluster, addr, shard_id, shard_ver) = snapshot_leader_check_fixture();
+    let query = format!("shard_ver={shard_ver}");
+    let endpoints = [
+        format!("snapshot/{shard_id}?{query}&start_ts={}", u64::MAX),
+        format!("online-snapshot/capture/{shard_id}?{query}&branch_ts=1"),
+        format!("online-snapshot/file-refs/{shard_id}?{query}"),
+    ];
+    let _guard = FailpointGuard::new().cfg("before_propose_readindex", "return(false)");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let client = Client::new();
+        for endpoint in endpoints {
+            let uri = format!("http://{addr}/kvengine/{endpoint}");
+            let response = client.get(uri.parse().unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.headers()[http::header::CONTENT_TYPE],
+                CONTENT_TYPE_PROTOBUF
+            );
+            let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+            let mut error = errorpb::Error::default();
+            error.merge_from_bytes(&body).unwrap();
+            assert!(
+                error
+                    .get_message()
+                    .contains("can not read due to injected failure")
+            );
+        }
+    });
+}
+
+#[test]
+fn test_snapshot_read_index_timeout_uses_http_error() {
+    let (_cluster, addr, shard_id, shard_ver) = snapshot_leader_check_fixture();
+    let uri: hyper::Uri = format!(
+        "http://{addr}/kvengine/online-snapshot/file-refs/{shard_id}?shard_ver={shard_ver}"
+    )
+    .parse()
+    .unwrap();
+    let (paused, resume, guard) = pause_once("before_propose_readindex");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let client = Client::new();
+        let response = tokio::time::timeout(Duration::from_secs(15), client.get(uri.clone()))
+            .await
+            .expect("the server should time out the stalled leader check")
+            .unwrap();
+        paused.try_recv().expect("read index must still be paused");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("check leader timed out")
+        );
+
+        resume.send(()).unwrap();
+        drop(guard);
+        let response = tokio::time::timeout(Duration::from_secs(15), client.get(uri))
+            .await
+            .expect("the retry should proceed after the timed-out request returns")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    });
 }
 
 #[test]
@@ -274,6 +382,7 @@ fn check_snapshot_cache_rejects_resolve(crossbeam: bool, race: SnapshotRace) {
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),
         fts_delta_cache: FtsDeltaCache::disabled(),
+        fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
         schema_files: None,
         txn_chunk_manager: engine.get_txn_chunk_manager(),
         ia_ctx: IaCtx::Disabled(engine.transition_limiter()),

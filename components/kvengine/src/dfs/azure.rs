@@ -1111,6 +1111,12 @@ impl Dfs for AzureFs {
         self.prefix.clone()
     }
 
+    fn copy_source_is_local(&self) -> bool {
+        // Container names are scoped to an account. An external copy endpoint
+        // cannot establish that its files are also readable through this client.
+        self.exotic_endpoint.is_empty()
+    }
+
     fn get_storage_name(&self) -> String {
         self.container_client.container_name().to_string()
     }

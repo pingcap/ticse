@@ -20,6 +20,11 @@ use crate::{
     },
 };
 
+/// Whether Partition TopN forwards source batches with the given row budget.
+pub(super) fn partition_top_n_passes_through(limit: usize, paging_size: u64) -> bool {
+    limit as u64 > paging_size / 2
+}
+
 pub struct BatchPartitionTopNExecutor<Src: BatchExecutor> {
     heap: TopNHeap,
 
@@ -322,9 +327,7 @@ impl<Src: BatchExecutor> BatchExecutor for BatchPartitionTopNExecutor<Src> {
 
     /// Implementation of BatchExecutor::next_batch
     /// Memory Control Analysis:
-    /// 1. if n > paging_size(1024), this operator won't do anything and just
-    /// return data to upstream. So we can think n is less than or equal to
-    /// paging_size.
+    /// 1. If n exceeds half of the paging size, forward the source batches.
     /// 2. The worst case is that there is already n rows in heap, and first
     /// row of src_result has different partition with rows in heap. So heap
     /// will be flushed. And the last row of src_result has another different
@@ -345,10 +348,13 @@ impl<Src: BatchExecutor> BatchExecutor for BatchPartitionTopNExecutor<Src> {
         }
 
         // limit intermediate memory by paging_size.
-        if let Some(paging_size) = self.context.cfg.paging_size {
-            if self.n * 2 > paging_size as usize {
-                return self.src.next_batch(scan_rows).await;
-            }
+        if self
+            .context
+            .cfg
+            .paging_size
+            .is_some_and(|size| partition_top_n_passes_through(self.n, size))
+        {
+            return self.src.next_batch(scan_rows).await;
         }
 
         let result = self.handle_next_batch().await;

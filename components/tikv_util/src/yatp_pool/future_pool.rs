@@ -102,13 +102,14 @@ impl FuturePool {
     }
 
     /// Spawns a future with the same admission gating and task metrics as
-    /// [`FuturePool::spawn`], but without capturing the current request
-    /// tracker.
-    pub fn spawn_gated_untracked<F>(&self, future: F) -> Result<(), Full>
+    /// [`FuturePool::spawn`], with optional capture of the current request
+    /// tracker and trace context.
+    pub fn spawn_with_tracking<F>(&self, future: F, tracked: bool) -> Result<(), Full>
     where
         F: Future + Send + 'static,
     {
-        self.inner.spawn(TrackedFuture::new_untracked(future), None)
+        self.inner
+            .spawn(TrackedFuture::new_with_tracking(future, tracked), None)
     }
 
     /// Spawns a future in the pool and returns a handle to the result of the
@@ -353,25 +354,31 @@ mod tests {
 
         let (finished_tx, finished_rx) = mpsc::channel();
         let task_default_trace_ctx = default_trace_ctx.clone();
-        pool.spawn_gated_untracked(async move {
-            assert_eq!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
-            let trace_ctx = get_tls_trace_ctx();
-            assert_eq!(trace_ctx.trace_id, task_default_trace_ctx.trace_id);
-            set_tls_tracker_token(inner_tracker);
-            set_tls_trace_ctx(inner_trace_ctx);
-            finished_tx.send(()).unwrap();
-        })
+        pool.spawn_with_tracking(
+            async move {
+                assert_eq!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
+                let trace_ctx = get_tls_trace_ctx();
+                assert_eq!(trace_ctx.trace_id, task_default_trace_ctx.trace_id);
+                set_tls_tracker_token(inner_tracker);
+                set_tls_trace_ctx(inner_trace_ctx);
+                finished_tx.send(()).unwrap();
+            },
+            false,
+        )
         .unwrap();
         finished_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("first untracked task did not finish");
 
         let (observed_tx, observed_rx) = mpsc::channel();
-        pool.spawn_gated_untracked(async move {
-            observed_tx
-                .send((get_tls_tracker_token(), get_tls_trace_ctx()))
-                .unwrap();
-        })
+        pool.spawn_with_tracking(
+            async move {
+                observed_tx
+                    .send((get_tls_tracker_token(), get_tls_trace_ctx()))
+                    .unwrap();
+            },
+            false,
+        )
         .unwrap();
         let (observed_tracker, observed_trace_ctx) = observed_rx
             .recv_timeout(Duration::from_secs(5))
@@ -506,22 +513,38 @@ mod tests {
 
         assert_eq!(pool.get_running_task_count(), 0);
 
-        spawn_future_without_wait(&pool, Duration::from_millis(500)); // f1
+        let spawn_gated = || {
+            let (tx, rx) = mpsc::channel();
+            let handle = pool
+                .spawn_handle(async move {
+                    rx.recv().unwrap();
+                })
+                .unwrap();
+            (tx, handle)
+        };
+
+        let (tx1, h1) = spawn_gated(); // f1
         assert_eq!(pool.get_running_task_count(), 1);
 
-        spawn_future_without_wait(&pool, Duration::from_millis(1000)); // f2
+        let (tx2, h2) = spawn_gated(); // f2
         assert_eq!(pool.get_running_task_count(), 2);
 
-        spawn_future_without_wait(&pool, Duration::from_millis(1500));
+        let (tx3, h3) = spawn_gated(); // f3 (queued)
         assert_eq!(pool.get_running_task_count(), 3);
 
-        thread::sleep(Duration::from_millis(700)); // f1 completed, f2 elapsed 700
+        tx1.send(()).unwrap();
+        block_on(h1).unwrap();
         assert_eq!(pool.get_running_task_count(), 2);
 
-        spawn_future_without_wait(&pool, Duration::from_millis(1500));
+        let (tx4, h4) = spawn_gated(); // f4
         assert_eq!(pool.get_running_task_count(), 3);
 
-        thread::sleep(Duration::from_millis(2700));
+        tx2.send(()).unwrap();
+        tx3.send(()).unwrap();
+        tx4.send(()).unwrap();
+        block_on(h2).unwrap();
+        block_on(h3).unwrap();
+        block_on(h4).unwrap();
         assert_eq!(pool.get_running_task_count(), 0);
     }
 

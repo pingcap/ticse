@@ -7,7 +7,7 @@ edition = "2018"
 publish = false
 
 [features]
-testexport = ["cloud_encryption/testexport", "kvengine/testexport"]
+testexport = ["cloud_encryption/testexport", "kvengine/testexport", "tikv_alloc/testexport"]
 failpoints = ["fail/failpoints"]
 
 [dependencies]
@@ -93,6 +93,11 @@ security = { workspace = true }
 tempfile = { workspace = true }
 test_pd_client = { workspace = true }
 test_util = { workspace = true }
+
+[[bench]]
+name = "split_validator"
+path = "benches/split_validator.rs"
+test = false
 
 [lints.rust]
 # The check_leader api is not fully tests and currently not used, so we use a

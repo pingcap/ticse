@@ -61,7 +61,7 @@ impl ReadLimiterCore {
     pub fn new(config: Config) -> Self {
         Self {
             dry_run: AtomicBool::from(config.dry_run),
-            startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
+            startup_max_read_cpu_ratio: config.max_read_cpu_ratio(),
             cpu_throttle_manager: RwLock::new(None),
             service_limit_fetcher: RwLock::new(None),
         }

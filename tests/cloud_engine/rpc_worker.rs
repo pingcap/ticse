@@ -36,6 +36,8 @@ use kvproto::{
 };
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::{ServerCluster, client::ClusterClient};
+use tikv::server::config::RpcWorkerTasks;
+use tikv_util::config::ReadableSize;
 
 use super::alloc_node_id;
 
@@ -195,6 +197,211 @@ fn update_server_config(status_addr: String, key: &str, value: &str) {
     });
 }
 
+const SERVER_CODEC_TYPES: [&str; 2] = ["server_decode", "server_encode"];
+
+pub(super) fn heavy_codec_samples<const N: usize>(types: [&str; N]) -> [u64; N] {
+    let mut counts = [0; N];
+    for family in prometheus::gather() {
+        if family.get_name() != "tikv_rpc_worker_heavy_codec_bytes" {
+            continue;
+        }
+        for metric in family.get_metric() {
+            let codec_type = metric
+                .get_label()
+                .iter()
+                .find(|label| label.get_name() == "type")
+                .map(|label| label.get_value());
+            if let Some(index) = types.iter().position(|kind| Some(*kind) == codec_type) {
+                counts[index] += metric.get_histogram().get_sample_count();
+            }
+        }
+    }
+    counts
+}
+
+fn assert_heavy_codec_round_trip(
+    sender: &mut grpcio::ClientDuplexSender<BatchCommandsRequest>,
+    receiver: &mut grpcio::ClientDuplexReceiver<BatchCommandsResponse>,
+    context: &Context,
+    read_ts: u64,
+    data: &[(&[u8], &[u8])],
+    offloaded: bool,
+) {
+    let before = heavy_codec_samples(SERVER_CODEC_TYPES);
+    let requests = data
+        .iter()
+        .enumerate()
+        .map(|(id, (key, _))| {
+            (
+                id as u64,
+                get_command(context.clone(), key.to_vec(), read_ts),
+            )
+        })
+        .collect();
+    block_on(sender.send((batch_request(requests), WriteFlags::default()))).unwrap();
+
+    // IDs, values, and multiplicity must survive batching and out-of-order
+    // codec completion. In particular, oversized responses must not be lost.
+    let mut seen = vec![false; data.len()];
+    let mut remaining = data.len();
+    while remaining > 0 {
+        let batch = block_on(receiver.next())
+            .expect("BatchCommands ended before all responses arrived")
+            .unwrap();
+        assert_eq!(batch.request_ids.len(), batch.responses.len());
+        for (id, response) in batch.request_ids.iter().zip(&batch.responses) {
+            let id = *id as usize;
+            assert!(id < data.len(), "unexpected response ID {}", id);
+            assert!(!seen[id], "duplicate response ID {}", id);
+            seen[id] = true;
+            remaining -= 1;
+            assert!(response.has_get());
+            let get = response.get_get();
+            assert!(!get.has_region_error(), "{:?}", get.get_region_error());
+            assert!(!get.has_error(), "{:?}", get.get_error());
+            assert!(!get.get_not_found());
+            assert_eq!(get.get_value(), data[id].1);
+        }
+    }
+    let after = heavy_codec_samples(SERVER_CODEC_TYPES);
+    if offloaded {
+        assert!(after[0] > before[0], "request decoding did not offload");
+        assert!(
+            after[1] >= before[1] + 2,
+            "large response encoding did not offload"
+        );
+    } else {
+        assert_eq!(after, before, "disabled/ineligible codecs must stay inline");
+    }
+}
+
+#[test]
+fn test_heavy_codec_online_updates_are_independent_of_stream_tasks() {
+    let _lock = lock_stream_metrics();
+    let node_id = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node_id], |_, config| {
+        config.readpool.unified.min_thread_count = 2;
+        config.readpool.unified.max_thread_count = 2;
+        config.readpool.unified.enable_yatp_keyspace_metrics = true;
+        config.readpool.unified.keyspace_fairness.enabled = true;
+        config.server.rpc_worker.tasks = RpcWorkerTasks::empty();
+        config.server.rpc_worker.heavy_codec_threshold = ReadableSize::kb(1);
+        config.server.rpc_worker.heavy_codec_max_concurrency = Some(1);
+        config
+            .server
+            .rpc_worker
+            .heavy_codec_backlog_limit_per_keyspace = 1;
+    });
+    let mut client = cluster.new_client();
+    let large_key = keyspace_key(&vec![b'k'; 2048]);
+    let small_key = keyspace_key(b"heavy-codec/small");
+    let large_value = vec![b'v'; 1024 * 1024 + 17];
+    let small_value = b"small";
+    let keys = [large_key.clone(), small_key.clone()];
+    client.put_kv(
+        0..2,
+        |id| keys[id].clone(),
+        |id| {
+            if id == 0 {
+                large_value.clone()
+            } else {
+                small_value.to_vec()
+            }
+        },
+    );
+    let read_ts = client.get_ts().into_inner();
+    let context = new_context(&mut client, &large_key);
+    let kv_client = client.get_kv_client(context.get_peer().get_store_id());
+    let status_addr = cluster.status_addr(node_id);
+    let data = [
+        (large_key.as_slice(), large_value.as_slice()),
+        (small_key.as_slice(), small_value.as_slice()),
+        (large_key.as_slice(), large_value.as_slice()),
+    ];
+
+    // Exercise each transport placement independently. Keep the stream open
+    // across codec changes so cached strategies must observe online updates.
+    for transport in [
+        RpcWorkerTasks::empty(),
+        RpcWorkerTasks::STREAM_RECV,
+        RpcWorkerTasks::STREAM_SEND,
+        RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::STREAM_SEND,
+    ] {
+        let set_tasks = |tasks| {
+            update_server_config(
+                status_addr.clone(),
+                "server.rpc-worker.tasks",
+                &String::from(tasks),
+            );
+        };
+        set_tasks(transport);
+        let worker_before = stream_tasks_snapshot("rpc_worker");
+        let cq_before = stream_tasks_snapshot("grpc_cq");
+        let mut metadata = MetadataBuilder::with_capacity(1);
+        metadata.add_str("tikv-keyspace-id", "42").unwrap();
+        let (mut sender, mut receiver) = kv_client
+            .batch_commands_opt(
+                CallOption::default()
+                    .headers(metadata.build())
+                    .timeout(Duration::from_secs(60)),
+            )
+            .unwrap();
+        assert_heavy_codec_round_trip(&mut sender, &mut receiver, &context, read_ts, &data, false);
+        let worker_streaming = stream_tasks_snapshot("rpc_worker");
+        let cq_streaming = stream_tasks_snapshot("grpc_cq");
+        let recv = i64::from(transport.contains(RpcWorkerTasks::STREAM_RECV));
+        let send = i64::from(transport.contains(RpcWorkerTasks::STREAM_SEND));
+        assert_eq!(
+            worker_streaming,
+            (worker_before.0 + recv, worker_before.1 + send)
+        );
+        assert_eq!(
+            cq_streaming,
+            (cq_before.0 + 1 - recv, cq_before.1 + 1 - send)
+        );
+
+        set_tasks(transport | RpcWorkerTasks::HEAVY_CODEC);
+        assert_heavy_codec_round_trip(&mut sender, &mut receiver, &context, read_ts, &data, true);
+
+        // The threshold is also live: suppress both directions, then lower it
+        // again without replacing the stream or changing its executor.
+        update_server_config(
+            status_addr.clone(),
+            "server.rpc-worker.heavy-codec-threshold",
+            "8MiB",
+        );
+        assert_heavy_codec_round_trip(&mut sender, &mut receiver, &context, read_ts, &data, false);
+        update_server_config(
+            status_addr.clone(),
+            "server.rpc-worker.heavy-codec-threshold",
+            "1KiB",
+        );
+        assert_heavy_codec_round_trip(&mut sender, &mut receiver, &context, read_ts, &data, true);
+        set_tasks(transport);
+        assert_heavy_codec_round_trip(&mut sender, &mut receiver, &context, read_ts, &data, false);
+        assert_eq!(stream_tasks_snapshot("rpc_worker"), worker_streaming);
+        assert_eq!(stream_tasks_snapshot("grpc_cq"), cq_streaming);
+
+        block_on(sender.close()).unwrap();
+        assert!(
+            block_on(receiver.next()).is_none(),
+            "unexpected trailing response"
+        );
+        wait_for_stream_tasks("rpc_worker", worker_before);
+        wait_for_stream_tasks("grpc_cq", cq_before);
+    }
+
+    // No keyspace header means both codecs must stay inline even with all
+    // categories enabled, while the same large bodies still round trip.
+    update_server_config(status_addr, "server.rpc-worker.tasks", "all");
+    let (mut sender, mut receiver) = kv_client
+        .batch_commands_opt(CallOption::default().timeout(Duration::from_secs(60)))
+        .unwrap();
+    assert_heavy_codec_round_trip(&mut sender, &mut receiver, &context, read_ts, &data, false);
+    block_on(sender.close()).unwrap();
+    assert!(block_on(receiver.next()).is_none());
+}
+
 fn assert_stream_executors(
     kv_client: &TikvClient,
     recv_worker: bool,
@@ -240,8 +447,7 @@ fn test_rpc_worker_online_switches_apply_to_new_streams() {
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, config| {
         config.readpool.unified.keyspace_fairness.enabled = true;
-        config.server.rpc_worker.request_enabled = false;
-        config.server.rpc_worker.response_enabled = false;
+        config.server.rpc_worker.tasks = RpcWorkerTasks::empty();
     });
     let client = cluster.new_client();
     let kv_client = client.get_kv_client(cluster.get_store_id(node_id));
@@ -260,8 +466,8 @@ fn test_rpc_worker_online_switches_apply_to_new_streams() {
 
     update_server_config(
         status_addr.clone(),
-        "server.rpc-worker.request-enabled",
-        "true",
+        "server.rpc-worker.tasks",
+        "stream-recv",
     );
     thread::sleep(Duration::from_millis(20));
     assert_stream_executors(
@@ -275,13 +481,8 @@ fn test_rpc_worker_online_switches_apply_to_new_streams() {
 
     update_server_config(
         status_addr.clone(),
-        "server.rpc-worker.request-enabled",
-        "false",
-    );
-    update_server_config(
-        status_addr.clone(),
-        "server.rpc-worker.response-enabled",
-        "true",
+        "server.rpc-worker.tasks",
+        "stream-send",
     );
     thread::sleep(Duration::from_millis(20));
     assert_stream_executors(
@@ -293,7 +494,7 @@ fn test_rpc_worker_online_switches_apply_to_new_streams() {
         grpc_cq_baseline,
     );
 
-    update_server_config(status_addr, "server.rpc-worker.request-enabled", "true");
+    update_server_config(status_addr, "server.rpc-worker.tasks", "all,stream-recv");
     thread::sleep(Duration::from_millis(20));
     assert_stream_executors(
         &kv_client,
@@ -313,8 +514,7 @@ fn test_batch_commands_use_selected_executor() {
         config.readpool.unified.min_thread_count = 1;
         config.readpool.unified.max_thread_count = 1;
         config.readpool.unified.keyspace_fairness.enabled = true;
-        config.server.rpc_worker.request_enabled = true;
-        config.server.rpc_worker.response_enabled = true;
+        config.server.rpc_worker.tasks = RpcWorkerTasks::ALL;
     });
     let mut client = cluster.new_client();
     let read_ts = client.get_ts();
@@ -417,8 +617,11 @@ fn test_forwarded_batch_commands_preserve_keyspace_metadata() {
     let cluster = ServerCluster::new(vec![node_a, node_b], move |node_id, config| {
         config.readpool.unified.keyspace_fairness.enabled = true;
         let is_target = node_id == node_b;
-        config.server.rpc_worker.request_enabled = is_target;
-        config.server.rpc_worker.response_enabled = is_target;
+        config.server.rpc_worker.tasks = if is_target {
+            RpcWorkerTasks::ALL
+        } else {
+            RpcWorkerTasks::empty()
+        };
     });
     let client = cluster.new_client();
     let source_store = cluster.get_store_id(node_a);
@@ -488,9 +691,10 @@ fn test_manual_batch_commands_rejects_invalid_protobuf() {
     let _lock = lock_stream_metrics();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, config| {
+        config.readpool.unified.enable_yatp_keyspace_metrics = true;
         config.readpool.unified.keyspace_fairness.enabled = true;
-        config.server.rpc_worker.request_enabled = true;
-        config.server.rpc_worker.response_enabled = true;
+        config.server.rpc_worker.tasks = RpcWorkerTasks::ALL;
+        config.server.rpc_worker.heavy_codec_threshold = ReadableSize::kb(1);
     });
     let client = cluster.new_client();
     let channel = client.get_client_channel(cluster.get_store_id(node_id));
@@ -510,37 +714,48 @@ fn test_manual_batch_commands_rejects_invalid_protobuf() {
         },
     };
     let raw_client = grpcio::Client::new(channel);
-    let (mut sender, mut receiver) = raw_client
-        .duplex_streaming(&method, CallOption::default())
-        .unwrap();
-    let send_result = block_on(sender.send((
-        GrpcSlice::from(vec![0xff, 0xff, 0xff, 0xff]),
-        WriteFlags::default(),
-    )));
-    // The server may reject the bytes before the send completion is delivered.
-    // Still require the receive side to report the stream error below.
-    assert!(
-        matches!(send_result, Ok(()) | Err(grpcio::Error::RpcFinished(_))),
-        "failed to send malformed protobuf: {:?}",
-        send_result
-    );
-
-    let (result_tx, result_rx) = std::sync::mpsc::channel();
-    let receiver_thread = thread::spawn(move || {
-        let ended_with_error = match block_on(receiver.next()) {
-            Some(Err(_)) => true,
-            Some(Ok(_)) | None => false,
-        };
-        let _ = result_tx.send(ended_with_error);
-    });
-    assert!(
-        result_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("invalid protobuf stream did not terminate"),
-        "invalid protobuf must terminate the stream with an error"
-    );
-    receiver_thread.join().unwrap();
-    drop(sender);
+    // Both inline and offloaded decoding must cancel the RPC after a protobuf
+    // error.
+    for size in [4, 4096] {
+        let before = heavy_codec_samples(SERVER_CODEC_TYPES);
+        let mut metadata = MetadataBuilder::with_capacity(1);
+        metadata.add_str("tikv-keyspace-id", "42").unwrap();
+        let (mut sender, mut receiver) = raw_client
+            .duplex_streaming(
+                &method,
+                CallOption::default()
+                    .headers(metadata.build())
+                    .timeout(Duration::from_secs(5)),
+            )
+            .unwrap();
+        let send_result =
+            block_on(sender.send((GrpcSlice::from(vec![0xff; size]), WriteFlags::default())));
+        // The server may reject the bytes before the send completion is
+        // delivered. The receive side must still report the stream error.
+        assert!(
+            matches!(send_result, Ok(()) | Err(grpcio::Error::RpcFinished(_))),
+            "failed to send malformed protobuf: {:?}",
+            send_result
+        );
+        let error = block_on(receiver.next())
+            .expect("invalid protobuf stream ended without an error")
+            .expect_err("invalid protobuf must terminate the stream with an error");
+        assert!(
+            matches!(&error, grpcio::Error::RpcFailure(status) if status.code() == grpcio::RpcStatusCode::CANCELLED),
+            "invalid protobuf must cancel the RPC, got {:?}",
+            error
+        );
+        let after = heavy_codec_samples(SERVER_CODEC_TYPES);
+        if size >= 1024 {
+            assert!(
+                after[0] > before[0],
+                "invalid body was not decoded on a worker"
+            );
+        } else {
+            assert_eq!(after[0], before[0]);
+        }
+        drop(sender);
+    }
 }
 
 fn task_limited_cluster(max_tasks_per_keyspace: usize) -> (ServerCluster, ClusterClient) {
@@ -552,8 +767,7 @@ fn task_limited_cluster(max_tasks_per_keyspace: usize) -> (ServerCluster, Cluste
             .unified
             .keyspace_fairness
             .max_tasks_per_keyspace = max_tasks_per_keyspace;
-        config.server.rpc_worker.request_enabled = true;
-        config.server.rpc_worker.response_enabled = true;
+        config.server.rpc_worker.tasks = RpcWorkerTasks::ALL;
     });
     let client = cluster.new_client();
     (cluster, client)
