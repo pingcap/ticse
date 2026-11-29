@@ -54,6 +54,65 @@ def setUpModule() -> None:
 
 
 class DashboardContractsTest(unittest.TestCase):
+    def test_scheduler_flow_selects_the_accounting_owner_per_store(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            with self.subTest(dashboard=path):
+                row = find_row(load_dashboard(path), "Flow Control")
+                panel = find_graph_panel(row, "Scheduler flow")
+                self.assertEqual(panel["yaxes"][0]["format"], "binBps")
+                self.assertEqual(panel["nullPointMode"], "null")
+                self.assertEqual(
+                    [t["legendFormat"] for t in panel["targets"]],
+                    [
+                        "{{instance}} / Legacy/Observe charged",
+                        "{{instance}} / Enforce granted",
+                    ],
+                )
+                legacy, enforce = target_expressions(panel)
+                self.assertIn("tikv_scheduler_write_flow", legacy)
+                self.assertIn("unless on(instance)", legacy)
+                self.assertIn("sum(rate(", enforce)
+                self.assertIn("tikv_tenant_store_limiter_bytes_total", enforce)
+                self.assertIn('event="granted"', enforce)
+                self.assertNotIn("keyspace=", enforce)
+                self.assertIn("and on(instance)", enforce)
+                for expr in (legacy, enforce):
+                    self.assertIn('field="managed"', expr)
+                    self.assertIn("== 1", expr)
+                    self.assertIn('instance=~"${worker_instance:regex}"', expr)
+
+    def test_store_admission_keyspace_capacity_is_per_store(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            with self.subTest(dashboard=path):
+                row = find_row(load_dashboard(path), "Tenant-aware Store Limiter")
+                panel = find_graph_panel(row, "Store Admission Keyspace Capacity")
+                (expr,) = target_expressions(panel)
+                self.assertIn('field=~"tracked_keyspaces|keyspace_capacity"', expr)
+                self.assertIn("by (instance, field)", expr)
+                self.assertNotIn("tenant_store_keyspace", expr)
+
+    def test_tenant_store_wait_and_granted_acquisition_p99_are_side_by_side(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            with self.subTest(dashboard=path):
+                row = find_row(load_dashboard(path), "Tenant-aware Store Limiter")
+                wait = find_graph_panel(row, "Keyspace Store Wait P99")
+                acquire = find_graph_panel(row, "Keyspace Granted Acquisition P99")
+                left, right = wait["gridPos"], acquire["gridPos"]
+                self.assertEqual(left["y"], right["y"])
+                self.assertEqual(left["x"] + left["w"], right["x"])
+                for panel, family, grouping in (
+                    (wait, "wait_seconds", "instance, keyspace, path, le"),
+                    (acquire, "acquire_seconds", "instance, keyspace, le"),
+                ):
+                    (expr,) = target_expressions(panel)
+                    self.assertIn("histogram_quantile(0.99,", expr)
+                    self.assertIn(f"tikv_tenant_store_limiter_{family}_bucket", expr)
+                    self.assertIn(f"by ({grouping})", expr)
+                    self.assertIn('keyspace=~"${tenant_store_keyspace:regex}"', expr)
+                    self.assertIn('instance=~"${instance:regex}"', expr)
+                self.assertIn('outcome="granted"', target_expressions(acquire)[0])
+                self.assertIn("{{path}}", wait["targets"][0]["legendFormat"])
+
     def test_raft_io_fairness_keeps_store_and_tenant_populations_separate(self):
         tenant_panels = (
             "Keyspace Charged Throughput",

@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
+use api_version::{ApiV2, KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use futures::{
     compat::Future01CompatExt,
     future::{self, BoxFuture, Future, FutureExt, TryFutureExt},
@@ -1139,6 +1139,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let ch = self.ch.clone();
         let kv = self.storage.get_engine().kv_engine().unwrap();
         let store_id = kv.get_engine_id();
+        let cleanup_keyspace = ApiV2::get_keyspace_prefix(&prefix) == Some(prefix.as_slice());
         let task = async move {
             let mut resp = UnsafeDestroyRangeResponse::default();
             let regions = future.await?;
@@ -1175,7 +1176,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                         break;
                     }
                 };
-                if !has_data_in_prefix!(snap, &prefix) {
+                // Retiring a whole keyspace must also revisit empty shards:
+                // encryption metadata or files hidden by DeletePrefix may remain.
+                if !cleanup_keyspace && !has_data_in_prefix!(snap, &prefix) {
                     continue;
                 }
 
@@ -3942,9 +3945,7 @@ mod tests {
                 let guard = match task_type {
                     RpcTaskType::StreamRecv => RpcGauge::new_with_recv_stream(pool),
                     RpcTaskType::StreamSend => RpcGauge::new_with_send_stream(pool),
-                    RpcTaskType::ServerDecode | RpcTaskType::ServerEncode => {
-                        unreachable!("codec tasks do not have a stream gauge")
-                    }
+                    _ => unreachable!("codec tasks do not have a stream gauge"),
                 };
                 assert_eq!(value(direction, pool), baseline + 1);
                 drop(guard);

@@ -15,6 +15,7 @@
 use resource_metering::ResourceMeteringTag;
 
 use super::*;
+use crate::rpc_worker::CodecTaskMetering;
 
 impl<E: Engine> Endpoint<E> {
     /// Handles a unary request on the read pool and materializes its response.
@@ -72,6 +73,7 @@ impl<E: Engine> Endpoint<E> {
             Some(Arc::clone(&submission.memory_quota_guard)),
             self.remote_ctx.clone(),
             submission.tracker_token,
+            submission.resource_tag.clone(),
             resource_publisher,
             poll_cpu_recorder.clone(),
             fair_global_cpu_gate_active,
@@ -110,6 +112,7 @@ impl<E: Engine> Endpoint<E> {
         request_memory_quota_guard: Option<SharedOwnedAllocated>,
         remote_ctx: Option<RemoteContext>,
         tracker_token: TrackerToken,
+        resource_tag: ResourceMeteringTag,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
         fair_global_cpu_gate_active: bool,
@@ -136,6 +139,13 @@ impl<E: Engine> Endpoint<E> {
             is_remote = tracker.req_info.is_remote;
         });
         if is_remote {
+            // Share the request's CPU recorder with offloaded decodes.
+            handler.set_codec_metering(CodecTaskMetering {
+                resource_tag,
+                cpu_recorder: poll_cpu_recorder
+                    .clone()
+                    .map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
+            });
             if let Some(recorder) = &poll_cpu_recorder {
                 let recorder = recorder.clone();
                 handler.set_fallback_cpu_token_observer(Box::new(move |handle| {
