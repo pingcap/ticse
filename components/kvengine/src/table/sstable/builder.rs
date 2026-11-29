@@ -1506,7 +1506,7 @@ mod tests {
 
         if legacy {
             builder.skip_old_kv_size();
-            builder.tombs = 1; // Legacy footers counted the historical deletion too.
+            builder.0.tombs = 1; // Legacy footers counted the historical deletion too.
         }
         let mut buf = Vec::with_capacity(builder.estimated_size());
         builder.finish(0, &mut buf).unwrap();
