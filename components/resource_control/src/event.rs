@@ -15,9 +15,10 @@
 use std::{
     fmt,
     fmt::{Display, Formatter},
+    time::Instant,
 };
 
-use crate::{Config, ProcessCpuSample, Resource, Usages};
+use crate::{Config, Resource, Usages};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scope {
@@ -91,8 +92,11 @@ pub struct Metric {
 
 pub enum ResourceEvent {
     CollectMetric(Metric),
-    /// Collector-timestamped form of the global `CpuType::Total` metric.
-    CollectProcessCpu(ProcessCpuSample),
+    /// Cumulative process CPU time in seconds, timestamped by the collector.
+    CollectProcessCpu {
+        at: Instant,
+        cpu_time: f64,
+    },
     DispatchUsages(Usages),
     UpdateConfig(Config),
     Tick,
@@ -105,7 +109,7 @@ impl Display for ResourceEvent {
             ResourceEvent::CollectMetric { .. } => {
                 write!(f, "CollectMetric")?;
             }
-            ResourceEvent::CollectProcessCpu(_) => write!(f, "CollectProcessCpu")?,
+            ResourceEvent::CollectProcessCpu { .. } => write!(f, "CollectProcessCpu")?,
             ResourceEvent::DispatchUsages { .. } => {
                 write!(f, "DispatchUsages")?;
             }

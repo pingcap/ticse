@@ -406,12 +406,12 @@ impl TotalCpuSubscriber {
 impl ResourceSubscriber for TotalCpuSubscriber {
     fn on_event(&mut self, event: &ResourceEvent) {
         match event {
-            ResourceEvent::CollectProcessCpu(sample) => self
+            ResourceEvent::CollectProcessCpu { at, cpu_time } => self
                 .data
                 .lock()
                 .unwrap()
                 .monitor
-                .record_pressure_sample(*sample),
+                .record_pressure_sample(*at, *cpu_time),
             ResourceEvent::DispatchUsages(usages) => self.data.lock().unwrap().on_usages(usages),
             ResourceEvent::UpdateConfig(config) => {
                 self.data.lock().unwrap().update_config(config);

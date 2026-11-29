@@ -158,6 +158,16 @@ impl EventHubData {
 
     fn dispatch(&mut self, resource_event: &ResourceEvent) {
         match resource_event {
+            ResourceEvent::CollectProcessCpu { .. } => {
+                let resource_type = ResourceType::Cpu {
+                    cpu_type: CpuType::Total,
+                };
+                if let Some(subscribers) = self.subscribers.get_mut(&resource_type) {
+                    for subscriber in subscribers {
+                        subscriber.on_event(resource_event);
+                    }
+                }
+            }
             ResourceEvent::DispatchUsages(usages) => {
                 self.dispatch_usages(usages);
             }
@@ -284,35 +294,19 @@ impl EventHub {
     ) -> bool /* stop */ {
         match event {
             ResourceEvent::CollectMetric(metric) => {
-                // Load-aware remote coprocessor reads the total CPU even when
-                // resource control is disabled.
-                let is_total_cpu = matches!(
-                    metric.resource,
-                    Resource::Cpu {
-                        cpu_type: CpuType::Total,
-                        ..
-                    }
-                );
-                if !self.enabled.load(Relaxed) && !is_total_cpu {
+                if !self.enabled.load(Relaxed) {
                     return false;
                 }
                 metrics.push(*metric);
             }
-            ResourceEvent::CollectProcessCpu(sample) => {
-                // Pass collection-time evidence straight to total CPU
-                // subscribers, and keep the legacy aggregate/ratio intact.
-                let total = ResourceType::Cpu {
-                    cpu_type: CpuType::Total,
-                };
-                if let Some(subscribers) = data.subscribers.get_mut(&total) {
-                    for sub in subscribers {
-                        sub.on_event(event);
-                    }
-                }
+            ResourceEvent::CollectProcessCpu { cpu_time, .. } => {
+                // Both pressure and the legacy ratio need total CPU even
+                // when resource control is disabled.
+                data.dispatch(event);
                 metrics.push(Metric {
                     resource: Resource::Cpu {
                         cpu_type: CpuType::Total,
-                        cpu_time: sample.cpu_seconds,
+                        cpu_time: *cpu_time,
                     },
                     scope: Scope::Global,
                     severity: Severity::Normal,

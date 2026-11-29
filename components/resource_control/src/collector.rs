@@ -16,10 +16,10 @@ use std::{collections::HashMap, time::Instant};
 
 use tikv_util::{
     error,
-    sys::{SysQuota, cpu_time::ProcessStat, thread::Pid},
+    sys::{cpu_time::ProcessStat, thread::Pid},
 };
 
-use crate::{CpuType, Metric, Resource, ResourceEvent, Scope, Severity, monitor::ProcessCpuSample};
+use crate::{CpuType, Metric, Resource, ResourceEvent, Scope, Severity};
 
 pub struct ThreadCollector {
     process_id: Pid,
@@ -97,7 +97,6 @@ pub struct ResourceCollector {
     process: ProcessCpuCollector,
     disk: DiskCollector,
     test: bool,
-    collect_cpu_pressure: bool,
 }
 
 impl ResourceCollector {
@@ -124,16 +123,11 @@ impl ResourceCollector {
             process,
             disk,
             test: false,
-            collect_cpu_pressure: false,
         }
     }
 
     pub(crate) fn for_test(&mut self, test: bool) {
         self.test = test;
-    }
-
-    pub(crate) fn collect_cpu_pressure(&mut self, enabled: bool) {
-        self.collect_cpu_pressure = enabled;
     }
 
     pub fn collect_cpu_events(&self) -> Option<Vec<ResourceEvent>> {
@@ -142,23 +136,10 @@ impl ResourceCollector {
         }
         let mut cpu_events = Vec::with_capacity(self.cpu.len() + 1);
         if let Some(cpu_time) = self.process.collect_cpu_time() {
-            let event = if self.collect_cpu_pressure {
-                ResourceEvent::CollectProcessCpu(ProcessCpuSample {
-                    at: Instant::now(),
-                    cpu_seconds: cpu_time,
-                    cores: SysQuota::cpu_cores_quota_current(),
-                })
-            } else {
-                ResourceEvent::CollectMetric(Metric {
-                    resource: Resource::Cpu {
-                        cpu_type: CpuType::Total,
-                        cpu_time,
-                    },
-                    scope: Scope::Global,
-                    severity: Severity::Normal,
-                })
-            };
-            cpu_events.push(event);
+            cpu_events.push(ResourceEvent::CollectProcessCpu {
+                at: Instant::now(),
+                cpu_time,
+            });
         }
         for (&cpu_type, thread_collector) in &self.cpu {
             let cpu_time = thread_collector.collect_cpu_time();

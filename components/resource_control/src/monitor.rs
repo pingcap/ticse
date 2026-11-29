@@ -21,6 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tikv_util::sys::SysQuota;
+
 use crate::{AtomicDuration, AtomicTime, TimeUnit};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -31,12 +33,11 @@ const LONG_WINDOW: Duration = Duration::from_secs(60);
 // One anchor per second, plus room for the sample before the long window.
 const MAX_ANCHORS: usize = 62;
 
-/// One cumulative reading and the effective CPU capacity at collection time.
-#[derive(Debug, Clone, Copy)]
-pub struct ProcessCpuSample {
-    pub at: Instant,
-    pub cpu_seconds: f64,
-    pub cores: f64,
+#[derive(Clone, Copy)]
+struct ProcessCpuSample {
+    at: Instant,
+    /// Cumulative process CPU time in seconds.
+    cpu_time: f64,
 }
 
 /// Fresh wall-time-normalized CPU evidence, independent of the legacy ratio.
@@ -50,35 +51,34 @@ pub struct TotalCpuPressure {
 }
 
 struct PressureHistory {
+    cpu_cores: f64,
     stats_interval: Duration,
     anchors: VecDeque<ProcessCpuSample>,
     latest: Option<ProcessCpuSample>,
     busy_since: Option<Instant>,
 }
 
-impl Default for PressureHistory {
-    fn default() -> Self {
+impl PressureHistory {
+    fn new(cpu_cores: f64) -> Self {
         Self {
+            cpu_cores,
             stats_interval: SECOND,
             anchors: VecDeque::with_capacity(MAX_ANCHORS),
             latest: None,
             busy_since: None,
         }
     }
-}
 
-impl PressureHistory {
     fn reset(&mut self) {
         self.anchors.clear();
         self.busy_since = None;
     }
 
     fn record(&mut self, sample: ProcessCpuSample) {
-        if !sample.cores.is_finite()
-            || sample.cores <= 0.0
-            || !sample.cpu_seconds.is_finite()
-            || sample.cpu_seconds < 0.0
-        {
+        if !self.cpu_cores.is_finite() || self.cpu_cores <= 0.0 {
+            return;
+        }
+        if !sample.cpu_time.is_finite() || sample.cpu_time < 0.0 {
             self.reset();
             self.latest = None;
             return;
@@ -91,8 +91,7 @@ impl PressureHistory {
                 return;
             }
             if sample.at.duration_since(previous.at) > MAX_SAMPLE_GAP
-                || sample.cpu_seconds <= previous.cpu_seconds
-                || sample.cores != previous.cores
+                || sample.cpu_time <= previous.cpu_time
             {
                 self.reset();
             }
@@ -124,15 +123,14 @@ impl PressureHistory {
     fn ratio(&self, latest: ProcessCpuSample, window: Duration) -> Option<f64> {
         let cutoff = latest.at.checked_sub(window)?;
         // Use exactly the requested wall-time window despite collection jitter.
-        // All retained anchors belong to the same uninterrupted capacity epoch.
         let mut newer = latest;
         for &older in self.anchors.iter().rev() {
             if older.at <= cutoff {
                 let fraction = cutoff.duration_since(older.at).as_secs_f64()
                     / newer.at.duration_since(older.at).as_secs_f64();
-                let cpu_delta = (latest.cpu_seconds - older.cpu_seconds)
-                    - fraction * (newer.cpu_seconds - older.cpu_seconds);
-                return Some(cpu_delta / (window.as_secs_f64() * latest.cores));
+                let cpu_delta = (latest.cpu_time - older.cpu_time)
+                    - fraction * (newer.cpu_time - older.cpu_time);
+                return Some(cpu_delta / (window.as_secs_f64() * self.cpu_cores));
             }
             newer = older;
         }
@@ -180,19 +178,19 @@ impl Default for TotalCpuMonitor {
 }
 
 impl TotalCpuMonitor {
-    /// Opt into collecting live capacity and keeping CPU history before
-    /// starting the resource controller.
+    /// Cache the CPU quota and enable pressure history before starting the
+    /// resource controller.
     pub fn enable_pressure_history(&self) {
-        self.pressure.get_or_init(Default::default);
+        self.pressure
+            .get_or_init(|| Mutex::new(PressureHistory::new(SysQuota::cpu_cores_quota())));
     }
 
-    pub(crate) fn pressure_history_enabled(&self) -> bool {
-        self.pressure.get().is_some()
-    }
-
-    pub(crate) fn record_pressure_sample(&self, sample: ProcessCpuSample) {
+    pub(crate) fn record_pressure_sample(&self, at: Instant, cpu_time: f64) {
         if let Some(pressure) = self.pressure.get() {
-            pressure.lock().unwrap().record(sample);
+            pressure
+                .lock()
+                .unwrap()
+                .record(ProcessCpuSample { at, cpu_time });
         }
     }
 
@@ -250,11 +248,10 @@ mod tests {
         usage::ResourceUsage,
     };
 
-    fn sample(start: Instant, second: u64, cpu_seconds: f64, cores: f64) -> ProcessCpuSample {
+    fn sample(start: Instant, second: u64, cpu_time: f64) -> ProcessCpuSample {
         ProcessCpuSample {
             at: start + Duration::from_secs(second),
-            cpu_seconds,
-            cores,
+            cpu_time,
         }
     }
 
@@ -264,8 +261,10 @@ mod tests {
             enabled: false,
             ..Config::default()
         };
-        let monitor = std::sync::Arc::new(TotalCpuMonitor::default());
-        monitor.enable_pressure_history();
+        let monitor = std::sync::Arc::new(TotalCpuMonitor {
+            pressure: OnceLock::from(Mutex::new(PressureHistory::new(0.5))),
+            ..Default::default()
+        });
         let hub = EventHub::new(config.clone(), ResourceUsage::new(config.clone()));
         hub.register_subscriber(
             ResourceType::Cpu {
@@ -276,7 +275,10 @@ mod tests {
         let start = Instant::now();
         for second in 0..=60 {
             hub.on_events(&[
-                ResourceEvent::CollectProcessCpu(sample(start, second, second as f64 * 0.125, 0.5)),
+                ResourceEvent::CollectProcessCpu {
+                    at: start + Duration::from_secs(second),
+                    cpu_time: second as f64 * 0.125,
+                },
                 ResourceEvent::Tick,
             ]);
         }
@@ -287,33 +289,53 @@ mod tests {
     }
 
     #[test]
-    fn test_pressure_restarts_on_capacity_change_counter_reset_and_duplicate() {
-        let mut history = PressureHistory::default();
+    fn test_process_cpu_aggregated_once_without_pressure_history() {
+        let config = Config {
+            enabled: false,
+            ..Config::default()
+        };
+        let monitor = std::sync::Arc::new(TotalCpuMonitor::default());
+        let hub = EventHub::new(config.clone(), ResourceUsage::new(config.clone()));
+        let resource_type = ResourceType::Cpu {
+            cpu_type: CpuType::Total,
+        };
+        hub.register_subscriber(
+            resource_type,
+            Box::new(TotalCpuSubscriber::new(monitor.clone(), config)),
+        );
+        let at = Instant::now();
+        hub.on_events(&[
+            ResourceEvent::CollectProcessCpu { at, cpu_time: 1.0 },
+            ResourceEvent::Tick,
+        ]);
+
+        let (global_usages, _) = hub.data.read().unwrap().usage.usage();
+        assert_eq!(global_usages.len(), 1);
+        assert_eq!(global_usages[0].resource_type, resource_type);
+        assert_eq!(global_usages[0].total(), 1);
+        assert_eq!(monitor.pressure(at).sample_age, None);
+    }
+
+    #[test]
+    fn test_pressure_restarts_on_counter_reset_and_duplicates() {
+        let mut history = PressureHistory::new(4.0);
         let start = Instant::now();
-        for second in 0..=60 {
-            history.record(sample(start, second, second as f64, 4.0));
+        for second in 0..5 {
+            history.record(sample(start, second, second as f64));
         }
-        assert_eq!(history.pressure(start + LONG_WINDOW).ratio_60s, Some(0.25));
-        // The new cpuset changes effective cores. Do not recompute old work
-        // using the new capacity.
-        let changed = sample(start, 61, 61.0, 2.0);
-        history.record(changed);
-        assert!(history.pressure(changed.at).ratio_5s.is_none());
-        for second in 62..=66 {
-            history.record(sample(start, second, second as f64, 2.0));
-        }
-        let last = sample(start, 66, 66.0, 2.0);
-        assert_eq!(history.pressure(last.at).ratio_5s, Some(0.5));
+        let last = sample(start, 5, 5.0);
+        history.record(last);
+        assert_eq!(history.pressure(last.at).ratio_5s, Some(0.25));
         history.record(last);
         assert!(history.pressure(last.at).ratio_5s.is_none());
-        for second in 67..=72 {
-            history.record(sample(start, second, second as f64, 2.0));
+        for second in 6..=11 {
+            history.record(sample(start, second, second as f64));
         }
-        let repeated_counter = sample(start, 73, 72.0, 2.0);
+        let repeated_counter = sample(start, 12, 11.0);
         assert!(history.pressure(repeated_counter.at).ratio_5s.is_some());
         history.record(repeated_counter);
         assert!(history.pressure(repeated_counter.at).ratio_5s.is_none());
-        let reset = sample(start, 74, 0.0, 2.0);
+        let reset = sample(start, 13, 0.0);
         history.record(reset);
         assert!(history.pressure(reset.at).ratio_5s.is_none());
         assert!(
@@ -326,10 +348,10 @@ mod tests {
 
     #[test]
     fn test_pressure_busy_confirmation_restarts_on_gap_or_equal_threshold() {
-        let mut history = PressureHistory::default();
+        let mut history = PressureHistory::new(1.0);
         let start = Instant::now();
         for second in 0..=9 {
-            history.record(sample(start, second, second as f64 * 0.75, 1.0));
+            history.record(sample(start, second, second as f64 * 0.75));
         }
         assert_eq!(
             history.pressure(start + Duration::from_secs(9)).busy_for,
@@ -338,25 +360,25 @@ mod tests {
         // A missed sample breaks continuity even when the new cumulative
         // value by itself suggests that the process remained busy.
         for second in 12..=22 {
-            history.record(sample(start, second, second as f64 * 0.75, 1.0));
+            history.record(sample(start, second, second as f64 * 0.75));
         }
         assert_eq!(
             history.pressure(start + Duration::from_secs(22)).busy_for,
             Some(SHORT_WINDOW)
         );
-        history.record(sample(start, 24, 18.0, 1.0));
+        history.record(sample(start, 24, 18.0));
         assert_eq!(
             history.pressure(start + Duration::from_secs(24)).busy_for,
             None
         );
 
-        let mut history = PressureHistory::default();
+        let mut history = PressureHistory::new(1.0);
         for second in 0..=9 {
-            history.record(sample(start, second, second as f64 * 0.5625, 1.0));
+            history.record(sample(start, second, second as f64 * 0.5625));
         }
         // Keep the counter increasing while the 5s window lands at exactly
         // 50%, independently of the repeated-counter check.
-        history.record(sample(start, 10, 5.3125, 1.0));
+        history.record(sample(start, 10, 5.3125));
         let pressure = history.pressure(start + Duration::from_secs(10));
         assert_eq!(pressure.ratio_5s, Some(0.5));
         assert_eq!(pressure.busy_for, None);
@@ -369,7 +391,7 @@ mod tests {
         monitor.set_pressure_interval(Duration::from_millis(1100));
         let start = Instant::now();
         for second in 0..=70 {
-            monitor.record_pressure_sample(sample(start, second, second as f64, 1.0));
+            monitor.record_pressure_sample(start + Duration::from_secs(second), second as f64);
         }
         let pressure = monitor.pressure(start + Duration::from_secs(70));
         assert_eq!(pressure.sample_age, Some(Duration::ZERO));
@@ -379,13 +401,12 @@ mod tests {
     #[test]
     fn test_pressure_interpolates_jitter_and_bounds_fast_sample_history() {
         let start = Instant::now();
-        let mut history = PressureHistory::default();
+        let mut history = PressureHistory::new(0.5);
         for n in 0..=700 {
             let elapsed = Duration::from_millis(n * 97);
             history.record(ProcessCpuSample {
                 at: start + elapsed,
-                cpu_seconds: 0.25 * elapsed.as_secs_f64(),
-                cores: 0.5,
+                cpu_time: 0.25 * elapsed.as_secs_f64(),
             });
         }
         let latest = history.latest.unwrap();
