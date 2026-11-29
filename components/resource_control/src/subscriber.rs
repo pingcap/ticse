@@ -373,6 +373,8 @@ impl TotalCpuSubscriberData {
         self.monitor
             .set_max_staleness(config.stats_interval.0.saturating_mul(2));
         self.monitor.set_pressure_interval(config.stats_interval.0);
+        self.monitor
+            .set_pressure_severity_threshold(SeverityThreshold::from_config(config));
     }
 
     fn on_usages(&mut self, usages: &Usages) {

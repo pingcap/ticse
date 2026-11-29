@@ -33,7 +33,7 @@ use tikv::server::metrics::grpc_msg_duration_buckets;
 use tikv_util::{retry::sleep_async, sys::sample_memory_high_water, worker::Worker};
 
 const TICK: Duration = Duration::from_secs(1);
-const BUSY_CONFIRMATION: Duration = Duration::from_secs(5);
+const CRITICAL_CONFIRMATION: Duration = Duration::from_secs(5);
 const OBSERVATION: Duration = Duration::from_secs(120);
 const MAX_BACKOFF: Duration = Duration::from_secs(960);
 const READ_WINDOW: Duration = Duration::from_secs(10);
@@ -72,9 +72,9 @@ enum Reason {
     MissingCpu,
     MissingWork,
     MissingSafety,
-    BusyConfirming,
-    Busy,
-    MiddleBand,
+    CriticalConfirming,
+    Critical,
+    Stressed,
     NoExcessWork,
     Memory,
     Disk,
@@ -94,9 +94,9 @@ impl Reason {
             Self::MissingCpu => "missing_cpu",
             Self::MissingWork => "missing_work",
             Self::MissingSafety => "missing_safety",
-            Self::BusyConfirming => "busy_confirming",
-            Self::Busy => "busy",
-            Self::MiddleBand => "middle_band",
+            Self::CriticalConfirming => "critical_confirming",
+            Self::Critical => "critical",
+            Self::Stressed => "stressed",
             Self::NoExcessWork => "no_excess_work",
             Self::Memory => "memory_high_water",
             Self::Disk => "disk_low_space",
@@ -131,6 +131,12 @@ struct Safety {
     memory_high: Option<bool>,
     disk_low: Option<bool>,
     reads: Option<ReadLatency>,
+}
+
+/// CPU headroom for growth, or `None` until both windows are available.
+fn has_cpu_headroom(cpu: &TotalCpuPressure) -> Option<bool> {
+    let (short, long) = cpu.ratio_5s.zip(cpu.ratio_60s)?;
+    Some(short < cpu.severity_threshold.critical && long < cpu.severity_threshold.stressed)
 }
 
 struct Policy {
@@ -179,13 +185,16 @@ impl Policy {
             }
         }
 
-        if cpu.busy_for.is_some_and(|busy| busy >= BUSY_CONFIRMATION) {
+        if cpu
+            .critical_for
+            .is_some_and(|duration| duration >= CRITICAL_CONFIRMATION)
+        {
             if self.limit > 0 {
                 self.limit = 0;
                 self.cooldown_until = Some(now + self.next_cooldown);
                 self.next_cooldown = (self.next_cooldown * 2).min(MAX_BACKOFF);
             }
-            return Reason::Busy;
+            return Reason::Critical;
         }
         if known_idle
             && now.duration_since(*self.idle_since.get_or_insert(now)) >= OBSERVATION
@@ -194,14 +203,14 @@ impl Policy {
             self.limit = 0;
             return Reason::IdleReset;
         }
-        if cpu.busy_for.is_some() {
-            return Reason::BusyConfirming;
+        if cpu.critical_for.is_some() {
+            return Reason::CriticalConfirming;
         }
-        let (Some(short), Some(long)) = (cpu.ratio_5s, cpu.ratio_60s) else {
+        let Some(has_headroom) = has_cpu_headroom(&cpu) else {
             return Reason::MissingCpu;
         };
-        if long >= 0.30 || short >= 0.50 {
-            return Reason::MiddleBand;
+        if !has_headroom {
+            return Reason::Stressed;
         }
         if self.cooldown_until.is_some_and(|until| now < until) {
             return Reason::Cooldown;
@@ -360,7 +369,7 @@ impl Observer {
         let reads = self
             .reads
             .record(now, read_histogram.metric().take_histogram());
-        let safety = if cpu.busy_for.is_none() && cpu.ratio_60s.is_some_and(|ratio| ratio < 0.30) {
+        let safety = if cpu.critical_for.is_none() && has_cpu_headroom(&cpu) == Some(true) {
             Safety {
                 memory_high: sample_memory_high_water(),
                 disk_low: engine.sample_critical_low_space(),
@@ -445,6 +454,8 @@ pub(super) fn spawn(
 
 #[cfg(test)]
 mod tests {
+    use resource_control::SeverityThreshold;
+
     use super::*;
 
     fn cpu(ratio: f64) -> TotalCpuPressure {
@@ -515,8 +526,8 @@ mod tests {
             );
             assert_eq!(policy.limit, 2);
             assert_eq!(
-                policy.evaluate(started + OBSERVATION + TICK, cpu(0.37), Some(work), safe()),
-                Reason::MiddleBand
+                policy.evaluate(started + OBSERVATION + TICK, cpu(0.45), Some(work), safe()),
+                Reason::Stressed
             );
             assert_eq!(policy.limit, 2);
         }
@@ -537,19 +548,22 @@ mod tests {
             );
             work.probe_started_at = Some(at);
             work.local_running = 1;
-            let mut busy = TotalCpuPressure {
+            let mut critical = TotalCpuPressure {
                 ratio_5s: Some(0.75),
                 ratio_60s: Some(0.25),
-                busy_for: Some(Duration::from_secs(4)),
+                critical_for: Some(Duration::from_secs(4)),
                 ..Default::default()
             };
             assert_eq!(
-                policy.evaluate(at + Duration::from_secs(4), busy, Some(work), safe()),
-                Reason::BusyConfirming
+                policy.evaluate(at + Duration::from_secs(4), critical, Some(work), safe()),
+                Reason::CriticalConfirming
             );
-            at += BUSY_CONFIRMATION;
-            busy.busy_for = Some(BUSY_CONFIRMATION);
-            assert_eq!(policy.evaluate(at, busy, None, safe()), Reason::Busy);
+            at += CRITICAL_CONFIRMATION;
+            critical.critical_for = Some(CRITICAL_CONFIRMATION);
+            assert_eq!(
+                policy.evaluate(at, critical, None, safe()),
+                Reason::Critical
+            );
             assert_eq!(policy.limit, 0);
             // Outstanding work isn't modified by the retreat.
             assert_eq!(work.local_running, 1);
@@ -623,17 +637,28 @@ mod tests {
             policy.evaluate(start, cpu(0.25), None, safe()),
             Reason::MissingWork
         );
-        assert_eq!(
-            policy.evaluate(start, cpu(0.30), Some(work), safe()),
-            Reason::MiddleBand
-        );
-        let exactly_50 = TotalCpuPressure {
-            ratio_5s: Some(0.5),
+        let at_stressed_threshold = TotalCpuPressure {
+            severity_threshold: SeverityThreshold {
+                stressed: 0.25,
+                ..Default::default()
+            },
             ..cpu(0.25)
         };
         assert_eq!(
-            policy.evaluate(start, exactly_50, Some(work), safe()),
-            Reason::MiddleBand
+            policy.evaluate(start, at_stressed_threshold, Some(work), safe()),
+            Reason::Stressed
+        );
+        let at_critical_threshold = TotalCpuPressure {
+            ratio_5s: Some(0.625),
+            severity_threshold: SeverityThreshold {
+                critical: 0.625,
+                ..Default::default()
+            },
+            ..cpu(0.25)
+        };
+        assert_eq!(
+            policy.evaluate(start, at_critical_threshold, Some(work), safe()),
+            Reason::Stressed
         );
         let stalled_at = start + policy.stall_timeout;
         assert_eq!(
@@ -641,8 +666,13 @@ mod tests {
             Reason::Stalled
         );
         work.last_success_at = Some(stalled_at);
+        let below_default_thresholds = TotalCpuPressure {
+            ratio_5s: at_critical_threshold.ratio_5s,
+            ratio_60s: Some(0.35),
+            ..Default::default()
+        };
         assert_eq!(
-            policy.evaluate(stalled_at, cpu(0.25), Some(work), safe()),
+            policy.evaluate(stalled_at, below_default_thresholds, Some(work), safe()),
             Reason::Increased
         );
     }

@@ -23,7 +23,7 @@ use std::{
 
 use tikv_util::sys::SysQuota;
 
-use crate::{AtomicDuration, AtomicTime, TimeUnit};
+use crate::{AtomicDuration, AtomicTime, SeverityThreshold, TimeUnit};
 
 const SECOND: Duration = Duration::from_secs(1);
 const SAMPLE_JITTER: Duration = Duration::from_millis(250);
@@ -46,8 +46,11 @@ pub struct TotalCpuPressure {
     pub sample_age: Option<Duration>,
     pub ratio_5s: Option<f64>,
     pub ratio_60s: Option<f64>,
-    /// Continuous time with fresh 5-second pressure strictly above 50%.
-    pub busy_for: Option<Duration>,
+    /// Configured severity thresholds as of this snapshot.
+    pub severity_threshold: SeverityThreshold,
+    /// Continuous time with fresh 5-second pressure strictly above the critical
+    /// threshold.
+    pub critical_for: Option<Duration>,
 }
 
 struct PressureHistory {
@@ -55,7 +58,8 @@ struct PressureHistory {
     stats_interval: Duration,
     anchors: VecDeque<ProcessCpuSample>,
     latest: Option<ProcessCpuSample>,
-    busy_since: Option<Instant>,
+    severity_threshold: SeverityThreshold,
+    critical_since: Option<Instant>,
 }
 
 impl PressureHistory {
@@ -65,13 +69,14 @@ impl PressureHistory {
             stats_interval: SECOND,
             anchors: VecDeque::with_capacity(MAX_ANCHORS),
             latest: None,
-            busy_since: None,
+            severity_threshold: SeverityThreshold::default(),
+            critical_since: None,
         }
     }
 
     fn reset(&mut self) {
         self.anchors.clear();
-        self.busy_since = None;
+        self.critical_since = None;
     }
 
     fn record(&mut self, sample: ProcessCpuSample) {
@@ -112,11 +117,11 @@ impl PressureHistory {
         }
         if self
             .ratio(sample, SHORT_WINDOW)
-            .is_some_and(|ratio| ratio > 0.5)
+            .is_some_and(|ratio| ratio > self.severity_threshold.critical)
         {
-            self.busy_since.get_or_insert(sample.at);
+            self.critical_since.get_or_insert(sample.at);
         } else {
-            self.busy_since = None;
+            self.critical_since = None;
         }
     }
 
@@ -138,22 +143,24 @@ impl PressureHistory {
     }
 
     fn pressure(&self, now: Instant) -> TotalCpuPressure {
-        let Some(latest) = self.latest else {
-            return TotalCpuPressure::default();
+        let mut pressure = TotalCpuPressure {
+            severity_threshold: self.severity_threshold,
+            ..TotalCpuPressure::default()
         };
-        let sample_age = now.checked_duration_since(latest.at);
-        if self.stats_interval > SECOND || sample_age.is_none_or(|age| age > MAX_SAMPLE_GAP) {
-            return TotalCpuPressure {
-                sample_age,
-                ..TotalCpuPressure::default()
-            };
+        let Some(latest) = self.latest else {
+            return pressure;
+        };
+        pressure.sample_age = now.checked_duration_since(latest.at);
+        if self.stats_interval <= SECOND
+            && pressure.sample_age.is_some_and(|age| age <= MAX_SAMPLE_GAP)
+        {
+            pressure.ratio_5s = self.ratio(latest, SHORT_WINDOW);
+            pressure.ratio_60s = self.ratio(latest, LONG_WINDOW);
+            pressure.critical_for = self
+                .critical_since
+                .map(|start| latest.at.duration_since(start));
         }
-        TotalCpuPressure {
-            sample_age,
-            ratio_5s: self.ratio(latest, SHORT_WINDOW),
-            ratio_60s: self.ratio(latest, LONG_WINDOW),
-            busy_for: self.busy_since.map(|start| latest.at.duration_since(start)),
-        }
+        pressure
     }
 }
 
@@ -201,6 +208,18 @@ impl TotalCpuMonitor {
                 history.stats_interval = interval;
                 history.reset();
             }
+        }
+    }
+
+    pub(crate) fn set_pressure_severity_threshold(&self, threshold: SeverityThreshold) {
+        if let Some(pressure) = self.pressure.get() {
+            let mut history = pressure.lock().unwrap();
+            if history.severity_threshold.critical != threshold.critical {
+                // Ratios remain valid, but a new critical threshold needs
+                // fresh confirmation.
+                history.critical_since = None;
+            }
+            history.severity_threshold = threshold;
         }
     }
 
@@ -259,6 +278,7 @@ mod tests {
     fn test_pressure_delivered_with_resource_control_disabled() {
         let config = Config {
             enabled: false,
+            severity_threshold_critical: 0.5625,
             ..Config::default()
         };
         let monitor = std::sync::Arc::new(TotalCpuMonitor {
@@ -277,15 +297,50 @@ mod tests {
             hub.on_events(&[
                 ResourceEvent::CollectProcessCpu {
                     at: start + Duration::from_secs(second),
-                    cpu_time: second as f64 * 0.125,
+                    cpu_time: second as f64 * 0.3125,
                 },
                 ResourceEvent::Tick,
             ]);
         }
         let pressure = monitor.pressure(start + LONG_WINDOW);
-        assert_eq!(pressure.ratio_5s, Some(0.25));
-        assert_eq!(pressure.ratio_60s, Some(0.25));
+        assert_eq!(pressure.ratio_5s, Some(0.625));
+        assert_eq!(pressure.ratio_60s, Some(0.625));
         assert_eq!(pressure.sample_age, Some(Duration::ZERO));
+        assert_eq!(pressure.severity_threshold.critical, 0.5625);
+        assert_eq!(pressure.critical_for, Some(LONG_WINDOW - SHORT_WINDOW));
+
+        // Updating the stressed threshold alone preserves critical confirmation.
+        let updated_config = Config {
+            severity_threshold_stressed: 0.5,
+            severity_threshold_critical: 0.5625,
+            ..Config::default()
+        };
+        hub.on_events(&[ResourceEvent::UpdateConfig(updated_config.clone())]);
+        let pressure = monitor.pressure(start + LONG_WINDOW);
+        assert_eq!(pressure.severity_threshold.stressed, 0.5);
+        assert_eq!(pressure.critical_for, Some(LONG_WINDOW - SHORT_WINDOW));
+
+        // Updating the critical threshold clears confirmation but keeps both windows.
+        hub.on_events(&[ResourceEvent::UpdateConfig(Config {
+            severity_threshold_critical: SeverityThreshold::default().critical,
+            ..updated_config
+        })]);
+        let pressure = monitor.pressure(start + LONG_WINDOW);
+        assert_eq!(pressure.critical_for, None);
+        assert_eq!(pressure.ratio_5s, Some(0.625));
+        assert_eq!(pressure.ratio_60s, Some(0.625));
+
+        let at = start + LONG_WINDOW + SECOND;
+        hub.on_events(&[ResourceEvent::CollectProcessCpu {
+            at,
+            cpu_time: 61.0 * 0.3125,
+        }]);
+        let pressure = monitor.pressure(at);
+        assert_eq!(
+            pressure.severity_threshold.critical,
+            SeverityThreshold::default().critical
+        );
+        assert_eq!(pressure.critical_for, None);
     }
 
     #[test]
@@ -347,41 +402,49 @@ mod tests {
     }
 
     #[test]
-    fn test_pressure_busy_confirmation_restarts_on_gap_or_equal_threshold() {
+    fn test_pressure_critical_confirmation_restarts_on_gap_or_equal_threshold() {
         let mut history = PressureHistory::new(1.0);
         let start = Instant::now();
         for second in 0..=9 {
             history.record(sample(start, second, second as f64 * 0.75));
         }
         assert_eq!(
-            history.pressure(start + Duration::from_secs(9)).busy_for,
+            history
+                .pressure(start + Duration::from_secs(9))
+                .critical_for,
             Some(Duration::from_secs(4))
         );
         // A missed sample breaks continuity even when the new cumulative
-        // value by itself suggests that the process remained busy.
+        // value by itself suggests that CPU pressure remained critical.
         for second in 12..=22 {
             history.record(sample(start, second, second as f64 * 0.75));
         }
         assert_eq!(
-            history.pressure(start + Duration::from_secs(22)).busy_for,
+            history
+                .pressure(start + Duration::from_secs(22))
+                .critical_for,
             Some(SHORT_WINDOW)
         );
         history.record(sample(start, 24, 18.0));
         assert_eq!(
-            history.pressure(start + Duration::from_secs(24)).busy_for,
+            history
+                .pressure(start + Duration::from_secs(24))
+                .critical_for,
             None
         );
 
         let mut history = PressureHistory::new(1.0);
         for second in 0..=9 {
-            history.record(sample(start, second, second as f64 * 0.5625));
+            history.record(sample(start, second, second as f64 * 0.75));
         }
-        // Keep the counter increasing while the 5s window lands at exactly
-        // 50%, independently of the repeated-counter check.
-        history.record(sample(start, 10, 5.3125));
+        // Keep the counter increasing while the 5s window lands at the threshold.
+        history.record(sample(start, 10, 7.25));
         let pressure = history.pressure(start + Duration::from_secs(10));
-        assert_eq!(pressure.ratio_5s, Some(0.5));
-        assert_eq!(pressure.busy_for, None);
+        assert_eq!(
+            pressure.ratio_5s,
+            Some(pressure.severity_threshold.critical)
+        );
+        assert_eq!(pressure.critical_for, None);
     }
 
     #[test]

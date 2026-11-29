@@ -22,10 +22,20 @@ stall-timeout = "5m"
   reset, or resized samples cannot bridge an evidence gap. Use a resource
   control collection interval of at most one second. Resource control itself
   may be disabled.
-- Busy confirmation starts when the 5-second pressure is strictly above 50%.
-  Five continuous seconds of that evidence reset `K` to zero, including during
-  probe observation. A 60-second CPU window strictly below 30% may grow `K`
-  by one if safety checks pass and eligible waiters exceed free local slots.
+- The CPU thresholds are `resource-control.severity-threshold-stressed`
+  (default 40%) and `resource-control.severity-threshold-critical` (default 70%).
+  Both can be changed online and apply even when resource control is disabled.
+- The observer reports `critical_confirming` when a fresh 5-second CPU pressure
+  reading is strictly above the critical threshold. After five continuous
+  seconds above it, the observer reports `critical` and resets `K` to zero,
+  including during probe observation. A reading at or below the threshold,
+  a sampling gap, or a change to the critical threshold resets confirmation.
+- Increasing `K` by one requires the 5-second pressure to be strictly below the
+  critical threshold and the 60-second pressure to be strictly below the
+  stressed threshold. Otherwise, with both windows available and no critical
+  confirmation in progress, the observer reports `stressed` and holds `K`.
+  Growth also requires passing safety checks and more eligible waiters than
+  free local slots.
   Only a real local start in the added slot begins its 120-second observation.
   Remote success alone cannot exercise a probe. An idle store discards the
   proposal after 120 seconds with neither eligible waiting nor active work.
@@ -51,7 +61,8 @@ stall-timeout = "5m"
    alongside the existing CPU, gRPC, and compaction metrics. `NaN` means the
    observation is missing; a real zero is not missing. The decision reason is
    the series with value 1.
-3. Compare with the matched warm baseline. Confirm busy intervals retreat,
-   latency/storage/progress vetoes block growth, and a proposed probe without
-   an actual local start does not earn another slot. Shadow metrics describe
-   the unchanged legacy execution mix, not the throughput of enforced `K`.
+3. Compare with the matched warm baseline. Confirm sustained critical CPU
+   pressure causes a retreat, latency/storage/progress vetoes block growth, and
+   a proposed probe without an actual local start does not earn another slot.
+   Shadow metrics describe the unchanged legacy execution mix, not the
+   throughput of enforced `K`.

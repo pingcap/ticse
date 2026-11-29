@@ -1487,14 +1487,18 @@
 ## Interval for recording limiter statistics.
 # limiter-stats-interval = "1s"
 
-## CPU usage threshold for stressed severity.
-# severity-threshold-stressed = 0.7
+## CPU usage threshold for stressed severity. The local compaction observer
+## requires its 60-second CPU pressure to be below this threshold to grow.
+## Hot update supported, even when resource control is disabled.
+# severity-threshold-stressed = 0.4
 
-## CPU usage threshold for critical severity.
-# severity-threshold-critical = 0.85
+## CPU usage threshold for critical severity and for the local compaction
+## observer's critical confirmation.
+## Hot update supported, even when resource control is disabled.
+# severity-threshold-critical = 0.7
 
 ## CPU usage threshold for exhausted severity.
-# severity-threshold-exhausted = 0.95
+# severity-threshold-exhausted = 0.9
 
 ## Keyspace IDs to whitelist for resource control.
 # whitelist-keyspace-ids = "[]"
