@@ -581,7 +581,6 @@
 ## See doc/features/local-compaction-admission.md before enabling.
 # [kvengine.local-compaction-admission]
 # mode = "off"
-# read-p999-budget = "0s" # Required in observe mode; use a warm foreground baseline.
 # stall-timeout = "0s" # Required in observe mode; use a warm compaction baseline.
 
 [raftstore]

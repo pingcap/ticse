@@ -111,8 +111,6 @@ impl Default for PerKeyspaceConfig {
 #[serde(default, rename_all = "kebab-case")]
 pub struct LocalCompactionAdmissionConfig {
     pub mode: LocalCompactionAdmissionMode,
-    /// P999 budget calibrated against warm foreground reads.
-    pub read_p999_budget: ReadableDuration,
     /// Maximum sustained eligible backlog without a successful compaction.
     pub stall_timeout: ReadableDuration,
 }
@@ -439,13 +437,9 @@ impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         let admission = &self.local_compaction_admission;
         if admission.mode == LocalCompactionAdmissionMode::Observe
-            && (admission.read_p999_budget.is_zero() || admission.stall_timeout.is_zero())
+            && admission.stall_timeout.is_zero()
         {
-            return Err(
-                "kvengine.local-compaction-admission observe mode requires positive \
-                        read-p999-budget and stall-timeout from a warm baseline"
-                    .into(),
-            );
+            return Err("kvengine.local-compaction-admission observe mode requires a positive stall-timeout".into());
         }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
@@ -541,7 +535,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_local_compaction_admission_requires_calibrated_veto_thresholds() {
+    fn test_local_compaction_admission_requires_positive_stall_timeout_in_observe_mode() {
         let mut config = Config::default();
         assert_eq!(
             config.local_compaction_admission.mode,
@@ -549,8 +543,6 @@ mod tests {
         );
         config.validate().unwrap();
         config.local_compaction_admission.mode = LocalCompactionAdmissionMode::Observe;
-        assert!(config.validate().is_err());
-        config.local_compaction_admission.read_p999_budget = ReadableDuration::millis(25);
         assert!(config.validate().is_err());
         config.local_compaction_admission.stall_timeout = ReadableDuration::secs(300);
         config.validate().unwrap();

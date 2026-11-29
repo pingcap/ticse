@@ -213,11 +213,6 @@ impl RpcStreamPool {
     }
 }
 
-/// Bucket boundaries for foreground RPC latency observations.
-pub fn grpc_msg_duration_buckets() -> Vec<f64> {
-    exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
-}
-
 lazy_static! {
     pub static ref RESOLVE_STORE_COUNTER: IntCounterVec = register_int_counter_vec!(
         "tikv_server_resolve_store_total",
@@ -248,7 +243,7 @@ lazy_static! {
         "tikv_grpc_msg_duration_seconds",
         "Bucketed histogram of grpc server messages",
         &["type"],
-        grpc_msg_duration_buckets()
+        exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
     .unwrap();
     pub static ref GRPC_BATCH_COMMANDS_WAIT_HISTOGRAM: Histogram = register_histogram!(

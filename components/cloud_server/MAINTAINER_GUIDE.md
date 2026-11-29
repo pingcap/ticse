@@ -418,9 +418,8 @@ Why this structure.
 - Install the coprocessor resource controller before building its remote context, because
   load-aware remote dispatch captures the controller's total CPU monitor at construction.
 - The [local compaction observer](../../doc/features/local-compaction-admission.md)
-  reuses total process CPU collection even with resource control disabled. Its
-  per-store foreground histogram avoids stale thread-local read observations;
-  its proposed limit never feeds placement in observe mode.
+  reuses total process CPU collection even with resource control disabled.
+  Its proposed limit never feeds placement in observe mode.
 - Importer and backup services depend on storage and router.
 
 Resource metering detail.

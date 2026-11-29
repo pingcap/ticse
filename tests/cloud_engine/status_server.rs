@@ -115,7 +115,6 @@ fn test_local_compaction_admission_observes_live_store_without_enforcing() {
         cfg.dfs.remote_compactor_addr.clear();
         let admission = &mut cfg.kvengine.local_compaction_admission;
         admission.mode = LocalCompactionAdmissionMode::Observe;
-        admission.read_p999_budget = ReadableDuration::millis(100);
         admission.stall_timeout = ReadableDuration::secs(300);
     });
     let mut client = cluster.new_client();
@@ -141,33 +140,18 @@ fn test_local_compaction_admission_observes_live_store_without_enforcing() {
     let pressure = format!(
         "tikv_server_local_compaction_cpu_pressure_ratio{{store_id=\"{store}\",window=\"5s\"}} "
     );
-    let read_p999 = format!(
-        "tikv_server_local_compaction_foreground_read_p999_seconds{{store_id=\"{store}\"}} "
-    );
 
-    // With resource control disabled, the live store still publishes CPU and
-    // observes foreground RPCs in a recent histogram window.
+    // With resource control disabled, the live store still publishes CPU pressure.
     must_wait(
         || {
-            assert_eq!(
-                client.get_key_version(&i_to_key(0), u64::MAX).unwrap(),
-                Some(i_to_val(0))
-            );
             let metrics = scrape();
-            let sample = |prefix: &str| {
-                metrics
-                    .lines()
-                    .find_map(|line| line.strip_prefix(prefix)?.parse::<f64>().ok())
-            };
-            metrics.lines().any(|line| line == limit)
-                && sample(&pressure).is_some_and(|v| v.is_finite())
-                && sample(&read_p999).is_some_and(|v| v.is_finite() && v > 0.0)
+            let sample = metrics
+                .lines()
+                .find_map(|line| line.strip_prefix(&pressure)?.parse::<f64>().ok());
+            metrics.lines().any(|line| line == limit) && sample.is_some_and(f64::is_finite)
         },
         30,
-        || {
-            "shadow limit, fresh CPU and foreground P999 were not all visible in /metrics"
-                .to_owned()
-        },
+        || "shadow limit and fresh CPU pressure were not both visible in /metrics".to_owned(),
     );
 
     // The same store must still run a real local major compaction with K=0.

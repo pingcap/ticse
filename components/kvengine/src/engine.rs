@@ -1719,16 +1719,6 @@ impl EngineCore {
         is_critical_low_space(disk::get_disk_capacity(), self.available_space())
     }
 
-    /// Sample local disks for shadow admission. The existing engine guard
-    /// additionally covers the store's configured capacity and reserved space.
-    pub fn sample_critical_low_space(&self) -> Option<bool> {
-        if self.is_critical_low_space() {
-            return Some(true);
-        }
-        let (capacity, available) = disk::get_disks_stats(&self.opts.local_dirs).ok()?;
-        (capacity != 0).then(|| is_critical_low_space(capacity, available))
-    }
-
     pub fn set_available_space(&self, bytes: u64) {
         self.available_space_bytes.store(bytes, Ordering::Relaxed);
     }

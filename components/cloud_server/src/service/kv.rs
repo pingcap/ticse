@@ -35,7 +35,7 @@ use kvproto::{
     tikvpb::*,
 };
 use log_wrappers::hex_encode;
-use prometheus::{Histogram, IntGauge};
+use prometheus::IntGauge;
 use protobuf::Message;
 use rfstore::{
     Error as RaftStoreError,
@@ -369,7 +369,6 @@ pub struct Service<T: RaftStoreRouter, L: LockManager, F: KvFormat> {
     health_feedback_interval: Option<Duration>,
     health_feedback_seq: Arc<AtomicU64>,
     txn_protocol_admission: TxnProtocolAdmissionConfig,
-    foreground_read_latency: Option<Histogram>,
 }
 
 impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat + Clone> Clone
@@ -391,7 +390,6 @@ impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat +
             health_feedback_seq: self.health_feedback_seq.clone(),
             health_feedback_interval: self.health_feedback_interval,
             txn_protocol_admission: self.txn_protocol_admission.clone(),
-            foreground_read_latency: self.foreground_read_latency.clone(),
         }
     }
 }
@@ -412,7 +410,6 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         txn_protocol_admission: TxnProtocolAdmissionConfig,
         rpc_worker_pool: RpcWorkerPoolHandle,
         rpc_worker_runtime_config: RpcWorkerRuntimeConfig,
-        foreground_read_latency: Option<Histogram>,
     ) -> Self {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -433,7 +430,6 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             health_feedback_interval,
             health_feedback_seq: Arc::new(AtomicU64::new(now_unix)),
             txn_protocol_admission,
-            foreground_read_latency,
         }
     }
 
@@ -659,9 +655,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             MeasuredBatchResponse::collect,
         );
 
-        let foreground_read_latency = self.foreground_read_latency.clone();
         let response_retriever = response_retriever.map(move |mut item| {
-            handle_measures_for_batch_commands(&mut item, foreground_read_latency.as_ref());
+            handle_measures_for_batch_commands(&mut item);
             let r = &mut item.batch_resp;
             GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
             r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
@@ -880,11 +875,6 @@ macro_rules! handle_request {
         fn $fn_name(&mut self, ctx: RpcContext<'_>, req: $req_ty, sink: UnarySink<$resp_ty>) {
             forward_unary!(self.proxy, $fn_name, ctx, req, sink);
             let begin_instant = Instant::now_coarse();
-            let read_latency = if is_foreground_read(&GrpcTypeKind::$fn_name) {
-                self.foreground_read_latency.clone()
-            } else {
-                None
-            };
             // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
             // That's because there are batch commands, and future_xxx are the common entry for both.
             let caller = CallerInfo::from(&ctx);
@@ -897,9 +887,6 @@ macro_rules! handle_request {
                 GRPC_MSG_HISTOGRAM_STATIC
                     .$fn_name
                     .observe(elapsed.as_secs_f64());
-                if let Some(histogram) = read_latency {
-                    histogram.observe(elapsed.as_secs_f64());
-                }
                 ServerResult::Ok(())
             }
             .map_err(|e| {
@@ -2455,17 +2442,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
     }
 }
 
-fn is_foreground_read(label: &GrpcTypeKind) -> bool {
-    matches!(
-        label,
-        GrpcTypeKind::kv_get | GrpcTypeKind::kv_batch_get | GrpcTypeKind::kv_scan
-    )
-}
-
-fn handle_measures_for_batch_commands(
-    measures: &mut MeasuredBatchResponse,
-    foreground_read_latency: Option<&Histogram>,
-) {
+fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
     use BatchCommandsResponse_Response_oneof_cmd::*;
     for (resp, measure) in measures
         .batch_resp
@@ -2481,9 +2458,6 @@ fn handle_measures_for_batch_commands(
         } = measure;
         let elapsed = begin.saturating_elapsed();
         let wait = sent.saturating_elapsed();
-        if let Some(histogram) = foreground_read_latency.filter(|_| is_foreground_read(&label)) {
-            histogram.observe(elapsed.as_secs_f64());
-        }
         GRPC_MSG_HISTOGRAM_STATIC
             .get(label)
             .observe(elapsed.as_secs_f64());
