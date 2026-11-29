@@ -12288,6 +12288,7 @@ checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 [[package]]
 name = "usearch"
 version = "2.15.3"
+source = "git+https://github.com/yongman/USearch?rev=af1b0a8ddb7b3eed8afde5dc19da95dc20f5f608#af1b0a8ddb7b3eed8afde5dc19da95dc20f5f608"
 dependencies = [
  "cxx",
  "cxx-build",
