@@ -945,11 +945,11 @@ impl IaMmapSource {
     }
 }
 
-/// Returns an SST's segment boundaries and largest main-region block, read from
-/// the index in its meta tail. `meta_file` starts at `table_meta_off` in the
-/// actual file; the caller must verify that `table_meta_off` matches
-/// `footer.meta_offset()` before calling. New-region boundaries come first and
-/// end at `footer.data_len()`, then the old region's.
+/// Returns an SST's segment boundaries and largest current-version block, read
+/// from the index in its meta tail. `meta_file` starts at `table_meta_off` in
+/// the actual file; the caller must verify that `table_meta_off` matches
+/// `footer.meta_offset()` before calling. The current-version section ends at
+/// `footer.data_len()`; old-version blocks follow.
 pub fn sst_segment_offsets(
     meta_file: &dyn File,
     table_meta_off: u64,
@@ -968,9 +968,9 @@ pub fn sst_segment_offsets(
     let idx_data = read_meta(footer.index_offset as u64, footer.index_len())?;
     sstable::validate_checksum_with_fix(&idx_data, footer, meta_file, &EncryptionState::Disabled)?;
     builder.push_from_sstable_idx(&sstable::Index::new(idx_data)?);
-    builder.finish_region(footer.data_len() as u64)?;
+    builder.finish_data_section(footer.data_len() as u64)?;
     // Old blocks are bounded by `old_kv_size`; a hot row's old block must not be
-    // scaled again as if it held main-region entries.
+    // scaled again as if it held current-version entries.
     let max_main_block_size = builder.max_block_size;
 
     if footer.old_data_len() > 0 {
@@ -985,7 +985,7 @@ pub fn sst_segment_offsets(
             &EncryptionState::Disabled,
         )?;
         builder.push_from_sstable_idx(&sstable::Index::new(old_idx_data)?);
-        builder.finish_region((footer.data_len() + footer.old_data_len()) as u64)?;
+        builder.finish_data_section((footer.data_len() + footer.old_data_len()) as u64)?;
     }
     let mut segments = builder.finish();
     segments.max_block_size = max_main_block_size;
@@ -1009,7 +1009,7 @@ pub fn blob_segment_offsets(
     for pos in 0..index.num_blocks() {
         builder.push_block_off(index.get_block_addr_for_blob(pos) as u64);
     }
-    builder.finish_region(table_meta_off)?;
+    builder.finish_data_section(table_meta_off)?;
     Ok(builder.finish())
 }
 
@@ -1017,7 +1017,7 @@ pub fn blob_segment_offsets(
 pub struct SegmentOffsets {
     /// The segment boundaries a read aligns to.
     pub offsets: Vec<u64>,
-    /// The largest block: of the main region for an SST, of the file for a blob
+    /// The largest block in the current-version section of an SST or in a blob
     /// table. `offsets` cannot give it, so the builder tracks it as the blocks
     /// go in. Zero when no block was pushed, and meaningless for columnar.
     pub max_block_size: u64,
@@ -1052,19 +1052,19 @@ impl SegmentOffsetsBuilder {
         self.open_block_off = Some(off);
     }
 
-    fn finish_region(&mut self, off: u64) -> Result<()> {
-        if off < self.last_off || self.open_block_off.is_some_and(|start| start >= off) {
+    fn finish_data_section(&mut self, end_off: u64) -> Result<()> {
+        if end_off < self.last_off || self.open_block_off.is_some_and(|start| start >= end_off) {
             return Err(Error::InvalidFileSize);
         }
-        if off > self.last_off {
-            self.push_boundary(off);
+        if end_off > self.last_off {
+            self.push_boundary(end_off);
         }
         Ok(())
     }
 
     fn push_boundary(&mut self, off: u64) {
         debug_assert!(off > self.last_off);
-        // A region's end closes its last block, which no block start follows.
+        // The end of a data section closes its last block.
         // Coming from `push_block_off` this is a no-op: that block is closed
         // already, by the offset that is becoming this boundary.
         self.close_block(off);
@@ -1312,11 +1312,11 @@ mod tests {
     };
 
     #[test]
-    fn test_sst_segment_offsets_cover_both_regions() {
+    fn test_sst_segment_offsets_cover_both_sections() {
         let mut builder = new_table_builder_for_test(1);
         for i in 0..500 {
             let key = format!("{:08}", i);
-            // Two versions per key: the older one lands in the old region.
+            // Two versions per key: the older one lands in the old section.
             for version in [2u64, 1] {
                 let value_buf = Value::encode_buf(0u8, &[0], version, key.as_bytes());
                 let value = Value::decode(value_buf.as_slice());
@@ -1333,18 +1333,21 @@ mod tests {
         let mut footer = sstable::Footer::default();
         footer.unmarshal(&footer_data);
         assert!(footer.is_match());
-        assert!(footer.old_data_len() > 0, "want an old region in this test");
+        assert!(
+            footer.old_data_len() > 0,
+            "want an old section in this test"
+        );
 
         let offsets = sst_segment_offsets(&meta_file, meta_off, &footer, 1024)
             .unwrap()
             .offsets;
         assert_eq!(offsets[0], 0);
         assert!(offsets.windows(2).all(|w| w[0] < w[1]));
-        let new_region_end = footer.data_len() as u64;
-        let old_region_end = (footer.data_len() + footer.old_data_len()) as u64;
-        assert!(offsets.contains(&new_region_end));
-        assert_eq!(*offsets.last().unwrap(), old_region_end);
-        assert!(offsets.len() > 3, "1 KiB segments over both regions");
+        let new_section_end = footer.data_len() as u64;
+        let old_section_end = (footer.data_len() + footer.old_data_len()) as u64;
+        assert!(offsets.contains(&new_section_end));
+        assert_eq!(*offsets.last().unwrap(), old_section_end);
+        assert!(offsets.len() > 3, "1 KiB segments over both sections");
     }
 
     #[test]
@@ -1376,29 +1379,29 @@ mod tests {
 
     #[test]
     fn test_segment_offsets_builder_tracks_the_largest_block() {
-        // (segment size, [(block offsets of a region, that region's end)], want)
+        // (segment size, [(block offsets of a section, that section's end)], want)
         let cases: [(u64, &[(&[u64], u64)], u64); 4] = [
-            // One block: its size is the whole data region, not 0.
+            // One block: its size is the whole data section, not 0.
             (1024, &[(&[0], 700)], 700),
             // The largest block is the last one, which no block start follows.
             (1024, &[(&[0, 100, 200], 1200)], 1000),
             (1024, &[(&[0, 100, 900, 1000], 1100)], 800),
-            // The largest block is in the old region.
+            // The largest block is in the old section.
             (64, &[(&[0, 100, 200], 300), (&[300, 400], 1000)], 600),
         ];
-        for (segment_size, regions, want) in cases {
+        for (segment_size, sections, want) in cases {
             let mut builder = SegmentOffsetsBuilder::new(segment_size);
-            for (block_offs, region_end) in regions {
+            for (block_offs, section_end) in sections {
                 for off in *block_offs {
                     builder.push_block_off(*off);
                 }
-                builder.push_boundary(*region_end);
+                builder.finish_data_section(*section_end).unwrap();
             }
-            assert_eq!(builder.finish().max_block_size, want, "{:?}", regions);
+            assert_eq!(builder.finish().max_block_size, want, "{:?}", sections);
         }
     }
 
-    /// The figure scales a main-region block by the file's `kv_size` ratio, so
+    /// The figure scales a main-section block by the file's `kv_size` ratio, so
     /// a hot row's old block must stay out of it: `old_kv_size` bounds that
     /// block.
     #[test]
@@ -1409,8 +1412,8 @@ mod tests {
         for i in 0..200 {
             let key = format!("{:08}", i);
             // The last key has the largest newest version and a much larger old
-            // one, so the main region's last block, closed only by the region
-            // end, is the largest main block and the old region's is larger.
+            // one, so the main section's last block, closed only by the section
+            // end, is the largest main block and the old section's is larger.
             let (main_value_len, old_value_len) = if i == 199 {
                 (MAIN_VALUE_LEN, OLD_VALUE_LEN)
             } else {
@@ -1432,22 +1435,25 @@ mod tests {
         let mut footer = sstable::Footer::default();
         footer.unmarshal(&footer_data);
         assert!(footer.is_match());
-        assert!(footer.old_data_len() > 0, "want an old region in this test");
+        assert!(
+            footer.old_data_len() > 0,
+            "want an old section in this test"
+        );
 
         let segments = sst_segment_offsets(&meta_file, meta_off, &footer, 1024).unwrap();
         assert!(
             segments.max_block_size > MAIN_VALUE_LEN as u64,
-            "the main region's last block holds an 8 KiB value, got {}",
+            "the main section's last block holds an 8 KiB value, got {}",
             segments.max_block_size
         );
         // A 1-byte segment puts a boundary on every block, so the largest gap up
-        // to the main region's end is its largest block.
+        // to the main section's end is its largest block.
         let per_block = sst_segment_offsets(&meta_file, meta_off, &footer, 1).unwrap();
-        let main_region_end = footer.data_len() as u64;
+        let main_section_end = footer.data_len() as u64;
         let largest_main_gap = per_block
             .offsets
             .windows(2)
-            .filter(|w| w[1] <= main_region_end)
+            .filter(|w| w[1] <= main_section_end)
             .map(|w| w[1] - w[0])
             .max()
             .unwrap();
