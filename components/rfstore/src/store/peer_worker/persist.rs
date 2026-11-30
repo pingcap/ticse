@@ -230,9 +230,13 @@ impl PersistBatch {
             peer_id,
             keyspace_id: _,
             ready_number: _,
+            check_merge_after_persist,
             _commit_idx: _,
             raft_messages,
         } = &ready;
+        if *check_merge_after_persist {
+            self.require_barrier(BarrierReason::Merge);
+        }
         if raft_messages.iter().any(|message| {
             message.region_id != *region_id || message.get_from_peer().id != *peer_id
         }) {
@@ -246,6 +250,17 @@ impl PersistBatch {
     pub(in crate::store) fn defer_remove_dependent(&mut self, release: DependencyRelease) {
         self.require_barrier(BarrierReason::DependencyRelease);
         self.remove_dependents.push(release);
+    }
+
+    /// Writes a single peer's batch and returns its persistence
+    /// acknowledgement.
+    #[cfg(test)]
+    pub(crate) fn persist_single_ready(self, engine: &rfengine::RfEngine) -> PersistReady {
+        use std::convert::TryInto;
+
+        let [ready]: [PersistReady; 1] = self.readies.try_into().expect("expected one Ready");
+        engine.write(self.raft_wb).unwrap();
+        ready
     }
 
     pub(super) fn into_parts(self) -> PersistBatchParts {
@@ -427,6 +442,7 @@ mod tests {
                     peer_id: 10,
                     keyspace_id: 42,
                     ready_number: 1,
+                    check_merge_after_persist: false,
                     _commit_idx: 0,
                     raft_messages: vec![message],
                 },
