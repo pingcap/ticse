@@ -28,15 +28,22 @@ RATE = "$__rate_interval"
 POOL = 'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster"'
 TIKV = POOL + ',instance=~"$tikv_instance"'
 TIKV_ALL = ".*"
+KEYSPACE_ALL = ".*"
 LOGICAL = 'sharedpool_id="$tidb_cluster",tidb_cluster_id=~"$cluster_id"'
 TIDB_PROCESS = 'sharedpool_id="$tidb_cluster",component=~"worker-tidb|tidb",tidb_cluster_id=~"$cluster_id"'
 PD = 'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster",keyspace_name=~"$cluster_id"'
 READ_POOL = TIKV + ',name=~"unified-read.*"'
-FAIR = READ_POOL + ',keyspace_id=~"$keyspace_id",keyspace_id!="tail"'
-TENANT_READ_POOL = (
-    READ_POOL + ',keyspace_id=~"[0-9]+",keyspace_id!~"16777214|16777215|4294967295"'
+KEYSPACE_SELECTION = ',keyspace_id=~"$keyspace_id"'
+FAIR = READ_POOL + KEYSPACE_SELECTION
+EXCLUDE_RESERVED_KEYSPACES = ',keyspace_id!~"16777214|16777215|4294967295"'
+TENANT_READ_POOL = READ_POOL + ',keyspace_id=~"[0-9]+"' + EXCLUDE_RESERVED_KEYSPACES
+TENANT_READ_POOL_SELECTED = TENANT_READ_POOL + KEYSPACE_SELECTION
+TENANT_AND_TAIL_READ_POOL_SELECTED = (
+    READ_POOL
+    + ',keyspace_id=~"[0-9]+|tail"'
+    + EXCLUDE_RESERVED_KEYSPACES
+    + KEYSPACE_SELECTION
 )
-TENANT_READ_POOL_SELECTED = TENANT_READ_POOL + ',keyspace_id=~"$keyspace_id"'
 KEYSPACE_LAST_ACTIVE_TS = "tikv_yatp_pool_keyspace_last_active_ts"
 KEYSPACE_ID_QUERY = (
     'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|'
@@ -275,6 +282,14 @@ def keyspace_mapping() -> str:
     return f"group by ({labels}) ({latest} and on ({labels}) {selected})"
 
 
+def is_all_selected(selection: str, all_value: str) -> str:
+    """Return a series only if the interpolated selection equals the All value."""
+    return (
+        f'label_replace(vector(1), "selection", "{selection}", "__name__", ".*")'
+        f' and on (selection) label_replace(vector(1), "selection", "{all_value}", "__name__", ".*")'
+    )
+
+
 def filter_tikv_stores(rates: str) -> str:
     """Keep TiDB samples sent to the selected TiKV instances."""
     # PD addresses start with the TiKV Pod name and can include a DNS suffix and port.
@@ -283,10 +298,7 @@ def filter_tikv_stores(rates: str) -> str:
         'store!="",address=~"($tikv_instance)([.:].*)?"})'
     )
     # All must include stores with RPC samples even when PD has no mapping for them.
-    all_instances = (
-        'label_replace(vector(1), "tikv_selection", "$tikv_instance", "__name__", ".*")'
-        f' and on (tikv_selection) label_replace(vector(1), "tikv_selection", "{TIKV_ALL}", "__name__", ".*")'
-    )
+    all_instances = is_all_selected("$tikv_instance", TIKV_ALL)
     return (
         f"(({rates}) and on() ({all_instances}))"
         f" or on() (({rates}) and on (store) {stores})"
@@ -300,7 +312,7 @@ def tenant_rate(
     *,
     filter_by_tikv: bool = False,
 ) -> str:
-    """Scope TiDB samples to the pool and aggregate the mapped KSIDs."""
+    """Aggregate TiDB samples by KSID and keep unmapped names in the All view."""
     source_dimensions = dimensions + (", store" if filter_by_tikv else "")
     shared = sum_rate(
         metric, LOGICAL + matchers, "tidb_cluster_id, keyspace_name" + source_dimensions
@@ -323,10 +335,28 @@ def tenant_rate(
     )
     if filter_by_tikv:
         rates = filter_tikv_stores(rates)
-    return (
+    mapping = keyspace_mapping()
+    mapped = (
         f"sum by (keyspace_id{dimensions}) (({rates}) "
-        f"* on (keyspace_name) group_left (keyspace_id) ({keyspace_mapping()}))"
+        f"* on (keyspace_name) group_left (keyspace_id) ({mapping}))"
     )
+    all_keyspaces = is_all_selected("$keyspace_id", KEYSPACE_ALL)
+    unmapped = (
+        f"sum by (keyspace_name{dimensions}) "
+        f"((({rates}) unless on (keyspace_name) ({mapping})) and on() ({all_keyspaces}))"
+    )
+    unmapped_display = (
+        f'label_replace({unmapped}, "keyspace_display", "$1 · unmapped", '
+        '"keyspace_name", "(.+)")'
+    )
+    return (
+        f'{mapped} or label_replace({unmapped_display}, "keyspace_display", "SYSTEM", '
+        '"keyspace_name", "SYSTEM")'
+    )
+
+
+def label_tail(expr: str) -> str:
+    return f'label_replace({expr}, "keyspace_display", "Tail", "keyspace_id", "tail")'
 
 
 def keyspace_target(
@@ -340,7 +370,7 @@ def keyspace_target(
         f'label_replace(label_replace({expr}, "keyspace_display", "KSID-$1", "keyspace_id", "([0-9]+)"), '
         '"keyspace_display", "SYSTEM", "keyspace_id", "16777214")'
     )
-    result = target(display, legend, ref_id=ref_id)
+    result = target(label_tail(display), legend, ref_id=ref_id)
     result.hide = hide
     return result
 
@@ -447,18 +477,20 @@ def keyspaces_table() -> Panel:
 
 
 def read_pool_usage_panels() -> list[Panel]:
+    def off_cpu_by_keyspace(selector: str) -> str:
+        return (
+            sum_rate(READ_WALL, selector, "instance, keyspace_id")
+            + " - "
+            + sum_rate(READ_CPU + "_sum", selector, "instance, keyspace_id")
+        )
+
     thread_cpu = rate(
         "tikv_thread_cpu_seconds_total", TIKV + ',name=~"unified[-_]read[-_]pool.*"'
     )
     cpu = sum_rate(READ_CPU + "_sum", TENANT_READ_POOL_SELECTED, "instance")
     rpc = sum_rate(RPC_CPU + "_sum", TENANT_READ_POOL_SELECTED, "instance")
-    off_cpu = (
-        sum_rate(READ_WALL, TENANT_READ_POOL_SELECTED, "instance, keyspace_id")
-        + " - "
-        + sum_rate(
-            READ_CPU + "_sum", TENANT_READ_POOL_SELECTED, "instance, keyspace_id"
-        )
-    )
+    off_cpu = off_cpu_by_keyspace(TENANT_READ_POOL_SELECTED)
+    tenant_and_tail_off_cpu = off_cpu_by_keyspace(TENANT_AND_TAIL_READ_POOL_SELECTED)
     all_tenant_cpu = sum_rate(READ_CPU + "_sum", TENANT_READ_POOL, "instance")
     all_read_cpu = sum_rate(READ_CPU + "_sum", READ_POOL, "instance")
     # Use zero for missing selected RPC series only on stores where RPC CPU is
@@ -486,22 +518,24 @@ def read_pool_usage_panels() -> list[Panel]:
             "YATP read pool time by tenant",
             12,
             [
-                target(
+                keyspace_target(
                     sum_rate(
-                        READ_CPU + "_sum", TENANT_READ_POOL_SELECTED, "keyspace_id"
+                        READ_CPU + "_sum",
+                        TENANT_AND_TAIL_READ_POOL_SELECTED,
+                        "keyspace_id",
                     ),
-                    "KSID-{{keyspace_id}} · CPU",
+                    "{{keyspace_display}} · CPU",
                 ),
-                target(
-                    f"sum by (keyspace_id) ({off_cpu})",
-                    "KSID-{{keyspace_id}} · Off-CPU",
+                keyspace_target(
+                    f"sum by (keyspace_id) ({tenant_and_tail_off_cpu})",
+                    "{{keyspace_display}} · Off-CPU",
                     ref_id="B",
                 ),
             ],
             stacked=True,
             tooltip_sort=2,
             axis_label="Time (s/s)",
-            description="CPU and off-CPU time per second by keyspace ID. Off-CPU is poll wall time minus poll CPU time.",
+            description="CPU and off-CPU time per second by keyspace ID. Tail aggregates shared lanes when all keyspace IDs are selected. Off-CPU is poll wall time minus poll CPU time.",
         ),
         graph(
             "YATP read pool time by workload",
@@ -565,7 +599,7 @@ def resource_control_panels() -> list[Panel]:
     )
     codec_skips = sum_rate(
         "tikv_rpc_worker_heavy_codec_offload_skipped_total",
-        TIKV + ',keyspace_id=~"$keyspace_id|^$",keyspace_id!="tail"',
+        TIKV + ',keyspace_id=~"$keyspace_id|^$"',
         "keyspace_id, type, reason",
     )
     codec_skips = (
@@ -764,7 +798,12 @@ def resource_control_panels() -> list[Panel]:
         graph(
             "YATP read pool Heavy Codec Offload Skipped Rate",
             12,
-            [target(codec_skips, "{{keyspace_display}} · {{type}} · {{reason}}")],
+            [
+                target(
+                    label_tail(codec_skips),
+                    "{{keyspace_display}} · {{type}} · {{reason}}",
+                )
+            ],
             unit="ops",
             axis_label="Fallbacks/s",
             description="Rate of eligible heavy codecs routed to inline execution, by codec type and reason. Unknown keyspace series remain visible for every selection.",
@@ -1277,7 +1316,7 @@ def dashboard() -> dict:
                         "refId": "StandardVariableQuery",
                     },
                     "includeAll": True,
-                    "allValue": ".*",
+                    "allValue": KEYSPACE_ALL,
                     "multi": True,
                     "current": {"text": "All", "value": ["$__all"]},
                     "sort": 1,
