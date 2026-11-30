@@ -480,8 +480,32 @@ Flush outputs use the online PD allocator and canonical cluster DFS paths,
 including SSTs produced by lock resolution. Every manifest enumerates typed
 file references for both existing and new files. Failed attempts leave new
 cluster files for normal DFS GC; they must not delete shared source objects.
-Callers must exclude concurrent DFS GC through manifest publication. Long-term
-retention requires DFS GC to honor published manifests' file references.
+Callers must exclude concurrent DFS GC through manifest publication. The shared
+`dfs_gc::run_gc` implementation always retains live Store files. Only scheduled
+GC also protects canonical file references from manifests under
+`packed_backup/online/`. Lightweight backups, offline packs, and unpacked
+backups rely on lifecycle retention. The CLI collects Store references only.
+Scheduled GC sweeps all eight shard data
+file types with a configurable age window (default one day). It excludes
+encryption dictionaries because Store inventories do not report them. The age
+cutoff is fixed before reference collection, and files at the cutoff are skipped.
+Store inventory HTTP requests share a
+30-second deadline covering headers and bodies, with the blocking wait bounded
+as well. A failed inventory or manifest collection aborts before removals start.
+Packed protection also rejects DFS prefixes with boundary slashes: manifest
+publication trims them but DFS listing and canonical file keys preserve them.
+Do not normalize an existing DFS namespace implicitly to resolve this mismatch.
+Removal errors drain submitted requests before returning, so callers can safely
+release exclusion.
+`dfs_gc::verify_gc` reuses these Store and canonical packed-reference collectors
+for read-only diagnostics. It lists existing canonical referenced objects and
+reads their deletion markers without the GC age filter. It reports both source
+sets and never repairs tags. Callers exclude packing and GC through the scan;
+failed inventory, manifest, listing or tag reads do not yield a success report.
+It does not establish existence or payload integrity of every reference.
+The worker uses shared read guards for concurrent online packs and an exclusive
+write guard for GC, held by blocking work through completion. External callers
+remain responsible for cross-process exclusion.
 
 Same-physical-cluster restore skips unpack only when cluster identity, content
 bucket, canonical file paths, complete snapshot file references, and copy-source

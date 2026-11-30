@@ -1028,8 +1028,9 @@ Stores before capture; membership is revalidated afterward, and changes
 invalidate the attempt. It captures concurrently across leader Stores,
 with serial batches within each Store. It resolves locks and flushes new files
 using online PD IDs into canonical cluster DFS paths. Each independently
-published manifest retains all typed file refs;
-callers must exclude concurrent DFS GC, and future GC must honor those refs.
+published manifest retains all typed file refs. The scheduling worker excludes
+local online packs while scheduled DFS GC collects these refs and sweeps.
+Callers coordinate GC and packing across processes.
 Restore skips unpack only when physical cluster, bucket, canonical paths, and
 complete snapshot references match local DFS. See the
 [native_br guide](components/native_br/MAINTAINER_GUIDE.md#online-packed-backup)

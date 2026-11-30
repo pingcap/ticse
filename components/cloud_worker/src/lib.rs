@@ -355,6 +355,7 @@ fn start_server_impl(
         config.clone(),
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path, lifecycle.clone());
+    native_br::start_packed_backup_scheduler(br_manager.clone(), lifecycle.clone());
 
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(
         config.txn_chunk_target_block_size,
@@ -972,6 +973,7 @@ fn spawn_br_background_worker(
                 }
 
                 br_manager.cleanup_expired_restores();
+                br_manager.prune_packed_backup_catalog();
 
                 if lifecycle.wait_closed_timeout(BACKGROUND_WORKER_INTERVAL) {
                     break;

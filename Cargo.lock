@@ -2342,6 +2342,7 @@ dependencies = [
  "crc32fast",
  "dashmap 5.5.3",
  "encryption_conf_change",
+ "engine_traits",
  "fail 0.5.0",
  "file_system",
  "flate2",
@@ -2395,6 +2396,7 @@ dependencies = [
  "toml",
  "tracker",
  "url",
+ "uuid 0.8.2",
  "workspace-hack",
  "yatp",
 ]
