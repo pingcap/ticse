@@ -56,7 +56,7 @@ use crate::{
     restore::RestoreConfig,
     restore_keyspace::{
         OnlinePackMemTableData, OnlinePackSnapshotShard, OnlineSnapshotShard, RestoreDeadline,
-        RestoreScheduleGuardState, SCAN_REGION_BATCH_SIZE, check_schedule_guards, scan_regions,
+        RestoreScheduleGuardState, SCAN_REGION_BATCH_SIZE, scan_regions,
     },
 };
 
@@ -157,6 +157,20 @@ struct PendingCapture {
     source: usize,
     region: Region,
     leader: Peer,
+}
+
+/// A batch guard or capture failure leaves later batches eligible to run.
+/// A Store barrier or preparation failure defers them all to leader discovery.
+#[derive(Debug)]
+enum CaptureBatchError {
+    Batch(Error),
+    Store(Error),
+}
+
+impl From<Error> for CaptureBatchError {
+    fn from(err: Error) -> Self {
+        Self::Batch(err)
+    }
 }
 
 #[derive(Default)]
@@ -666,14 +680,14 @@ impl CaptureContext<'_> {
                 .await;
             captured.extend(completed);
             holes.extend(pending);
-            if error.is_some() {
-                last_error = error;
-                // A failed Store preparation affects all its remaining Regions.
-                // A lost batch guard only affects the sources in that batch.
-                if needs_prepare && check_schedule_guards(&batch_guards).is_ok() {
+            match error {
+                Some(CaptureBatchError::Store(err)) => {
+                    last_error = Some(err);
                     holes.extend(regions);
                     break;
                 }
+                Some(CaptureBatchError::Batch(err)) => last_error = Some(err),
+                None => {}
             }
         }
         (captured, holes, last_error)
@@ -688,7 +702,7 @@ impl CaptureContext<'_> {
     ) -> (
         Vec<(usize, OnlinePackSnapshotShard)>,
         Vec<PendingCapture>,
-        Option<Error>,
+        Option<CaptureBatchError>,
     ) {
         let store_id = regions[0].leader.get_store_id();
         let mut holes = regions
@@ -698,10 +712,10 @@ impl CaptureContext<'_> {
         let mut captured = Vec::with_capacity(holes.len());
         let result = wait_while_schedule_guards_healthy(guards, async {
             if !barrier.prepared_store_ids.contains(&store_id) {
-                return Err(box_err!(
+                return Err(CaptureBatchError::Store(box_err!(
                     "Store {} is outside the online snapshot barrier; retry the entire attempt",
                     store_id
-                ));
+                )));
             }
             if *needs_prepare {
                 self.deadline
@@ -717,7 +731,8 @@ impl CaptureContext<'_> {
                         )
                         .await
                     })
-                    .await?;
+                    .await
+                    .map_err(CaptureBatchError::Store)?;
                 // Keep this across batches even if the subsequent capture fails.
                 *needs_prepare = false;
             }
@@ -781,6 +796,7 @@ impl CaptureContext<'_> {
                 self.deadline,
             )
             .await
+            .map_err(CaptureBatchError::Batch)
         })
         .await;
         if let Err(err) = &result {
@@ -1039,20 +1055,23 @@ mod tests {
         let guard = RestoreScheduleGuardState::with_valid_until_for_test(
             Instant::now() + Duration::from_secs(60),
         );
-        let mut region = pending(1);
-        region.leader.set_store_id(2);
         // PD has no Store 2: reaching Store lookup would return a different error.
-        let (captured, holes, error) = context
-            .capture_store_batch(vec![region], &[guard], &store_barrier([1]), &mut true)
-            .await;
-        assert!(captured.is_empty());
-        assert_eq!(holes.len(), 1);
-        assert!(
-            error
-                .unwrap()
-                .to_string()
-                .contains("outside the online snapshot barrier")
-        );
+        for mut needs_prepare in [false, true] {
+            let mut region = pending(1);
+            region.leader.set_store_id(2);
+            let (captured, holes, error) = context
+                .capture_store_batch(
+                    vec![region],
+                    std::slice::from_ref(&guard),
+                    &store_barrier([1]),
+                    &mut needs_prepare,
+                )
+                .await;
+            assert!(captured.is_empty());
+            assert_eq!(holes.len(), 1);
+            assert!(matches!(error, Some(CaptureBatchError::Store(err))
+                if err.to_string().contains("outside the online snapshot barrier")));
+        }
     }
 
     #[tokio::test]
@@ -1342,6 +1361,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_failed_store_prepare_defers_later_batch_when_guard_expires() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailingPreparePd {
+            guard: RestoreScheduleGuardState,
+            lookups: AtomicUsize,
+        }
+        impl GetSecurityManager for FailingPreparePd {}
+        impl PdClient for FailingPreparePd {
+            fn get_store_async(&self, _: u64) -> pd_client::PdFuture<kvproto::metapb::Store> {
+                self.lookups.fetch_add(1, Ordering::SeqCst);
+                // Expire the lease in the same poll that fails Store preparation.
+                self.guard.expire_for_test();
+                Box::pin(async { Err(pd_client::Error::ChannelDrop) })
+            }
+        }
+
+        let guards = [0, 1].map(|_| {
+            RestoreScheduleGuardState::with_valid_until_for_test(
+                Instant::now() + Duration::from_secs(60),
+            )
+        });
+        let pd = Arc::new(FailingPreparePd {
+            guard: guards[0].clone(),
+            lookups: AtomicUsize::new(0),
+        });
+        let security = pd.get_security_mgr();
+        let client = security.http_client(hyper::Client::builder()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let context = CaptureContext {
+            pd_client: pd.clone(),
+            security_manager: &security,
+            client: &client,
+            branch_ts: 100,
+            timeout: Duration::from_secs(5),
+            deadline: RestoreDeadline::after(Duration::from_secs(5)).unwrap(),
+            buffer: CaptureBuffer::new(dir.path().to_path_buf(), 0).unwrap(),
+            discovery_limit: Semaphore::new(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY),
+        };
+        // Only the first batch contains the source whose guard expires.
+        let last_id = ONLINE_SNAPSHOT_BATCH_MAX_REGIONS as u64 + 1;
+        let regions = (1..=last_id)
+            .map(|id| {
+                let mut region = pending(id);
+                region.source = usize::from(id != 1);
+                region.leader.set_store_id(1);
+                region
+            })
+            .collect();
+        let (captured, holes, error) = context
+            .capture_store(regions, &guards, &store_barrier([1]), true)
+            .await;
+        assert_eq!(pd.lookups.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            error,
+            Some(Error::PdError(pd_client::Error::ChannelDrop))
+        ));
+        assert!(captured.is_empty());
+        assert_eq!(holes.len(), last_id as usize);
+    }
+
+    #[tokio::test]
     async fn test_capture_reprepares_store_and_preserves_successes_across_discovery_failures() {
         use std::{convert::Infallible, sync::atomic::AtomicUsize};
 
@@ -1353,10 +1434,14 @@ mod tests {
             stores: [kvproto::metapb::Store; 2],
             regions: Vec<Region>,
             scans: AtomicUsize,
+            old_store_lookups: AtomicUsize,
         }
         impl GetSecurityManager for RecoveringPd {}
         impl PdClient for RecoveringPd {
             fn get_store_async(&self, id: u64) -> pd_client::PdFuture<kvproto::metapb::Store> {
+                if id == 1 {
+                    self.old_store_lookups.fetch_add(1, Ordering::SeqCst);
+                }
                 let store = self.stores[(id - 1) as usize].clone();
                 Box::pin(async move { Ok(store) })
             }
@@ -1496,6 +1581,7 @@ mod tests {
             }),
             regions: (1..=last_id).map(|id| pending(id).region).collect(),
             scans: AtomicUsize::new(0),
+            old_store_lookups: AtomicUsize::new(0),
         });
         let security = pd.get_security_mgr();
         let client = security.http_client(hyper::Client::builder()).unwrap();
@@ -1541,6 +1627,9 @@ mod tests {
             last_id as usize
         );
         assert_eq!(pd.scans.load(Ordering::SeqCst), 4);
+        // Two initial capture batches, then one failed preparation for both retry
+        // batches.
+        assert_eq!(pd.old_store_lookups.load(Ordering::SeqCst), 3);
         let state = observed_state.lock().unwrap();
         assert!(state.prepares[0] > 0);
         assert_eq!(state.prepares[1], 3);

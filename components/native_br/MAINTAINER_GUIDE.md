@@ -496,9 +496,9 @@ these worklists before direct restore or unpack file copying. Named restores of
 already-unpacked manifests validate each shard and parent snapshot too, because
 older unpackers could preserve cross-shard IDs and clear file references.
 Worker routing moves a validated manifest bound to its physical cluster and DFS
-instance into `restore_keyspace` as `RestoreSource::DirectPacked`; named inputs
-use `RestoreSource::BackupName`. Both packed paths construct `RestorePackEnv`
-at this common entry point; raw-manifest entry points still validate their inputs.
+instance into `restore_keyspace` as `RestoreSource::DirectPacked`. Named packed
+manifests use `RestoreSource::PackedBackupName` and undergo validation when
+loaded. Both packed paths construct `RestorePackEnv` at this common entry point.
 This avoids repeating the full check or cloning the manifest. The shared packed
 restore pipeline performs timestamp truncation, cross-keyspace range rewriting,
 schema preparation, and encryption-config synchronization.

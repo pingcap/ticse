@@ -2359,13 +2359,12 @@ fn run_test_restore_packed_backup(
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         target_keyspace,
-        restore_keyspace::RestoreSource::BackupName(packed_path.to_owned()),
+        restore_keyspace::RestoreSource::PackedBackupName(packed_path),
         None,
         s3fs.clone(),
         RestoreConfig {
             tolerate_err: 0,
             timeout_restore_snapshot: ReadableDuration::secs(20),
-            restore_packed_backup: true,
             ..Default::default()
         },
         cluster.get_pd_client(),

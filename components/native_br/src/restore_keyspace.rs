@@ -351,6 +351,12 @@ impl RestoreScheduleGuardState {
             valid_until: Some(Arc::new(Mutex::new(valid_until))),
         }
     }
+
+    /// Expires this lease and all clones at a deterministic point in a test.
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&self) {
+        *self.valid_until.as_ref().unwrap().lock().unwrap() = StdInstant::now();
+    }
 }
 
 /// Owns a renewable `schedule=deny` rule. A renewal failure is tolerated only
@@ -549,11 +555,13 @@ fn check_restore_deadline(deadline: Option<RestoreDeadline>, phase: &str) -> Res
     Ok(())
 }
 
+/// Resolves the source and target keyspace names before restoring from
+/// `source`.
 pub fn restore_keyspace_with_cfg(
     config: RestoreConfig,
     keyspace_name: &str,
     target_keyspace_name: &str,
-    backup_name: &str,
+    source: RestoreSource,
     working_path: Option<PathBuf>,
     dfs: Arc<dyn Dfs>,
     pd_client: Arc<dyn PdClient>,
@@ -593,7 +601,7 @@ pub fn restore_keyspace_with_cfg(
     restore_keyspace(
         keyspace_id,
         target_keyspace_id,
-        RestoreSource::BackupName(backup_name.to_owned()),
+        source,
         working_path,
         dfs,
         config,
@@ -810,14 +818,16 @@ fn sync_target_keyspace_encryption_config(
 
 /// Input to the common restore entry point.
 pub enum RestoreSource {
-    /// A metadata key, interpreted according to `restore_packed_backup`.
+    /// A cluster backup metadata key, with archive fallback.
     BackupName(String),
+    /// A packed manifest key to load and validate before restoration.
+    PackedBackupName(String),
     /// A manifest already validated for reuse in its physical cluster and DFS.
     DirectPacked(Box<DirectRestoreBackup>),
 }
 
-/// Restores a named backup or a validated direct packed manifest through the
-/// common entry point. A direct input selects packed restoration explicitly.
+/// Restores a keyspace from a cluster backup, a named packed manifest, or a
+/// validated direct packed manifest.
 pub fn restore_keyspace(
     keyspace_id: u32,
     target_keyspace_id: u32,
@@ -862,28 +872,26 @@ pub fn restore_keyspace(
         ApiV2::get_keyspace_range_by_id(target_keyspace_id);
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
-    if config.restore_packed_backup || matches!(&source, RestoreSource::DirectPacked(_)) {
-        let mut env = RestorePackEnv {
-            dfs: dfs.clone(),
-            pd_client: pd_client.clone(),
-            pd_control,
-            target_keyspace: target_keyspace_id,
-            reporter: reporter.clone(),
-            restore_config: config.clone(),
-            data_dir: &working_path,
-            truncate_ts,
-            master_key,
-        };
-        return match source {
-            RestoreSource::BackupName(name) => {
-                let packed = get_packed_backup_meta(dfs.as_ref(), name)?;
-                env.execute(packed)
-            }
-            RestoreSource::DirectPacked(backup) => env.execute_direct(*backup),
-        };
-    }
-    let RestoreSource::BackupName(backup_name) = source else {
-        unreachable!("direct packed sources are handled by the packed restore branch");
+    let packed_env = |pd_control, master_key, restore_config| RestorePackEnv {
+        dfs: dfs.clone(),
+        pd_client: pd_client.clone(),
+        pd_control,
+        target_keyspace: target_keyspace_id,
+        reporter: reporter.clone(),
+        restore_config,
+        data_dir: &working_path,
+        truncate_ts,
+        master_key,
+    };
+    let backup_name = match source {
+        RestoreSource::BackupName(name) => name,
+        RestoreSource::PackedBackupName(name) => {
+            let packed = get_packed_backup_meta(dfs.as_ref(), name)?;
+            return packed_env(pd_control, master_key, config).execute(packed);
+        }
+        RestoreSource::DirectPacked(backup) => {
+            return packed_env(pd_control, master_key, config).execute_direct(*backup);
+        }
     };
     let (cluster_backup, archive_reader) = load_norm_backup_meta(dfs.clone(), &backup_name)?;
     let truncate_ts = if archive_reader.is_none() {

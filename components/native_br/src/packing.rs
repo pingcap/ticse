@@ -2221,15 +2221,13 @@ mod tests {
                             path,
                         ))
                         .unwrap();
-                    let mut config = RestoreConfig::default();
-                    config.restore_packed_backup = true;
                     let err = restore_keyspace::restore_keyspace(
                         1,
                         1,
-                        restore_keyspace::RestoreSource::BackupName(name.to_owned()),
+                        restore_keyspace::RestoreSource::PackedBackupName(name.to_owned()),
                         Some(work.path().to_owned()),
                         dfs.clone(),
-                        config,
+                        RestoreConfig::default(),
                         pd.clone(),
                         None,
                         &runtime,

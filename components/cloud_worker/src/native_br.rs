@@ -1087,7 +1087,7 @@ impl BrContext {
             restore_config,
             keyspace_name,
             target_keyspace_name,
-            backup_file.name(),
+            restore_keyspace::RestoreSource::BackupName(backup_file.name().to_owned()),
             Some(working_path),
             self.dfs.clone(),
             self.pd_client.clone(),
@@ -2256,11 +2256,10 @@ pub mod v1x {
                     }
                     PackedRestoreSource::Unpack(env) => {
                         let mut run = UnpackRun::new(env, pd_cli.clone(), reporter.clone());
-                        RestoreSource::BackupName(run.execute().await?)
+                        RestoreSource::PackedBackupName(run.execute().await?)
                     }
                 };
-                let mut restore_cfg = cfg.to_restore_config();
-                restore_cfg.restore_packed_backup = true;
+                let restore_cfg = cfg.to_restore_config();
                 let pd_control = PdControl::new(restore_cfg.pd.clone(), pd_cli.get_security_mgr())?;
                 let target_keyspace = pd_control.get_keyspace_by_name(&req.keyspace).await?;
                 let working_path = br_cx.working_path(req.id);

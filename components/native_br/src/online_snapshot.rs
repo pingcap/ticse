@@ -79,20 +79,25 @@ const SOURCE_FILE_REFS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SOURCE_FILE_REFS_PHASE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SCHEDULE_GUARD_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-async fn wait_while_schedule_guards_healthy<F, T>(
+async fn wait_while_schedule_guards_healthy<F, T, E>(
     scheduling_guards: &[RestoreScheduleGuardState],
     future: F,
-) -> Result<T>
+) -> std::result::Result<T, E>
 where
-    F: Future<Output = Result<T>>,
+    F: Future<Output = std::result::Result<T, E>>,
+    E: From<Error>,
 {
     tokio::pin!(future);
     loop {
         check_schedule_guards(scheduling_guards)?;
         tokio::select! {
             result = &mut future => {
-                check_schedule_guards(scheduling_guards)?;
-                return result;
+                // Record an expired lease even on failure. Preserve the operation's
+                // error scope and require healthy guards for success.
+                let guard_status = check_schedule_guards(scheduling_guards);
+                let value = result?;
+                guard_status?;
+                return Ok(value);
             }
             _ = tokio::time::sleep(SCHEDULE_GUARD_CHECK_INTERVAL) => {}
         }
@@ -2791,6 +2796,20 @@ mod tests {
 
         assert!(err.to_string().contains("lease expired"), "{err:?}");
         assert!(started_at.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn test_guarded_wait_rejects_success_when_guard_expires_at_completion() {
+        let guard = RestoreScheduleGuardState::with_valid_until_for_test(
+            std::time::Instant::now() + Duration::from_secs(60),
+        );
+        let err = wait_while_schedule_guards_healthy(std::slice::from_ref(&guard), async {
+            guard.expire_for_test();
+            Ok::<_, Error>(())
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("lease expired"), "{err:?}");
     }
 
     fn source_region(id: u64, start: &[u8], end: &[u8]) -> (Region, Peer) {
