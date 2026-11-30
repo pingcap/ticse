@@ -507,17 +507,26 @@ impl kvengine::IdAllocator for PdIdAllocator {
     }
 }
 
-// Region(dependent_id) depends on Region(parent_id).
+/// Removes a dependency and wakes a parent whose remaining dependencies permit
+/// destruction. A self-dependency does not block destroying that same peer.
+/// Returns whether the dependency was present and removed.
 pub fn remove_dependent(
     rfengine: &rfengine::RfEngine,
     router: &RaftRouter,
     parent_id: u64,
     dependent_id: u64,
-) {
-    let dependent_len = rfengine.remove_dependent(parent_id, dependent_id);
-    if dependent_len == 0 {
+) -> bool {
+    let (dependent_len, removed) = rfengine.remove_dependent_with_status(parent_id, dependent_id);
+    let mut empty_or_only_self = dependent_len == 0;
+    if dependent_len == 1 {
+        rfengine.with_dependents(parent_id, |dependents| {
+            empty_or_only_self = dependents.len() == 1 && dependents.contains(&parent_id);
+        });
+    }
+    if empty_or_only_self {
         router.send_store(StoreMsg::DependentsEmpty(parent_id));
     }
+    removed
 }
 
 pub struct CpuUtilCollector {

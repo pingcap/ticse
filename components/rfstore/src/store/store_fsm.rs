@@ -48,7 +48,7 @@ use raftstore::{
     },
     store::{
         LocksStatus, RegionReadProgressRegistry,
-        local_metrics::{RaftMetrics, TimeTracker},
+        local_metrics::RaftMetrics,
         util::{self, is_initial_msg, is_region_initialized},
     },
 };
@@ -70,7 +70,11 @@ use tikv_util::{
 };
 use time::Timespec;
 
-use super::{Config, *};
+use super::{
+    Config,
+    recovery_dependency::{DependencyRelease, RecoveryDependency, RegionTrace},
+    *,
+};
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
     store::{
@@ -400,6 +404,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().io_worker_min_write_duration.0,
             ctx.cfg.value().store_io_notify_capacity,
             ctx.cfg.value().waterfall_metrics,
+            ctx.cfg.value().io_worker_keyspace_fairness,
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
@@ -1479,10 +1484,7 @@ impl StartupBatchAdvanceReason {
 pub(crate) struct RaftContext {
     pub(crate) global: GlobalContext,
     pub(crate) apply_msgs: ApplyMsgs,
-    pub(crate) persist_readies: Vec<PersistReady>,
-    pub(crate) raft_wb: rfengine::WriteBatch,
-    pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
-    pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+    pub(crate) persist: PersistBatch,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
@@ -1594,10 +1596,7 @@ impl RaftContext {
         Self {
             global,
             apply_msgs: ApplyMsgs { msgs: vec![] },
-            persist_readies: vec![],
-            raft_wb: rfengine::WriteBatch::new(),
-            raft_wb_entry_trackers: vec![],
-            remove_dependents: vec![],
+            persist: PersistBatch::new(),
             current_time: None,
             raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
             cfg,
@@ -1658,15 +1657,14 @@ impl RaftContext {
         self.global.store.get_id()
     }
 
-    // Region(dependent_id) depends on Region(parent_id).
-    #[inline]
-    pub fn remove_dependent(&self, parent_id: u64, dependent_id: u64) {
-        remove_dependent(
-            &self.global.engines.raft,
-            &self.global.router,
-            parent_id,
-            dependent_id,
-        );
+    /// Removes a dependency after preceding IO and the current batch persist.
+    ///
+    /// The snapshot or tombstone that releases the dependency must already be
+    /// prepared in this batch or submitted to IO. An empty batch is an ordering
+    /// fence for an already independent peer. A pending snapshot alone is not
+    /// enough to release the dependency.
+    pub(super) fn defer_remove_dependent(&mut self, release: DependencyRelease) {
+        self.persist.defer_remove_dependent(release);
     }
 }
 
@@ -1771,6 +1769,15 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::DependentsEmpty(region_id) => {
                 tikv_util::set_current_region_thread_local(region_id);
                 self.on_dependents_empty(region_id);
+            }
+            #[cfg(any(test, feature = "testexport"))]
+            StoreMsg::DestroyPeerForTest {
+                region_id,
+                callback,
+            } => {
+                tikv_util::set_current_region_thread_local(region_id);
+                self.on_destroy_peer(region_id, None);
+                callback();
             }
             StoreMsg::PrepareMerge {
                 region_id,
@@ -2853,6 +2860,7 @@ impl<'a> StoreMsgHandler<'a> {
         let derived_peer = self.get_peer(derived.get_id());
         let mut peer_fsm = derived_peer.peer_fsm.lock().unwrap();
         let region_id = derived.get_id();
+        let split_parent = RegionTrace::from_region(peer_fsm.peer.region());
 
         // Distribute in-memory pessimistic locks to new split regions.
         // This must happen before creating new peers so the locks are properly
@@ -2922,6 +2930,11 @@ impl<'a> StoreMsgHandler<'a> {
                 let initialized = peer_fsm.peer.is_initialized();
                 let pending_remove = peer_fsm.peer.pending_remove;
                 let existing_peer_id = peer_fsm.peer_id();
+                let needs_split_parent = peer_fsm
+                    .peer
+                    .get_store()
+                    .recovery_parent_id(&self.ctx.persist)
+                    == Some(region_id);
                 drop(peer_fsm);
                 let peer_id_changed = !region_has_peer(&new_region, existing_peer_id);
                 if pending_snap || initialized || pending_remove || peer_id_changed {
@@ -2931,7 +2944,6 @@ impl<'a> StoreMsgHandler<'a> {
                         "{} peer avoid replace by split, has pending snap {}, initialized {}, pending remove {}, peer_id changed {}",
                         tag, pending_snap, initialized, pending_remove, peer_id_changed,
                     );
-                    self.ctx.remove_dependent(region_id, new_region_id);
                     if peer_id_changed && new_peer_id < existing_peer_id {
                         // Clear the stale peer created by `preprocess_pending_splits`.
                         // The scene happens when the split admin request applied after the peer has
@@ -2940,6 +2952,19 @@ impl<'a> StoreMsgHandler<'a> {
                         info!("{} clear stale peer created by split", tag;
                             "stale_peer" => new_peer_id, "existing_peer" => existing_peer_id);
                         self.clear_stale_peer(new_peer_id, &new_region);
+                    }
+                    // Keep real recovery dependencies until the replacement
+                    // snapshot or tombstone is prepared. If the existing peer
+                    // is already independent, fence its earlier IO before
+                    // allowing parent cleanup.
+                    if !needs_split_parent {
+                        self.ctx.defer_remove_dependent(DependencyRelease::new(
+                            RecoveryDependency {
+                                parent: split_parent,
+                                dependent: RegionTrace::from_region(&new_region),
+                            },
+                            "split_child_superseded",
+                        ));
                     }
                     continue;
                 }
@@ -2950,7 +2975,13 @@ impl<'a> StoreMsgHandler<'a> {
             {
                 // The peer has been destroyed.
                 info!("{} region {} avoid created by split", tag, new_region_id);
-                self.ctx.remove_dependent(region_id, new_region_id);
+                self.ctx.defer_remove_dependent(DependencyRelease::new(
+                    RecoveryDependency {
+                        parent: split_parent,
+                        dependent: RegionTrace::from_region(&new_region),
+                    },
+                    "split_child_destroyed",
+                ));
                 self.ctx.global.engines.kv.remove_shard(new_region_id);
                 continue;
             }
@@ -3046,7 +3077,7 @@ impl<'a> StoreMsgHandler<'a> {
     fn clear_stale_peer(&mut self, peer_id: u64, region: &metapb::Region) {
         // Clone to pass borrow check.
         let raft = self.ctx.global.engines.raft.clone();
-        let raft_wb = &mut self.ctx.raft_wb;
+        let raft_wb = self.ctx.persist.unclassified_writes();
 
         raft_wb.clear_peer(peer_id);
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&region.start_key).unwrap_or_default();
@@ -3229,13 +3260,12 @@ impl<'a> StoreMsgHandler<'a> {
         // try to decrease the RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE count.
         peer_fsm.peer.disable_apply_unpersisted_log(0);
 
-        let peer_store = peer_fsm.peer.get_store();
-        if let Some(parent_id) = peer_store.parent_id() {
-            self.ctx.remove_dependent(parent_id, region_id);
-        }
-
-        if peer_store.engines.raft.has_dependents(region_id) {
-            // A region can't be destroyed until all dependents gone.
+        let recovery_dependency = peer_fsm
+            .peer
+            .get_store()
+            .recovery_dependency(&self.ctx.persist);
+        if !peer_fsm.peer.dependents_is_empty_or_only_self(self.ctx) {
+            // A region can't be destroyed while other regions depend on it.
             // The peer still exists to prevent the region from moving back.
             info!(
                 "delays destroy";
@@ -3279,12 +3309,32 @@ impl<'a> StoreMsgHandler<'a> {
                 e
             );
         }
-        if let Err(e) = peer_fsm.peer.destroy(&mut self.ctx.raft_wb, merged_target) {
+        if let Err(e) = peer_fsm
+            .peer
+            .destroy(self.ctx.persist.unclassified_writes(), merged_target)
+        {
             // If not panic here, the peer will be recreated in the next restart,
             // then it will be gc again. But if some overlap region is created
             // before restarting, the gc action will delete the overlap region's
             // data too.
             panic!("{} destroy err {:?}", peer_fsm.peer.tag(), e);
+        }
+        if let Some(edge) = recovery_dependency {
+            self.ctx
+                .defer_remove_dependent(DependencyRelease::new(edge, "peer_destroy"));
+        }
+        // The destroy gate permits only a self-dependency to remain. Clear it
+        // after the tombstone persists even if current metadata has no parent.
+        if recovery_dependency.map(|edge| edge.parent.id) != Some(region_id)
+            && self.ctx.global.engines.raft.has_dependents(region_id)
+        {
+            self.ctx.defer_remove_dependent(DependencyRelease::new(
+                RecoveryDependency {
+                    parent: RegionTrace::unknown(region_id),
+                    dependent: RegionTrace::from_region(peer_fsm.peer.region()),
+                },
+                "peer_destroy_self_dependency",
+            ));
         }
         // Some places use `force_send().unwrap()` if the StoreMeta lock is held.
         // So in here, it's necessary to held the StoreMeta lock when closing the
