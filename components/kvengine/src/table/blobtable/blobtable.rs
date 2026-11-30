@@ -133,6 +133,9 @@ impl BlobTable {
         }
         verify_blob_checksum(footer.checksum_type, &index_data[..4], &index_data[4..])?;
         let index = Index::new_for_blob(index_data)?;
+        if index.num_blocks() == 0 && footer.index_offset != 0 {
+            return Err(Error::InvalidFileSize);
+        }
         let mut prev_block_offset = None;
         for pos in 0..index.num_blocks() {
             let block_offset = index.get_block_addr_for_blob(pos);
@@ -492,7 +495,10 @@ impl BlobTable {
         &self,
         data_bound: DataBound<'_>,
     ) -> Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
-        if self.is_sync() || !self.data_bound().overlap_bound(data_bound) {
+        if self.is_sync()
+            || self.index.num_blocks() == 0
+            || !self.data_bound().overlap_bound(data_bound)
+        {
             return Ok((vec![], 0));
         }
 
@@ -599,7 +605,7 @@ mod tests {
         collections::HashMap,
         sync::{
             Arc,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
     };
 
@@ -880,6 +886,7 @@ mod tests {
     struct ReadCountingFile {
         inner: InMemFile,
         read_bytes: AtomicU64,
+        fail_next_read_at: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -900,6 +907,10 @@ mod tests {
         fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
             self.read_bytes
                 .fetch_add(buf.len() as u64, Ordering::Relaxed);
+            if self.fail_next_read_at.swap(false, Ordering::Relaxed) {
+                buf.fill(0xff);
+                return Err(Error::Io("interrupted prefetch".into()));
+            }
             self.inner.read_at(buf, offset)
         }
 
@@ -929,6 +940,30 @@ mod tests {
     }
 
     #[test]
+    fn test_prefetcher_reloads_after_a_failed_refill() {
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        let first = builder
+            .add_blob(InnerKey::from_inner_buf(b"a"), 1, b"first", None)
+            .unwrap();
+        let second = builder
+            .add_blob(InnerKey::from_inner_buf(b"b"), 1, b"other", None)
+            .unwrap();
+        let file = Arc::new(ReadCountingFile {
+            inner: InMemFile::new(1, builder.finish()),
+            read_bytes: AtomicU64::new(0),
+            fail_next_read_at: AtomicBool::new(false),
+        });
+        let table = BlobTable::new(file.clone()).unwrap();
+        let tables = Arc::new(BlobTables::from(HashMap::from([(1, table)])));
+        let mut reader = BlobPrefetcher::new(tables, 0, None, false);
+        assert_eq!(reader.get(&first).unwrap(), b"first");
+        file.fail_next_read_at.store(true, Ordering::Relaxed);
+        assert!(matches!(reader.get(&second), Err(Error::Io(_))));
+        assert_eq!(reader.get(&first).unwrap(), b"first");
+        assert_eq!(reader.get(&second).unwrap(), b"other");
+    }
+
+    #[test]
     fn test_prefetcher_bounds_read_bytes_in_both_directions() {
         const NUM_BLOBS: usize = 200;
         const PREFETCH_SIZE: usize = 4096;
@@ -945,6 +980,7 @@ mod tests {
         let file = Arc::new(ReadCountingFile {
             inner: InMemFile::new(1, builder.finish()),
             read_bytes: AtomicU64::new(0),
+            fail_next_read_at: AtomicBool::new(false),
         });
         let table = BlobTable::new(file.clone()).unwrap();
         let blob_tables: Arc<BlobTables> = Arc::new(HashMap::from([(1, table)]).into());

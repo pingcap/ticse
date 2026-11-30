@@ -573,16 +573,16 @@ impl IaFile {
         Ok(f)
     }
 
-    async fn read_range(&self, mut read_at: ReadAt<'_>) -> Result<()> {
-        let (start_off, end_off) = (read_at.start_off(), read_at.end_off()?);
+    fn data_segment(&self, start_off: u64, length: usize) -> Result<FileSegmentIdent> {
+        let end_off = start_off
+            .checked_add(length as u64)
+            .ok_or(Error::InvalidFileSize)?;
 
         if end_off > self.table_meta_off {
             return Err(Error::InvalidFileSize);
         }
 
-        let ident = self.align_to_segment(start_off, end_off)?;
-        debug!("{} read range", self.id; "start" => start_off, "end" => end_off, "ident" => %ident);
-        self.read_segment(ident, &mut read_at).await
+        self.align_to_segment(start_off, end_off)
     }
 
     async fn read_segment(&self, ident: FileSegmentIdent, read_at: &mut ReadAt<'_>) -> Result<()> {
@@ -819,10 +819,10 @@ impl File for IaFile {
             return self.read_table_meta(off, length);
         }
 
-        let mut buf = BytesMut::new();
-        buf.resize(length, 0);
-        let read_at = ReadAt::new(buf.as_mut(), off, false);
-        self.read_range(read_at).await?;
+        let segment = self.data_segment(off, length)?;
+        let mut buf = BytesMut::zeroed(length);
+        self.read_segment(segment, &mut ReadAt::new(&mut buf, off, false))
+            .await?;
         Ok(buf.freeze())
     }
 
@@ -833,8 +833,9 @@ impl File for IaFile {
             return Ok(());
         }
 
-        let read_at = ReadAt::new(buf, offset, false);
-        self.read_range(read_at).await
+        let segment = self.data_segment(offset, buf_len)?;
+        self.read_segment(segment, &mut ReadAt::new(buf, offset, false))
+            .await
     }
 
     fn mmap(&self) -> Result<MmapData> {
@@ -1252,7 +1253,9 @@ impl IaFile {
         use bytes::BufMut as _;
 
         let mut segments = vec![];
-        let end_off = off + buf.len() as u64;
+        let end_off = off
+            .checked_add(buf.len() as u64)
+            .ok_or(Error::InvalidFileSize)?;
         let mut seg_off = off;
         while seg_off < end_off {
             let ident = self.align_to_segment(seg_off, seg_off + 1)?;
@@ -1485,8 +1488,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_sync_read_counter_only_counts_cop_worker_context() {
+    fn metadata_test_file() -> (tokio::runtime::Runtime, IaFile) {
         use crate::{
             dfs::InMemFs,
             ia::util::{IaCapacity, IaManagerOptionsBuilder},
@@ -1521,6 +1523,30 @@ mod tests {
             }),
             from_ia_region: true,
         };
+        (runtime, file)
+    }
+
+    #[test]
+    fn test_ia_reads_reject_overflow_before_allocation_or_io() {
+        let (rt, mut file) = metadata_test_file();
+        Arc::get_mut(&mut file.inner).unwrap().table_meta_off = 4;
+        rt.block_on(async {
+            let mut byte = [7];
+            assert!(matches!(
+                file.multi_read_at_async(&mut byte, u64::MAX).await,
+                Err(Error::InvalidFileSize)
+            ));
+            assert_eq!(byte, [7]);
+            assert!(matches!(
+                file.read_async(1, usize::MAX).await,
+                Err(Error::InvalidFileSize)
+            ));
+        });
+    }
+
+    #[test]
+    fn test_sync_read_counter_only_counts_cop_worker_context() {
+        let (_rt, file) = metadata_test_file();
         let before = ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get();
         with_cop_worker_read_context(42, || {
             assert_eq!(file.read(0, 4).unwrap().as_ref(), b"meta");

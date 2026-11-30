@@ -326,6 +326,12 @@ impl File for LocalFile {
         fail_point!("local_file_read_io_error", |_| {
             Err(table::Error::Io("injected EIO".to_string()))
         });
+        if off
+            .checked_add(length as u64)
+            .is_none_or(|end| end > self.size)
+        {
+            return Err(table::Error::InvalidFileSize);
+        }
         let mut buf = vec![0; length];
         let fd = self.get_file()?;
         fd.read_exact_at(&mut buf, off)
@@ -673,7 +679,19 @@ mod tests {
     use bytes::Bytes;
     use rand::Rng;
 
-    use crate::table::file::{File, InMemFile, MmapData, TtlCache};
+    use crate::table::file::{File, InMemFile, LocalFile, MmapData, TtlCache};
+
+    #[test]
+    fn test_local_file_rejects_out_of_bounds_before_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"x").unwrap();
+        let file = LocalFile::open(1, path).unwrap();
+        assert!(matches!(
+            file.read(1, usize::MAX),
+            Err(crate::table::Error::InvalidFileSize)
+        ));
+    }
 
     #[test]
     fn test_in_mem_file_rejects_out_of_bounds_reads() {

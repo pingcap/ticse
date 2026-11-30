@@ -285,7 +285,10 @@ impl SsTable {
             return Ok((vec![], 0));
         }
 
-        let idx = self.load_index(true);
+        let idx = self.try_load_index(true)?;
+        if idx.num_blocks() == 0 {
+            return Ok((vec![], 0));
+        }
         let (first_block, exclusive_last_block) = idx.seek_overlap_blocks(data_bound);
         let start_off = idx.get_block_addr(first_block).curr_off as u64;
         let end_off = if exclusive_last_block < idx.num_blocks() {
@@ -596,7 +599,16 @@ impl SsTableCore {
         } else {
             Bytes::copy_from_slice(idx_data.chunk())
         };
-        Index::new(idx_data)
+        let index = Index::new(idx_data)?;
+        let data_len = if offset == self.footer.index_offset {
+            self.footer.data_len()
+        } else {
+            self.footer.old_data_len()
+        };
+        if index.num_blocks() == 0 && data_len != 0 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        Ok(index)
     }
 
     /// Loads the current-version block index.
@@ -841,8 +853,20 @@ impl SsTableCore {
         let content = &buf[4..];
         let body = match compression_type {
             LZ4_COMPRESSION => {
-                let block = lz4::block::decompress(content, None)
+                let mut compressed = content;
+                let len = compressed
+                    .try_get_i32_le()
+                    .map_err(|_| table::Error::InvalidFileSize)?;
+                // A match-length extension encodes at most 255 output bytes per byte.
+                if len < 0 || len as usize > compressed.len().saturating_mul(255) {
+                    return Err(table::Error::InvalidFileSize);
+                }
+                let mut block = vec![0; len as usize];
+                let written = lz4::block::decompress_to_buffer(compressed, Some(len), &mut block)
                     .table_ctx(self.file.id(), "sst.read_block.lz4_decompress")?;
+                if written != block.len() {
+                    return Err(table::Error::InvalidFileSize);
+                }
                 Ok(Bytes::from(block))
             }
             ZSTD_COMPRESSION => {
@@ -945,10 +969,21 @@ impl SsTableCore {
             .file
             .read_table_meta(self.filter_offset() as u64, self.filter_size() as usize)?;
         self.validate_checksum_with_fix(data.chunk())?;
-        data.get_u32_le();
-        assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
-        let len = data.get_u32_le();
-        assert_eq!(len as usize, data.len());
+        data.advance(4); // checksum verified above
+        Self::parse_filter_payload(data)
+    }
+
+    fn parse_filter_payload(mut data: Bytes) -> Result<Bytes> {
+        let format = data.try_get_u32_le().map_err(|_| Error::InvalidFileSize)?;
+        if format != AUX_INDEX_BINARY_FUSE8 {
+            return Err(Error::Other(format!(
+                "unsupported SST filter format {format}"
+            )));
+        }
+        let len = data.try_get_u32_le().map_err(|_| Error::InvalidFileSize)? as usize;
+        if len != data.len() {
+            return Err(Error::InvalidFileSize);
+        }
         Ok(data)
     }
 
@@ -2136,6 +2171,24 @@ mod tests {
         assert_eq!(build(Some(100)).blob_eligible_inline_size, Some(270));
         // Without the threshold the size is unknown rather than zero.
         assert_eq!(build(None).blob_eligible_inline_size, None);
+    }
+
+    #[test]
+    fn test_filter_rejects_invalid_framing() {
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(Bytes::new()),
+            Err(Error::InvalidFileSize)
+        ));
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(Bytes::from_static(&[255; 8])),
+            Err(Error::Other(_))
+        ));
+        let mut data = AUX_INDEX_BINARY_FUSE8.to_le_bytes().to_vec();
+        data.extend_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(data.into()),
+            Err(Error::InvalidFileSize)
+        ));
     }
 
     #[test]

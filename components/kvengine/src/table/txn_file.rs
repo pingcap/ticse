@@ -975,7 +975,7 @@ impl TxnChunkInner {
             raw_hash_idx_data,
             self.footer.checksum_type,
         )?;
-        TxnChunkHashIndex::new(hash_idx_data)
+        TxnChunkHashIndex::new(hash_idx_data, self.index.num_blocks())
     }
 }
 
@@ -1493,6 +1493,16 @@ impl TxnChunkBlockIterator {
                 .map_err(|_| Error::InvalidFileSize)? as usize;
             if suffix + flags_len > record.len() {
                 return Err(Error::InvalidFileSize);
+            }
+            let op = record[suffix];
+            if !matches!(
+                op,
+                OP_PUT | OP_DELETE | OP_LOCK | OP_INSERT | OP_CHECK_NOT_EXIST
+            ) {
+                return Err(Error::Other(format!("invalid txn chunk operation {op}")));
+            }
+            if format_version >= TXN_FILE_FORMAT_V2 {
+                PessimisticAction::try_from(record[suffix + 1]).map_err(Error::Other)?;
             }
             start = end;
         }
@@ -2017,7 +2027,7 @@ pub(crate) struct TxnChunkHashIndex {
 }
 
 impl TxnChunkHashIndex {
-    fn new(data: Bytes) -> Result<Self> {
+    fn new(data: Bytes, num_blocks: usize) -> Result<Self> {
         let mut input = data.chunk();
         let num_buckets = input.try_get_u32_le().map_err(|_| Error::InvalidFileSize)? as usize;
         if !num_buckets.is_power_of_two() || num_buckets >= input.len() / U32_SIZE {
@@ -2038,6 +2048,11 @@ impl TxnChunkHashIndex {
         }
         if previous != entries_len {
             return Err(Error::InvalidFileSize);
+        }
+        for entry in input.chunks_exact(12) {
+            if (&entry[8..]).get_u16_le() as usize >= num_blocks {
+                return Err(Error::InvalidFileSize);
+            }
         }
         Ok(Self {
             data,
@@ -2219,7 +2234,19 @@ mod tests {
             Err(Error::InvalidFileSize)
         ));
         assert!(matches!(
-            TxnChunkHashIndex::new(short_index),
+            TxnChunkHashIndex::new(short_index, 1),
+            Err(Error::InvalidFileSize)
+        ));
+
+        let mut hash_index = Vec::new();
+        for field in [1_u32, 0, 12] {
+            hash_index.put_u32_le(field);
+        }
+        hash_index.put_u64_le(0);
+        hash_index.put_u16_le(1); // Only block zero exists.
+        hash_index.put_u16_le(0);
+        assert!(matches!(
+            TxnChunkHashIndex::new(hash_index.into(), 1),
             Err(Error::InvalidFileSize)
         ));
 
@@ -2231,6 +2258,19 @@ mod tests {
         block.put_u32_le(4);
         block.extend_from_slice(&[0, 0, OP_PUT, 0]);
         TxnChunkBlockIterator::validate_block(TXN_FILE_FORMAT_V2, b"k", &block).unwrap();
+        for version in [TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2] {
+            block[16] = u8::MAX;
+            assert!(matches!(
+                TxnChunkBlockIterator::validate_block(version, b"k", &block),
+                Err(Error::Other(_))
+            ));
+        }
+        block[16] = OP_PUT;
+        block[17] = u8::MAX;
+        assert!(matches!(
+            TxnChunkBlockIterator::validate_block(TXN_FILE_FORMAT_V2, b"k", &block),
+            Err(Error::Other(_))
+        ));
         block.pop();
         assert!(matches!(
             TxnChunkBlockIterator::validate_block(TXN_FILE_FORMAT_V2, b"k", &block),
