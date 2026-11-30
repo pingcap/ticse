@@ -485,9 +485,9 @@ impl RaftWorker {
     }
 
     fn try_send_aux_task(&mut self, inboxes: &mut Vec<PeerInbox>) {
-        if !self.ctx.raft_ctx.persist.is_empty() {
-            // The raft_wb is written by handling store messages, do not use aux worker to
-            // avoid race.
+        if self.ctx.raft_ctx.persist.has_work() {
+            // An auxiliary producer could submit a later Ready for the same peer
+            // before the main worker submits its pending persistence work.
             return;
         }
         if self.active_aux_count == 0 {
@@ -1894,12 +1894,7 @@ impl IoWorker {
 
             for release in task.remove_dependents {
                 let edge = release.edge;
-                if remove_dependent(
-                    &self.engine,
-                    &self.router,
-                    edge.parent.id,
-                    edge.dependent.id,
-                ) {
+                if remove_dependent(&self.engine, &self.router, edge.split_dependency()) {
                     edge.log(
                         self.engine.get_engine_id(),
                         "released_after_persist",
@@ -2100,6 +2095,50 @@ mod tests {
             apply_pool,
         );
         (worker, peer, tmp_dir)
+    }
+
+    #[test]
+    fn test_aux_handoff_waits_for_ready_only_work() {
+        let (mut worker, peer, _dir) = new_test_worker();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        worker.active_aux_count = 1;
+        worker.batch_msg_count = 2;
+        worker.aux_task_senders.push(tx);
+        worker.sent_aux_task.push(false);
+        let (_other_worker, other_peer, _other_dir) =
+            new_test_worker_with_region(&initial_region(1, 2, 2));
+        let mut inboxes: Vec<_> = vec![other_peer, peer]
+            .into_iter()
+            .map(|peer| PeerInbox {
+                peer,
+                msgs: vec![Box::new(PeerMsg::Tick)],
+            })
+            .collect();
+        worker.ctx.raft_ctx.persist.record_ready(
+            PersistReady {
+                peer_id: 1,
+                region_id: 1,
+                keyspace_id: 0,
+                ready_number: 1,
+                _commit_idx: 1,
+                check_merge_after_persist: false,
+                raft_messages: vec![],
+            },
+            vec![],
+        );
+        assert!(worker.ctx.raft_ctx.persist.is_empty());
+        worker.try_send_aux_task(&mut inboxes);
+        assert_eq!(inboxes.len(), 2);
+        assert!(rx.try_recv().is_err());
+
+        let (io_tx, io_rx) = tikv_util::mpsc::unbounded();
+        persist_states(&mut worker.ctx.raft_ctx, &io_tx);
+        let Some(IoWorkerTask::PersistUnits(units)) = io_rx.try_recv().unwrap() else {
+            panic!("missing Ready-only persist")
+        };
+        assert_eq!(units.0[0].readies[0].ready_number, 1);
+        worker.try_send_aux_task(&mut inboxes);
+        assert_eq!(rx.try_recv().unwrap().len(), 1);
     }
 
     #[test]

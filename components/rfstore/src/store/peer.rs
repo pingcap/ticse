@@ -1392,7 +1392,7 @@ impl Peer {
             .raft
             .with_dependents(self.region_id, |dependents| {
                 empty_or_only_self = dependents.is_empty()
-                    || (dependents.len() == 1 && dependents.contains(&self.region_id))
+                    || (dependents.len() == 1 && dependents.contains_key(&self.region_id))
             });
         empty_or_only_self
     }
@@ -3422,13 +3422,10 @@ impl PreprocessRef<'_> {
                     keyspace_id,
                 );
             }
-            if ctx
-                .raft
-                .add_dependent(self.region_id(), new_region.get_id())
-            {
-                if let Some(edge) = RecoveryDependency::from_meta(new_meta, new_region.get_id()) {
-                    edge.log(ctx.store_id, "established", "split");
-                }
+            let edge = RecoveryDependency::from_meta(new_meta, new_region.id)
+                .expect("split metadata carries its parent");
+            if ctx.raft.add_dependent(edge.split_dependency()) {
+                edge.log(ctx.store_id, "established", "split");
             }
         }
         ctx.apply_msgs
@@ -6067,7 +6064,7 @@ enum PreprocessWriteTarget<'a> {
     Online(&'a mut PersistBatch),
     Offline {
         batch: &'a mut rfengine::WriteBatch,
-        remove_dependents: &'a mut Vec<(u64, u64)>,
+        remove_dependents: &'a mut Vec<rfengine::SplitDependency>,
     },
 }
 
@@ -6081,7 +6078,7 @@ impl<'a> PreprocessWrites<'a> {
     /// Borrows an offline replay batch; it cannot authorize live reordering.
     pub fn offline(
         batch: &'a mut rfengine::WriteBatch,
-        remove_dependents: &'a mut Vec<(u64, u64)>,
+        remove_dependents: &'a mut Vec<rfengine::SplitDependency>,
     ) -> Self {
         Self {
             target: PreprocessWriteTarget::Offline {
@@ -6102,7 +6099,7 @@ impl<'a> PreprocessWrites<'a> {
             PreprocessWriteTarget::Online(batch) => batch.defer_remove_dependent(release),
             PreprocessWriteTarget::Offline {
                 remove_dependents, ..
-            } => remove_dependents.push((release.edge.parent.id, release.edge.dependent.id)),
+            } => remove_dependents.push(release.edge.split_dependency()),
         }
     }
 
@@ -6118,7 +6115,7 @@ impl<'a> PreprocessWrites<'a> {
     /// Takes dependency cleanup produced by offline replay.
     ///
     /// Live cleanup is owned by the IO worker and cannot be removed here.
-    pub fn take_offline_remove_dependents(&mut self) -> Vec<(u64, u64)> {
+    pub fn take_offline_remove_dependents(&mut self) -> Vec<rfengine::SplitDependency> {
         match &mut self.target {
             PreprocessWriteTarget::Offline {
                 remove_dependents, ..
@@ -6503,9 +6500,11 @@ mod tests {
             meta.parent = Some(Box::default());
             assert!(!check(cs, &meta));
             meta.parent = None;
-            engines.raft.add_dependent(meta.id, 21);
+            engines
+                .raft
+                .add_dependent(rfengine::SplitDependency::new(meta.id, 21, meta.ver));
             assert!(!check(cs, &meta));
-            engines.raft.remove_dependent(meta.id, 21);
+            engines.raft.force_remove_dependent(meta.id, 21);
             let mut mixed = cs.clone();
             mixed.mut_initial_flush();
             assert!(!check(&mixed, &meta));
