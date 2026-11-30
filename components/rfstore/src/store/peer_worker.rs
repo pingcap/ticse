@@ -3822,6 +3822,62 @@ mod tests {
     }
 
     #[test]
+    fn test_io_worker_stale_flush_release_preserves_resplit_self_dependency() {
+        use crate::store::recovery_dependency::RecoveryDependency;
+
+        const REGION: u64 = 100;
+        let flush_release = |parent_version| {
+            let mut meta = kvenginepb::ChangeSet::default();
+            meta.set_shard_id(REGION);
+            meta.set_shard_ver(parent_version + 1);
+            meta.mut_parent().set_shard_id(REGION);
+            meta.mut_parent().set_shard_ver(parent_version);
+            DependencyRelease::new(
+                RecoveryDependency::from_change_set(&meta).unwrap(),
+                "initial_flush",
+            )
+        };
+        let first = flush_release(7);
+        let second = flush_release(8);
+        for fairness in [false, true] {
+            let (mut worker, _peer, _dir) = new_test_worker();
+            let ctx = &mut worker.ctx.raft_ctx;
+            ctx.cfg.io_worker_keyspace_fairness = fairness;
+            let raft = ctx.global.engines.raft.clone();
+            let (mut io, sender) = IoWorker::new(
+                raft.clone(),
+                ctx.global.router.clone(),
+                ctx.global.trans.clone(),
+                usize::MAX,
+                Duration::ZERO,
+                0,
+                false,
+                ctx.global.last_raft_append_success_at_millis.clone(),
+                fairness,
+            );
+            // A stop marker lets the real worker finish exactly the submitted work.
+            let mut drain = || {
+                sender.send(None).unwrap();
+                io.run();
+            };
+
+            // Leave the first flush in the IO channel until the resplit replaces its edge.
+            assert!(raft.add_dependent(first.edge.split_dependency()));
+            ctx.defer_remove_dependent(first);
+            persist_states(ctx, &sender);
+            assert!(raft.add_dependent(second.edge.split_dependency()));
+            drain();
+            assert_eq!(raft.dependent_version(REGION, REGION), Some(8));
+
+            // The matching flush must release that same edge through the same IO path.
+            ctx.defer_remove_dependent(second);
+            persist_states(ctx, &sender);
+            drain();
+            assert_eq!(raft.dependent_version(REGION, REGION), None);
+        }
+    }
+
+    #[test]
     fn test_io_worker_refreshes_fair_metrics_once_per_drained_batch() {
         use crate::store::tests::{MockTransport, new_test_engines};
 
