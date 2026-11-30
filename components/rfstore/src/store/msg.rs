@@ -373,6 +373,9 @@ pub struct PersistReady {
     pub(crate) peer_id: u64,
     pub(crate) keyspace_id: u32,
     pub(crate) ready_number: u64,
+    /// Committed entries in this Ready made the local merge source ready to
+    /// check.
+    pub(crate) check_merge_after_persist: bool,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
 }
