@@ -26,8 +26,9 @@ use tikv_util::{
     task_reschedule::PollRescheduleContextGuard,
     yatp_pool::{
         self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceMetricsKeyResolver,
-        KeyspaceQueuePolicy, KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, TaskMetadata,
-        YatpKeyspaceFairQueue, YatpPoolBuilder, keyspace_metrics_key_resolver,
+        KeyspaceQueuePolicy, KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle,
+        ScalableTokioRuntime, TaskMetadata, YatpKeyspaceFairQueue, YatpPoolBuilder,
+        keyspace_metrics_key_resolver,
     },
 };
 use tracker::TrackedFuture;

@@ -342,8 +342,8 @@
 ## keep both directions on the gRPC executor.
 # tasks = ""
 
-## Minimum message size for "heavy-codec" offloading. Remote HTTP DAG and DB9
-## response decoding uses the received body length.
+## Minimum message size for "heavy-codec" offloading. Remote HTTP DAG response
+## decoding uses the received body length.
 ## The minimum allowed value is 1KiB.
 ## This option can be updated online and applies to existing streams.
 # heavy-codec-threshold = "8MiB"

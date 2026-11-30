@@ -24,6 +24,8 @@ use pin_project::pin_project;
 use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
 use thiserror::Error;
+#[cfg(test)]
+use tikv_util::yatp_pool::KeyspaceQueuePolicy;
 use tikv_util::{
     sys::{SysQuota, cpu_time::ProcessStat, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
@@ -32,9 +34,9 @@ use tikv_util::{
     yatp_pool::{
         self, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit, FairQueueAdmissionController,
         FairQueueAdmissionResult, FuturePool, KeyspaceFairnessLedger, KeyspaceFairnessRecorder,
-        KeyspaceMetrics, KeyspaceMetricsKey, KeyspaceMetricsKeyResolver, KeyspaceQueuePolicy,
-        KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime,
-        YatpDispatchContext, YatpKeyspaceFairQueue, YatpPoolBuilder, keyspace_metrics_key_resolver,
+        KeyspaceMetrics, KeyspaceMetricsKey, KeyspaceMetricsKeyResolver, KeyspaceTaskObserver,
+        PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, YatpDispatchContext,
+        YatpKeyspaceFairQueue, YatpPoolBuilder, keyspace_metrics_key_resolver,
     },
 };
 use tracker::{PoolTaskMetrics, TrackedFuture, with_tls_tracker};
@@ -1429,10 +1431,7 @@ impl ReadPoolHandle {
                     if priority != CommandPri::High
                         && running_tasks.get() as usize >= max_tasks.load(Ordering::Relaxed)
                     {
-                        record_unified_read_pool_reject(
-                            None,
-                            READ_POOL_REJECT_REASON_GLOBAL_FULL,
-                        );
+                        record_unified_read_pool_reject(None, READ_POOL_REJECT_REASON_GLOBAL_FULL);
                         return Err(ReadPoolError::UnifiedReadPoolFull);
                     }
                     running_tasks.inc();
@@ -1743,9 +1742,6 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     let unified_read_pool_name = get_unified_read_pool_name();
     let mut builder = YatpPoolBuilder::new(ReporterTicker { reporter });
     let raftkv = Arc::new(Mutex::new(engine));
-    let keyspace_metrics = config
-        .enable_yatp_keyspace_metrics
-        .then(|| tikv_util::yatp_pool::create_keyspace_metrics(&unified_read_pool_name));
     builder
         .name_prefix(&unified_read_pool_name)
         .stack_size(config.stack_size.0 as usize)
@@ -1757,8 +1753,6 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
                 SysQuota::cpu_cores_quota() as usize,
             ),
         )
-        .keyspace_metrics(keyspace_metrics.clone())
-        .max_active_keyspaces(config.keyspace_fairness.max_active_keyspaces)
         .after_start(move || {
             let engine = raftkv.lock().unwrap().clone();
             set_tls_engine(engine);
@@ -1781,6 +1775,46 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
     } else {
         None
     };
+    finish_yatp_read_pool(
+        builder,
+        &unified_read_pool_name,
+        config,
+        fair_global_cpu_admission_controller,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn build_keyspace_fair_read_pool(
+    pool_name: &str,
+    config: &UnifiedReadPoolConfig,
+    queue_policy: KeyspaceQueuePolicy,
+) -> ReadPool {
+    assert!(config.keyspace_fairness.enabled);
+    let mut builder = YatpPoolBuilder::new(yatp_pool::DefaultTicker);
+    builder
+        .name_prefix(pool_name)
+        .keyspace_queue_policy(queue_policy)
+        .stack_size(config.stack_size.0 as usize)
+        .thread_count(
+            config.min_thread_count,
+            config.max_thread_count,
+            config.max_thread_count,
+        );
+    finish_yatp_read_pool(builder, pool_name, config, None)
+}
+
+fn finish_yatp_read_pool<T: PoolTicker>(
+    mut builder: YatpPoolBuilder<T>,
+    pool_name: &str,
+    config: &UnifiedReadPoolConfig,
+    fair_global_cpu_admission_controller: Option<Arc<FairGlobalCpuAdmissionController>>,
+) -> ReadPool {
+    let keyspace_metrics = config
+        .enable_yatp_keyspace_metrics
+        .then(|| tikv_util::yatp_pool::create_keyspace_metrics(pool_name));
+    builder
+        .keyspace_metrics(keyspace_metrics.clone())
+        .max_active_keyspaces(config.keyspace_fairness.max_active_keyspaces);
     let (pool, keyspace_fair_queue) = if config.keyspace_fairness.enabled {
         let controller = fair_global_cpu_admission_controller
             .as_ref()
@@ -1805,10 +1839,8 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
             config.keyspace_fairness.max_time_slice_us,
         )),
         keyspace_metrics,
-        running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS
-            .with_label_values(&[&unified_read_pool_name]),
-        running_threads: UNIFIED_READ_POOL_RUNNING_THREADS
-            .with_label_values(&[&unified_read_pool_name]),
+        running_tasks: UNIFIED_READ_POOL_RUNNING_TASKS.with_label_values(&[pool_name]),
+        running_threads: UNIFIED_READ_POOL_RUNNING_THREADS.with_label_values(&[pool_name]),
         max_tasks: Arc::new(AtomicUsize::new(max_tasks)),
         keyspace_task_limiter: if config.keyspace_fairness.enabled {
             Some(KeyspaceTaskLimiter::new(

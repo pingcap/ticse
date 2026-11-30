@@ -1082,8 +1082,8 @@ Design rationale.
 Coprocessor requests are handled by the Endpoint.
 The endpoint can be configured for remote execution.
 
-With `server.rpc-worker.tasks` selecting `heavy-codec`, TiKV's HTTP DAG and
-DB9 dispatch decode large worker responses in the same keyspace-fair codec
+With `server.rpc-worker.tasks` selecting `heavy-codec`, TiKV's HTTP DAG
+requests decode large worker responses in the same keyspace-fair codec
 pool, with the same per-keyspace backlog and execution capacity, as
 BatchCommands. Eligibility uses the received body length, the wait shares the
 request deadline, and the codec metrics label it `client_decode`. An offloaded
