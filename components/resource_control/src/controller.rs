@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{sync::Arc, thread};
+use std::{sync::Arc, thread, time::Instant};
 
 use tikv_util::{info, mpsc};
 
@@ -111,11 +111,16 @@ impl ResourceController {
         self.total_cpu_monitor
             .set_pressure_interval(self.event_hub.get_stats_interval());
         std::thread::spawn(move || {
+            let mut last_started = Instant::now();
             loop {
-                thread::sleep(controller.event_hub.get_stats_interval());
+                let interval = controller.event_hub.get_stats_interval();
+                // Space collection starts by the interval, including the work
+                // done in the previous round.
+                thread::sleep(interval.saturating_sub(last_started.elapsed()));
                 if controller.event_hub.get_stopped() {
                     break;
                 }
+                last_started = Instant::now();
                 if let Some(cpu_events) = collector.collect_cpu_events() {
                     for cpu_event in cpu_events {
                         controller.publisher.publish(cpu_event);

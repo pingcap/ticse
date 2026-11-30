@@ -26,8 +26,8 @@ use tikv_util::sys::SysQuota;
 use crate::{AtomicDuration, AtomicTime, SeverityThreshold, TimeUnit};
 
 const SECOND: Duration = Duration::from_secs(1);
-const SAMPLE_JITTER: Duration = Duration::from_millis(250);
-const MAX_SAMPLE_GAP: Duration = SECOND.saturating_add(SAMPLE_JITTER);
+const MAX_SAMPLE_AGE_INTERVALS: u32 = 2;
+const MAX_HISTORY_GAP_INTERVALS: u32 = 5;
 const SHORT_WINDOW: Duration = Duration::from_secs(5);
 const LONG_WINDOW: Duration = Duration::from_secs(60);
 // One anchor per second, plus room for the sample before the long window.
@@ -79,6 +79,15 @@ impl PressureHistory {
         self.critical_since = None;
     }
 
+    fn max_sample_age(&self) -> Duration {
+        self.stats_interval.saturating_mul(MAX_SAMPLE_AGE_INTERVALS)
+    }
+
+    fn max_history_gap(&self) -> Duration {
+        self.stats_interval
+            .saturating_mul(MAX_HISTORY_GAP_INTERVALS)
+    }
+
     fn record(&mut self, sample: ProcessCpuSample) {
         if !self.cpu_cores.is_finite() || self.cpu_cores <= 0.0 {
             return;
@@ -95,16 +104,16 @@ impl PressureHistory {
                 // refresh the age of the latest observation.
                 return;
             }
-            if sample.at.duration_since(previous.at) > MAX_SAMPLE_GAP
-                || sample.cpu_time <= previous.cpu_time
-            {
+            let gap = sample.at.duration_since(previous.at);
+            if gap > self.max_history_gap() || sample.cpu_time < previous.cpu_time {
                 self.reset();
+            } else if gap > self.max_sample_age() {
+                // The windows are still usable, but pressure was not
+                // continuously fresh between observations.
+                self.critical_since = None;
             }
         }
         self.latest = Some(sample);
-        if self.stats_interval > SECOND {
-            return;
-        }
         if self
             .anchors
             .back()
@@ -131,8 +140,13 @@ impl PressureHistory {
         let mut newer = latest;
         for &older in self.anchors.iter().rev() {
             if older.at <= cutoff {
-                let fraction = cutoff.duration_since(older.at).as_secs_f64()
-                    / newer.at.duration_since(older.at).as_secs_f64();
+                let span = newer.at.duration_since(older.at);
+                // A sample pair farther apart than the window cannot resolve
+                // where CPU was used within the window.
+                if span > window {
+                    return None;
+                }
+                let fraction = cutoff.duration_since(older.at).as_secs_f64() / span.as_secs_f64();
                 let cpu_delta = (latest.cpu_time - older.cpu_time)
                     - fraction * (newer.cpu_time - older.cpu_time);
                 return Some(cpu_delta / (window.as_secs_f64() * self.cpu_cores));
@@ -151,8 +165,9 @@ impl PressureHistory {
             return pressure;
         };
         pressure.sample_age = now.checked_duration_since(latest.at);
-        if self.stats_interval <= SECOND
-            && pressure.sample_age.is_some_and(|age| age <= MAX_SAMPLE_GAP)
+        if pressure
+            .sample_age
+            .is_some_and(|age| age <= self.max_sample_age())
         {
             pressure.ratio_5s = self.ratio(latest, SHORT_WINDOW);
             pressure.ratio_60s = self.ratio(latest, LONG_WINDOW);
@@ -387,18 +402,55 @@ mod tests {
             history.record(sample(start, second, second as f64));
         }
         let repeated_counter = sample(start, 12, 11.0);
-        assert!(history.pressure(repeated_counter.at).ratio_5s.is_some());
         history.record(repeated_counter);
-        assert!(history.pressure(repeated_counter.at).ratio_5s.is_none());
+        assert_eq!(history.pressure(repeated_counter.at).ratio_5s, Some(0.2));
         let reset = sample(start, 13, 0.0);
         history.record(reset);
         assert!(history.pressure(reset.at).ratio_5s.is_none());
-        assert!(
-            history
-                .pressure(reset.at + MAX_SAMPLE_GAP + Duration::from_nanos(1))
-                .ratio_5s
-                .is_none()
-        );
+    }
+
+    #[test]
+    fn test_pressure_freshness_and_history_follow_sampling_interval() {
+        let mut history = PressureHistory::new(1.0);
+        history.stats_interval = Duration::from_secs(2);
+        let start = Instant::now();
+        for second in (0..=60).step_by(2) {
+            history.record(sample(start, second, second as f64 * 0.75));
+        }
+        let last = start + LONG_WINDOW;
+        let fresh = history.pressure(last + Duration::from_secs(4));
+        assert_eq!(fresh.ratio_5s, Some(0.75));
+        assert_eq!(fresh.ratio_60s, Some(0.75));
+        assert_eq!(fresh.critical_for, Some(Duration::from_secs(54)));
+
+        let stale = history.pressure(last + Duration::from_secs(4) + Duration::from_nanos(1));
+        assert_eq!(stale.ratio_5s, None);
+        assert_eq!(stale.ratio_60s, None);
+        assert_eq!(stale.critical_for, None);
+
+        let late = sample(start, 65, 65.0 * 0.75);
+        history.record(late);
+        let pressure = history.pressure(late.at);
+        assert_eq!(pressure.ratio_5s, Some(0.75));
+        assert_eq!(pressure.ratio_60s, Some(0.75));
+        assert_eq!(pressure.critical_for, Some(Duration::ZERO));
+
+        // Ten seconds still preserves history, but the short cutoff falls
+        // between those two samples and cannot be resolved.
+        let late = sample(start, 75, 75.0 * 0.75);
+        history.record(late);
+        let pressure = history.pressure(late.at);
+        assert_eq!(pressure.ratio_5s, None);
+        assert_eq!(pressure.ratio_60s, Some(0.75));
+        assert_eq!(pressure.critical_for, None);
+
+        let mut after_gap = sample(start, 85, 85.0 * 0.75);
+        after_gap.at += Duration::from_nanos(1);
+        history.record(after_gap);
+        let pressure = history.pressure(after_gap.at);
+        assert_eq!(pressure.ratio_5s, None);
+        assert_eq!(pressure.ratio_60s, None);
+        assert_eq!(pressure.critical_for, None);
     }
 
     #[test]
@@ -414,8 +466,8 @@ mod tests {
                 .critical_for,
             Some(Duration::from_secs(4))
         );
-        // A missed sample breaks continuity even when the new cumulative
-        // value by itself suggests that CPU pressure remained critical.
+        // A gap beyond the freshness limit breaks continuity even when
+        // the cumulative counter suggests that pressure remained critical.
         for second in 12..=22 {
             history.record(sample(start, second, second as f64 * 0.75));
         }
@@ -423,14 +475,14 @@ mod tests {
             history
                 .pressure(start + Duration::from_secs(22))
                 .critical_for,
-            Some(SHORT_WINDOW)
+            Some(Duration::from_secs(10))
         );
         history.record(sample(start, 24, 18.0));
         assert_eq!(
             history
                 .pressure(start + Duration::from_secs(24))
                 .critical_for,
-            None
+            Some(Duration::from_secs(12))
         );
 
         let mut history = PressureHistory::new(1.0);
@@ -448,23 +500,41 @@ mod tests {
     }
 
     #[test]
-    fn test_pressure_unavailable_at_slow_cadence_even_with_fresh_samples() {
-        let monitor = TotalCpuMonitor::default();
-        monitor.enable_pressure_history();
-        monitor.set_pressure_interval(Duration::from_millis(1100));
+    fn test_pressure_rebuilds_only_resolvable_windows_after_interval_change() {
+        let monitor = TotalCpuMonitor {
+            pressure: OnceLock::from(Mutex::new(PressureHistory::new(1.0))),
+            ..Default::default()
+        };
         let start = Instant::now();
-        for second in 0..=70 {
-            monitor.record_pressure_sample(start + Duration::from_secs(second), second as f64);
+        for second in 0..=60 {
+            let sample = sample(start, second, second as f64 * 0.75);
+            monitor.record_pressure_sample(sample.at, sample.cpu_time);
         }
-        let pressure = monitor.pressure(start + Duration::from_secs(70));
-        assert_eq!(pressure.sample_age, Some(Duration::ZERO));
-        assert!(pressure.ratio_5s.is_none() && pressure.ratio_60s.is_none());
+        let last = start + LONG_WINDOW;
+        assert_eq!(monitor.pressure(last).ratio_5s, Some(0.75));
+        assert_eq!(monitor.pressure(last).ratio_60s, Some(0.75));
+
+        monitor.set_pressure_interval(Duration::from_secs(10));
+        let pressure = monitor.pressure(last);
+        assert_eq!(pressure.ratio_5s, None);
+        assert_eq!(pressure.ratio_60s, None);
+        assert_eq!(pressure.critical_for, None);
+
+        for second in (70..=130).step_by(10) {
+            let sample = sample(start, second, second as f64 * 0.75);
+            monitor.record_pressure_sample(sample.at, sample.cpu_time);
+        }
+        let pressure = monitor.pressure(start + Duration::from_secs(130));
+        assert_eq!(pressure.ratio_5s, None);
+        assert_eq!(pressure.ratio_60s, Some(0.75));
+        assert_eq!(pressure.critical_for, None);
     }
 
     #[test]
     fn test_pressure_interpolates_jitter_and_bounds_fast_sample_history() {
         let start = Instant::now();
         let mut history = PressureHistory::new(0.5);
+        history.stats_interval = Duration::from_millis(97);
         for n in 0..=700 {
             let elapsed = Duration::from_millis(n * 97);
             history.record(ProcessCpuSample {
@@ -479,7 +549,7 @@ mod tests {
         assert!(history.anchors.len() <= MAX_ANCHORS);
         assert!(
             history
-                .pressure(latest.at + Duration::from_secs(2))
+                .pressure(latest.at + Duration::from_millis(195))
                 .ratio_60s
                 .is_none()
         );
