@@ -891,8 +891,8 @@ to the live physical cluster.
 
 When an online pack task reaches `Done`, its `info` field contains one outcome
 per requested keyspace, in input order. Check each `status` even when the task
-is `Done`. Successful entries carry the manifest path in `backup.path`, and
-failed entries carry an `error` string. For example, the `info` field for a
+is `Done`. Use the returned `backup.path` to locate a successful manifest.
+Failed entries carry an `error` string. For example, the `info` field for a
 partially successful batch can contain the following array.
 
 ```json
@@ -903,7 +903,7 @@ partially successful batch can contain the following array.
     "backup": {
       "cluster_id": 42, "backup_ts": 100, "safe_ts": 100, "resolved_ts": 100,
       "keyspace_name": "ks1", "engine_size": 4096, "keyspace_size": 4096,
-      "path": "bucket/packed_backup/online/7/00000000000000000100.packed.meta"
+      "path": "bucket/packed_backup/online/7/00000000000000000100-392bf023-bb26-40ed-a881-b57b6438ee56.packed.meta"
     }
   },
   {"status": "failed", "keyspace_name": "ks2", "error": "source keyspace metadata changed during online pack"}
@@ -919,14 +919,19 @@ batches combining Regions from all sources. Retries retain completed snapshots
 and rediscover only uncovered ranges.
 `native-br.online-pack-memtable-memory-limit` bounds retained memtable
 allocations per request (default 1 GiB); captures exceeding it spill to local
-temporary files. Zero spills every capture. Receive/decode buffers and engine
+temporary files encrypted with a job-scoped memory-only AES-GCM key, with private
+Unix directory/file permissions. Before admitting requests, startup removes
+abandoned `native_br/online-pack-*` directories. The data directory belongs to
+one worker process; cleanup does not coordinate across processes. Restore state is
+retained. Zero spills every capture. Receive/decode/encryption buffers and engine
 memory are additional. Materialization flushes each Region before loading the
 next, then resolves cross-Region transactions after the keyspace is fully
 installed. The restore-packed task skips unpack when the manifest's physical
 cluster and complete canonical file references match local DFS; other manifests
 retain the normal unpack path. The eligibility check runs on a blocking worker
-once and transfers the validated manifest into restore without cloning or
-rechecking its file references. Scheduling DFS GC separately from online packing
+once and transfers the validated manifest into the common `restore_keyspace`
+entry without cloning or rechecking its file references. Unpacked inputs use
+the same entry by metadata name. Scheduling DFS GC separately from online packing
 is the caller's responsibility.
 
 The actual parameters are in code and may evolve.
