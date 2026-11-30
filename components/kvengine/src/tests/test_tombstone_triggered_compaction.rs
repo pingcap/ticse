@@ -1227,6 +1227,7 @@ fn test_compact_dispatch_size_driven_l0_all_path() {
         let mut priority = shard.compaction_priority.write().unwrap();
         *priority = Some(CompactionPriority::L0 {
             score: 2.0,
+            size_triggered: false,
             file_candidate: None,
         });
     }
@@ -1253,6 +1254,7 @@ fn test_compact_dispatch_size_driven_l0_moves_down_movable_split_l0() {
         let mut priority = shard.compaction_priority.write().unwrap();
         *priority = Some(CompactionPriority::L0 {
             score: 2.0,
+            size_triggered: false,
             file_candidate: None,
         });
     }
