@@ -5165,6 +5165,13 @@ impl Peer {
         if propagate_merge_flush {
             self.broadcast_commit_eagerly(propose_index);
         }
+<<<<<<< HEAD
+=======
+        raft_ctx
+            .raft_metrics
+            .propose_log_size
+            .observe(data_len as f64);
+>>>>>>> 64fecb2ad9 (rfstore: shorten the wait before proposing CommitMerge (#7222))
         Ok(Either::Left(propose_index))
     }
 
