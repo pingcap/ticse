@@ -2114,7 +2114,10 @@ fn test_maintenance_commit_keeps_barrier_when_recovery_dependency_exists() {
             ..Default::default()
         };
         if has_dependent {
-            ctx.global.engines.raft.add_dependent(meta.id, 100);
+            ctx.global
+                .engines
+                .raft
+                .add_dependent(rfengine::SplitDependency::new(meta.id, 100, meta.ver));
         }
 
         let mut preprocess_ctx = PreprocessContext::from_raft_context(&mut ctx);

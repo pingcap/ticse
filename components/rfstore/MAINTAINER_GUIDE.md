@@ -990,7 +990,7 @@ Dependency mechanics.
 - A child region depends on its parent until initial flush or snapshot.
 - rfengine stores dependent relationships between region ids.
 - Dependency releases from preprocessing, snapshot replacement, and destruction
-  run only after the corresponding state is persisted. These transitions remain
+  match the historical parent version and run only after the corresponding state is persisted. These transitions remain
   ordering barriers, so parent cleanup cannot overtake child recovery metadata.
 - A delayed destroy retains its parent dependency until its own tombstone is
   prepared and persisted. A self-dependency does not block that destruction

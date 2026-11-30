@@ -3392,12 +3392,22 @@ impl<'a> StoreMsgHandler<'a> {
         }
         // The destroy gate permits only a self-dependency to remain. Clear it
         // after the tombstone persists even if current metadata has no parent.
-        if recovery_dependency.map(|edge| edge.parent.id) != Some(region_id)
-            && self.ctx.global.engines.raft.has_dependents(region_id)
+        if let Some(version) = self
+            .ctx
+            .global
+            .engines
+            .raft
+            .dependent_version(region_id, region_id)
+            .filter(|&version| {
+                recovery_dependency.map(|edge| edge.split_dependency())
+                    != Some(rfengine::SplitDependency::new(
+                        region_id, region_id, version,
+                    ))
+            })
         {
             self.ctx.defer_remove_dependent(DependencyRelease::new(
                 RecoveryDependency {
-                    parent: RegionTrace::unknown(region_id),
+                    parent: RegionTrace::with_version(region_id, version),
                     dependent: RegionTrace::from_region(peer_fsm.peer.region()),
                 },
                 "peer_destroy_self_dependency",
