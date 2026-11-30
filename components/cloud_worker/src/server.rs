@@ -61,7 +61,7 @@ use security::{
 };
 use tikv::{
     coprocessor::{
-        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, RemoteCopRequestType,
+        REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, RemoteCopRequestType,
         decode_query_digest, remote_cop_request_type,
         remote_dispatcher::{
             COP_READ_BYTES_HEADER, COP_READ_KEYS_HEADER, decode_remote_cop_request,
@@ -1622,7 +1622,7 @@ async fn handle_remote_coprocessor_internal(
                 if let Some(control) = &control {
                     control.check()?;
                 }
-                if matches!(req_type, REQ_TYPE_DAG | REQ_TYPE_DB9_DAG) {
+                if req_type == REQ_TYPE_DAG {
                     response.headers_mut().insert(
                         COP_READ_KEYS_HEADER,
                         HeaderValue::from(result.scan_stats.read_keys),
