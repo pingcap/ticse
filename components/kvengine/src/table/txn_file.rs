@@ -692,18 +692,37 @@ pub struct TxnChunkIndex {
 }
 
 impl TxnChunkIndex {
-    fn new(mut idx_data: Bytes) -> Self {
-        let num_blocks = idx_data.get_u32_le() as usize;
-        let block_offs = idx_data.slice(..(num_blocks + 1) * U32_SIZE);
-        idx_data.advance((num_blocks + 1) * U32_SIZE);
-        let key_offs = idx_data.slice(..(num_blocks + 1) * U32_SIZE);
-        idx_data.advance((num_blocks + 1) * U32_SIZE);
-        Self {
+    fn new(mut idx_data: Bytes, data_len: u32) -> Result<Self> {
+        let num_blocks = idx_data
+            .try_get_u32_le()
+            .map_err(|_| Error::InvalidFileSize)? as usize;
+        if num_blocks == 0 || num_blocks >= idx_data.len() / (2 * U32_SIZE) {
+            return Err(Error::InvalidFileSize);
+        }
+        let offsets_len = (num_blocks + 1) * U32_SIZE;
+        let block_offs = idx_data.split_to(offsets_len);
+        let key_offs = idx_data.split_to(offsets_len);
+        let index = Self {
             block_offs,
             key_offs,
             keys: idx_data,
             num_blocks,
+        };
+        if index.get_block_off(0) != 0
+            || index.get_block_off(num_blocks) != data_len as usize
+            || index.get_block_key_off(0) != 0
+            || index.get_block_key_off(num_blocks) > index.keys.len()
+        {
+            return Err(Error::InvalidFileSize);
         }
+        for i in 0..num_blocks {
+            if index.get_block_off(i) >= index.get_block_off(i + 1)
+                || index.get_block_key_off(i) > index.get_block_key_off(i + 1)
+            {
+                return Err(Error::InvalidFileSize);
+            }
+        }
+        Ok(index)
     }
 
     fn get_block_key_off(&self, i: usize) -> usize {
@@ -768,17 +787,17 @@ impl TxnChunkInner {
         let mut encryption_ver = 0;
         let mut prop_slice = properties.chunk();
         while !prop_slice.is_empty() {
-            let (key, mut val, remained) = Self::parse_prop_data(prop_slice);
+            let (key, val, remained) = table::sstable::parse_prop_data(prop_slice)?;
             if key == TXN_FILE_PROP_INSERT_COUNT.as_bytes() {
-                inserts = val.get_u32_le();
+                inserts = table::sstable::parse_u32_property(val)?;
             } else if key == TXN_FILE_PROP_CHECK_NON_EXIST_COUNT.as_bytes() {
-                check_non_exists = val.get_u32_le();
+                check_non_exists = table::sstable::parse_u32_property(val)?;
             } else if key == TXN_FILE_PROP_PESSIMISTIC_LOCK_COUNT.as_bytes() {
-                pessimistic_locks = val.get_u32_le();
+                pessimistic_locks = table::sstable::parse_u32_property(val)?;
             } else if key == TXN_FILE_PROP_PESSIMISTIC_CONSTRAINT_COUNT.as_bytes() {
-                pessimistic_constraints = val.get_u32_le();
+                pessimistic_constraints = table::sstable::parse_u32_property(val)?;
             } else if key == TXN_FILE_PROP_ENCRYPTION_VER.as_bytes() {
-                encryption_ver = val.get_u32_le();
+                encryption_ver = table::sstable::parse_u32_property(val)?;
                 if matches!(&encryption_state, EncryptionState::Disabled) {
                     return Err(Error::NeedEncryptionKey {
                         chunk_id: file.id(),
@@ -790,7 +809,12 @@ impl TxnChunkInner {
             }
             prop_slice = remained;
         }
-        let index = TxnChunkIndex::new(idx_data);
+        let index = TxnChunkIndex::new(idx_data, footer.index_offset)?;
+        if !check_constraint_blocks.is_empty()
+            && check_constraint_blocks.data.len() != index.num_blocks
+        {
+            return Err(Error::InvalidFileSize);
+        }
         let chunk = Self {
             file,
             cache,
@@ -809,25 +833,29 @@ impl TxnChunkInner {
         Ok(chunk)
     }
 
-    fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
-        let key_len = prop_data.get_u16_le() as usize;
-        let key = &prop_data[..key_len];
-        prop_data.advance(key_len);
-        let val_len = prop_data.get_u32_le() as usize;
-        let val = &prop_data[..val_len];
-        prop_data.advance(val_len);
-        (key, val, prop_data)
-    }
-
     fn load_footer(file: &Arc<dyn File>) -> Result<TxnChunkFooter> {
         let mut footer = TxnChunkFooter::default();
         let footer_buf = file.read_footer(TxnChunk::footer_size())?;
         footer.unmarshal(&footer_buf);
-        assert_eq!(footer.magic, TXN_FILE_MAGIC);
-        assert!(matches!(
+        if footer.magic != TXN_FILE_MAGIC {
+            return Err(Error::InvalidMagicNumber);
+        }
+        if !matches!(
             footer.format_version,
             TXN_FILE_FORMAT_V1 | TXN_FILE_FORMAT_V2
-        ));
+        ) {
+            return Err(Error::Other(format!(
+                "txn chunk {} unsupported format {}",
+                file.id(),
+                footer.format_version
+            )));
+        }
+        if footer.index_offset > footer.hash_index_offset
+            || footer.hash_index_offset > footer.properties_offset
+            || u64::from(footer.properties_offset) + TXN_FILE_CHUNK_FOOTER_SIZE as u64 > file.size()
+        {
+            return Err(Error::InvalidFileSize);
+        }
         Ok(footer)
     }
 
@@ -852,8 +880,10 @@ impl TxnChunkInner {
     }
 
     fn has_constraint(&self) -> bool {
-        self.inserts + self.check_non_exists + self.pessimistic_locks + self.pessimistic_constraints
-            > 0
+        self.inserts != 0
+            || self.check_non_exists != 0
+            || self.pessimistic_locks != 0
+            || self.pessimistic_constraints != 0
     }
 
     pub fn get_index(&self) -> &TxnChunkIndex {
@@ -861,13 +891,22 @@ impl TxnChunkInner {
     }
 
     pub fn load_block(&self, pos: usize, decryption_buf: &mut Vec<u8>) -> Result<Bytes> {
+        if pos >= self.index.num_blocks() {
+            return Err(Error::InvalidFileSize);
+        }
         let block_off = self.index.get_block_off(pos);
         let next_block_off = self.index.get_block_off(pos + 1);
         let length = next_block_off - block_off;
 
         let cache_key = BlockCacheKey::new(self.file.id(), block_off as u32);
         self.cache.try_get_with(cache_key, || {
-            self.read_block_from_file(block_off as u64, length, decryption_buf)
+            let block = self.read_block_from_file(block_off as u64, length, decryption_buf)?;
+            TxnChunkBlockIterator::validate_block(
+                self.footer.format_version,
+                self.index.block_key(pos),
+                &block,
+            )?;
+            Ok(block)
         })
     }
 
@@ -935,9 +974,8 @@ impl TxnChunkInner {
             self.file.as_ref(),
             raw_hash_idx_data,
             self.footer.checksum_type,
-        )
-        .unwrap();
-        Ok(TxnChunkHashIndex::new(hash_idx_data))
+        )?;
+        TxnChunkHashIndex::new(hash_idx_data)
     }
 }
 
@@ -1429,6 +1467,39 @@ impl TxnChunkBlockIterator {
             val_end: 0,
             err: None,
         }
+    }
+
+    fn validate_block(format_version: u16, block_key: &[u8], mut block: &[u8]) -> Result<()> {
+        let num_keys = block.try_get_u32_le().map_err(|_| Error::InvalidFileSize)? as usize;
+        let prefix_len = block.try_get_u16_le().map_err(|_| Error::InvalidFileSize)? as usize;
+        if num_keys == 0 || num_keys >= block.len() / U32_SIZE || prefix_len > block_key.len() {
+            return Err(Error::InvalidFileSize);
+        }
+        let (mut entries, block) = block.split_at((num_keys + 1) * U32_SIZE);
+        let mut start = entries.get_u32_le() as usize;
+        if start != 0 {
+            return Err(Error::InvalidFileSize);
+        }
+        let flags_len = if format_version >= TXN_FILE_FORMAT_V2 {
+            2
+        } else {
+            1
+        };
+        for _ in 0..num_keys {
+            let end = entries.get_u32_le() as usize;
+            let mut record = block.get(start..end).ok_or(Error::InvalidFileSize)?;
+            let suffix = record
+                .try_get_u16_le()
+                .map_err(|_| Error::InvalidFileSize)? as usize;
+            if suffix + flags_len > record.len() {
+                return Err(Error::InvalidFileSize);
+            }
+            start = end;
+        }
+        if start != block.len() {
+            return Err(Error::InvalidFileSize);
+        }
+        Ok(())
     }
 
     fn set_block(&mut self, block_key: &[u8], mut block: Bytes) {
@@ -1946,14 +2017,33 @@ pub(crate) struct TxnChunkHashIndex {
 }
 
 impl TxnChunkHashIndex {
-    pub(crate) fn new(data: Bytes) -> Self {
-        let num_buckets = data.chunk().get_u32_le() as usize;
-        let entries_base_off = 4 + num_buckets * 4 + 4;
-        Self {
+    fn new(data: Bytes) -> Result<Self> {
+        let mut input = data.chunk();
+        let num_buckets = input.try_get_u32_le().map_err(|_| Error::InvalidFileSize)? as usize;
+        if !num_buckets.is_power_of_two() || num_buckets >= input.len() / U32_SIZE {
+            return Err(Error::InvalidFileSize);
+        }
+        let entries_base_off = (num_buckets + 2) * U32_SIZE;
+        let entries_len = data.len() - entries_base_off;
+        let mut previous = input.get_u32_le() as usize;
+        if previous != 0 {
+            return Err(Error::InvalidFileSize);
+        }
+        for _ in 0..num_buckets {
+            let end = input.get_u32_le() as usize;
+            if end < previous || end > entries_len || !end.is_multiple_of(12) {
+                return Err(Error::InvalidFileSize);
+            }
+            previous = end;
+        }
+        if previous != entries_len {
+            return Err(Error::InvalidFileSize);
+        }
+        Ok(Self {
             data,
             num_buckets,
             entries_base_off,
-        }
+        })
     }
 
     pub(crate) fn get_entry(&self, key_hash: u64) -> Option<KeyAddr> {
@@ -2120,6 +2210,34 @@ impl BlockBitmap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_txn_chunk_rejects_invalid_indexes_and_entry_offsets() {
+        use super::*;
+        let short_index = Bytes::copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            TxnChunkIndex::new(short_index.clone(), 0),
+            Err(Error::InvalidFileSize)
+        ));
+        assert!(matches!(
+            TxnChunkHashIndex::new(short_index),
+            Err(Error::InvalidFileSize)
+        ));
+
+        // One record with an empty key suffix and the V2 op and action bytes.
+        let mut block = vec![];
+        block.put_u32_le(1);
+        block.put_u16_le(0);
+        block.put_u32_le(0);
+        block.put_u32_le(4);
+        block.extend_from_slice(&[0, 0, OP_PUT, 0]);
+        TxnChunkBlockIterator::validate_block(TXN_FILE_FORMAT_V2, b"k", &block).unwrap();
+        block.pop();
+        assert!(matches!(
+            TxnChunkBlockIterator::validate_block(TXN_FILE_FORMAT_V2, b"k", &block),
+            Err(Error::InvalidFileSize)
+        ));
+    }
+
     #[test]
     fn test_txn_finish_uses_encoded_section_lengths() {
         use super::*;

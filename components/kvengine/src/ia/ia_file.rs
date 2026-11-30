@@ -322,7 +322,12 @@ impl IaFile {
         };
 
         match tiny_meta_opt.and_then(|tiny_meta| tiny_meta.segment_offsets.as_ref()) {
-            Some(segment_offsets) if segment_offsets.len() >= 2 => {
+            Some(segment_offsets)
+                if segment_offsets.len() >= 2
+                    && segment_offsets.first() == Some(&0)
+                    && segment_offsets.last().copied().map(u64::from) == Some(table_meta_off)
+                    && segment_offsets.windows(2).all(|pair| pair[0] < pair[1]) =>
+            {
                 // Require at least two offsets to avoid out-of-bounds in align_to_segment.
                 PREPARE_COUNTER_VEC.tiny_meta_segment_offsets_hit.inc();
                 inner.segment_offsets = segment_offsets
@@ -335,7 +340,6 @@ impl IaFile {
                     "{} open for sst: invalid tiny meta segment offsets: {:?}",
                     id, segment_offsets
                 );
-                debug_assert!(false);
                 inner.generate_segment_offsets_for_sst(&footer)?;
             }
             None => {
@@ -570,17 +574,11 @@ impl IaFile {
     }
 
     async fn read_range(&self, mut read_at: ReadAt<'_>) -> Result<()> {
-        let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
+        let (start_off, end_off) = (read_at.start_off(), read_at.end_off()?);
 
-        // Read across meta should not happen.
-        // But following process can still handle the read correctly.
-        debug_assert!(
-            end_off <= self.table_meta_off,
-            "{} read across meta, end {}, file {:?}",
-            self.id,
-            end_off,
-            self
-        );
+        if end_off > self.table_meta_off {
+            return Err(Error::InvalidFileSize);
+        }
 
         let ident = self.align_to_segment(start_off, end_off)?;
         debug!("{} read range", self.id; "start" => start_off, "end" => end_off, "ident" => %ident);
@@ -630,19 +628,16 @@ impl IaFile {
         let read_result = runtime.spawn_blocking(move || fs::read(local_path_cloned));
         let ia_dfs = ia_mgr.get_dfs();
         let dfs = dfs.unwrap_or(ia_dfs);
-        let table_meta_data = match read_result.await.unwrap() {
+        let table_meta_data = match read_result
+            .await
+            .map_err(|err| Error::Io(format!("{file_id} read table meta task: {err}")))?
+        {
             Ok(bytes) => {
                 let should_set_mtime = ia_mgr.access_table_meta(file_id);
                 if should_set_mtime {
                     if let Err(err) =
                         filetime::set_file_mtime(&local_path, filetime::FileTime::now())
                     {
-                        debug_assert!(
-                            err.kind() == ErrorKind::NotFound,
-                            "{} set mtime failed: {:?}",
-                            file_id,
-                            err
-                        );
                         warn!("{} prepare meta: set file mtime failed", file_id; "err" => ?err);
                     }
                 }
@@ -657,8 +652,10 @@ impl IaFile {
                 let save_res = runtime.spawn_blocking(move || {
                     Self::save_table_meta(file_id, &local_path, &bytes_cloned)
                 });
-                if let Err(err) = save_res.await.unwrap() {
-                    debug_assert!(false, "{} save table meta failed: {:?}", file_id, err);
+                if let Err(err) = save_res
+                    .await
+                    .map_err(|err| Error::Io(format!("{file_id} save table meta task: {err}")))?
+                {
                     warn!("{} prepare meta: write failed", file_id; "err" => ?err);
                 }
                 ia_mgr.access_table_meta(file_id);
@@ -715,7 +712,10 @@ impl IaFile {
     /// you can check whether the returned bytes shall be dropped to free
     /// the underlying resource.
     pub async fn mmap_range(&self, offset: u64, length: usize) -> Result<(Bytes, IaMmapSource)> {
-        let ident = self.align_to_segment(offset, offset + length as u64)?;
+        let end = offset
+            .checked_add(length as u64)
+            .ok_or(Error::InvalidFileSize)?;
+        let ident = self.align_to_segment(offset, end)?;
         let segment_handle = self.get_segment_handle(ident).await?;
 
         // The file here may be in-memory or on-disk. It will be never remote.
@@ -723,7 +723,7 @@ impl IaFile {
         let mmap = segment_file.mmap2()?;
 
         // This is unexpected, possibly caused by wrong segment offsets.
-        if offset < ident.start_off || offset + length as u64 > ident.end_off {
+        if mmap.len() as u64 != ident.size() {
             return Err(Error::IaMgr(format!(
                 "{} mmap segment: out of range: offset {}, length {}, ident {}",
                 self.id, offset, length, ident
@@ -767,7 +767,16 @@ impl File for IaFile {
                 "offset" => off, "length" => length, "bt" => ?bt);
         }
         fail::fail_point!("ia_file_sync_read");
-        let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().expect("acquire");
+        let (_guard, timeout) = self.mgr.acquire_sync_read()?;
+        let handle = tokio::runtime::Handle::try_current().ok();
+        if handle.as_ref().is_some_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+        }) {
+            return Err(Error::IaMgr(format!(
+                "{} synchronous IA read on a current-thread runtime",
+                self.id
+            )));
+        }
         let this = self.clone();
         let res = super::memory::without_memory_limit_abort(|| {
             tokio::task::block_in_place(move || {
@@ -776,14 +785,16 @@ impl File for IaFile {
                     drop(_guard);
                     res
                 };
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                if let Some(handle) = handle {
                     handle.block_on(task)
                 } else {
                     self.mgr.runtime_handle().block_on(task)
                 }
             })
         })
-        .expect("timeout");
+        .map_err(|_| {
+            Error::DeadlineExceeded(format!("{} sync read at {off}, length {length}", self.id))
+        })?;
 
         ENGINE_IA_SYNC_READ_COUNTER.inc();
         if cop_worker_keyspace.is_none() {
@@ -827,11 +838,17 @@ impl File for IaFile {
     }
 
     fn mmap(&self) -> Result<MmapData> {
-        unimplemented!()
+        Err(Error::IaMgr(format!(
+            "{} synchronous IA mmap is unsupported",
+            self.id
+        )))
     }
 
     fn mmap2(&self) -> Result<Bytes> {
-        unimplemented!()
+        Err(Error::IaMgr(format!(
+            "{} synchronous IA mmap2 is unsupported",
+            self.id
+        )))
     }
 
     async fn mmap_async(&self) -> Result<MmapData> {
@@ -840,7 +857,9 @@ impl File for IaFile {
             return Err(Error::Other("file size is 0".to_string()));
         }
 
-        assert!(self.table_meta_off > 0);
+        if self.table_meta_off == 0 {
+            return Err(Error::InvalidFileSize);
+        }
         let ident = FileSegmentIdent {
             file_id: self.id(),
             start_off: 0,
@@ -887,7 +906,8 @@ impl File for IaFile {
     }
 
     fn get_segment_ident(&self, offset: u64) -> Result<FileSegmentIdent> {
-        align_to_segment(self.id, &self.segment_offsets, offset, offset + 1)
+        let end = offset.checked_add(1).ok_or(Error::InvalidFileSize)?;
+        align_to_segment(self.id, &self.segment_offsets, offset, end)
     }
 
     fn storage_class(&self) -> StorageClass {
@@ -935,19 +955,27 @@ pub fn sst_segment_offsets(
     footer: &sstable::Footer,
     segment_size: u64,
 ) -> Result<SegmentOffsets> {
-    let read_meta = |off: u64, len: usize| meta_file.read(off - table_meta_off, len);
+    let read_meta = |off: u64, len: usize| {
+        meta_file.read(
+            off.checked_sub(table_meta_off)
+                .ok_or(Error::InvalidFileSize)?,
+            len,
+        )
+    };
     let mut builder = SegmentOffsetsBuilder::new(segment_size);
 
     let idx_data = read_meta(footer.index_offset as u64, footer.index_len())?;
     sstable::validate_checksum_with_fix(&idx_data, footer, meta_file, &EncryptionState::Disabled)?;
     builder.push_from_sstable_idx(&sstable::Index::new(idx_data)?);
-    builder.push_boundary(footer.data_len() as u64);
+    builder.finish_region(footer.data_len() as u64)?;
     // Old blocks are bounded by `old_kv_size`; a hot row's old block must not be
     // scaled again as if it held main-region entries.
     let max_main_block_size = builder.max_block_size;
 
     if footer.old_data_len() > 0 {
-        debug_assert!(footer.old_index_len() > 0);
+        if footer.old_index_len() == 0 {
+            return Err(Error::InvalidFileSize);
+        }
         let old_idx_data = read_meta(footer.old_index_offset as u64, footer.old_index_len())?;
         sstable::validate_checksum_with_fix(
             &old_idx_data,
@@ -956,7 +984,7 @@ pub fn sst_segment_offsets(
             &EncryptionState::Disabled,
         )?;
         builder.push_from_sstable_idx(&sstable::Index::new(old_idx_data)?);
-        builder.push_boundary((footer.data_len() + footer.old_data_len()) as u64);
+        builder.finish_region((footer.data_len() + footer.old_data_len()) as u64)?;
     }
     let mut segments = builder.finish();
     segments.max_block_size = max_main_block_size;
@@ -980,7 +1008,7 @@ pub fn blob_segment_offsets(
     for pos in 0..index.num_blocks() {
         builder.push_block_off(index.get_block_addr_for_blob(pos) as u64);
     }
-    builder.push_boundary(table_meta_off);
+    builder.finish_region(table_meta_off)?;
     Ok(builder.finish())
 }
 
@@ -1021,6 +1049,16 @@ impl SegmentOffsetsBuilder {
             self.push_boundary(off);
         }
         self.open_block_off = Some(off);
+    }
+
+    fn finish_region(&mut self, off: u64) -> Result<()> {
+        if off < self.last_off || self.open_block_off.is_some_and(|start| start >= off) {
+            return Err(Error::InvalidFileSize);
+        }
+        if off > self.last_off {
+            self.push_boundary(off);
+        }
+        Ok(())
     }
 
     fn push_boundary(&mut self, off: u64) {
@@ -1081,10 +1119,9 @@ fn align_to_segment(
     start_off: u64,
     end_off: u64,
 ) -> Result<FileSegmentIdent> {
-    debug_assert!(!segment_offsets.is_empty());
-
     let segment_len = segment_offsets.len();
-    if end_off <= start_off
+    if segment_len < 2
+        || end_off <= start_off
         || start_off < segment_offsets[0]
         || segment_offsets[segment_len - 1] < end_off
     {
@@ -1171,7 +1208,9 @@ impl IaFile {
 
     pub async fn multi_read_async(&self, off: u64, length: usize) -> Result<Bytes> {
         let mut segments = vec![];
-        let end_off = off + length as u64;
+        let end_off = off
+            .checked_add(length as u64)
+            .ok_or(Error::InvalidFileSize)?;
         let mut seg_off = off;
         while seg_off < end_off {
             let ident = self.align_to_segment(seg_off, seg_off + 1)?;
@@ -1198,7 +1237,9 @@ impl IaFile {
                 handles.push(tokio::spawn(task));
             }
 
-            let res = futures::future::try_join_all(handles).await.unwrap();
+            let res = futures::future::try_join_all(handles)
+                .await
+                .map_err(|e| Error::IaMgr(e.to_string()))?;
             for r in res {
                 let r = r?;
                 bytes.extend_from_slice(&r);
@@ -1243,7 +1284,9 @@ impl IaFile {
                 handles.push(tokio::spawn(task));
             }
 
-            let res = futures::future::try_join_all(handles).await.unwrap();
+            let res = futures::future::try_join_all(handles)
+                .await
+                .map_err(|e| Error::IaMgr(e.to_string()))?;
             for r in res {
                 let r = r?;
                 buf.put_slice(&r);
@@ -1491,6 +1534,8 @@ mod tests {
 
     #[test]
     fn test_align_to_segment() {
+        align_to_segment(1, &[], 0, 1).unwrap_err();
+        align_to_segment(1, &[0], 0, 1).unwrap_err();
         let segment_offsets = vec![0, 100, 200, 300];
         let cases = [
             // start_off, end_off, expected

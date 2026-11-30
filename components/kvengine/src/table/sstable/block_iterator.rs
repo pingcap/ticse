@@ -69,6 +69,49 @@ impl fmt::Debug for BlockIterator {
 }
 
 impl BlockIterator {
+    /// Checks the offsets and value framing once on the file-read path, before
+    /// a block can enter the cache. Navigation can then borrow entry slices.
+    pub(super) fn validate_body(body: Bytes) -> table::Result<Bytes> {
+        use crate::table::Error::InvalidFileSize;
+
+        let mut data = body.as_ref();
+        if data.try_get_u32_le().ok() != Some(BLOCK_FORMAT_V1) {
+            return Err(table::Error::Other(
+                "invalid SST data block format".to_owned(),
+            ));
+        }
+        let count = data.try_get_u32_le().map_err(|_| InvalidFileSize)? as usize;
+        if count == 0 || count > data.len() / size_of::<u32>() {
+            return Err(InvalidFileSize);
+        }
+        let (offsets, mut payload) = data.split_at(count * size_of::<u32>());
+        let prefix_len = payload.try_get_u16_le().map_err(|_| InvalidFileSize)? as usize;
+        let entries = payload.get(prefix_len..).ok_or(InvalidFileSize)?;
+        let mut end = entries.len();
+        for offset in offsets.rchunks_exact(size_of::<u32>()) {
+            let start = LittleEndian::read_u32(offset) as usize;
+            let mut entry = entries.get(start..end).ok_or(InvalidFileSize)?;
+            let suffix_len = entry.try_get_u16_le().map_err(|_| InvalidFileSize)? as usize;
+            let value = entry.get(suffix_len..).ok_or(InvalidFileSize)?;
+            let &meta = value.first().ok_or(InvalidFileSize)?;
+            let user_meta_offset = 1 + VALUE_VERSION_LEN * (1 + usize::from(is_old_version(meta)));
+            let &user_meta_len = value.get(user_meta_offset).ok_or(InvalidFileSize)?;
+            let payload = value
+                .get(user_meta_offset + 1 + usize::from(user_meta_len)..)
+                .ok_or(InvalidFileSize)?;
+            if table::is_blob_ref(meta)
+                && payload.len() != size_of::<crate::table::blobtable::BlobRef>()
+            {
+                return Err(InvalidFileSize);
+            }
+            end = start;
+        }
+        if end != 0 {
+            return Err(InvalidFileSize);
+        }
+        Ok(body)
+    }
+
     /// Takes ownership of a loaded block without copying its backing bytes.
     pub(super) fn set_block(&mut self, block: DataBlockHandle) -> table::Result<()> {
         self.b = block.into_block_v1()?;
@@ -313,6 +356,21 @@ mod tests {
         builder.finish_block(sst_fid, checksum_type).unwrap();
         let block_data = builder.get_buf()[4..].to_vec(); // Skip the first 4 bytes of the buffer, which is the checksum
         Bytes::from(block_data)
+    }
+
+    #[test]
+    fn test_sst_block_rejects_invalid_entry_offsets() {
+        let valid = create_test_block_data(2);
+        BlockIterator::validate_body(valid.clone()).unwrap();
+        for end in 0..12 {
+            BlockIterator::validate_body(valid.slice(..end)).unwrap_err();
+        }
+        let mut data = valid.to_vec();
+        LittleEndian::write_u32(&mut data[8..], u32::MAX);
+        assert!(matches!(
+            BlockIterator::validate_body(data.into()),
+            Err(table::Error::InvalidFileSize)
+        ));
     }
 
     #[test]

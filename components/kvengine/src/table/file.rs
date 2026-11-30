@@ -2,8 +2,9 @@
 // Modifications Copyright 2023 PingCAP, Inc.
 
 use std::{
+    convert::TryFrom,
     fmt,
-    ops::Deref,
+    ops::{Deref, Range},
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
@@ -138,7 +139,7 @@ pub trait File: std::any::Any + Sync + Send {
 
     /// TODO: Remove. We should provide this method on `IaFile` only.
     async fn mmap_async(&self) -> table::Result<MmapData> {
-        unimplemented!()
+        self.mmap()
     }
 
     /// Mmaps a range of this file, returning both the `Bytes` and a guard.
@@ -161,7 +162,10 @@ pub trait File: std::any::Any + Sync + Send {
     /// `get_segment_ident` returns the segment ident of the file. Used for
     /// getting the segment ident of the file. Available for IA files only.
     fn get_segment_ident(&self, _offset: u64) -> table::Result<FileSegmentIdent> {
-        unimplemented!()
+        Err(table::Error::Other(format!(
+            "file {} has no IA segments",
+            self.id()
+        )))
     }
 
     /// Note: the result is NOT strongly consistent.
@@ -369,6 +373,9 @@ impl File for LocalFile {
         }
 
         let bytes = self.mmap_cached()?;
+        if bytes.len() as u64 != self.size {
+            return Err(table::Error::InvalidFileSize);
+        }
         let slice = bytes.slice(offset as usize..offset as usize + length);
 
         Ok((slice, FileMmapGuard::None))
@@ -422,15 +429,21 @@ impl InMemFile {
         }
     }
 
+    fn read_range(&self, offset: u64, length: usize) -> table::Result<Range<usize>> {
+        let start = usize::try_from(offset).map_err(|_| table::Error::InvalidFileSize)?;
+        let end = start
+            .checked_add(length)
+            .filter(|&end| end <= self.data.len())
+            .ok_or(table::Error::InvalidFileSize)?;
+        Ok(start..end)
+    }
+
     fn read_inner(&self, off: u64, length: usize) -> table::Result<Bytes> {
-        let off_usize = off as usize;
-        Ok(self.data.slice(off_usize..off_usize + length))
+        Ok(self.data.slice(self.read_range(off, length)?))
     }
 
     fn read_at_inner(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
-        let off_usize = offset as usize;
-        let length = buf.len();
-        buf.copy_from_slice(&self.data[off_usize..off_usize + length]);
+        buf.copy_from_slice(&self.data[self.read_range(offset, buf.len())?]);
         Ok(())
     }
 }
@@ -493,18 +506,7 @@ impl File for InMemFile {
         offset: u64,
         length: usize,
     ) -> table::Result<(Bytes, FileMmapGuard)> {
-        if offset
-            .checked_add(length as u64)
-            .is_none_or(|end| end > self.size)
-        {
-            return Err(table::Error::InvalidFileSize);
-        }
-        let data = if length == 0 {
-            Bytes::new()
-        } else {
-            let off_usize = offset as usize;
-            self.data.slice(off_usize..off_usize + length)
-        };
+        let data = self.read_inner(offset, length)?;
         Ok((data, FileMmapGuard::None))
     }
 
@@ -671,7 +673,23 @@ mod tests {
     use bytes::Bytes;
     use rand::Rng;
 
-    use crate::table::file::{MmapData, TtlCache};
+    use crate::table::file::{File, InMemFile, MmapData, TtlCache};
+
+    #[test]
+    fn test_in_mem_file_rejects_out_of_bounds_reads() {
+        let file = InMemFile::new(1, Bytes::from_static(b"abcd"));
+        for offset in [4, u64::MAX] {
+            assert!(matches!(
+                file.read(offset, 1),
+                Err(crate::table::Error::InvalidFileSize)
+            ));
+            assert!(matches!(
+                file.read_at(&mut [0], offset),
+                Err(crate::table::Error::InvalidFileSize)
+            ));
+        }
+        assert!(file.read(4, 0).unwrap().is_empty());
+    }
 
     #[test]
     fn test_mmap_data_to_aligned() {
