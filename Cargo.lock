@@ -6144,6 +6144,7 @@ dependencies = [
  "collections",
  "concurrency_manager",
  "dashmap 5.5.3",
+ "encryption",
  "engine_traits",
  "etcd-client",
  "fail 0.5.0",

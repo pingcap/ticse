@@ -78,7 +78,7 @@ pub(crate) fn do_restore_keyspace(
     restore_keyspace::restore_keyspace(
         keyspace,
         target_keyspace,
-        backup_name,
+        restore_keyspace::RestoreSource::BackupName(backup_name.to_owned()),
         None,
         dfs,
         config,
