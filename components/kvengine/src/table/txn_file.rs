@@ -401,24 +401,42 @@ impl TxnFile {
     /// Test key existence within both bounds without materializing a lock or
     /// write value.
     pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> Result<bool> {
+        Ok(self.find_map_key(bound, |_| Some(()))?.is_some())
+    }
+
+    /// Visit raw keys in order, stopping at the first match. The callback does
+    /// not need to materialize a lock value to test membership or conflicts.
+    pub(crate) fn find_map_key<T>(
+        &self,
+        bound: DataBound<'_>,
+        mut visit: impl FnMut(InnerKey<'_>) -> Option<T>,
+    ) -> Result<Option<T>> {
         let lower = bound.lower_bound.max(self.lower_bound());
         let upper = self.upper_bound();
         if lower >= upper || bound.less_than_key(lower) {
-            return Ok(false);
+            return Ok(None);
         }
-        let idx = self
+        let first = self
             .chunks
             .partition_point(|chunk| chunk.index.biggest() < lower);
-        let Some(chunk) = self.chunks.get(idx) else {
-            return Ok(false);
-        };
-        let first = chunk.index.smallest();
-        if lower <= first {
-            return Ok(first < upper && !bound.less_than_key(first));
+        for chunk in &self.chunks[first..] {
+            if chunk.index.smallest() >= upper || bound.less_than_key(chunk.index.smallest()) {
+                break;
+            }
+            let mut iter = TxnChunkIterator::new(chunk.clone(), false);
+            iter.seek(lower)?;
+            while iter.valid() {
+                let key = iter.key();
+                if key >= upper || bound.less_than_key(key) {
+                    return Ok(None);
+                }
+                if let Some(result) = visit(key) {
+                    return Ok(Some(result));
+                }
+                iter.next()?;
+            }
         }
-        let mut iter = TxnChunkIterator::new(chunk.clone(), false);
-        iter.seek(lower)?;
-        Ok(iter.valid() && iter.key() < upper && !bound.less_than_key(iter.key()))
+        Ok(None)
     }
 
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {

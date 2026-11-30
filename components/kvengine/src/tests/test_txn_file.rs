@@ -44,8 +44,10 @@ fn encryption_state_from_test_key(enc_key: Option<&EncryptionKey>) -> Encryption
     enc_key.to_encryption_state()
 }
 
-#[test]
-fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
+#[rstest]
+#[case::probe_incoming_keys(false)]
+#[case::scan_incoming_keys(true)]
+fn test_txn_file_conflict_checks_ignore_incoming_flags(#[case] scan_incoming: bool) {
     ::test_util::init_log_for_test();
     let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
     let kb = engine.key_builder();
@@ -86,10 +88,18 @@ fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
         &[],
         0,
     );
+    wb.put(
+        WRITE_CF,
+        &kb.i_to_outer_key(300),
+        b"v",
+        0,
+        &UserMeta::new(3000, 3001).to_array(),
+        3001,
+    );
     write_data(wb, &_tx);
 
     let chunk_id = 201;
-    build_txn_chunk(&engine, 250, 350, chunk_id, |_| OP_PUT, None);
+    build_txn_chunk(&engine, 250, 350, chunk_id, |_| u8::MAX, None);
     engine
         .txn_chunk_mgr
         .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
@@ -109,7 +119,38 @@ fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
     )
     .unwrap();
 
+    if scan_incoming {
+        // Put an unrelated SST in the lock CF so the cost heuristic scans the incoming
+        // keys.
+        use crate::shard::{ShardCf, ShardCfBuilder, ShardDataBuilder};
+        let padding = super::new_table(&engine, 7001, 1000, 6000, 1, false, &mut Vec::new());
+        let shard = engine.get_shard(1).unwrap();
+        let mut cf = ShardCfBuilder::new(LOCK_CF);
+        cf.add_table(padding, 1);
+        let mut data = ShardDataBuilder::new(shard.get_data());
+        data.set_cfs([
+            ShardCf::new(WRITE_CF),
+            cf.build(),
+            ShardCf::new(crate::EXTRA_CF),
+        ]);
+        shard.set_data(data.build());
+    }
     let snap = engine.get_snap_access(1).unwrap();
+    assert_eq!(
+        conflict_txn_file.size()
+            < engine
+                .get_shard(1)
+                .unwrap()
+                .get_data()
+                .get_cf(LOCK_CF)
+                .size() as usize,
+        scan_incoming
+    );
+    let (written_key, meta) = snap
+        .get_txn_file_conflict_write(&conflict_txn_file)
+        .unwrap();
+    assert_eq!(written_key, kb.i_to_outer_key(300));
+    assert_eq!(meta.commit_ts, 3001);
     let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
     assert_eq!(key, kb.i_to_outer_key(300));
     match lock {
