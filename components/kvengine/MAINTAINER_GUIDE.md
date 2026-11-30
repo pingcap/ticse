@@ -1680,7 +1680,7 @@ Why:
 - `keyspace-isolation` (restart-only, default off; takes effect only with
   `dynamic-capacity`, so storage nodes can use it and the cloud worker cannot)
   gives each keyspace its own main queue; the small queue stays shared. A keyspace with local IA data wants
-  `max(ia_size * ratio, 256 segments)`, where `ia_size` counts IA-class row data
+  `ia_size * ratio` with no floor, so its cache never exceeds what its ratio pays for, where `ia_size` counts IA-class row data
   plus columnar, vector index and FTS files (always IA files), and the ratio is `ia_cache_ratio` in
   PD keyspace meta (0 to 1; other values count as unset; kept in sync by cloud_server through `WatchKeyspaces`,
   which keyspace isolation starts itself; TiKV panics if PD does not support
@@ -1696,7 +1696,7 @@ Why:
   round, and growth only uses room under `max(target total, current total)`,
   so no keyspace grows past its target while another is still shrinking. The
   live main cap is the sum of the keyspace caps. New queues start at the lesser
-  of the floor, their last target, and room under the node target; after
+  of 256 segments, their last target, and room under the node target; after
   reconciliation, a keyspace without a target admits no disk-cache segments.
   Each queue evicts only its own segments and never borrows idle capacity. A segment belongs to
   the keyspace whose `IaFile` first admits it; later hits from other keyspaces

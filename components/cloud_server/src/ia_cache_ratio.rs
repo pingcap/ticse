@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use kvengine::ia::manager::{KeyspaceCacheRatios, validate_cache_capacity_ratio};
+use kvengine::ia::manager::KeyspaceCacheRatios;
 use pd_client::keyspace_config::KeyspaceConfigProvider;
 
 /// Keyspace meta config key written by the control plane.
@@ -49,9 +49,10 @@ impl KeyspaceCacheRatios for KeyspaceConfigCacheRatios {
 /// it take the capacity of other keyspaces.
 fn parse_ratio(value: &str) -> Result<f64, String> {
     let ratio = value.trim().parse::<f64>().map_err(|err| err.to_string())?;
-    validate_cache_capacity_ratio(ratio).map_err(|err| err.to_string())?;
-    if ratio > 1.0 {
-        return Err(format!("ia_cache_ratio must not exceed 1, got {ratio}"));
+    if !(0.0..=1.0).contains(&ratio) {
+        return Err(format!(
+            "ia_cache_ratio must be between 0 and 1, got {ratio}"
+        ));
     }
     Ok(ratio)
 }

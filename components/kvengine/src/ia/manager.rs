@@ -635,6 +635,8 @@ pub struct IaManagerCore {
 
     // Live S3-FIFO queue capacities after periodic reconciliation.
     small_queue_cap: Arc<AtomicI64>,
+    // With keyspace isolation, only the FIFO thread writes this after restore,
+    // as the sum of keyspace caps; a `set_queue_caps` here is overwritten.
     main_queue_cap: Arc<AtomicI64>,
     fifo: S3FifoHandle,
 
@@ -1444,7 +1446,7 @@ impl IaManagerCore {
     /// Fixed-capacity disk managers use the raw disk limit and ignore the
     /// data size and cache ratio. Invalid samples leave live capacities
     /// unchanged. Memory-store capacities remain fixed at startup.
-    pub(crate) fn notify_total_data_size(
+    pub fn notify_total_data_size(
         &self,
         total_data_size: u64,
         total: u64,
@@ -1468,15 +1470,11 @@ impl IaManagerCore {
         Ok(())
     }
 
-    /// Reconcile keyspace main-queue capacities with keyspace isolation.
-    /// `data_sizes` holds the IA data size of every keyspace with IA data on
-    /// this node; other keyspace queues move toward zero. Each keyspace wants
-    /// `max(size * ratio, floor)`. The node target is the wanted total capped
-    /// by the disk budget; the FIFO splits it by `split_keyspace_caps` so one
-    /// keyspace's growth never shrinks another. It moves each queue toward its
-    /// target, shrinking it by at most the shrink step per round, and
-    /// publishes the node total. Skipped until restore finishes and
-    /// keyspace ratios are synced.
+    /// Reconcile keyspace main-queue capacities with keyspace isolation. Each
+    /// keyspace in `data_sizes` wants `size * ratio`; other keyspaces shrink to
+    /// zero. The FIFO splits the wanted total, capped by the disk budget, so
+    /// one keyspace's growth never shrinks another. Skipped until restore
+    /// finishes and keyspace ratios are synced.
     fn notify_keyspace_data_sizes(
         &self,
         data_sizes: &HashMap<u32, u64>,
@@ -1496,7 +1494,6 @@ impl IaManagerCore {
             data_sizes,
             |keyspace_id| ratios.cache_ratio(keyspace_id),
             self.opts.cache_cap_to_total_data_size_ratio.load(),
-            self.opts.segment_size * MAIN_QUEUE_MIN_SEGMENT_COUNT,
         );
         let wanted_total = wanted
             .values()
@@ -1510,20 +1507,19 @@ impl IaManagerCore {
         Ok(())
     }
 
-    /// Returns `max(size * ratio, floor)` of each keyspace. A keyspace without
-    /// its own ratio uses `global_ratio`.
+    /// Returns `size * ratio` of each keyspace. A keyspace without its own
+    /// ratio uses `global_ratio`. There is no floor, so a keyspace's cache
+    /// never exceeds what its ratio pays for.
     fn wanted_keyspace_caps(
         data_sizes: &HashMap<u32, u64>,
         ratio_of: impl Fn(u32) -> Option<f64>,
         global_ratio: f64,
-        floor: i64,
     ) -> HashMap<u32, i64> {
         data_sizes
             .iter()
             .map(|(&keyspace_id, &size)| {
                 let ratio = ratio_of(keyspace_id).unwrap_or(global_ratio);
-                let cap = Self::desired_cache_bytes(size, ratio).max(floor);
-                (keyspace_id, cap)
+                (keyspace_id, Self::desired_cache_bytes(size, ratio))
             })
             .collect()
     }
@@ -5468,24 +5464,23 @@ pub mod tests {
     #[test]
     fn test_keyspace_caps_preserve_sub_gib_ratio() {
         let sizes = HashMap::from([(1, 4 * GIB), (2, GIB / 2), (3, 1)]);
-        let wanted = IaManagerCore::wanted_keyspace_caps(&sizes, |_| Some(0.2), 0.1, 256);
+        let wanted = IaManagerCore::wanted_keyspace_caps(&sizes, |_| Some(0.2), 0.1);
         assert_eq!(wanted[&1], (4 * GIB / 5) as i64);
         assert_eq!(wanted[&2], (GIB / 10) as i64);
-        assert_eq!(wanted[&3], 256);
+        assert_eq!(wanted[&3], 0);
     }
 
     #[test]
-    fn test_wanted_keyspace_caps_use_keyspace_or_global_ratio_and_floor() {
+    fn test_wanted_keyspace_caps_use_keyspace_or_global_ratio() {
         let gib = GIB as i64;
-        let sizes = HashMap::from([(1, 800 * GIB), (2, 100 * GIB), (3, 10 * GIB), (4, 1)]);
+        let sizes = HashMap::from([(1, 800 * GIB), (2, 100 * GIB), (3, 10 * GIB)]);
         let ratios = HashMap::from([(1, 0.5), (2, 0.2)]);
-        // Keyspace 3 uses the global ratio; keyspace 4 wants less than the
-        // floor and gets the floor.
+        // Keyspace 3 uses the global ratio.
         let wanted =
-            IaManagerCore::wanted_keyspace_caps(&sizes, |id| ratios.get(&id).copied(), 0.1, 256);
+            IaManagerCore::wanted_keyspace_caps(&sizes, |id| ratios.get(&id).copied(), 0.1);
         assert_eq!(
             wanted,
-            HashMap::from([(1, 400 * gib), (2, 20 * gib), (3, gib), (4, 256)])
+            HashMap::from([(1, 400 * gib), (2, 20 * gib), (3, gib)])
         );
     }
 

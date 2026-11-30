@@ -44,6 +44,7 @@ use crate::{
     metrics::{
         ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY, ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE,
         ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
+        ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS,
     },
     table::{Error, Result},
 };
@@ -491,7 +492,7 @@ impl S3Fifo {
     }
 
     // Pressure reclamation checks space first and performs only bounded scans;
-    // normal promotion additionally trims main to its configured target.
+    // `promote_to_main` additionally trims the keyspace's main queue to its cap.
     fn insert_main(&mut self, ident: FileSegmentIdent, keyspace_id: u32) -> bool {
         debug!("fifo.insert_main"; "ident" => %ident, "keyspace_id" => keyspace_id);
         #[cfg(feature = "debug-trace-ia-segments")]
@@ -731,6 +732,8 @@ impl S3Fifo {
                 let label = keyspace_id.to_string();
                 let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE.remove_label_values(&[&label]);
                 let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY.remove_label_values(&[&label]);
+                let _ = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.remove_label_values(&[&label]);
+                let _ = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.remove_label_values(&[&label]);
             }
             keep
         });
@@ -1305,7 +1308,7 @@ impl QueueState {
         trace_segment_action(tail, SegmentAction::EvictFromSmall);
 
         if queue_item.freq() > 1 {
-            // Item meta is cleared when move to main queue.
+            // Frequency restarts in the main queue; the keyspace carries over.
             Some(SmallQueueAction::PromoteToMain(
                 tail,
                 queue_item.keyspace_id,
@@ -1332,6 +1335,7 @@ impl QueueState {
             let queue = Queue::new(cap, 0, Some(self.main_queue_size.clone()));
             self.main_queues.insert(keyspace_id, queue);
         }
+        // Safe: the queue was inserted above if it was missing.
         self.main_queues
             .get_mut(&keyspace_id)
             .unwrap()
