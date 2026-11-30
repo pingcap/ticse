@@ -1250,9 +1250,12 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let suppressed = &LOAD_BASE_SPLIT_EVENT.cpu_top_fallback_suppressed_repeat;
         let before = suppressed.get();
-        let mut hub = AutoSplitController::new(SplitConfigManager::default(), 0, 1, None);
-        hub.cfg.enable_load_based_split = true;
-        hub.cfg.detect_times = 2;
+        let mut cfg = SplitConfigManager::new(Arc::new(VersionTrack::new(SplitConfig {
+            enable_load_based_split: true,
+            detect_times: 2,
+            ..Default::default()
+        })));
+        let mut hub = AutoSplitController::new(cfg.clone(), 0, 1, None);
         let original = build_key_range(b"a", b"m", false);
         let moved = build_key_range(b"a", b"n", false);
         let hot = [(1, &original, 100)];
@@ -1303,6 +1306,21 @@ mod tests {
         let cooldown = Duration::from_secs(2 * hub.cfg.detect_times);
         hub.cpu_top_fallback_suppressions.get_mut(&peer).unwrap()[0].dispatched_at =
             Instant::now_coarse() - cooldown;
+        assert_eq!(detect(&mut hub, &hot), Some(1));
+
+        // Disabling load split clears the cooldown from the latest dispatch.
+        assert!(hub.should_suppress_cpu_top_fallback(peer, &original));
+        dispatch_split_cfg_change(
+            &mut cfg,
+            "enable_load_based_split",
+            ConfigValue::Bool(false),
+        );
+        assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
+        assert!(!hub.cfg.enable_load_based_split);
+        assert!(hub.cpu_top_fallback_suppressions.is_empty());
+
+        dispatch_split_cfg_change(&mut cfg, "enable_load_based_split", ConfigValue::Bool(true));
+        assert_eq!(hub.refresh_and_check_cfg(), SplitConfigChange::ResetStats);
         assert_eq!(detect(&mut hub, &hot), Some(1));
     }
 
@@ -2670,6 +2688,61 @@ mod tests {
             split_infos.is_empty(),
             "stale samples from before re-enable should not produce split suggestions"
         );
+    }
+
+    #[test]
+    fn test_flush_skips_hot_region_until_validator_enables_it() {
+        let mut hub = AutoSplitController::default();
+        hub.cfg.enable_load_based_split = true;
+        hub.cfg.qps_threshold = 1;
+        hub.cfg.sample_threshold = 2;
+        hub.cfg.detect_times = 1;
+
+        let region_id = 1;
+        let peer = RegionPeerId::new(region_id, region_id);
+        let split_key = Key::from_raw(b"z");
+        let mut read_stats = ReadStats::with_sample_num(2);
+        // Two point reads give the second key one read on each side.
+        for key in [Key::from_raw(b"a"), split_key.clone()] {
+            let encoded = key.as_encoded();
+            read_stats.add_query_num(
+                peer,
+                build_key_range(encoded, encoded, false),
+                QueryKind::Get,
+            );
+        }
+
+        let split_validator = SplitValidator::new();
+        let mut flush_hot_region = || {
+            let (mut ctx, read_rx, cpu_rx) =
+                new_auto_split_controller_ctx(vec![read_stats.clone()], vec![]);
+            hub.flush_with_thread_usage(
+                &mut ctx,
+                &read_rx,
+                &cpu_rx,
+                &split_validator,
+                ThreadUsage::default(),
+                ThreadUsage::default(),
+            )
+            .1
+        };
+        let assert_hot_region_splits = |splits: Vec<SplitInfo>| {
+            assert!(matches!(
+                splits.as_slice(),
+                [SplitInfo::SplitKey { peer: actual_peer, split_key: actual_key }]
+                    if *actual_peer == peer && *actual_key == split_key
+            ));
+        };
+
+        assert_hot_region_splits(flush_hot_region());
+        split_validator.disable(region_id);
+        assert!(flush_hot_region().is_empty());
+
+        // Disabling again keeps the region blocked until a single enable.
+        split_validator.disable(region_id);
+        assert!(flush_hot_region().is_empty());
+        split_validator.enable(region_id);
+        assert_hot_region_splits(flush_hot_region());
     }
 
     #[test]
