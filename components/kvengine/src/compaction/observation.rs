@@ -27,24 +27,28 @@ const MAX_INSPECTED_WAITERS: usize = 64;
 #[derive(Debug, Clone, Copy)]
 pub struct CompactionObservation {
     /// Lower bound on runnable pending compactions, capped at `num_compactors`.
-    pub eligible_waiting: usize,
+    pub waiting: usize,
     /// The pending queue exceeds the inspection budget.
     pub unclassified_waiters: bool,
-    /// In-flight scheduled compactions that have reached the client, local or
-    /// remote.
-    pub eligible_active: usize,
+    /// In-flight scheduled compactions with runnable work, including
+    /// metadata-only work.
+    pub active: usize,
     /// Active compactions that have started executing locally.
     pub local_running: usize,
     pub probe_started_at: Option<Instant>,
+    /// Latest end of eligible execution, regardless of its outcome.
+    pub last_activity_end_at: Option<Instant>,
+    /// Latest successful, non-obsolete result from the runner.
     pub last_success_at: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
 struct Activity {
     proposed_limit: usize,
-    eligible_active: usize,
+    active: usize,
     local_running: usize,
     probe_started_at: Option<Instant>,
+    last_activity_end_at: Option<Instant>,
     last_success_at: Option<Instant>,
 }
 
@@ -54,16 +58,17 @@ pub(super) struct CompactionObserver(Mutex<Activity>);
 impl CompactionObserver {
     pub(super) fn snapshot(
         &self,
-        eligible_waiting: usize,
+        waiting: usize,
         unclassified_waiters: bool,
     ) -> CompactionObservation {
         let activity = self.0.lock().unwrap();
         CompactionObservation {
-            eligible_waiting,
+            waiting,
             unclassified_waiters,
-            eligible_active: activity.eligible_active,
+            active: activity.active,
             local_running: activity.local_running,
             probe_started_at: activity.probe_started_at,
+            last_activity_end_at: activity.last_activity_end_at,
             last_success_at: activity.last_success_at,
         }
     }
@@ -79,11 +84,11 @@ tokio::task_local! {
     pub(super) static OBSERVED_COMPACTION: ObservedCompaction;
 }
 
-/// Track only scheduled work, and only once it reaches the client. The local
-/// part starts at actual execution, including legacy local fallback.
+/// Track scheduled, eligible work. Local slot accounting starts separately
+/// at actual local execution, including legacy local fallback.
 pub(super) struct ObservedCompaction {
     observer: Arc<CompactionObserver>,
-    reached_client: Cell<bool>,
+    active: Cell<bool>,
     local: Cell<bool>,
 }
 
@@ -91,23 +96,19 @@ impl ObservedCompaction {
     pub(super) fn new(observer: Arc<CompactionObserver>) -> Self {
         Self {
             observer,
-            reached_client: Cell::new(false),
+            active: Cell::new(false),
             local: Cell::new(false),
         }
     }
 
-    pub(super) fn reached_client(&self) -> bool {
-        self.reached_client.get()
-    }
-
-    pub(super) fn enter_client(&self) {
-        if !self.reached_client.replace(true) {
-            self.observer.0.lock().unwrap().eligible_active += 1;
+    pub(super) fn start(&self) {
+        if !self.active.replace(true) {
+            self.observer.0.lock().unwrap().active += 1;
         }
     }
 
     pub(super) fn start_local(&self) {
-        debug_assert!(self.reached_client());
+        debug_assert!(self.active.get());
         if self.local.replace(true) {
             return;
         }
@@ -123,11 +124,12 @@ impl ObservedCompaction {
 
 impl Drop for ObservedCompaction {
     fn drop(&mut self) {
-        if !self.reached_client.get() {
+        if !self.active.get() {
             return;
         }
         let mut activity = self.observer.0.lock().unwrap();
-        activity.eligible_active -= 1;
+        activity.active -= 1;
+        activity.last_activity_end_at = Some(Instant::now());
         if self.local.get() {
             activity.local_running -= 1;
         }
@@ -159,7 +161,7 @@ impl CompactRunner {
         // Until we estimate workload, count every runnable waiter. A backlog
         // of metadata-only move-downs can justify proposing a slot, but only
         // a real local start can exercise it.
-        let mut eligible_waiting = 0;
+        let mut waiting = 0;
         let unclassified_waiters = self.pending.len() > MAX_INSPECTED_WAITERS;
         for id_ver in self.pending.iter().take(MAX_INSPECTED_WAITERS) {
             if self.is_compacting(*id_ver) {
@@ -178,12 +180,12 @@ impl CompactRunner {
             {
                 continue;
             }
-            eligible_waiting += 1;
-            if eligible_waiting >= self.engine.opts.num_compactors {
+            waiting += 1;
+            if waiting >= self.engine.opts.num_compactors {
                 break;
             }
         }
-        Some(observer.snapshot(eligible_waiting, unclassified_waiters))
+        Some(observer.snapshot(waiting, unclassified_waiters))
     }
 
     pub(super) fn observe_success(&self) {
@@ -213,11 +215,11 @@ mod tests {
         runner.pending.insert(shard.id_ver());
 
         *shard.compaction_priority.write().unwrap() = None;
-        assert_eq!(runner.observe().unwrap().eligible_waiting, 0);
+        assert_eq!(runner.observe().unwrap().waiting, 0);
 
         *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::GcExtraFile);
         let work = runner.observe().unwrap();
-        assert_eq!(work.eligible_waiting, 1);
+        assert_eq!(work.waiting, 1);
         assert!(!work.unclassified_waiters);
         assert!(work.probe_started_at.is_none());
     }
@@ -226,7 +228,7 @@ mod tests {
     fn test_local_compaction_admission_counts_only_new_starts_in_the_added_slot() {
         let observer = Arc::new(CompactionObserver::default());
         let existing = ObservedCompaction::new(observer.clone());
-        existing.enter_client();
+        existing.start();
         existing.start_local();
         observer.set_proposed_limit(1);
         assert!(observer.snapshot(1, false).probe_started_at.is_none());
@@ -234,23 +236,26 @@ mod tests {
         // Legacy placement is unchanged even when already above the shadow
         // limit. Neither this start nor finishing the old task exercises K=1.
         let excess = ObservedCompaction::new(observer.clone());
-        excess.enter_client();
+        excess.start();
         excess.start_local();
         let work = observer.snapshot(1, false);
         assert_eq!(work.local_running, 2);
-        assert_eq!(work.eligible_active, 2);
+        assert_eq!(work.active, 2);
         drop(existing);
         let work = observer.snapshot(1, false);
         assert!(work.probe_started_at.is_none());
-        assert_eq!(work.eligible_active, 1);
+        assert_eq!(work.active, 1);
         drop(excess);
-        assert_eq!(observer.snapshot(1, false).eligible_active, 0);
+        let work = observer.snapshot(1, false);
+        assert_eq!(work.active, 0);
+        assert!(work.last_activity_end_at.is_some());
+        assert!(work.last_success_at.is_none());
 
         let next = ObservedCompaction::new(observer.clone());
-        next.enter_client();
+        next.start();
         let work = observer.snapshot(1, false);
         assert!(work.probe_started_at.is_none());
-        assert_eq!(work.eligible_active, 1);
+        assert_eq!(work.active, 1);
         assert_eq!(work.local_running, 0);
         next.start_local(); // a real local execution (including fallback)
         let started = observer.snapshot(1, false).probe_started_at.unwrap();
@@ -258,7 +263,8 @@ mod tests {
         let work = observer.snapshot(1, false);
         assert_eq!(work.probe_started_at, Some(started));
         assert_eq!(work.local_running, 0);
-        assert_eq!(work.eligible_active, 0);
+        assert_eq!(work.active, 0);
+        assert!(work.last_activity_end_at.unwrap() >= started);
         observer.set_proposed_limit(2);
         assert!(observer.snapshot(1, false).probe_started_at.is_none());
     }

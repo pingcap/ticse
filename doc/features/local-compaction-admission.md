@@ -22,16 +22,18 @@ stall-timeout = "5m"
   time and the effective CPU quota captured at startup, including fractional
   quotas. Changes to the CPU quota require a server restart for the controller
   to use the new quota. Missing, replayed, or reset samples break the window.
-  Use a resource control collection interval of at most one second. Resource
-  control itself may be disabled.
+  The monitor keeps all samples in the last 60 seconds plus the sample at or
+  immediately before that cutoff. Use a resource control collection interval
+  of at most one second. Resource control itself may be disabled.
 - The CPU thresholds are `resource-control.severity-threshold-stressed`
   (default 40%) and `resource-control.severity-threshold-critical` (default 70%).
   Both can be changed online and apply even when resource control is disabled.
 - The controller reports `critical_confirming` when a fresh 5-second CPU pressure
   reading is strictly above the critical threshold. After five continuous
   seconds above it, the controller reports `critical` and resets `K` to zero,
-  including during probe observation. A reading at or below the threshold,
-  a sampling gap, or a change to the critical threshold resets confirmation.
+  including during probe observation. A confirmed episode is retained across
+  polls even if CPU pressure recovers. A reading at or below the threshold, a
+  sampling gap, or a critical threshold change breaks ongoing confirmation.
 - Increasing `K` by one requires the 5-second pressure to be strictly below the
   critical threshold and the 60-second pressure to be strictly below the
   stressed threshold. Otherwise, with both windows available and no critical
@@ -39,19 +41,21 @@ stall-timeout = "5m"
   Growth also requires more eligible waiters than free local slots and no
   sustained backlog without a successful compaction for `stall-timeout`.
   Only a real local start in the added slot begins its 120-second observation.
-  Remote success alone cannot exercise a probe. An idle store discards the
-  proposal after 120 seconds with neither eligible waiting nor active work.
+  An idle store discards the proposal after 120 seconds with neither eligible
+  waiting nor active work. Work that ends between polls restarts that timer
+  even if it fails.
   After a retreat, retry delays start at 120 seconds and double up to 16 minutes.
 - The runner counts all runnable waiters in its bounded queue scan. Until
   workload estimation is available, even metadata-only move-downs can justify
-  proposing a slot. Move-downs bypass the compaction client, so they cannot
-  exercise that slot. A queue beyond the inspection budget cannot establish
-  that the store is idle.
+  proposing a slot. Successful local, remote, and metadata-only work all count
+  as queue progress, but only local execution can exercise a probe. A queue
+  beyond the inspection budget cannot establish that the store is idle.
 
 ## Canary checklist
 
-1. On a warm store, record foreground read latency and errors, eligible
-   compaction backlog, and compaction completion rate under representative load.
+1. On a warm store, record the effective CPU thresholds, foreground read
+   latency and errors, eligible compaction backlog, and compaction completion
+   rate under representative load. Compare periods with stable CPU capacity.
 2. Enable `dry-run` with `stall-timeout` derived from that run. Scrape
    `tikv_server_local_compaction_{proposed_limit,cpu_pressure_ratio,cpu_sample_age_seconds,decision}`
    alongside the existing CPU, gRPC, and compaction metrics. `NaN` means the

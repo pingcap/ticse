@@ -32,7 +32,6 @@ use resource_control::{TotalCpuMonitor, TotalCpuPressure};
 use tikv_util::{retry::sleep_async, worker::Worker};
 
 const TICK: Duration = Duration::from_secs(1);
-const CRITICAL_CONFIRMATION: Duration = Duration::from_secs(5);
 const OBSERVATION: Duration = Duration::from_secs(120);
 const MAX_BACKOFF: Duration = Duration::from_secs(960);
 
@@ -92,6 +91,7 @@ struct Policy {
     stall_timeout: Duration,
     idle_since: Option<Instant>,
     waiting_since: Option<Instant>,
+    last_handled_critical_at: Option<Instant>,
     cooldown_until: Option<Instant>,
     next_cooldown: Duration,
 }
@@ -104,6 +104,7 @@ impl Policy {
             stall_timeout,
             idle_since: None,
             waiting_since: None,
+            last_handled_critical_at: None,
             cooldown_until: None,
             next_cooldown: OBSERVATION,
         }
@@ -115,24 +116,29 @@ impl Policy {
         cpu: TotalCpuPressure,
         work: Option<CompactionObservation>,
     ) -> Reason {
-        let known_idle = work.is_some_and(|work| {
-            work.eligible_waiting == 0 && work.eligible_active == 0 && !work.unclassified_waiters
-        });
-        if !known_idle {
+        if let Some(idle) =
+            work.filter(|work| work.waiting == 0 && work.active == 0 && !work.unclassified_waiters)
+        {
+            let idle_since = self.idle_since.get_or_insert(now);
+            if let Some(ended) = idle.last_activity_end_at {
+                *idle_since = (*idle_since).max(ended);
+            }
+        } else {
             self.idle_since = None;
         }
         if let Some(work) = work {
-            if work.eligible_waiting > 0 {
+            if work.waiting > 0 {
                 self.waiting_since.get_or_insert(now);
             } else if !work.unclassified_waiters {
                 self.waiting_since = None;
             }
         }
 
-        if cpu
-            .critical_for
-            .is_some_and(|duration| duration >= CRITICAL_CONFIRMATION)
-        {
+        if let Some(confirmed_at) = cpu.last_critical_confirmation_at.filter(|&confirmed_at| {
+            self.last_handled_critical_at
+                .is_none_or(|handled| confirmed_at > handled)
+        }) {
+            self.last_handled_critical_at = Some(confirmed_at);
             if self.limit > 0 {
                 self.limit = 0;
                 self.cooldown_until = Some(now + self.next_cooldown);
@@ -140,9 +146,13 @@ impl Policy {
             }
             return Reason::critical;
         }
-        if known_idle
-            && now.duration_since(*self.idle_since.get_or_insert(now)) >= OBSERVATION
-            && self.limit > 0
+        if cpu.is_critical() {
+            return Reason::critical;
+        }
+        if self.limit > 0
+            && self
+                .idle_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= OBSERVATION)
         {
             self.limit = 0;
             return Reason::idle_reset;
@@ -162,7 +172,7 @@ impl Policy {
         let Some(work) = work else {
             return Reason::missing_work;
         };
-        if work.eligible_waiting > 0
+        if work.waiting > 0
             && self.waiting_since.is_some_and(|since| {
                 let progress = work
                     .last_success_at
@@ -185,7 +195,7 @@ impl Policy {
             return Reason::at_limit;
         }
         let unused = self.limit.saturating_sub(work.local_running);
-        if work.eligible_waiting <= unused {
+        if work.waiting <= unused {
             return if work.unclassified_waiters {
                 Reason::missing_work
             } else {
@@ -277,11 +287,12 @@ mod tests {
 
     fn work() -> CompactionObservation {
         CompactionObservation {
-            eligible_waiting: 4,
+            waiting: 4,
             unclassified_waiters: false,
-            eligible_active: 0,
+            active: 0,
             local_running: 0,
             probe_started_at: None,
+            last_activity_end_at: None,
             last_success_at: None,
         }
     }
@@ -315,7 +326,7 @@ mod tests {
                 );
             }
             work.probe_started_at = Some(started);
-            work.eligible_active = 1;
+            work.active = 1;
             work.local_running = 1;
             assert_eq!(
                 policy.evaluate(started + OBSERVATION / 2, cpu(0.25), Some(work)),
@@ -349,7 +360,7 @@ mod tests {
                 Reason::increased
             );
             work.probe_started_at = Some(at);
-            work.eligible_active = 1;
+            work.active = 1;
             work.local_running = 1;
             let mut critical = TotalCpuPressure {
                 ratio_5s: Some(0.75),
@@ -361,14 +372,15 @@ mod tests {
                 policy.evaluate(at + Duration::from_secs(4), critical, Some(work)),
                 Reason::critical_confirming
             );
-            at += CRITICAL_CONFIRMATION;
-            critical.critical_for = Some(CRITICAL_CONFIRMATION);
+            at += Duration::from_secs(5);
+            critical.critical_for = Some(Duration::from_secs(5));
+            critical.last_critical_confirmation_at = Some(at);
             assert_eq!(policy.evaluate(at, critical, None), Reason::critical);
             assert_eq!(policy.limit, 0);
             // Outstanding work isn't modified by the retreat.
             assert_eq!(work.local_running, 1);
             work.probe_started_at = None;
-            work.eligible_active = 0;
+            work.active = 0;
             work.local_running = 0;
             at += Duration::from_secs(expected_delay);
             assert_eq!(
@@ -376,6 +388,40 @@ mod tests {
                 Reason::cooldown
             );
         }
+    }
+
+    #[test]
+    fn test_local_compaction_admission_retreats_once_after_cpu_recovers_between_ticks() {
+        let mut policy = policy();
+        let start = Instant::now();
+        let work = Some(work());
+        assert_eq!(policy.evaluate(start, cpu(0.25), work), Reason::increased);
+
+        let recovered = TotalCpuPressure {
+            last_critical_confirmation_at: Some(start + TICK / 2),
+            ..cpu(0.25)
+        };
+        let retreated = start + TICK;
+        assert_eq!(
+            policy.evaluate(retreated, recovered, work),
+            Reason::critical
+        );
+        assert_eq!(policy.limit, 0);
+        assert_eq!(
+            policy.evaluate(retreated + TICK, recovered, work),
+            Reason::cooldown
+        );
+        let cooled_down = retreated + OBSERVATION;
+        assert_eq!(
+            policy.evaluate(cooled_down, recovered, work),
+            Reason::increased
+        );
+        assert_eq!(
+            policy.evaluate(cooled_down + TICK, recovered, work),
+            Reason::awaiting_start
+        );
+        assert_eq!(policy.limit, 1);
+        assert_eq!(policy.next_cooldown, OBSERVATION * 2);
     }
 
     #[test]
@@ -436,24 +482,54 @@ mod tests {
             policy.evaluate(start, cpu(0.25), Some(work)),
             Reason::increased
         );
-        work.eligible_waiting = 0;
-        work.unclassified_waiters = true;
+        work.waiting = 0;
         policy.evaluate(start + TICK, cpu(0.25), Some(work));
+        work.unclassified_waiters = true;
+        policy.evaluate(start + OBSERVATION / 2, cpu(0.25), Some(work));
         policy.evaluate(start + OBSERVATION, cpu(0.25), Some(work));
         assert_eq!(policy.limit, 1);
         work.unclassified_waiters = false;
         let idle = start + OBSERVATION + TICK;
         policy.evaluate(idle, TotalCpuPressure::default(), Some(work));
+        assert_eq!(policy.limit, 1);
         assert_eq!(
             policy.evaluate(idle + OBSERVATION, TotalCpuPressure::default(), Some(work)),
             Reason::idle_reset
         );
         assert_eq!(policy.limit, 0);
-        work.eligible_waiting = 1;
+        work.waiting = 1;
         assert_eq!(
             policy.evaluate(idle + OBSERVATION + TICK, cpu(0.25), Some(work)),
             Reason::increased
         );
         assert_eq!(policy.limit, 1);
+    }
+
+    #[test]
+    fn test_local_compaction_admission_restarts_idle_timer_after_work_between_ticks() {
+        let start = Instant::now();
+        let mut policy = policy();
+        let mut work = work();
+        assert_eq!(
+            policy.evaluate(start, cpu(0.25), Some(work)),
+            Reason::increased
+        );
+        work.waiting = 0;
+        let first_idle = start + TICK;
+        policy.evaluate(first_idle, cpu(0.25), Some(work));
+
+        // An attempt starts and ends between polls without any success.
+        let original_deadline = first_idle + OBSERVATION;
+        policy.evaluate(original_deadline - TICK, cpu(0.25), Some(work));
+        let ended = original_deadline - Duration::from_millis(100);
+        work.last_activity_end_at = Some(ended);
+        policy.evaluate(original_deadline, cpu(0.25), Some(work));
+        policy.evaluate(ended + OBSERVATION - TICK, cpu(0.25), Some(work));
+        assert_eq!(policy.limit, 1);
+        assert_eq!(
+            policy.evaluate(ended + OBSERVATION, cpu(0.25), Some(work)),
+            Reason::idle_reset
+        );
+        assert_eq!(policy.limit, 0);
     }
 }

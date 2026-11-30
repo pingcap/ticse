@@ -487,9 +487,6 @@ impl CompactionClient {
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
-        if self.observer.is_some() {
-            let _ = OBSERVED_COMPACTION.try_with(ObservedCompaction::enter_client);
-        }
         #[cfg(debug_assertions)]
         req.debug_assert_input_files_match_inputs();
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
@@ -1874,7 +1871,11 @@ impl Engine {
         fail_point!("kvengine_compact", |_| Some(Err(
             FallbackLocalCompactorDisabled
         )));
-        match shard.get_compaction_priority() {
+        let priority = shard.get_compaction_priority();
+        if self.comp_client.observer.is_some() && priority.is_some() {
+            let _ = OBSERVED_COMPACTION.try_with(ObservedCompaction::start);
+        }
+        match priority {
             Some(CompactionPriority::L0 {
                 file_candidate,
                 size_triggered,
@@ -9420,7 +9421,6 @@ pub(crate) enum CompactMsg {
     Finish {
         task_id: u64,
         id_ver: IdVer,
-        reached_client: bool,
         // This variant is too large(256 bytes). Box it to reduce size.
         result: Box<Option<Result<pb::ChangeSet>>>,
     },
@@ -9524,9 +9524,8 @@ impl CompactRunner {
                 CompactMsg::Finish {
                     task_id,
                     id_ver,
-                    reached_client,
                     result,
-                } => self.compaction_finished(id_ver, task_id, *result, reached_client),
+                } => self.compaction_finished(id_ver, task_id, *result),
 
                 CompactMsg::Applied(id_ver) => self.compaction_applied(id_ver),
 
@@ -9610,24 +9609,19 @@ impl CompactRunner {
         self.thread_pool
             .spawn(tikv_util::init_task_local(async move {
                 tikv_util::set_current_region(id_ver.id);
-                let (result, reached_client) = if let Some(observer) = &engine.comp_client.observer
-                {
+                let result = if let Some(observer) = &engine.comp_client.observer {
                     OBSERVED_COMPACTION
-                        .scope(ObservedCompaction::new(observer.clone()), async {
-                            let result = engine.compact(shard).await;
-                            (
-                                result,
-                                OBSERVED_COMPACTION.with(ObservedCompaction::reached_client),
-                            )
-                        })
+                        .scope(
+                            ObservedCompaction::new(observer.clone()),
+                            engine.compact(shard),
+                        )
                         .await
                 } else {
-                    (engine.compact(shard).await, false)
+                    engine.compact(shard).await
                 };
                 engine.send_compact_msg(CompactMsg::Finish {
                     task_id,
                     id_ver,
-                    reached_client,
                     result: Box::new(result),
                 });
             }));
@@ -9638,7 +9632,6 @@ impl CompactRunner {
         id_ver: IdVer,
         task_id: u64,
         result: Option<Result<pb::ChangeSet>>,
-        reached_client: bool,
     ) {
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
         let obsolete = match self.running.get(&id_ver) {
@@ -9663,9 +9656,7 @@ impl CompactRunner {
 
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
-                if reached_client {
-                    self.observe_success();
-                }
+                self.observe_success();
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["success"])
                     .inc();
@@ -10147,6 +10138,7 @@ mod tests {
         let (engine, _) =
             crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
                 opts.num_compactors = 1;
+                opts.observe_local_compaction = true;
             });
         let (_tx, rx) = tikv_util::mpsc::unbounded();
         let mut runner = CompactRunner::new(engine.engine.clone(), rx);
@@ -10165,10 +10157,11 @@ mod tests {
         assert!(runner.is_full());
         assert!(runner.running.get(&id_ver).unwrap().obsolete);
 
-        runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())), false);
+        runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
+        assert!(runner.observe().unwrap().last_success_at.is_none());
     }
 
     #[test]
@@ -10203,7 +10196,7 @@ mod tests {
                 runner
                     .running
                     .insert(id_ver, RunningCompaction { task_id, obsolete });
-                runner.compaction_finished(id_ver, task_id, Some(Ok(result.clone())), false);
+                runner.compaction_finished(id_ver, task_id, Some(Ok(result.clone())));
                 let family = prometheus::gather().into_iter().find(|family| {
                     family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"
                 });

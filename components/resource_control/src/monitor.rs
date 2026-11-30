@@ -110,7 +110,8 @@ impl TotalCpuMonitor {
         }
     }
 
-    /// Return the newest validated CPU windows and the age of their sample.
+    /// Return the newest validated CPU windows and the most recent confirmed
+    /// critical episode.
     pub fn pressure(&self, now: Instant) -> TotalCpuPressure {
         self.pressure
             .get()
@@ -125,8 +126,7 @@ const MAX_SAMPLE_AGE_INTERVALS: u32 = 2;
 const MAX_HISTORY_GAP_INTERVALS: u32 = 5;
 const SHORT_WINDOW: Duration = Duration::from_secs(5);
 const LONG_WINDOW: Duration = Duration::from_secs(60);
-// One anchor per second, plus room for the sample before the long window.
-const MAX_ANCHORS: usize = 62;
+const CRITICAL_CONFIRMATION: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 struct ProcessCpuSample {
@@ -135,7 +135,7 @@ struct ProcessCpuSample {
     cpu_time: f64,
 }
 
-/// Fresh wall-time-normalized CPU evidence, independent of the legacy ratio.
+/// Wall-time-normalized CPU evidence, independent of the legacy ratio.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TotalCpuPressure {
     pub sample_age: Option<Duration>,
@@ -148,15 +148,28 @@ pub struct TotalCpuPressure {
     /// Continuous time with fresh `ratio_5s` strictly above the critical
     /// threshold.
     pub critical_for: Option<Duration>,
+    /// When the most recent critical episode was confirmed, even after
+    /// recovery or a sampling gap.
+    pub last_critical_confirmation_at: Option<Instant>,
+}
+
+impl TotalCpuPressure {
+    /// Whether fresh pressure is still above the critical threshold after
+    /// confirmation.
+    pub fn is_critical(&self) -> bool {
+        self.critical_for
+            .is_some_and(|duration| duration >= CRITICAL_CONFIRMATION)
+    }
 }
 
 struct PressureHistory {
     cpu_cores: f64,
     stats_interval: Duration,
-    anchors: VecDeque<ProcessCpuSample>,
+    samples: VecDeque<ProcessCpuSample>,
     latest: Option<ProcessCpuSample>,
     severity_threshold: SeverityThreshold,
     critical_since: Option<Instant>,
+    last_critical_confirmation_at: Option<Instant>,
 }
 
 impl PressureHistory {
@@ -164,15 +177,16 @@ impl PressureHistory {
         Self {
             cpu_cores,
             stats_interval: SECOND,
-            anchors: VecDeque::with_capacity(MAX_ANCHORS),
+            samples: VecDeque::new(),
             latest: None,
             severity_threshold: SeverityThreshold::default(),
             critical_since: None,
+            last_critical_confirmation_at: None,
         }
     }
 
     fn reset(&mut self) {
-        self.anchors.clear();
+        self.samples.clear();
         self.critical_since = None;
     }
 
@@ -211,21 +225,26 @@ impl PressureHistory {
             }
         }
         self.latest = Some(sample);
-        if self
-            .anchors
-            .back()
-            .is_none_or(|previous| sample.at.duration_since(previous.at) >= SECOND)
-        {
-            if self.anchors.len() == MAX_ANCHORS {
-                self.anchors.pop_front();
+        self.samples.push_back(sample);
+        if let Some(cutoff) = sample.at.checked_sub(LONG_WINDOW) {
+            // Retain the newest sample at or before the cutoff as the baseline
+            // for the long window, plus every newer sample.
+            while self.samples.get(1).is_some_and(|older| older.at <= cutoff) {
+                self.samples.pop_front();
             }
-            self.anchors.push_back(sample);
         }
         if self
             .ratio(sample, SHORT_WINDOW)
             .is_some_and(|ratio| ratio > self.severity_threshold.critical)
         {
-            self.critical_since.get_or_insert(sample.at);
+            let since = *self.critical_since.get_or_insert(sample.at);
+            if sample.at.duration_since(since) >= CRITICAL_CONFIRMATION
+                && self
+                    .last_critical_confirmation_at
+                    .is_none_or(|confirmed| confirmed < since)
+            {
+                self.last_critical_confirmation_at = Some(sample.at);
+            }
         } else {
             self.critical_since = None;
         }
@@ -233,11 +252,8 @@ impl PressureHistory {
 
     fn ratio(&self, latest: ProcessCpuSample, window: Duration) -> Option<f64> {
         let cutoff = latest.at.checked_sub(window)?;
-        let older = self
-            .anchors
-            .iter()
-            .rev()
-            .find(|sample| sample.at <= cutoff)?;
+        let end = self.samples.partition_point(|sample| sample.at <= cutoff);
+        let older = self.samples.get(end.checked_sub(1)?)?;
         let elapsed = latest.at.duration_since(older.at);
         // Allow sampling jitter without letting old CPU usage dominate the window.
         if elapsed > window.saturating_mul(2) {
@@ -250,6 +266,7 @@ impl PressureHistory {
     fn pressure(&self, now: Instant) -> TotalCpuPressure {
         let mut pressure = TotalCpuPressure {
             severity_threshold: self.severity_threshold,
+            last_critical_confirmation_at: self.last_critical_confirmation_at,
             ..TotalCpuPressure::default()
         };
         let Some(latest) = self.latest else {
@@ -493,6 +510,49 @@ mod tests {
             Some(pressure.severity_threshold.critical)
         );
         assert_eq!(pressure.critical_for, None);
+        assert_eq!(pressure.last_critical_confirmation_at, None);
+    }
+
+    #[test]
+    fn test_pressure_retains_confirmation_after_recovery_between_polls() {
+        let mut history = PressureHistory::new(1.0);
+        history.stats_interval = Duration::from_millis(100);
+        let start = Instant::now();
+        let at = |tenths| start + Duration::from_millis(tenths * 100);
+
+        // Simulate a burst from 60.6s to 68.3s, with the controller polling
+        // at 69s and 70s.
+        for tick in 0u64..=700 {
+            history.record(ProcessCpuSample {
+                at: at(tick),
+                cpu_time: tick.min(683).saturating_sub(606) as f64 / 10.0,
+            });
+            if tick == 690 {
+                let pressure = history.pressure(at(tick));
+                assert!(pressure.critical_for.is_some());
+                assert!(!pressure.is_critical());
+                assert_eq!(pressure.last_critical_confirmation_at, None);
+            }
+        }
+
+        let recovered = history.pressure(at(700));
+        assert_eq!(recovered.critical_for, None);
+        let confirmed_at = recovered.last_critical_confirmation_at.unwrap();
+        assert!(confirmed_at > at(690) && confirmed_at < at(700));
+        let stale = history.pressure(at(703));
+        assert_eq!(stale.ratio_5s, None);
+        assert_eq!(stale.last_critical_confirmation_at, Some(confirmed_at));
+
+        // A new sustained episode replaces the previous confirmation.
+        for tick in 701..=810 {
+            history.record(ProcessCpuSample {
+                at: at(tick),
+                cpu_time: (77 + tick - 700) as f64 / 10.0,
+            });
+        }
+        let critical = history.pressure(at(810));
+        assert!(critical.is_critical());
+        assert!(critical.last_critical_confirmation_at.unwrap() > at(700));
     }
 
     #[test]
@@ -533,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pressure_uses_actual_elapsed_time_to_anchor_before_cutoff() {
+    fn test_pressure_uses_actual_elapsed_time_to_sample_before_cutoff() {
         let start = Instant::now();
         let mut history = PressureHistory::new(2.0);
         for (second, cpu_time) in [(0, 0.0), (4, 8.0), (6, 10.0), (10, 15.0)] {
@@ -546,22 +606,27 @@ mod tests {
     }
 
     #[test]
-    fn test_pressure_bounds_history_with_fast_jittered_samples() {
+    fn test_pressure_retains_all_samples_within_the_lookback() {
         let start = Instant::now();
         let mut history = PressureHistory::new(0.5);
         history.stats_interval = Duration::from_millis(97);
+        let elapsed_at = |n: u64| Duration::from_millis(n * 97);
         for n in 0..=700 {
-            let elapsed = Duration::from_millis(n * 97);
+            let elapsed = elapsed_at(n);
             history.record(ProcessCpuSample {
                 at: start + elapsed,
-                cpu_time: 0.25 * elapsed.as_secs_f64(),
+                cpu_time: elapsed.as_secs_f64().powi(2) / 1000.0,
             });
         }
         let latest = history.latest.unwrap();
         let pressure = history.pressure(latest.at);
-        assert!((pressure.ratio_5s.unwrap() - 0.5).abs() < 1e-12);
-        assert!((pressure.ratio_60s.unwrap() - 0.5).abs() < 1e-12);
-        assert!(history.anchors.len() <= MAX_ANCHORS);
+        // The 5s and 60s cutoffs are 52 and 619 samples behind the latest.
+        let expected_ratio =
+            |baseline| (elapsed_at(700) + elapsed_at(baseline)).as_secs_f64() / 500.0;
+        assert!((pressure.ratio_5s.unwrap() - expected_ratio(648)).abs() < 1e-12);
+        assert!((pressure.ratio_60s.unwrap() - expected_ratio(81)).abs() < 1e-12);
+        assert_eq!(history.samples.len(), 620);
+        assert_eq!(history.samples[0].at, start + elapsed_at(81));
         assert!(
             history
                 .pressure(latest.at + Duration::from_millis(195))
