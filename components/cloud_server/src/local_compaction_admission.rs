@@ -128,7 +128,7 @@ impl Policy {
         work: Option<CompactionObservation>,
     ) -> Reason {
         let known_idle = work.is_some_and(|work| {
-            work.eligible_waiting == 0 && !work.eligible_active && !work.unclassified_waiters
+            work.eligible_waiting == 0 && work.eligible_active == 0 && !work.unclassified_waiters
         });
         if !known_idle {
             self.idle_since = None;
@@ -300,7 +300,7 @@ mod tests {
         CompactionObservation {
             eligible_waiting: 4,
             unclassified_waiters: false,
-            eligible_active: false,
+            eligible_active: 0,
             local_running: 0,
             probe_started_at: None,
             last_success_at: None,
@@ -336,6 +336,7 @@ mod tests {
                 );
             }
             work.probe_started_at = Some(started);
+            work.eligible_active = 1;
             work.local_running = 1;
             assert_eq!(
                 policy.evaluate(started + OBSERVATION / 2, cpu(0.25), Some(work)),
@@ -369,6 +370,7 @@ mod tests {
                 Reason::Increased
             );
             work.probe_started_at = Some(at);
+            work.eligible_active = 1;
             work.local_running = 1;
             let mut critical = TotalCpuPressure {
                 ratio_5s: Some(0.75),
@@ -387,6 +389,7 @@ mod tests {
             // Outstanding work isn't modified by the retreat.
             assert_eq!(work.local_running, 1);
             work.probe_started_at = None;
+            work.eligible_active = 0;
             work.local_running = 0;
             at += Duration::from_secs(expected_delay);
             assert_eq!(

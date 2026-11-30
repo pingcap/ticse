@@ -30,7 +30,10 @@ pub struct CompactionObservation {
     pub eligible_waiting: usize,
     /// The pending queue exceeds the inspection budget.
     pub unclassified_waiters: bool,
-    pub eligible_active: bool,
+    /// In-flight scheduled compactions that have reached the client, local or
+    /// remote.
+    pub eligible_active: usize,
+    /// Active compactions that have started executing locally.
     pub local_running: usize,
     pub probe_started_at: Option<Instant>,
     pub last_success_at: Option<Instant>,
@@ -58,7 +61,7 @@ impl CompactionObserver {
         CompactionObservation {
             eligible_waiting,
             unclassified_waiters,
-            eligible_active: activity.eligible_active != 0,
+            eligible_active: activity.eligible_active,
             local_running: activity.local_running,
             probe_started_at: activity.probe_started_at,
             last_success_at: activity.last_success_at,
@@ -233,21 +236,29 @@ mod tests {
         let excess = ObservedCompaction::new(observer.clone());
         excess.enter_client();
         excess.start_local();
-        assert_eq!(observer.snapshot(1, false).local_running, 2);
+        let work = observer.snapshot(1, false);
+        assert_eq!(work.local_running, 2);
+        assert_eq!(work.eligible_active, 2);
         drop(existing);
-        assert!(observer.snapshot(1, false).probe_started_at.is_none());
+        let work = observer.snapshot(1, false);
+        assert!(work.probe_started_at.is_none());
+        assert_eq!(work.eligible_active, 1);
         drop(excess);
+        assert_eq!(observer.snapshot(1, false).eligible_active, 0);
 
         let next = ObservedCompaction::new(observer.clone());
         next.enter_client();
-        assert!(observer.snapshot(1, false).probe_started_at.is_none());
+        let work = observer.snapshot(1, false);
+        assert!(work.probe_started_at.is_none());
+        assert_eq!(work.eligible_active, 1);
+        assert_eq!(work.local_running, 0);
         next.start_local(); // a real local execution (including fallback)
         let started = observer.snapshot(1, false).probe_started_at.unwrap();
         drop(next);
         let work = observer.snapshot(1, false);
         assert_eq!(work.probe_started_at, Some(started));
         assert_eq!(work.local_running, 0);
-        assert!(!work.eligible_active);
+        assert_eq!(work.eligible_active, 0);
         observer.set_proposed_limit(2);
         assert!(observer.snapshot(1, false).probe_started_at.is_none());
     }
