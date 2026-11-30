@@ -419,10 +419,7 @@ impl S3Fifo {
                     wanted,
                     target_total,
                     shrink_step,
-                } => {
-                    let targets = split_keyspace_caps(&self.keyspace_caps(), &wanted, target_total);
-                    self.set_keyspace_targets(&targets, shrink_step);
-                }
+                } => self.reconcile_keyspace_caps(&wanted, target_total, shrink_step),
                 FifoTask::SavedToMainStore(ident, _task_counter) => {
                     self.post_move_item_to_store(ident);
                 }
@@ -707,6 +704,16 @@ impl S3Fifo {
         self.update_main_queue_metrics();
     }
 
+    fn reconcile_keyspace_caps(
+        &mut self,
+        wanted: &HashMap<u32, i64>,
+        target_total: i64,
+        shrink_step: i64,
+    ) {
+        let targets = split_keyspace_caps(&self.keyspace_caps(), wanted, target_total);
+        self.set_keyspace_targets(&targets, shrink_step);
+    }
+
     fn keyspace_caps(&self) -> HashMap<u32, i64> {
         self.queue_state
             .main_queues
@@ -877,11 +884,11 @@ impl S3Fifo {
 
 /// Returns the next capacity of each keyspace queue in `current`.
 ///
-/// A queue above its target (0 without one) shrinks by at most `shrink_step`.
-/// A queue below its target grows by shortfall into the room left under
-/// `max(sum of targets, current total)`. So when the node is over its target,
-/// growing queues take what shrinking queues free, and the total only drops
-/// after they are full.
+/// Queues above their targets (0 without one) release `shrink_step` per
+/// shrinking queue per round, split by distance, so they keep their proportions
+/// and finish together. Queues below their targets grow by shortfall into the
+/// room under `max(sum of targets, current total)`, so the total only drops
+/// after growing queues take what shrinking queues free.
 fn next_keyspace_caps(
     current: &HashMap<u32, i64>,
     targets: &HashMap<u32, i64>,
@@ -891,13 +898,22 @@ fn next_keyspace_caps(
     let target_total: i128 = targets.values().map(|&cap| i128::from(cap)).sum();
     let current_total: i128 = current.values().map(|&cap| i128::from(cap)).sum();
     let shrink_step = i128::from(shrink_step);
+    let excess_of = |keyspace_id, cap: i64| (i128::from(cap) - target_of(keyspace_id)).max(0);
+    let excesses: Vec<i128> = current
+        .iter()
+        .map(|(&id, &cap)| excess_of(id, cap))
+        .collect();
+    let excess_total: i128 = excesses.iter().sum();
+    let shrinking_count = excesses.iter().filter(|&&excess| excess > 0).count() as i128;
+    let release = (shrink_step * shrinking_count).min(excess_total);
     let mut next = HashMap::with_capacity(current.len());
     let mut shortfalls = Vec::new();
     for (&keyspace_id, &cap) in current {
+        let excess = excess_of(keyspace_id, cap);
         let cap = i128::from(cap);
         let target = target_of(keyspace_id);
-        if target < cap {
-            next.insert(keyspace_id, (cap - shrink_step).max(target));
+        if excess > 0 {
+            next.insert(keyspace_id, cap - excess * release / excess_total);
         } else {
             next.insert(keyspace_id, cap);
             if target > cap {
@@ -2010,7 +2026,16 @@ mod tests {
     }
 
     #[test]
-    fn test_next_keyspace_caps_shrinks_by_step_and_grows_into_freed_room() {
+    fn test_next_keyspace_caps_shrinks_together_and_grows_into_freed_room() {
+        // Two queues over their targets release 4 each per round in total,
+        // split by distance to target (40:10), so the 80:20 split holds.
+        let caps = next_keyspace_caps(
+            &HashMap::from([(1, 80), (2, 20)]),
+            &HashMap::from([(1, 40), (2, 10)]),
+            4,
+        );
+        assert_eq!(caps, HashMap::from([(1, 74), (2, 19)]));
+
         // A shrinks from 400 to 80 by one step; B is at its target and does
         // not take the slack.
         let caps = next_keyspace_caps(
@@ -2086,6 +2111,75 @@ mod tests {
             split_keyspace_caps(&current, &wanted, 80),
             HashMap::from([(1, 48), (2, 32)])
         );
+    }
+
+    #[test]
+    fn test_multi_round_node_shrink_keeps_keyspace_proportions() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
+        fifo.restore_keyspaces(Vec::new());
+        admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, 0));
+        admit_keyspace_segment(&mut fifo, &ctx, 2, keyspace_ident(2, 0));
+        let gib = 1_i64 << 30;
+        fifo.set_keyspace_targets(&HashMap::from([(1, 80 * gib), (2, 20 * gib)]), i64::MAX);
+        let assert_caps_near = |fifo: &S3Fifo, expected: [i64; 2]| {
+            let caps = fifo.keyspace_caps();
+            for (keyspace_id, expected) in [(1, expected[0]), (2, expected[1])] {
+                // Integer division may leave a few bytes per round.
+                assert!((caps[&keyspace_id] - expected).abs() <= 64, "{:?}", caps);
+            }
+        };
+
+        // The node total drops from 100 to 50 GiB while both keyspaces still
+        // want 80. Shrinking takes several rounds and keeps the 80:20 split.
+        let wanted = HashMap::from([(1, 80 * gib), (2, 80 * gib)]);
+        for _ in 0..3 {
+            fifo.reconcile_keyspace_caps(&wanted, 50 * gib, 4 * gib);
+        }
+        let caps = fifo.keyspace_caps();
+        assert!((caps[&1] - 4 * caps[&2]).abs() <= 64, "{:?}", caps);
+        for _ in 0..20 {
+            fifo.reconcile_keyspace_caps(&wanted, 50 * gib, 4 * gib);
+        }
+        assert_caps_near(&fifo, [40 * gib, 10 * gib]);
+
+        // The budget recovers to 70 GiB, still below what the queues held
+        // before: the split stays 80:20 and keyspace 2 does not grow at
+        // keyspace 1's expense.
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
+        fifo.restore_keyspaces(Vec::new());
+        admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, 0));
+        admit_keyspace_segment(&mut fifo, &ctx, 2, keyspace_ident(2, 0));
+        fifo.set_keyspace_targets(&HashMap::from([(1, 80 * gib), (2, 20 * gib)]), i64::MAX);
+        for _ in 0..3 {
+            fifo.reconcile_keyspace_caps(&wanted, 50 * gib, 4 * gib);
+        }
+        for _ in 0..20 {
+            fifo.reconcile_keyspace_caps(&wanted, 70 * gib, 4 * gib);
+        }
+        assert_caps_near(&fifo, [56 * gib, 14 * gib]);
+    }
+
+    #[test]
+    fn test_reverted_ratio_cut_keeps_live_keyspace_cap() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
+        fifo.restore_keyspaces(Vec::new());
+        admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, 0));
+        admit_keyspace_segment(&mut fifo, &ctx, 2, keyspace_ident(2, 0));
+        fifo.set_keyspace_targets(&HashMap::from([(1, 80), (2, 20)]), i64::MAX);
+
+        // Keyspace 1 cuts its ratio for one round and gives 4 to keyspace 2,
+        // then restores it on a node that is not over budget.
+        fifo.reconcile_keyspace_caps(&HashMap::from([(1, 0), (2, 100)]), 100, 4);
+        assert_eq!(fifo.keyspace_caps(), HashMap::from([(1, 76), (2, 24)]));
+        let wanted = HashMap::from([(1, 80), (2, 100)]);
+        for _ in 0..20 {
+            fifo.reconcile_keyspace_caps(&wanted, 100, 4);
+        }
+        assert_eq!(fifo.keyspace_caps(), HashMap::from([(1, 76), (2, 24)]));
     }
 
     #[test]

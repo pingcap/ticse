@@ -1435,7 +1435,7 @@ impl IaManagerCore {
         available: u64,
     ) -> Result<()> {
         if self.keyspace_isolation_enabled() {
-            self.notify_keyspace_data_sizes(total_data_size, keyspace_data_sizes, total, available)
+            self.notify_keyspace_data_sizes(keyspace_data_sizes, total, available)
         } else {
             self.notify_total_data_size(total_data_size, total, available)
         }
@@ -1477,7 +1477,6 @@ impl IaManagerCore {
     /// finishes and keyspace ratios are synced.
     fn notify_keyspace_data_sizes(
         &self,
-        total_data_size: u64,
         data_sizes: &HashMap<u32, u64>,
         total: u64,
         available: u64,
@@ -1499,10 +1498,10 @@ impl IaManagerCore {
         let wanted_total = wanted
             .values()
             .fold(0_i64, |sum, &cap| sum.saturating_add(cap));
-        // Size the shared small queue from the node's IA data and the global
-        // ratio, so one keyspace's ratio never changes another's hit rate.
+        // Size the shared small queue from all keyspaces' IA data and the
+        // global ratio, so one keyspace's ratio never changes another's hit rate.
         let small_queue_basis = Self::desired_main_queue_cap(
-            total_data_size,
+            data_sizes.values().sum(),
             self.opts.cache_cap_to_total_data_size_ratio.load(),
         );
         let target_total = self.apply_keyspace_isolation_capacity(
@@ -5415,7 +5414,7 @@ pub mod tests {
         ratios.synced.store(true, Ordering::Relaxed);
         mgr.set_keyspace_cache_ratios(Box::new(ratios)).unwrap();
         let caps = mgr.cache_queue_capacities();
-        mgr.notify_keyspace_data_sizes(GIB, &HashMap::from([(301, GIB)]), 0, 0)
+        mgr.notify_keyspace_data_sizes(&HashMap::from([(301, GIB)]), 0, 0)
             .unwrap();
         assert_eq!(mgr.cache_queue_capacities(), caps);
 
@@ -5451,29 +5450,25 @@ pub mod tests {
         // No reconciliation without a ratio source, or before it syncs.
         let sizes = HashMap::from([(401, 800 * GIB), (402, 100 * GIB)]);
         let caps = mgr.cache_queue_capacities();
-        mgr.notify_keyspace_data_sizes(900 * GIB, &sizes, 0, 0)
-            .unwrap();
+        mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
         assert_eq!(mgr.cache_queue_capacities(), caps);
         let ratios = Arc::new(TestCacheRatios::default());
         mgr.set_keyspace_cache_ratios(Box::new(ratios.clone()))
             .unwrap();
-        mgr.notify_keyspace_data_sizes(900 * GIB, &sizes, 0, 0)
-            .unwrap();
+        mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
         assert_eq!(mgr.cache_queue_capacities(), caps);
 
         // A: 800 GiB * 0.5, B: 100 GiB * 0.2. The 420 GiB total fits disk-cap.
         *ratios.ratios.lock().unwrap() = HashMap::from([(401, 0.5), (402, 0.2)]);
         ratios.synced.store(true, Ordering::Relaxed);
-        mgr.notify_keyspace_data_sizes(900 * GIB, &sizes, 0, 0)
-            .unwrap();
+        mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
         flush_fifo(&mgr);
         assert_eq!(mgr.cache_queue_capacities().1, (420 * GIB) as i64);
 
         // A 210 GiB disk-cap halves the node total.
         mgr.update_cache_capacity(100_u64.into(), (210 * GIB).into())
             .unwrap();
-        mgr.notify_keyspace_data_sizes(900 * GIB, &sizes, 0, 0)
-            .unwrap();
+        mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
         flush_fifo(&mgr);
         assert_eq!(mgr.cache_queue_capacities().1, (210 * GIB) as i64);
         assert!(mgr.set_keyspace_cache_ratios(Box::new(ratios)).is_err());
@@ -5493,16 +5488,14 @@ pub mod tests {
         let sizes = HashMap::from([(401, 800 * GIB), (402, 100 * GIB)]);
         // The small queue moves toward its target one bounded step per round.
         for _ in 0..100 {
-            mgr.notify_keyspace_data_sizes(900 * GIB, &sizes, 0, 0)
-                .unwrap();
+            mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
         }
         let small_cap = mgr.cache_queue_capacities().0;
 
         // Lowering keyspace 401's ratio must not resize the small queue that
         // keyspace 402 shares.
         ratios.ratios.lock().unwrap().insert(401, 0.1);
-        mgr.notify_keyspace_data_sizes(900 * GIB, &sizes, 0, 0)
-            .unwrap();
+        mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
         assert_eq!(mgr.cache_queue_capacities().0, small_cap);
     }
 

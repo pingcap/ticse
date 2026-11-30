@@ -664,7 +664,8 @@ pub struct IaConfig {
     pub dynamic_capacity: bool,
     pub cache_cap_to_total_data_size_ratio: f64,
     /// Maximum main-queue capacity decrease applied by one periodic
-    /// reconciliation. The small queue uses a proportional step.
+    /// reconciliation, per shrinking keyspace queue with keyspace isolation.
+    /// The small queue uses a proportional step.
     pub cache_capacity_shrink_step: ReadableSize,
     /// Give each keyspace its own main queue with a capacity derived from the
     /// keyspace `ia_cache_ratio` in PD keyspace meta, which TiKV then watches

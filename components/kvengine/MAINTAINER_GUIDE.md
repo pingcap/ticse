@@ -1679,7 +1679,9 @@ Why:
   bounds the work submitted by the existing full trim.
 - `keyspace-isolation` (restart-only, default off; takes effect only with
   `dynamic-capacity`, so storage nodes can use it and the cloud worker cannot)
-  gives each keyspace its own main queue; the small queue stays shared. A keyspace with local IA data wants
+  gives each keyspace its own main queue; the small queue stays shared and is
+  sized from the keyspaces' IA data and the global ratio, so one keyspace's
+  ratio never resizes it. A keyspace with local IA data wants
   `ia_size * ratio` with no floor, so its cache never exceeds what its ratio pays for, where `ia_size` counts IA-class row data
   plus columnar, vector index and FTS files (always IA files), and the ratio is `ia_cache_ratio` in
   PD keyspace meta (0 to 1; other values count as unset; kept in sync by cloud_server through `WatchKeyspaces`,
@@ -1692,8 +1694,10 @@ Why:
   waits for the control plane to expand the disk instead. Only when the node
   target drops below the kept total (non-cache data growth, a lower
   disk-cap) do all keyspaces shrink in proportion. The FIFO thread moves each queue toward its
-  target: a shrink is at most `cache-capacity-shrink-step` per keyspace per
-  round, and growth only uses room under `max(target total, current total)`,
+  target: shrinking queues release `cache-capacity-shrink-step` per shrinking
+  queue per round in total, split by distance to target so they keep their
+  proportions and finish together, and growth only uses room under
+  `max(target total, current total)`,
   so no keyspace grows past its target while another is still shrinking. The
   live main cap is the sum of the keyspace caps. New queues start at the lesser
   of 256 segments, their last target, and room under the node target; after
