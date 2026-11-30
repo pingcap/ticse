@@ -187,9 +187,11 @@ impl ReplayRegion {
         drop(data);
         match read.block.entry_type {
             BlockEntryType::Preprocess => {
-                self.replayer
-                    .preprocess_block(entries, read.block.first_index, read.block.last_index)
-                    .await?
+                self.replayer.preprocess_block(
+                    entries,
+                    read.block.first_index,
+                    read.block.last_index,
+                )?;
             }
             BlockEntryType::Ordinary => self.replayer.replay_tail_block(entries).await?,
             BlockEntryType::Invalid => unreachable!("block class checked before admission"),
@@ -200,15 +202,16 @@ impl ReplayRegion {
     /// Captures the current phase's position and file layout without advancing
     /// replay, sealing input, or changing the actor's state.
     fn current(&self) -> RegionProgress {
-        let snapshot = self.replayer.snapshot();
         let mut region_meta = self.region_meta.clone();
         let state = region_meta.mut_state();
+        let consumed_index = self.replayer.consumed_index();
+        let snapshot = self.replayer.snapshot();
         let mut dependencies = state.take_dependency_objects().into_vec();
         dependencies.retain(|dependency| dependency.index > snapshot.index);
         state.set_dependency_objects(dependencies.into());
         state.set_initial_snapshot(snapshot);
         RegionProgress {
-            consumed_index: self.replayer.consumed_index(),
+            consumed_index,
             region_meta,
         }
     }

@@ -1,20 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::VecDeque, convert::TryFrom, sync::Arc};
+use std::{collections::VecDeque, sync::Arc};
 
 use bytes::Buf;
-use kvengine::{
-    Engine, FilePrepareType, PrepareOpts, ShardMeta,
-    dfs::Options as DfsOptions,
-    table::{
-        BoundedDataSet, ChecksumType, Error as TableError, SnapVersion, add_property,
-        sstable::{
-            FOOTER_SIZE, Footer, MAGIC_NUMBER, MAGIC_NUMBER_SPLIT_L0, PROP_KEY_SNAP_VERSION,
-            parse_prop_data, validate_checksum,
-        },
-    },
-    util::new_l0_create_pb,
-};
+use kvengine::{Engine, FilePrepareType, PrepareOpts, ShardMeta};
 use kvproto::metapb;
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -136,7 +125,6 @@ impl Replayer {
                 region: Some(region),
                 store_id,
                 applier: None,
-                pending_ingest: None,
                 sequence,
                 final_term: initial_snapshot_term,
                 stats,
@@ -152,8 +140,7 @@ impl Replayer {
 
     /// Preprocesses a classified block. Its directory certifies the complete
     /// publication range, while only metadata-bearing entries are materialized.
-    /// Await each required ingest rewrite to preserve the Region's entry order.
-    pub async fn preprocess_block(
+    pub fn preprocess_block(
         &mut self,
         entries: Vec<eraftpb::Entry>,
         first_index: u64,
@@ -193,11 +180,7 @@ impl Replayer {
             self.region.stats.record_entry(&entry);
             tikv_util::set_current_region(self.region_id());
             self.region
-                .preprocess_entry(&mut self.context, &mut entry)
-                .await?;
-            self.region
-                .prepare_ingest(&self.context.apply.engine)
-                .await?;
+                .preprocess_entry(&mut self.context, &mut entry)?;
             self.tail.push(entry);
         }
         let end = last_index.min(self.region.sequence.exported_index);
@@ -325,65 +308,6 @@ impl Replayer {
     }
 }
 
-// Rewrite only the metadata tail. Keeping every data/index byte and its offset
-// also preserves encrypted blocks' origin_fid and IV inputs under the new ID.
-async fn rewrite_ingest_as_l0(
-    engine: &Engine,
-    table: kvenginepb::TableCreate,
-    snap_version: SnapVersion,
-    opts: DfsOptions,
-) -> kvengine::Result<kvenginepb::L0Create> {
-    let original = engine.fs.read_file(table.id, opts).await?;
-    // A corrupt source SST can have a truncated footer or invalid offsets.
-    let footer_start = original
-        .len()
-        .checked_sub(FOOTER_SIZE)
-        .ok_or(TableError::InvalidFileSize)?;
-    let mut footer = Footer::default();
-    footer.unmarshal(&original[footer_start..]);
-    if !matches!(footer.magic, MAGIC_NUMBER | MAGIC_NUMBER_SPLIT_L0) {
-        return Err(TableError::InvalidMagicNumber.into());
-    }
-    footer.validate_offsets(original.len())?;
-    let properties_start = footer.properties_offset as usize;
-    // Reject source corruption before the rewrite replaces the checksum.
-    validate_checksum(table.id, &original[properties_start..footer_start], &footer)?;
-    let version = snap_version.into_inner().to_le_bytes();
-    let mut properties = &original[properties_start + 4..footer_start];
-    let mut version_offset = None;
-    while !properties.is_empty() {
-        let (key, value, remaining) = parse_prop_data(properties)?;
-        if key == PROP_KEY_SNAP_VERSION {
-            // A malformed version can overrun its property during the rewrite.
-            if value.len() != version.len() {
-                return Err(TableError::InvalidFileSize.into());
-            }
-            version_offset = Some(footer_start - remaining.len() - value.len());
-            break;
-        }
-        properties = remaining;
-    }
-    let mut data =
-        Vec::with_capacity(original.len() + 2 + PROP_KEY_SNAP_VERSION.len() + 4 + version.len());
-    data.extend_from_slice(&original[..footer_start]);
-    drop(original);
-    if let Some(offset) = version_offset {
-        data[offset..offset + version.len()].copy_from_slice(&version);
-    } else {
-        add_property(&mut data, PROP_KEY_SNAP_VERSION, &version);
-    }
-    let checksum =
-        ChecksumType::try_from(footer.checksum_type)?.checksum(&data[properties_start + 4..]);
-    data[properties_start..properties_start + 4].copy_from_slice(&checksum.to_le_bytes());
-    footer.magic = MAGIC_NUMBER_SPLIT_L0;
-    footer.marshal(&mut data);
-
-    let id = engine.alloc_file_id().await?;
-    let l0 = new_l0_create_pb(id, table.smallest, table.biggest, data.len() as u32);
-    engine.fs.create(id, data.into(), opts).await?;
-    Ok(l0)
-}
-
 /// Owns one Region's metadata while applying source entries in order.
 struct Applier {
     logical_meta: Option<ShardMeta>,
@@ -391,15 +315,13 @@ struct Applier {
     region: Option<metapb::Region>,
     store_id: u64,
     applier: Option<RfApplier>,
-    // Source-accepted ingest awaiting rewrite for the retained target layout.
-    pending_ingest: Option<kvenginepb::ChangeSet>,
     sequence: Progress,
     final_term: u64,
     stats: ReplayStats,
 }
 
 impl Applier {
-    async fn preprocess_entry(
+    fn preprocess_entry(
         &mut self,
         ctx: &mut ReplayContext,
         entry: &mut eraftpb::Entry,
@@ -435,43 +357,11 @@ impl Applier {
             destroying: &mut Default::default(),
             scene: PreprocessScene::RaftGroupReplay {
                 target_meta: &mut self.meta,
-                ingest: &mut self.pending_ingest,
             },
         };
         preprocess
             .preprocess_raft_group_entry(&mut preprocess_ctx, entry)
             .map_err(|err| kvengine::Error::ErrOpen(err.to_string()))
-    }
-
-    async fn prepare_ingest(&mut self, engine: &Engine) -> kvengine::Result<()> {
-        let Some(mut cs) = self.pending_ingest.take() else {
-            return Ok(());
-        };
-        let opts = DfsOptions::default().with_shard(self.meta.id, self.meta.ver);
-        // TODO: This minimal fallback does not repair source memtable/ingest
-        // version-order violations (e.g. memtable k@20 shadows ingested k@30).
-        // A delayed flush can also carry k@40 with a snap_version below this
-        // k@30 ingest's index; promoting ingest to L0 then changes precedence.
-        // That delayed-flush ordering case is intentionally deferred.
-        let snap_version = SnapVersion::new(self.meta.base_version, cs.sequence);
-        let files = cs.mut_ingest_files();
-        for table in files.take_table_creates().into_iter() {
-            // Source and target may have different LSM layouts. SSTs that do
-            // not fit the target layout are rewritten as L0. This is uncommon:
-            // most ingests land in L3, with no existing SST data in their range.
-            if self.meta.all_files().contains_key(&table.id)
-                || table.level <= self.meta.get_ingest_level(table.data_bound())
-            {
-                files.mut_table_creates().push(table);
-                continue;
-            }
-            files
-                .mut_l0_creates()
-                .push(rewrite_ingest_as_l0(engine, table, snap_version, opts).await?);
-        }
-        tikv_util::set_current_region(self.meta.id);
-        self.meta.apply_change_set(&cs);
-        Ok(())
     }
 
     fn load_snapshot(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
@@ -761,9 +651,7 @@ mod tests {
         runtime
             .block_on(tikv_util::init_task_local(async move {
                 let mut replayer = Replayer::new(&engine, raft, region, meta, target)?;
-                replayer
-                    .preprocess_block(entries, first_index, target)
-                    .await?;
+                replayer.preprocess_block(entries, first_index, target)?;
                 replayer.begin_tail().await?;
                 assert!(engine.get_txn_chunk_manager().get(chunk_id).is_none());
                 replayer.finish_tail().await

@@ -1242,11 +1242,8 @@ Recover handler overview.
   source layout, including compactions, while its restore target retains their
   inputs because compaction outputs are unavailable. Their mutable properties
   must be independent: source cleanup must leave target delete prefixes pending.
-  Retained inputs can hide a source-accepted ingest. Replay rewrites conflicting
-  SSTs as WRITE-only L0s under new IDs, preserving data/index bytes. Their
-  synthetic version follows the ingest index. Correctness against delayed
-  source flushes in the current cluster relies on external write exclusion
-  for overlapping ingest ranges.
+  The initial snapshot's metadata sequence covers accepted ingest changes for
+  shared ChangeSet deduplication, even when the data sequence leaves writes to replay.
   Region-owned preprocess and apply contexts remain valid across yields and
   worker migration. Blocking sections let snapshot preparation and apply
   fetch uncached transaction chunks through the synchronous engine APIs.

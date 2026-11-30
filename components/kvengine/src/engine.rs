@@ -636,11 +636,6 @@ impl Drop for EngineCore {
 }
 
 impl EngineCore {
-    /// Allocates a fresh file ID from the engine's shared allocator.
-    pub async fn alloc_file_id(&self) -> Result<u64> {
-        Ok(self.id_allocator.alloc_id_async(1).await?[0])
-    }
-
     pub fn set_engine_id(&self, engine_id: u64) {
         self.engine_id.store(engine_id, Ordering::Release);
     }

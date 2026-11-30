@@ -2776,12 +2776,7 @@ pub enum PreprocessScene<'a> {
     /// Reconstructs source metadata for validation while retaining only
     /// restore dependencies in `target_meta`. Source compaction outputs are
     /// unavailable, so this scene never schedules physical change-set apply.
-    RaftGroupReplay {
-        target_meta: &'a mut ShardMeta,
-        /// Source-accepted ingest, after deduplication, for replay to rewrite
-        /// before installing its files in the target layout.
-        ingest: &'a mut Option<kvenginepb::ChangeSet>,
-    },
+    RaftGroupReplay { target_meta: &'a mut ShardMeta },
     /// Offline replay of committed raft logs inside merged-engine.
     ///
     /// This scene reuses rfstore preprocessing without running the full online
@@ -3181,17 +3176,10 @@ impl PreprocessRef<'_> {
             let shard_meta = self.mut_shard_meta();
             let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
-            if let PreprocessScene::RaftGroupReplay {
-                target_meta,
-                ingest,
-            } = &mut ctx.scene
-            {
-                // REVIEW CAREFULLY: validation uses the source layout, including
-                // compactions. Restore retains their inputs and loads the target
-                // snapshot before applying entries above its data_sequence.
-                if cs.has_ingest_files() {
-                    **ingest = Some(cs);
-                } else if is_property_change_set(&cs) || cs.has_flush() {
+            if let PreprocessScene::RaftGroupReplay { target_meta } = &mut ctx.scene {
+                // The target retains compaction inputs and loads its snapshot
+                // before applying entries above its data sequence.
+                if is_property_change_set(&cs) || cs.has_flush() {
                     target_meta.apply_change_set(&cs);
                 }
                 return PreprocessResult::Ok;

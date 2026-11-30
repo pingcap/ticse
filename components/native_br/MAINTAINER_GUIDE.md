@@ -763,8 +763,9 @@ Restore materializes replay output before initializing the restore cluster
   shares that stream to avoid rereading metadata during log selection.
   Snapshot-only restores read only explicitly referenced segments.
 - Replay validates source metadata through shared preprocessing while preserving
-  flush inputs, ingested data and properties for restoration. It loads this target
-  snapshot before passing entries above its data sequence to the normal applier.
+  flush inputs and properties for restoration. Accepted ingest changes come from
+  the initial snapshot. Replay loads the resulting snapshot before passing
+  entries above its data sequence to the normal applier.
   This boundary requires careful review: source hard-limit switches can precede
   their flush records across batches, with intervening tail writes. Compaction
   outputs are unavailable; backup retention keeps their inputs. Unexpected
