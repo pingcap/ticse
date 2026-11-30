@@ -884,11 +884,11 @@ impl S3Fifo {
 
 /// Returns the next capacity of each keyspace queue in `current`.
 ///
-/// Queues above their targets (0 without one) release `shrink_step` per
-/// shrinking queue per round, split by distance, so they keep their proportions
-/// and finish together. Queues below their targets grow by shortfall into the
-/// room under `max(sum of targets, current total)`, so the total only drops
-/// after growing queues take what shrinking queues free.
+/// Queues above their targets (0 without one) release what per-queue steps
+/// would (`min(shrink_step, excess)` each), split by excess, so they keep their
+/// proportions and finish together. Queues below their targets grow by
+/// shortfall into the room under `max(sum of targets, current total)`, so the
+/// total only drops after growing queues take what shrinking queues free.
 fn next_keyspace_caps(
     current: &HashMap<u32, i64>,
     targets: &HashMap<u32, i64>,
@@ -904,8 +904,7 @@ fn next_keyspace_caps(
         .map(|(&id, &cap)| excess_of(id, cap))
         .collect();
     let excess_total: i128 = excesses.iter().sum();
-    let shrinking_count = excesses.iter().filter(|&&excess| excess > 0).count() as i128;
-    let release = (shrink_step * shrinking_count).min(excess_total);
+    let release: i128 = excesses.iter().map(|&excess| excess.min(shrink_step)).sum();
     let mut next = HashMap::with_capacity(current.len());
     let mut shortfalls = Vec::new();
     for (&keyspace_id, &cap) in current {
@@ -913,7 +912,12 @@ fn next_keyspace_caps(
         let cap = i128::from(cap);
         let target = target_of(keyspace_id);
         if excess > 0 {
-            next.insert(keyspace_id, cap - excess * release / excess_total);
+            // The product overflows only for caps near i64::MAX; then shrink
+            // straight to the target.
+            let shrink = excess
+                .checked_mul(release)
+                .map_or(excess, |product| product / excess_total);
+            next.insert(keyspace_id, cap - shrink);
         } else {
             next.insert(keyspace_id, cap);
             if target > cap {
@@ -2027,14 +2031,23 @@ mod tests {
 
     #[test]
     fn test_next_keyspace_caps_shrinks_together_and_grows_into_freed_room() {
-        // Two queues over their targets release 4 each per round in total,
-        // split by distance to target (40:10), so the 80:20 split holds.
+        // Two queues over their targets release 4 + 4 per round, split by
+        // excess (40:10), so the 80:20 split holds.
         let caps = next_keyspace_caps(
             &HashMap::from([(1, 80), (2, 20)]),
             &HashMap::from([(1, 40), (2, 10)]),
             4,
         );
         assert_eq!(caps, HashMap::from([(1, 74), (2, 19)]));
+
+        // A queue barely over its target adds only its excess to the release,
+        // so it does not speed up the other queue's shrink.
+        let caps = next_keyspace_caps(
+            &HashMap::from([(1, 100), (2, 21)]),
+            &HashMap::from([(1, 50), (2, 20)]),
+            4,
+        );
+        assert_eq!(caps, HashMap::from([(1, 96), (2, 21)]));
 
         // A shrinks from 400 to 80 by one step; B is at its target and does
         // not take the slack.

@@ -313,8 +313,10 @@ pub struct IaManagerOptions {
     /// changes and dynamic capacity is enabled.
     pub cache_cap_to_total_data_size_ratio: AtomicCell<f64>,
 
-    /// Maximum main-queue capacity decrease per periodic reconciliation.
-    /// The small queue uses a proportional step.
+    /// Maximum main-queue capacity decrease per periodic reconciliation, per
+    /// keyspace queue with keyspace isolation, where shrinking queues release
+    /// the sum of their steps split by excess. The small queue uses a
+    /// proportional step.
     pub cache_capacity_shrink_step: AtomicCell<ReadableSize>,
 
     /// Give each keyspace its own main queue and capacity. Takes effect only
@@ -1501,7 +1503,9 @@ impl IaManagerCore {
         // Size the shared small queue from all keyspaces' IA data and the
         // global ratio, so one keyspace's ratio never changes another's hit rate.
         let small_queue_basis = Self::desired_main_queue_cap(
-            data_sizes.values().sum(),
+            data_sizes
+                .values()
+                .fold(0_u64, |sum, &size| sum.saturating_add(size)),
             self.opts.cache_cap_to_total_data_size_ratio.load(),
         );
         let target_total = self.apply_keyspace_isolation_capacity(

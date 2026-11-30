@@ -1694,8 +1694,8 @@ Why:
   waits for the control plane to expand the disk instead. Only when the node
   target drops below the kept total (non-cache data growth, a lower
   disk-cap) do all keyspaces shrink in proportion. The FIFO thread moves each queue toward its
-  target: shrinking queues release `cache-capacity-shrink-step` per shrinking
-  queue per round in total, split by distance to target so they keep their
+  target: each round shrinking queues release what per-queue steps of
+  `cache-capacity-shrink-step` would, split by excess so they keep their
   proportions and finish together, and growth only uses room under
   `max(target total, current total)`,
   so no keyspace grows past its target while another is still shrinking. The
