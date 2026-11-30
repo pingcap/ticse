@@ -327,111 +327,6 @@ fn run_compact(
     runtime.block_on(engine.compact(shard.clone()))
 }
 
-<<<<<<< HEAD
-=======
-#[test]
-fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives() {
-    use txn_types::{DEFAULT_KEYSPACE_ID, GcStateChange::Upsert, NULL_KEYSPACE_ID};
-
-    use super::gc_state;
-
-    let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
-        false,
-        crate::test_engine::DEF_BLOCK_SIZE,
-        "",
-        |opts| opts.enable_watch_gc_states = true,
-    );
-
-    // Install two persisted MVCC versions in the default keyspace.
-    let key = engine.key_builder.i_to_inner_key(1);
-    let opts = engine.opts.table_builder_options;
-    let mut builder = table::sstable::builder::Builder::new(
-        9001,
-        opts.block_size,
-        opts.compression_tps[2],
-        opts.compression_lvl,
-        ChecksumType::Crc32,
-        None,
-    );
-    for (ts, value) in [(80, b"version-80"), (20, b"version-20")] {
-        let user_meta = crate::UserMeta::new(ts - 1, ts).to_array();
-        let mut payload = user_meta.to_vec();
-        payload.extend_from_slice(value);
-        let value = table::Value::new_with_meta_version(0, ts, user_meta.len() as u8, &payload);
-        builder.add(key.as_ref(), &value, None).unwrap();
-    }
-    let mut data = Vec::new();
-    builder.finish(0, &mut data).unwrap();
-    let data = Bytes::from(data);
-    std::fs::write(engine.local_sst_file_path(9001), &data).unwrap();
-    engine
-        .fs
-        .get_runtime()
-        .block_on(
-            engine
-                .fs
-                .create(9001, data.clone(), crate::dfs::Options::default()),
-        )
-        .unwrap();
-    let table = SsTable::new(
-        Arc::new(InMemFile::new(9001, data)),
-        BlockCache::None,
-        EncryptionState::Disabled,
-    )
-    .unwrap();
-    let shard = install_layout(&engine, vec![], vec![(3, vec![table])]);
-    assert_eq!(shard.keyspace_id, DEFAULT_KEYSPACE_ID);
-    assert_eq!(
-        shard
-            .new_snap_access()
-            .get(WRITE_CF, &key.as_ref(), 50)
-            .get_value(),
-        b"version-20"
-    );
-
-    // A reconnected stream publishes null before default's independent state.
-    engine.apply_gc_states_changes(
-        true,
-        vec![
-            Upsert(gc_state(NULL_KEYSPACE_ID, false, 90)),
-            Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 10)),
-        ],
-    );
-    engine.apply_gc_states_changes(true, vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
-
-    // Execute and apply real compaction while default is still unknown.
-    let compact = |sequence| {
-        *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::Major {
-            score: 1.0,
-            is_manual: true,
-        });
-        let mut cs = run_compact(&engine, &shard).unwrap().unwrap();
-        assert!(cs.has_major_compaction());
-        cs.set_sequence(sequence);
-        let prepared = engine
-            .prepare_change_set(cs, crate::prepare::PrepareOpts::default())
-            .unwrap();
-        engine.apply_change_set(&prepared).unwrap();
-    };
-    compact(101);
-    let snap = shard.new_snap_access();
-    let value = snap.get(WRITE_CF, &key.as_ref(), 50);
-    assert_eq!(value.version, 20);
-    assert_eq!(value.get_value(), b"version-20");
-    assert_eq!(snap.get(WRITE_CF, &key.as_ref(), 100).version, 80);
-    drop(snap);
-
-    // Default's own safe point authorizes normal reclamation once it advances.
-    engine.apply_gc_states_changes(
-        false,
-        vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 100))],
-    );
-    compact(102);
-    let snap = shard.new_snap_access();
-    assert!(snap.get(WRITE_CF, &key.as_ref(), 50).is_empty());
-    assert_eq!(snap.get(WRITE_CF, &key.as_ref(), 100).version, 80);
-}
-
 fn new_engine_with_major_thresholds(count: u64, ratio: f64) -> TestEngine {
     new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
         opts.compaction_tombs_count = count;
@@ -467,7 +362,6 @@ fn test_major_counts_deletions_across_mature_write_files(#[case] legacy: bool, #
     assert!(changes.has_major_compaction());
 }
 
->>>>>>> b6617d0306 (kvengine: reclaim delete-heavy L1 files through file GC and major compaction (#7203))
 // ---------------------------------------------------------------------------
 // L1Plus trigger: find_file_gc_candidate_level (Tombstone driver)
 // Order: hits, then gate-by-gate skips, then scan-scope rules.

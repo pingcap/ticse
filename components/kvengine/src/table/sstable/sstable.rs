@@ -403,14 +403,10 @@ impl SsTableCore {
             } else if key == PROP_KEY_OLD_ENTRIES {
                 old_entries = LittleEndian::read_u32(val);
             } else if key == PROP_KEY_TOMBS {
-<<<<<<< HEAD
                 tombs = LittleEndian::read_u32(val);
-=======
-                tombs = parse_u32_property(val)?;
             } else if key == PROP_KEY_OLD_KV_SIZE {
                 // This property postdates #5410, which excluded historical deletes from tombs.
                 latest_only_tombs = true;
->>>>>>> b6617d0306 (kvengine: reclaim delete-heavy L1 files through file GC and major compaction (#7203))
             } else if key == PROP_KEY_KV_SIZE {
                 kv_size = Some(LittleEndian::read_u64(val));
             } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {

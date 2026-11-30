@@ -108,16 +108,6 @@ pub struct PendingFileInfo {
     pub file_ids: Vec<u64>,
 }
 
-<<<<<<< HEAD
-=======
-/// A half-split key selected from loaded WRITE SST metadata.
-pub enum ApproxSplitKey {
-    /// The key is the first key of an SST.
-    Sst(Key),
-    /// The key is the first key of a data block in one SST.
-    Block(Key),
-}
-
 /// Eligibility of a candidate within the evaluated file layout.
 pub(crate) struct FileGcCandidate {
     pub reclaim_ratio: f64,
@@ -125,7 +115,6 @@ pub(crate) struct FileGcCandidate {
     min_safe_point: u64,
 }
 
->>>>>>> b6617d0306 (kvengine: reclaim delete-heavy L1 files through file GC and major compaction (#7203))
 pub struct Shard {
     pub engine_id: u64,
     pub id: u64,
@@ -3984,38 +3973,21 @@ impl ShardDataCore {
     ) -> LevelStatsLite {
         let mut stats = LevelStatsLite::default();
         level.tables.iter().enumerate().for_each(|(i, tbl)| {
-<<<<<<< HEAD
             if self.is_over_bound_table(level, i, tbl) {
-=======
-            let partial = self.is_over_bound_table(level, i, tbl);
-            let divisor = if partial { 2 } else { 1 };
-            stats.engine_metrics.index_size += tbl.index_size() / divisor;
-            stats.engine_metrics.filter_size += tbl.filter_size() / divisor;
-            stats.engine_metrics.entries += tbl.entries as u64 / divisor;
-            stats.engine_metrics.old_entries += tbl.old_entries as u64 / divisor;
-            stats.engine_metrics.in_use_blob_size += tbl.total_blob_size() / divisor;
-            if cf == WRITE_CF {
-                stats.engine_metrics.tombstones += tbl.tombs as u64 / divisor;
-                stats.engine_metrics.kv_size += tbl.kv_size / divisor;
-                if level.level >= 2 {
-                    stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
-                    stats.lv2plus_tombs += u64::from(tbl.tombs) / divisor;
-                    stats.lv2plus_latest_tombs += u64::from(tbl.latest_tombs) / divisor;
-                    stats.lv2plus_entries_write_cf += u64::from(tbl.entries) / divisor;
-                    stats.lv2plus_data_size += tbl.size() / divisor;
-                    stats.lv2plus_old_data_size += tbl.old_data_size() / divisor;
-                    stats.lv2plus_old_entries += u64::from(tbl.old_entries) / divisor;
-                }
-            }
-            stats.engine_metrics.max_ts = max_ts_by_cf(stats.engine_metrics.max_ts, cf, tbl.max_ts);
-            if partial {
-                stats.engine_metrics.partial_tables += 1;
->>>>>>> b6617d0306 (kvengine: reclaim delete-heavy L1 files through file GC and major compaction (#7203))
                 stats.data_size += tbl.size() / 2;
                 stats.blob_size += tbl.in_use_total_blob_size / 2;
                 stats.entries += tbl.entries as u64 / 2;
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size / 2;
+                    if level.level >= 2 {
+                        stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
+                        stats.lv2plus_tombs += tbl.tombs as u64 / 2;
+                        stats.lv2plus_latest_tombs += u64::from(tbl.latest_tombs) / 2;
+                        stats.lv2plus_entries_write_cf += tbl.entries as u64 / 2;
+                        stats.lv2plus_data_size += tbl.size() / 2;
+                        stats.lv2plus_old_data_size += tbl.old_data_size() / 2;
+                        stats.lv2plus_old_entries += tbl.old_entries as u64 / 2;
+                    }
                 }
             } else {
                 stats.data_size += tbl.size();
@@ -4023,6 +3995,15 @@ impl ShardDataCore {
                 stats.entries += tbl.entries as u64;
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size;
+                    if level.level >= 2 {
+                        stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
+                        stats.lv2plus_tombs += tbl.tombs as u64;
+                        stats.lv2plus_latest_tombs += u64::from(tbl.latest_tombs);
+                        stats.lv2plus_entries_write_cf += tbl.entries as u64;
+                        stats.lv2plus_data_size += tbl.size();
+                        stats.lv2plus_old_data_size += tbl.old_data_size();
+                        stats.lv2plus_old_entries += tbl.old_entries as u64;
+                    }
                 } else if cf == LOCK_CF {
                     let max_lock_ts = tbl.get_max_lock_ts();
                     if stats.lv1plus_min_max_lock_ts == 0
