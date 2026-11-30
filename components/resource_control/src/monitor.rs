@@ -25,6 +25,101 @@ use tikv_util::sys::SysQuota;
 
 use crate::{AtomicDuration, AtomicTime, SeverityThreshold, TimeUnit};
 
+pub struct TotalCpuMonitor {
+    ratio_bits: AtomicU64,
+    available: AtomicBool,
+    last_update: AtomicTime,
+    max_staleness: AtomicDuration,
+    pressure: OnceLock<Mutex<PressureHistory>>,
+}
+
+impl Default for TotalCpuMonitor {
+    fn default() -> Self {
+        Self {
+            ratio_bits: AtomicU64::new(0.0f64.to_bits()),
+            available: AtomicBool::new(false),
+            last_update: AtomicTime::new(Instant::now(), TimeUnit::Millisecond),
+            max_staleness: AtomicDuration::new(Duration::from_secs(1), TimeUnit::Millisecond),
+            pressure: OnceLock::new(),
+        }
+    }
+}
+
+impl TotalCpuMonitor {
+    pub fn set_ratio(&self, ratio: f64) {
+        self.ratio_bits.store(ratio.to_bits(), Ordering::Release);
+        self.last_update.store(Instant::now());
+        self.available.store(true, Ordering::Release);
+    }
+
+    pub fn clear(&self) {
+        self.available.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn set_max_staleness(&self, max_staleness: Duration) {
+        self.max_staleness.store(max_staleness);
+    }
+
+    pub fn ratio(&self) -> Option<f64> {
+        if !self.available.load(Ordering::Acquire) {
+            return None;
+        }
+        if Instant::now().saturating_duration_since(self.last_update.load())
+            > self.max_staleness.load()
+        {
+            return None;
+        }
+        Some(f64::from_bits(self.ratio_bits.load(Ordering::Acquire)))
+    }
+
+    /// Cache the CPU quota and enable pressure history before starting the
+    /// resource controller.
+    pub fn enable_pressure_history(&self) {
+        self.pressure
+            .get_or_init(|| Mutex::new(PressureHistory::new(SysQuota::cpu_cores_quota())));
+    }
+
+    pub(crate) fn record_pressure_sample(&self, at: Instant, cpu_time: f64) {
+        if let Some(pressure) = self.pressure.get() {
+            pressure
+                .lock()
+                .unwrap()
+                .record(ProcessCpuSample { at, cpu_time });
+        }
+    }
+
+    pub(crate) fn set_pressure_interval(&self, interval: Duration) {
+        if let Some(pressure) = self.pressure.get() {
+            let mut history = pressure.lock().unwrap();
+            if history.stats_interval != interval {
+                history.stats_interval = interval;
+                history.reset();
+            }
+        }
+    }
+
+    pub(crate) fn set_pressure_severity_threshold(&self, threshold: SeverityThreshold) {
+        if let Some(pressure) = self.pressure.get() {
+            let mut history = pressure.lock().unwrap();
+            if history.severity_threshold.critical != threshold.critical {
+                // Ratios remain valid, but a new critical threshold needs
+                // fresh confirmation.
+                history.critical_since = None;
+            }
+            history.severity_threshold = threshold;
+        }
+    }
+
+    /// Return the newest validated CPU windows and the age of their sample.
+    pub fn pressure(&self, now: Instant) -> TotalCpuPressure {
+        self.pressure
+            .get()
+            .map_or_else(TotalCpuPressure::default, |p| {
+                p.lock().unwrap().pressure(now)
+            })
+    }
+}
+
 const SECOND: Duration = Duration::from_secs(1);
 const MAX_SAMPLE_AGE_INTERVALS: u32 = 2;
 const MAX_HISTORY_GAP_INTERVALS: u32 = 5;
@@ -172,101 +267,6 @@ impl PressureHistory {
                 .map(|start| latest.at.duration_since(start));
         }
         pressure
-    }
-}
-
-pub struct TotalCpuMonitor {
-    ratio_bits: AtomicU64,
-    available: AtomicBool,
-    last_update: AtomicTime,
-    max_staleness: AtomicDuration,
-    pressure: OnceLock<Mutex<PressureHistory>>,
-}
-
-impl Default for TotalCpuMonitor {
-    fn default() -> Self {
-        Self {
-            ratio_bits: AtomicU64::new(0.0f64.to_bits()),
-            available: AtomicBool::new(false),
-            last_update: AtomicTime::new(Instant::now(), TimeUnit::Millisecond),
-            max_staleness: AtomicDuration::new(Duration::from_secs(1), TimeUnit::Millisecond),
-            pressure: OnceLock::new(),
-        }
-    }
-}
-
-impl TotalCpuMonitor {
-    /// Cache the CPU quota and enable pressure history before starting the
-    /// resource controller.
-    pub fn enable_pressure_history(&self) {
-        self.pressure
-            .get_or_init(|| Mutex::new(PressureHistory::new(SysQuota::cpu_cores_quota())));
-    }
-
-    pub(crate) fn record_pressure_sample(&self, at: Instant, cpu_time: f64) {
-        if let Some(pressure) = self.pressure.get() {
-            pressure
-                .lock()
-                .unwrap()
-                .record(ProcessCpuSample { at, cpu_time });
-        }
-    }
-
-    pub(crate) fn set_pressure_interval(&self, interval: Duration) {
-        if let Some(pressure) = self.pressure.get() {
-            let mut history = pressure.lock().unwrap();
-            if history.stats_interval != interval {
-                history.stats_interval = interval;
-                history.reset();
-            }
-        }
-    }
-
-    pub(crate) fn set_pressure_severity_threshold(&self, threshold: SeverityThreshold) {
-        if let Some(pressure) = self.pressure.get() {
-            let mut history = pressure.lock().unwrap();
-            if history.severity_threshold.critical != threshold.critical {
-                // Ratios remain valid, but a new critical threshold needs
-                // fresh confirmation.
-                history.critical_since = None;
-            }
-            history.severity_threshold = threshold;
-        }
-    }
-
-    /// Return the newest validated CPU windows and the age of their sample.
-    pub fn pressure(&self, now: Instant) -> TotalCpuPressure {
-        self.pressure
-            .get()
-            .map_or_else(TotalCpuPressure::default, |p| {
-                p.lock().unwrap().pressure(now)
-            })
-    }
-
-    pub fn set_ratio(&self, ratio: f64) {
-        self.ratio_bits.store(ratio.to_bits(), Ordering::Release);
-        self.last_update.store(Instant::now());
-        self.available.store(true, Ordering::Release);
-    }
-
-    pub fn clear(&self) {
-        self.available.store(false, Ordering::Release);
-    }
-
-    pub(crate) fn set_max_staleness(&self, max_staleness: Duration) {
-        self.max_staleness.store(max_staleness);
-    }
-
-    pub fn ratio(&self) -> Option<f64> {
-        if !self.available.load(Ordering::Acquire) {
-            return None;
-        }
-        if Instant::now().saturating_duration_since(self.last_update.load())
-            > self.max_staleness.load()
-        {
-            return None;
-        }
-        Some(f64::from_bits(self.ratio_bits.load(Ordering::Acquire)))
     }
 }
 
