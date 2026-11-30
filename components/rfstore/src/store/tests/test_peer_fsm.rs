@@ -123,8 +123,12 @@ fn build_restore_shard_entry(
     snap.set_outer_start(raw_start_key(region));
     snap.set_outer_end(raw_end_key(region));
 
+    build_change_set_entry(&change_set, index, term)
+}
+
+fn build_change_set_entry(change_set: &kvenginepb::ChangeSet, index: u64, term: u64) -> Entry {
     let mut builder = CustomBuilder::new();
-    builder.set_change_set(&change_set);
+    builder.set_change_set(change_set);
 
     let mut req = RaftCmdRequest::default();
     req.set_custom_request(builder.build());
@@ -4042,6 +4046,98 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
     key1.switch_if_header_mismatch(header2).unwrap();
 
     set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_check_merge_once_after_initial_flush_ready_persists() {
+    use raft_proto::eraftpb::Message as RaftMsg;
+
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (peer_tx, _peer_rx) = tikv_util::mpsc::unbounded();
+    let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
+    ctx.global.router = RaftRouter::new(peer_tx, store_tx);
+
+    // Start with a prepared merge source whose initial flush is still outstanding.
+    let region_id = fsm.peer.region_id;
+    let prepare_index = fsm.peer.get_store().last_index();
+    let flush_index = prepare_index + 1;
+    fsm.peer.pending_merge_state = Some(Default::default());
+    let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    meta.prepare_merge(prepare_index);
+    let mut flush = kvengine::new_change_set(region_id, meta.ver);
+    let snap = flush.mut_initial_flush();
+    snap.set_outer_start(raw_start_key(fsm.peer.region()));
+    snap.set_outer_end(raw_end_key(fsm.peer.region()));
+    snap.set_data_sequence(prepare_index);
+    assert!(!fsm.peer.ready_to_check_merge());
+
+    // Each inbound leader message produces one Ready. Drive the peer directly
+    // so no periodic tick can send CheckMerge on its behalf.
+    let term = fsm.peer.term() + 1;
+    let heartbeat = RaftMsg {
+        msg_type: MessageType::MsgHeartbeat,
+        from: 2,
+        to: fsm.peer.peer_id(),
+        term,
+        commit: prepare_index,
+        ..Default::default()
+    };
+    let append = RaftMsg {
+        msg_type: MessageType::MsgAppend,
+        index: prepare_index,
+        log_term: fsm.peer.get_store().last_term(),
+        entries: vec![build_change_set_entry(&flush, flush_index, term)].into(),
+        ..heartbeat.clone()
+    };
+    let receive = |fsm: &mut PeerFsm, ctx: &mut RaftContext, msg| {
+        fsm.peer.raft_group.step(msg).unwrap();
+        fsm.peer.handle_raft_ready(ctx, None);
+        std::mem::take(&mut ctx.persist)
+    };
+    let acknowledge = |fsm: &mut PeerFsm, ctx: &mut RaftContext, batch: PersistBatch| {
+        let ready = batch.persist_single_ready(&ctx.global.engines.raft);
+        let number = ready.ready_number;
+        PeerMsgHandler::new(fsm, ctx).handle_msgs(&mut vec![Box::new(PeerMsg::Persisted(ready))]);
+        number
+    };
+    let batch = receive(&mut fsm, &mut ctx, append);
+    acknowledge(&mut fsm, &mut ctx, batch);
+    let earlier = receive(&mut fsm, &mut ctx, heartbeat.clone());
+    let commit_flush = RaftMsg {
+        commit: flush_index,
+        ..heartbeat
+    };
+    let flush = receive(&mut fsm, &mut ctx, commit_flush.clone());
+    assert!(fsm.peer.ready_to_check_merge());
+    assert!(
+        store_rx.is_empty(),
+        "preprocessing must wait for persistence"
+    );
+
+    let earlier_ready = acknowledge(&mut fsm, &mut ctx, earlier);
+    assert!(
+        store_rx.is_empty(),
+        "an earlier Ready cannot release the check"
+    );
+
+    let flush_ready = acknowledge(&mut fsm, &mut ctx, flush);
+    assert!(earlier_ready < flush_ready);
+    assert!(
+        matches!(store_rx.try_recv(), Ok(StoreMsg::CheckMerge(id)) if id == region_id),
+        "persisting the flush Ready must notify the source Region"
+    );
+    assert!(store_rx.is_empty(), "the flush must send exactly one check");
+
+    let later = receive(&mut fsm, &mut ctx, commit_flush);
+    let later_ready = acknowledge(&mut fsm, &mut ctx, later);
+    assert!(flush_ready < later_ready);
+    assert!(
+        store_rx.is_empty(),
+        "a later Ready must not repeat the check"
+    );
     mark_shutdown();
 }
 
