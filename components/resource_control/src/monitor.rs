@@ -44,11 +44,13 @@ struct ProcessCpuSample {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TotalCpuPressure {
     pub sample_age: Option<Duration>,
+    /// Average quota usage over a 5- to 10-second lookback.
     pub ratio_5s: Option<f64>,
+    /// Average quota usage over a 60- to 120-second lookback.
     pub ratio_60s: Option<f64>,
     /// Configured severity thresholds as of this snapshot.
     pub severity_threshold: SeverityThreshold,
-    /// Continuous time with fresh 5-second pressure strictly above the critical
+    /// Continuous time with fresh `ratio_5s` strictly above the critical
     /// threshold.
     pub critical_for: Option<Duration>,
 }
@@ -136,24 +138,18 @@ impl PressureHistory {
 
     fn ratio(&self, latest: ProcessCpuSample, window: Duration) -> Option<f64> {
         let cutoff = latest.at.checked_sub(window)?;
-        // Use exactly the requested wall-time window despite collection jitter.
-        let mut newer = latest;
-        for &older in self.anchors.iter().rev() {
-            if older.at <= cutoff {
-                let span = newer.at.duration_since(older.at);
-                // A sample pair farther apart than the window cannot resolve
-                // where CPU was used within the window.
-                if span > window {
-                    return None;
-                }
-                let fraction = cutoff.duration_since(older.at).as_secs_f64() / span.as_secs_f64();
-                let cpu_delta = (latest.cpu_time - older.cpu_time)
-                    - fraction * (newer.cpu_time - older.cpu_time);
-                return Some(cpu_delta / (window.as_secs_f64() * self.cpu_cores));
-            }
-            newer = older;
+        let older = self
+            .anchors
+            .iter()
+            .rev()
+            .find(|sample| sample.at <= cutoff)?;
+        let elapsed = latest.at.duration_since(older.at);
+        // Allow sampling jitter without letting old CPU usage dominate the window.
+        if elapsed > window.saturating_mul(2) {
+            return None;
         }
-        None
+        let cpu_delta = latest.cpu_time - older.cpu_time;
+        Some(cpu_delta / (elapsed.as_secs_f64() * self.cpu_cores))
     }
 
     fn pressure(&self, now: Instant) -> TotalCpuPressure {
@@ -435,14 +431,14 @@ mod tests {
         assert_eq!(pressure.ratio_60s, Some(0.75));
         assert_eq!(pressure.critical_for, Some(Duration::ZERO));
 
-        // Ten seconds still preserves history, but the short cutoff falls
-        // between those two samples and cannot be resolved.
+        // The short lookback can extend to ten seconds, but this gap still
+        // breaks critical confirmation.
         let late = sample(start, 75, 75.0 * 0.75);
         history.record(late);
         let pressure = history.pressure(late.at);
-        assert_eq!(pressure.ratio_5s, None);
+        assert_eq!(pressure.ratio_5s, Some(0.75));
         assert_eq!(pressure.ratio_60s, Some(0.75));
-        assert_eq!(pressure.critical_for, None);
+        assert_eq!(pressure.critical_for, Some(Duration::ZERO));
 
         let mut after_gap = sample(start, 85, 85.0 * 0.75);
         after_gap.at += Duration::from_nanos(1);
@@ -525,13 +521,32 @@ mod tests {
             monitor.record_pressure_sample(sample.at, sample.cpu_time);
         }
         let pressure = monitor.pressure(start + Duration::from_secs(130));
+        assert_eq!(pressure.ratio_5s, Some(0.75));
+        assert_eq!(pressure.ratio_60s, Some(0.75));
+
+        let late = sample(start, 141, 141.0 * 0.75);
+        monitor.record_pressure_sample(late.at, late.cpu_time);
+        let pressure = monitor.pressure(late.at);
         assert_eq!(pressure.ratio_5s, None);
         assert_eq!(pressure.ratio_60s, Some(0.75));
         assert_eq!(pressure.critical_for, None);
     }
 
     #[test]
-    fn test_pressure_interpolates_jitter_and_bounds_fast_sample_history() {
+    fn test_pressure_uses_actual_elapsed_time_to_anchor_before_cutoff() {
+        let start = Instant::now();
+        let mut history = PressureHistory::new(2.0);
+        for (second, cpu_time) in [(0, 0.0), (4, 8.0), (6, 10.0), (10, 15.0)] {
+            history.record(sample(start, second, cpu_time));
+        }
+
+        // The cutoff is t=5s, so the ratio uses the six seconds from t=4s.
+        let pressure = history.pressure(start + Duration::from_secs(10));
+        assert_eq!(pressure.ratio_5s, Some(7.0 / 12.0));
+    }
+
+    #[test]
+    fn test_pressure_bounds_history_with_fast_jittered_samples() {
         let start = Instant::now();
         let mut history = PressureHistory::new(0.5);
         history.stats_interval = Duration::from_millis(97);
