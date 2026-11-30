@@ -830,7 +830,7 @@ impl SsTableCore {
                 raw_block = Bytes::from(block)
             }
             self.validate_checksum_with_fix(raw_block.chunk())?;
-            return super::BlockIterator::validate_body(raw_block.slice(4..));
+            return super::BlockIterator::validate_header(raw_block.slice(4..));
         }
         buf.resize(length, 0);
         if let Some(encryption_key) = self.ready_encryption_key()? {
@@ -907,7 +907,7 @@ impl SsTableCore {
                 self.file.id()
             ))),
         }?;
-        super::BlockIterator::validate_body(body)
+        super::BlockIterator::validate_header(body)
     }
 
     fn ready_encryption_key(&self) -> Result<Option<EncryptionKey>> {

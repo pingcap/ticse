@@ -47,7 +47,7 @@ pub struct ShowTxnChunkConfig {
     pub dfs: DFSConfig,
 }
 
-pub fn execute_show_txn_chunk(args: ShowTxnChunkArgs) {
+pub fn execute_show_txn_chunk(args: ShowTxnChunkArgs) -> kvengine::table::Result<()> {
     let mut config = ShowTxnChunkConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
@@ -60,24 +60,24 @@ pub fn execute_show_txn_chunk(args: ShowTxnChunkArgs) {
         None => get_txn_chunk_data_from_dfs(args.id, config),
     };
     let file = Arc::new(InMemFile::new(args.id, data));
-    let txn_chunk = TxnChunk::new(file, BlockCache::None, EncryptionState::Disabled)
-        .expect("failed to create txn chunk");
+    let txn_chunk = TxnChunk::new(file, BlockCache::None, EncryptionState::Disabled)?;
     print_txn_chunk(&txn_chunk, 0);
 
     if let Some(mut head) = args.head {
         println!("Head {}:", head);
         let mut iter = TxnChunkIterator::new(txn_chunk, false);
-        iter.rewind();
+        iter.rewind()?;
         while iter.valid() && head > 0 {
             println!(
                 "{}: {}",
                 Value::key(iter.key().deref()),
                 Value::value(iter.get_value())
             );
-            iter.next();
+            iter.next()?;
             head -= 1;
         }
     }
+    Ok(())
 }
 
 fn get_txn_chunk_data_from_dfs(id: u64, config: ShowTxnChunkConfig) -> bytes::Bytes {
