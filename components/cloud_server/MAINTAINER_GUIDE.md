@@ -417,9 +417,9 @@ Why this structure.
 - The coprocessor endpoint needs the read pool and resource control.
 - Install the coprocessor resource controller before building its remote context, because
   load-aware remote dispatch captures the controller's total CPU monitor at construction.
-- The [local compaction observer](../../doc/features/local-compaction-admission.md)
+- The [local compaction admission controller](../../doc/features/local-compaction-admission.md)
   reuses total process CPU collection even with resource control disabled.
-  Its proposed limit never feeds placement in observe mode.
+  Its proposed limit never feeds placement in dry-run mode.
 - Importer and backup services depend on storage and router.
 
 Resource metering detail.

@@ -106,7 +106,7 @@ impl Default for PerKeyspaceConfig {
     }
 }
 
-/// Shadow policy configuration for the live store, not embedded engines.
+/// Local compaction admission configuration for the live store.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct LocalCompactionAdmissionConfig {
@@ -115,13 +115,16 @@ pub struct LocalCompactionAdmissionConfig {
     pub stall_timeout: ReadableDuration,
 }
 
-/// Observation never changes compaction dispatch or fallback.
+/// How the live store uses the local compaction admission policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LocalCompactionAdmissionMode {
     #[default]
     Off,
-    Observe,
+    /// Evaluate the policy without changing compaction dispatch or fallback.
+    DryRun,
+    /// Currently runs the policy without applying its limit to dispatch.
+    Enforce,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
@@ -312,7 +315,7 @@ pub struct Config {
     #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
-    /// Local compaction observation is opt-in and restart-only.
+    /// Local compaction admission is opt-in and restart-only.
     #[online_config(skip)]
     pub local_compaction_admission: LocalCompactionAdmissionConfig,
 
@@ -436,10 +439,9 @@ impl Config {
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
         let admission = &self.local_compaction_admission;
-        if admission.mode == LocalCompactionAdmissionMode::Observe
-            && admission.stall_timeout.is_zero()
+        if admission.mode != LocalCompactionAdmissionMode::Off && admission.stall_timeout.is_zero()
         {
-            return Err("kvengine.local-compaction-admission observe mode requires a positive stall-timeout".into());
+            return Err("kvengine.local-compaction-admission requires a positive stall-timeout when enabled".into());
         }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
@@ -535,17 +537,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_local_compaction_admission_requires_positive_stall_timeout_in_observe_mode() {
+    fn test_local_compaction_admission_mode_validation() {
         let mut config = Config::default();
         assert_eq!(
             config.local_compaction_admission.mode,
             LocalCompactionAdmissionMode::Off
         );
         config.validate().unwrap();
-        config.local_compaction_admission.mode = LocalCompactionAdmissionMode::Observe;
-        assert!(config.validate().is_err());
-        config.local_compaction_admission.stall_timeout = ReadableDuration::secs(300);
-        config.validate().unwrap();
+        for mode in [r#""dry-run""#, r#""enforce""#] {
+            config.local_compaction_admission.mode = serde_json::from_str(mode).unwrap();
+            config.local_compaction_admission.stall_timeout = ReadableDuration::secs(0);
+            let err = config.validate().unwrap_err();
+            assert!(err.to_string().contains("positive stall-timeout"));
+            config.local_compaction_admission.stall_timeout = ReadableDuration::secs(300);
+            config.validate().unwrap();
+        }
     }
 
     #[test]

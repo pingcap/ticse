@@ -211,13 +211,13 @@ impl Policy {
     }
 }
 
-struct Observer {
+struct AdmissionController {
     policy: Policy,
     last_reason: Option<Reason>,
     store_id: String,
 }
 
-impl Observer {
+impl AdmissionController {
     fn tick(
         &mut self,
         engine: &Engine,
@@ -261,13 +261,13 @@ pub(super) fn spawn(
     cpu: Arc<TotalCpuMonitor>,
     config: &LocalCompactionAdmissionConfig,
 ) {
-    let observer = Arc::new(Mutex::new(Observer {
+    let controller = Arc::new(Mutex::new(AdmissionController {
         policy: Policy::new(engine.opts.num_compactors, config.stall_timeout.0),
         last_reason: None,
         store_id: engine.get_engine_id().to_string(),
     }));
     worker.spawn_interval_async_task(TICK, move || {
-        let (engine, cpu, observer) = (engine.clone(), cpu.clone(), observer.clone());
+        let (engine, cpu, controller) = (engine.clone(), cpu.clone(), controller.clone());
         async move {
             // A backed-up compaction runner must not stop CPU retreat checks.
             let timeout = sleep_async(TICK / 4).fuse();
@@ -277,7 +277,7 @@ pub(super) fn spawn(
                 Either::Left((work, _)) => work,
                 Either::Right(_) => None,
             };
-            observer.lock().unwrap().tick(&engine, &cpu, work);
+            controller.lock().unwrap().tick(&engine, &cpu, work);
         }
     });
 }

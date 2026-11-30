@@ -577,11 +577,12 @@
 ## when the number of keyspaces is small enough. Requires restart.
 # enable-columnar-sync-keyspace-metrics = false
 
-## Restart-only, observation only: does not change compaction placement.
+## Restart-only. Both "dry-run" and "enforce" currently evaluate the policy
+## without changing compaction placement. "enforce" logs a startup warning.
 ## See doc/features/local-compaction-admission.md before enabling.
 # [kvengine.local-compaction-admission]
 # mode = "off"
-# stall-timeout = "0s" # Required in observe mode; use a warm compaction baseline.
+# stall-timeout = "0s" # Must be positive in either enabled mode.
 
 [raftstore]
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
@@ -1486,13 +1487,13 @@
 ## Interval for recording limiter statistics.
 # limiter-stats-interval = "1s"
 
-## CPU usage threshold for stressed severity. The local compaction observer
-## requires its 60-second CPU pressure to be below this threshold to grow.
+## CPU usage threshold for stressed severity. The local compaction admission
+## policy requires 60-second CPU pressure below this threshold to grow the limit.
 ## Hot update supported, even when resource control is disabled.
 # severity-threshold-stressed = 0.4
 
 ## CPU usage threshold for critical severity and for the local compaction
-## observer's critical confirmation.
+## admission policy's critical confirmation.
 ## Hot update supported, even when resource control is disabled.
 # severity-threshold-critical = 0.7
 

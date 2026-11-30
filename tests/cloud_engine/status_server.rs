@@ -106,7 +106,7 @@ fn test_status_server_rejects_malformed_protobuf_without_stopping_node() {
 }
 
 #[test]
-fn test_local_compaction_admission_observes_live_store_without_enforcing() {
+fn test_local_compaction_admission_enforce_runs_policy_without_enforcing_limit() {
     test_util::init_log_for_test();
     let node = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node], |_, cfg| {
@@ -114,7 +114,7 @@ fn test_local_compaction_admission_observes_live_store_without_enforcing() {
         cfg.rocksdb.max_background_jobs = 4;
         cfg.dfs.remote_compactor_addr.clear();
         let admission = &mut cfg.kvengine.local_compaction_admission;
-        admission.mode = LocalCompactionAdmissionMode::Observe;
+        admission.mode = LocalCompactionAdmissionMode::Enforce;
         admission.stall_timeout = ReadableDuration::secs(300);
     });
     let mut client = cluster.new_client();
@@ -165,7 +165,7 @@ fn test_local_compaction_admission_observes_live_store_without_enforcing() {
     must_wait(
         || engine.get_shard_stat(region).is_major_compacted(),
         30,
-        || "local major compaction did not complete in observation mode".to_owned(),
+        || "local major compaction did not complete with a proposed limit of zero".to_owned(),
     );
     assert!(
         rt.block_on(engine.observe_compaction())

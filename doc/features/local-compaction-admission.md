@@ -1,39 +1,41 @@
-# Local compaction admission in observation mode
+# Local compaction admission
 
 The live CSE store can publish a proposed local compaction concurrency limit,
 `K`. It starts at zero and cannot exceed `rocksdb.max-background-jobs`. Neither
 `K` nor any veto changes placement, retries, or the legacy compaction slots.
-Embedded and restore engines do not run the observer.
+Embedded and restore engines do not run the admission controller.
 
-The feature is off by default. To opt in, add the following to the store
-configuration and restart. The positive `stall-timeout` below is an example.
-Set it using the longest normal interval without a successful compaction
-while work is waiting on a warm store.
+The feature is off by default. Both `dry-run` and `enforce` run the controller
+and require a positive `stall-timeout`. `enforce` logs a startup warning and
+behaves like `dry-run` until enforcement is implemented. To opt in, add the
+following to the store configuration and restart. Set `stall-timeout` using the
+longest normal interval without a successful compaction while work is waiting
+on a warm store.
 
 ```toml
 [kvengine.local-compaction-admission]
-mode = "observe"
+mode = "dry-run"
 stall-timeout = "5m"
 ```
 
 - CPU pressure uses cumulative process CPU time divided by elapsed monotonic
   time and the effective CPU quota captured at startup, including fractional
-  quotas. Changes to the CPU quota require a server restart for the observer
+  quotas. Changes to the CPU quota require a server restart for the controller
   to use the new quota. Missing, replayed, or reset samples break the window.
   Use a resource control collection interval of at most one second. Resource
   control itself may be disabled.
 - The CPU thresholds are `resource-control.severity-threshold-stressed`
   (default 40%) and `resource-control.severity-threshold-critical` (default 70%).
   Both can be changed online and apply even when resource control is disabled.
-- The observer reports `critical_confirming` when a fresh 5-second CPU pressure
+- The controller reports `critical_confirming` when a fresh 5-second CPU pressure
   reading is strictly above the critical threshold. After five continuous
-  seconds above it, the observer reports `critical` and resets `K` to zero,
+  seconds above it, the controller reports `critical` and resets `K` to zero,
   including during probe observation. A reading at or below the threshold,
   a sampling gap, or a change to the critical threshold resets confirmation.
 - Increasing `K` by one requires the 5-second pressure to be strictly below the
   critical threshold and the 60-second pressure to be strictly below the
   stressed threshold. Otherwise, with both windows available and no critical
-  confirmation in progress, the observer reports `stressed` and holds `K`.
+  confirmation in progress, the controller reports `stressed` and holds `K`.
   Growth also requires more eligible waiters than free local slots and no
   sustained backlog without a successful compaction for `stall-timeout`.
   Only a real local start in the added slot begins its 120-second observation.
@@ -50,7 +52,7 @@ stall-timeout = "5m"
 
 1. On a warm store, record foreground read latency and errors, eligible
    compaction backlog, and compaction completion rate under representative load.
-2. Enable `observe` with `stall-timeout` derived from that run. Scrape
+2. Enable `dry-run` with `stall-timeout` derived from that run. Scrape
    `tikv_server_local_compaction_{proposed_limit,cpu_pressure_ratio,cpu_sample_age_seconds,decision}`
    alongside the existing CPU, gRPC, and compaction metrics. `NaN` means the
    observation is missing; a real zero is not missing. The decision reason is
