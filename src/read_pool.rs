@@ -20,6 +20,7 @@ use file_system::{IoType, set_io_type};
 use futures::{channel::oneshot, future::TryFutureExt};
 use kvproto::kvrpcpb::CommandPri;
 use online_config::{ConfigChange, ConfigManager, ConfigValue, Result as CfgResult};
+use pd_client::keyspace::to_keyspace_name;
 use pin_project::pin_project;
 use prometheus::{IntCounter, IntGauge};
 use resource_control::{CpuThrottleManager, ReadLimiter};
@@ -1672,7 +1673,9 @@ impl ReadPoolHandle {
         }
     }
 
-    fn maintain_keyspaces_if_needed(&self) {
+    /// Maintains the fair queue and per-keyspace metrics once their respective
+    /// maintenance intervals have elapsed.
+    pub fn maintain_keyspaces_if_needed(&self) {
         if let ReadPoolHandle::Yatp {
             keyspace_fair_queue,
             keyspace_metrics,
@@ -1680,7 +1683,7 @@ impl ReadPoolHandle {
         } = self
         {
             if let Some((metrics, _)) = keyspace_metrics {
-                metrics.clear_inactive_keyspace_metrics_if_needed();
+                metrics.maintain_keyspace_metrics_if_needed();
             }
             if let Some(keyspace_fair_queue) = keyspace_fair_queue {
                 keyspace_fair_queue.maintain_queue_if_needed();
@@ -1811,7 +1814,7 @@ fn finish_yatp_read_pool<T: PoolTicker>(
 ) -> ReadPool {
     let keyspace_metrics = config
         .enable_yatp_keyspace_metrics
-        .then(|| tikv_util::yatp_pool::create_keyspace_metrics(pool_name));
+        .then(|| yatp_pool::create_keyspace_metrics(pool_name, to_keyspace_name));
     builder
         .keyspace_metrics(keyspace_metrics.clone())
         .max_active_keyspaces(config.keyspace_fairness.max_active_keyspaces);
@@ -3869,7 +3872,7 @@ mod tests {
         use tikv_util::yatp_pool::create_keyspace_metrics;
 
         const NAME: &str = "read-task-active-wall";
-        let metrics = create_keyspace_metrics(NAME);
+        let metrics = create_keyspace_metrics(NAME, |_| None);
         let mut first_poll = true;
         let mut future = ObserveReadPoolTaskFuture::new(
             futures::future::poll_fn(move |_| {

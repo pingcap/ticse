@@ -511,10 +511,7 @@ mod tests {
                         data: vec![0; 7],
                         ..Default::default()
                     },
-                    coprocessor::StoreBatchTaskResponse {
-                        data_merged_into_response: true,
-                        ..Default::default()
-                    },
+                    coprocessor::StoreBatchTaskResponse::default(),
                     coprocessor::StoreBatchTaskResponse {
                         data: vec![0; 11],
                         ..Default::default()

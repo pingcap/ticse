@@ -623,6 +623,11 @@ impl MetricCounters {
         let heavy_codec_bytes = self.heavy_codec_bytes.clone();
         KeyspaceMetrics::new(
             self.group_count.clone(),
+            IntGauge::new(
+                "bench_keyspace_last_maintain_ts",
+                "Last maintenance timestamp",
+            )
+            .unwrap(),
             move |keyspace_id: &str| {
                 let labels = ["bench-yatp-fair-pool", keyspace_id];
                 KeyspaceInnerMetrics::new(
@@ -644,7 +649,8 @@ impl MetricCounters {
                     },
                 )
             },
-            |_| {},
+            |_, _| {},
+            |_| None,
         )
     }
 
