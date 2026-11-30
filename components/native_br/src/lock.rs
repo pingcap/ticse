@@ -796,6 +796,7 @@ mod tests {
         time::Duration,
     };
 
+<<<<<<< HEAD
     use txn_types::LockType;
 
     use super::*;
@@ -857,6 +858,11 @@ mod tests {
     }
 
     #[test]
+=======
+    use super::*;
+
+    #[test]
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     fn test_expired_lock_resolution_returns_before_spawning_shard_tasks() {
         let (engine, _apply_tx) = kvengine::test_engine::new_test_engine();
         let resolver = LockResolver::new(

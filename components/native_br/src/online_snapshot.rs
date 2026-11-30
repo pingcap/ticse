@@ -1353,6 +1353,7 @@ fn prepare_online_pack_sources(
         })();
         sources.push(source);
     }
+<<<<<<< HEAD
     let remaining = deadline
         .remaining("online pack operator drain budget")
         .unwrap_or_default();
@@ -1393,6 +1394,86 @@ fn prepare_online_pack_sources(
                     true,
                     &runtime,
                 )
+=======
+    // Bound operator waits across preparation waves, leaving half the remaining
+    // attempt for the common Store barrier, capture, and publication.
+    let scan_waves = sources
+        .len()
+        .div_ceil(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
+        .max(1);
+    let remaining = deadline
+        .remaining("online pack operator drain budget")
+        .unwrap_or_default();
+    let operator_wait_timeout = (remaining / 2 / u32::try_from(scan_waves).unwrap_or(u32::MAX))
+        .min(config.timeout_pd_control.0);
+    // Drain blocking guard installations before dropping successful guards on
+    // failure. Dropping their JoinHandles would leave detached work.
+    runtime.block_on(async {
+        stream::iter(sources)
+            .map(|keyspace| {
+                let pd_client = pd_client.clone();
+                let mut pd_control = pd_control.clone();
+                let runtime = runtime.clone();
+                async move {
+                    let keyspace = keyspace?;
+                    deadline
+                        .run(
+                            "online pack source boundaries",
+                            ensure_source_region_boundaries(
+                                pd_client.as_ref(),
+                                keyspace.get_id(),
+                                deadline.cap_timeout(
+                                    config.timeout_split_regions.0,
+                                    "source boundaries",
+                                )?,
+                            ),
+                        )
+                        .await?;
+                    deadline.remaining("online pack scheduling guard installation")?;
+                    pd_control.set_timeout(deadline.cap_timeout(
+                        config.timeout_pd_control.0,
+                        "online pack scheduling guard installation",
+                    )?);
+                    let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace.get_id());
+                    // The shared guard constructor blocks on its runtime; keep it
+                    // off the asynchronous source-preparation workers.
+                    let guard_control = pd_control.clone();
+                    let scheduling_guard = tokio::task::spawn_blocking(move || {
+                        RestoreScheduleGuard::install(
+                            guard_control,
+                            &[(start.as_slice(), end.as_slice())],
+                            true,
+                            &runtime,
+                        )
+                    })
+                    .await
+                    .map_err(|err| -> Error { box_err!(err) })??;
+                    // TODO: When batches contain many keyspaces, share an operator
+                    // snapshot/index after installing all their guards. Each call
+                    // currently fetches the global list; batches are small today.
+                    let regions = deadline
+                        .run(
+                            "online pack source baseline scan",
+                            scan_source_regions_after_operator_drain(
+                                pd_client.as_ref(),
+                                &pd_control,
+                                keyspace.get_id(),
+                                &scheduling_guard.state(),
+                                deadline,
+                                operator_wait_timeout,
+                            ),
+                        )
+                        .await?;
+                    let initial_versions = source_region_versions(&regions);
+                    deadline.remaining("online pack source preparation completion")?;
+                    Ok(PreparedOnlinePackSource {
+                        keyspace,
+                        regions,
+                        initial_versions,
+                        scheduling_guard,
+                    })
+                }
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
             })
             .await
             .map_err(|err| -> Error { box_err!(err) })??;
@@ -1546,6 +1627,7 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
         }
     }
     if !ready.is_empty() {
+<<<<<<< HEAD
         let backup_ts = runtime.block_on(select_snapshot_ts(pd_client.as_ref(), deadline))?;
         // Give each attempt independent lease and manifest ownership.
         let attempt_id = Uuid::new_v4();
@@ -1571,6 +1653,41 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
                     .await
             };
             async move { (index, source, acquire.await) }
+=======
+        let backup_ts = runtime
+            .block_on(deadline.run("online pack timestamp selection", async {
+                Ok(pd_client.get_tso().await?)
+            }))?
+            .into_inner();
+        // Give each attempt independent lease and manifest ownership.
+        let attempt_id = Uuid::new_v4();
+        // Initial GC leases deliberately share the attempt deadline. A PD
+        // request stalled until that deadline prevents capture for the whole
+        // batch. This pre-capture gate relies on shared PD health; we do not
+        // reserve capture time for other sources by timing out a source early.
+        let lease_results = runtime.block_on(async {
+            stream::iter(ready)
+                .map(|(index, source)| {
+                    let pd_client = pd_client.clone();
+                    async move {
+                        let lease = deadline
+                            .run(
+                                "online pack GC lease acquisition",
+                                KeyspaceSafePointLease::acquire(
+                                    pd_client,
+                                    source.keyspace.get_id(),
+                                    format!("online-pack-{attempt_id}"),
+                                    backup_ts,
+                                ),
+                            )
+                            .await;
+                        (index, source, lease)
+                    }
+                })
+                .buffered(ONLINE_SNAPSHOT_REQUEST_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
         });
         let lease_results = runtime.block_on(collect_online_pack_requests(requests));
         let mut indices = Vec::new();
@@ -1663,8 +1780,12 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
                     let path = crate::backup::packed_backup_prefixed(
                         &dfs.get_prefix(),
                         &format!(
+<<<<<<< HEAD
                             "online/{}{}/{backup_ts:020}-{attempt_id}.packed.meta",
                             cfg.online_pack_trigger.directory_prefix(),
+=======
+                            "online/{}/{backup_ts:020}-{attempt_id}.packed.meta",
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
                             keyspace.get_id()
                         ),
                     );

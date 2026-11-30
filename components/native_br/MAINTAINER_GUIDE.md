@@ -298,6 +298,7 @@ conflicting references.
 
 `pack_backups_from_online_snapshot_with_cfg` captures ENABLED non-default
 keyspaces at one live-PD timestamp without lightweight backups or WAL replay.
+<<<<<<< HEAD
 Online pack and online snapshot restore require `GetMinTS` and select the minimum
 timestamp across TSO groups. Concurrent attempts can select the same timestamp.
 Boundary preparation, scheduling-guard installation, and operator drain run
@@ -306,6 +307,16 @@ pre-T Region scan supplies both the version baseline and initial capture targets
 only operator waits and uncovered-range retries require another scan. Each
 source registers the shared backup timestamp as its service GC safe point
 before capture and renews it through publication. Lease validity is bounded by the acknowledged RPC start plus TTL. Renewal errors retry
+=======
+Online pack and online snapshot restore allocate their timestamp with
+`PdClient::get_tso()` from the default TSO group.
+Boundary preparation, scheduling-guard installation, and operator drain run
+concurrently across keyspaces before selecting the shared timestamp. The final
+pre-T Region scan supplies both the version baseline and initial capture targets;
+only operator waits and uncovered-range retries require another scan. GC
+safe-point leases then protect all sources until publication completes. Lease
+validity is bounded by the acknowledged RPC start plus TTL. Renewal errors retry
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
 within that deadline; expiry or an unsafe safepoint is terminal even if a later
 renewal succeeds. Source scheduling guards fence capture. Keyspace and Store
 barrier preparation, initial GC-lease acquisition, topology scans, and retry
@@ -352,7 +363,11 @@ flushed before publication. The resolver enforces its deadline while joining
 shard tasks and aborts and drains them on failure before engine/cache teardown;
 an in-progress synchronous operation may extend that drain past the deadline.
 Each keyspace publishes its independent manifest at
+<<<<<<< HEAD
 `packed_backup/online/<manual|scheduled>/<keyspace_id>/<backup_ts:020>-<attempt_uuid>.packed.meta` under the DFS
+=======
+`packed_backup/online/<keyspace_id>/<backup_ts:020>-<attempt_uuid>.packed.meta` under the DFS
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
 prefix. The filename uses the full shared PD TSO, so keyspace-local listings
 sort by backup time. The attempt UUID also owns the GC leases, isolating cleanup
 and publication across concurrent attempts. Its `safe_ts` equals `backup_ts` and
@@ -446,12 +461,24 @@ schema preparation, and encryption-config synchronization.
 
 ### Store startup and the backup timestamp
 
+<<<<<<< HEAD
 `storage.check_backup_ts` must stay enabled. The Store seeds `latest_backup_ts`
 during initialization. After PD acknowledges `put_store` and before starting
 Raft, `Node::start` advances it with a fresh default-group TSO. Online pack
 reads the cross-group minimum `T = backup_ts` before scanning Store membership.
 A Store that registers after the scan therefore starts serving with a commit
 lower bound greater than T, including when it later becomes a Region leader.
+=======
+`storage.check_backup_ts` must stay enabled. A Store seeds `latest_backup_ts`
+from the default PD TSO group before registering with PD and serving requests. If
+it obtains that TSO after the worker allocates `T = backup_ts`, its initial
+watermark already exceeds T. For example, a normal 2PC primary commit on that
+Store must then have `commit_ts > T`. A Store first listed after T could also
+have obtained its startup TSO before T and registered later. To assess a
+completeness risk in that case, trace whether it could become leader for a
+source Region under the scheduling guard and decide a transaction at or below
+T after the relevant capture.
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
 [TikvServer::new](../cloud_server/src/tikv_server.rs) ·
 [ConcurrencyManager::new_with_config](../concurrency_manager/src/lib.rs) ·
 [Node::start](../cloud_server/src/node.rs) ·

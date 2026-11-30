@@ -1025,7 +1025,11 @@ partially successful batch can contain the following array.
     "backup": {
       "cluster_id": 42, "backup_ts": 100, "safe_ts": 100, "resolved_ts": 100,
       "keyspace_name": "ks1", "engine_size": 4096, "keyspace_size": 4096,
+<<<<<<< HEAD
       "path": "bucket/packed_backup/online/manual/7/00000000000000000100-392bf023-bb26-40ed-a881-b57b6438ee56.packed.meta"
+=======
+      "path": "bucket/packed_backup/online/7/00000000000000000100-392bf023-bb26-40ed-a881-b57b6438ee56.packed.meta"
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     }
   },
   {"status": "failed", "keyspace_name": "ks2", "error": "source keyspace metadata changed during online pack"}
@@ -1053,7 +1057,12 @@ cluster and complete canonical file references match local DFS; other manifests
 retain the normal unpack path. The eligibility check runs on a blocking worker
 once and transfers the validated manifest into the common `restore_keyspace`
 entry without cloning or rechecking its file references. Unpacked inputs use
+<<<<<<< HEAD
 the same entry by metadata name. Callers coordinate external GC with all workers that publish online packs.
+=======
+the same entry by metadata name. Scheduling DFS GC separately from online packing
+is the caller's responsibility.
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.

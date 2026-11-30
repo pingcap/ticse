@@ -815,6 +815,194 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
     oss.shutdown();
 }
 
+<<<<<<< HEAD
+=======
+#[test]
+fn test_restore_keyspace_discards_committed_shared_secondary_lock_metadata() {
+    let (_temp_dir, mut oss, dfs_config) =
+        prepare_dfs("test_restore_keyspace_committed_shared_lock_");
+    let s3fs = new_dfs_from_config(dfs_config.clone());
+    let reporter = Arc::new(DummyStepReporter::default());
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster =
+        ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf: &mut TikvConfig| {
+            conf.dfs = dfs_config.clone();
+            conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(128);
+            conf.coprocessor.region_split_size = ReadableSize::kb(128);
+            conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
+            conf.rfengine.target_file_size = ReadableSize::mb(1);
+            conf.rfengine.lightweight_backup = true;
+            conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
+        })
+        .pd(pd_wrapper)
+        .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let keyspace_id = runtime.block_on(
+        cluster.create_keyspace(&CreateKeyspaceOptions::default(), Duration::from_secs(10)),
+    );
+    let mut client = cluster.new_client();
+    client.split_keyspace(keyspace_id);
+
+    let i_to_key = gen_keyspace_key(keyspace_id);
+    let primary_key = i_to_key(10);
+    let shared_secondary_key = i_to_key(20);
+    let primary_value = b"restore-shared-primary".to_vec();
+
+    // Build the exact leftover state this compatibility test cares about:
+    // the transaction has a normal primary key and a shared-lock-only
+    // secondary key. The shared secondary first goes through shared
+    // pessimistic locking so prewrite updates an existing SharedLocks wrapper
+    // instead of writing a plain lock value.
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    client
+        .kv_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![primary_key.clone().into()],
+            start_ts,
+            20_000,
+            for_update_ts,
+            None,
+        )
+        .expect("pessimistic lock primary");
+    client
+        .kv_shared_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![shared_secondary_key.clone().into()],
+            start_ts,
+            20_000,
+            for_update_ts,
+            None,
+        )
+        .expect("shared pessimistic lock secondary");
+
+    // Prewrite both keys, then commit only the primary. This simulates the
+    // online window where the primary is already committed but the shared
+    // secondary wrapper is still left in LOCK_CF when native BR takes backup.
+    let txn_muts = TxnMutations::from_normal(vec![
+        Mutation {
+            op: kvproto::kvrpcpb::Op::Put,
+            key: primary_key.clone().into(),
+            value: primary_value.clone().into(),
+            ..Default::default()
+        },
+        new_shared_lock_mutation(shared_secondary_key.clone()),
+    ]);
+    let mut txn = client.begin_transaction(Some(start_ts));
+    client
+        .kv_prewrite_ext(
+            primary_key.clone().into(),
+            None,
+            txn_muts.clone(),
+            &mut txn,
+            PrewriteExt::with_for_update_ts(for_update_ts),
+        )
+        .expect("prewrite put primary and shared secondary");
+    let commit_ts = client.get_ts();
+    client
+        .kv_commit_ext(
+            txn_muts,
+            start_ts,
+            commit_ts,
+            CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+        )
+        .expect("commit primary only");
+
+    // Sanity-check the backup source state: user-visible primary data is
+    // committed, while the shared secondary still exists only as lock metadata.
+    must_unlocked(&mut client, &primary_key);
+    must_written_with_properties(
+        &mut client,
+        &primary_key,
+        start_ts,
+        commit_ts,
+        WriteType::Put,
+    );
+    // After shared prewrite, the SharedLocks wrapper still owns this key in
+    // LOCK_CF, but its holder has advanced from shared pessimistic lock to a
+    // lock-only prewrite. The MVCC lock info therefore exposes `Op::Lock`,
+    // so the helper should assert `LockType::Lock`, not `LockType::Shared`.
+    client.must_locked_with_properties(
+        &shared_secondary_key,
+        &primary_key,
+        start_ts,
+        LockType::Lock,
+    );
+
+    // Take a lightweight backup with the committed primary and leftover shared
+    // secondary wrapper both present. Restore should preserve the visible
+    // primary write and clean the shared-lock wrapper.
+    let backup_name = generate_backup_name();
+    let restore_config = RestoreConfig::default_for_test();
+    let object_cache = cluster.create_object_cache_randomly();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config,
+        backup_delay: ReadableDuration::secs(1),
+        skip_keyspace_meta: true,
+        ..Default::default()
+    };
+    backup::backup_cluster_with_ts(
+        backup_config,
+        BackupType::Lightweight,
+        backup_name.clone(),
+        cluster.get_pd_client().as_ref(),
+        client.get_ts().into_inner(),
+        None,
+    )
+    .expect("backup::backup_cluster");
+
+    restore_keyspace::restore_keyspace(
+        keyspace_id,
+        keyspace_id,
+        restore_keyspace::RestoreSource::BackupName(backup_name.to_owned()),
+        None,
+        s3fs,
+        restore_config,
+        cluster.get_pd_client(),
+        None,
+        &runtime,
+        None,
+        None,
+        reporter,
+        object_cache,
+        limiter,
+    )
+    .unwrap();
+
+    // Native BR intentionally uses visible-data-only semantics for shared-lock
+    // wrappers: the primary user value and Put write must be restored, but the
+    // shared-lock-only secondary should be unlocked without materializing a
+    // committed WriteType::Lock record.
+    let (restored_value, _) = client.must_get_key(&primary_key, time::Instant::now());
+    assert_eq!(restored_value, primary_value);
+    must_unlocked(&mut client, &primary_key);
+    must_written_with_properties(
+        &mut client,
+        &primary_key,
+        start_ts,
+        commit_ts,
+        WriteType::Put,
+    );
+    must_unlocked(&mut client, &shared_secondary_key);
+    if let Some(info) = get_mvcc_info(&mut client, &shared_secondary_key) {
+        assert!(
+            info.get_writes().is_empty(),
+            "restored committed shared secondary should not leave write CF records: {:?}",
+            info.get_writes()
+        );
+    }
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
 #[rstest]
 #[case::two_pc(false)]
 #[case::async_commit(true)]
@@ -2582,9 +2770,15 @@ fn test_online_pack_concurrent_attempts_keep_independent_leases_and_manifests(
                     .remove_keyspace_service_safe_point(1, "probe".to_owned()),
             )
             .unwrap();
+<<<<<<< HEAD
             assert_eq!(
                 minimum, ts,
                 "the outer lease must still protect the shared backup timestamp"
+=======
+            assert!(
+                minimum < ts,
+                "outer attempt must retain its earlier GC protection"
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
             );
             *self.backup.lock().unwrap() = Some(backup);
         }
@@ -2605,9 +2799,15 @@ fn test_online_pack_concurrent_attempts_keep_independent_leases_and_manifests(
     client.split_keyspace(1);
     client.put_kv(0..4, gen_keyspace_key(1), |_| b"committed".to_vec());
     let pd = source.get_pd_client();
+<<<<<<< HEAD
     // Force the timestamp collision so this test exercises attempt ownership.
     let ts = client.get_ts();
     pd.set_fixed_min_tso(ts);
+=======
+    let ts = client.get_ts().into_inner() + 100;
+    pd.set_group_tso(1, ts);
+    pd.set_group_tso(0, ts + (1000 << 18));
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     let control = TestPdControlServer::start(&runtime, pd.clone(), |_| None);
     let work = TempDir::new().unwrap();
     let pack_config = PackConfig {
@@ -2642,8 +2842,12 @@ fn test_online_pack_concurrent_attempts_keep_independent_leases_and_manifests(
     .result
     .unwrap();
     let inner = reporter.backup.lock().unwrap().take().unwrap();
+<<<<<<< HEAD
     assert_eq!(outer.packed_content.backup_ts, ts.into_inner());
     assert_eq!(inner.packed_content.backup_ts, ts.into_inner());
+=======
+    assert!(outer.packed_content.backup_ts < inner.packed_content.backup_ts);
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     assert_ne!(outer.copyable_path, inner.copyable_path);
 
     // Both published paths must still contain their original manifests.
@@ -2666,15 +2870,28 @@ fn test_online_pack_concurrent_attempts_keep_independent_leases_and_manifests(
 }
 
 #[rstest]
+<<<<<<< HEAD
 fn test_online_pack_uses_min_tso_with_post_capture_write(runtime: Runtime, mut dfs: TestDfs) {
+=======
+fn test_online_pack_uses_default_tso_with_post_capture_write(runtime: Runtime, mut dfs: TestDfs) {
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     use std::sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     };
 
+<<<<<<< HEAD
     use cloud_encryption::MasterKey;
     use native_br::{
         online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+=======
+    use bytes::Buf;
+    use cloud_encryption::MasterKey;
+    use futures::TryStreamExt;
+    use native_br::{
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+        packed_reader::{PackedBackupReader, PackedReaderConfig},
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
         packing::{PackBackupStep, PackConfig, ReportPackBackupStepTrait},
     };
     use test_pd_client::{TestPdClient, TestPdControlServer};
@@ -2732,7 +2949,11 @@ fn test_online_pack_uses_min_tso_with_post_capture_write(runtime: Runtime, mut d
     pd.set_group_tso(1, slow_ts);
     pd.set_group_tso(0, fast_ts);
     pd.set_keyspace_tso_group(1, 1);
+<<<<<<< HEAD
     let pre_capture_commit_ts = write_in_slow_group(&mut client, &pd, 0);
+=======
+    write_in_slow_group(&mut client, &pd, 0);
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     let reporter = Arc::new(WriteAfterCapture {
         client: Mutex::new(client.clone()),
         pd: pd.clone(),
@@ -2763,6 +2984,7 @@ fn test_online_pack_uses_min_tso_with_post_capture_write(runtime: Runtime, mut d
     .unwrap()
     .result
     .unwrap();
+<<<<<<< HEAD
     let backup_ts = backup.packed_content.backup_ts;
     assert!(pre_capture_commit_ts < backup_ts);
     assert!(
@@ -2772,6 +2994,16 @@ fn test_online_pack_uses_min_tso_with_post_capture_write(runtime: Runtime, mut d
     assert_eq!(backup.packed_content.safe_ts, backup_ts);
     let late_commit_ts = reporter.commit_ts.load(Ordering::SeqCst);
     assert!(backup_ts < late_commit_ts);
+=======
+    assert!(backup.packed_content.backup_ts > fast_ts);
+    assert_eq!(
+        backup.packed_content.safe_ts,
+        backup.packed_content.backup_ts
+    );
+    let late_commit_ts = reporter.commit_ts.load(Ordering::SeqCst);
+    // The default-group barrier forces the slow-group commit to retry above T.
+    assert!(late_commit_ts > backup.packed_content.backup_ts);
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     assert_eq!(
         client
             .get_key_version(&gen_keyspace_key(1)(1), late_commit_ts)
@@ -2781,6 +3013,7 @@ fn test_online_pack_uses_min_tso_with_post_capture_write(runtime: Runtime, mut d
 
     // Read the published backup: only the pre-capture commit is included.
     let content_dfs = new_dfs_from_config(dfs.cfg.clone());
+<<<<<<< HEAD
     let rows = read_online_pack_rows(
         &runtime,
         &backup.packed_content,
@@ -2788,6 +3021,32 @@ fn test_online_pack_uses_min_tso_with_post_capture_write(runtime: Runtime, mut d
         &source,
         2,
     );
+=======
+    let reader = PackedBackupReader::new(
+        &backup.packed_content,
+        content_dfs.clone(),
+        MasterKey::new(&[]),
+        None,
+        PackedReaderConfig::default(),
+    )
+    .unwrap();
+    let rows = runtime.block_on(async {
+        let mut scan = reader.scan_range(&i_to_key(0), &i_to_key(2)).unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = scan.try_next().await.unwrap() {
+            let mut data = batch.into_bytes();
+            while !data.is_empty() {
+                let key_len = data.get_u32_le() as usize;
+                let value_len = data.get_u32_le() as usize;
+                rows.push((
+                    data.split_to(key_len).to_vec(),
+                    data.split_to(value_len).to_vec(),
+                ));
+            }
+        }
+        rows
+    });
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     assert_eq!(rows, vec![(i_to_key(0), b"committed".to_vec())]);
     source.stop();
     drop(control);
@@ -2808,10 +3067,14 @@ fn test_online_pack_rejects_restore_shard_after_timestamp_selection(
     use cloud_encryption::MasterKey;
     use native_br::{
         online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+<<<<<<< HEAD
         packing::{
             OnlinePackTrigger, PackBackupStep, PackConfig, ReportPackBackupStepTrait,
             RestorePackEnv,
         },
+=======
+        packing::{PackBackupStep, PackConfig, ReportPackBackupStepTrait, RestorePackEnv},
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     };
     use test_pd_client::TestPdControlServer;
 
@@ -2870,7 +3133,10 @@ fn test_online_pack_rejects_restore_shard_after_timestamp_selection(
     };
     let work = TempDir::new().unwrap();
     let pack_config = PackConfig {
+<<<<<<< HEAD
         online_pack_trigger: OnlinePackTrigger::Scheduled,
+=======
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
         dfs: dfs.cfg.clone(),
         security,
         data_dir: Some(work.path().to_owned()),
@@ -2892,7 +3158,11 @@ fn test_online_pack_rejects_restore_shard_after_timestamp_selection(
     .result
     .unwrap();
     let content_dfs = new_dfs_from_config(dfs.cfg.clone());
+<<<<<<< HEAD
     let prefix = "packed_backup/online/scheduled/1/";
+=======
+    let prefix = "packed_backup/online/1/";
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     let before = content_dfs
         .list_objects("", Some(prefix), None)
         .unwrap()

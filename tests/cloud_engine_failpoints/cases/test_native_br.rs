@@ -2828,17 +2828,24 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
             .is_empty()
     );
     for (backup, keyspace_id) in packed.iter().zip([1, 2]) {
+<<<<<<< HEAD
         let listed = block_on(api.list_packed_backups(&[keyspace_id], 0)).unwrap();
         assert_eq!(listed.data.len(), 1);
         assert_eq!(listed.data[0].path, backup.path);
         let latest = block_on(api.latest_packed_backup(keyspace_id)).unwrap();
         assert_eq!(latest.path, backup.path);
+=======
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
         let prefix = format!(
             "{}/{}",
             dfs.get_storage_name(),
             native_br::backup::packed_backup_prefixed(
                 &dfs.get_prefix(),
+<<<<<<< HEAD
                 &format!("online/manual/{keyspace_id}/{:020}-", backup.backup_ts),
+=======
+                &format!("online/{keyspace_id}/{:020}-", backup.backup_ts),
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
             ),
         );
         let suffix = backup.path.strip_prefix(&prefix).unwrap();
@@ -2931,7 +2938,11 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
         let prefix = native_br::backup::packed_backup_prefixed(
             &dfs.get_prefix(),
             &format!(
+<<<<<<< HEAD
                 "online/manual/{}/{:020}-",
+=======
+                "online/{}/{:020}-",
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
                 manifest.keyspace_id, manifest.backup_ts
             ),
         );

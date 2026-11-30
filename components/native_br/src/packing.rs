@@ -35,7 +35,11 @@ use crate::{
     Result,
     archive::ArchiveReader,
     backup::packed_backup_prefixed,
+<<<<<<< HEAD
     common::{PACKED_META_NAME_FORMAT, TableFile, create_pd_client},
+=======
+    common::{PACKED_META_NAME_FORMAT, TableFile},
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     error::Error,
     limiter::{ByteLimiter, TABLE_SIZE_MULTIPLIER},
     restore::RestoreConfig,
@@ -2140,7 +2144,10 @@ mod tests {
                         Arc::new(Reporter),
                         None,
                         None,
+<<<<<<< HEAD
                         None,
+=======
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
                     )
                     .unwrap_err();
                     if valid {
@@ -2217,7 +2224,10 @@ mod tests {
                 env.reporter.clone(),
                 None,
                 None,
+<<<<<<< HEAD
                 None,
+=======
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
             )
             .unwrap_err();
             assert!(

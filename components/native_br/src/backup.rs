@@ -598,8 +598,13 @@ mod tests {
         let pd = TestPdClient::new(1, false);
         pd.set_group_tso(1, 500);
         pd.set_group_tso(0, 1000);
+<<<<<<< HEAD
         assert_eq!(get_backup_ts(&pd).unwrap(), 501);
         assert_eq!(block_on(get_backup_ts_async(&pd)).unwrap(), 502);
+=======
+        assert_eq!(get_backup_ts(&pd).unwrap(), 500);
+        assert_eq!(block_on(get_backup_ts_async(&pd)).unwrap(), 500);
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
     }
 
     struct TimestampPd {
