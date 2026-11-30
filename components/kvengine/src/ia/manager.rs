@@ -5536,10 +5536,12 @@ pub mod tests {
             .unwrap();
         let new_mgr = |dynamic_capacity: bool| {
             let options = IaManagerOptionsBuilder::default()
+                // With 1-byte segments, a 1 GiB disk cap made the fixed-capacity
+                // manager allocate 24 GiB at startup; a tiny cap is enough here.
                 .capacity(IaCapacity::MemoryAndDiskCap(
                     100_u64.into(),
                     vec![dir.path().to_path_buf()],
-                    GIB.into(),
+                    1024_u64.into(),
                 ))
                 .segment_size(1)
                 .dfs_concurrency(1, 1)
