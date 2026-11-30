@@ -985,7 +985,9 @@ impl Applier {
     ) {
         let start = Instant::now_coarse();
         let mut checker = CollectPessimisticLockChecker::default();
-        txn_file.iter_check_entries(snap.data_bound(), &mut checker);
+        txn_file
+            .iter_check_entries(snap.data_bound(), &mut checker)
+            .expect("invalid transaction chunk while applying committed entry");
         let count = checker.locks.len();
         let dur = start.saturating_elapsed();
         RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR.observe(dur.as_secs_f64());

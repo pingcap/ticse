@@ -246,7 +246,7 @@ impl TxnFile {
                 file_iter.chunk_iter = Some(chunk_iter);
                 file_iter.chunk_idx = i;
                 file_iter.sync_val();
-                let op = file_iter.get_op();
+                let op = file_iter.get_op().expect("invalid txn operation");
                 let value = file_iter.value();
                 return (op, encode_val_to_outer_val_owner(value, outer_val_owner));
             }
@@ -410,9 +410,13 @@ impl TxnFile {
 
     /// `checker.check()`: Return false to stop iteration.
     #[maybe_async::both]
-    pub async fn iter_check_entries<C: EntryChecker>(&self, bound: DataBound<'_>, checker: &mut C) {
+    pub async fn iter_check_entries<C: EntryChecker>(
+        &self,
+        bound: DataBound<'_>,
+        checker: &mut C,
+    ) -> Result<()> {
         if self.is_empty() {
-            return;
+            return Ok(());
         }
         let mut seek_key = Some(bound.lower_bound);
         for chunk in &self.chunks {
@@ -424,12 +428,12 @@ impl TxnFile {
             }
             if !chunk
                 .iter_check_entries(seek_key.take(), bound, checker)
-                .await
-                .expect("failed to read txn chunk entries")
+                .await?
             {
-                return;
+                return Ok(());
             }
         }
+        Ok(())
     }
 
     // `TXN_FILE_FORMAT_V1` only support optimistic txn as it does not include the
@@ -621,23 +625,23 @@ impl TxnChunk {
             iter.block_pos = block_pos;
             iter.load_block()?;
             if let Some(key) = seek_key.take() {
-                iter.block_iter.seek(key)?;
+                iter.block_iter.seek(key);
             } else {
-                iter.block_iter.set_idx(0)?;
+                iter.block_iter.set_idx(0);
             }
             while iter.block_iter.valid() {
                 if bound.less_than_key(iter.key()) {
                     return Ok(false);
                 }
 
-                let op = iter.block_iter.op;
-                let action = iter.block_iter.pessimistic_action;
+                let op = iter.get_op()?;
+                let action = iter.pessimistic_action()? as u8;
                 if checker.should_check(op, action) && !checker.check(op, action, iter.key()).await
                 {
                     return Ok(false);
                 }
 
-                iter.block_iter.next()?;
+                iter.block_iter.next();
             }
         }
         Ok(true)
@@ -997,8 +1001,8 @@ impl SkipOpTxnFileIterator {
     }
 
     fn should_skip(&self) -> bool {
-        if self.inner.valid() {
-            let op = self.inner.get_op();
+        if self.inner.valid() && (self.skip_lock || self.skip_check_not_exist) {
+            let op = self.inner.get_op().expect("invalid txn operation");
             if self.skip_lock && op == OP_LOCK {
                 return true;
             }
@@ -1096,8 +1100,9 @@ impl TxnFileIterator {
         }
     }
 
-    pub fn get_op(&self) -> u8 {
-        self.chunk_iter.as_ref().unwrap().block_iter.op
+    /// Decode the operation of the current transaction record.
+    pub fn get_op(&self) -> Result<u8> {
+        self.chunk_iter.as_ref().unwrap().get_op()
     }
 
     fn seek_chunk(&mut self, chunk_idx: usize, chunk: TxnChunk, key: InnerKey<'_>) {
@@ -1144,12 +1149,12 @@ impl TxnFileIterator {
         }
 
         let chunk_iter = self.chunk_iter.as_ref().unwrap();
-        let op = chunk_iter.block_iter.op;
         let val = chunk_iter.get_value();
         if self.file.txn_ctx.is_lock() {
             // op of the lock may be different for each entry, it's at the first byte of the
             // lock prefix we need to sync it.
-            self.val_buf[0] = Self::op_to_lock_op(op);
+            self.val_buf[0] =
+                Self::op_to_lock_op(chunk_iter.get_op().expect("invalid txn lock operation"));
             self.val_buf
                 .truncate(self.file.txn_ctx.lock_val_prefix.len());
             self.val_buf.push(txn_types::SHORT_VALUE_PREFIX);
@@ -1312,11 +1317,11 @@ impl TxnChunkIterator {
     fn seek_inner(&mut self, key: InnerKey<'_>) -> Result<()> {
         self.block_pos = self.chunk.index.seek_block(key).saturating_sub(1);
         self.load_block()?;
-        self.block_iter.seek(key)?;
+        self.block_iter.seek(key);
         if !self.block_iter.valid() && self.block_pos + 1 < self.num_blocks {
             self.block_pos += 1;
             self.load_block()?;
-            self.block_iter.seek(key)?;
+            self.block_iter.seek(key);
         }
         Ok(())
     }
@@ -1332,28 +1337,27 @@ impl TxnChunkIterator {
     }
 
     fn next_inner(&mut self) -> Result<()> {
-        self.block_iter.next()?;
+        self.block_iter.next();
         if self.valid() {
             return Ok(());
         }
         if self.block_pos + 1 < self.num_blocks {
             self.block_pos += 1;
             self.load_block()?;
-            self.block_iter.set_idx(0)?;
+            self.block_iter.set_idx(0);
         }
         Ok(())
     }
 
     fn prev_inner(&mut self) -> Result<()> {
-        self.block_iter.prev()?;
+        self.block_iter.prev();
         if self.valid() {
             return Ok(());
         }
         if self.block_pos > 0 {
             self.block_pos -= 1;
             self.load_block()?;
-            self.block_iter
-                .set_idx(self.block_iter.num_keys as i32 - 1)?;
+            self.block_iter.set_idx(self.block_iter.num_keys as i32 - 1);
         }
         Ok(())
     }
@@ -1364,7 +1368,7 @@ impl TxnChunkIterator {
             return Err(Error::InvalidFileSize);
         }
         self.load_block()?;
-        self.block_iter.set_idx(key_addr.key_idx as i32)?;
+        self.block_iter.set_idx(key_addr.key_idx as i32);
         Ok(())
     }
 
@@ -1380,12 +1384,11 @@ impl TxnChunkIterator {
         if self.reverse {
             self.block_pos = self.num_blocks - 1;
             self.load_block()?;
-            self.block_iter
-                .set_idx(self.block_iter.num_keys as i32 - 1)?;
+            self.block_iter.set_idx(self.block_iter.num_keys as i32 - 1);
         } else {
             self.block_pos = 0;
             self.load_block()?;
-            self.block_iter.set_idx(0)?;
+            self.block_iter.set_idx(0);
         }
         Ok(())
     }
@@ -1423,6 +1426,18 @@ impl TxnChunkIterator {
 
     pub fn key(&self) -> InnerKey<'_> {
         InnerKey::from_inner_buf(&self.block_iter.key_buf)
+    }
+
+    /// Decode the operation of the current record.
+    pub fn get_op(&self) -> Result<u8> {
+        match self.block_iter.op {
+            op @ (OP_PUT | OP_DELETE | OP_LOCK | OP_INSERT | OP_CHECK_NOT_EXIST) => Ok(op),
+            op => Err(Error::Other(format!("invalid txn chunk operation {op}"))),
+        }
+    }
+
+    fn pessimistic_action(&self) -> Result<PessimisticAction> {
+        PessimisticAction::try_from(self.block_iter.pessimistic_action).map_err(Error::Other)
     }
 
     pub fn get_value(&self) -> &[u8] {
@@ -1515,71 +1530,47 @@ impl TxnChunkBlockIterator {
         InnerKey::from_inner_buf(&self.key_buf[..self.common_prefix_len])
     }
 
-    /// Split only the selected record. A binary-search probe only needs its key
-    /// suffix.
-    fn entry(block: &[u8], start: usize, end: usize) -> Result<(&[u8], &[u8])> {
-        let mut record = block.get(start..end).ok_or(Error::InvalidFileSize)?;
-        let key_len = record
-            .try_get_u16_le()
-            .map_err(|_| Error::InvalidFileSize)? as usize;
-        record
-            .split_at_checked(key_len)
-            .ok_or(Error::InvalidFileSize)
+    // The block envelope has been checked. Entry offsets and suffix lengths
+    // use the layout emitted by TxnChunkBuilder.
+    fn split_entry(mut record: &[u8]) -> (&[u8], &[u8]) {
+        let key_len = record.get_u16_le() as usize;
+        record.split_at(key_len)
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) -> Result<()> {
-        self.valid = false;
+    fn seek(&mut self, key: InnerKey<'_>) {
         let common = self.get_common_prefix();
         let (prefix, suffix) = key.split_at(common.len().min(key.len()));
         let idx = match prefix.cmp(common.as_ref()) {
             cmp::Ordering::Less => 0,
             cmp::Ordering::Greater => self.num_keys,
             cmp::Ordering::Equal if suffix.is_empty() => 0,
-            cmp::Ordering::Equal => table::try_search(self.num_keys, |i| {
-                Ok::<_, Error>(
-                    Self::entry(
-                        &self.block_data,
-                        self.get_entry_off(i),
-                        self.get_entry_off(i + 1),
-                    )?
-                    .0 >= suffix,
-                )
-            })?,
+            cmp::Ordering::Equal => search(self.num_keys, |i| {
+                let record = &self.block_data[self.get_entry_off(i)..self.get_entry_off(i + 1)];
+                Self::split_entry(record).0 >= suffix
+            }),
         };
-        self.set_idx(idx as i32)
+        self.set_idx(idx as i32);
     }
 
-    fn set_idx(&mut self, i: i32) -> Result<()> {
+    fn set_idx(&mut self, i: i32) {
         self.entry_idx = i;
-        self.valid = false;
-        if i < 0 || i as usize >= self.num_keys {
-            return Ok(());
+        self.valid = i >= 0 && (i as usize) < self.num_keys;
+        if !self.valid {
+            return;
         }
-        let end = self.get_entry_off(i as usize + 1);
-        let (key, mut payload) =
-            Self::entry(&self.block_data, self.get_entry_off(i as usize), end)?;
-        let op = payload.try_get_u8().map_err(|_| Error::InvalidFileSize)?;
-        if !matches!(
-            op,
-            OP_PUT | OP_DELETE | OP_LOCK | OP_INSERT | OP_CHECK_NOT_EXIST
-        ) {
-            return Err(Error::Other(format!("invalid txn chunk operation {op}")));
-        }
-        let action = if self.format_version >= TXN_FILE_FORMAT_V2 {
-            let raw = payload.try_get_u8().map_err(|_| Error::InvalidFileSize)?;
-            PessimisticAction::try_from(raw).map_err(Error::Other)?
-        } else {
-            PessimisticAction::SkipCheck
-        };
-        let val_start = end - payload.len();
+
+        let idx = i as usize;
+        let start = self.get_entry_off(idx);
+        let end = self.get_entry_off(idx + 1);
+        let (suffix, mut payload) = Self::split_entry(&self.block_data[start..end]);
         self.key_buf.truncate(self.common_prefix_len);
-        self.key_buf.extend_from_slice(key);
-        self.op = op;
-        self.pessimistic_action = action as u8;
-        self.val_start = val_start;
+        self.key_buf.extend_from_slice(suffix);
+        self.op = payload.get_u8();
+        if self.format_version >= TXN_FILE_FORMAT_V2 {
+            self.pessimistic_action = payload.get_u8();
+        }
+        self.val_start = end - payload.len();
         self.val_end = end;
-        self.valid = true;
-        Ok(())
     }
 
     fn valid(&self) -> bool {
@@ -1594,12 +1585,12 @@ impl TxnChunkBlockIterator {
         &self.block_data[self.val_start..self.val_end]
     }
 
-    fn next(&mut self) -> Result<()> {
-        self.set_idx(self.entry_idx + 1)
+    fn next(&mut self) {
+        self.set_idx(self.entry_idx + 1);
     }
 
-    fn prev(&mut self) -> Result<()> {
-        self.set_idx(self.entry_idx - 1)
+    fn prev(&mut self) {
+        self.set_idx(self.entry_idx - 1);
     }
 }
 
@@ -2246,7 +2237,7 @@ mod tests {
     }
 
     #[test]
-    fn test_txn_chunk_checks_op_and_action_on_access() {
+    fn test_txn_chunk_decodes_flags_only_when_interpreted() {
         use super::*;
         for (version, invalid_op) in [
             (TXN_FILE_FORMAT_V1, true),
@@ -2258,7 +2249,7 @@ mod tests {
             let second = InnerKey::from_inner_buf(b"b");
             for key in [first, second] {
                 builder
-                    .add_entry(key, OP_PUT, PessimisticAction::SkipCheck, b"x")
+                    .add_entry(key, OP_INSERT, PessimisticAction::SkipCheck, b"x")
                     .unwrap();
             }
             let mut data = Vec::new();
@@ -2285,11 +2276,32 @@ mod tests {
             it.rewind().unwrap();
             assert_eq!(it.key(), first);
             assert_eq!(chunk.get_value(first).unwrap().unwrap().key(), first);
-            assert!(matches!(it.next(), Err(Error::Other(_))));
-            assert!(!it.valid());
-            assert!(matches!(chunk.get_value(second), Err(Error::Other(_))));
+            it.next().unwrap();
+            assert!(it.valid());
+            assert_eq!(it.key(), second);
+            assert_eq!(it.get_value(), b"x");
+            let matched = chunk.get_value(second).unwrap().unwrap();
+            let mut checker = DummyConstraintChecker::default();
+            assert!(matches!(
+                chunk.iter_check_entries(None, chunk.data_bound(), &mut checker),
+                Err(Error::Other(_))
+            ));
+            assert_eq!(checker.entries, vec![first.to_vec()]);
             let mut reversed = TxnChunkIterator::new(chunk, true);
-            assert!(matches!(reversed.rewind(), Err(Error::Other(_))));
+            reversed.rewind().unwrap();
+            for cursor in [&it, &matched, &reversed] {
+                assert_eq!(cursor.key(), second);
+                if invalid_op {
+                    assert!(matches!(cursor.get_op(), Err(Error::Other(_))));
+                    assert!(matches!(
+                        cursor.pessimistic_action(),
+                        Ok(PessimisticAction::SkipCheck)
+                    ));
+                } else {
+                    assert_eq!(cursor.get_op().unwrap(), OP_INSERT);
+                    assert!(matches!(cursor.pessimistic_action(), Err(Error::Other(_))));
+                }
+            }
         }
     }
 
@@ -2848,7 +2860,7 @@ mod tests {
             let key = kb.i_to_inner_key(i);
             let val = get_test_value(i);
             assert_eq!(iter.key(), key.as_ref());
-            assert_eq!(iter.get_op(), op_fn(i));
+            assert_eq!(iter.get_op().unwrap(), op_fn(i));
             let iter_val = iter.value();
             assert_eq!(iter_val.get_value(), val.as_bytes());
             iter.next();
@@ -2885,7 +2897,7 @@ mod tests {
             let key = kb.i_to_inner_key(i);
             let val = get_test_value(i);
             assert_eq!(iter.key(), key.as_ref());
-            assert_eq!(iter.get_op(), op_fn(i));
+            assert_eq!(iter.get_op().unwrap(), op_fn(i));
             let iter_val = iter.value();
             assert_eq!(iter_val.get_value(), val.as_bytes());
             iter.next();
@@ -3228,7 +3240,7 @@ mod tests {
                     let key = iter.key();
                     let val = iter.value();
                     prop_assert_eq!(key, r.key.as_ref());
-                    prop_assert_eq!(iter.get_op(), r.op);
+                    prop_assert_eq!(iter.get_op().unwrap(), r.op);
                     prop_assert_eq!(val.get_value(), r.val.as_bytes());
                     iter.next();
                 }
@@ -3257,7 +3269,7 @@ mod tests {
                             let key = iter.key();
                             let val = iter.value();
                             prop_assert_eq!(key, r.key.as_ref());
-                            prop_assert_eq!(iter.get_op(), r.op);
+                            prop_assert_eq!(iter.get_op().unwrap(), r.op);
                             prop_assert_eq!(val.get_value(), r.val.as_bytes());
                             iter.next();
                         }
@@ -3268,7 +3280,7 @@ mod tests {
                 // Test check_constraint
                 {
                     let mut checker = DummyConstraintChecker::default();
-                    txn_file.iter_check_entries(bound, &mut checker);
+                    txn_file.iter_check_entries(bound, &mut checker).unwrap();
 
                     let chunk_ref = chunk_ref_check_constraint.slice(lower_bound_key.as_ref(), upper_bound_key.as_ref());
                     let expected: Vec<_> = chunk_ref.iter(false).map(|r| r.key.to_vec()).collect();
@@ -3526,7 +3538,7 @@ mod tests {
         let mut iter = TxnChunkIterator::new(chunk.clone(), false);
         iter.block_pos = block_pos;
         iter.load_block().unwrap();
-        iter.block_iter.set_idx(0).unwrap();
+        iter.block_iter.set_idx(0);
         iter.block_iter.block_data.len() - iter.block_iter.num_keys * U16_SIZE /* key_len */
     }
 }

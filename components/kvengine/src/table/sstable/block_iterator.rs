@@ -22,9 +22,8 @@ use log_wrappers::Value as LogValue;
 
 use super::{BLOCK_FORMAT_V1, cache_item::DataBlockHandle};
 use crate::table::{
-    InnerKey, LocalAddr,
-    table::{self, Value, is_old_version},
-    try_search,
+    InnerKey, LocalAddr, search,
+    table::{self, VALUE_VERSION_LEN, Value, is_old_version},
 };
 
 /// Parses and navigates one BlockV1 body without copying its values.
@@ -70,8 +69,8 @@ impl fmt::Debug for BlockIterator {
 }
 
 impl BlockIterator {
-    /// Check the block envelope before caching. Entry framing is checked when
-    /// accessed.
+    /// Check the block envelope before caching. Navigation uses the writer's
+    /// entry layout.
     pub(super) fn validate_header(body: Bytes) -> table::Result<Bytes> {
         use crate::table::Error::InvalidFileSize;
 
@@ -145,12 +144,14 @@ impl BlockIterator {
     }
 
     /// Compares the next entry's key without moving or decoding its value.
-    pub(super) fn next_key_equals(&self, key: InnerKey<'_>) -> table::Result<bool> {
+    pub(super) fn next_key_equals(&self, key: InnerKey<'_>) -> bool {
         if !self.has_next() {
-            return Ok(false);
+            return false;
         }
-        let (suffix, _) = self.entry_parts((self.idx + 1) as usize)?;
-        Ok(self.key_with_suffix_equals(key, suffix.get(&self.b)))
+        let entry_addr = self.get_entry_addr((self.idx + 1) as usize);
+        let entry_data = entry_addr.get(self.b.chunk());
+        let diff_key_len = LittleEndian::read_u16(entry_data) as usize;
+        self.key_with_suffix_equals(key, &entry_data[2..2 + diff_key_len])
     }
 
     fn key_with_suffix_equals(&self, key: InnerKey<'_>, diff_key: &[u8]) -> bool {
@@ -216,111 +217,95 @@ impl BlockIterator {
         self.diff_key_addr.get(self.b.chunk())
     }
 
-    pub(super) fn seek(&mut self, key: InnerKey<'_>) -> table::Result<()> {
+    pub(super) fn seek(&mut self, key: InnerKey<'_>) {
         let common_prefix = self.get_common_prefix();
         if key.len() <= common_prefix.len() {
             if key <= common_prefix {
-                return self.set_idx(0);
+                self.set_idx(0);
             } else {
-                return self.set_idx(self.num_entries() as i32);
+                self.set_idx(self.num_entries() as i32);
             }
+            return;
         }
         use std::cmp::Ordering::*;
         match key.slice(0, common_prefix.len()).cmp(&common_prefix) {
             Less => {
-                return self.set_idx(0);
+                self.set_idx(0);
+                return;
             }
             Greater => {
-                return self.set_idx(self.num_entries() as i32);
+                self.set_idx(self.num_entries() as i32);
+                return;
             }
             Equal => {}
         };
         let diff_key = &key[common_prefix.len()..];
-        let found_idx = try_search(self.num_entries(), |i| {
-            let (suffix, _) = self.entry_parts(i)?;
-            Ok::<_, table::Error>(suffix.get(&self.b) >= diff_key)
-        })?;
-        self.set_idx(found_idx as i32)
+        let found_idx = search(self.num_entries(), |i| {
+            self.set_idx(i as i32);
+            self.get_diff_key() >= diff_key
+        });
+        self.set_idx(found_idx as i32);
     }
 
-    pub(super) fn seek_to_first(&mut self) -> table::Result<()> {
-        self.set_idx(0)
+    pub(super) fn seek_to_first(&mut self) {
+        self.set_idx(0);
     }
 
-    pub(super) fn seek_to_last(&mut self) -> table::Result<()> {
-        self.set_idx(self.num_entries() as i32 - 1)
+    pub(super) fn seek_to_last(&mut self) {
+        self.set_idx(self.num_entries() as i32 - 1);
     }
 
-    /// Ranges for the suffix and encoded value of the selected entry.
-    fn entry_parts(&self, i: usize) -> table::Result<(LocalAddr, LocalAddr)> {
-        let start = self.entries_data_addr.start + self.get_entry_off(i);
-        let end = if i + 1 < self.num_entries() {
-            self.entries_data_addr.start + self.get_entry_off(i + 1)
-        } else {
-            self.entries_data_addr.end
-        };
-        let mut entry = self
-            .b
-            .get(start..end)
-            .ok_or(table::Error::InvalidFileSize)?;
-        let suffix_len = entry
-            .try_get_u16_le()
-            .map_err(|_| table::Error::InvalidFileSize)? as usize;
-        if suffix_len > entry.len() {
-            return Err(table::Error::InvalidFileSize);
+    fn get_entry_addr(&self, i: usize) -> LocalAddr {
+        let addr = self.entries_data_addr;
+        let start = addr.start + self.get_entry_off(i);
+        if i + 1 < self.num_entries() {
+            let end = addr.start + self.get_entry_off(i + 1);
+            return LocalAddr::new(start, end);
         }
-        let suffix = LocalAddr::new(start + 2, start + 2 + suffix_len);
-        Ok((suffix, LocalAddr::new(suffix.end, end)))
+        LocalAddr::new(start, addr.end)
     }
 
-    pub(super) fn set_idx(&mut self, i: i32) -> table::Result<()> {
+    pub(super) fn set_idx(&mut self, i: i32) {
         self.idx = i;
         if i >= self.num_entries() as i32 || i < 0 {
             self.err = Some(table::Error::Eof);
-            return Ok(());
+            return;
         }
-        let (suffix, value) = self.entry_parts(i as usize)?;
-        let mut data = value.get(&self.b);
-        let meta = data
-            .try_get_u8()
-            .map_err(|_| table::Error::InvalidFileSize)?;
-        let version = data
-            .try_get_u64_le()
-            .map_err(|_| table::Error::InvalidFileSize)?;
-        let old_version = if is_old_version(meta) {
-            data.try_get_u64_le()
-                .map_err(|_| table::Error::InvalidFileSize)?
-        } else {
-            0
-        };
-        let user_meta_len = data
-            .try_get_u8()
-            .map_err(|_| table::Error::InvalidFileSize)?;
-        let payload_len = data
-            .len()
-            .checked_sub(usize::from(user_meta_len))
-            .ok_or(table::Error::InvalidFileSize)?;
-        if table::is_blob_ref(meta) && payload_len != size_of::<crate::table::blobtable::BlobRef>()
-        {
-            return Err(table::Error::InvalidFileSize);
-        }
-
         self.err = None;
-        self.diff_key_addr = suffix;
-        self.meta = meta;
-        self.ver = version;
-        self.old_ver = old_version;
-        self.user_meta_len = user_meta_len;
-        self.val_addr = LocalAddr::new(value.end - data.len(), value.end);
-        Ok(())
+        let cur_entry_addr = self.get_entry_addr(i as usize);
+        let entry_data = cur_entry_addr.get(self.b.chunk());
+
+        let diff_key_len = LittleEndian::read_u16(entry_data) as usize;
+        let diff_key_start = cur_entry_addr.start + 2;
+        self.diff_key_addr = LocalAddr::new(diff_key_start, diff_key_start + diff_key_len);
+        let mut field_off = 2 + diff_key_len;
+        self.meta = entry_data[field_off];
+        field_off += 1;
+        {
+            let version = Value::get_version(&entry_data[field_off..]);
+            self.ver = version;
+            field_off += VALUE_VERSION_LEN;
+        }
+        if is_old_version(self.meta) {
+            let version = Value::get_version(&entry_data[field_off..]);
+            self.old_ver = version;
+            field_off += VALUE_VERSION_LEN;
+        } else {
+            self.old_ver = 0;
+        }
+        self.user_meta_len = entry_data[field_off];
+        field_off += 1;
+        let val_start = cur_entry_addr.start + field_off;
+        let val_end = cur_entry_addr.end;
+        self.val_addr = LocalAddr::new(val_start, val_end);
     }
 
-    pub(super) fn next(&mut self) -> table::Result<()> {
-        self.set_idx(self.idx + 1)
+    pub(super) fn next(&mut self) {
+        self.set_idx(self.idx + 1);
     }
 
-    pub(super) fn prev(&mut self) -> table::Result<()> {
-        self.set_idx(self.idx - 1)
+    pub(super) fn prev(&mut self) {
+        self.set_idx(self.idx - 1);
     }
 }
 
@@ -355,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sst_block_rejects_invalid_entry_offsets() {
+    fn test_sst_block_rejects_invalid_header() {
         let valid = create_test_block_data(2);
         BlockIterator::validate_header(valid.clone()).unwrap();
         for end in 0..12 {
@@ -367,28 +352,6 @@ mod tests {
             BlockIterator::validate_header(data.into()),
             Err(table::Error::InvalidFileSize)
         ));
-    }
-
-    #[test]
-    fn test_sst_decodes_only_accessed_entries() {
-        let mut data = create_test_block_data(2).to_vec();
-        let second_off = LittleEndian::read_u32(&data[12..]) as usize;
-        let prefix_len = LittleEndian::read_u16(&data[16..]) as usize;
-        let start = 18 + prefix_len + second_off;
-        LittleEndian::write_u16(&mut data[start..], u16::MAX);
-        let data = BlockIterator::validate_header(data.into()).unwrap();
-        let mut it = BlockIterator::default();
-        it.set_block(DataBlockHandle::from_cache_item(CacheItem::from_raw_block(
-            data,
-        )))
-        .unwrap();
-        it.seek_to_first().unwrap();
-        assert_eq!(it.value().get_value(), b"value0");
-        assert!(matches!(
-            it.next_key_equals(InnerKey::from_inner_buf(b"key1")),
-            Err(table::Error::InvalidFileSize)
-        ));
-        assert!(matches!(it.next(), Err(table::Error::InvalidFileSize)));
     }
 
     #[test]
@@ -435,13 +398,13 @@ mod tests {
         iterator.load_entries();
 
         // Seek to a key that exists
-        iterator.seek(InnerKey::from_inner_buf(b"key1")).unwrap();
+        iterator.seek(InnerKey::from_inner_buf(b"key1"));
         assert_eq!(iterator.idx, 1); // Assuming key1 is at index 1
 
         // Seek to a key that does not exist
-        iterator.seek(InnerKey::from_inner_buf(b"key3")).unwrap();
+        iterator.seek(InnerKey::from_inner_buf(b"key3"));
         assert_eq!(iterator.idx, 3);
-        iterator.seek(InnerKey::from_inner_buf(b"key4")).unwrap();
+        iterator.seek(InnerKey::from_inner_buf(b"key4"));
         assert_eq!(iterator.idx, 3);
     }
 
@@ -456,13 +419,13 @@ mod tests {
             .unwrap();
         iterator.load_entries();
 
-        iterator.next().unwrap();
+        iterator.next();
         assert_eq!(iterator.idx, 1); // Should move to the next entry
 
-        iterator.next().unwrap();
+        iterator.next();
         assert_eq!(iterator.idx, 2); // Should move to the last entry
 
-        iterator.next().unwrap();
+        iterator.next();
         assert_eq!(iterator.idx, 3); // Should be out of bounds
         assert!(iterator.err.is_some()); // Should set an error
     }
@@ -479,13 +442,13 @@ mod tests {
         iterator.load_entries();
 
         iterator.idx = 2; // Set to last entry
-        iterator.prev().unwrap();
+        iterator.prev();
         assert_eq!(iterator.idx, 1); // Should move to the previous entry
 
-        iterator.prev().unwrap();
+        iterator.prev();
         assert_eq!(iterator.idx, 0); // Should move to the first entry
 
-        iterator.prev().unwrap();
+        iterator.prev();
         assert_eq!(iterator.idx, -1); // Should be out of bounds
         assert!(iterator.err.is_some()); // Should set an error
     }
@@ -501,7 +464,7 @@ mod tests {
             .unwrap();
         iterator.load_entries();
 
-        iterator.seek_to_first().unwrap();
+        iterator.seek_to_first();
         assert_eq!(iterator.idx, 0); // Should point to the first entry
     }
 
@@ -516,7 +479,7 @@ mod tests {
             .unwrap();
         iterator.load_entries();
 
-        iterator.seek_to_last().unwrap();
+        iterator.seek_to_last();
         assert_eq!(iterator.idx, 2); // Should point to the last entry
     }
 }

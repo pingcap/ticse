@@ -388,7 +388,7 @@ impl TxnFileCommand {
     async fn check_constraint(&self, snap_access: &SnapAccess) -> MvccResult<()> {
         if let Some(already_exist_key) = snap_access
             .check_txn_file_constraint(self.txn_file(), self.ts().into_inner())
-            .await
+            .await?
         {
             return Err(ErrorInner::AlreadyExist {
                 key: already_exist_key,
@@ -422,14 +422,13 @@ impl TxnFileCommand {
         while txn_file_iter.valid() && snap_iter.valid() {
             let txn_key = txn_file_iter.key();
             let snap_key = snap_iter.key();
-            let txn_op = txn_file_iter.get_op();
             match &snap_key[prefix_len..].cmp(txn_key.deref()) {
                 Ordering::Less => {
                     snap_iter.next().await;
                 }
                 Ordering::Equal => {
                     if !snap_iter.val().is_empty()
-                        && (txn_op == OP_INSERT || txn_op == OP_CHECK_NOT_EXIST)
+                        && matches!(txn_file_iter.get_op()?, OP_INSERT | OP_CHECK_NOT_EXIST)
                     {
                         return Err(ErrorInner::AlreadyExist {
                             key: snap_iter.key().to_vec(),
@@ -656,7 +655,7 @@ impl TxnFileCommand {
             };
             self.txn_file()
                 .iter_check_entries(snap_access.data_bound(), &mut checker)
-                .await;
+                .await?;
             if let Some(err) = checker.err.take() {
                 return Err(err);
             }

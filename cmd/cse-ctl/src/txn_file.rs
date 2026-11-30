@@ -142,25 +142,37 @@ mod tests {
                 head: Some(head),
             })
         };
-        // The builder writes a valid checksum around the chosen op bytes.
+        // Give each record its own block and damage the last block after writing it.
         for valid_prefix in [0, 1] {
-            let mut builder = TxnChunkBuilder::new(1, 4096, None, TXN_FILE_FORMAT_V2);
+            let mut builder = TxnChunkBuilder::new(1, 1, None, TXN_FILE_FORMAT_V2);
             for i in 0..=valid_prefix {
-                let op = if i == valid_prefix { u8::MAX } else { OP_PUT };
+                let value = if i == valid_prefix {
+                    b"bad-value"
+                } else {
+                    b"old-value"
+                };
                 builder
                     .add_entry(
                         InnerKey::from_inner_buf(&[b'a' + i as u8]),
-                        op,
+                        OP_PUT,
                         PessimisticAction::SkipCheck,
-                        b"x",
+                        value,
                     )
                     .unwrap();
             }
             let mut data = Vec::new();
             builder.finish(&mut data).unwrap();
+            let pos = data
+                .windows(b"bad-value".len())
+                .position(|w| w == b"bad-value")
+                .unwrap();
+            data[pos] ^= 1;
             std::fs::write(&local, data).unwrap();
             show(valid_prefix).unwrap();
-            assert!(matches!(show(valid_prefix + 1), Err(Error::Other(_))));
+            assert!(matches!(
+                show(valid_prefix + 1),
+                Err(Error::InvalidChecksum(_))
+            ));
         }
     }
 }

@@ -894,7 +894,7 @@ fn check_txn_file_constraint<F: Fn(usize) -> u8>(
 ) -> Option<Vec<u8> /* already_exist_key */> {
     let txn_file = build_txn_file(engine, start, end, start_ts, None, op_fn, enc_key);
     let snap = engine.get_snap_access(1).unwrap();
-    snap.check_txn_file_constraint(&txn_file, start_ts)
+    snap.check_txn_file_constraint(&txn_file, start_ts).unwrap()
 }
 
 fn make_user_meta(start_ts: u64, commit_ts: u64) -> Vec<u8> {

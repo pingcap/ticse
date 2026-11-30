@@ -2244,13 +2244,13 @@ impl SnapAccessCore {
         &self,
         txn_file: &TxnFile,
         read_ts: u64,
-    ) -> Option<Vec<u8> /* already_exist_key */> {
+    ) -> table::Result<Option<Vec<u8> /* already_exist_key */>> {
         self.check_sync(WRITE_CF).await;
         let mut checker = TxnFileConstraintChecker::new(self, read_ts);
         txn_file
             .iter_check_entries(self.data.data_bound(), &mut checker)
-            .await;
-        checker.already_exist_key
+            .await?;
+        Ok(checker.already_exist_key)
     }
 
     pub fn get_lock_txn_file(&self, start_ts: u64) -> Option<TxnFile> {
