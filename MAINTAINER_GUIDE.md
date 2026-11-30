@@ -540,6 +540,11 @@ Keyspace fairness and admission:
   interval since the later of the previous pop and current enqueue, task-slice
   CPU duration after every poll, plus a periodically refreshed gauge for the
   current number of keyspace groups.
+- Read and foreground scheduler pools publish `tikv_yatp_pool_keyspace_last_active_ts`
+  during metrics maintenance, converting each keyspace's last recorded activity
+  to Unix seconds. The gauge expires with the other keyspace series. Shared
+  Resource Diagnosis uses it to map keyspace names to IDs. The pool-level
+  `tikv_yatp_pool_keyspace_last_maintain_ts` records the last completed pass.
 - The `yatp-sim` developer tool and its configuration and report contracts are
   documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
   controlled workloads against the keyspace-fair or regular multilevel YATP
