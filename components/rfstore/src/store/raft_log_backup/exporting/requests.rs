@@ -271,13 +271,13 @@ mod tests {
     fn published(region_id: u64, epoch: u64, index: u64) -> rfenginepb::RegionMeta {
         let mut region = crate::store::initial_region(1, region_id, region_id);
         region.mut_region_epoch().version = epoch;
-        super::super::RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
+        let mut state = rfenginepb::RaftLogBackupRegionState {
             epoch_version: epoch,
             exported_index: index,
             nop_after_index: index,
-            initial_snapshot: Some(rfenginepb::InitialSnapshot::default()).into(),
             ..Default::default()
-        })
-        .into_region_meta(region)
+        };
+        state.set_initial_snapshot(rfenginepb::InitialSnapshot::default());
+        super::super::into_region_meta(state, region)
     }
 }

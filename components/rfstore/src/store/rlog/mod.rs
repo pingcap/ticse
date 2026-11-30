@@ -419,10 +419,10 @@ impl<'a> CustomRaftLog<'a> {
         is_txn_file_ref(self.data)
     }
 
-    /// Complete, already published backup coverage carried by this command.
-    pub fn get_raft_log_backup_region_state(
+    /// Decodes the CAS predecessor and complete published backup state.
+    pub fn get_raft_log_backup_state_update(
         &self,
-    ) -> crate::Result<rfenginepb::RaftLogBackupRegionState> {
+    ) -> crate::Result<rfenginepb::RaftLogBackupStateUpdate> {
         Ok(protobuf::parse_from_bytes(&self.data[HEADER_SIZE..])?)
     }
 
@@ -856,14 +856,16 @@ impl CustomBuilder {
     }
 
     /// Encodes a complete state after its objects have been published.
-    pub fn set_raft_log_backup_region_state(
+    pub fn set_raft_log_backup_state_update(
         &mut self,
-        state: &rfenginepb::RaftLogBackupRegionState,
+        update: &rfenginepb::RaftLogBackupStateUpdate,
     ) {
         assert_eq!(self.buf.len(), HEADER_SIZE);
+        let state = update.get_state();
         assert!(state.get_initial_snapshot().data.is_some());
         assert!(state.exported_index >= state.get_initial_snapshot().index);
-        self.buf.extend_from_slice(&state.write_to_bytes().unwrap());
+        self.buf
+            .extend_from_slice(&update.write_to_bytes().unwrap());
         self.set_type(CustomRaftLogType::UpdateRaftLogBackupRegionState);
     }
 

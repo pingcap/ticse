@@ -102,24 +102,22 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         .insert(region.id, ReadDelegate::from_peer(&fsm.peer));
     ctx.global.backup_policy = BackupPolicy::new(keyspace_config_for_test([1]));
     let exported_index = fsm.peer.get_store().commit_index();
-    let state = exporting::RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
+    let mut state = rfenginepb::RaftLogBackupRegionState {
         epoch_version: region.get_region_epoch().version,
         exported_index,
         nop_after_index: exported_index,
-        initial_snapshot: Some(exporting::new_initial_snapshot(
-            &region,
-            fsm.peer.get_store().shard_meta.as_ref().unwrap(),
-            fsm.peer.get_store().raft_state.last_preprocessed_index,
-        ))
-        .into(),
         ..Default::default()
-    });
+    };
+    state.set_initial_snapshot(exporting::new_initial_snapshot(
+        &region,
+        fsm.peer.get_store().shard_meta.as_ref().unwrap(),
+    ));
     fsm.peer
         .mut_store()
         .shard_meta
         .as_mut()
         .unwrap()
-        .raft_log_backup_region_state = Some(Arc::new(state.clone().into()));
+        .set_raft_log_backup_region_state(exported_index, Some(state.clone()));
     let (peer_tx, peer_rx) = crate::raft_router_peer_channel(8);
     let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
     ctx.global.router = RaftRouter::new(peer_tx, store_tx);
@@ -171,7 +169,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     completion
         .send(std::collections::HashMap::from([(
             region.id,
-            Ok(state.clone().into_region_meta(region.clone())),
+            Ok(exporting::into_region_meta(state.clone(), region.clone())),
         )]))
         .unwrap();
     capture.now_or_never().unwrap()[0].1.as_ref().unwrap();
@@ -4436,6 +4434,116 @@ fn preprocess_entry(
     let result =
         PreprocessRef::from_peer(&mut fsm.peer).preprocess_committed_entry(&mut ctx, entry);
     (result, wb, apply)
+}
+
+#[test]
+fn test_raft_log_backup_state_cas_preserves_ingest_reset() {
+    use rfenginepb::{RaftLogBackupRegionState, RaftLogBackupStateUpdate};
+
+    let previous_group = tikv_util::thread_group::current_properties();
+    set_properties(Some(GroupProperties::default()));
+    tikv_util::defer!({
+        mark_shutdown();
+        set_properties(previous_group);
+    });
+
+    let (mut fsm, ctx, _dir) = build_test_env(TestConfig::default());
+    let region = fsm.peer.region().clone();
+    let base = fsm.peer.get_store().snapshot_index();
+    let version = region.get_region_epoch().version;
+    let candidate = |covered: u64| {
+        let mut state = RaftLogBackupRegionState {
+            epoch_version: version,
+            exported_index: covered,
+            nop_after_index: covered,
+            ..Default::default()
+        };
+        let snapshot = state.mut_initial_snapshot();
+        snapshot.index = base;
+        snapshot.mut_in_segment().segment_meta_id = covered;
+        state
+    };
+    let apply = |fsm: &mut PeerFsm, previous_revision, next, index| {
+        let mut update = RaftLogBackupStateUpdate {
+            previous_revision,
+            ..Default::default()
+        };
+        update.set_state(next);
+        let mut builder = CustomBuilder::new();
+        builder.set_raft_log_backup_state_update(&update);
+        let mut request = RaftCmdRequest::default();
+        request.set_custom_request(builder.build());
+        let entry = Entry {
+            index,
+            term: 7,
+            context: ProposalContext::PRE_PROCESS.to_vec().into(),
+            data: request.write_to_bytes().unwrap().into(),
+            ..Default::default()
+        };
+        let (result, wb, _) = preprocess_entry(fsm, &ctx, preprocess_scene("online", &ctx), &entry);
+        assert!(matches!(result, PreprocessResult::Ok));
+        wb
+    };
+
+    // The first publication takes responsibility for the adjacent progress entry.
+    assert!(!apply(&mut fsm, 0, candidate(base), base + 1).is_empty());
+    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    let mut recovered = kvengine::ShardMeta::new(meta.engine_id, &meta.to_change_set());
+    let before_ingest = recovered.raft_log_backup_revision;
+    assert_eq!(before_ingest, base + 1);
+    assert_eq!(
+        meta.raft_log_backup_region_state
+            .as_ref()
+            .unwrap()
+            .exported_index,
+        base + 1
+    );
+
+    // An accepted ingest races with a publication prepared against that state.
+    let mut ingest = kvengine::new_change_set(region.id, version);
+    ingest.sequence = base + 2;
+    ingest
+        .mut_ingest_files()
+        .mut_table_creates()
+        .push(TableCreate {
+            id: 42,
+            level: kvengine::WRITE_CF_BOTTOM_LEVEL,
+            ..Default::default()
+        });
+    let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    meta.apply_change_set(&ingest);
+    // Recovery must retain the reset revision even though the diff has no coverage.
+    recovered.apply_snapshot_diff(&meta.new_snapshot_diff_pb());
+    assert!(recovered.raft_log_backup_region_state.is_none());
+    let reset = recovered.raft_log_backup_revision;
+    assert!(apply(&mut fsm, before_ingest, candidate(base + 1), base + 3).is_empty());
+    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    assert!(meta.raft_log_backup_region_state.is_none());
+    assert_eq!(meta.raft_log_backup_revision, reset);
+
+    // A second ingest also invalidates a capture prepared against the first reset.
+    ingest.sequence = base + 4;
+    ingest.mut_ingest_files().mut_table_creates()[0].id = 43;
+    let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    meta.apply_change_set(&ingest);
+    let latest_reset = meta.raft_log_backup_revision;
+    assert!(apply(&mut fsm, reset, candidate(base + 3), base + 5).is_empty());
+
+    // A publication captured after the latest reset can install its new snapshot.
+    assert!(!apply(&mut fsm, latest_reset, candidate(base + 5), base + 6).is_empty());
+    let installed = fsm
+        .peer
+        .get_store()
+        .shard_meta
+        .as_ref()
+        .unwrap()
+        .raft_log_backup_region_state
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        (installed.exported_index, installed.nop_after_index),
+        (base + 6, base + 5)
+    );
 }
 
 #[test]

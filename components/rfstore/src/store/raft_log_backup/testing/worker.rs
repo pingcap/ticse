@@ -25,10 +25,7 @@ use crate::{
         CasualMessage, PeerMsg, RaftState, RegionIdVer,
         peer_storage::{write_engine_meta, write_peer_state, write_raft_state},
         raft_log_backup::{
-            exporting::{
-                RaftLogBackupRegionState,
-                worker::{Scheduler, Task},
-            },
+            exporting::worker::{Scheduler, Task},
             format::{SegmentMeta, decode_region_block},
         },
         raw_end_key, raw_start_key,
@@ -81,11 +78,12 @@ impl Exporter {
         &self,
         regions: Vec<(RegionIdVer, u64)>,
         expected_updates: usize,
-    ) -> Vec<(u64, u64, rfenginepb::RaftLogBackupRegionState)> {
+        force_generate_initial_snapshot: bool,
+    ) -> Vec<(u64, u64, rfenginepb::RaftLogBackupStateUpdate)> {
         let (completion, mut completed) = oneshot::channel();
         self.scheduler.submit(Task {
             regions,
-            force_generate_initial_snapshot: false,
+            force_generate_initial_snapshot,
             completion,
         });
         let mut updates = Vec::new();
@@ -126,15 +124,16 @@ impl Exporter {
         regions: Vec<(RegionIdVer, u64)>,
         expected_updates: usize,
     ) -> BTreeSet<ExportUpdate> {
-        self.flush(regions, expected_updates)
+        self.flush(regions, expected_updates, false)
             .into_iter()
             .map(|(region_id, peer_id, update)| ExportUpdate {
                 region_id,
                 peer_id,
-                exported_index: update.exported_index,
+                exported_index: update.get_state().exported_index,
                 references: update
+                    .get_state()
                     .dependency_objects
-                    .into_iter()
+                    .iter()
                     .map(|dep| FileReference {
                         file_type: dep.file_type,
                         file_id: dep.file_id,
@@ -203,20 +202,16 @@ impl Exporter {
         meta.seq = data_sequence;
         meta.data_sequence = data_sequence;
         if let Some((replay_index, exported_index)) = coverage {
-            let mut state = RaftLogBackupRegionState::from(rfenginepb::RaftLogBackupRegionState {
+            let mut state = rfenginepb::RaftLogBackupRegionState {
                 epoch_version: meta.ver,
                 exported_index,
                 nop_after_index: replay_index,
                 ..Default::default()
-            });
+            };
             state.set_initial_snapshot(
-                crate::store::raft_log_backup::exporting::new_initial_snapshot(
-                    region,
-                    &meta,
-                    data_sequence,
-                ),
+                crate::store::raft_log_backup::exporting::new_initial_snapshot(region, &meta),
             );
-            meta.raft_log_backup_region_state = Some(Arc::new(state.into()));
+            meta.set_raft_log_backup_region_state(exported_index, Some(state));
         }
         let mut wb = rfengine::WriteBatch::new();
         write_peer_state(&mut wb, peer_id, region, PeerState::Normal, None);

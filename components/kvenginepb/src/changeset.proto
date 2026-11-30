@@ -136,6 +136,8 @@ message Snapshot {
   map<uint64, uint64> blob_id_map = 19;
   // Serialized RaftLogBackupRegionState owned by this shard metadata.
   bytes raft_log_backup_region_state = 20;
+  // Raft index of the last backup progress change, including a reset to empty.
+  uint64 raft_log_backup_revision = 21;
 
   // Below are FTS related fields
   repeated TableIndexId fts_indexes = 40;

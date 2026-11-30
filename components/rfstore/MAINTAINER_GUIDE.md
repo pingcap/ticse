@@ -587,8 +587,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   readers must not validate them.
 - Publication owns initial-snapshot selection and generation. Backup-triggered
   publications carry a per-Region force option. A covered snapshot index is a
-  successful no-op. Forced snapshot generation preserves the published replay
-  tail and never forces a data flush.
+  successful no-op. Every new snapshot republishes its complete tail from the
+  local Raft log. Its segment meta ID is a lower bound for replay: subsequent
+  exports allocate their meta IDs after capturing the snapshot reference.
   Snapshot restore and Peer destruction proceed independently of export.
   GC reaching the exported index preserves the next replay entry, so ordinary
   flushes retain the initial snapshot while Region identity stays stable.
@@ -618,12 +619,14 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   the no-op suffix so the next active publication can archive it with later
   entries and keep the replay range contiguous.
 - Committed-entry preprocessing installs progress in `ShardMeta`, persisted
-  through ordinary metadata snapshots and diffs. Progress joins within one
-  `epoch.version` using the preprocess position captured with the snapshot.
-  An accepted ingest invalidates coverage in the same metadata update and
-  causes the next export to build a fresh initial snapshot, even at the same
-  `data_sequence`. The snapshot carries the ingest results while preserving the
-  Raft tail for unflushed writes. Backup initial snapshots omit publication
+  through ordinary metadata snapshots and diffs. CAS compares the captured epoch
+  and backup revision. Each committed progress change takes its Raft entry index
+  as the revision, including an ingest that clears already-empty coverage.
+  Present coverage always carries an initial snapshot.
+  Enable publication after all replicas understand the revision-based command.
+  A publication is independently recoverable before proposal, even on a CAS miss.
+  The next snapshot carries the ingest results and the tail covers unflushed
+  writes. Backup initial snapshots omit publication
   state because the archive carries it separately.
   Initial-flushed snapshots establish the new replay base, allowing historical
   topology commands to become no-ops. Metadata sequence only deduplicates metadata

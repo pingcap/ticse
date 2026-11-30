@@ -176,8 +176,8 @@ pub struct ShardMeta {
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
     pub columnar_l2_snap_version: SnapVersion,
 
-    /// Backup coverage or its ingest invalidation marker, persisted in full
-    /// snapshots and metadata diffs.
+    /// Revision of the backup coverage, retained even when coverage is empty.
+    pub raft_log_backup_revision: u64,
     pub raft_log_backup_region_state: Option<Arc<rfenginepb::RaftLogBackupRegionState>>,
 
     // The followings are FTS related fields ============
@@ -259,6 +259,7 @@ impl ShardMeta {
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
             columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
+            raft_log_backup_revision: snap.raft_log_backup_revision,
             raft_log_backup_region_state: Self::decode_raft_log_backup_region_state(
                 &snap.raft_log_backup_region_state,
             ),
@@ -546,6 +547,16 @@ impl ShardMeta {
         self.properties.remove(key)
     }
 
+    /// Installs or clears backup coverage at the committed Raft entry's index.
+    pub fn set_raft_log_backup_region_state(
+        &mut self,
+        entry_index: u64,
+        state: Option<rfenginepb::RaftLogBackupRegionState>,
+    ) {
+        self.raft_log_backup_revision = entry_index;
+        self.raft_log_backup_region_state = state.map(Arc::new);
+    }
+
     pub fn apply_change_set(&mut self, cs: &pb::ChangeSet) {
         // Keep this assert. As we will invoke this method directly in some scene.
         debug_assert!(cs.sequence > 0, "{}: invalid cs: {:?}", self.tag(), cs);
@@ -577,16 +588,7 @@ impl ShardMeta {
         }
         if cs.has_ingest_files() {
             self.apply_ingest_files(cs.get_ingest_files());
-            self.raft_log_backup_region_state =
-                Some(Arc::new(rfenginepb::RaftLogBackupRegionState {
-                    epoch_version: self.ver,
-                    initial_snapshot: Some(rfenginepb::InitialSnapshot {
-                        created_at: cs.sequence,
-                        ..Default::default()
-                    })
-                    .into(),
-                    ..Default::default()
-                }));
+            self.set_raft_log_backup_region_state(cs.sequence, None);
             return;
         }
         if cs.has_restore_shard() {
@@ -1060,6 +1062,7 @@ impl ShardMeta {
         new_meta.properties.complement_merge(old_props);
         new_meta.txn_file_locks = self.txn_file_locks.clone();
         // Initial flush supplies KV data; publication coverage belongs to rfstore.
+        new_meta.raft_log_backup_revision = self.raft_log_backup_revision;
         new_meta.raft_log_backup_region_state = self.raft_log_backup_region_state.take();
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
@@ -1680,6 +1683,7 @@ impl ShardMeta {
     pub fn apply_snapshot_diff(&mut self, cs: &pb::ChangeSet) {
         self.ver = cs.get_shard_ver();
         let snap = cs.get_snapshot_diff();
+        self.raft_log_backup_revision = snap.raft_log_backup_revision;
         self.raft_log_backup_region_state =
             Self::decode_raft_log_backup_region_state(&snap.raft_log_backup_region_state);
         if snap.has_properties() {
@@ -1728,6 +1732,7 @@ impl ShardMeta {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let snap = cs.mut_snapshot_diff();
+        snap.raft_log_backup_revision = self.raft_log_backup_revision;
         if let Some(state) = &self.raft_log_backup_region_state {
             snap.raft_log_backup_region_state = state.write_to_bytes().unwrap();
         }
@@ -1750,6 +1755,7 @@ impl ShardMeta {
 
     fn new_snapshop_pb(&self) -> pb::Snapshot {
         let mut snap = pb::Snapshot::new();
+        snap.raft_log_backup_revision = self.raft_log_backup_revision;
         if let Some(state) = &self.raft_log_backup_region_state {
             snap.raft_log_backup_region_state = state.write_to_bytes().unwrap();
         }

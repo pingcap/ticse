@@ -2839,10 +2839,10 @@ impl PreprocessRef<'_> {
             if cmd.has_custom_request() {
                 let custom_req = cmd.get_custom_request();
                 if rlog::is_raft_log_backup_region_state(custom_req.get_data()) {
-                    let state = rlog::CustomRaftLog::new_from_data(custom_req.get_data())
-                        .get_raft_log_backup_region_state()
+                    let update = rlog::CustomRaftLog::new_from_data(custom_req.get_data())
+                        .get_raft_log_backup_state_update()
                         .expect("valid export state command");
-                    self.update_raft_log_backup_region_state(ctx, state.into(), entry.index);
+                    self.update_raft_log_backup_region_state(ctx, update, entry.index);
                 } else if is_txn_file_ref(custom_req.get_data()) {
                     if barrier_reason.is_some() {
                         ctx.writes.require_barrier(BarrierReason::TxnFile);

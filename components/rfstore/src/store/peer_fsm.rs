@@ -944,10 +944,11 @@ impl<'a> PeerMsgHandler<'a> {
                 update,
                 callback,
             } => {
+                let state = update.get_state();
                 if peer_id != self.fsm.peer_id()
                     || !self.fsm.peer.is_leader()
                     || !self.fsm.peer.export_enabled(&self.ctx.global.backup_policy)
-                    || update.epoch_version
+                    || state.epoch_version
                         != self
                             .fsm
                             .peer
@@ -967,8 +968,8 @@ impl<'a> PeerMsgHandler<'a> {
                         "peer_id" => self.fsm.peer_id(),
                         "update_peer_id" => peer_id,
                         "epoch_version" => current_epoch_version,
-                        "update_epoch_version" => update.epoch_version,
-                        "exported_index" => update.exported_index,
+                        "update_epoch_version" => state.epoch_version,
+                        "exported_index" => state.exported_index,
                         "is_leader" => self.fsm.peer.is_leader(),
                         "export_enabled" => self.fsm.peer.export_enabled(&self.ctx.global.backup_policy),
                     );
@@ -980,7 +981,7 @@ impl<'a> PeerMsgHandler<'a> {
                     return;
                 }
                 let mut builder = CustomBuilder::new();
-                builder.set_raft_log_backup_region_state(&update);
+                builder.set_raft_log_backup_state_update(&update);
                 let mut request = RaftCmdRequest::default();
                 request.mut_header().set_region_id(self.region_id());
                 request.mut_header().set_region_epoch(
