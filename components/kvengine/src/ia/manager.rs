@@ -313,10 +313,10 @@ pub struct IaManagerOptions {
     /// changes and dynamic capacity is enabled.
     pub cache_cap_to_total_data_size_ratio: AtomicCell<f64>,
 
-    /// Maximum main-queue capacity decrease per periodic reconciliation, per
-    /// keyspace queue with keyspace isolation, where shrinking queues release
-    /// the sum of their steps split by excess. The small queue uses a
-    /// proportional step.
+    /// Maximum main-queue capacity decrease per periodic reconciliation. With
+    /// keyspace isolation, each shrinking keyspace queue adds up to this much
+    /// to a node-wide allowance split by excess, so one queue may drop more.
+    /// The small queue uses a proportional step.
     pub cache_capacity_shrink_step: AtomicCell<ReadableSize>,
 
     /// Give each keyspace its own main queue and capacity. Takes effect only
