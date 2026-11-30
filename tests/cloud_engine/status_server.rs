@@ -121,7 +121,6 @@ fn test_local_compaction_admission_enforce_runs_policy_without_enforcing_limit()
     client.put_kv(0..10, i_to_key, i_to_val);
     let region = client.get_region_id(&i_to_key(0));
     let engine = cluster.get_kvengine(node);
-    let store = engine.get_engine_id();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let addr = cluster.status_addr(node);
     let uri = format!("http://{addr}/metrics")
@@ -136,22 +135,39 @@ fn test_local_compaction_admission_enforce_runs_policy_without_enforcing_limit()
             String::from_utf8(body.to_vec()).unwrap()
         })
     };
-    let limit = format!("tikv_server_local_compaction_proposed_limit{{store_id=\"{store}\"}} 0");
-    let pressure = format!(
-        "tikv_server_local_compaction_cpu_pressure_ratio{{store_id=\"{store}\",window=\"5s\"}} "
-    );
+    let limit = "tikv_server_local_compaction_proposed_limit 0";
+    let pressure_5s = "tikv_server_local_compaction_cpu_pressure_ratio{window=\"5s\"} ";
+    let pressure_60s = "tikv_server_local_compaction_cpu_pressure_ratio{window=\"60s\"} ";
+    let sample_age = "tikv_server_local_compaction_cpu_sample_age_seconds ";
+    let decision = "tikv_server_local_compaction_decision{reason=\"";
 
     // With resource control disabled, the live store still publishes CPU pressure.
     must_wait(
         || {
             let metrics = scrape();
-            let sample = metrics
+            let has_finite_sample = |prefix: &str| {
+                metrics
+                    .lines()
+                    .find_map(|line| line.strip_prefix(prefix)?.parse::<f64>().ok())
+                    .is_some_and(f64::is_finite)
+            };
+            let active_reasons = metrics
                 .lines()
-                .find_map(|line| line.strip_prefix(&pressure)?.parse::<f64>().ok());
-            metrics.lines().any(|line| line == limit) && sample.is_some_and(f64::is_finite)
+                .filter_map(|line| line.strip_prefix(decision))
+                .filter(|sample| {
+                    sample
+                        .split_once('"')
+                        .is_some_and(|(_, tail)| tail == "} 1")
+                })
+                .count();
+            metrics.lines().any(|line| line == limit)
+                && has_finite_sample(pressure_5s)
+                && metrics.lines().any(|line| line.starts_with(pressure_60s))
+                && has_finite_sample(sample_age)
+                && active_reasons == 1
         },
         30,
-        || "shadow limit and fresh CPU pressure were not both visible in /metrics".to_owned(),
+        || "local compaction admission gauges were not visible as expected in /metrics".to_owned(),
     );
 
     // The same store must still run a real local major compaction with K=0.

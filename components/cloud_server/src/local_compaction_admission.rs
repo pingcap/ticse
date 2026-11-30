@@ -23,7 +23,11 @@ use futures::{
     pin_mut,
 };
 use kvengine::{CompactionObservation, Engine, config::LocalCompactionAdmissionConfig};
-use prometheus::{GaugeVec, IntGaugeVec, register_gauge_vec, register_int_gauge_vec};
+use prometheus::{
+    Gauge, GaugeVec, IntGauge, register_gauge, register_gauge_vec, register_int_gauge,
+    register_int_gauge_vec,
+};
+use prometheus_static_metric::{make_static_metric, register_static_int_gauge_vec};
 use resource_control::{TotalCpuMonitor, TotalCpuPressure};
 use tikv_util::{retry::sleep_async, worker::Worker};
 
@@ -32,64 +36,48 @@ const CRITICAL_CONFIRMATION: Duration = Duration::from_secs(5);
 const OBSERVATION: Duration = Duration::from_secs(120);
 const MAX_BACKOFF: Duration = Duration::from_secs(960);
 
+make_static_metric! {
+    label_enum Reason {
+        missing_cpu,
+        missing_work,
+        critical_confirming,
+        critical,
+        stressed,
+        no_excess_work,
+        stalled,
+        cooldown,
+        awaiting_start,
+        observing_probe,
+        increased,
+        at_limit,
+        idle_reset,
+    }
+
+    struct DecisionGaugeVec: IntGauge {
+        "reason" => Reason,
+    }
+}
+
 lazy_static::lazy_static! {
-    static ref PROPOSED_LIMIT: IntGaugeVec = register_int_gauge_vec!(
+    static ref PROPOSED_LIMIT: IntGauge = register_int_gauge!(
         "tikv_server_local_compaction_proposed_limit",
         "Shadow local compaction concurrency limit; not enforced",
-        &["store_id"],
     ).unwrap();
     static ref CPU_PRESSURE: GaugeVec = register_gauge_vec!(
         "tikv_server_local_compaction_cpu_pressure_ratio",
         "Process CPU pressure normalized by effective cores; NaN when unavailable",
-        &["store_id", "window"],
+        &["window"],
     ).unwrap();
-    static ref CPU_SAMPLE_AGE: GaugeVec = register_gauge_vec!(
+    static ref CPU_SAMPLE_AGE: Gauge = register_gauge!(
         "tikv_server_local_compaction_cpu_sample_age_seconds",
         "Age of the latest process CPU sample; NaN before the first sample",
-        &["store_id"],
     ).unwrap();
-    static ref DECISION: IntGaugeVec = register_int_gauge_vec!(
+    static ref DECISION: DecisionGaugeVec = register_static_int_gauge_vec!(
+        DecisionGaugeVec,
         "tikv_server_local_compaction_decision",
         "Latest shadow decision reason (1 for the current reason)",
-        &["store_id", "reason"],
+        &["reason"],
     ).unwrap();
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reason {
-    MissingCpu,
-    MissingWork,
-    CriticalConfirming,
-    Critical,
-    Stressed,
-    NoExcessWork,
-    Stalled,
-    Cooldown,
-    AwaitingStart,
-    ObservingProbe,
-    Increased,
-    AtLimit,
-    IdleReset,
-}
-
-impl Reason {
-    fn label(self) -> &'static str {
-        match self {
-            Self::MissingCpu => "missing_cpu",
-            Self::MissingWork => "missing_work",
-            Self::CriticalConfirming => "critical_confirming",
-            Self::Critical => "critical",
-            Self::Stressed => "stressed",
-            Self::NoExcessWork => "no_excess_work",
-            Self::Stalled => "stalled",
-            Self::Cooldown => "cooldown",
-            Self::AwaitingStart => "awaiting_start",
-            Self::ObservingProbe => "observing_probe",
-            Self::Increased => "increased",
-            Self::AtLimit => "at_limit",
-            Self::IdleReset => "idle_reset",
-        }
-    }
 }
 
 /// CPU headroom for growth, or `None` until both windows are available.
@@ -150,29 +138,29 @@ impl Policy {
                 self.cooldown_until = Some(now + self.next_cooldown);
                 self.next_cooldown = (self.next_cooldown * 2).min(MAX_BACKOFF);
             }
-            return Reason::Critical;
+            return Reason::critical;
         }
         if known_idle
             && now.duration_since(*self.idle_since.get_or_insert(now)) >= OBSERVATION
             && self.limit > 0
         {
             self.limit = 0;
-            return Reason::IdleReset;
+            return Reason::idle_reset;
         }
         if cpu.critical_for.is_some() {
-            return Reason::CriticalConfirming;
+            return Reason::critical_confirming;
         }
         let Some(has_headroom) = has_cpu_headroom(&cpu) else {
-            return Reason::MissingCpu;
+            return Reason::missing_cpu;
         };
         if !has_headroom {
-            return Reason::Stressed;
+            return Reason::stressed;
         }
         if self.cooldown_until.is_some_and(|until| now < until) {
-            return Reason::Cooldown;
+            return Reason::cooldown;
         }
         let Some(work) = work else {
-            return Reason::MissingWork;
+            return Reason::missing_work;
         };
         if work.eligible_waiting > 0
             && self.waiting_since.is_some_and(|since| {
@@ -182,39 +170,38 @@ impl Policy {
                 now.saturating_duration_since(progress) >= self.stall_timeout
             })
         {
-            return Reason::Stalled;
+            return Reason::stalled;
         }
         if self.limit > 0 {
             let Some(started) = work.probe_started_at else {
-                return Reason::AwaitingStart;
+                return Reason::awaiting_start;
             };
             if now.saturating_duration_since(started) < OBSERVATION {
-                return Reason::ObservingProbe;
+                return Reason::observing_probe;
             }
             self.next_cooldown = OBSERVATION;
         }
         if self.limit == self.max {
-            return Reason::AtLimit;
+            return Reason::at_limit;
         }
         let unused = self.limit.saturating_sub(work.local_running);
         if work.eligible_waiting <= unused {
             return if work.unclassified_waiters {
-                Reason::MissingWork
+                Reason::missing_work
             } else {
-                Reason::NoExcessWork
+                Reason::no_excess_work
             };
         }
         // TODO: Consider memory pressure, disk space, and foreground read latency
         // before increasing the proposed limit.
         self.limit += 1;
-        Reason::Increased
+        Reason::increased
     }
 }
 
 struct AdmissionController {
     policy: Policy,
     last_reason: Option<Reason>,
-    store_id: String,
 }
 
 impl AdmissionController {
@@ -231,26 +218,19 @@ impl AdmissionController {
         if old_limit != self.policy.limit {
             engine.observe_compaction_limit(self.policy.limit);
         }
-        let store = &self.store_id;
-        PROPOSED_LIMIT
-            .with_label_values(&[store])
-            .set(self.policy.limit as i64);
+        PROPOSED_LIMIT.set(self.policy.limit as i64);
         CPU_PRESSURE
-            .with_label_values(&[store, "5s"])
+            .with_label_values(&["5s"])
             .set(cpu.ratio_5s.unwrap_or(f64::NAN));
         CPU_PRESSURE
-            .with_label_values(&[store, "60s"])
+            .with_label_values(&["60s"])
             .set(cpu.ratio_60s.unwrap_or(f64::NAN));
-        CPU_SAMPLE_AGE
-            .with_label_values(&[store])
-            .set(cpu.sample_age.map_or(f64::NAN, |age| age.as_secs_f64()));
+        CPU_SAMPLE_AGE.set(cpu.sample_age.map_or(f64::NAN, |age| age.as_secs_f64()));
         if self.last_reason != Some(reason) {
             if let Some(previous) = self.last_reason.replace(reason) {
-                DECISION
-                    .with_label_values(&[store, previous.label()])
-                    .set(0);
+                DECISION.get(previous).set(0);
             }
-            DECISION.with_label_values(&[store, reason.label()]).set(1);
+            DECISION.get(reason).set(1);
         }
     }
 }
@@ -264,7 +244,6 @@ pub(super) fn spawn(
     let controller = Arc::new(Mutex::new(AdmissionController {
         policy: Policy::new(engine.opts.num_compactors, config.stall_timeout.0),
         last_reason: None,
-        store_id: engine.get_engine_id().to_string(),
     }));
     worker.spawn_interval_async_task(TICK, move || {
         let (engine, cpu, controller) = (engine.clone(), cpu.clone(), controller.clone());
@@ -320,11 +299,11 @@ mod tests {
             let mut work = work();
             assert_eq!(
                 policy.evaluate(base, TotalCpuPressure::default(), Some(work)),
-                Reason::MissingCpu
+                Reason::missing_cpu
             );
             assert_eq!(
                 policy.evaluate(at(60), cpu(0.25), Some(work)),
-                Reason::Increased
+                Reason::increased
             );
             assert_eq!(policy.limit, 1);
 
@@ -332,7 +311,7 @@ mod tests {
             if start_delay != 0 {
                 assert_eq!(
                     policy.evaluate(started, cpu(0.25), Some(work)),
-                    Reason::AwaitingStart
+                    Reason::awaiting_start
                 );
             }
             work.probe_started_at = Some(started);
@@ -340,17 +319,17 @@ mod tests {
             work.local_running = 1;
             assert_eq!(
                 policy.evaluate(started + OBSERVATION / 2, cpu(0.25), Some(work)),
-                Reason::ObservingProbe
+                Reason::observing_probe
             );
             assert_eq!(policy.limit, 1);
             assert_eq!(
                 policy.evaluate(started + OBSERVATION, cpu(0.25), Some(work)),
-                Reason::Increased
+                Reason::increased
             );
             assert_eq!(policy.limit, 2);
             assert_eq!(
                 policy.evaluate(started + OBSERVATION + TICK, cpu(0.45), Some(work)),
-                Reason::Stressed
+                Reason::stressed
             );
             assert_eq!(policy.limit, 2);
         }
@@ -367,7 +346,7 @@ mod tests {
             work.last_success_at = Some(at);
             assert_eq!(
                 policy.evaluate(at, cpu(0.25), Some(work)),
-                Reason::Increased
+                Reason::increased
             );
             work.probe_started_at = Some(at);
             work.eligible_active = 1;
@@ -380,11 +359,11 @@ mod tests {
             };
             assert_eq!(
                 policy.evaluate(at + Duration::from_secs(4), critical, Some(work)),
-                Reason::CriticalConfirming
+                Reason::critical_confirming
             );
             at += CRITICAL_CONFIRMATION;
             critical.critical_for = Some(CRITICAL_CONFIRMATION);
-            assert_eq!(policy.evaluate(at, critical, None), Reason::Critical);
+            assert_eq!(policy.evaluate(at, critical, None), Reason::critical);
             assert_eq!(policy.limit, 0);
             // Outstanding work isn't modified by the retreat.
             assert_eq!(work.local_running, 1);
@@ -394,7 +373,7 @@ mod tests {
             at += Duration::from_secs(expected_delay);
             assert_eq!(
                 policy.evaluate(at - TICK, cpu(0.25), Some(work)),
-                Reason::Cooldown
+                Reason::cooldown
             );
         }
     }
@@ -404,7 +383,10 @@ mod tests {
         let start = Instant::now();
         let mut work = work();
         let mut policy = policy();
-        assert_eq!(policy.evaluate(start, cpu(0.25), None), Reason::MissingWork);
+        assert_eq!(
+            policy.evaluate(start, cpu(0.25), None),
+            Reason::missing_work
+        );
         let at_stressed_threshold = TotalCpuPressure {
             severity_threshold: SeverityThreshold {
                 stressed: 0.25,
@@ -414,7 +396,7 @@ mod tests {
         };
         assert_eq!(
             policy.evaluate(start, at_stressed_threshold, Some(work)),
-            Reason::Stressed
+            Reason::stressed
         );
         let at_critical_threshold = TotalCpuPressure {
             ratio_5s: Some(0.625),
@@ -426,12 +408,12 @@ mod tests {
         };
         assert_eq!(
             policy.evaluate(start, at_critical_threshold, Some(work)),
-            Reason::Stressed
+            Reason::stressed
         );
         let stalled_at = start + policy.stall_timeout;
         assert_eq!(
             policy.evaluate(stalled_at, cpu(0.25), Some(work)),
-            Reason::Stalled
+            Reason::stalled
         );
         work.last_success_at = Some(stalled_at);
         let below_default_thresholds = TotalCpuPressure {
@@ -441,7 +423,7 @@ mod tests {
         };
         assert_eq!(
             policy.evaluate(stalled_at, below_default_thresholds, Some(work)),
-            Reason::Increased
+            Reason::increased
         );
     }
 
@@ -452,7 +434,7 @@ mod tests {
         let mut work = work();
         assert_eq!(
             policy.evaluate(start, cpu(0.25), Some(work)),
-            Reason::Increased
+            Reason::increased
         );
         work.eligible_waiting = 0;
         work.unclassified_waiters = true;
@@ -464,13 +446,13 @@ mod tests {
         policy.evaluate(idle, TotalCpuPressure::default(), Some(work));
         assert_eq!(
             policy.evaluate(idle + OBSERVATION, TotalCpuPressure::default(), Some(work)),
-            Reason::IdleReset
+            Reason::idle_reset
         );
         assert_eq!(policy.limit, 0);
         work.eligible_waiting = 1;
         assert_eq!(
             policy.evaluate(idle + OBSERVATION + TICK, cpu(0.25), Some(work)),
-            Reason::Increased
+            Reason::increased
         );
         assert_eq!(policy.limit, 1);
     }
