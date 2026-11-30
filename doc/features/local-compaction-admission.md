@@ -40,12 +40,11 @@ stall-timeout = "5m"
   Remote success alone cannot exercise a probe. An idle store discards the
   proposal after 120 seconds with neither eligible waiting nor active work.
   After a retreat, retry delays start at 120 seconds and double up to 16 minutes.
-- The runner can certify ordinary row rewrites without dispatch, and excludes
-  known metadata-only moves and required-local operations. Waiters whose
-  eligibility is not established by the bounded snapshot do not count toward
-  expansion, and such a queue is not treated as known empty. All actual
-  scheduled operations that reach the compaction client are observed, including
-  real local fallback starts.
+- The runner counts all runnable waiters in its bounded queue scan. Until
+  workload estimation is available, even metadata-only move-downs can justify
+  proposing a slot. Move-downs bypass the compaction client, so they cannot
+  exercise that slot. A queue beyond the inspection budget cannot establish
+  that the store is idle.
 
 ## Canary checklist
 

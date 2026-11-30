@@ -18,21 +18,17 @@ use std::{
     time::Instant,
 };
 
-use super::{
-    CompactMsg, CompactRunner, CompactionPriority, Engine, MAJOR_COMPACTION_MIN_REQUEST_VERSION,
-    Shard, is_compaction_blocked,
-};
+use super::{CompactMsg, CompactRunner, Engine, is_compaction_blocked};
 
-// Do not delay real scheduler messages to classify a large shadow backlog.
+// Do not delay scheduler messages to inspect a large backlog.
 const MAX_INSPECTED_WAITERS: usize = 64;
 
 /// Evidence owned by this store's runner and compaction client.
 #[derive(Debug, Clone, Copy)]
 pub struct CompactionObservation {
-    /// Lower bound on the number of eligible waiters, capped at N.
+    /// Lower bound on runnable pending compactions, capped at `num_compactors`.
     pub eligible_waiting: usize,
-    /// Some waiters need normal input preparation before they can be
-    /// classified.
+    /// The pending queue exceeds the inspection budget.
     pub unclassified_waiters: bool,
     pub eligible_active: bool,
     pub local_running: usize,
@@ -152,85 +148,16 @@ impl Engine {
             observer.set_proposed_limit(limit);
         }
     }
-
-    fn waiter_eligibility(&self, shard: &Shard) -> Option<bool> {
-        use CompactionPriority::*;
-
-        let Some(priority) = shard.get_compaction_priority() else {
-            return Some(false);
-        };
-        match priority {
-            GcLockFile | GcExtraFile | FtsDropIndex { .. } => Some(false),
-            L0 { file_candidate, .. } => {
-                let data = shard.get_data();
-                Some(
-                    self.select_l0_move_down(shard, &data, file_candidate)
-                        .is_none()
-                        && Self::select_l0_rewrite_inputs(shard, &data, file_candidate).is_some(),
-                )
-            }
-            L1Plus {
-                cf, level, file_gc, ..
-            } => {
-                let data = shard.get_data();
-                Some(
-                    self.select_l1_plus_inputs(shard, &data, cf, level, file_gc)
-                        .is_some_and(|selection| !selection.move_down),
-                )
-            }
-            Major { .. } => {
-                let data = shard.get_data();
-                Some(
-                    self.opts.compaction_request_version >= MAJOR_COMPACTION_MIN_REQUEST_VERSION
-                        && !data.has_unconverted_l0s()
-                        && (!data.l0_tbls.is_empty()
-                            || !data.blob_tbl_map.files.is_empty()
-                            || data
-                                .cfs
-                                .iter()
-                                .any(|cf| cf.levels.iter().any(|l| !l.tables.is_empty()))),
-                )
-            }
-            ColumnarClear => Some(true),
-            L0ToColumnar => Some(
-                !shard.get_data().col_levels.unconverted_l0s.is_empty()
-                    && shard.get_schema_file().is_some(),
-            ),
-            ColumnarL1 { .. } => {
-                let data = shard.get_data();
-                Some(data.schema_file.is_some() && !data.col_levels.levels[1].files.is_empty())
-            }
-            FtsCreateL0 { col_file_ids, .. } => {
-                Some(!col_file_ids.is_empty() && shard.get_schema_file().is_some())
-            }
-            FtsCompactL2 { file_ids, .. } => Some(file_ids.len() >= 2),
-            FtsCleanup {
-                l1_file_ids,
-                l2_file_ids,
-            } => Some(!l1_file_ids.is_empty() || !l2_file_ids.is_empty()),
-            // The normal preparation path is authoritative for these; in
-            // particular DestroyRange may need to read an SST index. Never
-            // prepare speculative I/O or report these as known-empty.
-            DestroyRange
-            | TruncateTs
-            | TrimOverBound
-            | ColumnarL0 { .. }
-            | ColumnarMajor { .. }
-            | UpdateVectorIndex { .. }
-            | FtsAddIndex { .. }
-            | FtsCompactL0
-            | FtsFullCompactL2 { .. } => None,
-        }
-    }
 }
 
 impl CompactRunner {
     pub(super) fn observe(&self) -> Option<CompactionObservation> {
         let observer = self.engine.comp_client.observer.as_ref()?;
-        // Reuse side-effect-free selection where possible. Never allocate
-        // output IDs or run the actual request preparation for observation.
+        // Until we estimate workload, count every runnable waiter. A backlog
+        // of metadata-only move-downs can justify proposing a slot, but only
+        // a real local start can exercise it.
         let mut eligible_waiting = 0;
-        let mut unclassified_waiters = self.pending.len() > MAX_INSPECTED_WAITERS;
+        let unclassified_waiters = self.pending.len() > MAX_INSPECTED_WAITERS;
         for id_ver in self.pending.iter().take(MAX_INSPECTED_WAITERS) {
             if self.is_compacting(*id_ver) {
                 continue;
@@ -244,18 +171,13 @@ impl CompactRunner {
                     .paused_seq
                     .get(id_ver)
                     .is_some_and(|seq| *seq > shard.get_meta_sequence())
+                || !shard.has_compaction_priority()
             {
                 continue;
             }
-            match self.engine.waiter_eligibility(&shard) {
-                Some(true) => {
-                    eligible_waiting += 1;
-                    if eligible_waiting >= self.engine.opts.num_compactors {
-                        break;
-                    }
-                }
-                Some(false) => {}
-                None => unclassified_waiters = true,
+            eligible_waiting += 1;
+            if eligible_waiting >= self.engine.opts.num_compactors {
+                break;
             }
         }
         Some(observer.snapshot(eligible_waiting, unclassified_waiters))
@@ -270,7 +192,32 @@ impl CompactRunner {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
+    use crate::{CompactionPriority, test_engine::new_test_engine_opt_with_custom_options};
+
+    #[test]
+    fn test_observe_counts_runnable_metadata_only_waiter() {
+        let (engine, _) = new_test_engine_opt_with_custom_options(true, 4096, "", |opts| {
+            opts.observe_local_compaction = true;
+        });
+        let shard = engine.get_shard(1).unwrap();
+        shard.set_active(true);
+        shard.initial_flushed.store(true, Ordering::Release);
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        runner.pending.insert(shard.id_ver());
+
+        *shard.compaction_priority.write().unwrap() = None;
+        assert_eq!(runner.observe().unwrap().eligible_waiting, 0);
+
+        *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::GcExtraFile);
+        let work = runner.observe().unwrap();
+        assert_eq!(work.eligible_waiting, 1);
+        assert!(!work.unclassified_waiters);
+        assert!(work.probe_started_at.is_none());
+    }
 
     #[test]
     fn test_local_compaction_admission_counts_only_new_starts_in_the_added_slot() {

@@ -1081,10 +1081,10 @@ Fallback behavior:
   task, regardless of whether that task executes remotely or falls back to local
   compaction. `Clear` can make a task's result obsolete, but it must not release
   that task's running slot until the spawned future finishes.
-- The optional [shadow observer](src/compaction/observation.rs) does not own
-  slots. Only a real local start at the compaction client can exercise a
-  proposed slot; remote execution, metadata-only work, and retiring older
-  tasks cannot. Unknown waiting eligibility must not certify an empty queue.
+- The optional [shadow observer](src/compaction/observation.rs) estimates
+  demand from all runnable pending tasks. Only a real local start at the
+  compaction client can exercise a proposed slot. A bounded scan with unseen
+  waiters cannot certify an empty queue.
 
 Why:
 
