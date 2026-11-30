@@ -37,7 +37,9 @@ use kvengine::{
         fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         schema_file::{Schema, SchemaBuf, build_schema_file},
         sstable::BlockCache,
-        vector_index::{VIRTUAL_DISTANCE_COLUMN_ID, VectorIndexCache, VectorIndexConfig},
+        vector_index::{
+            VIRTUAL_DISTANCE_COLUMN_ID, VectorIndexCache, VectorIndexConfig, VectorQuantization,
+        },
     },
 };
 use pd_client::PdClient;
@@ -310,7 +312,10 @@ fn test_build_vector_index() {
         .0;
     shard_snaps.push(remote_snap);
 
-    let target = vec![99f32, 100f32, 101f32];
+    // Keep this lifecycle/cache query inside the requested handle range.
+    // Nullable input and approximate cosine ties can otherwise leave fewer
+    // candidates after the range filter than this test expects.
+    let target = vec![499f32, 500f32, 501f32];
     let start_table_key = encode_row_key(t1, 99);
     let end_table_key = encode_row_key(t1, 1000);
     let mut outer_start_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
@@ -958,6 +963,15 @@ fn test_read_distance_from_vector_index_and_table() {
 
 #[test]
 fn test_read_distance_from_vector_index() {
+    read_distance_from_vector_index(VectorQuantization::F32);
+}
+
+#[test]
+fn test_read_distance_from_quantized_vector_index() {
+    read_distance_from_vector_index(VectorQuantization::F16);
+}
+
+fn read_distance_from_vector_index(quantization: VectorQuantization) {
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.kvengine
@@ -967,6 +981,7 @@ fn test_read_distance_from_vector_index() {
             .columnar_table_build_options
             .pack_max_row_count = 9;
         conf.kvengine.vector_index_build_options.delta_size = 1024;
+        conf.kvengine.vector_index_build_options.quantization = quantization;
         conf.kvengine.build_columnar = true;
         conf.kvengine.read_columnar = true;
     });
@@ -1125,6 +1140,7 @@ fn test_read_distance_from_vector_index() {
     ann_query.set_distance_metric(tipb::VectorDistanceMetric::L2);
     ann_query.set_enable_distance_proj(true);
     ann_query.set_ref_vec_f32(encoded_query_vector);
+    ann_query.set_hnsw_ef_search(256);
 
     let schema_dis = build_vector_schema_with_distance(t1);
     let ann_query_arc = Arc::new(ann_query);
@@ -1175,7 +1191,24 @@ fn test_read_distance_from_vector_index() {
             handle_buf.get_int_handle_value(topn[i].index),
             *index as i64
         );
-        assert_eq!(topn[i].distance, *distance);
+        let expected = if quantization == VectorQuantization::F32 {
+            *distance
+        } else {
+            // Quantized indexes rerank from the original F32 values, retaining
+            // f64 L2 precision instead of the native index's f32 square root.
+            let original = [*index as f64, (*index + 1) as f64, (*index + 2) as f64];
+            let exact = original
+                .iter()
+                .zip(&target)
+                .map(|(&value, &query)| (value - f64::from(query)).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let actual =
+                decode_f64_vec_from_bytes(dis_col_buf.get_not_null_value(topn[i].index))[0];
+            assert_eq!(actual, exact);
+            keep_decimal_points(vec![exact])[0]
+        };
+        assert_eq!(topn[i].distance, expected);
     }
 
     // The background compaction process updates the snap_version of the columnar

@@ -19,7 +19,7 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
 use itertools::Itertools;
 use tidb_query_datatype::codec::{
-    mysql::{VectorFloat32Encoder, VectorFloat32Ref},
+    mysql::{VectorFloat32Decoder, VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
 };
 use tipb::VectorDistanceMetric;
@@ -48,11 +48,97 @@ use crate::{
 const MAGIC_NUMBER: u32 = 0x19504cf0;
 const FORMAT_VERSION: u32 = 1;
 const FORMAT_VERSION_V2: u32 = 2; // Add mvcc delete info.
+// Same layout as V2, but requires original-vector reads for quantized indexes.
+// Older readers must reject these files instead of returning dequantized SQL
+// values.
+const FORMAT_VERSION_V3: u32 = 3;
 const CONNECTIVITY: usize = 16;
 const EXPANSION_ADD: usize = 128;
 const EXPANSION_SEARCH: usize = 64;
+// Bound untrusted per-query hints. USearch separately ensures the beam is at
+// least top_k.
+const MAX_EXPANSION_SEARCH: u32 = 65_536;
+const QUANTIZED_CANDIDATE_MULTIPLIER: usize = 4;
 
-const QUANTIZATION: usearch::ScalarKind = usearch::ScalarKind::F32;
+thread_local! {
+    static DELETED_HANDLES: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn search_expansion(hnsw_ef_search: u32) -> usize {
+    if hnsw_ef_search == 0 {
+        EXPANSION_SEARCH
+    } else {
+        hnsw_ef_search.min(MAX_EXPANSION_SEARCH) as usize
+    }
+}
+
+/// Scalar encoding for new vector index files. Quantized SQL reads require F32
+/// reranking.
+#[derive(Debug, Default, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VectorQuantization {
+    #[default]
+    F32,
+    F16,
+    BF16,
+    I8,
+}
+
+impl VectorQuantization {
+    /// Whether a finite F32 vector exceeds this scalar encoding's finite range.
+    pub fn requires_f32(self, vector: &[f32]) -> bool {
+        let max = match self {
+            Self::F16 => 65_504.0,
+            Self::BF16 => 3.389_531_3e38,
+            _ => return false,
+        };
+        vector.iter().any(|value| value.abs() > max) && vector.iter().all(|value| value.is_finite())
+    }
+
+    fn validate_vector(self, vector: &[f32]) -> Result<()> {
+        if self != Self::F32
+            && (vector.iter().any(|value| !value.is_finite()) || self.requires_f32(vector))
+        {
+            return Err(Other(format!(
+                "vector value cannot be represented by {} quantization",
+                self.name()
+            )));
+        }
+        Ok(())
+    }
+
+    fn scalar_kind(self) -> usearch::ScalarKind {
+        match self {
+            Self::F32 => usearch::ScalarKind::F32,
+            Self::F16 => usearch::ScalarKind::F16,
+            Self::BF16 => usearch::ScalarKind::BF16,
+            Self::I8 => usearch::ScalarKind::I8,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::BF16 => "bf16",
+            Self::I8 => "i8",
+        }
+    }
+
+    fn from_property(value: &[u8]) -> Result<Self> {
+        match value {
+            b"f32" => Ok(Self::F32),
+            b"f16" => Ok(Self::F16),
+            b"bf16" => Ok(Self::BF16),
+            b"i8" => Ok(Self::I8),
+            _ => Err(Other(format!(
+                "unsupported vector index quantization: {:?}",
+                value
+            ))),
+        }
+    }
+}
 
 #[derive(Default, Clone)]
 pub struct VectorIndexes {
@@ -187,6 +273,12 @@ pub struct VectorIndex {
 }
 
 impl VectorIndex {
+    fn is_quantized(&self) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.quantization != VectorQuantization::F32)
+    }
+
     pub(crate) fn new(table_id: i64, index_id: i64, col_id: i64) -> VectorIndex {
         VectorIndex {
             table_id,
@@ -273,14 +365,44 @@ impl VectorIndex {
         is_common_handle: bool,
         enable_distance_proj: bool,
     ) -> Result<Vec<VectorItem>> {
+        self.search_with_expansion(
+            target,
+            count,
+            0,
+            start_ts,
+            start_handle,
+            end_handle,
+            is_common_handle,
+            enable_distance_proj,
+        )
+        .await
+    }
+
+    /// Searches every file with the query's HNSW hint, without changing shared
+    /// defaults.
+    pub async fn search_with_expansion(
+        &self,
+        target: &[f32],
+        count: usize,
+        hnsw_ef_search: u32,
+        start_ts: u64,
+        start_handle: Option<&[u8]>,
+        end_handle: Option<&[u8]>,
+        is_common_handle: bool,
+        enable_distance_proj: bool,
+    ) -> Result<Vec<VectorItem>> {
+        if count == 0 {
+            return Ok(vec![]);
+        }
         let mut results = vec![];
         let mut handles_dedup = HashSet::new();
         let mut newer_index_files = vec![];
         for file in &self.files {
             let (items, deleted_handles) = file
-                .search(
+                .search_with_expansion(
                     target,
                     count,
+                    hnsw_ef_search,
                     start_ts,
                     enable_distance_proj,
                     &newer_index_files,
@@ -318,8 +440,7 @@ impl VectorIndex {
 
         // Select n_th by distance.
         if count < results.len() {
-            results
-                .select_nth_unstable_by(count, |a, b| a.distance.partial_cmp(&b.distance).unwrap());
+            results.select_nth_unstable_by(count, |a, b| a.distance.total_cmp(&b.distance));
             results.truncate(count);
         }
 
@@ -355,7 +476,7 @@ impl VectorIndex {
 // index file format:
 // V1(DEPRECATED):
 //   index | versions | handles | props | footer
-// V2:
+// V2/V3:
 //   index | versions | handles | nulls | props | footer
 #[derive(Debug, Clone)]
 #[repr(C)]
@@ -403,7 +524,10 @@ impl VectorIndexFileFooter {
     }
 
     fn valid_version(&self) -> bool {
-        self.format_ver == FORMAT_VERSION || self.format_ver == FORMAT_VERSION_V2
+        matches!(
+            self.format_ver,
+            FORMAT_VERSION | FORMAT_VERSION_V2 | FORMAT_VERSION_V3
+        )
     }
 
     fn format_version(&self) -> u32 {
@@ -514,13 +638,15 @@ pub struct VectorIndexFileCore {
     smallest: Vec<u8>,
     biggest: Vec<u8>,
     metric_repr: i32,
+    quantization: VectorQuantization,
     index_data: tokio::sync::OnceCell<Arc<IndexData>>,
     vector_index_cache: Option<VectorIndexCache>,
 }
 
 pub struct IndexData {
-    file_data: MmapData,
+    // Drop the native view before releasing the memory that backs it.
     index: usearch::Index,
+    file_data: MmapData,
     versions_start: u32,
     versions_end: u32,
     handles_start: u32,
@@ -580,6 +706,7 @@ impl VectorIndexFile {
         let mut index_id = 0;
         let mut column_id = 0;
         let mut metric_repr = 0;
+        let mut quantization = VectorQuantization::F32;
         let mut is_common_handle = false;
         let mut smallest = vec![];
         let mut biggest = vec![];
@@ -609,7 +736,15 @@ impl VectorIndexFile {
                 metric_repr = prop_value.get_i32_le();
             } else if prop_key == PROP_SNAP_VERSION.as_bytes() {
                 snap_version = prop_value.get_u64_le().into();
+            } else if prop_key == PROP_QUANTIZATION.as_bytes() {
+                quantization = VectorQuantization::from_property(prop_value)?;
             }
+        }
+        if footer.format_version() < FORMAT_VERSION_V3 && quantization != VectorQuantization::F32 {
+            return Err(Other("quantized vector indexes require format V3".into()));
+        }
+        if footer.format_version() == FORMAT_VERSION_V3 && quantization == VectorQuantization::F32 {
+            return Err(Other("format V3 requires a quantization property".into()));
         }
         Ok(VectorIndexFile {
             core: Arc::new(VectorIndexFileCore {
@@ -624,6 +759,7 @@ impl VectorIndexFile {
                 is_common_handle,
                 meta_offset,
                 metric_repr,
+                quantization,
                 index_data: tokio::sync::OnceCell::new(),
                 vector_index_cache,
             }),
@@ -668,11 +804,17 @@ impl VectorIndexFile {
         let index_data = &file_data[..self.index_size() as usize];
         let mut opts = new_index_opts();
         opts.metric.repr = self.metric_repr;
+        opts.quantization = self.quantization.scalar_kind();
         let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
         unsafe {
             index
                 .view_from_buffer(index_data)
                 .map_err(|e| Other(e.to_string()))?;
+        }
+        if index.quantization() != self.quantization.scalar_kind() {
+            return Err(Other(
+                "vector index quantization property does not match native header".into(),
+            ));
         }
         let versions_start = (index_data.len() + 7) & !7; // aligned to 8 bytes
         let versions_end = versions_start + index.size() * 8;
@@ -689,7 +831,7 @@ impl VectorIndexFile {
         };
         let mut nulls_start = 0;
         let mut nulls_end = 0;
-        if self.footer.format_version() == FORMAT_VERSION_V2 {
+        if self.footer.format_version() >= FORMAT_VERSION_V2 {
             nulls_start = handles_end;
             nulls_end = nulls_start + index.size();
         }
@@ -801,37 +943,69 @@ impl VectorIndexFile {
         enable_distance_proj: bool,
         newer_index_files: &[VectorIndexFile],
     ) -> Result<(Vec<VectorItem>, Vec<Vec<u8>>)> {
+        self.search_with_expansion(
+            target,
+            count,
+            0,
+            start_ts,
+            enable_distance_proj,
+            newer_index_files,
+        )
+        .await
+    }
+
+    /// Searches a loaded index with a call-local, bounded HNSW expansion hint.
+    pub async fn search_with_expansion(
+        &self,
+        target: &[f32],
+        count: usize,
+        hnsw_ef_search: u32,
+        start_ts: u64,
+        enable_distance_proj: bool,
+        newer_index_files: &[VectorIndexFile],
+    ) -> Result<(Vec<VectorItem>, Vec<Vec<u8>>)> {
+        // A previous native search may have failed after invoking the filter.
+        // Never let its tombstones suppress rows in a subsequent query.
+        DELETED_HANDLES.with_borrow_mut(Vec::clear);
+        if count == 0 {
+            return Ok((vec![], vec![]));
+        }
+        self.quantization.validate_vector(target)?;
         if !self.is_loaded() {
             self.load_data().await?;
         }
         let versions = self.get_versions();
         let mut results = vec![];
-        thread_local! {
-            static DELETED_HANDLES: std::cell::RefCell<Vec<Vec<u8>>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
+        // Loading can yield to another query on this OS thread. Clear again
+        // immediately before the synchronous filter, with no further awaits.
+        DELETED_HANDLES.with_borrow_mut(Vec::clear);
         let index = self.index();
         let matches = index
-            .filtered_search(target, count, |key| {
-                let handle = self.get_handle(key);
-                let version = versions[key as usize];
-                if version > start_ts {
-                    return false;
-                }
-                // Skip if there is a newer version in this index or newer indexes.
-                if self.has_newer_version(key, start_ts, newer_index_files) {
-                    return false;
-                }
-                // This is the latest version to read, if it is mvcc deleted, skip it.
-                if self.is_null(key as usize) {
-                    // Return the deleted keys for deduplication.
-                    DELETED_HANDLES.with_borrow_mut(|deleted_handles| {
-                        deleted_handles.push(handle.to_vec());
-                    });
-                    return false;
-                }
-                true
-            })
+            .filtered_search_with_expansion(
+                target,
+                count,
+                search_expansion(hnsw_ef_search),
+                |key| {
+                    let handle = self.get_handle(key);
+                    let version = versions[key as usize];
+                    if version > start_ts {
+                        return false;
+                    }
+                    // Skip if there is a newer version in this index or newer indexes.
+                    if self.has_newer_version(key, start_ts, newer_index_files) {
+                        return false;
+                    }
+                    // This is the latest version to read, if it is mvcc deleted, skip it.
+                    if self.is_null(key as usize) {
+                        // Return the deleted keys for deduplication.
+                        DELETED_HANDLES.with_borrow_mut(|deleted_handles| {
+                            deleted_handles.push(handle.to_vec());
+                        });
+                        return false;
+                    }
+                    true
+                },
+            )
             .map_err(|e| {
                 Other(format!(
                     "vector index search error: {}, target length: {}, dimensions: {}",
@@ -850,6 +1024,7 @@ impl VectorIndexFile {
                     handle: handle.to_vec(),
                     version,
                     distance: matches.distances[i],
+                    reranked_distance: None,
                     value: Vec::new(),
                 };
                 results.push(item);
@@ -866,6 +1041,7 @@ impl VectorIndexFile {
                     handle: handle.to_vec(),
                     version,
                     distance: matches.distances[i],
+                    reranked_distance: None,
                     value,
                 };
                 results.push(item);
@@ -912,6 +1088,9 @@ pub struct VectorItem {
     pub handle: Vec<u8>,
     pub version: u64,
     pub distance: f32,
+    // Exact SQL distance, including the square root for L2. Native ANN distances
+    // remain f32 (and squared for L2); reranking must not narrow back to them.
+    reranked_distance: Option<f64>,
     pub value: Vec<f32>,
 }
 
@@ -930,9 +1109,13 @@ pub(crate) struct VectorItemsReader {
     // If we need to read other columns, we can use the inner reader to read them.
     // The inner reader's schema doesn't contains the vector column.
     inner_reader: Option<Box<dyn ColumnarReader>>,
+    // Quantized indexes only select candidates. Read the original MVCC vector
+    // for reranking and for returning the SQL vector column.
+    original_vector_reader: Option<Box<dyn ColumnarReader>>,
     vector_index: VectorIndex,
     target: Vec<f32>,
     top_k: usize,
+    hnsw_ef_search: u32,
     read_ts: u64,
     start_handle: Option<Vec<u8>>,
     end_handle: Option<Vec<u8>>,
@@ -945,9 +1128,11 @@ pub(crate) struct VectorItemsReader {
 impl VectorItemsReader {
     pub(crate) fn new(
         schema: Schema,
+        schema_with_vector: &Schema,
         vector_index: &VectorIndex,
         target: &[f32],
         top_k: usize,
+        hnsw_ef_search: u32,
         read_ts: u64,
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
@@ -956,6 +1141,11 @@ impl VectorItemsReader {
         metric: VectorDistanceMetric,
         enable_distance_proj: bool,
     ) -> Result<Self> {
+        // Let the caller use the full-precision table scan when a query cannot
+        // be represented by one of the on-disk scalar types.
+        for file in &vector_index.files {
+            file.quantization.validate_vector(target)?;
+        }
         let vector_col_idx = if !enable_distance_proj {
             Some(
                 schema
@@ -984,9 +1174,30 @@ impl VectorItemsReader {
             &schema,
             vector_index,
             col_levels,
-            encryption_key,
+            encryption_key.clone(),
             enable_distance_proj,
         )?;
+        let original_vector_reader = if vector_index.is_quantized() {
+            let vector_schema: Schema = schema_with_vector
+                .to_schema_buf()
+                .retain_columns(|column| column.get_column_id() == vector_index.col_id)
+                .into();
+            if vector_schema.columns.len() != 1 {
+                return Err(Other(format!(
+                    "expected one original vector column {}, got {}",
+                    vector_index.col_id,
+                    vector_schema.columns.len()
+                )));
+            }
+            Some(Self::build_columnar_reader(
+                &vector_schema,
+                col_levels,
+                encryption_key,
+                None,
+            )?)
+        } else {
+            None
+        };
 
         Ok(Self {
             schema,
@@ -994,9 +1205,11 @@ impl VectorItemsReader {
             items: None,
             idx: 0,
             inner_reader,
+            original_vector_reader,
             vector_index: vector_index.clone(),
             target: target.to_vec(),
             top_k,
+            hnsw_ef_search,
             read_ts,
             start_handle: start_handle.map(|h| h.to_vec()),
             end_handle: end_handle.map(|h| h.to_vec()),
@@ -1033,7 +1246,6 @@ impl VectorItemsReader {
             }
             return Ok(None);
         }
-        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         let inner_schema: Schema = if enable_distance_proj {
             schema
                 .to_schema_buf()
@@ -1053,6 +1265,25 @@ impl VectorItemsReader {
             )));
         }
 
+        Ok(Some(Self::build_columnar_reader(
+            &inner_schema,
+            col_levels,
+            encryption_key,
+            if vector_index.is_quantized() {
+                None
+            } else {
+                Some(vector_index.snap_version())
+            },
+        )?))
+    }
+
+    fn build_columnar_reader(
+        inner_schema: &Schema,
+        col_levels: &ColumnarLevels,
+        encryption_key: Option<EncryptionKey>,
+        max_snap_version: Option<SnapVersion>,
+    ) -> Result<Box<dyn ColumnarReader>> {
+        let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_level in &col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1064,10 +1295,15 @@ impl VectorItemsReader {
                 readers.push(Box::new(concat_reader));
             } else {
                 for file in &columnar_level.files {
-                    if file.get_snap_version().unwrap_or_default() > vector_index.snap_version() {
+                    // Columnar compaction can raise a file's snapshot watermark
+                    // while retaining rows from an older vector index. Original
+                    // vector lookups therefore pass no watermark cutoff.
+                    if max_snap_version
+                        .is_some_and(|max| file.get_snap_version().unwrap_or_default() > max)
+                    {
                         continue;
                     }
-                    if !file.has_table(schema.table_id) {
+                    if !file.has_table(inner_schema.table_id) {
                         continue;
                     }
                     let col_reader = ColumnarTableReader::new(
@@ -1081,13 +1317,133 @@ impl VectorItemsReader {
             }
         }
         if readers.len() == 1 {
-            Ok(Some(readers.pop().unwrap()))
+            Ok(readers.pop().unwrap())
         } else {
-            Ok(Some(Box::new(ColumnarMergeReader::new(
+            Ok(Box::new(ColumnarMergeReader::new(
                 inner_schema.clone(),
                 readers,
-            ))))
+            )))
         }
+    }
+
+    /// Restore exhausted merge children before seeking an exact MVCC version.
+    /// Missing or deleted versions can be stale candidates removed by GC.
+    async fn read_exact_row(
+        reader: &mut dyn ColumnarReader,
+        item: &VectorItem,
+        block: &mut Block,
+    ) -> Result<bool> {
+        reader.reset()?;
+        reader.seek(&item.handle).await?;
+        loop {
+            block.reset();
+            if reader.read(block, 1).await? == 0
+                || block.handles.get_not_null_value(0) != item.handle
+                || block.versions.get_version(0) < item.version
+            {
+                return Ok(false);
+            }
+            if block.versions.get_version(0) == item.version {
+                return Ok(!block.versions.is_null(0));
+            }
+        }
+    }
+
+    async fn rerank(&mut self, items: &mut Vec<VectorItem>) -> Result<()> {
+        let Some(reader) = self.original_vector_reader.as_mut() else {
+            return Ok(());
+        };
+        let mut block = Block::new(reader.schema());
+        let target = VectorFloat32Ref::from_f32(&self.target);
+        let mut retained = Vec::with_capacity(items.len());
+        for mut item in items.drain(..) {
+            if !Self::read_exact_row(reader.as_mut(), &item, &mut block).await? {
+                // Compaction may GC an indexed version after an update or
+                // delete. Its replacement is read by the unindexed readers.
+                continue;
+            }
+            let mut bytes = block.columns[0]
+                .get_value(0)
+                .ok_or_else(|| Other("original vector is NULL during rerank".into()))?;
+            let original = bytes
+                .read_vector_float32_ref()
+                .map_err(|error| Other(error.to_string()))?;
+            let vector = original
+                .to_aligned_ref()
+                .map_err(|error| Other(error.to_string()))?;
+            if target.len() != vector.len() {
+                return Err(Other("vector dimensions differ during rerank".into()));
+            }
+            let distance = match self.metric {
+                // Accumulate in f64 as well: even finite F32/BF16 inputs
+                // can overflow a squared-distance accumulator in f32.
+                VectorDistanceMetric::L2 => target
+                    .data()
+                    .iter()
+                    .zip(vector.data())
+                    .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                    .sum::<f64>()
+                    .sqrt(),
+                VectorDistanceMetric::Cosine => target
+                    .cosine_distance(vector)
+                    .map_err(|error| Other(error.to_string()))?,
+                _ => return Err(Other("unsupported metric for vector rerank".into())),
+            };
+            item.reranked_distance = Some(distance);
+            retained.push(item);
+        }
+        *items = retained;
+        items.sort_by(|a, b| {
+            a.reranked_distance
+                .unwrap()
+                .total_cmp(&b.reranked_distance.unwrap())
+        });
+        items.truncate(self.top_k);
+        if self.schema.is_common_handle() {
+            items.sort_by(|a, b| a.handle.cmp(&b.handle));
+        } else {
+            items.sort_by_key(VectorItem::get_int_handle);
+        }
+        // Only materialize original SQL vectors for the final survivors.
+        if !self.enable_distance_proj {
+            for item in items {
+                if !Self::read_exact_row(reader.as_mut(), item, &mut block).await? {
+                    return Err(Other(
+                        "original vector missing during materialization".into(),
+                    ));
+                }
+                let mut bytes = block.columns[0].get_not_null_value(0);
+                let original = bytes
+                    .read_vector_float32_ref()
+                    .map_err(|error| Other(error.to_string()))?;
+                item.value = original
+                    .to_aligned_ref()
+                    .map_err(|error| Other(error.to_string()))?
+                    .data()
+                    .to_vec();
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_inner_row(
+        inner: &mut dyn ColumnarReader,
+        item: &VectorItem,
+        block: &mut Block,
+    ) -> Result<()> {
+        if item.reranked_distance.is_some() {
+            // Quantized joins include newer compacted files. Project columns
+            // from the same exact version used for the original-vector rerank.
+            let mut row = Block::new(inner.schema());
+            if !Self::read_exact_row(inner, item, &mut row).await? {
+                return Err(Other("original row missing during materialization".into()));
+            }
+            block.append(&row, 0, 1);
+        } else {
+            inner.seek(&item.handle).await?;
+            inner.read(block, 1).await?;
+        }
+        Ok(())
     }
 
     /// In distance projection, last column is the distance col. We fill it
@@ -1105,7 +1461,9 @@ impl VectorItemsReader {
 
             let item = &items[self.idx];
             // Vector index produce L2 squared distance instead of L2 distance
-            let data_f64 = if self.metric == VectorDistanceMetric::L2 {
+            let data_f64 = if let Some(distance) = item.reranked_distance {
+                distance
+            } else if self.metric == VectorDistanceMetric::L2 {
                 item.distance.sqrt() as f64
             } else {
                 item.distance as f64
@@ -1114,8 +1472,7 @@ impl VectorItemsReader {
             col.push_value(&data_bytes);
 
             if let Some(inner) = &mut self.inner_reader {
-                inner.seek(&item.handle).await?;
-                inner.read(block, 1).await?;
+                Self::read_inner_row(inner.as_mut(), item, block).await?;
             } else {
                 block.handles.push_value(&item.handle);
                 block.versions.push_version(item.version, false);
@@ -1147,8 +1504,7 @@ impl VectorItemsReader {
             vec_val_buf.write_vector_float32(data).unwrap();
             vector_col.push_value(&vec_val_buf);
             if let Some(inner) = &mut self.inner_reader {
-                inner.seek(&item.handle).await?;
-                inner.read(block, 1).await?;
+                Self::read_inner_row(inner.as_mut(), item, block).await?;
             } else {
                 block.handles.push_value(&item.handle);
                 block.versions.push_version(item.version, false);
@@ -1169,18 +1525,27 @@ impl ColumnarReader for VectorItemsReader {
     }
 
     async fn seek(&mut self, mut handle: &[u8]) -> Result<()> {
-        let items = self
+        // Bound the candidate multiplier while keeping HNSW's normal per-query
+        // beam semantics. Reranking improves quantization error, not HNSW misses.
+        let candidate_count = if self.original_vector_reader.is_some() {
+            self.top_k.saturating_mul(QUANTIZED_CANDIDATE_MULTIPLIER)
+        } else {
+            self.top_k
+        };
+        let mut items = self
             .vector_index
-            .search(
+            .search_with_expansion(
                 &self.target,
-                self.top_k,
+                candidate_count,
+                self.hnsw_ef_search,
                 self.read_ts,
                 self.start_handle.as_deref(),
                 self.end_handle.as_deref(),
                 self.schema.is_common_handle(),
-                self.enable_distance_proj,
+                self.enable_distance_proj || self.original_vector_reader.is_some(),
             )
             .await?;
+        self.rerank(&mut items).await?;
         self.idx = if get_fixed_size(&self.schema.handle_column) > 0 {
             let int_handle = handle.get_i64_le();
             search(items.len(), |i| {
@@ -1202,19 +1567,28 @@ impl ColumnarReader for VectorItemsReader {
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
-        if let Some(inner_reader) = &self.inner_reader {
-            inner_reader.get_remote_segments()
-        } else {
-            Ok((vec![], 0))
+        let mut segments = vec![];
+        let mut total = 0;
+        for reader in [&self.inner_reader, &self.original_vector_reader]
+            .iter()
+            .filter_map(|reader| reader.as_ref())
+        {
+            let (remote, count) = reader.get_remote_segments()?;
+            segments.extend(remote);
+            total += count;
         }
+        Ok((segments, total))
     }
 
     fn runtime_stats(&self) -> ColumnarRuntimeStats {
-        if let Some(inner_reader) = &self.inner_reader {
-            inner_reader.runtime_stats()
-        } else {
-            ColumnarRuntimeStats::default()
+        let mut stats = ColumnarRuntimeStats::default();
+        for reader in [&self.inner_reader, &self.original_vector_reader]
+            .iter()
+            .filter_map(|reader| reader.as_ref())
+        {
+            stats.merge(&reader.runtime_stats());
         }
+        stats
     }
 }
 
@@ -1231,6 +1605,10 @@ pub struct VectorIndexBuildOptions {
 
     // When the vector index file size exceed this value, a new vector index file will be built.
     pub max_file_size: usize,
+    /// Stored scalar type for newly built indexes. I8 applies only to cosine
+    /// indexes; L2 indexes retain F32 because USearch I8 normalizes each
+    /// vector.
+    pub quantization: VectorQuantization,
 }
 
 impl Default for VectorIndexBuildOptions {
@@ -1239,6 +1617,7 @@ impl Default for VectorIndexBuildOptions {
             delta_size: 16 * 1024 * 1024,
             rebuild_file_count: 4,
             max_file_size: 2 * 1024 * 1024 * 1024, // 2GB
+            quantization: VectorQuantization::F32,
         }
     }
 }
@@ -1252,6 +1631,7 @@ pub struct VectorIndexBuilder {
     footer: VectorIndexFileFooter,
     is_common_handle: bool,
     metric_repr: i32,
+    quantization: VectorQuantization,
     snap_version: SnapVersion,
     table_id: i64,
     index_id: i32,
@@ -1278,6 +1658,31 @@ impl VectorIndexBuilder {
         col_id: i64,
         is_common_handle: bool,
     ) -> Result<Self> {
+        Self::new_with_quantization(
+            dimension,
+            metric,
+            snap_version,
+            table_id,
+            index_id,
+            col_id,
+            is_common_handle,
+            VectorQuantization::F32,
+        )
+    }
+
+    /// Builds a scalar-quantized index. I8 falls back to F32 for L2 because its
+    /// normalization would change Euclidean distances. Quantized files require
+    /// V3 readers that fetch original columnar vectors for SQL output.
+    pub fn new_with_quantization(
+        dimension: usize,
+        metric: &str,
+        snap_version: SnapVersion,
+        table_id: i64,
+        index_id: i64,
+        col_id: i64,
+        is_common_handle: bool,
+        quantization: VectorQuantization,
+    ) -> Result<Self> {
         let mut opts = new_index_opts();
         opts.dimensions = dimension;
         opts.metric = match metric {
@@ -1289,8 +1694,18 @@ impl VectorIndexBuilder {
             }
             _ => usearch::MetricKind::Cos,
         };
+        let quantization =
+            if quantization == VectorQuantization::I8 && opts.metric == usearch::MetricKind::L2sq {
+                VectorQuantization::F32
+            } else {
+                quantization
+            };
+        opts.quantization = quantization.scalar_kind();
         let mut footer = VectorIndexFileFooter::default();
         footer.magic_number = MAGIC_NUMBER;
+        if quantization != VectorQuantization::F32 {
+            footer.format_ver = FORMAT_VERSION_V3;
+        }
         let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
         Ok(VectorIndexBuilder {
             index,
@@ -1305,6 +1720,7 @@ impl VectorIndexBuilder {
             col_id: col_id as i32,
             is_common_handle,
             metric_repr: opts.metric.repr,
+            quantization,
             num_rows: 0,
             dimension,
             smallest_int_handle: None,
@@ -1320,6 +1736,19 @@ impl VectorIndexBuilder {
 
     pub fn add_block(&mut self, block: &Block, vec_col_off: usize) -> table::Result<()> {
         let vec_column = &block.get_columns()[vec_col_off];
+        // Validate the complete block before changing either the native index
+        // or its handle/version metadata, so rejected blocks can be retried.
+        if self.quantization != VectorQuantization::F32 {
+            for i in 0..vec_column.length() {
+                if block.versions.is_null(i) {
+                    continue;
+                }
+                if let Some(value) = vec_column.get_value(i).filter(|value| !value.is_empty()) {
+                    self.quantization
+                        .validate_vector(bytemuck::cast_slice(&value[4..]))?;
+                }
+            }
+        }
         self.index
             .reserve(self.index.size() + vec_column.length())
             .unwrap();
@@ -1410,7 +1839,7 @@ impl VectorIndexBuilder {
         // NOTE: `serialized_length` will scan all the items in the index, we should not
         // call it too frequently.
         let mut data_size = self.index.serialized_length() + versions_size + self.handle_size;
-        if self.format_version() == FORMAT_VERSION_V2 {
+        if self.format_version() >= FORMAT_VERSION_V2 {
             data_size += self.nulls.len();
         }
         data_size
@@ -1459,7 +1888,7 @@ impl VectorIndexBuilder {
         };
 
         let mut data_size = (index_size_with_align + versions_size + handles_size) as u32;
-        if self.format_version() == FORMAT_VERSION_V2 {
+        if self.format_version() >= FORMAT_VERSION_V2 {
             data_size += self.nulls.len() as u32;
         }
         self.meta_offset = data_size;
@@ -1472,6 +1901,7 @@ impl VectorIndexBuilder {
         write_prop(PROP_COLUMN_ID, &self.col_id.to_le_bytes());
         write_prop(PROP_IS_COMMON_HANDLE, &[self.is_common_handle as u8]);
         write_prop(PROP_METRIC_REPR, &self.metric_repr.to_le_bytes());
+        write_prop(PROP_QUANTIZATION, self.quantization.name().as_bytes());
         write_prop(PROP_SMALLEST, &self.smallest);
         write_prop(PROP_BIGGEST, &self.biggest);
         self.footer.props_size = props_buf.len() as u32;
@@ -1497,7 +1927,7 @@ impl VectorIndexBuilder {
         } else {
             buf.extend_from_slice(bytemuck::cast_slice(&self.int_handles));
         }
-        if self.format_version() == FORMAT_VERSION_V2 {
+        if self.format_version() >= FORMAT_VERSION_V2 {
             buf.extend_from_slice(&self.nulls);
         }
         buf.extend_from_slice(&props_buf);
@@ -1514,15 +1944,20 @@ const PROP_INDEX_ID: &str = "idx_id";
 const PROP_COLUMN_ID: &str = "col_id";
 const PROP_IS_COMMON_HANDLE: &str = "c_h";
 const PROP_METRIC_REPR: &str = "m_r";
+const PROP_QUANTIZATION: &str = "quantization";
 
 fn new_index_opts() -> IndexOptions {
     let mut opts = IndexOptions::default();
     opts.connectivity = CONNECTIVITY;
     opts.expansion_add = EXPANSION_ADD;
     opts.expansion_search = EXPANSION_SEARCH;
-    opts.quantization = QUANTIZATION;
+    opts.quantization = usearch::ScalarKind::F32;
     opts
 }
+
+#[cfg(test)]
+#[path = "quantization_tests.rs"]
+mod quantization_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1553,6 +1988,84 @@ mod tests {
     };
 
     const TEST_DIMENSION: usize = 3;
+
+    #[test]
+    fn test_search_expansion_bounds() {
+        assert_eq!(super::search_expansion(0), 64);
+        assert_eq!(super::search_expansion(1), 1);
+        assert_eq!(super::search_expansion(256), 256);
+        assert_eq!(super::search_expansion(65_536), 65_536);
+        assert_eq!(super::search_expansion(u32::MAX), 65_536);
+        assert_eq!(tipb::AnnQueryInfo::new().get_hnsw_ef_search(), 0);
+    }
+
+    #[test]
+    fn test_concurrent_per_query_search_expansion() {
+        let file = build_vector_index_file(false, 100, 200, 1.into());
+        block_on(file.load_data()).unwrap();
+        let shared_data = file.core.index_data.get().unwrap().clone();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for ef in [0, 1, 4, 32, 64, 256, 65_536, u32::MAX] {
+                let file = file.clone();
+                let shared_data = shared_data.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    assert!(Arc::ptr_eq(
+                        file.core.index_data.get().unwrap(),
+                        &shared_data
+                    ));
+                    let query = [50.0f32, 150.0, 250.0];
+                    let expected =
+                        block_on(file.search_with_expansion(&query, 3, ef, u64::MAX, true, &[]))
+                            .unwrap()
+                            .0;
+                    barrier.wait();
+                    for _ in 0..50 {
+                        let actual = block_on(file.search_with_expansion(
+                            &query,
+                            3,
+                            ef,
+                            u64::MAX,
+                            true,
+                            &[],
+                        ))
+                        .unwrap()
+                        .0;
+                        assert_eq!(
+                            actual.iter().map(|i| &i.handle).collect::<Vec<_>>(),
+                            expected.iter().map(|i| &i.handle).collect::<Vec<_>>()
+                        );
+                        assert_eq!(
+                            actual.iter().map(|i| i.distance).collect::<Vec<_>>(),
+                            expected.iter().map(|i| i.distance).collect::<Vec<_>>()
+                        );
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            shared_data.index.expansion_search(),
+            super::EXPANSION_SEARCH
+        );
+        let query = [50.0f32, 150.0, 250.0];
+        let default = block_on(file.search_with_expansion(&query, 3, 0, u64::MAX, true, &[]))
+            .unwrap()
+            .0;
+        let explicit = block_on(file.search_with_expansion(&query, 3, 64, u64::MAX, true, &[]))
+            .unwrap()
+            .0;
+        assert_eq!(
+            default.iter().map(|i| &i.handle).collect::<Vec<_>>(),
+            explicit.iter().map(|i| &i.handle).collect::<Vec<_>>()
+        );
+        assert!(
+            block_on(file.search_with_expansion(&query, 0, u32::MAX, u64::MAX, true, &[]))
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
 
     #[test]
     fn test_update_snap_version_create_empty_index() {

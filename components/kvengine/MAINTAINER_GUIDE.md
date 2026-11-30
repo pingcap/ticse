@@ -1346,6 +1346,19 @@ Why:
 - Each vector index file is tied to a table id, index id, and column id.
 - Files are ordered by SnapVersion and then file id.
 - Index data is stored in a usearch format with metadata sections.
+- Shared loaded indexes are immutable. Per-query `hnsw_ef_search` enters the
+  native search configuration, never the index default; zero uses 64 and hints
+  are capped at 65536. The native context pool owns each search's scratch memory.
+- `vector-index-build-options.quantization` defaults to F32/V2. Missing scalar
+  metadata in old V2 files means F32. Quantized files use V3 so older readers
+  reject them instead of returning dequantized SQL values. Enable only after
+  upgrading readers and compactors; rebuild as F32 before downgrading.
+- Quantized searches select up to `4 * top_k` candidates, then read the exact
+  original MVCC vectors from all columnar levels and rerank in f64. Compaction
+  can raise file watermarks or GC superseded versions; skip missing candidates.
+  F16/BF16 builds preflight the inputs and use F32/V2 for the whole update if a
+  finite vector exceeds the encoding's range. I8 is limited to cosine; L2 retains
+  F32 because I8 conversion normalizes vector magnitudes.
 
 ### 19.2 Update Triggers
 

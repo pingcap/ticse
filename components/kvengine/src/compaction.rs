@@ -100,7 +100,7 @@ use crate::{
         get_local_dir,
         schema_file::SchemaFile,
         sstable::{self, BlockCache, L0Builder, SsTable, builder::TableBuilderOptions},
-        vector_index::{VectorIndexBuildOptions, VectorIndexBuilder},
+        vector_index::{VectorIndexBuildOptions, VectorIndexBuilder, VectorQuantization},
     },
     table_id::{get_table_id_from_data_bound, is_bound_overlap_with_table_ids},
     util::{
@@ -8888,7 +8888,44 @@ async fn update_vector_index(
 
     let build_opts = update_vec_idx.vector_index_build_opts;
     let is_common_handle = vector_col_schema.is_common_handle();
-    let mut vec_builder = VectorIndexBuilder::new(
+    let mut block = Block::new(&vector_col_schema);
+    let mut merge_reader = ColumnarMergeReader::new(vector_col_schema, readers);
+    let mut quantization = build_opts.quantization;
+    if matches!(
+        quantization,
+        VectorQuantization::F16 | VectorQuantization::BF16
+    ) {
+        // Preflight before publishing any output. A finite SQL vector outside
+        // the scalar range must never cause compaction to retry indefinitely.
+        // Rewind the immutable inputs and build this update as F32/V2 instead.
+        merge_reader.seek(&[]).await?;
+        'preflight: while merge_reader.read(&mut block, 1024).await? > 0 {
+            for row in 0..block.length() {
+                if block.versions.is_null(row) {
+                    continue;
+                }
+                let Some(value) = block.columns[0]
+                    .get_value(row)
+                    .filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                if quantization.requires_f32(bytemuck::cast_slice(&value[4..])) {
+                    warn!("vector index quantization exceeds finite scalar range; building F32";
+                        "shard_id" => ctx.req.shard_id,
+                        "table_id" => update_vec_idx.table_id,
+                        "index_id" => update_vec_idx.index_id,
+                        "quantization" => ?quantization);
+                    quantization = VectorQuantization::F32;
+                    break 'preflight;
+                }
+            }
+            block.reset();
+        }
+        block.reset();
+        merge_reader.reset()?;
+    }
+    let mut vec_builder = VectorIndexBuilder::new_with_quantization(
         dimension,
         metric.as_ref(),
         update_vec_idx.snap_version,
@@ -8896,9 +8933,8 @@ async fn update_vector_index(
         update_vec_idx.index_id,
         update_vec_idx.col_id,
         is_common_handle,
+        quantization,
     )?;
-    let mut block = Block::new(&vector_col_schema);
-    let mut merge_reader = ColumnarMergeReader::new(vector_col_schema, readers);
     merge_reader.seek(&[]).await?;
     let mut vector_index_files = vec![];
     let mut res = merge_reader.read(&mut block, 1024).await?;
@@ -8913,7 +8949,7 @@ async fn update_vector_index(
                     .await?;
             vector_index_files.push(vec_idx_file);
             delta_vector_size = 0;
-            vec_builder = VectorIndexBuilder::new(
+            vec_builder = VectorIndexBuilder::new_with_quantization(
                 dimension,
                 metric.as_ref(),
                 update_vec_idx.snap_version,
@@ -8921,6 +8957,7 @@ async fn update_vector_index(
                 update_vec_idx.index_id,
                 update_vec_idx.col_id,
                 is_common_handle,
+                quantization,
             )?;
         }
         res = merge_reader.read(&mut block, 1024).await?;
@@ -9830,6 +9867,188 @@ mod tests {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
         index_def.mut_index_fields().push(field);
+    }
+
+    #[test]
+    fn test_update_vector_index_falls_back_for_finite_scalar_overflow() {
+        use schema::schema::StorageClassSpec;
+        use tidb_query_datatype::{
+            FieldTypeAccessor, VECTOR_INDEX_TYPE_VECTOR32_HNSW,
+            codec::mysql::{VectorFloat32Encoder, VectorFloat32Ref},
+        };
+        use tipb::ColumnInfo;
+
+        use crate::table::{
+            columnar::{
+                VectorIndexDef, new_common_handle_column_info, new_int_handle_column_info,
+                new_version_column_info,
+            },
+            schema_file::{SchemaBuf, build_schema_file},
+            vector_index::{VectorIndexFile as EngineVectorIndexFile, VectorIndexes},
+        };
+
+        let fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        for common in [false, true] {
+            for (kind, overflow) in [
+                (VectorQuantization::F16, 70_000.0),
+                (VectorQuantization::BF16, f32::MAX),
+            ] {
+                for out_of_range in [false, true] {
+                    let mut column = ColumnInfo::new();
+                    column.set_column_id(1);
+                    column.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+                    column.set_flen(3);
+                    let schema: Schema = SchemaBuf::new(
+                        1,
+                        if common {
+                            new_common_handle_column_info()
+                        } else {
+                            new_int_handle_column_info()
+                        },
+                        new_version_column_info(),
+                        vec![column],
+                        vec![],
+                        1,
+                        vec![VectorIndexDef {
+                            index_id: 1,
+                            col_id: 1,
+                            dimension: 3,
+                            index_kind: VECTOR_INDEX_TYPE_VECTOR32_HNSW.into(),
+                            specs: std::iter::once((
+                                VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.into(),
+                                b"L2".to_vec(),
+                            ))
+                            .collect(),
+                        }],
+                        vec![],
+                        StorageClassSpec::default(),
+                        None,
+                    )
+                    .into();
+                    let mut block = Block::new(&schema);
+                    for handle in 0..2050i64 {
+                        let value = if out_of_range && handle == 2049 {
+                            overflow
+                        } else {
+                            handle as f32
+                        };
+                        let handle = if common {
+                            format!("{handle:08x}").into_bytes()
+                        } else {
+                            handle.to_le_bytes().to_vec()
+                        };
+                        block.handles.push_value(&handle);
+                        block.versions.push_version(100, false);
+                        let mut bytes = vec![];
+                        bytes
+                            .write_vector_float32(VectorFloat32Ref::from_f32(&[value, 0.0, 1.0]))
+                            .unwrap();
+                        block.columns[0].push_value(&bytes);
+                    }
+                    let mut table = ColumnarTableBuilder::new(
+                        schema.clone(),
+                        ColumnarTableBuildOptions::default(),
+                        None,
+                        20,
+                        1,
+                    );
+                    let mut offset = 0;
+                    while offset < block.length() {
+                        offset = table.append_block(&block, offset);
+                    }
+                    let mut file = ColumnarFileBuilder::new(20, Some(300.into()), None);
+                    file.add_table(table);
+                    let (columnar_data, _) = file.build();
+                    let schema_data = build_schema_file(0, 10, vec![schema.clone()], 0);
+                    fs.get_runtime().block_on(async {
+                        fs.create(
+                            10,
+                            schema_data.into(),
+                            dfs::Options::default().with_type(FileType::Schema),
+                        )
+                        .await
+                        .unwrap();
+                        fs.create(
+                            20,
+                            columnar_data.into(),
+                            dfs::Options::default().with_type(FileType::Columnar),
+                        )
+                        .await
+                        .unwrap();
+                    });
+                    let update = VectorIndexUpdate {
+                        table_id: 1,
+                        index_id: 1,
+                        col_id: 1,
+                        snap_version: 300.into(),
+                        schema_file_id: 10,
+                        col_file_ids: vec![(20, 0)],
+                        vector_index_build_opts: VectorIndexBuildOptions {
+                            quantization: kind,
+                            // Rotate twice to verify all builders use F32.
+                            max_file_size: 128,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let req = empty_compaction_request();
+                    let mut ids = LocalIdAllocator::new(
+                        Arc::new(SeqIdAllocator(AtomicU64::new(5000))),
+                        req.file_ids.clone(),
+                    );
+                    let ctx = compaction_ctx(req, fs.clone(), None);
+                    let result = fs
+                        .get_runtime()
+                        .block_on(update_vector_index(&ctx, &update, &mut ids))
+                        .unwrap();
+                    assert_eq!(result.get_added().len(), 3);
+                    let mut indexes = VectorIndexes::default();
+                    for file in result.get_added() {
+                        let data = fs
+                            .get_runtime()
+                            .block_on(fs.read_file(
+                                file.get_id(),
+                                dfs::Options::default().with_type(FileType::VectorIndex),
+                            ))
+                            .unwrap();
+                        // The format version is the penultimate footer word.
+                        let format = (&data[data.len() - 8..]).get_u32_le();
+                        assert_eq!(format, if out_of_range { 2 } else { 3 });
+                        let file = EngineVectorIndexFile::new(
+                            Arc::new(InMemFile::new(file.get_id(), data)),
+                            0,
+                            None,
+                        )
+                        .unwrap();
+                        fs.get_runtime().block_on(file.load_data()).unwrap();
+                        indexes.add_index_file(file);
+                    }
+                    let target = if out_of_range {
+                        [overflow, 0.0, 1.0]
+                    } else {
+                        [0.0, 0.0, 1.0]
+                    };
+                    let index = indexes.get(1, 1, 1).unwrap();
+                    let items = fs
+                        .get_runtime()
+                        .block_on(index.search_with_expansion(
+                            &target, 1, 4096, 150, None, None, common, false,
+                        ))
+                        .unwrap();
+                    assert_eq!(items.len(), 1);
+                    let expected_handle: i64 = if out_of_range { 2049 } else { 0 };
+                    if common {
+                        assert_eq!(items[0].handle, format!("{expected_handle:08x}").as_bytes());
+                    } else {
+                        assert_eq!(items[0].get_int_handle(), expected_handle);
+                    }
+                    assert_eq!(items[0].distance, 0.0);
+                    if out_of_range {
+                        assert_eq!(items[0].value, target);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -34,7 +34,7 @@ This document provides comprehensive architectural analysis of Cloud Storage Eng
 index | versions | handles | props | footer
 ```
 
-**V2 Format (Current)**:
+**V2 Format (default F32)**:
 
 ```
 index | versions | handles | nulls | props | footer
@@ -44,6 +44,14 @@ Key improvements in V2:
 
 - Added nulls bitmap for MVCC delete information
 - Better tombstone handling during searches
+
+**V3 Format (opt-in quantization)** uses the same section layout as V2 and
+records `quantization` as `f16`, `bf16` or `i8` in properties. Missing metadata
+in historical V1/V2 files means F32; readers validate the property against the
+native index header. F32 writers retain V2. Old binaries reject V3, preventing
+their direct vector-return path from exposing dequantized values as SQL data.
+Upgrade all readers and compactors before enabling quantization. Rebuild all
+quantized indexes as F32 before rolling back to an older binary.
 
 ## Data Flow: Row Storage -> Columnar -> Vector Index
 
@@ -83,6 +91,10 @@ Key improvements in V2:
 
 1. Load schema file to get vector index definition
 2. Create `ColumnarMergeReader` from relevant columnar files
+   - F16/BF16 builds preflight finite scalar ranges before publishing files.
+     If any vector exceeds the requested encoding, the whole update, including
+     rotated files, uses F32/V2 and emits a warning. This adds one sequential
+     vector-column pass for these encodings and avoids partial output/retries.
 3. Read columnar data in blocks (1024 rows at a time)
 4. Use `VectorIndexBuilder.add_block()` to process vector data
 5. Build usearch index with vectors, handles, versions, and null markers
@@ -157,8 +169,45 @@ pub struct VectorIndexBuildOptions {
     pub delta_size: usize,        // 16MB - minimum data to trigger build
     pub rebuild_file_count: usize, // 4 - max files before rebuild
     pub max_file_size: usize,     // 2GB - max single file size
+    pub quantization: VectorQuantization, // F32 by default
 }
 ```
+
+For example, set `quantization = "f16"` under
+`[kvengine.vector-index-build-options]` at startup. It affects newly built files;
+existing files retain their own encoding until rebuilt. The setting is included
+in remote compaction requests.
+
+- F32 stores 4 bytes per component and preserves existing behavior.
+- F16 stores 2 bytes per component, with reduced precision and a finite range
+  of +/-65504. Finite out-of-range data selects F32/V2 during compaction;
+  non-finite input is rejected. Queries outside that range use the
+  full-precision table scan.
+- BF16 stores 2 bytes per component, retaining F32's exponent range with less
+  precision. Its finite limit is +/-3.3895313e38; finite out-of-range data also
+  selects F32/V2. Non-finite input is rejected.
+- I8 stores 1 byte per component. USearch normalizes and scales components into
+  [-127, 127], so it applies only to cosine indexes. With I8 configured, L2
+  indexes continue using F32 to preserve vector magnitudes. Zero vectors,
+  including MVCC deletion placeholders, encode as zeros.
+  Its fixed normalization scale loses angular precision as dimensionality grows;
+  candidate reranking is required to reduce the resulting recall loss.
+
+Quantized queries retrieve up to `4 * top_k` candidates after MVCC filtering,
+read their original F32 vectors from columnar data by exact handle and version,
+including L0/L1 files with newer compaction watermarks. Candidates whose exact
+versions have been GC'd are discarded; unindexed readers supply live updates.
+Reranking keeps f64 distances and copies original vectors only for final SQL
+vector results. This adds
+columnar IO and does not recover neighbors missed by HNSW. Graph, handle and
+version overhead means whole-file reductions are smaller than the 2x/4x vector
+payload ratios. Mixed F32 and quantized files are read using each file's metadata.
+
+`ANNQueryInfo.hnsw_ef_search` is a uint32 hint passed through the reader to the
+native call-local search configuration. Zero/unset uses 64; nonzero hints are
+capped at 65536. USearch keeps the beam at least as large as the requested result
+count. Concurrent searches share an immutable index and use separate borrowed
+scratch contexts; they never update the index's expansion default.
 
 ### Priority Scores
 
