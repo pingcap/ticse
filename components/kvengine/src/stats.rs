@@ -1486,6 +1486,7 @@ mod tests {
             entries: 2000,
             lv2plus_max_ts: 50,
             lv2plus_tombs: 1000,
+            lv2plus_latest_tombs: 400,
             lv2plus_entries_write_cf: 1500,
             lv2plus_data_size: 2500,
             lv2plus_old_data_size: 750,
@@ -1512,6 +1513,7 @@ mod tests {
                 entries: 4000,
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,
+                lv2plus_latest_tombs: 800,
                 lv2plus_entries_write_cf: 3000,
                 lv2plus_data_size: 5000,
                 lv2plus_old_data_size: 1500,
@@ -1539,6 +1541,7 @@ mod tests {
                 entries: 6000,
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,            // unchanged
+                lv2plus_latest_tombs: 800,      // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
@@ -1564,6 +1567,7 @@ mod tests {
                 entries: 8000,
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
+                lv2plus_latest_tombs: 800,      // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
@@ -1590,6 +1594,7 @@ mod tests {
                 entries: 8000,                  // unchanged
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
+                lv2plus_latest_tombs: 800,      // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
