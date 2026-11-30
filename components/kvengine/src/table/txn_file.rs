@@ -398,10 +398,27 @@ impl TxnFile {
         Some(txn_file_ref)
     }
 
-    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
-        let mut iter = TxnFileIterator::new(self.clone(), false);
-        iter.seek(bound.lower_bound);
-        iter.valid() && !bound.less_than_key(iter.key())
+    /// Test key existence within both bounds without materializing a lock or
+    /// write value.
+    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> Result<bool> {
+        let lower = bound.lower_bound.max(self.lower_bound());
+        let upper = self.upper_bound();
+        if lower >= upper || bound.less_than_key(lower) {
+            return Ok(false);
+        }
+        let idx = self
+            .chunks
+            .partition_point(|chunk| chunk.index.biggest() < lower);
+        let Some(chunk) = self.chunks.get(idx) else {
+            return Ok(false);
+        };
+        let first = chunk.index.smallest();
+        if lower <= first {
+            return Ok(first < upper && !bound.less_than_key(first));
+        }
+        let mut iter = TxnChunkIterator::new(chunk.clone(), false);
+        iter.seek(lower)?;
+        Ok(iter.valid() && iter.key() < upper && !bound.less_than_key(iter.key()))
     }
 
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
@@ -466,13 +483,13 @@ impl Deref for TxnFile {
 
 #[maybe_async::async_trait]
 pub trait EntryChecker {
-    fn should_check(&self, _op: u8, _action: u8) -> bool {
-        true
+    fn should_check(&self, _entry: &TxnChunkIterator) -> Result<bool> {
+        Ok(true)
     }
 
     /// Return false to indicate that the check failed and stop iteration.
     #[maybe_async]
-    async fn check(&mut self, op: u8, action: u8, key: InnerKey<'_>) -> bool;
+    async fn check(&mut self, entry: &TxnChunkIterator) -> bool;
 }
 
 pub struct TxnFileInner {
@@ -634,10 +651,7 @@ impl TxnChunk {
                     return Ok(false);
                 }
 
-                let op = iter.get_op()?;
-                let action = iter.pessimistic_action()? as u8;
-                if checker.should_check(op, action) && !checker.check(op, action, iter.key()).await
-                {
+                if checker.should_check(&iter)? && !checker.check(&iter).await {
                     return Ok(false);
                 }
 
@@ -1436,7 +1450,8 @@ impl TxnChunkIterator {
         }
     }
 
-    fn pessimistic_action(&self) -> Result<PessimisticAction> {
+    /// Decode the pessimistic action, which defaults to SkipCheck in V1.
+    pub fn pessimistic_action(&self) -> Result<PessimisticAction> {
         PessimisticAction::try_from(self.block_iter.pessimistic_action).map_err(Error::Other)
     }
 
@@ -2281,12 +2296,32 @@ mod tests {
             assert_eq!(it.key(), second);
             assert_eq!(it.get_value(), b"x");
             let matched = chunk.get_value(second).unwrap().unwrap();
+            let locked = TxnFile::new(
+                TxnFileId::new(1, 1, 1),
+                vec![chunk.clone()],
+                TxnCtx::new(
+                    Bytes::new(),
+                    Bytes::from_static(b"p"),
+                    1,
+                    first,
+                    InnerKey::from_inner_buf(b"c"),
+                ),
+            )
+            .unwrap();
+            assert!(
+                locked
+                    .has_data_in_bound(DataBound::new(second, second, true))
+                    .unwrap()
+            );
             let mut checker = DummyConstraintChecker::default();
-            assert!(matches!(
-                chunk.iter_check_entries(None, chunk.data_bound(), &mut checker),
-                Err(Error::Other(_))
-            ));
-            assert_eq!(checker.entries, vec![first.to_vec()]);
+            let result = locked.iter_check_entries(chunk.data_bound(), &mut checker);
+            if invalid_op {
+                assert!(matches!(result, Err(Error::Other(_))));
+                assert_eq!(checker.entries, vec![first.to_vec()]);
+            } else {
+                result.unwrap();
+                assert_eq!(checker.entries, vec![first.to_vec(), second.to_vec()]);
+            }
             let mut reversed = TxnChunkIterator::new(chunk, true);
             reversed.rewind().unwrap();
             for cursor in [&it, &matched, &reversed] {
@@ -3310,7 +3345,7 @@ mod tests {
                 let txn_file = TxnFile::new(id, chunks.clone(), txn_ctx).unwrap();
 
                 let chunk_ref = chunk_ref.slice(lower_bound_key.as_ref(), upper_bound_key.as_ref());
-                prop_assert_eq!(txn_file.has_data_in_bound(data_bound), !chunk_ref.is_empty());
+                prop_assert_eq!(txn_file.has_data_in_bound(data_bound).unwrap(), !chunk_ref.is_empty());
             });
         }
     }
@@ -3496,13 +3531,13 @@ mod tests {
 
     #[maybe_async::async_trait]
     impl EntryChecker for DummyConstraintChecker {
-        fn should_check(&self, op: u8, _action: u8) -> bool {
-            op == OP_INSERT || op == OP_CHECK_NOT_EXIST
+        fn should_check(&self, entry: &TxnChunkIterator) -> super::Result<bool> {
+            Ok(matches!(entry.get_op()?, OP_INSERT | OP_CHECK_NOT_EXIST))
         }
 
         #[maybe_async]
-        async fn check(&mut self, _op: u8, _action: u8, key: InnerKey<'_>) -> bool {
-            self.entries.push(key.to_vec());
+        async fn check(&mut self, entry: &TxnChunkIterator) -> bool {
+            self.entries.push(entry.key().to_vec());
             true
         }
     }

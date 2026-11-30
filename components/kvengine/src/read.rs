@@ -53,8 +53,8 @@ use crate::{
     metrics::*,
     table::{
         AsyncMergeIterator, BoundedDataSet, DataBound, EntryChecker, InnerKey, IterStats,
-        Iterator as TableIterator, OwnedInnerKey, SkipOpTxnFileIterator, SnapVersion, TxnFile,
-        TxnFileIterator, Value,
+        Iterator as TableIterator, OwnedInnerKey, SkipOpTxnFileIterator, SnapVersion,
+        TxnChunkIterator, TxnFile, TxnFileIterator, Value,
         blobtable::{
             BlobRef,
             blobtable::{BlobPrefetcher, BlobTable},
@@ -5761,12 +5761,13 @@ impl<'a> TxnFileConstraintChecker<'a> {
 
 #[maybe_async::async_trait]
 impl EntryChecker for TxnFileConstraintChecker<'_> {
-    fn should_check(&self, op: u8, _action: u8) -> bool {
-        op == OP_INSERT || op == OP_CHECK_NOT_EXIST
+    fn should_check(&self, entry: &TxnChunkIterator) -> table::Result<bool> {
+        Ok(matches!(entry.get_op()?, OP_INSERT | OP_CHECK_NOT_EXIST))
     }
 
     #[maybe_async]
-    async fn check(&mut self, _op: u8, _action: u8, key: InnerKey<'_>) -> bool {
+    async fn check(&mut self, entry: &TxnChunkIterator) -> bool {
+        let key = entry.key();
         self.item.path = AccessPath::default();
         self.item.val = self
             .snap

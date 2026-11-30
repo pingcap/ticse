@@ -26,7 +26,7 @@ use kvengine::{
     TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
     encode_extra_txn_status_key, encryption_state_from_shard_properties, mvcc,
     table::{
-        BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
+        BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnChunkIterator, TxnFile,
         memtable::WriteBatchEntry,
     },
     util::PropertiesHelper,
@@ -3792,15 +3792,13 @@ struct CollectPessimisticLockChecker {
 
 #[maybe_async::async_trait]
 impl EntryChecker for CollectPessimisticLockChecker {
-    fn should_check(&self, _op: u8, action: u8) -> bool {
-        action == PessimisticAction::DoCheck as u8
+    fn should_check(&self, entry: &TxnChunkIterator) -> kvengine::table::Result<bool> {
+        Ok(entry.pessimistic_action()? == PessimisticAction::DoCheck)
     }
 
     #[maybe_async]
-    async fn check(&mut self, _op: u8, action: u8, key: InnerKey<'_>) -> bool {
-        if action == PessimisticAction::DoCheck as u8 {
-            self.locks.push(key.to_vec());
-        }
+    async fn check(&mut self, entry: &TxnChunkIterator) -> bool {
+        self.locks.push(entry.key().to_vec());
         true
     }
 }
@@ -4718,6 +4716,33 @@ mod tests {
         assert_eq!(prepared_indexes, vec![15]);
         let shard = engine.get_shard(applier.region_id()).unwrap();
         assert_eq!(shard.get_unapplied_pending_files(), expected_remaining);
+    }
+
+    #[test]
+    fn test_collect_pessimistic_locks_only_interprets_action() {
+        use kvengine::{
+            EncryptionState,
+            table::{TxnChunk, file::InMemFile, sstable::BlockCache},
+        };
+
+        let key = InnerKey::from_inner_buf(b"lock-key");
+        let mut builder = TxnChunkBuilder::new(1, 4096, None, TXN_FILE_FORMAT_V2);
+        builder
+            .add_entry(key, u8::MAX, PessimisticAction::DoCheck, &[])
+            .unwrap();
+        let mut data = Vec::new();
+        builder.finish(&mut data).unwrap();
+        let chunk = TxnChunk::new(
+            Arc::new(InMemFile::new(1, data.into())),
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+        let mut checker = CollectPessimisticLockChecker::default();
+        chunk
+            .iter_check_entries(None, chunk.data_bound(), &mut checker)
+            .unwrap();
+        assert_eq!(checker.locks, vec![key.to_vec()]);
     }
 
     #[test]
