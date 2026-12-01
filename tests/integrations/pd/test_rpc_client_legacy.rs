@@ -866,7 +866,7 @@ fn test_set_global_gc_barrier_wire_round_trip() {
     }
 
     assert!(matches!(
-        backup::update_service_safe_point(&client, 41),
+        backup::update_gc_barrier(&client, 41),
         Err(BackupError::BackupError(msg)) if msg.contains("returned timestamp")
     ));
     case.assert_native_request(3, cluster_id, 41, 43200);
@@ -894,12 +894,9 @@ fn test_set_global_gc_barrier_unimplemented_falls_back_to_v1() {
         );
         case.assert_call_counts(1, 0, 0);
 
-        assert_eq!(
-            backup::init_service_safe_point(&client).unwrap(),
-            gc_safe_point
-        );
+        assert_eq!(backup::init_gc_barrier(&client).unwrap(), gc_safe_point);
         case.assert_call_counts(2, 1, 1);
-        backup::update_service_safe_point(&client, 43).unwrap();
+        backup::update_gc_barrier(&client, 43).unwrap();
         case.assert_call_counts(3, 1, 2);
 
         case.assert_native_request(0, cluster_id, 0, 43200);
@@ -941,7 +938,7 @@ fn test_set_global_gc_barrier_legacy_timestamp_rejection_falls_back_only_at_init
     let client = new_client(server.bind_addrs(), None);
     let cluster_id = client.get_cluster_id().unwrap();
 
-    assert_eq!(backup::init_service_safe_point(&client).unwrap(), FLOOR);
+    assert_eq!(backup::init_gc_barrier(&client).unwrap(), FLOOR);
     case.assert_native_request(0, cluster_id, 0, 43200);
     case.assert_call_counts(1, 1, 1);
     {
@@ -953,7 +950,7 @@ fn test_set_global_gc_barrier_legacy_timestamp_rejection_falls_back_only_at_init
     }
 
     assert!(matches!(
-        backup::update_service_safe_point(&client, FLOOR - 1),
+        backup::update_gc_barrier(&client, FLOOR - 1),
         Err(BackupError::PdError(PdError::GlobalGcBarrierBehindTxnSafePoint { requested, message }))
             if requested.into_inner() == FLOOR - 1 && message == MESSAGE
     ));
@@ -980,7 +977,7 @@ fn test_set_global_gc_barrier_switches_to_native_after_leader_change() {
         // The old leader lacks the native RPC; leader change happens before the V1
         // fallback reaches PD, and the new Nextgen PD enforces the shared floor.
         if init {
-            assert_eq!(backup::init_service_safe_point(&client).unwrap(), 45);
+            assert_eq!(backup::init_gc_barrier(&client).unwrap(), 45);
             case.assert_call_counts(1, 1, 2);
             let requests = case.v1_requests.lock().unwrap();
             assert_eq!(requests[0].get_service_id(), b"native_br");
@@ -988,7 +985,7 @@ fn test_set_global_gc_barrier_switches_to_native_after_leader_change() {
             assert_eq!(requests[1].get_service_id(), b"native_br");
             assert_eq!(requests[1].get_safe_point(), 45);
         } else {
-            backup::update_service_safe_point(&client, 45).unwrap();
+            backup::update_gc_barrier(&client, 45).unwrap();
             case.assert_call_counts(1, 0, 1);
             let requests = case.v1_requests.lock().unwrap();
             assert_eq!(requests[0].get_service_id(), b"native_br");
@@ -997,10 +994,10 @@ fn test_set_global_gc_barrier_switches_to_native_after_leader_change() {
 
         // The next call tries the native RPC again and succeeds without V1.
         let ts = if init {
-            assert_eq!(backup::init_service_safe_point(&client).unwrap(), 45);
+            assert_eq!(backup::init_gc_barrier(&client).unwrap(), 45);
             0
         } else {
-            backup::update_service_safe_point(&client, 45).unwrap();
+            backup::update_gc_barrier(&client, 45).unwrap();
             45
         };
         case.assert_call_counts(2, usize::from(init), if init { 2 } else { 1 });
@@ -1041,7 +1038,7 @@ fn test_set_global_gc_barrier_header_errors_do_not_fall_back_or_retry() {
         let server = MockServer::with_case(1, case.clone());
         let client = new_client(server.bind_addrs(), None);
 
-        let result = backup::update_service_safe_point(&client, request_ts.into_inner());
+        let result = backup::update_gc_barrier(&client, request_ts.into_inner());
         let Err(BackupError::PdError(err)) = result else {
             panic!("expected PD error, got {:?}", result);
         };
@@ -1102,7 +1099,7 @@ fn test_set_global_gc_barrier_retries_transient_transport_error() {
     let server = MockServer::with_case(1, case.clone());
     let client = new_client(server.bind_addrs(), None);
 
-    backup::update_service_safe_point(&client, 42).unwrap();
+    backup::update_gc_barrier(&client, 42).unwrap();
     case.assert_call_counts(2, 0, 0);
     for index in 0..2 {
         case.assert_native_request(index, client.get_cluster_id().unwrap(), 42, 43200);
@@ -1161,7 +1158,7 @@ fn test_set_global_gc_barrier_retry_exhaustion_is_not_an_unsafe_rejection() {
     server.start();
     let client = new_client(endpoints, None);
 
-    let err = backup::update_service_safe_point(&client, 42).unwrap_err();
+    let err = backup::update_gc_barrier(&client, 42).unwrap_err();
     assert!(matches!(
         &err,
         BackupError::PdError(PdError::Other(message))

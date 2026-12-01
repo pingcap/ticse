@@ -44,10 +44,10 @@ use crate::{
     pd_meta::{PdMetaProvider, backup_pd_keyspace_meta},
 };
 
-const BACKUP_GC_SERVICE_NAME: &str = "native_br";
-// `BACKUP_SERVICE_SAFEPOINT_TTL` should not be too long, as failure of backup
+const BACKUP_GC_BARRIER_ID: &str = "native_br";
+// `BACKUP_GC_BARRIER_TTL` should not be too long, as failure of backup
 // will block GC.
-pub(crate) const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+pub(crate) const BACKUP_GC_BARRIER_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
 pub const BACKUP_TS_WAIT_TIMEOUT_DEFAULT: ReadableDuration = ReadableDuration::secs(30);
 pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
@@ -199,11 +199,11 @@ pub fn execute_lightweight_backup(
 }
 
 /// Pin the shared backup protection timestamp selected by PD.
-pub fn init_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
+pub fn init_gc_barrier(pd_client: &dyn PdClient) -> Result<u64> {
     match block_on(pd_client.set_global_gc_barrier(
-        BACKUP_GC_SERVICE_NAME.to_owned(),
+        BACKUP_GC_BARRIER_ID.to_owned(),
         TimeStamp::zero(),
-        BACKUP_SERVICE_SAFEPOINT_TTL,
+        BACKUP_GC_BARRIER_TTL,
     )) {
         Ok(ts) => {
             if ts.is_zero() {
@@ -230,9 +230,9 @@ pub fn init_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
 
 fn update_v1_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> pd_client::Result<()> {
     block_on(pd_client.update_service_safe_point(
-        BACKUP_GC_SERVICE_NAME.to_string(),
+        BACKUP_GC_BARRIER_ID.to_string(),
         TimeStamp::from(safepoint),
-        BACKUP_SERVICE_SAFEPOINT_TTL,
+        BACKUP_GC_BARRIER_TTL,
     ))
 }
 
@@ -259,18 +259,17 @@ fn init_v1_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
 }
 
 /// Renew the shared backup protection at an explicit nonzero timestamp.
-pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Result<()> {
+pub fn update_gc_barrier(pd_client: &dyn PdClient, safepoint: u64) -> Result<()> {
     if safepoint == 0 {
         return Err(Error::BackupError(
-            "safepoint must be non-zero; use init_service_safe_point for automatic selection"
-                .to_owned(),
+            "safepoint must be non-zero; use init_gc_barrier for automatic selection".to_owned(),
         ));
     }
 
     let result = match block_on(pd_client.set_global_gc_barrier(
-        BACKUP_GC_SERVICE_NAME.to_owned(),
+        BACKUP_GC_BARRIER_ID.to_owned(),
         TimeStamp::from(safepoint),
-        BACKUP_SERVICE_SAFEPOINT_TTL,
+        BACKUP_GC_BARRIER_TTL,
     )) {
         Ok(actual_ts) if actual_ts.into_inner() == safepoint => return Ok(()),
         Ok(actual_ts) => {
@@ -315,19 +314,19 @@ pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
 
 fn wait_for_protected_backup_ts(
     pd_client: &dyn PdClient,
-    min_protected_ts: u64,
+    pinned_barrier_ts: u64,
     timeout: Duration,
 ) -> Result<u64> {
     let start = Instant::now();
     loop {
         let backup_ts = get_backup_ts(pd_client)?;
-        if backup_ts >= min_protected_ts {
+        if backup_ts >= pinned_barrier_ts {
             return Ok(backup_ts);
         }
         let remaining = timeout.saturating_sub(start.saturating_elapsed());
         if remaining.is_zero() {
             return Err(Error::BackupError(format!(
-                "backup_ts {backup_ts} is behind pinned global gc barrier {min_protected_ts}"
+                "backup_ts {backup_ts} is behind pinned global gc barrier {pinned_barrier_ts}"
             )));
         }
         std::thread::sleep(Duration::from_millis(200).min(remaining));
@@ -342,8 +341,8 @@ pub fn backup_cluster(
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    let min_protected_ts = init_service_safe_point(pd_client)?;
-    let backup_ts = wait_for_protected_backup_ts(pd_client, min_protected_ts, config.timeout.0)?;
+    let pinned_barrier_ts = init_gc_barrier(pd_client)?;
+    let backup_ts = wait_for_protected_backup_ts(pd_client, pinned_barrier_ts, config.timeout.0)?;
     let ret = backup_cluster_with_ts_and_floor(
         config.clone(),
         backup_type,
@@ -352,10 +351,10 @@ pub fn backup_cluster(
         backup_ts,
         last_backup_meta,
         None,
-        Some(min_protected_ts),
+        Some(pinned_barrier_ts),
     )?;
     // Advance the barrier only after the backup metadata is durable.
-    match update_service_safe_point(pd_client, backup_ts) {
+    match update_gc_barrier(pd_client, backup_ts) {
         Ok(()) => Ok(ret),
         Err(err) if is_unsafe_backup_ts(&err) => {
             error!(
@@ -364,7 +363,7 @@ pub fn backup_cluster(
                 "err" => %err,
             );
             remove_unprotected_backup_meta(config.dfs, ret.0);
-            if let Err(repin_err) = init_service_safe_point(pd_client) {
+            if let Err(repin_err) = init_gc_barrier(pd_client) {
                 warn!("failed to re-pin global gc barrier"; "err" => ?repin_err);
             }
             Err(err)
@@ -857,86 +856,83 @@ mod tests {
     }
 
     #[test]
-    fn test_init_service_safe_point_selects_the_floor() {
+    fn test_init_gc_barrier_selects_the_floor() {
         let pd = bootstrapped_pd();
         let ts = |seconds: u64| TimeStamp::compose(seconds * 1000, 0).into_inner();
         block_on(pd.advance_txn_safe_point(NULL_KEYSPACE_ID, ts(2).into())).unwrap();
 
         pd.set_tso_window_floor(None);
-        let err = init_service_safe_point(&pd).unwrap_err();
+        let err = init_gc_barrier(&pd).unwrap_err();
         assert!(matches!(err, Error::PdError(PdError::Other(_))));
         assert!(err.to_string().contains("missing persisted TSO window"));
-        assert!(pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).is_none());
+        assert!(pd.global_gc_barrier(BACKUP_GC_BARRIER_ID).is_none());
 
         pd.set_tso_window_floor(Some(ts(1)));
-        assert_eq!(init_service_safe_point(&pd).unwrap(), ts(2));
-        pd.advance_global_gc_barrier_clock(BACKUP_SERVICE_SAFEPOINT_TTL + Duration::from_nanos(1));
+        assert_eq!(init_gc_barrier(&pd).unwrap(), ts(2));
+        pd.advance_global_gc_barrier_clock(BACKUP_GC_BARRIER_TTL + Duration::from_nanos(1));
 
         pd.set_tso_window_floor(Some(ts(3)));
-        assert_eq!(init_service_safe_point(&pd).unwrap(), ts(3));
-        pd.advance_global_gc_barrier_clock(BACKUP_SERVICE_SAFEPOINT_TTL + Duration::from_nanos(1));
-        update_service_safe_point(&pd, ts(3)).unwrap();
-        assert_eq!(
-            pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
-            ts(3)
-        );
+        assert_eq!(init_gc_barrier(&pd).unwrap(), ts(3));
+        pd.advance_global_gc_barrier_clock(BACKUP_GC_BARRIER_TTL + Duration::from_nanos(1));
+        update_gc_barrier(&pd, ts(3)).unwrap();
+        assert_eq!(pd.global_gc_barrier(BACKUP_GC_BARRIER_ID).unwrap().0, ts(3));
     }
 
     #[test]
-    fn test_init_service_safe_point_selects_the_minimum_active_barrier() {
+    fn test_init_gc_barrier_selects_the_minimum_active_barrier() {
         let pd = bootstrapped_pd();
         let other_ts = TimeStamp::compose(1_000, 0);
         let higher_ts = TimeStamp::compose(2_000, 0).into_inner();
         let floor = TimeStamp::compose(3_000, 0).into_inner();
         pd.set_tso_window_floor(Some(higher_ts));
-        update_service_safe_point(&pd, higher_ts).unwrap();
-        pd.advance_global_gc_barrier_clock(BACKUP_SERVICE_SAFEPOINT_TTL + Duration::from_nanos(1));
+        update_gc_barrier(&pd, higher_ts).unwrap();
+        pd.advance_global_gc_barrier_clock(BACKUP_GC_BARRIER_TTL + Duration::from_nanos(1));
 
         pd.set_tso_window_floor(Some(other_ts.into_inner()));
         block_on(pd.set_global_gc_barrier("other".to_owned(), other_ts, Duration::from_secs(60)))
             .unwrap();
-        update_service_safe_point(&pd, higher_ts).unwrap();
+        update_gc_barrier(&pd, higher_ts).unwrap();
         pd.set_tso_window_floor(Some(floor));
 
-        assert_eq!(init_service_safe_point(&pd).unwrap(), other_ts.into_inner());
-        update_service_safe_point(&pd, other_ts.into_inner()).unwrap();
+        assert_eq!(init_gc_barrier(&pd).unwrap(), other_ts.into_inner());
+        update_gc_barrier(&pd, other_ts.into_inner()).unwrap();
         pd.advance_global_gc_barrier_clock(Duration::from_secs(60) + Duration::from_nanos(1));
 
         // With the other barrier expired, the active native_br entry still sets the
         // floor.
-        assert_eq!(init_service_safe_point(&pd).unwrap(), other_ts.into_inner());
+        assert_eq!(init_gc_barrier(&pd).unwrap(), other_ts.into_inner());
         assert_eq!(
-            pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
+            pd.global_gc_barrier(BACKUP_GC_BARRIER_ID).unwrap().0,
             other_ts.into_inner()
         );
     }
 
     #[test]
-    fn test_update_service_safe_point_renews_without_mutating_on_rejection() {
+    fn test_update_gc_barrier_renews_without_mutating_on_rejection() {
         let pd = bootstrapped_pd();
         let ts = |seconds: u64| TimeStamp::compose(seconds * 1000, 0).into_inner();
         pd.set_tso_window_floor(Some(ts(1)));
-        let err = update_service_safe_point(&pd, 0).unwrap_err();
+        let err = update_gc_barrier(&pd, 0).unwrap_err();
         assert!(matches!(err, Error::BackupError(_)));
         assert!(err.to_string().contains("safepoint must be non-zero"));
-        assert!(pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).is_none());
+        assert!(pd.global_gc_barrier(BACKUP_GC_BARRIER_ID).is_none());
 
-        update_service_safe_point(&pd, ts(1)).unwrap();
-        let (_, first_expiration) = pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap();
+        update_gc_barrier(&pd, ts(1)).unwrap();
+        let (_, first_expiration) = pd.global_gc_barrier(BACKUP_GC_BARRIER_ID).unwrap();
         pd.advance_global_gc_barrier_clock(Duration::from_secs(60));
-        update_service_safe_point(&pd, ts(2)).unwrap();
-        let renewed = pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap();
+        update_gc_barrier(&pd, ts(2)).unwrap();
+        let renewed = pd.global_gc_barrier(BACKUP_GC_BARRIER_ID).unwrap();
         assert_eq!(renewed.0, ts(2));
         assert!(renewed.1.unwrap() >= first_expiration.unwrap() + Duration::from_secs(60));
 
         assert!(matches!(
-            update_service_safe_point(&pd, ts(1)),
+            update_gc_barrier(&pd, ts(1)),
             Err(Error::PdError(PdError::UnsafeGlobalGcBarrier { requested, .. }))
                 if requested.into_inner() == ts(1)
         ));
-        assert_eq!(pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME), Some(renewed));
+        assert_eq!(pd.global_gc_barrier(BACKUP_GC_BARRIER_ID), Some(renewed));
         assert_eq!(pd.set_gc_safe_point(ts(3)).unwrap(), ts(2));
-        pd.advance_global_gc_barrier_clock(BACKUP_SERVICE_SAFEPOINT_TTL + Duration::from_nanos(1));
+        pd.advance_global_gc_barrier_clock(BACKUP_GC_BARRIER_TTL + Duration::from_nanos(1));
         assert_eq!(pd.set_gc_safe_point(ts(3)).unwrap(), ts(3));
     }
 
@@ -948,21 +944,18 @@ mod tests {
             pd.set_global_gc_barrier_unimplemented(true);
             pd.set_gc_safe_point(gc_safe_point).unwrap();
 
-            assert_eq!(init_service_safe_point(&pd).unwrap(), gc_safe_point);
-            update_service_safe_point(&pd, ts(2)).unwrap();
+            assert_eq!(init_gc_barrier(&pd).unwrap(), gc_safe_point);
+            update_gc_barrier(&pd, ts(2)).unwrap();
             // The V1 helper must retry at current_minimal if the old record is ahead.
             assert_eq!(block_on(pd.get_gc_safe_point()).unwrap(), gc_safe_point);
-            assert_eq!(init_service_safe_point(&pd).unwrap(), ts(2));
-            assert!(pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).is_none());
+            assert_eq!(init_gc_barrier(&pd).unwrap(), ts(2));
+            assert!(pd.global_gc_barrier(BACKUP_GC_BARRIER_ID).is_none());
 
             pd.set_tso_window_floor(Some(ts(3)));
             pd.set_global_gc_barrier_unimplemented(false);
-            assert_eq!(init_service_safe_point(&pd).unwrap(), ts(3));
-            update_service_safe_point(&pd, ts(4)).unwrap();
-            assert_eq!(
-                pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
-                ts(4)
-            );
+            assert_eq!(init_gc_barrier(&pd).unwrap(), ts(3));
+            update_gc_barrier(&pd, ts(4)).unwrap();
+            assert_eq!(pd.global_gc_barrier(BACKUP_GC_BARRIER_ID).unwrap().0, ts(4));
         }
     }
 
@@ -1011,24 +1004,24 @@ mod tests {
             pd.0.set_tso_window_floor(Some(floor));
             pd.0.set_global_gc_barrier_unimplemented(true);
             let expected = if init {
-                assert_eq!(init_service_safe_point(&pd).unwrap(), floor);
+                assert_eq!(init_gc_barrier(&pd).unwrap(), floor);
                 floor
             } else {
-                update_service_safe_point(&pd, update_ts).unwrap();
+                update_gc_barrier(&pd, update_ts).unwrap();
                 update_ts
             };
             assert_eq!(
-                pd.0.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
+                pd.0.global_gc_barrier(BACKUP_GC_BARRIER_ID).unwrap().0,
                 expected
             );
 
             // Subsequent calls go directly through native SetGlobalGCBarrier.
-            update_service_safe_point(&pd, next_ts).unwrap();
+            update_gc_barrier(&pd, next_ts).unwrap();
             assert_eq!(
-                pd.0.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
+                pd.0.global_gc_barrier(BACKUP_GC_BARRIER_ID).unwrap().0,
                 next_ts
             );
-            assert_eq!(init_service_safe_point(&pd).unwrap(), next_ts);
+            assert_eq!(init_gc_barrier(&pd).unwrap(), next_ts);
         }
     }
 
@@ -1045,8 +1038,8 @@ mod tests {
                 requested: TimeStamp,
                 ttl: Duration,
             ) -> PdFuture<TimeStamp> {
-                assert_eq!(id, BACKUP_GC_SERVICE_NAME);
-                assert_eq!(ttl, BACKUP_SERVICE_SAFEPOINT_TTL);
+                assert_eq!(id, BACKUP_GC_BARRIER_ID);
+                assert_eq!(ttl, BACKUP_GC_BARRIER_TTL);
                 assert!(requested < self.0);
                 Box::pin(futures::future::err(
                     PdError::GlobalGcBarrierBehindTxnSafePoint {
@@ -1066,17 +1059,17 @@ mod tests {
                 ts: TimeStamp,
                 ttl: Duration,
             ) -> PdFuture<()> {
-                assert_eq!(id, BACKUP_GC_SERVICE_NAME);
-                assert_eq!(ttl, BACKUP_SERVICE_SAFEPOINT_TTL);
+                assert_eq!(id, BACKUP_GC_BARRIER_ID);
+                assert_eq!(ttl, BACKUP_GC_BARRIER_TTL);
                 assert_eq!(ts, self.0);
                 Box::pin(futures::future::ok(()))
             }
         }
 
         let pd = LegacyNextgenPd(TimeStamp::from(42));
-        assert_eq!(init_service_safe_point(&pd).unwrap(), 42);
+        assert_eq!(init_gc_barrier(&pd).unwrap(), 42);
         assert!(matches!(
-            update_service_safe_point(&pd, 41),
+            update_gc_barrier(&pd, 41),
             Err(Error::PdError(PdError::GlobalGcBarrierBehindTxnSafePoint { requested, .. }))
                 if requested == TimeStamp::from(41)
         ));
@@ -1095,8 +1088,8 @@ mod tests {
                 ts: TimeStamp,
                 ttl: Duration,
             ) -> PdFuture<TimeStamp> {
-                assert_eq!(id, BACKUP_GC_SERVICE_NAME);
-                assert_eq!(ttl, BACKUP_SERVICE_SAFEPOINT_TTL);
+                assert_eq!(id, BACKUP_GC_BARRIER_ID);
+                assert_eq!(ttl, BACKUP_GC_BARRIER_TTL);
                 Box::pin(futures::future::err(self.0(ts)))
             }
         }
@@ -1122,8 +1115,8 @@ mod tests {
         for make_error in errors {
             let pd = RejectingPd(make_error);
             for (requested, res) in [
-                (TimeStamp::zero(), init_service_safe_point(&pd).map(|_| ())),
-                (ts, update_service_safe_point(&pd, ts.into_inner())),
+                (TimeStamp::zero(), init_gc_barrier(&pd).map(|_| ())),
+                (ts, update_gc_barrier(&pd, ts.into_inner())),
             ] {
                 let Err(Error::PdError(err)) = res else {
                     panic!("expected a PD error, got {res:?}");
@@ -1185,7 +1178,7 @@ mod tests {
             fn get_min_tso(&self) -> PdFuture<TimeStamp> {
                 assert_eq!(
                     self.inner
-                        .global_gc_barrier(BACKUP_GC_SERVICE_NAME)
+                        .global_gc_barrier(BACKUP_GC_BARRIER_ID)
                         .unwrap()
                         .0,
                     self.floor
@@ -1248,17 +1241,14 @@ mod tests {
         assert_eq!(meta.meta_revision, 1);
         assert!(meta.stores.is_empty());
         assert_eq!(
-            pd.inner
-                .global_gc_barrier(BACKUP_GC_SERVICE_NAME)
-                .unwrap()
-                .0,
+            pd.inner.global_gc_barrier(BACKUP_GC_BARRIER_ID).unwrap().0,
             meta.backup_ts
         );
 
         // With a newer shared barrier, unified GC can catch up past the chain floor.
         let unified_safe_ts = TimeStamp::compose(2_500, 0).into_inner();
         let backup_ts = TimeStamp::compose(2_600, 0).into_inner();
-        update_service_safe_point(&pd, backup_ts).unwrap();
+        update_gc_barrier(&pd, backup_ts).unwrap();
         assert_eq!(
             pd.inner.set_gc_safe_point(unified_safe_ts).unwrap(),
             unified_safe_ts
@@ -1303,10 +1293,7 @@ mod tests {
                     "backup_ts {backup_ts} is behind pinned global gc barrier {floor}"
                 ))
             );
-            assert_eq!(
-                pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
-                floor
-            );
+            assert_eq!(pd.global_gc_barrier(BACKUP_GC_BARRIER_ID).unwrap().0, floor);
             let (objects, ..) = dfs
                 .get_runtime()
                 .block_on(dfs.list("", Some("backup/"), None))
@@ -1347,11 +1334,9 @@ mod tests {
             // PD still holds the original pin while the metadata PUT is pending.
             // Release the PUT only after simulating barrier expiration and a higher floor.
             let pinned_ts = pd
-                .global_gc_barrier(BACKUP_GC_SERVICE_NAME)
+                .global_gc_barrier(BACKUP_GC_BARRIER_ID)
                 .map(|barrier| barrier.0);
-            pd.advance_global_gc_barrier_clock(
-                BACKUP_SERVICE_SAFEPOINT_TTL + Duration::from_secs(1),
-            );
+            pd.advance_global_gc_barrier_clock(BACKUP_GC_BARRIER_TTL + Duration::from_secs(1));
             pd.set_tso_window_floor(Some(new_floor));
             release.send(()).unwrap();
             assert_eq!(pinned_ts, Some(initial_floor));
@@ -1363,7 +1348,7 @@ mod tests {
                 if requested.into_inner() == backup_ts
         ));
         assert_eq!(
-            pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
+            pd.global_gc_barrier(BACKUP_GC_BARRIER_ID).unwrap().0,
             new_floor
         );
         assert!(

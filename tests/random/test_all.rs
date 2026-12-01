@@ -251,7 +251,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     let mut async_handles = vec![];
     if !use_builtin_dfs {
-        backup::init_service_safe_point(pd_client.as_ref()).unwrap();
+        backup::init_gc_barrier(pd_client.as_ref()).unwrap();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config.clone(),
             backup_delay: ReadableDuration::secs(1),
