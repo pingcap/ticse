@@ -26,13 +26,13 @@ use cdc::{
     metrics::{CDC_PENDING_BYTES_GAUGE, CDC_PENDING_LOCKS_BYTES_GAUGE},
 };
 use collections::HashMap;
-use kvengine::{IdVer, ShardTag, table::SnapVersion};
+use kvengine::{IdVer, ShardTag};
 use kvproto::cdcpb;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use resolved_ts::{Resolver, TsSource};
 use tikv_util::{
-    debug, error, info,
+    debug, info,
     memory::MemoryQuota,
     metrics::{ServerIsBusyType, new_server_is_busy},
     warn,
@@ -112,29 +112,14 @@ lazy_static::lazy_static! {
     static ref INIT_ID_ALLOC: AtomicU64 = AtomicU64::new(1);
 }
 
-fn alloc_init_id() -> InitId {
-    InitId(INIT_ID_ALLOC.fetch_add(1, Ordering::Relaxed))
-}
-
-/// Used to cancel register task when delegate is dropped.
-#[derive(Clone)]
-pub(crate) struct InitAlive(Arc<AtomicBool>);
-
-impl Default for InitAlive {
-    fn default() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
+impl InitId {
+    pub(crate) fn allocate() -> Self {
+        Self(INIT_ID_ALLOC.fetch_add(1, Ordering::Relaxed))
     }
 }
 
-impl InitAlive {
-    pub(crate) fn ok(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-
-    fn drop(&self) {
-        self.0.store(false, Ordering::Relaxed)
-    }
-}
+/// Shared with the CDC drain so cancellation also discards queued scan batches.
+pub(crate) type ScanCancelled = Arc<AtomicBool>;
 
 pub(crate) enum RequestState {
     Blocked {
@@ -145,7 +130,7 @@ pub(crate) enum RequestState {
         events: Vec<cdcpb::Event>,
         bytes: u64,
         init_id: InitId,
-        alive: InitAlive,
+        cancelled: ScanCancelled,
     },
     Initialized,
 }
@@ -179,8 +164,8 @@ impl RequestState {
         RequestState::Initializing {
             events: vec![],
             bytes: 0,
-            init_id: alloc_init_id(),
-            alive: InitAlive::default(),
+            init_id: InitId::allocate(),
+            cancelled: ScanCancelled::default(),
         }
     }
 
@@ -203,9 +188,9 @@ impl RequestState {
         }
     }
 
-    pub(crate) fn get_initializing_alive(&self) -> Option<InitAlive> {
+    pub(crate) fn scan_cancelled(&self) -> Option<ScanCancelled> {
         match self {
-            RequestState::Initializing { alive, .. } => Some(alive.clone()),
+            RequestState::Initializing { cancelled, .. } => Some(cancelled.clone()),
             _ => None,
         }
     }
@@ -240,7 +225,7 @@ impl RequestState {
     pub(crate) fn new_blocked(request: cdcpb::ChangeDataRequest) -> Self {
         RequestState::Blocked {
             request,
-            init_id: alloc_init_id(),
+            init_id: InitId::allocate(),
         }
     }
 
@@ -260,19 +245,19 @@ impl RequestState {
         }
     }
 
-    pub(crate) fn must_resume(&mut self) -> (cdcpb::ChangeDataRequest, InitId, InitAlive) {
+    pub(crate) fn must_resume(&mut self) -> (cdcpb::ChangeDataRequest, InitId, ScanCancelled) {
         let init_id = self.get_init_id().unwrap();
-        let alive = InitAlive::default();
+        let cancelled = ScanCancelled::default();
         let new_state = RequestState::Initializing {
             events: vec![],
             bytes: 0,
             init_id,
-            alive: alive.clone(),
+            cancelled: cancelled.clone(),
         };
         match mem::replace(self, new_state) {
             RequestState::Blocked {
                 ref mut request, ..
-            } => (mem::take(request), init_id, alive),
+            } => (mem::take(request), init_id, cancelled),
             _ => unreachable!(),
         }
     }
@@ -280,8 +265,11 @@ impl RequestState {
 
 impl Drop for RequestState {
     fn drop(&mut self) {
-        if let RequestState::Initializing { bytes, alive, .. } = self {
-            alive.drop();
+        if let RequestState::Initializing {
+            bytes, cancelled, ..
+        } = self
+        {
+            cancelled.store(true, Ordering::Release);
             CDC_PENDING_BYTES_GAUGE.sub(*bytes as i64);
         }
     }
@@ -326,7 +314,7 @@ impl RegionRequests {
         request: &cdcpb::ChangeDataRequest,
         conn_id: ConnId,
         can_initialize: bool,
-    ) -> StdResult<(InitId, Option<InitAlive>), String /* current_state */> {
+    ) -> StdResult<(InitId, Option<ScanCancelled>), String /* current_state */> {
         let request_id: RequestId = request.get_request_id().into();
         let request_key = RequestKey::new(conn_id, request_id);
         if let Some(request_info) = self.inner.get(&request_key) {
@@ -342,7 +330,7 @@ impl RegionRequests {
             RequestState::new_blocked(request.clone())
         };
         let init_id = state.get_init_id().unwrap();
-        let init_alive_opt = state.get_initializing_alive();
+        let scan_cancelled = state.scan_cancelled();
         let request_info = RequestInfo {
             start_key,
             end_key,
@@ -351,7 +339,7 @@ impl RegionRequests {
         };
         let old = self.inner.insert(request_key, request_info);
         debug_assert!(old.is_none());
-        Ok((init_id, init_alive_opt))
+        Ok((init_id, scan_cancelled))
     }
 
     pub(crate) fn check_duplicated(
@@ -384,23 +372,16 @@ pub(crate) enum RegionResolver {
     Pending {
         locks: Vec<PendingLock>,
         bytes: u64,
-        snap_version: SnapVersion,
+        scan_id: InitId,
     },
 }
 
 impl RegionResolver {
-    pub(crate) fn new_pending(snap_version: SnapVersion) -> Self {
+    pub(crate) fn new_pending(scan_id: InitId) -> Self {
         RegionResolver::Pending {
             locks: vec![],
             bytes: 0,
-            snap_version,
-        }
-    }
-
-    fn is_pending_with_snap_version(&self, expect_snap_version: SnapVersion) -> bool {
-        match self {
-            RegionResolver::Pending { snap_version, .. } => *snap_version == expect_snap_version,
-            _ => false,
+            scan_id,
         }
     }
 
@@ -512,12 +493,15 @@ impl RegionDelegate {
         ShardTag::new(self.merged_store_id, IdVer::new(self.region_id, 0))
     }
 
-    pub(crate) fn broadcast_error(&self, error: cdcpb::Error, conns: &HashMap<ConnId, Conn>) {
+    pub(crate) fn unsubscribe_all(&mut self, error: cdcpb::Error, conns: &HashMap<ConnId, Conn>) {
         let mut event = cdcpb::Event {
             region_id: self.region_id,
             ..Default::default()
         };
-        for req_key in self.requests.keys() {
+        let tag = self.tag();
+        for (req_key, request) in self.requests.drain() {
+            // Cancel queued scan batches before sending the terminal event.
+            drop(request);
             let Some(conn) = conns.get(&req_key.conn_id) else {
                 continue;
             };
@@ -528,7 +512,7 @@ impl RegionDelegate {
                 .get_sink()
                 .unbounded_send(CdcEvent::Event(event.clone()), true)
             {
-                warn!("{} failed to send error event", self.tag();
+                warn!("{} failed to send error event", tag;
                     "conn" => ?req_key.conn_id,
                     "request" => %req_key.request_id,
                     "err" => ?err);
@@ -536,47 +520,34 @@ impl RegionDelegate {
         }
     }
 
-    pub(crate) fn handle_scan_locks(
+    /// A failed current scan cancels its subscribers. A late result cannot
+    /// affect a replacement resolver, even if it uses the same snapshot.
+    pub(crate) fn finish_scan_locks(
         &mut self,
-        locks: Vec<(Vec<u8>, TimeStamp)>,
-        snap_version: SnapVersion,
-    ) {
-        let Some(cur_resolver) = self.resolver.take() else {
-            // For the case when first scan failed then receive a second one.
-            // As pending locks are dropped, the result can not be used.
-            warn!("{} handle_scan_locks: drop scan result", self.tag());
-            return;
-        };
-        if cur_resolver.is_pending_with_snap_version(snap_version) {
-            let resolver = cur_resolver.to_resolver(self.region_id, locks);
-            self.resolver = Some(resolver);
-        } else {
-            info!("{} handle_scan_locks: drop stale scan result", self.tag(); "snap_version" => snap_version);
-        }
-    }
-
-    pub(crate) fn handle_scan_locks_error(
-        &mut self,
-        err: &Error,
-        snap_version: SnapVersion,
+        scan_id: InitId,
+        locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
         conns: &HashMap<ConnId, Conn>,
-    ) {
-        if self
-            .resolver
-            .as_ref()
-            .is_some_and(|r| r.is_pending_with_snap_version(snap_version))
-        {
-            error!("{} handle_scan_locks: failed", self.tag(); "err" => ?err);
-            self.resolver = None;
-
-            let mut cdc_err = cdcpb::Error::default();
-            cdc_err.set_server_is_busy(new_server_is_busy(
-                ServerIsBusyType::ReplicationWorker,
-                format!("scan locks failed: {:?}", err),
-            ));
-            self.broadcast_error(cdc_err, conns);
-        } else {
-            info!("{} handle_scan_locks: drop stale scan error", self.tag(); "snap_version" => snap_version, "err" => ?err);
+    ) -> Result<()> {
+        let Some(pending) = self.resolver.take_if(|resolver| {
+            matches!(resolver, RegionResolver::Pending { scan_id: current, .. } if *current == scan_id)
+        }) else {
+            info!("{} dropping stale lock scan result", self.tag(); "scan_id" => ?scan_id);
+            return Ok(());
+        };
+        match locks {
+            Ok(locks) => {
+                self.resolver = Some(pending.to_resolver(self.region_id, locks));
+                Ok(())
+            }
+            Err(err) => {
+                let mut cdc_err = cdcpb::Error::default();
+                cdc_err.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::ReplicationWorker,
+                    format!("scan locks failed: {:?}", err),
+                ));
+                self.unsubscribe_all(cdc_err, conns);
+                Err(err)
+            }
         }
     }
 

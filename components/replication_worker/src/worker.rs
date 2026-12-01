@@ -20,7 +20,7 @@ use std::{
     ops::Deref,
     path::PathBuf,
     str::FromStr,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -34,7 +34,7 @@ use hyper::StatusCode;
 use kvengine::{
     Engine, IdVer, LOCK_CF, ShardMeta, ShardTag, SnapAccess, UserMeta, WRITE_CF,
     dfs::Dfs,
-    table::{InnerKey, SnapVersion, tiny_meta},
+    table::{InnerKey, tiny_meta},
 };
 use kvproto::{
     cdcpb,
@@ -80,7 +80,7 @@ use crate::{
     ReplicationService, ReplicationWorkerConfig, Result,
     apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
     delegate::{
-        InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
+        InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey, ScanCancelled,
     },
     error::error_label,
     kube::{KeyspaceKubeService, KubeApi},
@@ -680,10 +680,10 @@ impl ReplicationWorker {
             CdcMsg::ScanLocksResult {
                 region_id,
                 locks,
-                snap_version,
+                scan_id,
             } => {
                 tikv_util::set_current_region(region_id);
-                let res = self.handle_scan_locks_result(region_id, locks, snap_version);
+                let res = self.handle_scan_locks_result(region_id, locks, scan_id);
                 self.handle_result(res, "scan_locks_result");
             }
             CdcMsg::Deregister(deregister) => {
@@ -1019,7 +1019,7 @@ impl ReplicationWorker {
         let can_initialize = seen_up_to_ts
             .is_some_and(|seen_up_to_ts| request.checkpoint_ts <= seen_up_to_ts.into_inner());
 
-        let (init_id, init_alive_opt) = match delegate.requests.add(
+        let (init_id, scan_cancelled_opt) = match delegate.requests.add(
             &request,
             conn_id,
             can_initialize,
@@ -1032,15 +1032,15 @@ impl ReplicationWorker {
             }
         };
 
-        // `init_alive_opt` is `Some` when state is `Initializing`.
-        if let Some(init_alive) = init_alive_opt {
+        // `scan_cancelled_opt` is `Some` when state is `Initializing`.
+        if let Some(scan_cancelled) = scan_cancelled_opt {
             debug_assert!(can_initialize);
             let mut register_handler = RegisterHandler::new(
                 conn_id,
                 &request,
                 snap_access,
                 init_id,
-                init_alive,
+                scan_cancelled,
                 self.incr_scan_concurrency_limit.clone(),
                 self.tx.clone(),
                 sink,
@@ -1083,7 +1083,7 @@ impl ReplicationWorker {
             return;
         };
 
-        let (request, init_id_, init_alive) = request_info.state.must_resume();
+        let (request, init_id_, scan_cancelled) = request_info.state.must_resume();
         debug_assert_eq!(init_id, init_id_);
         debug_assert_eq!(request.region_id, region_id);
         // Version has been checked in `send_resolved_ts`.
@@ -1097,7 +1097,7 @@ impl ReplicationWorker {
             &request,
             snap_access,
             init_id,
-            init_alive,
+            scan_cancelled,
             self.incr_scan_concurrency_limit.clone(),
             self.tx.clone(),
             sink,
@@ -1172,12 +1172,11 @@ impl ReplicationWorker {
 
         if delegate.resolver.is_none() {
             debug!("{} cdc register: spawn scan locks", tag);
-            delegate.resolver = Some(RegionResolver::new_pending(
-                snap_access.get_mem_table_snap_version(),
-            ));
+            let scan_id = InitId::allocate();
+            delegate.resolver = Some(RegionResolver::new_pending(scan_id));
             let mut locks_handler = ScanLocksHandler::new(snap_access, self.tx.clone());
             self.runtime.spawn_blocking(move || {
-                locks_handler.scan_locks();
+                locks_handler.scan_locks(scan_id);
             });
         } else {
             info!("{} handle_spawn_scan_locks: duplicated, skip", tag);
@@ -1189,7 +1188,7 @@ impl ReplicationWorker {
         &mut self,
         region_id: u64,
         locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
-        snap_version: SnapVersion,
+        scan_id: InitId,
     ) -> Result<()> {
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
             warn!(
@@ -1199,15 +1198,10 @@ impl ReplicationWorker {
             return Ok(());
         };
 
-        match locks {
-            Ok(locks) => {
-                delegate.handle_scan_locks(locks, snap_version);
-            }
-            Err(err) => {
-                delegate.handle_scan_locks_error(&err, snap_version, &self.conns);
-            }
+        if let Err(err) = delegate.finish_scan_locks(scan_id, locks, &self.conns) {
+            self.remove_region_delegate(region_id);
+            return Err(err);
         }
-
         Ok(())
     }
 
@@ -2496,32 +2490,24 @@ impl ReplicationWorker {
     }
 
     fn remove_stale_delegate(&mut self, tag: ShardTag, region_id: u64, error: cdcpb::Error) {
-        if let Some(mut delegate) = self.region_delegates.remove(&region_id) {
+        if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
             debug!("{} remove_stale_delegate: send error to requests", tag;
                 "err" => ?error, "requests" => ?delegate.requests.keys());
-            for (req_key, _) in delegate.requests.drain() {
-                let Some(conn) = self.conns.get(&req_key.conn_id) else {
-                    continue;
-                };
-                let mut event = Event::new();
-                event.set_region_id(region_id);
-                event.set_request_id(req_key.request_id.into_inner());
-                event.set_error(error.clone());
-                if let Err(err) = conn.get_sink().unbounded_send(CdcEvent::Event(event), true) {
-                    warn!("{} remove_stale_delegate: send error failed: {:?}", tag, err;
-                        "conn" => ?req_key.conn_id, "request" => %req_key.request_id);
-                }
-            }
+            delegate.unsubscribe_all(error, &self.conns);
             self.remove_region(region_id);
         }
     }
 
-    fn remove_region(&mut self, region_id: u64) {
+    fn remove_region_delegate(&mut self, region_id: u64) {
         self.region_to_keyspace.remove(&region_id);
         self.region_delegates.remove(&region_id);
         for conn_regions in self.conn_regions.values_mut() {
             conn_regions.remove(&region_id);
         }
+    }
+
+    fn remove_region(&mut self, region_id: u64) {
+        self.remove_region_delegate(region_id);
         if let lazy_load::ShardLoadState::Lazy(state) = &mut self.shard_load_state {
             state.remove_region(region_id);
         }
@@ -2594,7 +2580,7 @@ struct RegisterHandler {
     event_rows: Vec<EventRow>,
     initialized: bool,
     init_id: InitId,
-    init_alive: InitAlive,
+    scan_cancelled: ScanCancelled,
     concurrency_limit: Arc<Semaphore>,
 }
 
@@ -2604,7 +2590,7 @@ impl RegisterHandler {
         request: &ChangeDataRequest,
         snap_access: SnapAccess,
         init_id: InitId,
-        init_alive: InitAlive,
+        scan_cancelled: ScanCancelled,
         concurrency_limit: Arc<Semaphore>,
         sender: Sender<CdcMsg>,
         sink: cdc::Sink,
@@ -2625,7 +2611,7 @@ impl RegisterHandler {
             event_rows: vec![],
             initialized: false,
             init_id,
-            init_alive,
+            scan_cancelled,
             concurrency_limit,
         }
     }
@@ -2778,8 +2764,11 @@ impl RegisterHandler {
         };
 
         // Use `send_all` for back-pressure.
-        let truncated = Arc::new(AtomicBool::new(false));
-        if let Err(e) = self.sink.send_all(events, truncated).await {
+        if let Err(e) = self
+            .sink
+            .send_all(events, self.scan_cancelled.clone())
+            .await
+        {
             return Err(Error::CdcError(cdc::Error::Sink(e)));
         }
 
@@ -2829,7 +2818,7 @@ impl RegisterHandler {
     }
 
     fn check_alive(&self) -> Result<()> {
-        if !self.init_alive.ok() {
+        if self.scan_cancelled.load(Ordering::Acquire) {
             Err(Error::RegisterCancelled("init not alive".into()))
         } else {
             Ok(())
@@ -2852,7 +2841,7 @@ impl ScanLocksHandler {
         }
     }
 
-    fn scan_locks(&mut self) {
+    fn scan_locks(&mut self, scan_id: InitId) {
         REP_SCAN_LOCKS_TASKS.with_label_values(&["total"]).inc();
         REP_SCAN_LOCKS_TASKS.with_label_values(&["ongoing"]).inc();
         tikv_util::defer!({
@@ -2864,11 +2853,10 @@ impl ScanLocksHandler {
         let label = if res.is_ok() { "finished" } else { "abort" };
         REP_SCAN_LOCKS_TASKS.with_label_values(&[label]).inc();
         let locks = res.map(|_| mem::take(&mut self.locks));
-        let snap_version = self.snap_access.get_mem_table_snap_version();
         if let Err(e) = self.sender.send(CdcMsg::ScanLocksResult {
             region_id,
             locks,
-            snap_version,
+            scan_id,
         }) {
             warn!("{} failed to send scan locks result", self.snap_access.get_tag(); "err" => ?e);
         }
@@ -2979,6 +2967,112 @@ mod tests {
 
     use super::*;
 
+    #[rstest::rstest]
+    #[case::incremental_scan(false)]
+    #[case::resolver_scan(true)]
+    fn failed_scan_discards_queued_batches_and_allows_same_id_retry(#[case] resolver_failed: bool) {
+        use futures::{FutureExt, StreamExt, executor::block_on};
+
+        let (engine, _applier) = kvengine::test_engine::new_test_engine_api_v2();
+        let snap = engine.get_snap_access(1).unwrap();
+        let conn_id = ConnId::new();
+        let mut request = ChangeDataRequest {
+            region_id: 1,
+            request_id: 23,
+            ..Default::default()
+        };
+        let mut delegate = RegionDelegate::new(1, 1, snap.get_version());
+        let (init_id, cancelled) = delegate.requests.add(&request, conn_id, true).unwrap();
+        let (sink, mut drain) = cdc::channel(
+            conn_id,
+            8,
+            Arc::new(tikv_util::memory::MemoryQuota::new(4096)),
+        );
+        let (tx, _rx) = tikv_util::mpsc::unbounded();
+        let mut handler = RegisterHandler::new(
+            conn_id,
+            &request,
+            snap,
+            init_id,
+            cancelled.unwrap(),
+            Arc::new(Semaphore::new(1)),
+            tx,
+            sink.clone(),
+        );
+
+        // Leave two batches in the real scan channel until after cancellation.
+        for _ in 0..2 {
+            handler.event_rows.push(EventRow::default());
+            block_on(handler.send_rows()).unwrap();
+        }
+        if resolver_failed {
+            let mut conns = HashMap::default();
+            conns.insert(conn_id, Conn::new(conn_id, sink.clone(), "test".into()));
+            // The resolver also serves subscriptions that already finished their scan.
+            let other_conn = ConnId::new();
+            let (other_sink, mut other_drain) = cdc::channel(
+                other_conn,
+                8,
+                Arc::new(tikv_util::memory::MemoryQuota::new(4096)),
+            );
+            conns.insert(other_conn, Conn::new(other_conn, other_sink, "test".into()));
+            let (other_init, _) = delegate.requests.add(&request, other_conn, true).unwrap();
+            delegate
+                .mut_initializing_request(other_conn, request.request_id.into(), other_init)
+                .unwrap()
+                .state
+                .must_finish_initialize();
+            let old_scan = InitId::allocate();
+            let current_scan = InitId::allocate();
+            delegate.resolver = Some(RegionResolver::new_pending(current_scan));
+            let failure = || Err(Error::OtherError("lock scan failed".into()));
+            delegate
+                .finish_scan_locks(old_scan, failure(), &conns)
+                .unwrap();
+            delegate
+                .finish_scan_locks(old_scan, Ok(Vec::new()), &conns)
+                .unwrap();
+            assert!(handler.check_alive().is_ok());
+            delegate
+                .finish_scan_locks(current_scan, failure(), &conns)
+                .unwrap_err();
+            assert!(delegate.resolver.is_none());
+            assert!(delegate.requests.is_empty());
+            let (CdcEvent::Event(event), _) = block_on(other_drain.drain().next()).unwrap() else {
+                panic!("expected resolver error")
+            };
+            assert!(event.get_error().has_server_is_busy());
+        } else {
+            let mut err = cdcpb::Error::default();
+            err.mut_server_is_busy()
+                .set_reason("incremental scan failed".into());
+            delegate.unsubscribe(conn_id, request.request_id.into(), Some(&sink), Some(err));
+        }
+
+        let mut events = drain.drain();
+        let (CdcEvent::Event(terminal), _) = block_on(events.next()).unwrap() else {
+            panic!("expected terminal event")
+        };
+        assert_eq!((terminal.region_id, terminal.request_id), (1, 23));
+        assert!(terminal.get_error().has_server_is_busy());
+        assert!(events.next().now_or_never().is_none());
+        assert!(handler.check_alive().is_err());
+
+        request.checkpoint_ts = 42;
+        delegate
+            .requests
+            .check_duplicated(&request, conn_id)
+            .unwrap();
+        let (retry_id, retry_cancelled) = delegate.requests.add(&request, conn_id, true).unwrap();
+        assert_ne!(retry_id, init_id);
+        assert!(!retry_cancelled.unwrap().load(Ordering::Acquire));
+        assert!(
+            delegate
+                .mut_initializing_request(conn_id, request.request_id.into(), init_id)
+                .is_none()
+        );
+    }
+
     #[test]
     fn blocked_registration_resumes_after_snapshot_key_recovers() {
         use cloud_encryption::{EncryptionKeyError, EncryptionState};
@@ -3057,7 +3151,7 @@ mod tests {
             &req,
             snap,
             init_id,
-            InitAlive::default(),
+            ScanCancelled::default(),
             Arc::new(Semaphore::new(1)),
             tx,
             sink,

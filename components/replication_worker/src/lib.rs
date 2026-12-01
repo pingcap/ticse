@@ -42,7 +42,7 @@ use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, Un
 use http::StatusCode;
 use kvengine::{
     LOCK_CF, Shard, ShardMeta, ShardTag, SnapAccess, WRITE_CF,
-    table::{InnerKey, OwnedInnerKey, SnapVersion},
+    table::{InnerKey, OwnedInnerKey},
 };
 use kvproto::{
     cdcpb,
@@ -342,7 +342,7 @@ pub enum CdcMsg {
     ScanLocksResult {
         region_id: u64,
         locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
-        snap_version: SnapVersion,
+        scan_id: InitId,
     },
     Applied {
         region_id: u64,

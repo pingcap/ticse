@@ -4167,6 +4167,40 @@ mod tests {
     }
 
     #[test]
+    fn test_warm_value_cache_rejects_malformed_visible_metadata() {
+        let (engine, applier) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let key = engine.key_builder().i_to_outer_key(1);
+        let cache = kvengine::ValueCache::new(4096, false);
+        let read = |ts, cache: &kvengine::ValueCache| {
+            let mut store = cloud_store(&engine, ts);
+            store.value_cache = Some(cache.clone());
+            store.incremental_get(&Key::from_raw(&key))
+        };
+
+        write_value(&applier, &key, b"old", 1, 2);
+        assert_eq!(read(2, &cache).unwrap(), Some(b"old".to_vec()));
+        let snap = engine.get_snap_access(1).unwrap();
+        assert!(cache.get(&snap, &key, 2, false).is_some());
+
+        let mut meta = UserMeta::new(3, 4).to_array().to_vec();
+        meta.push(0);
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(WRITE_CF, &key, b"new", 0, &meta, 4);
+        write_data(wb, &applier);
+
+        assert_eq!(read(2, &cache).unwrap(), Some(b"old".to_vec()));
+        let cold = kvengine::ValueCache::new(4096, false);
+        for cache in [&cache, &cold] {
+            let err = read(4, cache).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid MVCC user metadata"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn test_cloud_store_enables_newer_ts_cacheability_check() {
         let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let store = cloud_store(&engine, 200);

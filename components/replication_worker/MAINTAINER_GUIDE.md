@@ -286,7 +286,8 @@
 - Uses `new_delta_write_iterator_async(checkpoint_ts)` over the write CF.
 - Skips index keys and deletes, and ignores versions <= `checkpoint_ts`.
 - Computes `old_value` by reading at `commit_ts - 1` to match TiCDC semantics.
-- Batches rows to avoid huge events and uses a barrier to enforce ordering.
+- Batches share a cancellation flag so the drain drops queued rows from a
+  failed initialization. A successful scan waits for the final barrier.
 - Emits a final `Initialized` event and then sends `RegisterResult`.
 
 ### Why the barrier is required
@@ -300,7 +301,7 @@
 ### Initial lock scan
 - The lock scan iterates the region lock CF and collects lock keys and start_ts.
 - It ignores index keys and non-Put/Delete locks to reduce noise.
-- It reports results back to the worker with the snapshot version used.
+- It tags results with a unique scan ID, including retries on the same snapshot.
 
 ### Pending resolver state
 - Before the scan completes, the resolver is in `Pending` mode.
@@ -309,11 +310,9 @@
 - This avoids losing lock updates that occur during the scan window.
 
 ### Resolver upgrade and safety
-- The scan result is applied only if the snapshot version matches the pending
-  resolver's expected version.
-- Stale scan results are discarded to avoid corrupting lock state.
-- On scan error, the resolver is removed and errors are broadcast to the
-  region's requests.
+- Only the current pending resolver accepts a result with its scan ID.
+- A matching scan error removes the delegate and cancels its subscriptions
+  before notifying clients, so a retry can reuse the same request ID.
 
 ## Resolved-ts computation and emission
 ### Preconditions for resolved-ts
