@@ -2380,6 +2380,7 @@ impl PdClient for TestPdClient {
         stats: pdpb::StoreStats,
         report: Option<pdpb::StoreReport>,
         _: Option<StoreDrAutoSyncStatus>,
+        _columnar_sync: Option<pdpb::ColumnarSyncReport>,
     ) -> PdFuture<pdpb::StoreHeartbeatResponse> {
         if let Err(e) = self.check_bootstrap() {
             return Box::pin(err(e));

@@ -2279,9 +2279,6 @@ impl PdRunner {
         store_info: Option<StoreInfo>,
         _send_detailed_report: bool,
     ) {
-        // Fake heartbeats pass `store_info = None` and still reach the RPC.
-        // They must not take or clear a columnar snapshot.
-        let real_heartbeat = store_info.is_some();
         let now = UnixSecs::now();
         // If `store_info` is None, the given store heartbeat is fake. Keep
         // peer deltas and CPU records untouched so the next real heartbeat
@@ -2407,11 +2404,23 @@ impl PdRunner {
         self.store_stat.region_bytes_read.flush();
         self.store_stat.region_keys_read.flush();
 
-        let mut dfs_measure = None;
+        // Take the columnar sync bytes snapshot only for a real heartbeat, and only
+        // after the capacity / engine-size returns above.
+        // This runs before `store_info` is moved into the DFS block below.
+        let columnar_sync = if store_info.is_some() {
+            self.columnar_outbox
+                .attach(&self.kv.core.columnar_sync_bytes)
+        } else {
+            None
+        };
+        let sent_report_id = columnar_sync
+            .as_ref()
+            .and_then(super::columnar_sync::report_id_bytes);
 
         // If `store_info` is None, the given Task::StoreHeartbeat should be a fake
         // heartbeat to PD, we won't update the last_report_ts to avoid incorrectly
         // marking current TiKV node in normal state.
+        let mut dfs_measure = None;
         if let Some(store_info) = store_info {
             // Update the timestap for reporting heratbeat.
             self.store_stat.last_report_ts = UnixSecs::now();
@@ -2441,23 +2450,9 @@ impl PdRunner {
 
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
-        // After the capacity == 0 and engine-size early returns above. A return
-        // before this point must not take the active map.
-        let columnar_sync = if real_heartbeat {
-            self.columnar_outbox
-                .attach(&self.kv.core.columnar_sync_bytes)
-        } else {
-            None
-        };
-        let sent_report_id = columnar_sync
-            .as_ref()
-            .and_then(super::columnar_sync::report_id_bytes);
-        let resp = self.pd_client.store_heartbeat_with_columnar(
-            stats,
-            optional_report,
-            None,
-            columnar_sync,
-        );
+        let resp = self
+            .pd_client
+            .store_heartbeat(stats, optional_report, None, columnar_sync);
         let columnar_scheduler = self.scheduler.clone();
         let liveness_refresh = self.take_cold_store_liveness_refresh().map(|grace_period| {
             (
@@ -2504,6 +2499,11 @@ impl PdRunner {
                     false
                 }
             };
+            // The RPC is spawned and this function returns before it finishes, so
+            // this future cannot touch `PdRunner.columnar_outbox`. Post the result
+            // back onto the PD worker. The worker drops `inflight` only when `ok`
+            // and the id is still the current one, so a late success of an older
+            // snapshot does not clear a newer one.
             if columnar_scheduler
                 .schedule(PdTask::ColumnarSyncRpcDone {
                     report_id: sent_report_id,

@@ -1196,15 +1196,6 @@ impl PdClient for RpcClient {
 
     fn store_heartbeat(
         &self,
-        stats: pdpb::StoreStats,
-        store_report: Option<pdpb::StoreReport>,
-        dr_autosync_status: Option<StoreDrAutoSyncStatus>,
-    ) -> PdFuture<pdpb::StoreHeartbeatResponse> {
-        self.store_heartbeat_with_columnar(stats, store_report, dr_autosync_status, None)
-    }
-
-    fn store_heartbeat_with_columnar(
-        &self,
         mut stats: pdpb::StoreStats,
         store_report: Option<pdpb::StoreReport>,
         dr_autosync_status: Option<StoreDrAutoSyncStatus>,

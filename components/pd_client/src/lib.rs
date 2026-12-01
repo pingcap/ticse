@@ -554,28 +554,17 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     }
 
     /// Sends store statistics regularly.
+    ///
+    /// `columnar_sync` is the in-flight columnar conversion bytes snapshot.
+    /// `None` means this heartbeat has nothing to report.
     fn store_heartbeat(
         &self,
         _stats: pdpb::StoreStats,
         _report: Option<pdpb::StoreReport>,
         _status: Option<StoreDrAutoSyncStatus>,
+        _columnar_sync: Option<pdpb::ColumnarSyncReport>,
     ) -> PdFuture<pdpb::StoreHeartbeatResponse> {
         unimplemented!();
-    }
-
-    /// Store heartbeat that can also carry a columnar sync snapshot.
-    ///
-    /// The default drops `columnar_sync`. Clients that talk to PD override this
-    /// and put the report on `StoreHeartbeatRequest.columnar_sync`.
-    fn store_heartbeat_with_columnar(
-        &self,
-        stats: pdpb::StoreStats,
-        report: Option<pdpb::StoreReport>,
-        status: Option<StoreDrAutoSyncStatus>,
-        columnar_sync: Option<pdpb::ColumnarSyncReport>,
-    ) -> PdFuture<pdpb::StoreHeartbeatResponse> {
-        let _ = columnar_sync;
-        self.store_heartbeat(stats, report, status)
     }
 
     /// Reports PD the split Region.

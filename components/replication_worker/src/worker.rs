@@ -1903,7 +1903,7 @@ impl ReplicationWorker {
         store_stat.set_region_count(0);
         store_stat.set_capacity(100 * 1024 * 1024 * 1024);
         store_stat.set_used_size(50 * 1024 * 1024 * 1024);
-        let resp = pd_client.store_heartbeat(store_stat, None, None);
+        let resp = pd_client.store_heartbeat(store_stat, None, None, None);
 
         let new_pd_clinet = pd_client.clone();
         tokio::spawn(async move {
