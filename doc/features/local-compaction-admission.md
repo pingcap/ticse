@@ -29,7 +29,10 @@ mode = "dry-run"
   of at most one second. Resource control itself may be disabled.
 - The CPU thresholds are `resource-control.severity-threshold-stressed`
   (default 40%) and `resource-control.severity-threshold-critical` (default 70%).
-  Both can be changed online and apply even when resource control is disabled.
+  Configure thresholds as fractions (`0.4` and `0.7` for the defaults).
+  Startup validates the resource-control configuration even when resource
+  control and compaction observation are disabled. The thresholds must satisfy
+  `0 < stressed < critical < exhausted < 1` and can also be changed online.
 - The controller reports `critical_confirming` when a fresh 5-second CPU pressure
   reading is strictly above the critical threshold. After five continuous
   seconds above it, the controller reports `critical` and resets `K` to zero,

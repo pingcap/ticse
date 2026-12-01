@@ -204,17 +204,20 @@ impl Config {
         if self.limiter_stats_interval.0 < Duration::from_millis(1) {
             return Err("limiter-stats-interval cannot be less than 1 milliseconds".into());
         }
-        if self.severity_threshold_stressed <= 0.0
+        if !self.severity_threshold_stressed.is_finite()
+            || self.severity_threshold_stressed <= 0.0
             || self.severity_threshold_stressed >= self.severity_threshold_critical
         {
             return Err("severity-threshold-stressed must be a float in the range (0.0, severity-threshold-critical).".into());
         }
-        if self.severity_threshold_critical <= self.severity_threshold_stressed
+        if !self.severity_threshold_critical.is_finite()
+            || self.severity_threshold_critical <= self.severity_threshold_stressed
             || self.severity_threshold_critical >= self.severity_threshold_exhausted
         {
             return Err("severity-threshold-critical must be a float in the range (severity-threshold-stressed, severity-threshold-exhausted).".into());
         }
-        if self.severity_threshold_exhausted <= self.severity_threshold_critical
+        if !self.severity_threshold_exhausted.is_finite()
+            || self.severity_threshold_exhausted <= self.severity_threshold_critical
             || self.severity_threshold_exhausted >= 1.0
         {
             return Err("severity-threshold-exhausted must be a float in the range (severity-threshold-critical, 1.0).".into());
@@ -456,6 +459,32 @@ mod tests {
     use online_config::ConfigValue;
 
     use super::*;
+
+    #[test]
+    fn test_validate_rejects_invalid_severity_thresholds() {
+        for (stressed, critical, exhausted, field) in [
+            (0.0, 0.7, 0.9, "stressed"),
+            (0.4, 0.4, 0.9, "stressed"),
+            (0.4, 0.9, 0.9, "critical"),
+            (0.4, 0.7, 1.0, "exhausted"),
+            (f64::NAN, 0.7, 0.9, "stressed"),
+            (0.4, f64::NAN, 0.9, "critical"),
+            (0.4, 0.7, f64::NAN, "exhausted"),
+            (0.4, 0.7, f64::INFINITY, "exhausted"),
+        ] {
+            let config = Config {
+                severity_threshold_stressed: stressed,
+                severity_threshold_critical: critical,
+                severity_threshold_exhausted: exhausted,
+                ..Config::default()
+            };
+            let err = config.validate().unwrap_err().to_string();
+            assert!(
+                err.starts_with(&format!("severity-threshold-{field}")),
+                "{err}"
+            );
+        }
+    }
 
     #[test]
     fn test_read_cpu_ratio_preserves_standalone_default_and_explicit_values() {
