@@ -6783,7 +6783,8 @@ pub mod tests {
     #[test]
     fn test_table_metadata_rejects_inconsistent_pack_rows() {
         let schema = new_schema(1, false);
-        let (file, _) = build_table(1, &schema, 0, 32, 2);
+        let block = build_clean_block(&schema, 0, 8, 100);
+        let file = build_columnar_file_from_block(1, &schema, &block, 4, 2);
         let columnar =
             ColumnarFile::open(file.clone(), None, ColumnarMetaCache::default()).unwrap();
         let original = file.read_all().unwrap();
