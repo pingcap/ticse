@@ -2115,18 +2115,25 @@ fn dfs() -> TestDfs {
 }
 
 #[rstest]
-#[case::rewrite_keyspace_copy(true)]
-#[case::rewrite_keyspace_no_copy(false)]
-fn test_restore_packed_backup(#[case] copy_to_elsewhere: bool, runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(copy_to_elsewhere, false, runtime, dfs);
+#[case::rewrite_keyspace_copy(2, true)]
+#[case::rewrite_keyspace_no_copy(2, false)]
+#[case::same_keyspace_copy(1, true)]
+fn test_restore_packed_backup(
+    #[case] target_keyspace_id: u32,
+    #[case] copy_to_elsewhere: bool,
+    runtime: Runtime,
+    dfs: TestDfs,
+) {
+    run_test_restore_packed_backup(target_keyspace_id, copy_to_elsewhere, false, runtime, dfs);
 }
 
 #[rstest]
 fn test_restore_packed_backup_with_cmek(runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(false, true, runtime, dfs);
+    run_test_restore_packed_backup(2, false, true, runtime, dfs);
 }
 
 fn run_test_restore_packed_backup(
+    target_keyspace_id: u32,
     copy_to_elsewhere: bool,
     enable_cmek: bool,
     runtime: Runtime,
@@ -2135,10 +2142,10 @@ fn run_test_restore_packed_backup(
     use uuid::Uuid;
 
     const KEYSPACE_ID: u32 = 1;
-    const TARGET_KEYSPACE_ID: u32 = 2;
+    let rewrite_keyspace = target_keyspace_id != KEYSPACE_ID;
 
     info!("Running case test_restore_packed_backup";
-        "target_keyspace" => TARGET_KEYSPACE_ID,
+        "target_keyspace" => target_keyspace_id,
         "copied_to_elsewhere" => copy_to_elsewhere,
         "enable_cmek" => enable_cmek,
     );
@@ -2179,12 +2186,14 @@ fn run_test_restore_packed_backup(
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
     create_keyspace_meta(&cluster, KEYSPACE_ID, &runtime);
-    create_keyspace_meta(&cluster, TARGET_KEYSPACE_ID, &runtime);
     if enable_cmek {
         enable_test_cmek(cluster.get_pd_client(), KEYSPACE_ID);
     }
     client.split_keyspace(KEYSPACE_ID);
-    client.split_keyspace(TARGET_KEYSPACE_ID);
+    if rewrite_keyspace {
+        create_keyspace_meta(&cluster, target_keyspace_id, &runtime);
+        client.split_keyspace(target_keyspace_id);
+    }
 
     write_simple_data(&cluster, KEYSPACE_ID, true);
 
@@ -2278,7 +2287,7 @@ fn run_test_restore_packed_backup(
             conf.kvengine
                 .per_keyspace_configs
                 .push(KvEnginePerKeyspaceConfig {
-                    keyspace: TARGET_KEYSPACE_ID,
+                    keyspace: target_keyspace_id,
                     enable_blob: true,
                     ..Default::default()
                 });
@@ -2287,9 +2296,11 @@ fn run_test_restore_packed_backup(
     cluster.wait_region_replicated(&[], 3);
     client = cluster.new_client();
     create_keyspace_meta(&cluster, KEYSPACE_ID, &runtime);
-    create_keyspace_meta(&cluster, TARGET_KEYSPACE_ID, &runtime);
     client.split_keyspace(KEYSPACE_ID);
-    client.split_keyspace(TARGET_KEYSPACE_ID);
+    if rewrite_keyspace {
+        create_keyspace_meta(&cluster, target_keyspace_id, &runtime);
+        client.split_keyspace(target_keyspace_id);
+    }
     s3fs = Arc::new(s3fs_mkii);
 
     // Repeating unpack must allocate fresh blob IDs despite the previous copy.
@@ -2326,7 +2337,7 @@ fn run_test_restore_packed_backup(
 
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
-        TARGET_KEYSPACE_ID,
+        target_keyspace_id,
         restore_keyspace::RestoreSource::PackedBackupName(packed_path),
         None,
         s3fs.clone(),
@@ -2346,9 +2357,11 @@ fn run_test_restore_packed_backup(
     )
     .unwrap();
 
-    ref_store.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);
+    if rewrite_keyspace {
+        ref_store.rewrite_keyspace_prefix(target_keyspace_id);
+    }
     // Split a restored blob's key range and wait for both initial flushes.
-    let restored_key = gen_keyspace_key(TARGET_KEYSPACE_ID);
+    let restored_key = gen_keyspace_key(target_keyspace_id);
     client.split(&restored_key(8));
     for i in [7, 8] {
         let region = cluster
@@ -2379,7 +2392,7 @@ fn run_test_restore_packed_backup(
         .verify_data_with_given_ref_store(&ref_store, None, &Default::default())
         .unwrap();
     if enable_cmek {
-        assert_test_cmek(cluster.get_pd_client().as_ref(), TARGET_KEYSPACE_ID);
+        assert_test_cmek(cluster.get_pd_client().as_ref(), target_keyspace_id);
     }
     cluster.stop();
     dfs.oss.shutdown()
