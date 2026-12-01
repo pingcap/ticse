@@ -111,8 +111,6 @@ impl Default for PerKeyspaceConfig {
 #[serde(default, rename_all = "kebab-case")]
 pub struct LocalCompactionAdmissionConfig {
     pub mode: LocalCompactionAdmissionMode,
-    /// Maximum sustained eligible backlog without a successful compaction.
-    pub stall_timeout: ReadableDuration,
 }
 
 /// How the live store uses the local compaction admission policy.
@@ -136,6 +134,11 @@ pub struct Config {
     pub max_del_range_delay: ReadableDuration,
     #[online_config(skip)]
     pub compaction_request_version: u32,
+    /// Timeout for a running local or remote compaction job, measured from
+    /// dispatch. Time in the pending queue is excluded. Currently reporting
+    /// only; requires a restart.
+    #[online_config(skip)]
+    pub compaction_running_timeout: ReadableDuration,
     /// The ratio threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_ratio: f64,
@@ -350,6 +353,7 @@ impl Default for Config {
             local_compaction_admission: LocalCompactionAdmissionConfig::default(),
             max_del_range_delay: ReadableDuration::secs(3600),
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
+            compaction_running_timeout: ReadableDuration::minutes(5),
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             file_gc_compaction_ratio: DEFAULT_FILE_GC_COMPACTION_RATIO,
@@ -438,10 +442,8 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        let admission = &self.local_compaction_admission;
-        if admission.mode != LocalCompactionAdmissionMode::Off && admission.stall_timeout.is_zero()
-        {
-            return Err("kvengine.local-compaction-admission requires a positive stall-timeout when enabled".into());
+        if self.compaction_running_timeout.is_zero() {
+            return Err("kvengine.compaction-running-timeout must be positive".into());
         }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
@@ -545,13 +547,31 @@ mod tests {
         );
         config.validate().unwrap();
         for mode in [r#""dry-run""#, r#""enforce""#] {
-            config.local_compaction_admission.mode = serde_json::from_str(mode).unwrap();
-            config.local_compaction_admission.stall_timeout = ReadableDuration::secs(0);
-            let err = config.validate().unwrap_err();
-            assert!(err.to_string().contains("positive stall-timeout"));
-            config.local_compaction_admission.stall_timeout = ReadableDuration::secs(300);
+            config.local_compaction_admission =
+                serde_json::from_str(&format!(r#"{{"mode":{mode}}}"#)).unwrap();
             config.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn test_compaction_running_timeout_validation() {
+        assert_eq!(
+            Config::default().compaction_running_timeout,
+            ReadableDuration::minutes(5)
+        );
+        let mut config: Config =
+            serde_json::from_str(r#"{"compaction-running-timeout":"2m"}"#).unwrap();
+        assert_eq!(
+            config.compaction_running_timeout,
+            ReadableDuration::minutes(2)
+        );
+        config.validate().unwrap();
+        config.compaction_running_timeout = ReadableDuration::ZERO;
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("kvengine.compaction-running-timeout")
+        );
     }
 
     #[test]

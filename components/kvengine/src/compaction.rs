@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use api_version::ApiV2;
@@ -1853,8 +1853,12 @@ impl Engine {
         }
     }
 
-    pub(crate) fn run_compaction(&self, compact_rx: tikv_util::mpsc::Receiver<CompactMsg>) {
-        let mut runner = CompactRunner::new(self.clone(), compact_rx);
+    pub(crate) fn run_compaction(
+        &self,
+        compact_rx: tikv_util::mpsc::Receiver<CompactMsg>,
+        running_timeout: Duration,
+    ) {
+        let mut runner = CompactRunner::new(self.clone(), compact_rx, running_timeout);
         runner.run();
     }
 
@@ -9459,6 +9463,8 @@ pub(crate) enum CompactMsg {
 struct RunningCompaction {
     task_id: u64,
     obsolete: bool,
+    /// Dispatch time, recorded only when observation is enabled.
+    started_at: Option<StdInstant>,
 }
 
 pub(crate) struct CompactRunner {
@@ -9475,6 +9481,8 @@ pub(crate) struct CompactRunner {
     /// concurrency. A task can become obsolete after `Clear`, but it must keep
     /// its slot until `Finish` because the spawned future is still executing.
     running: HashMap<IdVer, RunningCompaction>,
+    /// Applies to dispatched local and remote jobs; pending time is excluded.
+    running_timeout: Duration,
     /// `notified` contains shards that have finished a compaction job and been
     /// notified to apply it.
     notified: HashSet<IdVer>,
@@ -9492,7 +9500,11 @@ pub(crate) struct CompactRunner {
 }
 
 impl CompactRunner {
-    pub(crate) fn new(engine: Engine, rx: tikv_util::mpsc::Receiver<CompactMsg>) -> Self {
+    pub(crate) fn new(
+        engine: Engine,
+        rx: tikv_util::mpsc::Receiver<CompactMsg>,
+        running_timeout: Duration,
+    ) -> Self {
         let thread_pool = tokio::runtime::Builder::new_multi_thread()
             .thread_name("compact-runner")
             .worker_threads(engine.opts.num_compactors)
@@ -9508,6 +9520,7 @@ impl CompactRunner {
             rx,
             task_id: 0,
             running: Default::default(),
+            running_timeout,
             notified: Default::default(),
             pending: Default::default(),
             paused_seq: Default::default(),
@@ -9549,7 +9562,7 @@ impl CompactRunner {
 
                 CompactMsg::Observe(reply) => {
                     if !reply.is_closed() {
-                        let _ = reply.send(self.observe());
+                        let _ = reply.send(self.observe(StdInstant::now()));
                     }
                 }
 
@@ -9602,6 +9615,12 @@ impl CompactRunner {
             RunningCompaction {
                 task_id,
                 obsolete: false,
+                started_at: self
+                    .engine
+                    .comp_client
+                    .observer
+                    .as_ref()
+                    .map(|_| StdInstant::now()),
             },
         );
         self.pending.remove(&id_ver); // Remove from pending if it's there.
@@ -9656,7 +9675,6 @@ impl CompactRunner {
 
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
-                self.observe_success();
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["success"])
                     .inc();
@@ -10134,34 +10152,49 @@ mod tests {
     }
 
     #[test]
-    fn test_clear_keeps_running_slot_until_finish() {
+    fn test_overdue_compaction_keeps_its_running_slot_until_finish() {
+        let threshold = Duration::from_secs(60);
         let (engine, _) =
             crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
                 opts.num_compactors = 1;
                 opts.observe_local_compaction = true;
             });
         let (_tx, rx) = tikv_util::mpsc::unbounded();
-        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx, threshold);
         let id_ver = IdVer::new(42, 7);
+        let start = StdInstant::now();
 
         runner.running.insert(
             id_ver,
             RunningCompaction {
                 task_id: 1,
                 obsolete: false,
+                started_at: Some(start),
             },
         );
+        let overdue_at = start + threshold;
+        assert_eq!(
+            runner
+                .observe(overdue_at - Duration::from_nanos(1))
+                .unwrap()
+                .overdue_jobs,
+            0
+        );
+        let work = runner.observe(overdue_at).unwrap();
+        assert_eq!(work.waiting, 0);
+        assert_eq!(work.overdue_jobs, 1);
         assert!(runner.is_full());
 
         runner.clear(id_ver);
         assert!(runner.is_full());
         assert!(runner.running.get(&id_ver).unwrap().obsolete);
+        assert_eq!(runner.observe(overdue_at).unwrap().overdue_jobs, 1);
 
         runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
-        assert!(runner.observe().unwrap().last_success_at.is_none());
+        assert_eq!(runner.observe(overdue_at).unwrap().overdue_jobs, 0);
     }
 
     #[test]
@@ -10179,7 +10212,8 @@ mod tests {
             let shard = engine.get_shard(1).unwrap();
             let id_ver = shard.id_ver();
             let (_tx, rx) = tikv_util::mpsc::unbounded();
-            let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+            let mut runner =
+                CompactRunner::new(engine.engine.clone(), rx, Duration::from_secs(300));
             let mut result = pb::ChangeSet::new();
             result.shard_id = id_ver.id;
             result.shard_ver = id_ver.ver;
@@ -10193,9 +10227,14 @@ mod tests {
             assert_eq!(runner.columnar_sync_bytes_to_report(id_ver, &result), None);
             shard.set_active(true);
             for (task_id, obsolete) in [(1, true), (2, false)] {
-                runner
-                    .running
-                    .insert(id_ver, RunningCompaction { task_id, obsolete });
+                runner.running.insert(
+                    id_ver,
+                    RunningCompaction {
+                        task_id,
+                        obsolete,
+                        started_at: None,
+                    },
+                );
                 runner.compaction_finished(id_ver, task_id, Some(Ok(result.clone())));
                 let family = prometheus::gather().into_iter().find(|family| {
                     family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"

@@ -6,16 +6,17 @@ The live CSE store can publish a proposed local compaction concurrency limit,
 Embedded and restore engines do not run the admission controller.
 
 The feature is off by default. Both `dry-run` and `enforce` run the controller
-and require a positive `stall-timeout`. `enforce` logs a startup warning and
-behaves like `dry-run` until enforcement is implemented. To opt in, add the
-following to the store configuration and restart. Set `stall-timeout` using the
-longest normal interval without a successful compaction while work is waiting
-on a warm store.
+and the compaction watchdog. `enforce` logs a startup warning and behaves like
+`dry-run` until enforcement is implemented. To opt in, add the following to
+the store configuration and restart. The positive
+`kvengine.compaction-running-timeout` defaults to five minutes.
 
 ```toml
+[kvengine]
+compaction-running-timeout = "5m"
+
 [kvengine.local-compaction-admission]
 mode = "dry-run"
-stall-timeout = "5m"
 ```
 
 - CPU pressure uses cumulative process CPU time divided by elapsed monotonic
@@ -38,8 +39,7 @@ stall-timeout = "5m"
   critical threshold and the 60-second pressure to be strictly below the
   stressed threshold. Otherwise, with both windows available and no critical
   confirmation in progress, the controller reports `stressed` and holds `K`.
-  Growth also requires more eligible waiters than free local slots and no
-  sustained backlog without a successful compaction for `stall-timeout`.
+  Growth also requires more eligible waiters than free local slots.
   Only a real local start in the added slot begins its 120-second observation.
   An idle store discards the proposal after 120 seconds with neither eligible
   waiting nor active work. Work that ends between polls restarts that timer
@@ -47,22 +47,27 @@ stall-timeout = "5m"
   After a retreat, retry delays start at 120 seconds and double up to 16 minutes.
 - The runner counts all runnable waiters in its bounded queue scan. Until
   workload estimation is available, even metadata-only move-downs can justify
-  proposing a slot. Successful local, remote, and metadata-only work all count
-  as queue progress, but only local execution can exercise a probe. A queue
-  beyond the inspection budget cannot establish that the store is idle.
+  proposing a slot. Only local execution can exercise a probe. A queue beyond
+  the inspection budget cannot establish that the store is idle.
+- `tikv_server_local_compaction_overdue_jobs` counts local and remote jobs
+  that have occupied a runner slot for at least the configured running timeout.
+  The clock starts at dispatch; time spent pending is excluded. The job counts
+  until the runner processes its result, even if `Clear` has made that result
+  obsolete. `NaN` means the runner snapshot is unavailable. The count is
+  diagnostic and does not affect `K`, cancel jobs, or release slots.
 
 ## Canary checklist
 
 1. On a warm store, record the effective CPU thresholds, foreground read
    latency and errors, eligible compaction backlog, and compaction completion
    rate under representative load. Compare periods with stable CPU capacity.
-2. Enable `dry-run` with `stall-timeout` derived from that run. Scrape
-   `tikv_server_local_compaction_{proposed_limit,cpu_pressure_ratio,cpu_sample_age_seconds,decision}`
-   alongside the existing CPU, gRPC, and compaction metrics. `NaN` means the
-   observation is missing; a real zero is not missing. The decision reason is
-   the series with value 1.
+2. Enable `dry-run`. Scrape the `tikv_server_local_compaction_*` gauges alongside
+   the existing CPU, gRPC, and compaction metrics. `NaN` means the observation
+   is missing; a real zero is not missing. The decision reason is the series
+   with value 1.
 3. Compare with the matched warm baseline. Confirm sustained critical CPU
-   pressure causes a retreat, stalled compaction blocks growth, and
-   a proposed probe without an actual local start does not earn another slot.
+   pressure causes a retreat and a proposed probe without an actual local
+   start does not earn another slot. Use the overdue job count to diagnose
+   long-running compactions separately.
    Shadow metrics describe the unchanged legacy execution mix, not the
    throughput of enforced `K`.

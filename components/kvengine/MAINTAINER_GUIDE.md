@@ -1086,7 +1086,9 @@ Fallback behavior:
 - The optional [shadow observer](src/compaction/observation.rs) estimates
   demand from all runnable pending tasks. Only a real local start at the
   compaction client can exercise a proposed slot. A bounded scan with unseen
-  waiters cannot certify an empty queue.
+  waiters cannot certify an empty queue. The watchdog observes the age of
+  occupied runner slots (including obsolete jobs) against the runner's
+  `compaction-running-timeout`. Pending time is excluded.
 
 Why:
 

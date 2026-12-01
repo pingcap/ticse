@@ -582,7 +582,6 @@ impl TikvServer {
                 &self.background_worker,
                 self.raw_engines.kv.clone(),
                 self.resource_controller.total_cpu_monitor(),
-                admission,
             );
         }
     }

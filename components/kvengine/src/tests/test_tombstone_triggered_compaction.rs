@@ -1274,7 +1274,7 @@ fn test_compact_dispatch_size_driven_l0_moves_down_movable_split_l0() {
 }
 
 #[test]
-fn test_local_compaction_admission_observes_move_down_as_progress() {
+fn test_local_compaction_admission_move_down_does_not_start_probe() {
     let (engine, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
             opts.observe_local_compaction = true;
@@ -1293,7 +1293,7 @@ fn test_local_compaction_admission_observes_move_down_as_progress() {
         let work = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let work = engine.observe_compaction().await.unwrap();
-                if work.last_success_at.is_some() {
+                if work.last_activity_end_at.is_some() {
                     break work;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1301,7 +1301,6 @@ fn test_local_compaction_admission_observes_move_down_as_progress() {
         })
         .await
         .expect("the runner should report the completed move-down");
-        assert!(work.last_activity_end_at.unwrap() <= work.last_success_at.unwrap());
         assert_eq!(work.active, 0);
         assert!(work.probe_started_at.is_none());
     });

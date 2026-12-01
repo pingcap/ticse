@@ -30,6 +30,8 @@ pub struct CompactionObservation {
     pub waiting: usize,
     /// The pending queue exceeds the inspection budget.
     pub unclassified_waiters: bool,
+    /// Runner slots occupied at or beyond the running timeout.
+    pub overdue_jobs: usize,
     /// In-flight scheduled compactions with runnable work, including
     /// metadata-only work.
     pub active: usize,
@@ -38,8 +40,6 @@ pub struct CompactionObservation {
     pub probe_started_at: Option<Instant>,
     /// Latest end of eligible execution, regardless of its outcome.
     pub last_activity_end_at: Option<Instant>,
-    /// Latest successful, non-obsolete result from the runner.
-    pub last_success_at: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -49,7 +49,6 @@ struct Activity {
     local_running: usize,
     probe_started_at: Option<Instant>,
     last_activity_end_at: Option<Instant>,
-    last_success_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -60,16 +59,17 @@ impl CompactionObserver {
         &self,
         waiting: usize,
         unclassified_waiters: bool,
+        overdue_jobs: usize,
     ) -> CompactionObservation {
         let activity = self.0.lock().unwrap();
         CompactionObservation {
             waiting,
             unclassified_waiters,
+            overdue_jobs,
             active: activity.active,
             local_running: activity.local_running,
             probe_started_at: activity.probe_started_at,
             last_activity_end_at: activity.last_activity_end_at,
-            last_success_at: activity.last_success_at,
         }
     }
 
@@ -156,7 +156,7 @@ impl Engine {
 }
 
 impl CompactRunner {
-    pub(super) fn observe(&self) -> Option<CompactionObservation> {
+    pub(super) fn observe(&self, now: Instant) -> Option<CompactionObservation> {
         let observer = self.engine.comp_client.observer.as_ref()?;
         // Until we estimate workload, count every runnable waiter. A backlog
         // of metadata-only move-downs can justify proposing a slot, but only
@@ -185,19 +185,23 @@ impl CompactRunner {
                 break;
             }
         }
-        Some(observer.snapshot(waiting, unclassified_waiters))
-    }
-
-    pub(super) fn observe_success(&self) {
-        if let Some(observer) = &self.engine.comp_client.observer {
-            observer.0.lock().unwrap().last_success_at = Some(Instant::now());
-        }
+        // Obsolete tasks still count because they hold their runner slots.
+        let overdue_jobs = self
+            .running
+            .values()
+            .filter(|job| {
+                job.started_at.is_some_and(|started_at| {
+                    now.saturating_duration_since(started_at) >= self.running_timeout
+                })
+            })
+            .count();
+        Some(observer.snapshot(waiting, unclassified_waiters, overdue_jobs))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::{sync::atomic::Ordering, time::Duration};
 
     use super::*;
     use crate::{CompactionPriority, test_engine::new_test_engine_opt_with_custom_options};
@@ -211,15 +215,18 @@ mod tests {
         shard.set_active(true);
         shard.initial_flushed.store(true, Ordering::Release);
         let (_tx, rx) = tikv_util::mpsc::unbounded();
-        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let running_timeout = Duration::from_secs(60);
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx, running_timeout);
+        let queued_at = Instant::now();
         runner.pending.insert(shard.id_ver());
 
         *shard.compaction_priority.write().unwrap() = None;
-        assert_eq!(runner.observe().unwrap().waiting, 0);
+        assert_eq!(runner.observe(Instant::now()).unwrap().waiting, 0);
 
         *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::GcExtraFile);
-        let work = runner.observe().unwrap();
+        let work = runner.observe(queued_at + running_timeout).unwrap();
         assert_eq!(work.waiting, 1);
+        assert_eq!(work.overdue_jobs, 0);
         assert!(!work.unclassified_waiters);
         assert!(work.probe_started_at.is_none());
     }
@@ -231,41 +238,40 @@ mod tests {
         existing.start();
         existing.start_local();
         observer.set_proposed_limit(1);
-        assert!(observer.snapshot(1, false).probe_started_at.is_none());
+        assert!(observer.snapshot(1, false, 0).probe_started_at.is_none());
 
         // Legacy placement is unchanged even when already above the shadow
         // limit. Neither this start nor finishing the old task exercises K=1.
         let excess = ObservedCompaction::new(observer.clone());
         excess.start();
         excess.start_local();
-        let work = observer.snapshot(1, false);
+        let work = observer.snapshot(1, false, 0);
         assert_eq!(work.local_running, 2);
         assert_eq!(work.active, 2);
         drop(existing);
-        let work = observer.snapshot(1, false);
+        let work = observer.snapshot(1, false, 0);
         assert!(work.probe_started_at.is_none());
         assert_eq!(work.active, 1);
         drop(excess);
-        let work = observer.snapshot(1, false);
+        let work = observer.snapshot(1, false, 0);
         assert_eq!(work.active, 0);
         assert!(work.last_activity_end_at.is_some());
-        assert!(work.last_success_at.is_none());
 
         let next = ObservedCompaction::new(observer.clone());
         next.start();
-        let work = observer.snapshot(1, false);
+        let work = observer.snapshot(1, false, 0);
         assert!(work.probe_started_at.is_none());
         assert_eq!(work.active, 1);
         assert_eq!(work.local_running, 0);
         next.start_local(); // a real local execution (including fallback)
-        let started = observer.snapshot(1, false).probe_started_at.unwrap();
+        let started = observer.snapshot(1, false, 0).probe_started_at.unwrap();
         drop(next);
-        let work = observer.snapshot(1, false);
+        let work = observer.snapshot(1, false, 0);
         assert_eq!(work.probe_started_at, Some(started));
         assert_eq!(work.local_running, 0);
         assert_eq!(work.active, 0);
         assert!(work.last_activity_end_at.unwrap() >= started);
         observer.set_proposed_limit(2);
-        assert!(observer.snapshot(1, false).probe_started_at.is_none());
+        assert!(observer.snapshot(1, false, 0).probe_started_at.is_none());
     }
 }

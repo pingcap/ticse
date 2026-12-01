@@ -22,7 +22,6 @@ use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
 use test_cloud_server::{MajorCompactionTarget, ServerCluster, must_wait};
-use tikv_util::config::ReadableDuration;
 
 use crate::{alloc_node_id, i_to_key, i_to_val};
 
@@ -115,7 +114,6 @@ fn test_local_compaction_admission_enforce_runs_policy_without_enforcing_limit()
         cfg.dfs.remote_compactor_addr.clear();
         let admission = &mut cfg.kvengine.local_compaction_admission;
         admission.mode = LocalCompactionAdmissionMode::Enforce;
-        admission.stall_timeout = ReadableDuration::secs(300);
     });
     let mut client = cluster.new_client();
     client.put_kv(0..10, i_to_key, i_to_val);
@@ -139,6 +137,7 @@ fn test_local_compaction_admission_enforce_runs_policy_without_enforcing_limit()
     let pressure_5s = "tikv_server_local_compaction_cpu_pressure_ratio{window=\"5s\"} ";
     let pressure_60s = "tikv_server_local_compaction_cpu_pressure_ratio{window=\"60s\"} ";
     let sample_age = "tikv_server_local_compaction_cpu_sample_age_seconds ";
+    let overdue_jobs = "tikv_server_local_compaction_overdue_jobs 0";
     let decision = "tikv_server_local_compaction_decision{reason=\"";
 
     // With resource control disabled, the live store still publishes CPU pressure.
@@ -164,6 +163,7 @@ fn test_local_compaction_admission_enforce_runs_policy_without_enforcing_limit()
                 && has_finite_sample(pressure_5s)
                 && metrics.lines().any(|line| line.starts_with(pressure_60s))
                 && has_finite_sample(sample_age)
+                && metrics.lines().any(|line| line == overdue_jobs)
                 && active_reasons == 1
         },
         30,
@@ -182,12 +182,6 @@ fn test_local_compaction_admission_enforce_runs_policy_without_enforcing_limit()
         || engine.get_shard_stat(region).is_major_compacted(),
         30,
         || "local major compaction did not complete with a proposed limit of zero".to_owned(),
-    );
-    assert!(
-        rt.block_on(engine.observe_compaction())
-            .unwrap()
-            .last_success_at
-            .is_some()
     );
     assert!(scrape().lines().any(|line| line == limit));
     cluster.stop();

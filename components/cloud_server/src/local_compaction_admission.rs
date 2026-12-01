@@ -22,7 +22,7 @@ use futures::{
     future::{Either, select},
     pin_mut,
 };
-use kvengine::{CompactionObservation, Engine, config::LocalCompactionAdmissionConfig};
+use kvengine::{CompactionObservation, Engine};
 use prometheus::{
     Gauge, GaugeVec, IntGauge, register_gauge, register_gauge_vec, register_int_gauge,
     register_int_gauge_vec,
@@ -43,7 +43,6 @@ make_static_metric! {
         critical,
         stressed,
         no_excess_work,
-        stalled,
         cooldown,
         awaiting_start,
         observing_probe,
@@ -71,6 +70,10 @@ lazy_static::lazy_static! {
         "tikv_server_local_compaction_cpu_sample_age_seconds",
         "Age of the latest process CPU sample; NaN before the first sample",
     ).unwrap();
+    static ref OVERDUE_JOBS: Gauge = register_gauge!(
+        "tikv_server_local_compaction_overdue_jobs",
+        "Compaction runner jobs at or beyond the running timeout; NaN when the runner snapshot is unavailable",
+    ).unwrap();
     static ref DECISION: DecisionGaugeVec = register_static_int_gauge_vec!(
         DecisionGaugeVec,
         "tikv_server_local_compaction_decision",
@@ -88,22 +91,18 @@ fn has_cpu_headroom(cpu: &TotalCpuPressure) -> Option<bool> {
 struct Policy {
     limit: usize,
     max: usize,
-    stall_timeout: Duration,
     idle_since: Option<Instant>,
-    waiting_since: Option<Instant>,
     last_handled_critical_at: Option<Instant>,
     cooldown_until: Option<Instant>,
     next_cooldown: Duration,
 }
 
 impl Policy {
-    fn new(max: usize, stall_timeout: Duration) -> Self {
+    fn new(max: usize) -> Self {
         Self {
             limit: 0,
             max,
-            stall_timeout,
             idle_since: None,
-            waiting_since: None,
             last_handled_critical_at: None,
             cooldown_until: None,
             next_cooldown: OBSERVATION,
@@ -126,14 +125,6 @@ impl Policy {
         } else {
             self.idle_since = None;
         }
-        if let Some(work) = work {
-            if work.waiting > 0 {
-                self.waiting_since.get_or_insert(now);
-            } else if !work.unclassified_waiters {
-                self.waiting_since = None;
-            }
-        }
-
         if let Some(confirmed_at) = cpu.last_critical_confirmation_at.filter(|&confirmed_at| {
             self.last_handled_critical_at
                 .is_none_or(|handled| confirmed_at > handled)
@@ -172,16 +163,6 @@ impl Policy {
         let Some(work) = work else {
             return Reason::missing_work;
         };
-        if work.waiting > 0
-            && self.waiting_since.is_some_and(|since| {
-                let progress = work
-                    .last_success_at
-                    .map_or(since, |success| success.max(since));
-                now.saturating_duration_since(progress) >= self.stall_timeout
-            })
-        {
-            return Reason::stalled;
-        }
         if self.limit > 0 {
             let Some(started) = work.probe_started_at else {
                 return Reason::awaiting_start;
@@ -236,6 +217,7 @@ impl AdmissionController {
             .with_label_values(&["60s"])
             .set(cpu.ratio_60s.unwrap_or(f64::NAN));
         CPU_SAMPLE_AGE.set(cpu.sample_age.map_or(f64::NAN, |age| age.as_secs_f64()));
+        OVERDUE_JOBS.set(work.map_or(f64::NAN, |work| work.overdue_jobs as f64));
         if self.last_reason != Some(reason) {
             if let Some(previous) = self.last_reason.replace(reason) {
                 DECISION.get(previous).set(0);
@@ -245,14 +227,9 @@ impl AdmissionController {
     }
 }
 
-pub(super) fn spawn(
-    worker: &Worker,
-    engine: Engine,
-    cpu: Arc<TotalCpuMonitor>,
-    config: &LocalCompactionAdmissionConfig,
-) {
+pub(super) fn spawn(worker: &Worker, engine: Engine, cpu: Arc<TotalCpuMonitor>) {
     let controller = Arc::new(Mutex::new(AdmissionController {
-        policy: Policy::new(engine.opts.num_compactors, config.stall_timeout.0),
+        policy: Policy::new(engine.opts.num_compactors),
         last_reason: None,
     }));
     worker.spawn_interval_async_task(TICK, move || {
@@ -289,16 +266,16 @@ mod tests {
         CompactionObservation {
             waiting: 4,
             unclassified_waiters: false,
+            overdue_jobs: 0,
             active: 0,
             local_running: 0,
             probe_started_at: None,
             last_activity_end_at: None,
-            last_success_at: None,
         }
     }
 
     fn policy() -> Policy {
-        Policy::new(4, Duration::from_secs(300))
+        Policy::new(4)
     }
 
     #[test]
@@ -353,8 +330,6 @@ mod tests {
         let mut work = work();
         let mut at = now;
         for expected_delay in [120, 240, 480, 960, 960] {
-            // Known progress keeps a persistent queue from testing the stall veto.
-            work.last_success_at = Some(at);
             assert_eq!(
                 policy.evaluate(at, cpu(0.25), Some(work)),
                 Reason::increased
@@ -425,9 +400,9 @@ mod tests {
     }
 
     #[test]
-    fn test_local_compaction_admission_requires_work_cpu_headroom_and_progress() {
+    fn test_local_compaction_admission_requires_work_and_cpu_headroom() {
         let start = Instant::now();
-        let mut work = work();
+        let work = Some(work());
         let mut policy = policy();
         assert_eq!(
             policy.evaluate(start, cpu(0.25), None),
@@ -441,7 +416,7 @@ mod tests {
             ..cpu(0.25)
         };
         assert_eq!(
-            policy.evaluate(start, at_stressed_threshold, Some(work)),
+            policy.evaluate(start, at_stressed_threshold, work),
             Reason::stressed
         );
         let at_critical_threshold = TotalCpuPressure {
@@ -453,24 +428,41 @@ mod tests {
             ..cpu(0.25)
         };
         assert_eq!(
-            policy.evaluate(start, at_critical_threshold, Some(work)),
+            policy.evaluate(start, at_critical_threshold, work),
             Reason::stressed
         );
-        let stalled_at = start + policy.stall_timeout;
-        assert_eq!(
-            policy.evaluate(stalled_at, cpu(0.25), Some(work)),
-            Reason::stalled
-        );
-        work.last_success_at = Some(stalled_at);
         let below_default_thresholds = TotalCpuPressure {
             ratio_5s: at_critical_threshold.ratio_5s,
             ratio_60s: Some(0.35),
             ..Default::default()
         };
         assert_eq!(
-            policy.evaluate(stalled_at, below_default_thresholds, Some(work)),
+            policy.evaluate(start, below_default_thresholds, work),
             Reason::increased
         );
+    }
+
+    #[test]
+    fn test_local_compaction_admission_grows_with_an_overdue_job() {
+        let start = Instant::now();
+        let mut policy = policy();
+        let mut work = work();
+        work.active = 1;
+        work.overdue_jobs = 1;
+        assert_eq!(
+            policy.evaluate(start, cpu(0.25), Some(work)),
+            Reason::increased
+        );
+
+        let probe_started = start + TICK;
+        work.probe_started_at = Some(probe_started);
+        work.active = 2;
+        work.local_running = 1;
+        assert_eq!(
+            policy.evaluate(probe_started + OBSERVATION, cpu(0.25), Some(work)),
+            Reason::increased
+        );
+        assert_eq!(policy.limit, 2);
     }
 
     #[test]
