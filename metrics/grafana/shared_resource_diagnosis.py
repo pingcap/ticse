@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import dataclass
+from itertools import count
 
 from common import (
     Layout,
@@ -24,18 +25,26 @@ from common import (
     yaxis,
 )
 from grafanalib._gen import DashboardEncoder
-from grafanalib.core import GridPos, Panel, Target
+from grafanalib.core import GridPos, Panel, Table, Target
 
 DS = "${DS_TEST-CLUSTER}"
 DATASOURCE = DS
 RATE = "$__rate_interval"
-TIKV = (
-    'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster",instance=~"$tikv_instance"'
-)
+POOL = 'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster"'
+TIKV = POOL + ',instance=~"$tikv_instance"'
+TIKV_ALL = ".*"
+KEYSPACE_ALL = ".*"
 LOGICAL = 'sharedpool_id="$tidb_cluster",tidb_cluster_id=~"$cluster_id"'
 TIDB_PROCESS = 'sharedpool_id="$tidb_cluster",component=~"worker-tidb|tidb",tidb_cluster_id=~"$cluster_id"'
 PD = 'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster",keyspace_name=~"$cluster_id"'
 FAIR = TIKV + ',name=~"unified-read.*",keyspace_id=~"$keyspace_id"'
+
+KEYSPACE_LAST_ACTIVE_TS = "tikv_yatp_pool_keyspace_last_active_ts"
+KEYSPACE_ID_QUERY = (
+    'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|'
+    "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count|"
+    f'{KEYSPACE_LAST_ACTIVE_TS}",{POOL},keyspace_id!="tail"}}, keyspace_id)'
+)
 
 
 def dispatch_wait_rate(suffix: str) -> str:
@@ -187,18 +196,20 @@ def render_panels(items: list[Section | Panel]) -> list[dict]:
 
     result: list[dict] = []
     next_y = 0
-    next_id = 1
+    reserved_ids = {
+        item.id for item in items if isinstance(item, Panel) and item.id is not None
+    }
+    panel_ids = (panel_id for panel_id in count(1) if panel_id not in reserved_ids)
     for layout in layouts:
         row_panel = layout.row_panel
         children = list(row_panel.panels)
         row_panel.panels = []
-        row_panel.id = next_id
-        next_id += 1
+        row_panel.id = next(panel_ids)
         row_panel.gridPos = GridPos(x=0, y=next_y, w=Layout.ROW_WIDTH, h=1)
         result.append(panel_json(row_panel))
         for child in children:
-            child.id = next_id
-            next_id += 1
+            if child.id is None:
+                child.id = next(panel_ids)
             child.gridPos = GridPos(
                 x=child.gridPos.x,
                 y=child.gridPos.y + next_y + 1,
@@ -210,7 +221,255 @@ def render_panels(items: list[Section | Panel]) -> list[dict]:
     return result
 
 
+def rate(metric: str, selector: str) -> str:
+    return f"rate({metric}{{{selector}}}[{RATE}])"
+
+
+def sum_rate(metric: str, selector: str, group_by: str) -> str:
+    return f"sum by ({group_by}) ({rate(metric, selector)})"
+
+
+def quantile(buckets: str, value: float = 0.99) -> str:
+    return f"histogram_quantile({value}, {buckets})"
+
+
+def keyspace_mapping() -> str:
+    """Return one selected KSID per name, with values normalized to one."""
+    scope = POOL + ',keyspace_id=~"[0-9]+",keyspace_name=~".+"'
+    labels = "keyspace_id, keyspace_name"
+    # Deduplicate pools and stores. If a name has two IDs, choose the ID with
+    # the most recent activity before applying the KSID selection.
+    latest = (
+        "topk by (keyspace_name) (1, "
+        f"max by ({labels}) ({KEYSPACE_LAST_ACTIVE_TS}{{{scope}}}))"
+    )
+    selected = f'{KEYSPACE_LAST_ACTIVE_TS}{{{scope},keyspace_id=~"$keyspace_id"}}'
+    return f"group by ({labels}) ({latest} and on ({labels}) {selected})"
+
+
+def is_all_selected(selection: str, all_value: str) -> str:
+    """Return a series only if the interpolated selection equals the All value."""
+    return (
+        f'label_replace(vector(1), "selection", "{selection}", "__name__", ".*")'
+        f' and on (selection) label_replace(vector(1), "selection", "{all_value}", "__name__", ".*")'
+    )
+
+
+def filter_tikv_stores(rates: str) -> str:
+    """Keep TiDB samples sent to the selected TiKV instances."""
+    # PD addresses start with the TiKV Pod name and can include a DNS suffix and port.
+    stores = (
+        f'group by (store) (pd_scheduler_store_status{{{POOL},type="region_count",'
+        'store!="",address=~"($tikv_instance)([.:].*)?"})'
+    )
+    # All must include stores with RPC samples even when PD has no mapping for them.
+    all_instances = is_all_selected("$tikv_instance", TIKV_ALL)
+    return (
+        f"(({rates}) and on() ({all_instances}))"
+        f" or on() (({rates}) and on (store) {stores})"
+    )
+
+
+def tenant_rate(
+    metric: str,
+    matchers: str = "",
+    dimensions: str = "",
+    *,
+    filter_by_tikv: bool = False,
+) -> str:
+    """Aggregate TiDB samples by KSID and keep unmapped names in the All view."""
+    source_dimensions = dimensions + (", store" if filter_by_tikv else "")
+    shared = sum_rate(
+        metric, LOGICAL + matchers, "tidb_cluster_id, keyspace_name" + source_dimensions
+    )
+    dedicated = rate(
+        metric,
+        'sharedpool_id="",keyspace_name!="",kubernetes_namespace=~".+"' + matchers,
+    )
+    namespaces = (
+        "group by (k8s_cluster, kubernetes_namespace) "
+        f'(tikv_engine_size_bytes{{{POOL},kubernetes_namespace=~".+"}})'
+    )
+    # TiDB reports the actual SYSTEM keyspace name. Use the logical cluster ID
+    # only for series that lack a keyspace name.
+    shared_names = f'label_join({shared}, "keyspace_lookup", ";", "keyspace_name", "tidb_cluster_id")'
+    rates = (
+        f'label_replace({shared_names}, "keyspace_name", "$1", "keyspace_lookup", ";(.+)")'
+        f" or on() sum by (keyspace_name{source_dimensions}) "
+        f"({dedicated} and on (k8s_cluster, kubernetes_namespace) {namespaces})"
+    )
+    if filter_by_tikv:
+        rates = filter_tikv_stores(rates)
+    mapping = keyspace_mapping()
+    mapped = (
+        f"sum by (keyspace_id{dimensions}) (({rates}) "
+        f"* on (keyspace_name) group_left (keyspace_id) ({mapping}))"
+    )
+    all_keyspaces = is_all_selected("$keyspace_id", KEYSPACE_ALL)
+    unmapped = (
+        f"sum by (keyspace_name{dimensions}) "
+        f"((({rates}) unless on (keyspace_name) ({mapping})) and on() ({all_keyspaces}))"
+    )
+    unmapped_display = (
+        f'label_replace({unmapped}, "keyspace_display", "$1 · unmapped", '
+        '"keyspace_name", "(.+)")'
+    )
+    return (
+        f'{mapped} or label_replace({unmapped_display}, "keyspace_display", "SYSTEM", '
+        '"keyspace_name", "SYSTEM")'
+    )
+
+
+def label_tail(expr: str) -> str:
+    return f'label_replace({expr}, "keyspace_display", "Tail", "keyspace_id", "tail")'
+
+
+def keyspace_target(
+    expr: str,
+    legend: str = "{{keyspace_display}}",
+    ref_id: str = "A",
+    *,
+    hide: bool = False,
+) -> Target:
+    display = (
+        f'label_replace(label_replace({expr}, "keyspace_display", "KSID-$1", "keyspace_id", "([0-9]+)"), '
+        '"keyspace_display", "SYSTEM", "keyspace_id", "16777214")'
+    )
+    result = target(label_tail(display), legend, ref_id=ref_id)
+    result.hide = hide
+    return result
+
+
+def keyspaces_table() -> Panel:
+    mapping = target(keyspace_mapping(), instant=True)
+    mapping.format = "table"
+    return set_layout_width(
+        Table(
+            # Use a new ID so inserting the table preserves existing panel links.
+            id=48,
+            title="Keyspaces",
+            dataSource=DATASOURCE,
+            targets=[mapping],
+            transformations=[
+                {
+                    "id": "organize",
+                    "options": {
+                        "excludeByName": {"Time": True, "Value": True},
+                        "indexByName": {"keyspace_id": 0, "keyspace_name": 1},
+                        "renameByName": {
+                            "keyspace_id": "Keyspace ID",
+                            "keyspace_name": "Keyspace Name",
+                        },
+                    },
+                }
+            ],
+        ),
+        24,
+    )
+
+
+def tenant_latency_panels(sql_latency: str) -> list[Panel]:
+    sql_read_write = panel(
+        "SQL Read and Write Latency by tenant (P99)",
+        12,
+        [
+            keyspace_target(
+                quantile(tenant_rate(sql_latency, ',sql_type="Select"', ", le")),
+                "{{keyspace_display}} · Read",
+            ),
+            keyspace_target(
+                quantile(
+                    tenant_rate(
+                        sql_latency,
+                        ',sql_type=~"Update|Insert|Delete|Commit"',
+                        ", le",
+                    )
+                ),
+                "{{keyspace_display}} · Write",
+                ref_id="B",
+            ),
+        ],
+        unit="s",
+        description="Read covers Select. Write combines Update, Insert, Delete and Commit samples before calculating the quantile.",
+    )
+    rpc_latency = "tidb_tikvclient_request_seconds_bucket"
+    read_rpc_types = "BatchGet|Cop|Get"
+    rpc = panel(
+        "TiKV RPC Latency by tenant (P99)",
+        12,
+        [
+            keyspace_target(
+                quantile(
+                    tenant_rate(
+                        rpc_latency,
+                        f',type=~"{read_rpc_types}"',
+                        ", type, le",
+                        filter_by_tikv=True,
+                    )
+                ),
+                "{{keyspace_display}} · {{type}}",
+            ),
+            keyspace_target(
+                quantile(
+                    tenant_rate(
+                        "tidb_tikvclient_rpc_net_latency_seconds_bucket",
+                        ',scope="false"',
+                        ", le",
+                        filter_by_tikv=True,
+                    )
+                ),
+                "{{keyspace_display}} · Network latency",
+                ref_id="B",
+                hide=True,
+            ),
+            keyspace_target(
+                quantile(
+                    tenant_rate(
+                        rpc_latency,
+                        f',type!~"{read_rpc_types}",type!=""',
+                        ", type, le",
+                        filter_by_tikv=True,
+                    )
+                ),
+                "{{keyspace_display}} · {{type}}",
+                ref_id="C",
+                hide=True,
+            ),
+        ],
+        unit="s",
+        description="RPC round-trip latency observed by TiDB for the selected TiKV instances, by tenant and request type. BatchGet, Cop and Get are shown by default. Other RPC types and network latency can be enabled in the panel queries. The network metric subtracts TiKV RPC wall time from the duration of non-internal requests that report server timing.",
+    )
+    sql_read_write.id = 40
+    rpc.id = 41
+    return [sql_read_write, rpc]
+
+
+def read_pool_rate_with_tail(metric: str) -> str:
+    keyspaces = sum_rate(metric, FAIR + ',keyspace_id!="tail"', "keyspace_id")
+    tail = sum_rate(metric, FAIR + ',keyspace_id="tail"', "keyspace_id")
+    return f"topk(10, {keyspaces}) or {tail}"
+
+
+def codec_offload_skips() -> Panel:
+    skips = sum_rate(
+        "tikv_rpc_worker_heavy_codec_offload_skipped_total",
+        TIKV + ',keyspace_id=~"$keyspace_id|^$"',
+        "keyspace_id, type, reason",
+    )
+    skips = f'label_replace({skips}, "keyspace_display", "Unknown keyspace", "keyspace_id", "^$")'
+    result = panel(
+        "YATP read pool Heavy Codec Offload Skipped Rate",
+        24,
+        [keyspace_target(skips, "{{keyspace_display}} · {{type}} · {{reason}}")],
+        unit="ops",
+        description="Rate of eligible heavy codecs routed to inline execution, by codec type and reason. Unknown keyspace series remain visible for every selection.",
+    )
+    result.id = 42
+    return result
+
+
 def dashboard() -> dict:
+    sql_latency = "tidb_server_handle_query_duration_seconds_bucket"
     latency_thresholds = [
         {"color": "green", "value": None},
         {"color": "yellow", "value": 0.1},
@@ -337,40 +596,27 @@ def dashboard() -> dict:
             ],
         ),
         panel(
-            "QPS by cluster",
+            "QPS by tenant",
             12,
             [
-                target(
-                    "topk(10, sum by (tidb_cluster_id) (rate(tidb_server_query_total{"
-                    + LOGICAL
-                    + ',result="OK"}['
-                    + RATE
-                    + "])))",
-                    "cluster-{{tidb_cluster_id}}",
+                keyspace_target(
+                    tenant_rate("tidb_server_query_total", ',result="OK"'),
                 )
             ],
             unit="ops",
-            description="Successful SQL throughput by logical cluster. All-cluster views are capped at Top 10; select a cluster for exact drill-down.",
+            description="Successful SQL queries per second by tenant.",
         ),
         panel(
-            "Latency by cluster",
+            "Latency by tenant",
             12,
             [
-                target(
-                    "topk(10, histogram_quantile(0.99, sum(rate(tidb_server_handle_query_duration_seconds_bucket{"
-                    + LOGICAL
-                    + "}["
-                    + RATE
-                    + "])) by (tidb_cluster_id, le)))",
-                    "P99 · cluster-{{tidb_cluster_id}}",
+                keyspace_target(
+                    quantile(tenant_rate(sql_latency, dimensions=", le")),
+                    "P99 · {{keyspace_display}}",
                 ),
-                target(
-                    "topk(10, histogram_quantile(0.90, sum(rate(tidb_server_handle_query_duration_seconds_bucket{"
-                    + LOGICAL
-                    + "}["
-                    + RATE
-                    + "])) by (tidb_cluster_id, le)))",
-                    "P90 · cluster-{{tidb_cluster_id}}",
+                keyspace_target(
+                    quantile(tenant_rate(sql_latency, dimensions=", le"), 0.90),
+                    "P90 · {{keyspace_display}}",
                     ref_id="B",
                 ),
             ],
@@ -510,6 +756,8 @@ def dashboard() -> dict:
             unit="Bps",
             description="Logical coprocessor response bytes returned from TiKV to TiDB by cluster. This is request-level logical throughput, not physical disk IO.",
         ),
+        *tenant_latency_panels(sql_latency),
+        keyspaces_table(),
         Section("TiKV Overview"),
         panel(
             "TiKV CPU",
@@ -693,26 +941,22 @@ def dashboard() -> dict:
             "CPU / wall · Top 10",
             12,
             [
-                target(
-                    "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "])))",
-                    "CPU · KSID-{{keyspace_id}}",
+                keyspace_target(
+                    read_pool_rate_with_tail(
+                        "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum",
+                    ),
+                    "CPU · {{keyspace_display}}",
                 ),
-                target(
-                    "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "])))",
-                    "wall · KSID-{{keyspace_id}}",
+                keyspace_target(
+                    read_pool_rate_with_tail(
+                        "tikv_yatp_pool_keyspace_task_wall_seconds_total",
+                    ),
+                    "wall · {{keyspace_display}}",
                     ref_id="B",
                 ),
             ],
             unit="short",
-            description="#5534 CPU and wall time rate for selected unified-read keyspaces. All-keyspace views are capped at Top 10 to control series cardinality.",
+            description="CPU and wall time rate for the ten busiest selected unified-read keyspaces. The All view also includes the shared Tail lane.",
             legend_placement="bottom",
         ),
         panel(
@@ -820,6 +1064,7 @@ def dashboard() -> dict:
             unit="short",
             description="#5534 active keyspace groups in each TiKV unified-read fair queue. This is a scheduling-scale guardrail, not CPU usage.",
         ),
+        codec_offload_skips(),
     ]
     return {
         "uid": "shared-resource-diagnosis",
@@ -865,13 +1110,13 @@ def dashboard() -> dict:
                     "label": "Keyspace ID",
                     "type": "query",
                     "datasource": DATASOURCE,
-                    "definition": 'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count",k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                    "definition": KEYSPACE_ID_QUERY,
                     "query": {
-                        "query": 'label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count",k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                        "query": KEYSPACE_ID_QUERY,
                         "refId": "StandardVariableQuery",
                     },
                     "includeAll": True,
-                    "allValue": ".*",
+                    "allValue": KEYSPACE_ALL,
                     "multi": True,
                     "current": {"text": "All", "value": ["$__all"]},
                     "sort": 1,
@@ -887,7 +1132,7 @@ def dashboard() -> dict:
                         "refId": "StandardVariableQuery",
                     },
                     "includeAll": True,
-                    "allValue": ".*",
+                    "allValue": TIKV_ALL,
                     "multi": True,
                     "current": {"text": "All", "value": ["$__all"]},
                     "sort": 1,
