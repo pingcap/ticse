@@ -79,9 +79,7 @@ use crate::{
     CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
     ReplicationService, ReplicationWorkerConfig, Result,
     apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
-    delegate::{
-        InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey, ScanCancelled,
-    },
+    delegate::{InitId, RegionDelegate, RequestId, RequestInfo, RequestKey, ScanCancelled},
     error::error_label,
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
@@ -672,11 +670,6 @@ impl ReplicationWorker {
                 }
                 self.handle_result(res.map_err(Into::into), "register_result");
             }
-            CdcMsg::SpawnScanLocks { snap_access } => {
-                tikv_util::set_current_region(snap_access.get_id());
-                let res = self.handle_spawn_scan_locks(snap_access);
-                self.handle_result(res, "spawn_scan_locks");
-            }
             CdcMsg::ScanLocksResult {
                 region_id,
                 locks,
@@ -894,9 +887,7 @@ impl ReplicationWorker {
         let tag = shard.tag();
         info!("{} cdc register", tag; "req" => ?request, "conn" => ?conn_id);
 
-        let (need_scan_locks, need_incremental_scan) = if let Some(delegate) =
-            self.region_delegates.get(&region_id)
-        {
+        if let Some(delegate) = self.region_delegates.get(&region_id) {
             if delegate.region_ver != request_ver {
                 // Delegate is stale. Return error to let client retry.
                 warn!("{} cdc register: delegate is stale", tag; "req" => ?request, "conn" => ?conn_id,
@@ -905,20 +896,10 @@ impl ReplicationWorker {
                 return Ok(());
             }
 
-            let need_scan_locks = delegate.resolver.is_none();
-            let check_duplicated = delegate.requests.check_duplicated(&request, conn_id);
-            if let Err(err) = &check_duplicated {
+            if let Err(err) = delegate.requests.check_duplicated(&request, conn_id) {
                 info!("{} cdc register: ignore duplicated request", tag; "err" => ?err);
+                return Ok(());
             }
-            (need_scan_locks, check_duplicated.is_ok())
-        } else {
-            // Create delegate after `flush_observer_region`.
-            // Otherwise, the new delegate would receive stale applied entries.
-            (true, true)
-        };
-
-        if !need_scan_locks && !need_incremental_scan {
-            return Ok(());
         }
         // Flush pending events before capturing the registration snapshot.
         self.apply_ctx.flush_observer_region(region_id);
@@ -929,40 +910,20 @@ impl ReplicationWorker {
                 return Ok(());
             }
         };
-        if need_scan_locks
-            && self
-                .tx
-                .send(CdcMsg::SpawnScanLocks {
-                    snap_access: snap_access.clone(),
-                })
-                .is_err()
-        {
+        if let Err(SendError(msg)) = self.tx.send(CdcMsg::SpawnRegisterHandler {
+            request,
+            conn_id,
+            snap_access,
+        }) {
+            let CdcMsg::SpawnRegisterHandler { request, .. } = msg else {
+                unreachable!()
+            };
             self.send_server_is_busy(
                 conn_id,
                 &request,
-                "handle_register: spawn scan locks failed".to_string(),
+                "handle_register: spawn handler failed".to_string(),
             );
-            return Err(box_err!("{} spawn scan locks failed", tag));
-        }
-        if need_incremental_scan {
-            if let Err(SendError(msg)) = self.tx.send(CdcMsg::SpawnRegisterHandler {
-                request,
-                conn_id,
-                snap_access,
-            }) {
-                let CdcMsg::SpawnRegisterHandler {
-                    request, conn_id, ..
-                } = msg
-                else {
-                    unreachable!()
-                };
-                self.send_server_is_busy(
-                    conn_id,
-                    &request,
-                    "handle_register: spawn handler failed".to_string(),
-                );
-                return Err(box_err!("{} spawn register handler failed", tag));
-            }
+            return Err(box_err!("{} spawn register handler failed", tag));
         }
         Ok(())
     }
@@ -990,8 +951,19 @@ impl ReplicationWorker {
         };
         let sink = conn.get_sink().clone();
 
+        // A previous resolver can fail while this registration is queued.
+        // Start the lock scan in the same worker turn that installs its delegate.
         let delegate = self.region_delegates.entry(region_id).or_insert_with(|| {
-            RegionDelegate::new(merged_store_id, region_id, snap_access.get_version())
+            let scan_id = InitId::allocate();
+            let mut handler = ScanLocksHandler::new(snap_access.clone(), self.tx.clone());
+            self.runtime
+                .spawn_blocking(move || handler.scan_locks(scan_id));
+            RegionDelegate::new(
+                merged_store_id,
+                region_id,
+                snap_access.get_version(),
+                scan_id,
+            )
         });
         if delegate.region_ver != request.get_region_epoch().get_version() {
             info!("{} cdc register: delegate version not match, skip", tag;
@@ -1151,36 +1123,6 @@ impl ReplicationWorker {
         info!("{} handle_register_result: initialized", tag;
             "pending_count" => events_count, "pending_bytes" => events_bytes,
             "conn" => ?conn_id, "request" => %request_id);
-        Ok(())
-    }
-
-    fn handle_spawn_scan_locks(&mut self, snap_access: SnapAccess) -> Result<()> {
-        let tag = snap_access.get_tag();
-        let merged_store_id = self.merged_store_id();
-        let region_id = snap_access.get_id();
-
-        let delegate = self.region_delegates.entry(region_id).or_insert_with(|| {
-            RegionDelegate::new(merged_store_id, region_id, snap_access.get_version())
-        });
-        if delegate.region_ver != snap_access.get_version() {
-            // There should be a coming `CdcMsg::AppliedAdmin` which will remove this stale
-            // delegate.
-            info!("{} handle_spawn_scan_locks: delegate is stale, skip", tag;
-                "delegate.ver" => delegate.region_ver);
-            return Ok(());
-        }
-
-        if delegate.resolver.is_none() {
-            debug!("{} cdc register: spawn scan locks", tag);
-            let scan_id = InitId::allocate();
-            delegate.resolver = Some(RegionResolver::new_pending(scan_id));
-            let mut locks_handler = ScanLocksHandler::new(snap_access, self.tx.clone());
-            self.runtime.spawn_blocking(move || {
-                locks_handler.scan_locks(scan_id);
-            });
-        } else {
-            info!("{} handle_spawn_scan_locks: duplicated, skip", tag);
-        }
         Ok(())
     }
 
@@ -2981,7 +2923,8 @@ mod tests {
             request_id: 23,
             ..Default::default()
         };
-        let mut delegate = RegionDelegate::new(1, 1, snap.get_version());
+        let current_scan = InitId::allocate();
+        let mut delegate = RegionDelegate::new(1, 1, snap.get_version(), current_scan);
         let (init_id, cancelled) = delegate.requests.add(&request, conn_id, true).unwrap();
         let (sink, mut drain) = cdc::channel(
             conn_id,
@@ -3023,8 +2966,6 @@ mod tests {
                 .state
                 .must_finish_initialize();
             let old_scan = InitId::allocate();
-            let current_scan = InitId::allocate();
-            delegate.resolver = Some(RegionResolver::new_pending(current_scan));
             let failure = || Err(Error::OtherError("lock scan failed".into()));
             delegate
                 .finish_scan_locks(old_scan, failure(), &conns)

@@ -224,11 +224,12 @@
     missing, the request is queued and resumed after on-demand shard loading.
 - If the delegate exists but the region version does not match, fail fast with
   `EpochNotMatch` to force TiCDC to retry.
-- Decide whether to scan locks and whether to run incremental scan.
+- Ignore duplicate subscriptions.
 - Flush the apply observer before taking the scan snapshot. A snapshot key
   failure returns `ServerIsBusy` to a new request. A blocked request keeps its
   `InitId` and retries on the next resolved-ts tick.
-- Spawn a lock scan if the delegate does not yet have a resolver.
+- Start the initial lock scan when the queued registration creates a delegate.
+  Both happen in one worker turn, even if a previous resolver just failed.
 - Spawn an incremental scan handler if this request is not a duplicate.
 - The incremental scan runs on the async runtime and respects a global
   semaphore to cap concurrency.

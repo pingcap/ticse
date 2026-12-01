@@ -930,7 +930,7 @@ fn test_duplicate_detect_returns_first_positioning_error() {
     use kvproto::import_sstpb::{DuplicateDetectRequest, ImportSstClient};
 
     let node_id = alloc_node_id();
-    let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, _| {}).build();
+    let cluster = ServerClusterBuilder::new(vec![node_id], |_, _| {}).build();
     let mut client = cluster.new_client();
     let key = crate::i_to_key_v1(1);
     cluster.wait_region_replicated(&key, 1);
@@ -959,13 +959,14 @@ fn test_duplicate_detect_returns_first_positioning_error() {
     request.set_start_key(key);
     let mut stream = import.duplicate_detect(&request).unwrap();
     let response = block_on(stream.next()).unwrap().unwrap();
-    assert!(response.has_key_error(), "{response:?}");
+    assert!(response.has_key_error(), "{:?}", response);
     assert!(
         response
             .get_key_error()
             .get_message()
             .contains("missing blob table"),
-        "{response:?}"
+        "{:?}",
+        response
     );
     assert!(block_on(stream.next()).is_none());
 }

@@ -479,13 +479,18 @@ pub(crate) struct RegionDelegate {
 }
 
 impl RegionDelegate {
-    pub(crate) fn new(merged_store_id: u64, region_id: u64, region_ver: u64) -> Self {
+    pub(crate) fn new(
+        merged_store_id: u64,
+        region_id: u64,
+        region_ver: u64,
+        scan_id: InitId,
+    ) -> Self {
         Self {
             merged_store_id,
             region_id,
             region_ver,
             requests: RegionRequests::default(),
-            resolver: None,
+            resolver: Some(RegionResolver::new_pending(scan_id)),
         }
     }
 

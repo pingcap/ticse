@@ -4195,7 +4195,8 @@ mod tests {
             let err = read(4, cache).unwrap_err();
             assert!(
                 err.to_string().contains("invalid MVCC user metadata"),
-                "{err}"
+                "{}",
+                err
             );
         }
     }

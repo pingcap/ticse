@@ -569,6 +569,49 @@ fn check_region_and_dry_run(fixture: &UnsafeRecoverFixture, target: &ManagedKeys
     fixture.wait_local_shards_present(&other_region_ids);
 }
 
+#[test]
+fn test_queued_cdc_registration_starts_its_own_resolver() {
+    use cdc::{CdcEvent, Conn, ConnId};
+    use futures::StreamExt;
+
+    let fixture = UnsafeRecoverFixture::new("queued_cdc_resolver");
+    let region = &fixture.primary.regions[0];
+    let conn_id = ConnId::new();
+    let quota = Arc::new(tikv_util::memory::MemoryQuota::new(16 << 20));
+    let (sink, mut drain) = cdc::channel(conn_id, 8, quota.clone());
+    fixture
+        .scheduler
+        .schedule(CdcMsg::OpenConn(Conn::new(conn_id, sink, "test".into())));
+    // Deliver the already queued registration after the previous delegate is gone.
+    // No other request will start a lock scan on this region.
+    fixture.scheduler.schedule(CdcMsg::SpawnRegisterHandler {
+        conn_id,
+        request: new_cdc_register_request(region, 23),
+        snap_access: fixture.rep_kv.get_snap_access(region.id).unwrap(),
+    });
+
+    block_on_timeout(
+        async {
+            let mut events = drain.drain();
+            while let Some((event, bytes)) = events.next().await {
+                quota.free(bytes);
+                match event {
+                    CdcEvent::ResolvedTs(ts) => {
+                        assert_eq!(ts.request_id, 23);
+                        assert!(ts.ts > 0 && ts.regions.contains(&region.id));
+                        return;
+                    }
+                    CdcEvent::Event(e) => assert!(!e.has_error(), "{:?}", e),
+                    CdcEvent::Barrier(_) => {}
+                }
+            }
+            panic!("connection closed before resolved-ts");
+        },
+        Duration::from_secs(WAIT_SECS as u64),
+    )
+    .expect("queued registration must advance resolved-ts");
+}
+
 fn check_active_cdc_request_cleanup(fixture: &UnsafeRecoverFixture, target: &ManagedKeyspace) {
     let target_region = target.regions[0].clone();
     let request_id = 1;

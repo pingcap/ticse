@@ -336,9 +336,6 @@ pub enum CdcMsg {
         init_id: InitId,
         err_opt: Option<cdc::Error>,
     },
-    SpawnScanLocks {
-        snap_access: SnapAccess,
-    },
     ScanLocksResult {
         region_id: u64,
         locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
