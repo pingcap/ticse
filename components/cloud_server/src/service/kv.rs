@@ -1165,8 +1165,15 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 };
                 // Retiring a whole keyspace must also revisit empty shards:
                 // encryption metadata or files hidden by DeletePrefix may remain.
-                if !cleanup_keyspace && !has_data_in_prefix!(snap, &prefix) {
-                    continue;
+                if !cleanup_keyspace {
+                    match has_data_in_prefix!(snap, &prefix) {
+                        Ok(false) => continue,
+                        Ok(true) => {}
+                        Err(err) => {
+                            set_snapshot_error(&mut resp, *region, "before", err.into());
+                            break;
+                        }
+                    }
                 }
 
                 let region = *region;
@@ -1236,10 +1243,13 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                                 break;
                             }
                         };
-                        if has_data_in_prefix!(snap, &prefix) {
-                            applied = false;
-                            break;
+                        match has_data_in_prefix!(snap, &prefix) {
+                            Ok(false) => continue,
+                            Ok(true) => {}
+                            Err(err) => set_snapshot_error(&mut resp, *region, "after", err.into()),
                         }
+                        applied = false;
+                        break;
                     }
                     tikv_util::set_current_region(0);
                     if resp.has_region_error() {

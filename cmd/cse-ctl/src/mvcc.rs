@@ -88,7 +88,7 @@ impl MvccConfig {
     }
 }
 
-pub fn execute_mvcc(args: MvccArgs) {
+pub fn execute_mvcc(args: MvccArgs) -> kvengine::Result<()> {
     let config = MvccConfig::from_args(&args);
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
@@ -133,12 +133,12 @@ pub fn execute_mvcc(args: MvccArgs) {
                 continue;
             }
 
-            let snap = shard.new_snap_access();
+            let snap = shard.try_new_snap_access()?;
             let mut iter = snap.new_iterator(WRITE_CF, false, true, None, false);
-            iter.seek(key);
+            iter.seek(key)?;
             while iter.valid() && iter.key() == key {
                 let um = UserMeta::from_slice(iter.user_meta());
-                let val = iter.val();
+                let val = iter.val()?;
                 println!(
                     "write key: {}, start_ts: {}, commit_ts: {}, value: {}",
                     hex::encode(key),
@@ -146,10 +146,10 @@ pub fn execute_mvcc(args: MvccArgs) {
                     um.commit_ts,
                     hex::encode(val)
                 );
-                iter.next();
+                iter.next()?;
             }
 
-            let lock_val = snap.get(LOCK_CF, key, 0);
+            let lock_val = snap.get(LOCK_CF, key, 0)?;
             if !lock_val.is_value_empty() {
                 match txn_types::parse_lock(lock_val.get_value()).unwrap() {
                     tikv_util::Either::Left(lock) => {
@@ -168,7 +168,7 @@ pub fn execute_mvcc(args: MvccArgs) {
             let mut extra_iter = snap.new_iterator(EXTRA_CF, false, true, None, false);
             // EXTRA_CF keys are `raw_key + ts_suffix`, so seeking by `raw_key`
             // works regardless of the ts suffix encoding.
-            extra_iter.seek(key);
+            extra_iter.seek(key)?;
             while extra_iter.valid() && extra_iter.key().starts_with(key) {
                 // Protective check: warn if we find a key prefixed by raw_key with wrong
                 // length (implies possible interleaving)
@@ -181,7 +181,7 @@ pub fn execute_mvcc(args: MvccArgs) {
                         log_wrappers::Value::key(key.as_slice()),
                         log_wrappers::Value::value(extra_iter.key())
                     );
-                    extra_iter.next();
+                    extra_iter.next()?;
                     continue;
                 }
 
@@ -192,10 +192,11 @@ pub fn execute_mvcc(args: MvccArgs) {
                     um.start_ts,
                     um.commit_ts,
                 );
-                extra_iter.next();
+                extra_iter.next()?;
             }
 
             break;
         }
     }
+    Ok(())
 }

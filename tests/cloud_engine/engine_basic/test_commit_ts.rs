@@ -550,7 +550,7 @@ fn test_table_scan_with_commit_ts() {
                 product.table_info().get_table_id(),
                 *id,
             ));
-            let item = snap.get(WRITE_CF, &key, read_ts);
+            let item = snap.get(WRITE_CF, &key, read_ts).unwrap();
             assert!(item.exists());
             let commit_ts = UserMeta::from_slice(item.user_meta()).commit_ts as i64;
             (*id, commit_ts)

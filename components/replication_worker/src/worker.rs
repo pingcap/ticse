@@ -2684,7 +2684,7 @@ impl RegisterHandler {
                 write_iter.next_async().await;
                 continue;
             }
-            let um = UserMeta::from_slice(val.user_meta());
+            let um = box_try!(UserMeta::try_from_slice(val.user_meta()));
             let mut event_row = EventRow::new();
             event_row.set_start_ts(um.start_ts);
             event_row.set_commit_ts(um.commit_ts);
@@ -2697,10 +2697,11 @@ impl RegisterHandler {
             event_row.set_value(val.get_value().to_vec());
             let mut outer_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
             outer_key.extend_from_slice(key.deref());
-            let old_value = self
-                .snap_access
-                .get_async(WRITE_CF, &outer_key, um.commit_ts - 1)
-                .await;
+            let old_value = box_try!(
+                self.snap_access
+                    .get_async(WRITE_CF, &outer_key, um.commit_ts - 1)
+                    .await
+            );
             if !old_value.get_value().is_empty() {
                 event_row.set_old_value(old_value.get_value().to_vec());
             }
@@ -2863,32 +2864,32 @@ impl ScanLocksHandler {
         let mut lock_iter = self
             .snap_access
             .new_iterator(LOCK_CF, false, false, None, false);
-        lock_iter.set_range(
+        box_try!(lock_iter.set_range(
             self.snap_access.clone_start_key(),
             self.snap_access.clone_end_key(),
-        );
+        ));
         while lock_iter.valid() {
             let inner_lock_key = &lock_iter.key()[keyspace_prefix_len..];
             if is_index_key(inner_lock_key) {
-                lock_iter.next();
+                box_try!(lock_iter.next());
                 continue;
             }
-            let lock_val = lock_iter.val();
+            let lock_val = box_try!(lock_iter.val());
             let lock = match parse_lock(lock_val).unwrap() {
                 tikv_util::Either::Left(lock) => lock,
                 tikv_util::Either::Right(_) => {
-                    lock_iter.next();
+                    box_try!(lock_iter.next());
                     continue;
                 }
             };
             if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
-                lock_iter.next();
+                box_try!(lock_iter.next());
                 continue;
             }
             let key = lock_iter.key()[keyspace_prefix_len..].to_vec();
             bytes += key.len() as u64 + mem::size_of::<TimeStamp>() as u64;
             self.locks.push((key, lock.ts));
-            lock_iter.next();
+            box_try!(lock_iter.next());
         }
 
         let takes = start_time.saturating_elapsed();

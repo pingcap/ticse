@@ -665,7 +665,7 @@ impl ReplicationService {
         let max_version = req.max_version.into();
         let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
 
-        let snap_access = shard.new_snap_access();
+        let snap_access = box_try!(shard.try_new_snap_access());
         let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(keyspace_id).len();
 
         let locks = match runtime
@@ -732,19 +732,21 @@ impl ReplicationService {
         limit: usize,
     ) -> Result<Vec<kvproto::kvrpcpb::LockInfo>> {
         let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
-        lock_iter.set_range(outer_start_key, outer_end_key);
+        box_try!(lock_iter.set_range(outer_start_key, outer_end_key));
         let mut locks = Vec::new();
         while lock_iter.valid() && locks.len() < limit {
             let key = lock_iter.key().to_vec();
             let inner_lock_key = &key[keyspace_prefix_len..];
             if is_index_key(inner_lock_key) {
-                lock_iter.next();
+                box_try!(lock_iter.next());
                 continue;
             }
-            let lock_or_shared = box_try!(txn_types::parse_lock(lock_iter.val()).map_err(|e| {
-                debug_assert!(false, "failed to parse lock: {:?}", e);
-                e
-            }));
+            let lock_or_shared = box_try!(
+                txn_types::parse_lock(box_try!(lock_iter.val())).map_err(|e| {
+                    debug_assert!(false, "failed to parse lock: {:?}", e);
+                    e
+                })
+            );
             if let Either::Left(lock) = lock_or_shared {
                 // Only Put/Delete locks need to be resolved.
                 if lock.ts <= max_version
@@ -753,7 +755,7 @@ impl ReplicationService {
                     locks.push(lock.into_lock_info(key));
                 }
             }
-            lock_iter.next();
+            box_try!(lock_iter.next());
         }
         Ok(locks)
     }
@@ -932,15 +934,16 @@ impl Tikv for ReplicationService {
         let scan_range =
             Self::build_bounded_scan_range(&shard, req.get_start_key(), req.get_end_key());
         let read_ts = Some(req.get_version());
-        let snap_access = shard.new_snap_access();
+        let snap_access = shard.try_new_snap_access();
         let task = async move {
             tikv_util::set_current_region(region_id);
+            let snap_access = snap_access?;
             // TODO: handle locks.
             let mut iter = snap_access
                 .new_iterator_async(WRITE_CF, false, false, read_ts, false)
                 .await;
             iter.set_range_async(scan_range.outer_start_key, scan_range.outer_end_key)
-                .await;
+                .await?;
             let mut kv_pairs = vec![];
             let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(shard.keyspace_id).len();
             while iter.valid() {
@@ -951,22 +954,29 @@ impl Tikv for ReplicationService {
                 let key = iter.key();
                 // trim keyspace prefix.
                 kv_pair.set_key(key[keyspace_prefix_len..].to_vec());
-                let val = iter.val();
+                let val = iter.val()?;
                 if val.is_empty() {
-                    iter.next_async().await;
+                    iter.next_async().await?;
                     continue;
                 }
                 kv_pair.set_value(val.to_vec());
                 kv_pairs.push(kv_pair);
-                iter.next_async().await;
+                iter.next_async().await?;
             }
             resp.set_pairs(kv_pairs.into());
-            resp
+            Ok::<_, kvengine::Error>(resp)
         };
         let resp = self.runtime.spawn(tikv_util::init_task_local(task));
         let fut = async move {
             match resp.await {
-                Ok(resp) => sink.success(resp).await,
+                Ok(Ok(resp)) => sink.success(resp).await,
+                Ok(Err(err)) => {
+                    sink.fail(RpcStatus::with_message(
+                        RpcStatusCode::INTERNAL,
+                        err.to_string(),
+                    ))
+                    .await
+                }
                 Err(err) if err.is_panic() => {
                     panic!("kv_scan panic");
                 }
@@ -1004,25 +1014,33 @@ impl Tikv for ReplicationService {
                 return;
             }
         };
-        let snap_access = shard.new_snap_access();
+        let snap_access = shard.try_new_snap_access();
         let key = Self::prepend_keyspace_prefix(&shard, req.get_key()).unwrap();
         let task = async move {
             tikv_util::set_current_region(region_id);
+            let snap_access = snap_access?;
             // TODO: handle locks.
             let item = snap_access
                 .get_async(WRITE_CF, &key, req.get_version())
-                .await;
+                .await?;
             if !item.get_value().is_empty() {
                 resp.set_value(item.get_value().to_vec());
             } else {
                 resp.set_not_found(true);
             }
-            resp
+            Ok::<_, kvengine::Error>(resp)
         };
         let resp = self.runtime.spawn(tikv_util::init_task_local(task));
         let fut = async move {
             match resp.await {
-                Ok(resp) => sink.success(resp).await,
+                Ok(Ok(resp)) => sink.success(resp).await,
+                Ok(Err(err)) => {
+                    sink.fail(RpcStatus::with_message(
+                        RpcStatusCode::INTERNAL,
+                        err.to_string(),
+                    ))
+                    .await
+                }
                 Err(err) if err.is_panic() => {
                     panic!("kv_get panic");
                 }

@@ -124,7 +124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         CheckTable(args) => {
             execute_check_table(args);
         }
-        Mvcc(args) => execute_mvcc(args),
+        Mvcc(args) => execute_mvcc(args)?,
         Show(args) => {
             execute_show(args)?;
         }

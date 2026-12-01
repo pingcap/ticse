@@ -382,7 +382,8 @@ impl EventBuilder {
             let old_item = self
                 .snap_access
                 .get_async(WRITE_CF, &keyspace_key, row.commit_ts - 1)
-                .await;
+                .await
+                .expect("CDC apply must deliver the old value");
             if !old_item.get_value().is_empty() {
                 row.set_old_value(old_item.get_value().to_vec());
             }

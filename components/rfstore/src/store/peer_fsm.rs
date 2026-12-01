@@ -2759,7 +2759,10 @@ impl<'a> PeerMsgHandler<'a> {
             }
         };
         let mut iter = snap.new_iterator(0, false, false, None, true);
-        iter.rewind();
+        if let Err(err) = iter.rewind() {
+            warn!("skip split scan"; "tag" => self.peer.tag(), "err" => ?err);
+            return;
+        }
         let mut i = 0;
         let mut keys = vec![];
         while iter.valid() {
@@ -2767,7 +2770,10 @@ impl<'a> PeerMsgHandler<'a> {
                 keys.push(Key::from_raw(iter.key()).into_encoded());
             }
             i += 1;
-            iter.next();
+            if let Err(err) = iter.next() {
+                warn!("skip split scan"; "tag" => self.peer.tag(), "err" => ?err);
+                return;
+            }
         }
         if i <= split_max_keys {
             return;

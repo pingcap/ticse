@@ -617,14 +617,14 @@ impl BackupReader {
         Ok(meta_writer.finish())
     }
 
-    fn get_snap(&self, meta: &ShardMeta) -> SnapAccess {
+    fn get_snap(&self, meta: &ShardMeta) -> Result<SnapAccess, String> {
         if let Some(shard) = self.kv.get_shard(meta.id) {
-            return shard.new_snap_access();
+            return shard.try_new_snap_access().map_err(|e| e.to_string());
         }
         let cached = self.snap_cache.lock().unwrap().clone();
         if let Some(snap) = cached {
             if snap.get_id() == meta.id {
-                return snap;
+                return Ok(snap);
             }
         }
         let runtime = self.snap_ctx.dfs.get_runtime();
@@ -638,10 +638,10 @@ impl BackupReader {
                 &snapshot,
                 MemoryLimiter::new(u64::MAX, None),
             ))
-            .unwrap();
+            .map_err(|e| e.to_string())?;
         let mut guard = self.snap_cache.lock().unwrap();
         *guard = Some(snap.clone());
-        snap
+        Ok(snap)
     }
 
     fn iterate<F>(&self, start: &[u8], end: &[u8], mut f: F) -> Result<(), String>
@@ -661,9 +661,9 @@ impl BackupReader {
             if meta.range.outer_start.chunk() >= end {
                 return Ok(());
             }
-            let snap = self.get_snap(meta);
+            let snap = self.get_snap(meta)?;
             let mut it = snap.new_iterator(0, false, false, Some(self.ts), false);
-            it.seek(seek_key);
+            it.seek(seek_key).map_err(|err| err.to_string())?;
             while it.valid() {
                 if it.key() >= end {
                     return Ok(());
@@ -671,11 +671,11 @@ impl BackupReader {
                 key_buf.truncate(0);
                 key_buf.extend_from_slice(it.key());
                 let um = UserMeta::from_slice(it.user_meta());
-                let val = it.val();
+                let val = it.val().map_err(|err| err.to_string())?;
                 if !val.is_empty() && !f(&key_buf, um, val) {
                     return Ok(());
                 }
-                it.next();
+                it.next().map_err(|err| err.to_string())?;
             }
             seek_key = meta.range.outer_end.chunk();
         }
