@@ -921,6 +921,45 @@ lazy_static! {
 }
 
 lazy_static! {
+    pub static ref ENGINE_COPROCESSOR_STREAMING_RESIDENT_BYTES: IntGaugeVec =
+        register_int_gauge_vec!(
+            "kv_engine_coprocessor_streaming_resident_bytes",
+            "Resident bytes in coprocessor segment prefetch buffers",
+            &["req_type"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COPROCESSOR_STREAMING_FETCHED_BYTES_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_coprocessor_streaming_fetched_bytes_total",
+            "Bytes fetched from DFS for streamed coprocessor snapshots",
+            &["req_type"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COPROCESSOR_STREAMING_WAIT_SECONDS: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_coprocessor_streaming_wait_seconds",
+            "Time a coprocessor read waited for a prefetched segment",
+            &["req_type"],
+            exponential_buckets(0.0005, 2.0, 20).unwrap()
+        )
+        .unwrap();
+    pub static ref ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_coprocessor_streaming_backward_read_total",
+            "Coprocessor segment reads behind the prefetch cursor",
+            &["req_type"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_coprocessor_streaming_decision_total",
+            "Coprocessor snapshot streaming decisions",
+            &["req_type", "reason"]
+        )
+        .unwrap();
+}
+
+lazy_static! {
     pub static ref ENGINE_IA_MEMORY_STORE_BACKING_BYTES: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_ia_memory_store_backing_bytes",
         "Live IA payload backing, including readers after eviction",

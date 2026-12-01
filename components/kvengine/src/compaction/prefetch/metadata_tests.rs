@@ -30,7 +30,7 @@ use hyper::{
 };
 use tokio::{runtime::Runtime, sync::Semaphore};
 
-use super::{download_metas, metrics_test_lock};
+use super::{StreamingMetrics, download_metas, metrics_test_lock};
 use crate::{
     FileMeta,
     dfs::{self, Dfs, FileType, InMemFs, Options},
@@ -122,6 +122,7 @@ fn test_metadata_batch_preserves_order_and_read_options() {
                 FileType::Blob,
                 Options::default().with_shard(7, 8).with_end_off(128),
                 dfs.clone(),
+                StreamingMetrics::Compaction,
             ),
         )
         .await
@@ -165,6 +166,7 @@ fn test_metadata_batch_failure_drops_pending_sibling_reads() {
                 FileType::Sst,
                 Options::default(),
                 dfs.clone(),
+                StreamingMetrics::Compaction,
             ),
         )
         .await
@@ -227,9 +229,15 @@ fn test_metadata_connection_progresses_while_compaction_runtime_is_busy() {
     let warm_dfs = dfs.clone();
     let worker = compute.spawn(async move {
         // Open the pooled connection through the production metadata path.
-        let metas = download_metas(&[input(1)], FileType::Sst, Options::default(), warm_dfs)
-            .await
-            .unwrap();
+        let metas = download_metas(
+            &[input(1)],
+            FileType::Sst,
+            Options::default(),
+            warm_dfs,
+            StreamingMetrics::Compaction,
+        )
+        .await
+        .unwrap();
         assert_eq!(metas, vec![Bytes::from_static(b"meta")]);
         busy_tx.send(()).unwrap();
         // A non-yielding compaction poll holds the sole compute worker. The

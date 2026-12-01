@@ -46,7 +46,7 @@ use txn_types::LockOrSharedLocks;
 
 use crate::{
     columnar_cancel::{self, Cancellation},
-    context::{IaCtx, SnapCtx},
+    context::{IaCtx, SnapCtx, SnapshotStreamPlan},
     dfs::FileType,
     ia::types::FileSegmentIdent,
     limiter::RegionLimiter,
@@ -94,6 +94,115 @@ const MEM_DATA_FORMAT_V2: u32 = 2;
 ///
 /// Unlike V1/V2, V3 stores raw entries (including tombstones) for every CF.
 pub const ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION: u32 = 3;
+
+fn blob_overlaps_coprocessor_ranges(meta: &FileMeta, ranges: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    let file_bound = DataBound::new(
+        InnerKey::from_inner_buf(&meta.smallest),
+        InnerKey::from_inner_buf(&meta.biggest),
+        true,
+    );
+    ranges.iter().any(|(start, end)| {
+        file_bound.overlap_bound(DataBound::new(
+            InnerKey::from_outer_key(start),
+            InnerKey::from_outer_end_key(end),
+            false,
+        ))
+    })
+}
+
+fn plan_coprocessor_streaming(
+    snapshot: &pb::Snapshot,
+    ranges: &[(Vec<u8>, Vec<u8>)],
+    min_streamed_input_size: u64,
+) -> std::result::Result<SnapshotStreamPlan, &'static str> {
+    // Streamed blob windows only move forward, so the scan must visit keys in
+    // ascending order: each range non-empty and ending at or before the next.
+    if ranges.is_empty()
+        || ranges
+            .iter()
+            .any(|(start, end)| !end.is_empty() && start >= end)
+        || ranges
+            .windows(2)
+            .any(|pair| pair[0].1.is_empty() || pair[0].1 > pair[1].0)
+    {
+        return Err("ranges_not_monotonic");
+    }
+    let blob_tables: Vec<_> = snapshot
+        .get_blob_creates()
+        .iter()
+        .map(|blob| (blob.id, FileMeta::from_blob_table(blob)))
+        .filter(|(_, meta)| {
+            meta.can_stream_for_compaction() && blob_overlaps_coprocessor_ranges(meta, ranges)
+        })
+        .collect();
+    let data_size = blob_tables
+        .iter()
+        .map(|(_, meta)| meta.table_meta_off as u64)
+        .sum::<u64>();
+    if data_size == 0 {
+        return Err("no_streamable_input");
+    }
+    if data_size < min_streamed_input_size {
+        return Err("below_min_size");
+    }
+    // SSTs stay whole: region buckets keep a request's SST bytes small. The
+    // bottom write-CF level only sizes blob read-ahead, as in a Major.
+    let write_ssts = || {
+        snapshot
+            .get_table_creates()
+            .iter()
+            .filter(|table| table.cf == WRITE_CF as i32 && table.level > 0)
+    };
+    let bottom_level = write_ssts().map(|table| table.level).max();
+    let bottom_ssts = write_ssts()
+        .filter(|table| Some(table.level) == bottom_level)
+        .map(|table| (table.id, FileMeta::from_table(table)))
+        .collect();
+    Ok(SnapshotStreamPlan {
+        bottom_ssts,
+        blob_tables,
+        data_size,
+    })
+}
+
+fn retain_overlapping_blob_tables(snapshot: &mut pb::Snapshot, ranges: &[(Vec<u8>, Vec<u8>)]) {
+    let blob_creates = snapshot
+        .take_blob_creates()
+        .into_iter()
+        .filter(|blob| blob_overlaps_coprocessor_ranges(&FileMeta::from_blob_table(blob), ranges))
+        .collect::<Vec<_>>()
+        .into();
+    snapshot.set_blob_creates(blob_creates);
+    let retained: HashSet<_> = snapshot
+        .get_blob_creates()
+        .iter()
+        .map(|blob| blob.id)
+        .collect();
+    snapshot.blob_id_map.retain(|_, id| retained.contains(id));
+}
+
+fn configure_snapshot_streaming(ctx: &SnapCtx, change_set: &mut pb::ChangeSet) -> SnapCtx {
+    let mut snapshot_ctx = ctx.clone();
+    let Some(streaming) = snapshot_ctx.coprocessor_streaming.as_mut() else {
+        return snapshot_ctx;
+    };
+    match plan_coprocessor_streaming(
+        change_set.get_snapshot(),
+        &streaming.ranges,
+        streaming.min_streamed_input_size,
+    ) {
+        Ok(plan) => {
+            retain_overlapping_blob_tables(change_set.mut_snapshot(), &streaming.ranges);
+            streaming.plan = Some(plan);
+        }
+        Err(reason) => {
+            ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL
+                .with_label_values(&[streaming.req_type, reason])
+                .inc();
+        }
+    }
+    snapshot_ctx
+}
 
 #[derive(Serialize, Deserialize)]
 struct MemTableRowV3 {
@@ -280,11 +389,20 @@ impl SnapAccess {
             return Err(Error::RemoteRead("no snapshot in change set".to_string()));
         }
 
+        let snapshot_ctx = configure_snapshot_streaming(ctx, &mut change_set);
         let snap = change_set.get_snapshot();
 
         let mut tables_size = mem_table_data.len();
         if matches!(ctx.ia_ctx, IaCtx::Disabled(_)) {
             tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
+            if let Some(plan) = snapshot_ctx
+                .coprocessor_streaming
+                .as_ref()
+                .and_then(|s| s.plan.as_ref())
+            {
+                // Streamed blob data is reserved later, as prefetch windows.
+                tables_size -= plan.data_size as usize;
+            }
         }
         let mut admission = memory_limiter.acquire(tables_size as u64);
         if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, &ctx.ia_ctx) {
@@ -328,7 +446,9 @@ impl SnapAccess {
             encryption_key.clone(),
         )
         .await?;
-        let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
+        let snap =
+            Self::from_change_set_and_memtable_data(tag, &snapshot_ctx, change_set, mem_tbls)
+                .await?;
         Ok((snap, mem_limiter_guard))
     }
 
@@ -624,6 +744,7 @@ pub struct SnapAccessCore {
     fts_prepared_doc_cache: FtsPreparedDocCache,
     is_sync: bool,
     read_columnar: bool,
+    _streaming_guard: Option<MemoryLimiterGuard>,
 }
 
 impl SnapAccessCore {
@@ -671,6 +792,7 @@ impl SnapAccessCore {
             fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
+            _streaming_guard: None,
         }
     }
 
@@ -681,8 +803,10 @@ impl SnapAccessCore {
         mem_tbls: Vec<CfTable>,
         write_cf_only: bool,
     ) -> Result<Self> {
-        let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, write_cf_only).await?;
+        let (shard, streaming_guard) =
+            Shard::from_change_set(tag, ctx, change_set, mem_tbls, write_cf_only).await?;
         let mut ret = Self::new(&shard);
+        ret._streaming_guard = streaming_guard;
         ret.fts_delta_cache = ctx.fts_delta_cache.clone();
         ret.fts_prepared_doc_cache = ctx.fts_prepared_doc_cache.clone();
         Ok(ret)
@@ -5780,7 +5904,9 @@ impl EntryChecker for TxnFileConstraintChecker<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, iter::Iterator, ops::Deref, sync::Arc};
+    use std::{
+        collections::BTreeMap, iter::Iterator, ops::Deref, panic::AssertUnwindSafe, sync::Arc,
+    };
 
     use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
@@ -5788,7 +5914,7 @@ mod tests {
         EncryptionKey, EncryptionKeyManager, EncryptionState, MasterKey, MasterKeyConfig,
         ToEncryptionState,
     };
-    use futures::executor::block_on;
+    use futures::{FutureExt, executor::block_on};
     use kvenginepb::{TableCreate, TxnFileRefs};
     use proptest::prelude::*;
     use protobuf::Message;
@@ -5800,8 +5926,10 @@ mod tests {
         GLOBAL_SHARD_END_KEY, IoType, LOCK_CF, NUM_CFS, STORAGE_CLASS_KEY, Shard, ShardRange,
         SnapAccess, TERM_KEY, TXN_FILE_REF, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
+        compaction::prefetch::metrics_test_lock,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, FileType, InMemFs},
+        metrics::ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL,
         read::{MEM_DATA_FORMAT_V2, ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION},
         shard::{
             ShardCf, ShardCfBuilder, ShardDataBuilder, get_shard_property, set_shard_property,
@@ -5831,6 +5959,345 @@ mod tests {
 
     const KEYSPACE_ID: u32 = 42;
     const TERM: u64 = 11;
+
+    #[test]
+    fn test_coprocessor_streaming_plan_streams_only_overlapping_blobs() {
+        let mut snapshot = kvenginepb::Snapshot::default();
+        snapshot.mut_table_creates().push(TableCreate {
+            id: 1,
+            cf: WRITE_CF as i32,
+            level: 1,
+            meta_offset: 100,
+            ..Default::default()
+        });
+        snapshot.mut_table_creates().push(TableCreate {
+            id: 2,
+            cf: WRITE_CF as i32,
+            level: 2,
+            meta_offset: 200,
+            ..Default::default()
+        });
+        snapshot.mut_blob_creates().push(kvenginepb::BlobCreate {
+            id: 3,
+            smallest: b"b".to_vec(),
+            biggest: b"c".to_vec(),
+            meta_offset: 30,
+            ..Default::default()
+        });
+        snapshot.mut_blob_creates().push(kvenginepb::BlobCreate {
+            id: 4,
+            smallest: b"x".to_vec(),
+            biggest: b"z".to_vec(),
+            meta_offset: 40,
+            ..Default::default()
+        });
+        let ranges = vec![(b"a".to_vec(), b"m".to_vec())];
+        let plan = super::plan_coprocessor_streaming(&snapshot, &ranges, 30).unwrap();
+        assert_eq!(plan.data_size, 30);
+        // SSTs are not streamed; the bottom level only sizes blob read-ahead.
+        assert_eq!(
+            plan.bottom_ssts
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(
+            plan.blob_tables
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        snapshot.blob_id_map.insert(3, 3);
+        snapshot.blob_id_map.insert(4, 4);
+        let mut filtered = snapshot.clone();
+        super::retain_overlapping_blob_tables(&mut filtered, &ranges);
+        assert_eq!(filtered.get_blob_creates().len(), 1);
+        assert_eq!(filtered.get_blob_creates()[0].id, 3);
+        assert_eq!(filtered.blob_id_map.len(), 1);
+        assert_eq!(filtered.blob_id_map.get(&3), Some(&3));
+        assert_eq!(
+            super::estimate_tables_size_from_snapshot(&filtered, PrepareType::SstOnly)
+                - plan.data_size as usize,
+            300
+        );
+        assert_eq!(
+            super::plan_coprocessor_streaming(&snapshot, &ranges, 31).unwrap_err(),
+            "below_min_size"
+        );
+        // Request ends are exclusive; blob maximum keys are inclusive.
+        assert_eq!(
+            super::plan_coprocessor_streaming(&snapshot, &[(b"a".to_vec(), b"b".to_vec())], 0)
+                .unwrap_err(),
+            "no_streamable_input"
+        );
+        for (start, end, expected_blob_ids) in [("c", "d", vec![3]), ("d", "", vec![4])] {
+            let ranges = vec![(start.as_bytes().to_vec(), end.as_bytes().to_vec())];
+            let plan = super::plan_coprocessor_streaming(&snapshot, &ranges, 0).unwrap();
+            assert_eq!(
+                plan.blob_tables
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>(),
+                expected_blob_ids,
+                "request range [{start}, {end})"
+            );
+        }
+        assert_eq!(
+            super::plan_coprocessor_streaming(
+                &snapshot,
+                &[
+                    (b"m".to_vec(), b"z".to_vec()),
+                    (b"a".to_vec(), b"b".to_vec())
+                ],
+                0
+            )
+            .unwrap_err(),
+            "ranges_not_monotonic"
+        );
+        assert_eq!(
+            super::plan_coprocessor_streaming(
+                &snapshot,
+                &[
+                    (b"a".to_vec(), b"m".to_vec()),
+                    (b"l".to_vec(), b"z".to_vec())
+                ],
+                0
+            )
+            .unwrap_err(),
+            "ranges_not_monotonic"
+        );
+    }
+
+    fn coprocessor_streaming_blob_snapshot()
+    -> (SnapCtx, kvenginepb::ChangeSet, Vec<(Vec<u8>, Vec<u8>)>) {
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let memory_limiter = MemoryLimiter::new(u64::MAX, None);
+        let ctx = SnapCtx {
+            txn_chunk_manager: TxnChunkManager::new(
+                vec![],
+                dfs.clone(),
+                BlockCache::None,
+                None,
+                with_pool_size(2),
+                TxnChunkManagerConfig::default(),
+            ),
+            dfs: dfs.clone(),
+            master_key: MasterKey::new(&[1; 32]),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            ia_ctx: IaCtx::disabled(&Default::default()),
+            prepare_type: PrepareType::SstOnly,
+            prepare_on_caller: false,
+            read_columnar: false,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+            coprocessor_streaming: Some(crate::context::CoprocessorStreaming {
+                segment_fetcher: crate::compaction::prefetch::SegmentFetcher::new(dfs.clone(), 2),
+                segment_size: 4096,
+                min_streamed_input_size: 0,
+                ranges: vec![(b"key000".to_vec(), b"key020".to_vec())],
+                req_type: "checksum",
+                memory_limiter,
+                plan: None,
+            }),
+        };
+        let mut blob_builder = BlobTableBuilder::new(2, NO_COMPRESSION, 0, 0, 1024, None);
+        let mut sst_builder = new_table_builder_for_test(1);
+        let mut expected = vec![];
+        for i in 0..20 {
+            let key = format!("key{:03}", i).into_bytes();
+            let value = format!("value{:03}", i).repeat(512).into_bytes();
+            let blob_ref = blob_builder
+                .add_blob(InnerKey::from_inner_buf(&key), 10, &value, None)
+                .unwrap();
+            let mut val = table::Value::new_with_meta_version(OP_PUT, 10, 0, b"");
+            val.set_blob_ref();
+            sst_builder
+                .add(InnerKey::from_inner_buf(&key), &val, Some(blob_ref))
+                .unwrap();
+            expected.push((key, value));
+        }
+        let mut sst_data = vec![];
+        let built = sst_builder.finish(0, &mut sst_data).unwrap();
+        let blob_data = blob_builder.finish();
+        block_on(dfs.create(1, sst_data.into(), dfs::Options::default())).unwrap();
+        block_on(dfs.create(2, blob_data, dfs::Options::default())).unwrap();
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.shard_id = 1;
+        change_set.shard_ver = 1;
+        let snapshot = change_set.mut_snapshot();
+        snapshot.outer_start = b"a".to_vec();
+        snapshot.outer_end = b"z".to_vec();
+        snapshot.mut_table_creates().push(TableCreate {
+            id: 1,
+            cf: WRITE_CF as i32,
+            level: 1,
+            meta_offset: built.meta_offset,
+            smallest: built.smallest,
+            biggest: built.biggest,
+            ..Default::default()
+        });
+        snapshot.mut_blob_creates().push(kvenginepb::BlobCreate {
+            id: 2,
+            smallest: b"key000".to_vec(),
+            biggest: b"key019".to_vec(),
+            meta_offset: blob_builder.meta_offset() as u32,
+            ..Default::default()
+        });
+
+        (ctx, change_set, expected)
+    }
+
+    #[test]
+    fn test_coprocessor_streaming_reads_blobs_and_releases_admission() {
+        use crate::compaction::prefetch::open_coprocessor_inputs;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let (mut ctx, mut change_set, expected) = coprocessor_streaming_blob_snapshot();
+        let settings = ctx.coprocessor_streaming.take();
+        let memory_limiter = settings.as_ref().unwrap().memory_limiter.clone();
+        // Whole-file and streamed snapshots must return identical blob values.
+        for streaming in [false, true] {
+            if streaming {
+                ctx.coprocessor_streaming = settings.clone();
+                // This object does not exist. Opening it would fail the test.
+                change_set
+                    .mut_snapshot()
+                    .mut_blob_creates()
+                    .push(kvenginepb::BlobCreate {
+                        id: 3,
+                        smallest: b"x".to_vec(),
+                        biggest: b"y".to_vec(),
+                        meta_offset: 100,
+                        ..Default::default()
+                    });
+                change_set.mut_snapshot().blob_id_map.insert(2, 2);
+                change_set.mut_snapshot().blob_id_map.insert(3, 3);
+            }
+            let (snapshot, first_guard) = block_on(SnapAccess::construct_snapshot(
+                "streaming-blobs",
+                &ctx,
+                &[],
+                &change_set.write_to_bytes().unwrap(),
+                memory_limiter.clone(),
+            ))
+            .unwrap();
+            assert_eq!(snapshot.core.is_sync(), !streaming);
+            let got = block_on(async {
+                let mut iter = snapshot.new_delta_iterator_async(false, 0).await;
+                let mut got = vec![];
+                iter.rewind_async().await;
+                while iter.valid() {
+                    got.push((iter.key().to_vec(), iter.val().to_vec()));
+                    iter.next_async().await;
+                }
+                got
+            });
+            assert_eq!(got, expected);
+            if streaming {
+                let settings = ctx.coprocessor_streaming.as_ref().unwrap();
+                let plan = super::plan_coprocessor_streaming(
+                    change_set.get_snapshot(),
+                    &settings.ranges,
+                    0,
+                )
+                .unwrap();
+                let inputs = block_on(open_coprocessor_inputs(
+                    &settings.segment_fetcher,
+                    settings.segment_size,
+                    &plan.bottom_ssts,
+                    &plan.blob_tables,
+                    dfs::Options::default(),
+                    "checksum",
+                ))
+                .unwrap();
+                let expected_memory = inputs.max_prefetched_bytes;
+                drop(first_guard);
+                assert_eq!(memory_limiter.used(), expected_memory);
+                let clone = snapshot.clone();
+                drop(snapshot);
+                assert_eq!(memory_limiter.used(), expected_memory);
+                drop(clone);
+            } else {
+                drop(snapshot);
+                drop(first_guard);
+            }
+            assert_eq!(memory_limiter.used(), 0);
+        }
+    }
+
+    #[test]
+    fn test_coprocessor_blob_scan_backward_read_panics_and_is_counted() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let (ctx, change_set, expected) = coprocessor_streaming_blob_snapshot();
+        let streaming = ctx.coprocessor_streaming.as_ref().unwrap();
+        let (snapshot, _guard) = runtime
+            .block_on(SnapAccess::construct_snapshot(
+                "streaming-backward-read",
+                &ctx,
+                &[],
+                &change_set.write_to_bytes().unwrap(),
+                streaming.memory_limiter.clone(),
+            ))
+            .unwrap();
+        let backward_reads = ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
+            .with_label_values(&[streaming.req_type]);
+        let before = backward_reads.get();
+        let mut iter = runtime.block_on(snapshot.new_delta_iterator_async(false, 0));
+        runtime.block_on(iter.seek_async(&expected[10].0));
+        assert_eq!(iter.key(), expected[10].0.as_slice());
+        assert_eq!(iter.val(), expected[10].1.as_slice());
+
+        let failed_read =
+            runtime.block_on(AssertUnwindSafe(iter.seek_async(&expected[0].0)).catch_unwind());
+        failed_read.unwrap_err();
+        assert_eq!(backward_reads.get(), before + 1);
+    }
+
+    #[test]
+    fn test_coprocessor_streaming_admission_failures_release_memory() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _enter = runtime.enter();
+        let (mut ctx, mut change_set, _) = coprocessor_streaming_blob_snapshot();
+        // Reject the second admission, then the first, without leaking a charge.
+        // Whole-file SSTs would fail the first admission, so drop them.
+        change_set.mut_snapshot().clear_table_creates();
+        let limited = MemoryLimiter::new(0, None);
+        ctx.coprocessor_streaming.as_mut().unwrap().memory_limiter = limited.clone();
+        for include_l0 in [false, true] {
+            if include_l0 {
+                change_set
+                    .mut_snapshot()
+                    .mut_l0_creates()
+                    .push(kvenginepb::L0Create {
+                        id: 4,
+                        size: 100,
+                        ..Default::default()
+                    });
+            }
+            let result = block_on(SnapAccess::construct_snapshot(
+                "streaming-admission",
+                &ctx,
+                &[],
+                &change_set.write_to_bytes().unwrap(),
+                limited.clone(),
+            ));
+            assert!(matches!(result, Err(crate::Error::MemoryLimitExceeded(_))));
+            assert_eq!(limited.used(), 0);
+        }
+    }
 
     #[test]
     fn test_reused_range_tracks_completed_write_progress() {
@@ -6341,6 +6808,7 @@ mod tests {
             encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
             strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
             strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+            coprocessor_streaming: None,
         };
         let restored_snapshot = block_on(SnapAccess::from_change_set(
             "test-online-snapshot-txn-file-lock",
@@ -6433,6 +6901,7 @@ mod tests {
             encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
             strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
             strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+            coprocessor_streaming: None,
         };
         let storage_class_specs = [
             StorageClassSpec::default(),
@@ -7144,6 +7613,7 @@ mod tests {
                 encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
                 strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
                 strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+                coprocessor_streaming: None,
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
@@ -7493,6 +7963,7 @@ mod tests {
             encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
             strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(128)),
             strict_file_memory_quota_wait_timeout: Duration::from_secs(3),
+            coprocessor_streaming: None,
         };
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.set_shard_id(1);
@@ -7584,6 +8055,7 @@ mod tests {
             encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
             strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
             strict_file_memory_quota_wait_timeout: std::time::Duration::from_secs(2),
+            coprocessor_streaming: None,
         };
 
         let mut snap_pb = kvenginepb::Snapshot::default();

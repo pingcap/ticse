@@ -30,11 +30,12 @@ use schema::schema::StorageClassSpec;
 use slog_global::*;
 #[cfg(any(test, feature = "testexport"))]
 use tikv_util::HandyRwLock;
-use tikv_util::{box_err, box_try, time::Instant};
+use tikv_util::{box_err, box_try, memory::MemoryLimiterGuard, time::Instant};
 use txn_types::{Key, TimeStamp};
 
 use crate::{
-    context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
+    compaction::prefetch::open_coprocessor_inputs,
+    context::{CoprocessorStreaming, IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs::FileType,
     ia::{
         ia_auto_file::TransitResult,
@@ -43,8 +44,8 @@ use crate::{
     },
     limiter::RegionLimiter,
     metrics::{
-        ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S, HALF_SPLIT_INDEX_BUDGET_EXHAUSTED,
-        HALF_SPLIT_INDEX_ERROR, HALF_SPLIT_TABLES_HISTOGRAM,
+        ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S, ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL,
+        HALF_SPLIT_INDEX_BUDGET_EXHAUSTED, HALF_SPLIT_INDEX_ERROR, HALF_SPLIT_TABLES_HISTOGRAM,
     },
     prepare::FilePrepareType,
     table::{
@@ -558,7 +559,7 @@ impl Shard {
         change_set: pb::ChangeSet,
         mut mem_tbls: Vec<CfTable>,
         write_cf_only: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<MemoryLimiterGuard>)> {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
@@ -642,6 +643,20 @@ impl Shard {
         let mut task_count = 0;
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
+        let streaming_guard = match ctx.coprocessor_streaming.as_ref() {
+            Some(streaming) if streaming.plan.is_some() => Some(
+                Self::prepare_streamed_snapshot_files(
+                    ctx,
+                    streaming,
+                    opts,
+                    &mut cs,
+                    &mut ids,
+                    &encryption_state,
+                )
+                .await?,
+            ),
+            _ => None,
+        };
         for (&id, fm) in &ids {
             if fm.is_schema_file() {
                 if let Some(schema_files) = ctx.schema_files.as_ref() {
@@ -806,7 +821,56 @@ impl Shard {
         );
         shard.id = cs.shard_id;
         shard.set_data(builder.build());
-        Ok(shard)
+        Ok((shard, streaming_guard))
+    }
+
+    /// Opens the planned blob tables by segment, reserves their prefetch
+    /// windows, and removes them from `ids` so they are not downloaded whole.
+    async fn prepare_streamed_snapshot_files(
+        ctx: &SnapCtx,
+        streaming: &CoprocessorStreaming,
+        opts: dfs::Options,
+        change_set: &mut ChangeSet,
+        ids: &mut HashMap<u64, FileMeta>,
+        encryption_state: &EncryptionState,
+    ) -> Result<MemoryLimiterGuard> {
+        // Safe: the caller only calls this when `plan` is set.
+        let plan = streaming.plan.as_ref().unwrap();
+        let inputs = open_coprocessor_inputs(
+            &streaming.segment_fetcher,
+            streaming.segment_size,
+            &plan.bottom_ssts,
+            &plan.blob_tables,
+            opts,
+            streaming.req_type,
+        )
+        .await?;
+        let guard = streaming
+            .memory_limiter
+            .acquire(inputs.max_prefetched_bytes)
+            .map_err(Error::MemoryLimitExceeded)?;
+        for (id, meta) in &plan.blob_tables {
+            // Safe: `open_coprocessor_inputs` opened every planned blob table.
+            let file = inputs.file(*id).unwrap().clone();
+            change_set.add_file(
+                *id,
+                file,
+                meta,
+                ctx.block_cache.clone(),
+                ctx.vector_index_cache.clone(),
+                ctx.columnar_file_cache.clone(),
+                ctx.fts_cache.clone(),
+                encryption_state.clone(),
+                ctx.columnar_meta_cache.clone(),
+                TypedTinyMeta::None,
+                None,
+            )?;
+            ids.remove(id);
+        }
+        ENGINE_COPROCESSOR_STREAMING_DECISION_TOTAL
+            .with_label_values(&[streaming.req_type, "streamed"])
+            .inc();
+        Ok(guard)
     }
 
     async fn prepare_file(

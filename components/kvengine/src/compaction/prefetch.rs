@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Streamed compaction inputs. A merge reads each input byte once in key order,
+//! Streamed compaction and coprocessor inputs. Forward scans read in key order,
 //! so [`PrefetchedFile`] serves the data region from a small prefetch window of
 //! segments fetched ahead of the cursor, and the meta tail from a copy
 //! downloaded at open. One SST level shares one [`PrefetchBuffer`] per region;
@@ -55,27 +55,49 @@ enum Slot {
     Ready(ResidentSegment),
 }
 
+/// Which metrics a prefetch buffer reports to. Coprocessor buffers report
+/// resident, fetched, wait and backward-read metrics by `req_type`; the
+/// in-flight, wasted-bytes and metadata-time metrics stay compaction-only.
+#[derive(Clone, Copy)]
+enum StreamingMetrics {
+    Compaction,
+    Coprocessor(&'static str),
+}
+
 /// A downloaded segment, counted in the resident-bytes gauge from the moment
 /// its download finishes until it is dropped, read or not. Dropping a finished
 /// `JoinHandle` drops its output too, so every release path gives it back.
-struct ResidentSegment(Bytes);
+struct ResidentSegment(Bytes, StreamingMetrics);
 
 impl ResidentSegment {
-    fn new(data: Bytes) -> Self {
-        ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.add(data.len() as i64);
-        Self(data)
+    fn new(data: Bytes, metrics: StreamingMetrics) -> Self {
+        match metrics {
+            StreamingMetrics::Compaction => {
+                ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.add(data.len() as i64)
+            }
+            StreamingMetrics::Coprocessor(req_type) => ENGINE_COPROCESSOR_STREAMING_RESIDENT_BYTES
+                .with_label_values(&[req_type])
+                .add(data.len() as i64),
+        }
+        Self(data, metrics)
     }
 }
 
 impl Drop for ResidentSegment {
     fn drop(&mut self) {
-        ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.sub(self.0.len() as i64);
+        match self.1 {
+            StreamingMetrics::Compaction => {
+                ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.sub(self.0.len() as i64)
+            }
+            StreamingMetrics::Coprocessor(req_type) => ENGINE_COPROCESSOR_STREAMING_RESIDENT_BYTES
+                .with_label_values(&[req_type])
+                .sub(self.0.len() as i64),
+        }
     }
 }
 
-/// Reads compaction input segments straight from DFS. One per worker, shared by
-/// every compaction: it keeps no per-request state, only the DFS handle and the
-/// download permits.
+/// Reads input segments straight from DFS. Compaction and coprocessor requests
+/// share one fetcher per worker, including its download permits.
 #[derive(Clone)]
 pub struct SegmentFetcher {
     dfs: Arc<dyn Dfs>,
@@ -90,12 +112,16 @@ impl SegmentFetcher {
         }
     }
 
-    /// Compaction reads each byte once, so the segment is neither looked up in
-    /// nor admitted to the IA cache, and it takes no per-keyspace permit: this
-    /// is not a tenant read. It is not rate-limited by
-    /// `remote-read-max-throughput` either — the permits and the prefetch
-    /// window are the whole bound.
-    async fn fetch_segment(&self, ident: FileSegmentIdent, ftype: FileType) -> Result<Bytes> {
+    /// A streamed input is read once, so the segment is neither looked up in
+    /// nor admitted to the IA cache, and it takes no per-keyspace permit. It is
+    /// not rate-limited by `remote-read-max-throughput` either — the permits
+    /// and the prefetch windows are the whole bound.
+    async fn fetch_segment(
+        &self,
+        ident: FileSegmentIdent,
+        ftype: FileType,
+        metrics: StreamingMetrics,
+    ) -> Result<Bytes> {
         // Safe: the semaphore lives as long as the fetcher and is never closed.
         let _permit = self.dfs_concurrency.acquire().await.unwrap();
         let opts = dfs::Options::default()
@@ -103,7 +129,16 @@ impl SegmentFetcher {
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
         let data = self.dfs.read_file(ident.file_id, opts).await?;
-        ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.inc_by(ident.size());
+        match metrics {
+            StreamingMetrics::Compaction => {
+                ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.inc_by(ident.size())
+            }
+            StreamingMetrics::Coprocessor(req_type) => {
+                ENGINE_COPROCESSOR_STREAMING_FETCHED_BYTES_TOTAL
+                    .with_label_values(&[req_type])
+                    .inc_by(ident.size())
+            }
+        }
         Ok(data)
     }
 }
@@ -124,18 +159,24 @@ struct PrefetchBuffer {
     cursor: Option<usize>,
     ftype: FileType,
     segment_fetcher: SegmentFetcher,
+    metrics: StreamingMetrics,
 }
 
 /// Empties a slot and undoes its share of the in-flight gauge; its segment, if
 /// any, gives back its resident bytes when dropped. All paths that clear a slot
 /// go through here so the gauge cannot drift.
-fn clear_slot(slot: &mut Slot) {
+fn clear_slot(slot: &mut Slot, metrics: StreamingMetrics) {
     match std::mem::replace(slot, Slot::Empty) {
         Slot::InFlight(handle) => {
             handle.abort();
-            ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec();
+            if matches!(metrics, StreamingMetrics::Compaction) {
+                ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec();
+            }
         }
-        Slot::Ready(_) => ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec(),
+        Slot::Ready(_) if matches!(metrics, StreamingMetrics::Compaction) => {
+            ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec()
+        }
+        Slot::Ready(_) => {}
         Slot::Empty => {}
     }
 }
@@ -146,7 +187,7 @@ impl Drop for PrefetchBuffer {
         // downloads: a failed compaction should not keep paying for segments
         // nobody will read.
         for slot in &mut self.window {
-            clear_slot(slot);
+            clear_slot(slot, self.metrics);
         }
     }
 }
@@ -158,6 +199,7 @@ impl PrefetchBuffer {
         read_ahead_segments: usize,
         ftype: FileType,
         segment_fetcher: SegmentFetcher,
+        metrics: StreamingMetrics,
     ) -> Self {
         let mut window = Vec::with_capacity(read_ahead_segments + 1);
         window.resize_with(read_ahead_segments + 1, || Slot::Empty);
@@ -168,6 +210,7 @@ impl PrefetchBuffer {
             cursor: None,
             ftype,
             segment_fetcher,
+            metrics,
         }
     }
 
@@ -183,15 +226,18 @@ impl PrefetchBuffer {
         let ident = self.segments[index];
         let ftype = self.ftype;
         let segment_fetcher = self.segment_fetcher.clone();
+        let metrics = self.metrics;
         // On the DFS runtime, like whole-file downloads: the merge keeps the
         // compaction runtime's threads busy, and the fetch should not queue
         // behind it.
         let runtime = self.segment_fetcher.dfs.get_runtime();
         self.window[slot] = Slot::InFlight(runtime.spawn(async move {
-            let data = segment_fetcher.fetch_segment(ident, ftype).await?;
-            Ok(ResidentSegment::new(data))
+            let data = segment_fetcher.fetch_segment(ident, ftype, metrics).await?;
+            Ok(ResidentSegment::new(data, metrics))
         }));
-        ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.inc();
+        if matches!(metrics, StreamingMetrics::Compaction) {
+            ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.inc();
+        }
     }
 
     /// Index of the segment holding `off` in `file_id`, or an error when the
@@ -232,9 +278,16 @@ impl PrefetchBuffer {
                 }
             }
             Some(cursor_index) if target_index < cursor_index => {
-                ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL
-                    .with_label_values(&[self.ftype.suffix()])
-                    .inc();
+                match self.metrics {
+                    StreamingMetrics::Compaction => ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL
+                        .with_label_values(&[self.ftype.suffix()])
+                        .inc(),
+                    StreamingMetrics::Coprocessor(req_type) => {
+                        ENGINE_COPROCESSOR_STREAMING_BACKWARD_READ_TOTAL
+                            .with_label_values(&[req_type])
+                            .inc()
+                    }
+                }
                 return Err(Error::CompactionStreaming(format!(
                     "backward read on file {file_id}: offset {off} is in segment {:?} \
                      but the cursor is at {:?}",
@@ -279,11 +332,14 @@ impl PrefetchBuffer {
                 Slot::InFlight(handle) => handle.is_finished(),
                 Slot::Empty => false,
             };
-            if passed_index > cursor_index && fetched {
+            if passed_index > cursor_index
+                && fetched
+                && matches!(self.metrics, StreamingMetrics::Compaction)
+            {
                 ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL
                     .inc_by(self.segments[passed_index].size());
             }
-            clear_slot(slot);
+            clear_slot(slot, self.metrics);
         }
         // Top the window back up to [target_index, target_index + window_len).
         // Slots for [target_index, window_end) keep their segments, and
@@ -324,21 +380,28 @@ impl PrefetchBuffer {
         let segment = match fetch_result {
             Ok(Ok(segment)) => segment,
             Ok(Err(err)) => {
-                clear_slot(&mut self.window[slot]);
+                clear_slot(&mut self.window[slot], self.metrics);
                 return Err(Error::CompactionStreaming(format!(
                     "fetch of {ident:?} failed: {err}"
                 )));
             }
             Err(err) => {
-                clear_slot(&mut self.window[slot]);
+                clear_slot(&mut self.window[slot], self.metrics);
                 return Err(Error::CompactionStreaming(format!(
                     "fetch of {ident:?} was cancelled: {err}"
                 )));
             }
         };
         if must_wait {
-            ENGINE_COMPACTION_STREAMING_WAIT_SECONDS
-                .observe(wait_start.saturating_elapsed().as_secs_f64());
+            match self.metrics {
+                StreamingMetrics::Compaction => ENGINE_COMPACTION_STREAMING_WAIT_SECONDS
+                    .observe(wait_start.saturating_elapsed().as_secs_f64()),
+                StreamingMetrics::Coprocessor(req_type) => {
+                    ENGINE_COPROCESSOR_STREAMING_WAIT_SECONDS
+                        .with_label_values(&[req_type])
+                        .observe(wait_start.saturating_elapsed().as_secs_f64())
+                }
+            }
         }
         let data = segment.0.clone();
         self.window[slot] = Slot::Ready(segment);
@@ -346,7 +409,7 @@ impl PrefetchBuffer {
     }
 }
 
-/// Every streamed input of a compaction, opened once before admission so the
+/// Streamed inputs, opened once before admission so the
 /// reservation can use their real sizes.
 pub struct StreamedInputs {
     files: HashMap<u64, Arc<dyn File>>,
@@ -394,6 +457,30 @@ impl StreamedInputs {
     pub fn file(&self, id: u64) -> Option<&Arc<dyn File>> {
         self.files.get(&id)
     }
+}
+
+/// Opens a snapshot's streamed blob tables and measures their maximum window
+/// bytes, which the snapshot reserves before adding the files.
+pub async fn open_coprocessor_inputs(
+    fetcher: &SegmentFetcher,
+    segment_size: u64,
+    bottom_ssts: &[(u64, FileMeta)],
+    blob_tables: &[(u64, FileMeta)],
+    opts: dfs::Options,
+    req_type: &'static str,
+) -> Result<StreamedInputs> {
+    let mut inputs = StreamedInputs::unmeasured();
+    open_blob_tables(
+        fetcher,
+        segment_size,
+        bottom_ssts,
+        blob_tables,
+        opts,
+        &mut inputs,
+        StreamingMetrics::Coprocessor(req_type),
+    )
+    .await?;
+    Ok(inputs)
 }
 
 /// Opens every streamed input of this compaction and measures what the
@@ -457,6 +544,7 @@ pub async fn open_inputs(
             &streamed_metas.blob_tables,
             opts,
             &mut inputs,
+            StreamingMetrics::Compaction,
         )
         .await?;
     }
@@ -540,7 +628,14 @@ async fn open_sst_level(
 ) -> Result<bool> {
     let mut files = files.to_vec();
     files.sort_by(|a, b| a.1.smallest.cmp(&b.1.smallest));
-    let metas = download_metas(&files, FileType::Sst, opts, fetcher.dfs.clone()).await?;
+    let metas = download_metas(
+        &files,
+        FileType::Sst,
+        opts,
+        fetcher.dfs.clone(),
+        StreamingMetrics::Compaction,
+    )
+    .await?;
 
     let mut new_region = RegionSegments::default();
     let mut old_region = RegionSegments::default();
@@ -620,6 +715,7 @@ fn sst_level_files(
         read_ahead_segments,
         FileType::Sst,
         fetcher.clone(),
+        StreamingMetrics::Compaction,
     )));
     // Skip the old-region buffer entirely when no input has an old region.
     let old_buffer = (!old_region.segments.is_empty()).then(|| {
@@ -629,6 +725,7 @@ fn sst_level_files(
             old_read_ahead_segments,
             FileType::Sst,
             fetcher.clone(),
+            StreamingMetrics::Compaction,
         )))
     });
     let files = tails
@@ -659,8 +756,9 @@ async fn open_blob_tables(
     files: &[(u64, FileMeta)],
     opts: dfs::Options,
     inputs: &mut StreamedInputs,
+    metrics: StreamingMetrics,
 ) -> Result<u32> {
-    let metas = download_metas(files, FileType::Blob, opts, fetcher.dfs.clone()).await?;
+    let metas = download_metas(files, FileType::Blob, opts, fetcher.dfs.clone(), metrics).await?;
     let mut min_input_blob_size = u32::MAX;
 
     for ((file_id, file_meta), meta) in files.iter().zip(metas) {
@@ -705,6 +803,7 @@ async fn open_blob_tables(
                 read_ahead_segments,
                 FileType::Blob,
                 fetcher.clone(),
+                metrics,
             )))],
             // A blob table has one region, so every offset routes to it.
             new_region_end: u64::MAX,
@@ -814,6 +913,7 @@ async fn download_metas(
     ftype: FileType,
     opts: dfs::Options,
     dfs: Arc<dyn Dfs>,
+    metrics: StreamingMetrics,
 ) -> Result<Vec<Bytes>> {
     let start = Instant::now_coarse();
     let files: Vec<_> = files
@@ -831,7 +931,9 @@ async fn download_metas(
         try_join_all(reads).await
     });
     let result = task.await;
-    ENGINE_COMPACTION_STREAMING_META_SECONDS.observe(start.saturating_elapsed().as_secs_f64());
+    if matches!(metrics, StreamingMetrics::Compaction) {
+        ENGINE_COMPACTION_STREAMING_META_SECONDS.observe(start.saturating_elapsed().as_secs_f64());
+    }
     let result = result.map_err(|err| {
         Error::CompactionStreaming(format!("metadata download task failed: {err}"))
     })?;
@@ -859,7 +961,7 @@ fn push_segments(
     ranges.insert(file_id, start..segments.len());
 }
 
-/// One streamed compaction input. The data region comes from the prefetch
+/// One streamed input. The data region comes from the prefetch
 /// window; the meta tail was downloaded when the file was opened, which is what
 /// lets the synchronous footer, index and filter reads work unchanged.
 pub struct PrefetchedFile {
@@ -945,15 +1047,15 @@ impl File for PrefetchedFile {
     }
 
     fn mmap(&self) -> Result<MmapData> {
-        unimplemented!("streamed compaction inputs are never mmapped")
+        unimplemented!("streamed inputs are never mmapped")
     }
 
     fn mmap2(&self) -> Result<Bytes> {
-        unimplemented!("streamed compaction inputs are never mmapped")
+        unimplemented!("streamed inputs are never mmapped")
     }
 
     async fn mmap_range(&self, _offset: u64, _length: usize) -> Result<(Bytes, FileMmapGuard)> {
-        unimplemented!("streamed compaction inputs are never mmapped")
+        unimplemented!("streamed inputs are never mmapped")
     }
 
     fn storage_class(&self) -> StorageClass {
@@ -1027,6 +1129,7 @@ mod tests {
             read_ahead_segments,
             FileType::Sst,
             segment_fetcher,
+            StreamingMetrics::Compaction,
         )
     }
 
@@ -1489,6 +1592,7 @@ mod tests {
                 &[(FILE_ID, blob_meta)],
                 dfs::Options::default(),
                 &mut StreamedInputs::unmeasured(),
+                StreamingMetrics::Compaction,
             )
             .await
             .err()
@@ -1517,6 +1621,7 @@ mod tests {
                     1,
                     FileType::Sst,
                     fetcher.clone(),
+                    StreamingMetrics::Compaction,
                 )))],
                 new_region_end: u64::MAX,
                 file_id: FILE_ID,
@@ -1633,7 +1738,7 @@ mod tests {
         let before = ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.get();
 
         let data = runtime
-            .block_on(fetcher.fetch_segment(ident, FileType::Sst))
+            .block_on(fetcher.fetch_segment(ident, FileType::Sst, StreamingMetrics::Compaction))
             .unwrap();
 
         assert_eq!(data.len(), SEGMENT_SIZE as usize);

@@ -1612,9 +1612,12 @@ If you merge the runtimes:
 ### Snapshot construction in remote cop
 
 - Snapshot building uses both memtable data and delta logs.
-- The memory guard is held for the entire request.
-- If you change this behavior, validate memory
-  accounting in `kvengine::SnapAccess`.
+- HTTP Analyze/checksum, including batch items, enable `[coprocessor-streaming]`
+  per request. They share the compaction `SegmentFetcher` and DFS semaphore;
+  DAG and gRPC retain their existing preparation paths.
+- Whole-file admission is held for the request. Streaming windows have a
+  separate guard owned by `SnapAccessCore`, so batch preparation task
+  completion cannot release the budget while scanning continues.
 
 ### Native BR restore metadata
 
