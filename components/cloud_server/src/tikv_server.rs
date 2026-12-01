@@ -1138,8 +1138,10 @@ impl TikvServer {
         coprocessor::register_keyspace_cpu_metric();
         let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));
-        copr.set_remote_url(kvengine_config.clone());
-        copr.set_resource_controller(self.resource_controller.clone());
+        copr.configure_remote_coprocessor(
+            kvengine_config.clone(),
+            self.resource_controller.clone(),
+        );
         let copr_config_manager = copr.config_manager();
         let kvengine_config_manager = Box::new(KvEngineConfigManager::new(
             kvengine_config,

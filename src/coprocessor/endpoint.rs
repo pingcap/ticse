@@ -878,6 +878,21 @@ impl<E: Engine> Endpoint<E> {
         self.remote_pool = Some(pool);
     }
 
+    /// Configures the resource controller before building the remote
+    /// coprocessor context.
+    ///
+    /// `RemoteContext` captures the controller's total CPU monitor when it is
+    /// built, so the controller must be installed first for load-aware
+    /// dispatch to receive CPU signals.
+    pub fn configure_remote_coprocessor(
+        &mut self,
+        kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
+        controller: ResourceController,
+    ) {
+        self.set_resource_controller(controller);
+        self.set_remote_url(kvengine_config);
+    }
+
     /// Shares storage's online read-reschedule settings with local
     /// coprocessor requests.
     pub fn set_read_reschedule_config(&mut self, config: ReadRescheduleConfig) {
