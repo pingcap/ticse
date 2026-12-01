@@ -264,8 +264,8 @@ impl Default for RpcWorkerConfig {
 /// Shared RPC worker settings that can change online.
 ///
 /// Clones share the same state, updated by the server configuration manager.
-/// Stream placement is read when each task is spawned, so online changes
-/// apply to streams created afterwards. Codec settings are read per message.
+/// Stream placement and eligibility for heavy codec are selected at stream
+/// creation. Eligible streams read the offload settings for each message.
 #[derive(Clone, Debug)]
 pub struct RpcWorkerRuntimeConfig {
     tasks: Arc<AtomicU8>,

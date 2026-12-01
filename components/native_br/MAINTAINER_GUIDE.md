@@ -1299,7 +1299,6 @@ Paths are constructed by `S3Fs` and helpers in `backup.rs` and `archive.rs`.
 ## Appendix: error taxonomy (what to expect)
 
 A few error classes are particularly important:
-- **TopoChanged / MetaNotFound**: typically requires full backup.
 - **WalChunkIntegrityError**: often a DFS lag or partial upload.
 - **RegionVerNotMatch / RegionNotFoundOrNoLeader**: retriable,
   caused by region movement during restore.
