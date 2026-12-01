@@ -477,6 +477,15 @@ impl<C: PdMocker + Send + Sync + 'static> Pd for PdMock<C> {
         unimplemented!()
     }
 
+    fn set_global_gc_barrier(
+        &mut self,
+        ctx: RpcContext<'_>,
+        req: SetGlobalGcBarrierRequest,
+        sink: UnarySink<SetGlobalGcBarrierResponse>,
+    ) {
+        hijack_unary(self, ctx, sink, |c| c.set_global_gc_barrier(&req))
+    }
+
     fn update_service_gc_safe_point(
         &mut self,
         ctx: RpcContext<'_>,

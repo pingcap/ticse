@@ -15,6 +15,18 @@ pub enum Error {
     ClusterNotBootstrapped(u64),
     #[error("feature is not supported in other cluster components")]
     Incompatible,
+    #[error("pd rpc {0} is unimplemented")]
+    RpcUnimplemented(String),
+    #[error("global gc barrier ts {requested} is unsafe: {message}")]
+    UnsafeGlobalGcBarrier {
+        requested: txn_types::TimeStamp,
+        message: String,
+    },
+    #[error("global gc barrier ts {requested} is behind txn safe point: {message}")]
+    GlobalGcBarrierBehindTxnSafePoint {
+        requested: txn_types::TimeStamp,
+        message: String,
+    },
     #[error("keyspace not found: {0}")]
     KeyspaceNotFound(u32),
     #[error("keyspace not found: requested {requested}, got {returned}")]
@@ -70,6 +82,9 @@ impl Error {
             | Error::GlobalConfigNotFound(_)
             | Error::ClusterBootstrapped(_)
             | Error::Incompatible
+            | Error::RpcUnimplemented(_)
+            | Error::UnsafeGlobalGcBarrier { .. }
+            | Error::GlobalGcBarrierBehindTxnSafePoint { .. }
             | Error::UnsafeServiceGcSafePoint { .. } => false,
             e @ Error::SplitRegionsNotFinished { .. } => {
                 debug_assert!(false, "unreachable: {:?}", e);
@@ -91,7 +106,7 @@ impl ErrorCodeExt for Error {
         match self {
             Error::ClusterBootstrapped(_) => error_code::pd::CLUSTER_BOOTSTRAPPED,
             Error::ClusterNotBootstrapped(_) => error_code::pd::CLUSTER_NOT_BOOTSTRAPPED,
-            Error::Incompatible => error_code::pd::INCOMPATIBLE,
+            Error::Incompatible | Error::RpcUnimplemented(_) => error_code::pd::INCOMPATIBLE,
             Error::KeyspaceNotFound(_) | Error::KeyspaceIdMismatch { .. } => {
                 error_code::pd::UNKNOWN
             }
@@ -101,7 +116,11 @@ impl ErrorCodeExt for Error {
             Error::StoreTombstone(_) => error_code::pd::STORE_TOMBSTONE,
             Error::GlobalConfigNotFound(_) => error_code::pd::GLOBAL_CONFIG_NOT_FOUND,
             Error::DataCompacted(_) => error_code::pd::DATA_COMPACTED,
-            Error::UnsafeServiceGcSafePoint { .. } => error_code::pd::STALE_SERVICE_GC_SAFE_POINT,
+            Error::UnsafeServiceGcSafePoint { .. }
+            | Error::UnsafeGlobalGcBarrier { .. }
+            | Error::GlobalGcBarrierBehindTxnSafePoint { .. } => {
+                error_code::pd::STALE_SERVICE_GC_SAFE_POINT
+            }
             Error::ChannelDrop => error_code::pd::CHANNEL_DROP,
             Error::TsoServerNotFound => error_code::pd::TSO_SERVER_NOT_FOUND,
             Error::SplitRegionsNotFinished { .. } => error_code::pd::SPLIT_REGIONS_NOT_FINISHED,
