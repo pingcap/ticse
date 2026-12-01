@@ -2028,6 +2028,8 @@ mod tests {
         }
         fn codec(bytes: u64) -> ((), usize) {
             resource_metering::record_network_out_bytes(bytes);
+            // A read key keeps the network sample when the tag drops between harvests.
+            resource_metering::record_read_keys(1);
             ((), bytes as usize)
         }
     }
