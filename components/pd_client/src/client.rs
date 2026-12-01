@@ -60,7 +60,7 @@ pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
 const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
 
-fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
+fn map_gc_state_rpc_error(err: grpcio::Error) -> Error {
     match err {
         grpcio::Error::RpcFailure(status)
             if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED =>
@@ -92,9 +92,7 @@ impl futures::Stream for GcStatesReceiver {
         use std::task::Poll;
         match std::pin::Pin::new(&mut self.0).poll_next(cx) {
             Poll::Ready(Some(Ok(response))) => Poll::Ready(Some(decode_gc_states(response))),
-            Poll::Ready(Some(Err(error))) => {
-                Poll::Ready(Some(Err(map_get_all_keyspaces_gc_states_error(error))))
-            }
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(map_gc_state_rpc_error(error)))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
@@ -1346,6 +1344,44 @@ impl PdClient for RpcClient {
             .execute()
     }
 
+    fn get_keyspace_gc_state(&self, keyspace_id: u32) -> PdFuture<txn_types::GcState> {
+        let mut req = pdpb::GetGcStateRequest::default();
+        req.set_header(self.header());
+        req.mut_keyspace_scope().set_keyspace_id(keyspace_id);
+        req.set_exclude_gc_barriers(true);
+        let executor = move |client: &Client, req: pdpb::GetGcStateRequest| {
+            let start_time = Instant::now_coarse();
+            // Keep the existing GetGCState latency series across upgrades.
+            let timer = PD_REQUEST_HISTOGRAM_VEC
+                .with_label_values(&["get_keyspace_gc_state"])
+                .start_coarse_timer();
+            let handler = {
+                let inner = client.inner.rl();
+                inner
+                    .client_stub
+                    .get_gc_state_async_opt(&req, call_option_inner(&inner))
+            };
+            Box::pin(async move {
+                let _timer = timer;
+                let mut resp = handler
+                    .map_err(map_gc_state_rpc_error)?
+                    .await
+                    .map_err(map_gc_state_rpc_error)?;
+                check_resp_header(resp.get_header())?;
+                if !resp.has_gc_state() {
+                    return Err(box_err!("missing GC state for keyspace {}", keyspace_id));
+                }
+                Ok(txn_types::GcState::from_pb(
+                    resp.take_gc_state(),
+                    start_time,
+                ))
+            }) as PdFuture<_>
+        };
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
+    }
+
     fn watch_gc_states(&self) -> PdFuture<crate::GcStatesStream> {
         let client = self.pd_client.clone();
         let mut req = pdpb::WatchGcStatesRequest::default();
@@ -1365,7 +1401,7 @@ impl PdClient for RpcClient {
                 inner
                     .client_stub
                     .watch_gc_states_opt(&req, inner.target_info().call_option())
-                    .map_err(map_get_all_keyspaces_gc_states_error)?
+                    .map_err(map_gc_state_rpc_error)?
             };
             Ok(Box::pin(GcStatesReceiver(receiver)) as crate::GcStatesStream)
         })
@@ -1415,9 +1451,7 @@ impl PdClient for RpcClient {
                     })
             };
             Box::pin(async move {
-                let resp = handler
-                    .await
-                    .map_err(map_get_all_keyspaces_gc_states_error)?;
+                let resp = handler.await.map_err(map_gc_state_rpc_error)?;
                 PD_REQUEST_HISTOGRAM_VEC
                     .with_label_values(&["get_all_keyspaces_gc_states"])
                     .observe(duration_to_sec(start_time.saturating_elapsed()));
@@ -2130,10 +2164,7 @@ mod tests {
             "unknown method GetAllKeyspacesGCStates".to_owned(),
         ));
 
-        assert!(matches!(
-            map_get_all_keyspaces_gc_states_error(err),
-            Error::Incompatible
-        ));
+        assert!(matches!(map_gc_state_rpc_error(err), Error::Incompatible));
     }
 
     #[test]
@@ -2143,7 +2174,7 @@ mod tests {
             "temporary unavailable".to_owned(),
         ));
 
-        match map_get_all_keyspaces_gc_states_error(err) {
+        match map_gc_state_rpc_error(err) {
             Error::Grpc(GrpcError::RpcFailure(status)) => {
                 assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
             }

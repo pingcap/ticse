@@ -386,9 +386,19 @@ Online pack and online snapshot restore allocate their timestamp with
 Boundary preparation, scheduling-guard installation, and operator drain run
 concurrently across keyspaces before selecting the shared timestamp. The final
 pre-T Region scan supplies both the version baseline and initial capture targets;
-only operator waits and uncovered-range retries require another scan. GC
-safe-point leases then protect all sources until publication completes. Lease
-validity is bounded by the acknowledged RPC start plus TTL. Renewal errors retry
+only operator waits and uncovered-range retries require another scan. Before capture,
+online pack and direct online restore use PD's `GetGCState` RPC to read the
+published MVCC GC safe point and pin it with a service lease. This preserves
+primary records needed by captured secondaries. Both paths choose the snapshot
+timestamp after acquiring the pins, so GC can advance while a source is queued.
+A source enters capture only if its lease is healthy and its pin is at or below
+that timestamp. Both paths reread the effective GC scope and watermarks
+after capture. A scope change or a watermark past the pin invalidates that
+source's captures. Once validated, the lease renews at
+the snapshot timestamp during materialization, target restore, and publication.
+Acquisition takes at most five minutes per keyspace. Concurrent acquisition waves
+share at most half the remaining attempt time so healthy sources can proceed after
+a timeout. Lease validity is bounded by the acknowledged RPC start plus TTL. Renewal errors retry
 within that deadline; expiry or an unsafe safepoint is terminal even if a later
 renewal succeeds. Source scheduling guards fence capture. Keyspace and Store
 barrier preparation, initial GC-lease acquisition, topology scans, and retry
@@ -529,15 +539,12 @@ schema preparation, and encryption-config synchronization.
 
 ### Store startup and the backup timestamp
 
-`storage.check_backup_ts` must stay enabled. A Store seeds `latest_backup_ts`
-from the default PD TSO group before registering with PD and serving requests. If
-it obtains that TSO after the worker allocates `T = backup_ts`, its initial
-watermark already exceeds T. For example, a normal 2PC primary commit on that
-Store must then have `commit_ts > T`. A Store first listed after T could also
-have obtained its startup TSO before T and registered later. To assess a
-completeness risk in that case, trace whether it could become leader for a
-source Region under the scheduling guard and decide a transaction at or below
-T after the relevant capture.
+`storage.check_backup_ts` must stay enabled. The Store seeds `latest_backup_ts`
+during initialization. After PD acknowledges `put_store` and before starting
+Raft, `Node::start` advances it with a fresh default-group TSO. Online pack
+obtains `T = backup_ts` from the same group before scanning Store membership.
+A Store that registers after the scan therefore starts serving with a commit
+lower bound greater than T, including when it later becomes a Region leader.
 [TikvServer::new](../cloud_server/src/tikv_server.rs) ·
 [ConcurrencyManager::new_with_config](../concurrency_manager/src/lib.rs) ·
 [Node::start](../cloud_server/src/node.rs) ·
@@ -808,8 +815,8 @@ that are needed to resolve committed transactions.
 ### Online snapshot source
 
 `online_snapshot.rs` supplies a live-source adapter for near-current branches.
-It records every source Region's identity, range, and version before selecting
-`branch_ts`, registers a GC safe point at that timestamp, and holds a
+It records every source Region's identity, range, and version and pins the
+published source GC safe point before selecting `branch_ts`. It then holds a
 source-keyspace `schedule=deny` lease while it discovers the source topology,
 prepares the empty target, and captures every source Region from its leader.
 Installing the rule does not

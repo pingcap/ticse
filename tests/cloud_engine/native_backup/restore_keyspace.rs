@@ -2536,21 +2536,12 @@ fn test_online_pack_concurrent_attempts_keep_independent_leases_and_manifests(
             .result
             .unwrap();
             let ts = backup.packed_content.backup_ts;
-            let minimum = futures::executor::block_on(self.pd.update_keyspace_service_safe_point(
-                1,
-                "probe".to_owned(),
-                (ts + 1).into(),
-                Duration::from_secs(60),
-            ))
-            .unwrap();
-            futures::executor::block_on(
-                self.pd
-                    .remove_keyspace_service_safe_point(1, "probe".to_owned()),
-            )
-            .unwrap();
-            assert!(
-                minimum < ts,
-                "outer attempt must retain its earlier GC protection"
+            let (_, limited) =
+                futures::executor::block_on(self.pd.advance_txn_safe_point(1, ts.into())).unwrap();
+            assert_eq!(
+                limited,
+                txn_types::TimeStamp::zero(),
+                "outer lease must still pin GC"
             );
             *self.backup.lock().unwrap() = Some(backup);
         }
@@ -2627,6 +2618,199 @@ fn test_online_pack_concurrent_attempts_keep_independent_leases_and_manifests(
     source.stop();
     drop(control);
     drop(content_dfs);
+    dfs.oss.shutdown();
+}
+
+#[rstest]
+fn test_online_pack_sees_secondary_resolved_before_gc_safe_point(
+    runtime: Runtime,
+    mut dfs: TestDfs,
+) {
+    use bytes::Buf;
+    use cloud_encryption::MasterKey;
+    use futures::TryStreamExt;
+    use native_br::{
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+        packed_reader::{PackedBackupReader, PackedReaderConfig},
+        packing::{PackBackupStep, PackConfig, ReportPackBackupStepTrait},
+    };
+    use test_cloud_server::MajorCompactionTarget;
+    use test_pd_client::{TestPdClient, TestPdControlServer};
+
+    struct CheckGcPin {
+        pd: Arc<TestPdClient>,
+        gc_ts: txn_types::TimeStamp,
+    }
+
+    impl ReportPackBackupStepTrait for CheckGcPin {
+        fn report_step(&self, step: PackBackupStep) {
+            let advance = || {
+                futures::executor::block_on(self.pd.advance_txn_safe_point(1, self.gc_ts.next()))
+                    .unwrap()
+                    .1
+            };
+            match step {
+                PackBackupStep::CaptureOnlineSnapshot => assert_eq!(advance(), self.gc_ts),
+                PackBackupStep::CreateAdHocKvEngine => {
+                    // Hold materialization across a renewal and check that the
+                    // live source can already advance past its capture-time pin.
+                    must_wait(
+                        || advance() == self.gc_ts.next(),
+                        60,
+                        || "source GC is still pinned after capture".to_owned(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let _enter = runtime.enter();
+    let security = new_security_config();
+    let mut source = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
+        conf.dfs = dfs.cfg.clone();
+        conf.security = security.clone();
+        conf.rfengine.lightweight_backup = false;
+        conf.raft_store.enable_inner_key_offset = true;
+    })
+    .build();
+    source.wait_region_replicated(&[], 3);
+    let pd = source.get_pd_client();
+    let mut client = source.new_client_opt(ClusterClientOptions {
+        with_lock_resolver: false,
+        ..Default::default()
+    });
+    create_keyspace_meta(&source, 1, &runtime);
+    client.split_keyspace(1);
+    let key = gen_keyspace_key(1);
+    let primary = key(0);
+    let secondary = key(1);
+    client.split(&secondary);
+    let primary_region = client.get_region_id(&primary);
+    let secondary_region = client.get_region_id(&secondary);
+    assert_ne!(primary_region, secondary_region);
+
+    // Commit only the primary of an ordinary 2PC transaction.
+    client.put_kv(1..2, &key, |_| b"secondary-old".to_vec());
+    let start_ts = client.get_ts();
+    let commit_ts = client
+        .try_put_kv(
+            0..2,
+            &key,
+            |_| b"committed".to_vec(),
+            MutateOptions {
+                start_ts: Some(start_ts),
+                commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    client.must_locked_with_properties(&secondary, &primary, start_ts, LockType::Put);
+    must_written_with_properties(&mut client, &primary, start_ts, commit_ts, WriteType::Put);
+    client.put_kv(0..1, &key, |_| b"primary-overwrite".to_vec());
+
+    // Follow the GC worker ordering: resolve the secondary before publishing G.
+    let gc_ts = client.get_ts();
+    runtime
+        .block_on(pd.advance_txn_safe_point(1, gc_ts))
+        .unwrap();
+    client
+        .kv_resolve_lock_batch(&secondary, &[(start_ts, commit_ts)])
+        .unwrap();
+    runtime
+        .block_on(pd.advance_gc_safe_point(1, gc_ts))
+        .unwrap();
+    runtime
+        .block_on(source.update_gc_states_immediately())
+        .unwrap();
+
+    // Remove the old primary commit so the pack resolver cannot mask a stale
+    // capture.
+    source.flush_memtable(primary_region).unwrap();
+    assert!(source.wait_for_memtable_flushed(primary_region, Duration::from_secs(10)));
+    source.request_major_compaction(
+        MajorCompactionTarget::Region(primary_region),
+        false,
+        Duration::from_secs(10),
+    );
+    must_wait(
+        || {
+            let info = get_mvcc_info(&mut client, &primary).unwrap();
+            matches!(info.get_writes(), [write] if write.get_commit_ts() > commit_ts.into_inner())
+        },
+        10,
+        || "old primary commit still present after GC".to_owned(),
+    );
+
+    // Capture from a different leader than the one that acknowledged ResolveLock.
+    let next_leader = source.get_other_peer(secondary_region).unwrap();
+    source.transfer_leader(secondary_region, next_leader);
+    let control = TestPdControlServer::start(&runtime, pd.clone(), |_| None);
+    let work = TempDir::new().unwrap();
+    let backup = pack_backups_from_online_snapshot_with_cfg(
+        Arc::new(CheckGcPin {
+            pd: pd.clone(),
+            gc_ts,
+        }),
+        PackConfig {
+            dfs: dfs.cfg.clone(),
+            security: security.clone(),
+            data_dir: Some(work.path().to_owned()),
+            ..Default::default()
+        },
+        &["ks1".to_owned()],
+        RestoreConfig {
+            pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
+            security,
+            ..RestoreConfig::default_for_test()
+        },
+        pd.clone(),
+        Some(MasterKey::new(&[])),
+        |backup| backup,
+    )
+    .unwrap()
+    .pop()
+    .unwrap()
+    .result
+    .unwrap();
+
+    // Read from the published manifest and the live keyspace at exactly the same
+    // TSO.
+    let content_dfs = new_dfs_from_config(dfs.cfg.clone());
+    let (_, path) = backup.copyable_path.split_once("/packed_backup/").unwrap();
+    let manifest =
+        native_br::archive::get_packed_backup_meta(content_dfs.as_ref(), path.to_owned()).unwrap();
+    assert!(manifest.backup_ts > gc_ts.into_inner());
+    let value = client
+        .get_key_version(&secondary, manifest.backup_ts)
+        .unwrap()
+        .unwrap();
+    assert_eq!(value, b"committed");
+    let reader = PackedBackupReader::new(
+        &manifest,
+        content_dfs,
+        MasterKey::new(&[]),
+        Some(manifest.backup_ts),
+        PackedReaderConfig::default(),
+    )
+    .unwrap();
+    runtime.block_on(async {
+        let mut scan = reader.scan_range(&i_to_key(1), &i_to_key(2)).unwrap();
+        let mut row = scan.try_next().await.unwrap().unwrap().into_bytes();
+        let key_len = row.get_u32_le() as usize;
+        let value_len = row.get_u32_le() as usize;
+        assert_eq!(row.split_to(key_len).as_ref(), i_to_key(1));
+        assert_eq!(value_len, row.len());
+        assert_eq!(row.as_ref(), value);
+        assert!(scan.try_next().await.unwrap().is_none());
+    });
+    let after_backup = txn_types::TimeStamp::new(manifest.backup_ts).next();
+    let (_, released) = runtime
+        .block_on(pd.advance_txn_safe_point(1, after_backup))
+        .unwrap();
+    assert_eq!(released, after_backup);
+    source.stop();
+    drop(control);
     dfs.oss.shutdown();
 }
 
@@ -2929,12 +3113,20 @@ fn test_online_pack_rejects_restore_shard_after_timestamp_selection(
     dfs.oss.shutdown();
 }
 
+enum OnlinePackTimeout {
+    OperatorDrain,
+    GcLease,
+}
+
 #[rstest]
-#[case::one_blocked_source(1)]
-#[case::queued_healthy_source(32)]
-fn test_online_pack_operator_timeout_does_not_block_healthy_keyspace(
+#[case::operator_drain(OnlinePackTimeout::OperatorDrain, 1)]
+#[case::operator_drain_with_queued_source(OnlinePackTimeout::OperatorDrain, 32)]
+#[case::gc_lease(OnlinePackTimeout::GcLease, 1)]
+#[case::gc_lease_with_queued_source(OnlinePackTimeout::GcLease, 32)]
+fn test_online_pack_timeout_does_not_block_healthy_keyspace(
     runtime: Runtime,
     mut dfs: TestDfs,
+    #[case] timeout: OnlinePackTimeout,
     #[case] blocked_sources: u32,
 ) {
     use native_br::{
@@ -2957,24 +3149,34 @@ fn test_online_pack_operator_timeout_does_not_block_healthy_keyspace(
     let names = (1..=healthy_id)
         .map(|id| format!("ks{}", id))
         .collect::<Vec<_>>();
-    // All sources contain committed data; only the last has no operator.
+    // Each source has committed data to capture.
     for id in 1..=healthy_id {
         create_keyspace_meta(&source, id, &runtime);
         client.split_keyspace(id);
         client.put_kv(0..4, gen_keyspace_key(id), |_| b"committed".to_vec());
     }
-    let operator_regions = (1..healthy_id)
-        .map(|id| {
-            source
-                .get_pd_client()
-                .get_region(&gen_keyspace_key(id)(0))
-                .unwrap()
-                .id
-        })
-        .collect();
+    // Block the earlier sources and leave the last one ready to publish.
+    let pd = source.get_pd_client();
+    let mut operator_regions = Vec::new();
+    for id in 1..healthy_id {
+        match timeout {
+            OnlinePackTimeout::OperatorDrain => {
+                operator_regions.push(pd.get_region(&gen_keyspace_key(id)(0)).unwrap().id);
+            }
+            OnlinePackTimeout::GcLease => {
+                let target = client.get_ts();
+                let (_, advanced) = runtime
+                    .block_on(pd.advance_txn_safe_point(id, target))
+                    .unwrap();
+                assert_eq!(advanced, target);
+                let state = runtime.block_on(pd.get_keyspace_gc_state(id)).unwrap();
+                assert!(state.gc_safe_point < target);
+            }
+        }
+    }
     let control = TestPdControlServer::start_with_active_operators(
         &runtime,
-        source.get_pd_client(),
+        pd.clone(),
         |_| None,
         operator_regions,
     );
@@ -2993,21 +3195,25 @@ fn test_online_pack_operator_timeout_does_not_block_healthy_keyspace(
             online_snapshot_attempt_timeout: ReadableDuration::secs(8),
             ..RestoreConfig::default_for_test()
         },
-        source.get_pd_client(),
+        pd,
         None,
         |backup| backup,
     )
     .unwrap()
     .into_iter();
+    let expected_error = match timeout {
+        OnlinePackTimeout::OperatorDrain => "source operator drain",
+        OnlinePackTimeout::GcLease => "GC lease acquisition timed out",
+    };
     for name in &names[..blocked_sources as usize] {
         let blocked = outcomes.next().unwrap();
         assert_eq!(&blocked.keyspace_name, name);
         let error = blocked.result.err().unwrap().to_string();
-        assert!(error.contains("source operator drain"), "{}", error);
+        assert!(error.contains(expected_error), "{}", error);
     }
 
-    // The operator is still active, but the healthy source published a real
-    // manifest after completing the common Store barrier and capture.
+    // Verify publication through the manifest written after the common Store
+    // barrier and capture.
     let healthy = outcomes.next().unwrap();
     assert_eq!(healthy.keyspace_name, format!("ks{}", healthy_id));
     let backup = healthy.result.unwrap();

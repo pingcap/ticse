@@ -286,7 +286,7 @@ pub(super) async fn capture_online_pack_sources(
     let mut pending = Vec::new();
     for (index, (source, lease)) in sources.iter_mut().zip(leases).enumerate() {
         let regions = lease
-            .check_healthy()
+            .check_capture_ts(context.branch_ts)
             .map(|()| std::mem::take(&mut source.regions));
         match regions {
             Ok(regions) => {
@@ -297,10 +297,13 @@ pub(super) async fn capture_online_pack_sources(
                     leader,
                 }));
             }
-            Err(err) => initial_errors.push(Some(err)),
+            Err(err) => {
+                lease.stop_renewing();
+                initial_errors.push(Some(err));
+            }
         }
     }
-    // Sources whose GC leases expired need no Store barrier or capture.
+    // Only sources with usable GC pins need a Store barrier.
     if pending.is_empty() {
         return sources
             .into_iter()
