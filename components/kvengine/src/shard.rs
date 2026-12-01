@@ -3205,13 +3205,8 @@ impl Shard {
     /// callers should prefer [`Self::try_new_snap_access`] so they can
     /// return an error instead; existing callers will be migrated gradually.
     pub fn new_snap_access(&self) -> SnapAccess {
-        self.try_new_snap_access().unwrap_or_else(|err| {
-            panic!(
-                "[CMEK] {} failed to create snapshot because KMS key is unavailable: {}",
-                self.tag(),
-                err
-            )
-        })
+        self.try_new_snap_access()
+            .unwrap_or_else(|err| panic!("{} failed to create snapshot: {}", self.tag(), err))
     }
 
     /// Returns a snapshot, reporting encryption-key readiness failures.
