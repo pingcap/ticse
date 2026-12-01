@@ -1194,7 +1194,7 @@ impl<'a> PeerMsgHandler<'a> {
             // need to check if snapshot is applied.
             return;
         }
-        if peer.pending_merge_state.is_some() && peer.get_store().initial_flushed() {
+        if peer.ready_to_check_merge() {
             self.ctx
                 .global
                 .router
@@ -3316,7 +3316,7 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
+        self.fsm.peer.on_persist_ready(self.ctx, ready);
     }
 
     pub(crate) fn on_prepared_change_set(
@@ -3997,7 +3997,9 @@ impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn on_check_merge(&mut self, store_meta: &mut StoreMeta) {
         if self.fsm.stopped
             || self.fsm.peer.pending_remove
-            || self.fsm.peer.pending_merge_state.is_none()
+            || self.fsm.peer.is_applying_snapshot()
+            || self.fsm.peer.has_pending_snapshot()
+            || !self.fsm.peer.ready_to_check_merge()
         {
             return;
         }

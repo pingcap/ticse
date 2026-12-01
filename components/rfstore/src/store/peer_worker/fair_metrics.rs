@@ -450,6 +450,7 @@ mod tests {
                     peer_id: peer,
                     keyspace_id: peer as u32 + 20,
                     ready_number: 1,
+                    check_merge_after_persist: false,
                     _commit_idx: 1,
                     raft_messages: vec![],
                 })
