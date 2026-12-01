@@ -213,11 +213,18 @@ impl TableMeta {
         }
         let (handle_column, remained) = ColumnMeta::parse(buf)?;
         buf = remained;
+        let rows = handle_column.rows();
         let (version_column, remained) = ColumnMeta::parse(buf)?;
+        if version_column.rows() != rows {
+            return Err(Error::InvalidFileSize);
+        }
         buf = remained;
         let mut columns = HashMap::default();
         for _ in 0..(num_cols - 3) {
             let (col, remained) = ColumnMeta::parse(buf)?;
+            if col.rows() != rows {
+                return Err(Error::InvalidFileSize);
+            }
             buf = remained;
             columns.insert(col.col_info.get_column_id() as i32, Arc::new(col));
         }

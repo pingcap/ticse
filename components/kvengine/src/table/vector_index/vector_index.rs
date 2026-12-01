@@ -732,7 +732,13 @@ impl VectorIndexFile {
             .size()
             .checked_sub(VectorIndexFileFooter::size() as u64 + self.footer.props_size as u64)
             .ok_or(Error::InvalidFileSize)?;
-        if end > u32::MAX as usize || end > file_data.len() || end as u64 > props_offset {
+        // Some V1 writers appended unused delete flags. In V2 the flags end
+        // exactly where the properties start.
+        if end > u32::MAX as usize
+            || end > file_data.len()
+            || end as u64 > props_offset
+            || (self.footer.format_version() == FORMAT_VERSION_V2 && end as u64 != props_offset)
+        {
             return Err(Error::InvalidFileSize);
         }
 
@@ -1703,6 +1709,37 @@ mod tests {
             Err(super::Error::InvalidFileSize)
         ));
         assert!(!index.is_loaded());
+    }
+
+    #[test]
+    fn test_vector_index_rejects_shifted_v2_delete_flags() {
+        let original = build_vector_index_file(true, 1, 4, 1.into());
+        block_on(original.load_data()).unwrap();
+        let mut bytes = original.file.read_all().unwrap().to_vec();
+        let end = original.index_data().handles_start as usize;
+        let last_offset = original.get_handles_offsets().last().unwrap();
+        bytes[end - 4..end].copy_from_slice(&(last_offset - 1).to_le_bytes());
+        let file = crate::table::file::InMemFile::new(2, bytes.into());
+        let index = VectorIndexFile::new(Arc::new(file), 0, None).unwrap();
+        assert!(matches!(
+            block_on(index.load_data()),
+            Err(super::Error::InvalidFileSize)
+        ));
+        assert!(!index.is_loaded());
+    }
+
+    #[test]
+    fn test_vector_index_accepts_v1_with_trailing_delete_flags() {
+        let original = build_vector_index_file(true, 1, 4, 1.into());
+        let mut bytes = original.file.read_all().unwrap().to_vec();
+        let mut footer = original.footer.clone();
+        footer.format_ver = super::FORMAT_VERSION;
+        let start = bytes.len() - super::VectorIndexFileFooter::size();
+        bytes[start..].copy_from_slice(&footer.marshal());
+        let file = crate::table::file::InMemFile::new(2, bytes.into());
+        let index = VectorIndexFile::new(Arc::new(file), 0, None).unwrap();
+        block_on(index.load_data()).unwrap();
+        assert_eq!(index.get_handle(2), i_to_common_handle(3));
     }
 
     #[test]

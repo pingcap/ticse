@@ -47,7 +47,6 @@ use tidb_query_datatype::{
 };
 use tikv_util::{
     codec::{
-        BytesSlice,
         bytes::{decode_bytes, decode_compact_bytes},
         number::{decode_f64, decode_i64, decode_u64, decode_var_i64, decode_var_u64},
     },
@@ -2950,17 +2949,7 @@ impl ColumnarRowTableReader {
     }
 
     fn decode_row_columns_v1(&self, block: &mut Block, row_value: &[u8]) -> table::Result<()> {
-        let mut data: BytesSlice<'_> = row_value;
-        let datums = decode(&mut data).map_err(|e| table::Error::Other(e.to_string()))?;
-        let mut datums_map = HashMap::with_capacity(datums.len() / 2);
-        let mut datums_iter = datums.into_iter();
-        while let (Some(col_id), Some(data)) = (datums_iter.next(), datums_iter.next()) {
-            if let Ok(Some(col_id)) = col_id.as_int() {
-                datums_map.insert(col_id, data);
-            } else {
-                return Err(table::Error::Other("invalid col id".to_string()));
-            }
-        }
+        let datums_map = decode_row_v1_columns(row_value)?;
 
         for (offset, col_info) in self.schema.columns.iter().enumerate() {
             let col_id = col_info.get_column_id();
@@ -3262,6 +3251,30 @@ impl ColumnarRowTableReader {
         }
         Ok(())
     }
+}
+
+/// Decodes V1 column ID/value pairs, including the single NIL used for an empty
+/// row.
+pub(crate) fn decode_row_v1_columns(mut row: &[u8]) -> table::Result<HashMap<i64, Datum>> {
+    if row == [NIL_FLAG] {
+        return Ok(HashMap::new());
+    }
+    let datums = decode(&mut row).map_err(|e| table::Error::Other(e.to_string()))?;
+    if !datums.len().is_multiple_of(2) {
+        return Err(table::Error::Other(
+            "missing value for row V1 column ID".into(),
+        ));
+    }
+    let mut columns = HashMap::with_capacity(datums.len() / 2);
+    let mut iter = datums.into_iter();
+    while let (Some(id), Some(value)) = (iter.next(), iter.next()) {
+        let id = id
+            .as_int()
+            .map_err(|e| table::Error::Other(e.to_string()))?
+            .ok_or_else(|| table::Error::Other("invalid row V1 column ID".into()))?;
+        columns.insert(id, value);
+    }
+    Ok(columns)
 }
 
 pub fn is_unsigned(col_info: &ColumnInfo) -> bool {
@@ -6767,6 +6780,34 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn test_table_metadata_rejects_inconsistent_column_row_totals() {
+        let schema = new_schema(1, false);
+        let (file, _) = build_table(1, &schema, 0, 8, 2);
+        let columnar =
+            ColumnarFile::open(file.clone(), None, ColumnarMetaCache::default()).unwrap();
+        let original = file.read_all().unwrap();
+        // Skip the table column count and the complete handle directory.
+        let handle_start = columnar.get_index_offset() as usize + 4;
+        let (_, rest) = ColumnMeta::parse(&original[handle_start..]).unwrap();
+        let version_start = original.len() - rest.len();
+        let (_, rest) = ColumnMeta::parse(rest).unwrap();
+        let value_start = original.len() - rest.len();
+        for start in [version_start, value_start] {
+            let mut bytes = original.to_vec();
+            let entries = (&bytes[start..]).get_u32_le() as usize;
+            let last_row = start + entries * 8;
+            let rows = (&bytes[last_row..]).get_u32_le();
+            bytes[last_row..last_row + 4].copy_from_slice(&(rows + 1).to_le_bytes());
+            let file = Arc::new(InMemFile::new(1, bytes.into()));
+            let columnar = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+            assert!(matches!(
+                columnar.try_get_table(schema.table_id),
+                Err(table::Error::InvalidFileSize)
+            ));
+        }
+    }
+
     #[rstest]
     #[case::int_handle(false)]
     #[case::common_handle(true)]
@@ -7298,6 +7339,24 @@ pub mod tests {
             table::Error::SchemaOutOfDate(info) => assert_eq!(info.detail, "null_in_not_null"),
             other => panic!("unexpected error: {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_decode_row_v1_rejects_dangling_column_and_accepts_empty_row() {
+        let schema = new_schema_with_nullable(1, false, true);
+        let reader = ColumnarRowTableReader::new(
+            schema.clone(),
+            Box::new(crate::table::EmptyIterator),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let mut block = Block::new(&schema);
+        let partial = datum::encode_value(&mut EvalContext::default(), &[Datum::I64(2)]).unwrap();
+        reader.decode_row_columns(&mut block, &partial).unwrap_err();
+        reader.decode_row_columns(&mut block, &[NIL_FLAG]).unwrap();
+        assert!(block.get_column(2).is_null(0));
     }
 
     #[test]

@@ -25,7 +25,6 @@ use tidb_query_datatype::{
         datum::{
             BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG, FLOAT_FLAG, INT_FLAG,
             JSON_FLAG, NIL_FLAG, UINT_FLAG, VAR_INT_FLAG, VAR_UINT_FLAG, VECTOR_FLOAT32_FLAG,
-            decode,
         },
         mysql::{DecimalDecoder, JsonEncoder, VectorFloat32Encoder},
         row::v2::{CODEC_VERSION, RowSlice, decode_v2_i64, decode_v2_u64},
@@ -33,7 +32,6 @@ use tidb_query_datatype::{
     },
 };
 use tikv_util::codec::{
-    BytesSlice,
     bytes::{decode_bytes, decode_compact_bytes},
     number::{decode_f64, decode_i64, decode_u64, decode_var_i64, decode_var_u64},
 };
@@ -45,7 +43,8 @@ use crate::{
         self, Error, InnerKey, Iterator as TableIterator, Result,
         blobtable::BlobTables,
         columnar::{
-            Block, ColumnBuffer, ColumnarFilterReader, decode_decimal_as_int, parse_default_val,
+            Block, ColumnBuffer, ColumnarFilterReader, decode_decimal_as_int,
+            decode_row_v1_columns, parse_default_val,
         },
         schema_file::Schema,
     },
@@ -715,31 +714,15 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
                     })?;
                     row_slice_opt = Some(row_slice);
                 } else {
-                    let mut data: BytesSlice<'_> = &self.row_value_buf;
-                    let datums =
-                        decode(&mut data).map_err(|e| table::Error::Other(e.to_string()))?;
-                    let mut datums_map: HashMap<i64, Datum> =
-                        HashMap::with_capacity(datums.len() / 2);
-                    let mut iter = datums.into_iter();
-                    while let (Some(col_id), Some(val)) = (iter.next(), iter.next()) {
-                        if let Ok(Some(id)) = col_id.as_int() {
-                            datums_map.insert(id, val);
-                        } else {
-                            return Err(table::Error::Other(format!(
-                                "FtsJoinReader decode row v1 got invalid col id (table_id={} handle={} version={} row_key={}): {:?}",
+                    datums_map_opt =
+                        Some(decode_row_v1_columns(&self.row_value_buf).map_err(|e| {
+                            table::Error::Other(format!(
+                                "FTS row V1 decode failed for table {} at key {} version {}: {e}",
                                 self.output_schema.table_id,
-                                if self.is_int_handle {
-                                    (&handle[..]).get_i64_le().to_string()
-                                } else {
-                                    format!("{}", LogValue::key(handle))
-                                },
-                                version,
                                 LogValue::key(&self.row_key_buf),
-                                col_id,
-                            )));
-                        }
-                    }
-                    datums_map_opt = Some(datums_map);
+                                version
+                            ))
+                        })?);
                 }
             }
 
@@ -1028,17 +1011,19 @@ mod tests {
         assert!(out.eq(&expected));
     }
 
+    #[rstest::rstest]
+    #[case::v2(vec![tidb_query_datatype::codec::row::v2::CODEC_VERSION, 0, 1, 0, 0, 0, 5, 1, 0])]
+    #[case::v1(datum::encode_value(&mut EvalContext::default(), &[Datum::I64(5)]).unwrap())]
     #[tokio::test]
-    async fn rejects_truncated_projected_row_value() {
+    async fn rejects_truncated_projected_row_value(#[case] value: Vec<u8>) {
         let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID).schema();
         let block = new_block::<IntPk>(&inner_schema, |row| row(1, 10, false, |_| {}));
         let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
             .column(5, FieldTypeTp::LongLong)
             .schema();
-        // Small row v2: column 5 ends at offset 1, but its value is missing.
         let iter = new_write_batch()
             .table::<IntPk>(&schema, |row| {
-                row.raw(1, 10, 0, vec![super::CODEC_VERSION, 0, 1, 0, 0, 0, 5, 1, 0]);
+                row.raw(1, 10, 0, value);
             })
             .finish();
         let mut reader = FtsJoinReader::new(
