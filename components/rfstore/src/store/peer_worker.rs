@@ -485,11 +485,6 @@ impl RaftWorker {
     }
 
     fn try_send_aux_task(&mut self, inboxes: &mut Vec<PeerInbox>) {
-        if self.ctx.raft_ctx.persist.has_work() {
-            // An auxiliary producer could submit a later Ready for the same peer
-            // before the main worker submits its pending persistence work.
-            return;
-        }
         if self.active_aux_count == 0 {
             return;
         }
@@ -498,6 +493,14 @@ impl RaftWorker {
             // When there only one inbox, redirect the task to aux worker doesn't
             // have any benefit but increase the latency.
             return;
+        }
+        if self.ctx.persist.has_work() {
+            if self.ctx.persist.has_non_ready_work() {
+                return;
+            }
+            // Queue the main worker's Ready before an auxiliary worker can
+            // submit the next Ready for the same peer.
+            persist_states(&mut self.ctx, &self.io_sender);
         }
         let mut aux_inboxes = vec![];
         let mut aux_msg_count = 0;
@@ -2097,48 +2100,120 @@ mod tests {
         (worker, peer, tmp_dir)
     }
 
-    #[test]
-    fn test_aux_handoff_waits_for_ready_only_work() {
-        let (mut worker, peer, _dir) = new_test_worker();
-        let (tx, rx) = tikv_util::mpsc::bounded(1);
-        worker.active_aux_count = 1;
-        worker.batch_msg_count = 2;
-        worker.aux_task_senders.push(tx);
-        worker.sent_aux_task.push(false);
+    fn test_inbox(peer: PeerStates) -> PeerInbox {
+        PeerInbox {
+            peer,
+            msgs: vec![Box::new(PeerMsg::ColdReadIndexTimeout)],
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::fifo(false)]
+    #[case::fair(true)]
+    fn test_aux_handoff_submits_ready_notifications_in_peer_order(#[case] fairness: bool) {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers().push(tikv_util::store::new_peer(2, 2));
+        let (mut worker, peer, _dir) = new_test_worker_with_region(&region);
         let (_other_worker, other_peer, _other_dir) =
             new_test_worker_with_region(&initial_region(1, 2, 2));
-        let mut inboxes: Vec<_> = vec![other_peer, peer]
-            .into_iter()
-            .map(|peer| PeerInbox {
-                peer,
-                msgs: vec![Box::new(PeerMsg::Tick)],
-            })
-            .collect();
-        worker.ctx.raft_ctx.persist.record_ready(
-            PersistReady {
-                peer_id: 1,
-                region_id: 1,
-                keyspace_id: 0,
-                ready_number: 1,
-                _commit_idx: 1,
-                check_merge_after_persist: false,
-                raft_messages: vec![],
-            },
-            vec![],
+        let (mut io, io_sender) = IoWorker::new(
+            worker.ctx.global.engines.raft.clone(),
+            worker.router.clone(),
+            worker.ctx.global.trans.clone(),
+            usize::MAX,
+            Duration::ZERO,
+            0,
+            false,
+            worker.ctx.global.last_raft_append_success_at_millis.clone(),
+            fairness,
         );
-        assert!(worker.ctx.raft_ctx.persist.is_empty());
+        worker.io_sender = io_sender.clone();
+        worker.ctx.cfg.io_worker_keyspace_fairness = fairness;
+        let (mut aux, aux_done) = RaftAuxWorker::new(
+            worker.ctx.global.clone(),
+            io_sender.clone(),
+            worker.apply_pool.clone(),
+        );
+        aux.ctx.cfg.io_worker_keyspace_fairness = fairness;
+        worker.aux_task_senders.push(aux.task_tx.clone());
+        worker.aux_res_receivers.push(aux_done);
+        worker.sent_aux_task.push(false);
+        worker.batch_msg_count = 2;
+
+        // Two ACKs from the same follower produce consecutive notification-only
+        // Readies.
+        {
+            let mut fsm = peer.peer_fsm.lock().unwrap();
+            fsm.peer.raft_group.raft.leader_id = 2;
+            fsm.peer.ack_transfer_leader_msg();
+            fsm.peer.handle_raft_ready(&mut worker.ctx, None);
+            assert!(worker.ctx.persist.has_work());
+            assert!(worker.ctx.persist.is_empty());
+            fsm.peer.ack_transfer_leader_msg();
+        }
+        let mut inboxes = vec![test_inbox(other_peer)];
+        worker.active_aux_count = 1;
+        worker.try_send_aux_task(&mut inboxes);
+        assert_eq!(inboxes.len(), 1);
+        assert!(worker.ctx.persist.has_work());
+        inboxes.push(test_inbox(peer));
+        worker.active_aux_count = 0;
         worker.try_send_aux_task(&mut inboxes);
         assert_eq!(inboxes.len(), 2);
-        assert!(rx.try_recv().is_err());
+        assert!(worker.ctx.persist.has_work());
 
-        let (io_tx, io_rx) = tikv_util::mpsc::unbounded();
-        persist_states(&mut worker.ctx.raft_ctx, &io_tx);
-        let Some(IoWorkerTask::PersistUnits(units)) = io_rx.try_recv().unwrap() else {
-            panic!("missing Ready-only persist")
-        };
-        assert_eq!(units.0[0].readies[0].ready_number, 1);
+        // Run the delegated peer to completion before the main worker ends its round.
+        worker.active_aux_count = 1;
         worker.try_send_aux_task(&mut inboxes);
-        assert_eq!(rx.try_recv().unwrap().len(), 1);
+        assert_eq!(inboxes.len(), 1);
+        assert_eq!(inboxes[0].peer.peer_fsm.lock().unwrap().region_id(), 2);
+        let props = tikv_util::thread_group::current_properties();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                tikv_util::thread_group::set_properties(props);
+                aux.run();
+            });
+            worker.sync_aux_worker();
+            worker.aux_task_senders[0].send(vec![]).unwrap();
+        });
+        persist_states(&mut worker.ctx, &io_sender);
+        io_sender.send(None).unwrap();
+        io.run();
+
+        let mut notifications = Vec::new();
+        while let Ok((region_id, msg)) = worker.receiver.try_recv() {
+            if let PeerMsg::Persisted(ready) = *msg {
+                notifications.push((region_id, ready.peer_id, ready.ready_number));
+            }
+        }
+        assert_eq!(notifications, [(1, 1, 1), (1, 1, 2)]);
+    }
+
+    #[test]
+    fn test_aux_handoff_keeps_pending_writes_releases_and_barriers_on_main() {
+        let (mut worker, peer, _dir) = new_test_worker();
+        let (_other_worker, other_peer, _other_dir) =
+            new_test_worker_with_region(&initial_region(1, 2, 2));
+        let mut inboxes = vec![test_inbox(peer), test_inbox(other_peer)];
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        worker.aux_task_senders.push(tx);
+        worker.sent_aux_task.push(false);
+        worker.active_aux_count = 1;
+        worker.batch_msg_count = 2;
+
+        let mut writes = PersistBatch::new();
+        writes.append_raft_log(1, 1, 0, &peer_migration_entry(1, false));
+        let mut release = PersistBatch::new();
+        release.defer_remove_dependent(DependencyRelease::test_release(1, 2));
+        let mut barrier = PersistBatch::new();
+        barrier.require_barrier(BarrierReason::Split);
+        for batch in [writes, release, barrier] {
+            worker.ctx.persist = batch;
+            worker.try_send_aux_task(&mut inboxes);
+            assert!(worker.ctx.persist.has_work());
+            assert_eq!(inboxes.len(), 2);
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

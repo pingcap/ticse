@@ -177,7 +177,7 @@ Raft worker threads.
 - One main Raft worker (`RaftWorker`) runs the main loop.
 - Optional auxiliary Raft workers (`RaftAuxWorker`) offload inbox processing.
 - Aux workers are enabled dynamically based on `main_worker_max_util` and `aux_worker_max_util`.
-- Aux workers only take work when the main worker is saturated and `raft_wb` is empty.
+- Before delegating an inbox, the main worker submits any pending Ready-only notifications. WAL writes, deferred releases, and ordering barriers keep the inboxes on the main worker for that round.
 - The main worker syncs with aux workers each loop to avoid races.
 - Raft workers handle `PeerMsg` and `StoreMsg`, then call `Peer::handle_raft_ready`.
 - Raft workers own the `RaftContext` and `StoreContext` lifetimes.
