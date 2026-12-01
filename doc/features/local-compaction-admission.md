@@ -6,10 +6,11 @@ The live CSE store can publish a proposed local compaction concurrency limit,
 Embedded and restore engines do not run the admission controller.
 
 The feature is off by default. Both `dry-run` and `enforce` run the controller
-and the compaction watchdog. `enforce` logs a startup warning and behaves like
-`dry-run` until enforcement is implemented. To opt in, add the following to
-the store configuration and restart. The positive
-`kvengine.compaction-running-timeout` defaults to five minutes.
+and the compaction watchdog. `enforce` uses actual local starts to evaluate
+growth, but logs a startup warning because it does not enforce the proposed
+limit yet. To opt in to `dry-run`, add the following to the store configuration
+and restart. The positive `kvengine.compaction-running-timeout` defaults to
+five minutes.
 
 ```toml
 [kvengine]
@@ -32,23 +33,28 @@ mode = "dry-run"
 - The controller reports `critical_confirming` when a fresh 5-second CPU pressure
   reading is strictly above the critical threshold. After five continuous
   seconds above it, the controller reports `critical` and resets `K` to zero,
-  including during probe observation. A confirmed episode is retained across
-  polls even if CPU pressure recovers. A reading at or below the threshold, a
-  sampling gap, or a critical threshold change breaks ongoing confirmation.
+  including during the growth observation window. A confirmed episode is
+  retained across polls even if CPU pressure recovers. A reading at or below
+  the threshold, a sampling gap, or a critical threshold change breaks ongoing
+  confirmation.
 - Increasing `K` by one requires the 5-second pressure to be strictly below the
   critical threshold and the 60-second pressure to be strictly below the
   stressed threshold. Otherwise, with both windows available and no critical
   confirmation in progress, the controller reports `stressed` and holds `K`.
-  Growth also requires more eligible waiters than free local slots.
-  Only a real local start in the added slot begins its 120-second observation.
+  In `dry-run`, the sum of eligible waiters and locally executing eligible
+  compactions must exceed `K`. Running local work counts even if the queue is
+  empty. The `observing_proposal` decision blocks further growth until 120
+  seconds after the last increase, even when all compactions run remotely.
+  In `enforce`, the waiting count must exceed the free local slots, and the
+  120-second observation begins only when a local task starts in the added slot.
   An idle store discards the proposal after 120 seconds with neither eligible
   waiting nor active work. Work that ends between polls restarts that timer
   even if it fails.
   After a retreat, retry delays start at 120 seconds and double up to 16 minutes.
 - The runner counts all runnable waiters in its bounded queue scan. Until
   workload estimation is available, even metadata-only move-downs can justify
-  proposing a slot. Only local execution can exercise a probe. A queue beyond
-  the inspection budget cannot establish that the store is idle.
+  proposing a slot. A queue beyond the inspection budget cannot establish
+  that the store is idle.
 - `tikv_server_local_compaction_overdue_jobs` counts local and remote jobs
   that have occupied a runner slot for at least the configured running timeout.
   The clock starts at dispatch; time spent pending is excluded. The job counts
@@ -66,8 +72,8 @@ mode = "dry-run"
    is missing; a real zero is not missing. The decision reason is the series
    with value 1.
 3. Compare with the matched warm baseline. Confirm sustained critical CPU
-   pressure causes a retreat and a proposed probe without an actual local
-   start does not earn another slot. Use the overdue job count to diagnose
-   long-running compactions separately.
-   Shadow metrics describe the unchanged legacy execution mix, not the
-   throughput of enforced `K`.
+   pressure causes a retreat, and growth requires sufficient demand and at
+   least 120 seconds between increases. Use the overdue job count to diagnose
+   long-running compactions separately. Dry-run proposals reflect the CPU
+   headroom, waiting work, and local execution observed under legacy placement.
+   They do not establish how much local concurrency the store can sustain.

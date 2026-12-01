@@ -22,7 +22,7 @@ use futures::{
     future::{Either, select},
     pin_mut,
 };
-use kvengine::{CompactionObservation, Engine};
+use kvengine::{CompactionObservation, Engine, config::LocalCompactionAdmissionMode};
 use prometheus::{
     Gauge, GaugeVec, IntGauge, register_gauge, register_gauge_vec, register_int_gauge,
     register_int_gauge_vec,
@@ -46,6 +46,7 @@ make_static_metric! {
         cooldown,
         awaiting_start,
         observing_probe,
+        observing_proposal,
         increased,
         at_limit,
         idle_reset,
@@ -82,15 +83,15 @@ lazy_static::lazy_static! {
     ).unwrap();
 }
 
-/// CPU headroom for growth, or `None` until both windows are available.
-fn has_cpu_headroom(cpu: &TotalCpuPressure) -> Option<bool> {
-    let (short, long) = cpu.ratio_5s.zip(cpu.ratio_60s)?;
-    Some(short < cpu.severity_threshold.critical && long < cpu.severity_threshold.stressed)
+enum GrowthObservation {
+    Proposal { last_increase_at: Option<Instant> },
+    LocalStart,
 }
 
 struct Policy {
     limit: usize,
     max: usize,
+    growth_observation: GrowthObservation,
     idle_since: Option<Instant>,
     last_handled_critical_at: Option<Instant>,
     cooldown_until: Option<Instant>,
@@ -98,10 +99,11 @@ struct Policy {
 }
 
 impl Policy {
-    fn new(max: usize) -> Self {
+    fn new(max: usize, growth_observation: GrowthObservation) -> Self {
         Self {
             limit: 0,
             max,
+            growth_observation,
             idle_since: None,
             last_handled_critical_at: None,
             cooldown_until: None,
@@ -119,12 +121,15 @@ impl Policy {
             work.filter(|work| work.waiting == 0 && work.active == 0 && !work.unclassified_waiters)
         {
             let idle_since = self.idle_since.get_or_insert(now);
+            // Work that starts and ends between ticks restarts the idle timer.
             if let Some(ended) = idle.last_activity_end_at {
                 *idle_since = (*idle_since).max(ended);
             }
         } else {
             self.idle_since = None;
         }
+
+        // Handle each confirmation once, even if CPU recovered between ticks.
         if let Some(confirmed_at) = cpu.last_critical_confirmation_at.filter(|&confirmed_at| {
             self.last_handled_critical_at
                 .is_none_or(|handled| confirmed_at > handled)
@@ -137,9 +142,14 @@ impl Policy {
             }
             return Reason::critical;
         }
+        // The confirmation above already reset the limit if needed. Keep
+        // growth blocked while CPU remains critical, even after cooldown.
         if cpu.is_critical() {
             return Reason::critical;
         }
+
+        // Expire unused capacity even without fresh CPU data. The next slot
+        // must qualify with new demand and CPU headroom.
         if self.limit > 0
             && self
                 .idle_since
@@ -148,35 +158,60 @@ impl Policy {
             self.limit = 0;
             return Reason::idle_reset;
         }
+
+        // Hold while the 5s CPU average is above the critical threshold
+        // but has not stayed there for five continuous seconds.
         if cpu.critical_for.is_some() {
             return Reason::critical_confirming;
         }
-        let Some(has_headroom) = has_cpu_headroom(&cpu) else {
-            return Reason::missing_cpu;
-        };
-        if !has_headroom {
-            return Reason::stressed;
+        // A short spike can block growth even when the long window has headroom.
+        match cpu.ratio_5s.zip(cpu.ratio_60s) {
+            Some((short, long))
+                if short < cpu.severity_threshold.critical
+                    && long < cpu.severity_threshold.stressed =>
+            {
+                self.consider_growth(now, work)
+            }
+            Some(_) => Reason::stressed,
+            None => Reason::missing_cpu,
         }
+    }
+
+    fn consider_growth(&mut self, now: Instant, work: Option<CompactionObservation>) -> Reason {
         if self.cooldown_until.is_some_and(|until| now < until) {
             return Reason::cooldown;
         }
         let Some(work) = work else {
             return Reason::missing_work;
         };
+        // Excess work in dry-run means running local tasks plus waiters exceed
+        // the proposed limit. In enforce mode, waiters must exceed free local
+        // slots, so being over the limit with no waiters does not count.
+        let (observation_start, observing, has_excess_work) = match self.growth_observation {
+            GrowthObservation::Proposal { last_increase_at } => (
+                last_increase_at,
+                Reason::observing_proposal,
+                work.waiting.saturating_add(work.local_running) > self.limit,
+            ),
+            GrowthObservation::LocalStart => (
+                work.probe_started_at,
+                Reason::observing_probe,
+                work.waiting > self.limit.saturating_sub(work.local_running),
+            ),
+        };
         if self.limit > 0 {
-            let Some(started) = work.probe_started_at else {
+            let Some(started) = observation_start else {
                 return Reason::awaiting_start;
             };
             if now.saturating_duration_since(started) < OBSERVATION {
-                return Reason::observing_probe;
+                return observing;
             }
             self.next_cooldown = OBSERVATION;
         }
         if self.limit == self.max {
             return Reason::at_limit;
         }
-        let unused = self.limit.saturating_sub(work.local_running);
-        if work.waiting <= unused {
+        if !has_excess_work {
             return if work.unclassified_waiters {
                 Reason::missing_work
             } else {
@@ -186,6 +221,9 @@ impl Policy {
         // TODO: Consider memory pressure, disk space, and foreground read latency
         // before increasing the proposed limit.
         self.limit += 1;
+        if let GrowthObservation::Proposal { last_increase_at } = &mut self.growth_observation {
+            *last_increase_at = Some(now);
+        }
         Reason::increased
     }
 }
@@ -227,9 +265,21 @@ impl AdmissionController {
     }
 }
 
-pub(super) fn spawn(worker: &Worker, engine: Engine, cpu: Arc<TotalCpuMonitor>) {
+pub(super) fn spawn(
+    worker: &Worker,
+    engine: Engine,
+    cpu: Arc<TotalCpuMonitor>,
+    mode: LocalCompactionAdmissionMode,
+) {
+    let growth_observation = match mode {
+        LocalCompactionAdmissionMode::Off => return,
+        LocalCompactionAdmissionMode::DryRun => GrowthObservation::Proposal {
+            last_increase_at: None,
+        },
+        LocalCompactionAdmissionMode::Enforce => GrowthObservation::LocalStart,
+    };
     let controller = Arc::new(Mutex::new(AdmissionController {
-        policy: Policy::new(engine.opts.num_compactors),
+        policy: Policy::new(engine.opts.num_compactors, growth_observation),
         last_reason: None,
     }));
     worker.spawn_interval_async_task(TICK, move || {
@@ -275,7 +325,92 @@ mod tests {
     }
 
     fn policy() -> Policy {
-        Policy::new(4)
+        Policy::new(4, GrowthObservation::LocalStart)
+    }
+
+    #[test]
+    fn test_local_compaction_admission_dry_run_paces_growth_and_requires_excess_demand() {
+        let start = Instant::now();
+        let mut policy = Policy::new(
+            3,
+            GrowthObservation::Proposal {
+                last_increase_at: None,
+            },
+        );
+        let mut work = work();
+        work.waiting = 1;
+        assert_eq!(
+            policy.evaluate(start, cpu(0.25), Some(work)),
+            Reason::increased
+        );
+        assert_eq!(policy.limit, 1);
+
+        work.waiting = 2;
+        let second = start + OBSERVATION;
+        assert_eq!(
+            policy.evaluate(second - TICK, cpu(0.25), Some(work)),
+            Reason::observing_proposal
+        );
+        assert_eq!(policy.limit, 1);
+        assert_eq!(
+            policy.evaluate(second, cpu(0.25), Some(work)),
+            Reason::increased
+        );
+        assert_eq!(policy.limit, 2);
+
+        let third = second + OBSERVATION;
+        assert_eq!(
+            policy.evaluate(third - TICK, cpu(0.25), Some(work)),
+            Reason::observing_proposal
+        );
+        // One local task and one waiter fit within the two proposed slots.
+        work.waiting = 1;
+        work.active = 1;
+        work.local_running = 1;
+        work.probe_started_at = Some(third - TICK);
+        assert_eq!(
+            policy.evaluate(third, cpu(0.25), Some(work)),
+            Reason::no_excess_work
+        );
+        // A second waiter justifies another slot without waiting for the probe.
+        work.waiting = 2;
+        assert_eq!(
+            policy.evaluate(third + TICK, cpu(0.25), Some(work)),
+            Reason::increased
+        );
+        assert_eq!(policy.limit, 3);
+        assert_eq!(
+            policy.evaluate(third + TICK + OBSERVATION, cpu(0.25), Some(work)),
+            Reason::at_limit
+        );
+    }
+
+    #[test]
+    fn test_local_compaction_admission_dry_run_grows_with_only_running_local_work() {
+        let start = Instant::now();
+        let mut policy = Policy::new(
+            4,
+            GrowthObservation::Proposal {
+                last_increase_at: None,
+            },
+        );
+        let work = Some(CompactionObservation {
+            waiting: 0,
+            active: 2,
+            local_running: 2,
+            ..work()
+        });
+        assert_eq!(policy.evaluate(start, cpu(0.25), work), Reason::increased);
+        assert_eq!(policy.limit, 1);
+        assert_eq!(
+            policy.evaluate(start + OBSERVATION, cpu(0.25), work),
+            Reason::increased
+        );
+        assert_eq!(policy.limit, 2);
+        assert_eq!(
+            policy.evaluate(start + OBSERVATION * 2, cpu(0.25), work),
+            Reason::no_excess_work
+        );
     }
 
     #[test]
