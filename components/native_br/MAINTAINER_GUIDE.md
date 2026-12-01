@@ -247,11 +247,15 @@ Key design choices:
   so all stores share a consistent time boundary.
 - **GC protection follows the entry point**:
   - One backup owner writes the shared `"native_br"` ID via `SetGlobalGCBarrier`.
-    A PD that returns gRPC `UNIMPLEMENTED` uses the V1 service safepoint path.
-  - `backup_cluster` updates protection after a successful backup. The periodic
-    `BackupWorker` also pins it at initialization, defers batches until
-    `backup_ts` reaches the pinned barrier, and asks PD to select a new point if
-    an update is rejected below its admission floor.
+    gRPC `UNIMPLEMENTED` selects the V1 service safe point path. An older
+    Nextgen PD can also select that path for initialization by rejecting the
+    automatic timestamp (`0`) as behind the transaction safe point.
+  - `backup_cluster` and the periodic `BackupWorker` pin protection before
+    capture and require `backup_ts` to reach the pinned timestamp. The worker
+    refreshes the pin after half its TTL, including before delayed capture.
+    Explicit advancement follows the metadata write. If PD rejects the
+    timestamp as unsafe, the backup fails and its `.meta` is deleted on a
+    best-effort basis. The owner re-pins for subsequent attempts.
   - With `periodic_backup_interval == 0`, instant worker requests skip shared
     GC barrier management.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up

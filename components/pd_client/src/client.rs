@@ -90,6 +90,12 @@ fn decode_set_global_gc_barrier_response(
                 message: message.to_owned(),
             });
         }
+        if message.contains("[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint]") {
+            return Err(Error::GlobalGcBarrierBehindTxnSafePoint {
+                requested,
+                message: message.to_owned(),
+            });
+        }
     }
 
     check_resp_header(header)?;
@@ -2218,18 +2224,29 @@ mod tests {
             error_code::pd::STALE_SERVICE_GC_SAFE_POINT
         );
 
-        for message in [
-            "[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint] behind txn safe point",
-            "unknown",
-        ] {
-            resp.mut_header()
-                .mut_error()
-                .set_message(message.to_owned());
-            let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();
-            assert!(matches!(err, Error::Other(_)));
-            assert!(!err.retryable());
-            assert!(err.to_string().contains(message));
-        }
+        let behind_message = "[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint] behind txn safe point";
+        resp.mut_header()
+            .mut_error()
+            .set_message(behind_message.to_owned());
+        let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();
+        assert!(matches!(
+            &err,
+            Error::GlobalGcBarrierBehindTxnSafePoint { requested: ts, message }
+                if *ts == requested && message == behind_message
+        ));
+        assert!(!err.retryable());
+        assert_eq!(
+            err.error_code(),
+            error_code::pd::STALE_SERVICE_GC_SAFE_POINT
+        );
+
+        resp.mut_header()
+            .mut_error()
+            .set_message("unknown".to_owned());
+        let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();
+        assert!(matches!(err, Error::Other(_)));
+        assert!(!err.retryable());
+        assert!(err.to_string().contains("unknown"));
 
         resp.mut_header().clear_error();
         let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();

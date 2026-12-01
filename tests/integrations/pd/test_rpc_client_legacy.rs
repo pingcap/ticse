@@ -921,6 +921,47 @@ fn test_set_global_gc_barrier_unimplemented_falls_back_to_v1() {
 }
 
 #[test]
+fn test_set_global_gc_barrier_legacy_timestamp_rejection_falls_back_only_at_init() {
+    const FLOOR: u64 = 42;
+    const MESSAGE: &str = "[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint] behind txn safe point";
+    let mut case = GlobalGcBarrierCase::new(|req, _| {
+        let ts = req.get_barrier_ts();
+        let mut resp = barrier_response(req, ts);
+        if ts < FLOOR {
+            resp.clear_new_barrier_info();
+            let err = resp.mut_header().mut_error();
+            err.set_type(pdpb::ErrorType::Unknown);
+            err.set_message(MESSAGE.to_owned());
+        }
+        Some(Ok(resp))
+    });
+    case.v1_gc_safe_point = Some(FLOOR);
+    let case = Arc::new(case);
+    let server = MockServer::with_case(1, case.clone());
+    let client = new_client(server.bind_addrs(), None);
+    let cluster_id = client.get_cluster_id().unwrap();
+
+    assert_eq!(backup::init_service_safe_point(&client).unwrap(), FLOOR);
+    case.assert_native_request(0, cluster_id, 0, 43200);
+    case.assert_call_counts(1, 1, 1);
+    {
+        let requests = case.v1_requests.lock().unwrap();
+        let req = &requests[0];
+        assert_eq!(req.get_service_id(), b"native_br");
+        assert_eq!(req.get_safe_point(), FLOOR);
+        assert_eq!(req.get_ttl(), 43200);
+    }
+
+    assert!(matches!(
+        backup::update_service_safe_point(&client, FLOOR - 1),
+        Err(BackupError::PdError(PdError::GlobalGcBarrierBehindTxnSafePoint { requested, message }))
+            if requested.into_inner() == FLOOR - 1 && message == MESSAGE
+    ));
+    case.assert_native_request(1, cluster_id, FLOOR - 1, 43200);
+    case.assert_call_counts(2, 1, 1);
+}
+
+#[test]
 fn test_set_global_gc_barrier_switches_to_native_after_leader_change() {
     for init in [true, false] {
         let mut case = GlobalGcBarrierCase::new(|req, index| {
@@ -1017,9 +1058,20 @@ fn test_set_global_gc_barrier_header_errors_do_not_fall_back_or_retry() {
                 assert!(message.starts_with("[PD:gc:ErrGlobalGCBarrierTSUnsafe]"));
                 assert_eq!(actual, message);
             }
+            (
+                Some(pdpb::ErrorType::Unknown),
+                PdError::GlobalGcBarrierBehindTxnSafePoint {
+                    requested,
+                    message: actual,
+                },
+            ) => {
+                assert_eq!(requested, request_ts);
+                assert!(message.starts_with("[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint]"));
+                assert_eq!(actual, message);
+            }
             (None, PdError::Other(err)) => assert!(err.to_string().contains(message)),
             (Some(pdpb::ErrorType::Unknown), PdError::Other(err))
-                if !message.starts_with("[PD:gc:ErrGlobalGCBarrierTSUnsafe]") =>
+                if message == "ordinary unknown" =>
             {
                 assert!(err.to_string().contains(message));
             }

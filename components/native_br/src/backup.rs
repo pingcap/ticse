@@ -47,7 +47,7 @@ use crate::{
 const BACKUP_GC_SERVICE_NAME: &str = "native_br";
 // `BACKUP_SERVICE_SAFEPOINT_TTL` should not be too long, as failure of backup
 // will block GC.
-const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(12 * 60 * 60); // 12 hour.
+pub(crate) const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
 pub const BACKUP_TS_WAIT_TIMEOUT_DEFAULT: ReadableDuration = ReadableDuration::secs(30);
 pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
@@ -154,7 +154,6 @@ pub fn execute_incremental_backup(
 }
 
 pub fn execute_full_backup(config: BackupConfig, name: String) -> Result<()> {
-    // TODO: Set safepoint before backup and delete it after backup.
     let pd_client = create_pd_client(&config.security, &config.pd);
     backup_cluster(config, BackupType::Full, name, &pd_client, None).map(|_| ())
 }
@@ -217,6 +216,12 @@ pub fn init_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
         }
         Err(pd_client::Error::RpcUnimplemented(_)) => {
             info!("set_global_gc_barrier is unimplemented, fall back to V1 service safe point");
+            init_v1_service_safe_point(pd_client)
+        }
+        Err(pd_client::Error::GlobalGcBarrierBehindTxnSafePoint { .. }) => {
+            info!(
+                "PD does not support automatic barrier timestamp selection (pre-#11623 Nextgen PD), fall back to V1 service safe point"
+            );
             init_v1_service_safe_point(pd_client)
         }
         Err(err) => Err(Error::PdError(err)),
@@ -282,6 +287,17 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
     result.map_err(Error::PdError)
 }
 
+pub(crate) fn is_unsafe_backup_ts(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::PdError(
+            pd_client::Error::UnsafeGlobalGcBarrier { .. }
+                | pd_client::Error::GlobalGcBarrierBehindTxnSafePoint { .. }
+                | pd_client::Error::UnsafeServiceGcSafePoint { .. }
+        )
+    )
+}
+
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
     match block_on(pd_client.get_min_tso()) {
         Ok(ts) => Ok(ts.into_inner()),
@@ -296,6 +312,27 @@ pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
     }
 }
 
+fn wait_for_protected_backup_ts(
+    pd_client: &dyn PdClient,
+    min_protected_ts: u64,
+    timeout: Duration,
+) -> Result<u64> {
+    let start = Instant::now();
+    loop {
+        let backup_ts = get_backup_ts(pd_client)?;
+        if backup_ts >= min_protected_ts {
+            return Ok(backup_ts);
+        }
+        let remaining = timeout.saturating_sub(start.saturating_elapsed());
+        if remaining.is_zero() {
+            return Err(Error::BackupError(format!(
+                "backup_ts {backup_ts} is behind pinned global gc barrier {min_protected_ts}"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(200).min(remaining));
+    }
+}
+
 // return backup file key(full path) and ClusterBackupMeta
 pub fn backup_cluster(
     config: BackupConfig,
@@ -304,31 +341,42 @@ pub fn backup_cluster(
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    let backup_ts = get_backup_ts(pd_client)?;
+    let min_protected_ts = init_service_safe_point(pd_client)?;
+    let backup_ts = wait_for_protected_backup_ts(pd_client, min_protected_ts, config.timeout.0)?;
     let ret = backup_cluster_with_ts(
-        config,
+        config.clone(),
         backup_type,
         name,
         pd_client,
         backup_ts,
         last_backup_meta,
     )?;
-    // Incremental backup keeps running in production env, so we only update service
-    // safepoint when backup succeed. Therefore the first backup cannot be used as
-    // we don't set safepoint before backup for logical simplicity.
+    // Advance the barrier only after the backup metadata is durable.
     match update_service_safe_point(pd_client, backup_ts) {
         Ok(()) => Ok(ret),
-        Err(Error::PdError(pd_client::Error::UnsafeGlobalGcBarrier { requested, message })) => {
-            warn!(
-                "backup_ts is behind global gc barrier floor; pinning a new global gc barrier for subsequent backups";
+        Err(err) if is_unsafe_backup_ts(&err) => {
+            error!(
+                "backup_ts is behind global gc barrier floor, discarding backup metadata";
                 "backup_ts" => backup_ts,
-                "requested" => %requested,
-                "msg" => %message,
+                "err" => %err,
             );
-            init_service_safe_point(pd_client)?;
-            Ok(ret)
+            remove_unprotected_backup_meta(config.dfs, ret.0);
+            if let Err(repin_err) = init_service_safe_point(pd_client) {
+                warn!("failed to re-pin global gc barrier"; "err" => ?repin_err);
+            }
+            Err(err)
         }
         Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn remove_unprotected_backup_meta(config: DFSConfig, backup_path: String) {
+    let dfs = new_dfs_from_config(config);
+    if let Err(err) = dfs
+        .get_runtime()
+        .block_on(dfs.delete_object(backup_path.clone(), backup_path.clone()))
+    {
+        warn!("failed to delete unprotected backup metadata"; "path" => backup_path, "err" => ?err);
     }
 }
 
@@ -958,6 +1006,56 @@ mod tests {
     }
 
     #[test]
+    fn test_service_safe_point_falls_back_on_legacy_timestamp_rejection_only_at_init() {
+        struct LegacyNextgenPd(TimeStamp);
+
+        impl GetSecurityManager for LegacyNextgenPd {}
+
+        impl PdClient for LegacyNextgenPd {
+            fn set_global_gc_barrier(
+                &self,
+                id: String,
+                requested: TimeStamp,
+                ttl: Duration,
+            ) -> PdFuture<TimeStamp> {
+                assert_eq!(id, BACKUP_GC_SERVICE_NAME);
+                assert_eq!(ttl, BACKUP_SERVICE_SAFEPOINT_TTL);
+                assert!(requested < self.0);
+                Box::pin(futures::future::err(
+                    PdError::GlobalGcBarrierBehindTxnSafePoint {
+                        requested,
+                        message: "behind txn safe point".to_owned(),
+                    },
+                ))
+            }
+
+            fn get_gc_safe_point(&self) -> PdFuture<u64> {
+                Box::pin(futures::future::ok(self.0.into_inner()))
+            }
+
+            fn update_service_safe_point(
+                &self,
+                id: String,
+                ts: TimeStamp,
+                ttl: Duration,
+            ) -> PdFuture<()> {
+                assert_eq!(id, BACKUP_GC_SERVICE_NAME);
+                assert_eq!(ttl, BACKUP_SERVICE_SAFEPOINT_TTL);
+                assert_eq!(ts, self.0);
+                Box::pin(futures::future::ok(()))
+            }
+        }
+
+        let pd = LegacyNextgenPd(TimeStamp::from(42));
+        assert_eq!(init_service_safe_point(&pd).unwrap(), 42);
+        assert!(matches!(
+            update_service_safe_point(&pd, 41),
+            Err(Error::PdError(PdError::GlobalGcBarrierBehindTxnSafePoint { requested, .. }))
+                if requested == TimeStamp::from(41)
+        ));
+    }
+
+    #[test]
     fn test_service_safe_point_propagates_other_native_errors() {
         struct RejectingPd(fn(TimeStamp) -> PdError);
 
@@ -1013,17 +1111,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_backup_cluster_pins_global_gc_barrier_after_first_backup() {
-        let pd = bootstrapped_pd();
-        let backup_ts = TimeStamp::compose(1_000, 0).into_inner();
-        let safe_ts = TimeStamp::compose(500, 0).into_inner();
-        let floor = TimeStamp::compose(2_000, 0).into_inner();
-        pd.set_group_tso(0, backup_ts);
-        pd.set_gc_safe_point(safe_ts).unwrap();
-        pd.set_tso_window_floor(Some(floor));
-        let (_dir, mut oss, dfs) = prepare_dfs("first-backup");
-
+    fn empty_etcd_server() -> grpcio::Server {
         // Serve an empty etcd RangeResponse with header.revision = 1.
         let mut header = Empty::new();
         header.mut_unknown_fields().add_varint(3, 1);
@@ -1053,6 +1141,71 @@ mod tests {
             .build()
             .unwrap();
         etcd.start();
+        etcd
+    }
+
+    #[test]
+    fn test_backup_cluster_waits_for_tso_to_reach_the_pinned_barrier() {
+        struct CatchingUpPd {
+            inner: TestPdClient,
+            floor: u64,
+            caught_up_ts: u64,
+        }
+
+        impl GetSecurityManager for CatchingUpPd {}
+
+        impl PdClient for CatchingUpPd {
+            fn get_min_tso(&self) -> PdFuture<TimeStamp> {
+                assert_eq!(
+                    self.inner
+                        .global_gc_barrier(BACKUP_GC_SERVICE_NAME)
+                        .unwrap()
+                        .0,
+                    self.floor
+                );
+                let tso = self.inner.get_min_tso();
+                self.inner.set_group_tso(0, self.caught_up_ts);
+                tso
+            }
+
+            fn set_global_gc_barrier(
+                &self,
+                id: String,
+                ts: TimeStamp,
+                ttl: Duration,
+            ) -> PdFuture<TimeStamp> {
+                self.inner.set_global_gc_barrier(id, ts, ttl)
+            }
+
+            fn get_cluster_id(&self) -> pd_client::Result<u64> {
+                self.inner.get_cluster_id()
+            }
+
+            fn get_all_stores_async(&self, exclude_tombstone: bool) -> PdFuture<Vec<Store>> {
+                self.inner.get_all_stores_async(exclude_tombstone)
+            }
+
+            fn alloc_id(&self) -> pd_client::Result<u64> {
+                self.inner.alloc_id()
+            }
+
+            fn get_gc_safe_point(&self) -> PdFuture<u64> {
+                self.inner.get_gc_safe_point()
+            }
+        }
+
+        let pd = CatchingUpPd {
+            inner: bootstrapped_pd(),
+            floor: TimeStamp::compose(2_000, 0).into_inner(),
+            caught_up_ts: TimeStamp::compose(3_000, 0).into_inner(),
+        };
+        let initial_ts = TimeStamp::compose(1_000, 0).into_inner();
+        let safe_ts = TimeStamp::compose(500, 0).into_inner();
+        pd.inner.set_group_tso(0, initial_ts);
+        pd.inner.set_gc_safe_point(safe_ts).unwrap();
+        pd.inner.set_tso_window_floor(Some(pd.floor));
+        let (_dir, mut oss, dfs) = prepare_dfs("protected-backup");
+        let mut etcd = empty_etcd_server();
         let (host, port) = etcd.bind_addrs().next().unwrap();
         let mut config = BackupConfig {
             dfs,
@@ -1062,16 +1215,114 @@ mod tests {
 
         let (path, meta) =
             backup_cluster(config, BackupType::Full, String::new(), &pd, None).unwrap();
-        assert!(path.ends_with("000001.meta"));
-        assert_eq!(meta.backup_ts, backup_ts);
+        assert!(path.ends_with("000003.meta"));
+        assert_eq!(meta.backup_ts, pd.caught_up_ts);
         assert_eq!(meta.safe_ts, safe_ts);
         assert_eq!(meta.meta_revision, 1);
         assert!(meta.stores.is_empty());
         assert_eq!(
-            pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
-            floor
+            pd.inner
+                .global_gc_barrier(BACKUP_GC_SERVICE_NAME)
+                .unwrap()
+                .0,
+            meta.backup_ts
         );
 
+        block_on(etcd.shutdown()).unwrap();
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_backup_cluster_writes_no_metadata_if_tso_does_not_reach_the_barrier() {
+        let pd = bootstrapped_pd();
+        let backup_ts = TimeStamp::compose(1_000, 0).into_inner();
+        let floor = TimeStamp::compose(2_000, 0).into_inner();
+        pd.set_group_tso(0, backup_ts);
+        pd.set_tso_window_floor(Some(floor));
+        let (_dir, mut oss, dfs_config) = prepare_dfs("backup-ts-timeout");
+        let dfs = new_dfs_from_config(dfs_config.clone());
+
+        for timeout in [Duration::ZERO, Duration::from_millis(10)] {
+            let config = BackupConfig {
+                dfs: dfs_config.clone(),
+                timeout: ReadableDuration(timeout),
+                ..Default::default()
+            };
+            let err =
+                backup_cluster(config, BackupType::Full, String::new(), &pd, None).unwrap_err();
+            assert!(
+                matches!(err, Error::BackupError(message) if message == format!(
+                    "backup_ts {backup_ts} is behind pinned global gc barrier {floor}"
+                ))
+            );
+            assert_eq!(
+                pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
+                floor
+            );
+            let (objects, ..) = dfs
+                .get_runtime()
+                .block_on(dfs.list("", Some("backup/"), None))
+                .unwrap();
+            assert!(objects.is_empty());
+        }
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_backup_cluster_deletes_metadata_if_barrier_is_lost_during_backup() {
+        let pd = bootstrapped_pd();
+        let initial_floor = TimeStamp::compose(1_000, 0).into_inner();
+        let backup_ts = TimeStamp::compose(2_000, 0).into_inner();
+        let new_floor = TimeStamp::compose(3_000, 0).into_inner();
+        pd.set_group_tso(0, backup_ts);
+        pd.set_tso_window_floor(Some(initial_floor));
+        let (_dir, mut oss, dfs_config) = prepare_dfs("backup-lost-barrier");
+        let dfs = new_dfs_from_config(dfs_config.clone());
+        let path = backup_file_full_path(dfs.get_prefix(), String::new(), Some(backup_ts));
+        let mut puts = oss.gate_put_responses(".meta");
+        let mut etcd = empty_etcd_server();
+        let (host, port) = etcd.bind_addrs().next().unwrap();
+        let mut config = BackupConfig {
+            dfs: dfs_config,
+            ..Default::default()
+        };
+        config.pd.endpoints = vec![format!("{host}:{port}")];
+
+        let result = std::thread::scope(|scope| {
+            let backup =
+                scope.spawn(|| backup_cluster(config, BackupType::Full, String::new(), &pd, None));
+            let release = dfs.get_runtime().block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), puts.recv()).await
+            });
+            drop(puts);
+            let release = release.expect("backup did not write metadata").unwrap();
+            // PD still holds the original pin while the metadata PUT is pending.
+            // Release the PUT only after simulating barrier expiration and a higher floor.
+            let pinned_ts = pd
+                .global_gc_barrier(BACKUP_GC_SERVICE_NAME)
+                .map(|barrier| barrier.0);
+            pd.advance_global_gc_barrier_clock(
+                BACKUP_SERVICE_SAFEPOINT_TTL + Duration::from_secs(1),
+            );
+            pd.set_tso_window_floor(Some(new_floor));
+            release.send(()).unwrap();
+            assert_eq!(pinned_ts, Some(initial_floor));
+            backup.join().unwrap()
+        });
+        assert!(matches!(
+            result,
+            Err(Error::PdError(PdError::UnsafeGlobalGcBarrier { requested, .. }))
+                if requested.into_inner() == backup_ts
+        ));
+        assert_eq!(
+            pd.global_gc_barrier(BACKUP_GC_SERVICE_NAME).unwrap().0,
+            new_floor
+        );
+        assert!(
+            !dfs.get_runtime()
+                .block_on(dfs.exist(path.clone(), path))
+                .unwrap()
+        );
         block_on(etcd.shutdown()).unwrap();
         oss.shutdown();
     }
