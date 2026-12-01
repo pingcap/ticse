@@ -670,7 +670,7 @@ impl BackupReader {
                 }
                 key_buf.truncate(0);
                 key_buf.extend_from_slice(it.key());
-                let um = UserMeta::from_slice(it.user_meta());
+                let um = UserMeta::try_from_slice(it.user_meta()).map_err(|err| err.to_string())?;
                 let val = it.val().map_err(|err| err.to_string())?;
                 if !val.is_empty() && !f(&key_buf, um, val) {
                     return Ok(());
@@ -943,4 +943,32 @@ fn row_file_path(table_path: &Path, seg_id: usize) -> PathBuf {
 
 fn idx_file_path(table_path: &Path, seg_id: usize, idx_id: i16) -> PathBuf {
     table_path.join(format!("{}.idx_{}", seg_id, idx_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_scan_reports_truncated_mvcc_metadata() {
+        let (kv, _tx) = kvengine::test_engine::new_test_engine();
+        let mut wb = kvengine::WriteBatch::default();
+        wb.reset(1);
+        wb.set_sequence(10);
+        wb.put(kvengine::WRITE_CF, b"k", b"v", 0, &[1], 10);
+        kv.write(&mut wb, &[]);
+        let meta = ShardMeta::new(1, &kvengine::test_engine::new_initial_cs(false));
+        let reader = BackupReader::new(
+            10,
+            kv.engine.clone(),
+            vec![meta],
+            kv.get_dfs(),
+            kv.get_master_key(),
+            kv.get_txn_chunk_manager(),
+        );
+        let err = reader
+            .iterate(b"k", b"z", |_, _, _| panic!("invalid row was emitted"))
+            .unwrap_err();
+        assert!(err.contains("invalid MVCC user metadata"), "{err}");
+    }
 }

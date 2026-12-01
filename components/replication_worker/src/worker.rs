@@ -917,14 +917,18 @@ impl ReplicationWorker {
             (true, true)
         };
 
-        if need_scan_locks || need_incremental_scan {
-            // Flush observer for region.
-            // Otherwise, the scan locks/incremental scan may get data duplicated with
-            // pending locks/events.
-            self.apply_ctx.flush_observer_region(region_id);
+        if !need_scan_locks && !need_incremental_scan {
+            return Ok(());
         }
-
-        let snap_access = shard.new_snap_access();
+        // Flush pending events before capturing the registration snapshot.
+        self.apply_ctx.flush_observer_region(region_id);
+        let snap_access = match shard.try_new_snap_access() {
+            Ok(snap) => snap,
+            Err(err) => {
+                self.send_server_is_busy(conn_id, &request, err.to_string());
+                return Ok(());
+            }
+        };
         if need_scan_locks
             && self
                 .tx
@@ -1448,25 +1452,11 @@ impl ReplicationWorker {
                     // Flush pending events in observer. Ref `handle_register`.
                     self.apply_ctx.flush_observer_region(region_id);
 
-                    let snap_access = shard.new_snap_access();
-                    for (req_key, init_id) in resume_reqs {
-                        let conn_id = req_key.conn_id;
-                        let request_id = req_key.request_id;
-                        if self
-                            .tx
-                            .send(CdcMsg::ResumeRegister {
-                                conn_id,
-                                request_id,
-                                snap_access: snap_access.clone(),
-                                init_id,
-                            })
-                            .is_err()
-                        {
-                            // Just warning. The resume will be triggered again in next
-                            // `send_resolved_ts`.
-                            warn!("{} send_resolved_ts: send resume_register message failed", snap_access.get_tag();
-                                "conn" => ?conn_id, "request" => %request_id);
-                        }
+                    if let Err(err) =
+                        Self::enqueue_resumed_registrations(&self.tx, &shard, resume_reqs)
+                    {
+                        // Requests stay blocked until a later resolved-ts tick can resume them.
+                        warn!("{} failed to snapshot blocked CDC registrations", tag; "err" => %err);
                     }
                 };
             }
@@ -1497,6 +1487,28 @@ impl ReplicationWorker {
         }
 
         self.resolved_ts_stats = Some(stats);
+        Ok(())
+    }
+
+    fn enqueue_resumed_registrations(
+        tx: &Sender<CdcMsg>,
+        shard: &kvengine::Shard,
+        requests: Vec<(RequestKey, InitId)>,
+    ) -> kvengine::Result<()> {
+        let snap = shard.try_new_snap_access()?;
+        for (key, init_id) in requests {
+            if tx
+                .send(CdcMsg::ResumeRegister {
+                    conn_id: key.conn_id,
+                    request_id: key.request_id,
+                    snap_access: snap.clone(),
+                    init_id,
+                })
+                .is_err()
+            {
+                warn!("{} send resume_register message failed", shard.tag(); "request" => ?key);
+            }
+        }
         Ok(())
     }
 
@@ -2684,7 +2696,8 @@ impl RegisterHandler {
                 write_iter.next_async().await;
                 continue;
             }
-            let um = box_try!(UserMeta::try_from_slice(val.user_meta()));
+            let um = UserMeta::try_from_slice(val.user_meta())
+                .map_err(|e| cdc::Error::Other(Box::new(e)))?;
             let mut event_row = EventRow::new();
             event_row.set_start_ts(um.start_ts);
             event_row.set_commit_ts(um.commit_ts);
@@ -2697,11 +2710,11 @@ impl RegisterHandler {
             event_row.set_value(val.get_value().to_vec());
             let mut outer_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
             outer_key.extend_from_slice(key.deref());
-            let old_value = box_try!(
-                self.snap_access
-                    .get_async(WRITE_CF, &outer_key, um.commit_ts - 1)
-                    .await
-            );
+            let old_value = self
+                .snap_access
+                .get_async(WRITE_CF, &outer_key, um.commit_ts - 1)
+                .await
+                .map_err(|e| cdc::Error::Other(Box::new(e)))?;
             if !old_value.get_value().is_empty() {
                 event_row.set_old_value(old_value.get_value().to_vec());
             }
@@ -2957,6 +2970,119 @@ mod tests {
     use raftstore::RegionInfo;
 
     use super::*;
+
+    #[test]
+    fn blocked_registration_resumes_after_snapshot_key_recovers() {
+        use cloud_encryption::{EncryptionKeyError, EncryptionState};
+        let (kv, _tx) = kvengine::test_engine::new_test_engine();
+        let shard = kv.get_shard(1).unwrap();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let key = RequestKey::new(ConnId::new(), 23.into());
+        let init = InitId::default();
+        shard.set_encryption_state(EncryptionState::from_error(
+            None,
+            EncryptionKeyError::MasterKeyUnavailable("test outage".into()),
+        ));
+        let err = ReplicationWorker::enqueue_resumed_registrations(&tx, &shard, vec![(key, init)])
+            .unwrap_err();
+        assert!(matches!(err, kvengine::Error::EncryptionKeyUnavailable(_)));
+        assert!(rx.try_recv().is_err());
+
+        shard.set_encryption_state(EncryptionState::Disabled);
+        ReplicationWorker::enqueue_resumed_registrations(&tx, &shard, vec![(key, init)]).unwrap();
+        let CdcMsg::ResumeRegister {
+            conn_id,
+            request_id,
+            init_id,
+            snap_access,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected the original registration to resume");
+        };
+        assert_eq!(
+            (conn_id, request_id, init_id, snap_access.get_id()),
+            (key.conn_id, key.request_id, init, shard.id)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::metadata(false)]
+    #[case::missing_old_blob(true)]
+    fn incremental_read_error_reports_registration_result(#[case] missing_old_blob: bool) {
+        let (kv, _tx) = kvengine::test_engine::new_test_engine_api_v2();
+        let key = kv.key_builder().i_to_outer_key(1);
+        let mut wb = kvengine::WriteBatch::default();
+        wb.reset(1);
+        wb.set_sequence(10);
+        let expected = if missing_old_blob {
+            let um = UserMeta::new(1, 5).to_array();
+            wb.put(
+                WRITE_CF,
+                &key,
+                &[0; std::mem::size_of::<kvengine::table::blobtable::BlobRef>()],
+                kvengine::table::BIT_BLOB_REF,
+                &um,
+                5,
+            );
+            wb.put(
+                WRITE_CF,
+                &key,
+                b"new",
+                0,
+                &UserMeta::new(6, 10).to_array(),
+                10,
+            );
+            "missing blob table"
+        } else {
+            wb.put(WRITE_CF, &key, b"new", 0, &[1], 10);
+            "invalid MVCC user metadata"
+        };
+        kv.write(&mut wb, &[]);
+        let snap = kv.get_shard(1).unwrap().try_new_snap_access().unwrap();
+        let conn_id = ConnId::new();
+        let req = ChangeDataRequest {
+            region_id: 1,
+            request_id: 23,
+            checkpoint_ts: 5,
+            ..Default::default()
+        };
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let (sink, _drain) = cdc::channel(
+            conn_id,
+            8,
+            Arc::new(tikv_util::memory::MemoryQuota::new(1024)),
+        );
+        let init_id = InitId::default();
+        let mut handler = RegisterHandler::new(
+            conn_id,
+            &req,
+            snap,
+            init_id,
+            InitAlive::default(),
+            Arc::new(Semaphore::new(1)),
+            tx,
+            sink,
+        );
+        kv.get_dfs()
+            .get_runtime()
+            .block_on(handler.handle_register());
+        let CdcMsg::RegisterResult {
+            region_id,
+            request_id,
+            conn_id: conn,
+            init_id: init,
+            err_opt: Some(err),
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected a terminal registration error");
+        };
+        assert_eq!(
+            (region_id, request_id.into_inner(), conn, init),
+            (1, 23, conn_id, init_id)
+        );
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(!handler.initialized);
+    }
 
     #[test]
     fn test_handle_start_ts() {

@@ -114,18 +114,22 @@ pub fn execute_mvcc(args: MvccArgs) -> kvengine::Result<()> {
     )
     .unwrap();
     let kv = cluster.get_kvengine();
-    let all_id_vers = kv.get_all_shard_id_vers();
     let binary_keys = config
         .keys
         .iter()
         .map(|key| hex::decode(key).unwrap())
         .collect::<Vec<_>>();
-    let mut shards = all_id_vers
+    inspect_mvcc(&kv, &binary_keys)
+}
+
+fn inspect_mvcc(kv: &kvengine::Engine, keys: &[Vec<u8>]) -> kvengine::Result<()> {
+    let mut shards = kv
+        .get_all_shard_id_vers()
         .iter()
         .filter_map(|id_ver| kv.get_shard(id_ver.id))
         .collect::<Vec<_>>();
     shards.sort_by(|a, b| a.range.outer_start.cmp(&b.range.outer_start));
-    for key in &binary_keys {
+    for key in keys {
         for shard in &shards {
             if key.as_slice() < shard.outer_start.chunk()
                 || shard.outer_end.chunk() <= key.as_slice()
@@ -137,7 +141,7 @@ pub fn execute_mvcc(args: MvccArgs) -> kvengine::Result<()> {
             let mut iter = snap.new_iterator(WRITE_CF, false, true, None, false);
             iter.seek(key)?;
             while iter.valid() && iter.key() == key {
-                let um = UserMeta::from_slice(iter.user_meta());
+                let um = UserMeta::try_from_slice(iter.user_meta())?;
                 let val = iter.val()?;
                 println!(
                     "write key: {}, start_ts: {}, commit_ts: {}, value: {}",
@@ -185,7 +189,7 @@ pub fn execute_mvcc(args: MvccArgs) -> kvengine::Result<()> {
                     continue;
                 }
 
-                let um = UserMeta::from_slice(extra_iter.user_meta());
+                let um = UserMeta::try_from_slice(extra_iter.user_meta())?;
                 println!(
                     "extra key: {}, start_ts: {}, commit_ts: {}",
                     hex::encode(key),
@@ -199,4 +203,36 @@ pub fn execute_mvcc(args: MvccArgs) -> kvengine::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_mvcc_metadata_in_write_and_extra_cf() {
+        let (kv, _tx) = kvengine::test_engine::new_test_engine();
+        let write_key = b"bad-write".to_vec();
+        let extra_key = b"bad-extra".to_vec();
+        let mut wb = kvengine::WriteBatch::default();
+        wb.reset(1);
+        wb.set_sequence(10);
+        wb.put(WRITE_CF, &write_key, b"v", 0, &[1], 10);
+        wb.put(
+            EXTRA_CF,
+            &kvengine::encode_extra_txn_status_key(&extra_key, 5),
+            b"v",
+            0,
+            &[0; kvengine::USER_META_SIZE],
+            10,
+        );
+        kv.write(&mut wb, &[]);
+        for key in [write_key, extra_key] {
+            let err = inspect_mvcc(&kv, &[key]).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid MVCC user metadata"),
+                "{err}"
+            );
+        }
+    }
 }

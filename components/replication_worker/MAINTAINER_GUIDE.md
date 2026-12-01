@@ -225,7 +225,9 @@
 - If the delegate exists but the region version does not match, fail fast with
   `EpochNotMatch` to force TiCDC to retry.
 - Decide whether to scan locks and whether to run incremental scan.
-- Flush the apply observer for the region before scanning to avoid duplicates.
+- Flush the apply observer before taking the scan snapshot. A snapshot key
+  failure returns `ServerIsBusy` to a new request. A blocked request keeps its
+  `InitId` and retries on the next resolved-ts tick.
 - Spawn a lock scan if the delegate does not yet have a resolver.
 - Spawn an incremental scan handler if this request is not a duplicate.
 - The incremental scan runs on the async runtime and respects a global
