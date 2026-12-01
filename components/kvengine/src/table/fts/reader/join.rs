@@ -43,8 +43,8 @@ use crate::{
         self, Error, InnerKey, Iterator as TableIterator, Result,
         blobtable::BlobTables,
         columnar::{
-            Block, ColumnBuffer, ColumnarFilterReader, decode_decimal_as_int,
-            decode_row_v1_columns, parse_default_val,
+            Block, ColumnBuffer, ColumnarFilterReader, decode_decimal_as_int, parse_default_val,
+            parse_v1_datum_map,
         },
         schema_file::Schema,
     },
@@ -715,7 +715,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
                     row_slice_opt = Some(row_slice);
                 } else {
                     datums_map_opt =
-                        Some(decode_row_v1_columns(&self.row_value_buf).map_err(|e| {
+                        Some(parse_v1_datum_map(&self.row_value_buf).map_err(|e| {
                             table::Error::Other(format!(
                                 "FTS row V1 decode failed for table {} at key {} version {}: {e}",
                                 self.output_schema.table_id,

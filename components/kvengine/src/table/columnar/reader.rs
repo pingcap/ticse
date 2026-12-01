@@ -2949,7 +2949,7 @@ impl ColumnarRowTableReader {
     }
 
     fn decode_row_columns_v1(&self, block: &mut Block, row_value: &[u8]) -> table::Result<()> {
-        let datums_map = decode_row_v1_columns(row_value)?;
+        let datums_map = parse_v1_datum_map(row_value)?;
 
         for (offset, col_info) in self.schema.columns.iter().enumerate() {
             let col_id = col_info.get_column_id();
@@ -3255,7 +3255,7 @@ impl ColumnarRowTableReader {
 
 /// Decodes V1 column ID/value pairs, including the single NIL used for an empty
 /// row.
-pub(crate) fn decode_row_v1_columns(mut row: &[u8]) -> table::Result<HashMap<i64, Datum>> {
+pub(crate) fn parse_v1_datum_map(mut row: &[u8]) -> table::Result<HashMap<i64, Datum>> {
     if row == [NIL_FLAG] {
         return Ok(HashMap::new());
     }
