@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{convert::TryInto, sync::Arc};
+use std::{convert::TryInto, ops::Range, sync::Arc};
 
 use aligned_vec::{AVec, avec};
 use bytes::{Buf, BufMut};
@@ -205,22 +205,35 @@ pub(crate) struct TableMeta {
 }
 
 impl TableMeta {
-    pub(crate) fn parse(table_id: i64, mut buf: &[u8]) -> crate::table::Result<Self> {
+    pub(crate) fn parse(
+        table_id: i64,
+        pack_range: Range<u32>,
+        mut buf: &[u8],
+    ) -> crate::table::Result<Self> {
         let mut size = buf.len();
         let num_cols = buf.try_get_u32_le().map_err(|_| Error::InvalidFileSize)?;
         if num_cols < 3 {
             return Err(Error::InvalidFileSize);
         }
-        let (handle_column, remained) = ColumnMeta::parse(buf)?;
-        buf = remained;
-        let (version_column, remained) = ColumnMeta::parse(buf)?;
+        // The writer appends the columns in metadata order, without gaps.
+        let mut next_pack = pack_range.start;
+        let mut read_column = || -> crate::table::Result<ColumnMeta> {
+            let (column, rest) = ColumnMeta::parse(buf)?;
+            if column.pack_offsets.get(0).0 != next_pack {
+                return Err(Error::InvalidFileSize);
+            }
+            next_pack = column.pack_offsets.end_offset().0;
+            buf = rest;
+            Ok(column)
+        };
+        let handle_column = read_column()?;
+        let version_column = read_column()?;
         if version_column.pack_offsets.row_offsets != handle_column.pack_offsets.row_offsets {
             return Err(Error::InvalidFileSize);
         }
-        buf = remained;
         let mut columns = HashMap::default();
         for _ in 0..(num_cols - 3) {
-            let (col, remained) = ColumnMeta::parse(buf)?;
+            let col = read_column()?;
             // Rough filters address fixed-width packs by the handle pack index.
             // Variable-width columns split by byte size and share only the row total.
             let aligned = if col.fixed_size == 0 {
@@ -231,8 +244,10 @@ impl TableMeta {
             if !aligned {
                 return Err(Error::InvalidFileSize);
             }
-            buf = remained;
             columns.insert(col.col_info.get_column_id() as i32, Arc::new(col));
+        }
+        if next_pack != pack_range.end {
+            return Err(Error::InvalidFileSize);
         }
         let mut uncompressed_buf = avec![];
         let compressed_handle_idx_buf = take_section(&mut buf)?;
@@ -901,7 +916,14 @@ impl ColumnarFile {
             }
             let off = u64::from(index_offset) + u64::from(idx_start);
             let len = (idx_end - idx_start) as usize;
-            tables.insert(table_offsets.table_ids[i], (off, len));
+            tables.insert(
+                table_offsets.table_ids[i],
+                TableLocation {
+                    meta_offset: off,
+                    meta_len: len,
+                    packs: table_offsets.pack_range(i),
+                },
+            );
         }
 
         let file_id = file.id();
@@ -935,14 +957,12 @@ impl ColumnarFile {
         self.core
             .columnar_meta_cache
             .try_get_with(self.id(), table_id, || {
-                let (off, len) = self
+                let location = self.core.tables.get(&table_id).ok_or(Error::NotFound)?;
+                let buf = self
                     .core
-                    .tables
-                    .get(&table_id)
-                    .copied()
-                    .ok_or(Error::NotFound)?;
-                let buf = self.core.file.read_table_meta(off, len)?;
-                let table_meta = TableMeta::parse(table_id, &buf)?;
+                    .file
+                    .read_table_meta(location.meta_offset, location.meta_len)?;
+                let table_meta = TableMeta::parse(table_id, location.packs.clone(), &buf)?;
                 Ok(Arc::new(table_meta))
             })
     }
@@ -1097,14 +1117,19 @@ impl BoundedDataSet for ColumnarFile {
     }
 }
 
+struct TableLocation {
+    meta_offset: u64,
+    meta_len: usize,
+    packs: Range<u32>,
+}
+
 struct ColumnarFileCore {
     file: Arc<dyn File>,
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
     max_version: u64,
     snap_version: Option<SnapVersion>,
-    // table_id -> (table_meta_off, table_meta_len)
-    tables: HashMap<i64, (u64, usize)>,
+    tables: HashMap<i64, TableLocation>,
     columnar_meta_cache: ColumnarMetaCache,
     encryption_ver: u32,
     origin_fid: Option<u64>,

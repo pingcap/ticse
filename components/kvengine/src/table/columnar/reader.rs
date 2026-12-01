@@ -2959,7 +2959,7 @@ impl ColumnarRowTableReader {
                 if self.check_schema && matches!(datum, Datum::Null) && !col_buf.nullable {
                     return Err(self.schema_out_of_date(col_id, "null_in_not_null"));
                 }
-                Self::push_col_buf_with_row_v1_datum(col_buf, col_info, datum)
+                append_v1_datum(col_buf, col_info, datum)
                     .map_err(|e| table::Error::Other(e.to_string()))?;
             } else if !self.is_int_handle && get_primary_key(col_info) {
                 // get value from common handle
@@ -3150,52 +3150,6 @@ impl ColumnarRowTableReader {
         Ok(())
     }
 
-    fn push_col_buf_with_row_v1_datum(
-        col_buf: &mut ColumnBuffer,
-        col_info: &ColumnInfo,
-        datum: &Datum,
-    ) -> tidb_query_datatype::codec::Result<()> {
-        match datum {
-            Datum::I64(v) => {
-                col_buf.push_value(&v.to_le_bytes());
-            }
-            Datum::Dur(ref d) => {
-                col_buf.push_value(&d.to_nanos().to_le_bytes());
-            }
-            Datum::U64(v) => {
-                col_buf.push_value(&v.to_le_bytes());
-            }
-            Datum::Bytes(ref bs) => {
-                col_buf.push_value(bs);
-            }
-            Datum::Null => {
-                col_buf.push_null();
-            }
-            Datum::F64(v) => {
-                col_buf.push_value(&v.to_le_bytes());
-            }
-            Datum::Dec(ref d) => {
-                col_buf.push_value(&decode_decimal_as_int(col_info, d)?);
-            }
-            Datum::VectorFloat32(ref v) => {
-                let mut buf = vec![];
-                buf.write_vector_float32(v.as_ref())?;
-                col_buf.push_value(&buf);
-            }
-            Datum::Json(ref j) => {
-                let mut buf = vec![];
-                buf.write_json(j.as_ref())?;
-                col_buf.push_value(&buf);
-            }
-            _ => {
-                return Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
-                    "unsupported datum {datum:?}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
     fn push_col_buf_with_common_handle_datum(
         col_buf: &mut ColumnBuffer,
         col_info: &ColumnInfo,
@@ -3250,6 +3204,51 @@ impl ColumnarRowTableReader {
             }
         }
         Ok(())
+    }
+}
+
+/// Appends one projected V1 datum after checking that it fits the column slot.
+pub(crate) fn append_v1_datum(
+    col_buf: &mut ColumnBuffer,
+    col_info: &ColumnInfo,
+    datum: &Datum,
+) -> tidb_query_datatype::codec::Result<()> {
+    let mut append = |value: &[u8]| {
+        if col_buf.fixed_size != 0 && value.len() != col_buf.fixed_size {
+            return Err(tidb_query_datatype::codec::Error::CorruptedData(format!(
+                "column {} expects {} bytes, got {}",
+                col_buf.col_id,
+                col_buf.fixed_size,
+                value.len()
+            )));
+        }
+        col_buf.push_value(value);
+        Ok(())
+    };
+    match datum {
+        Datum::I64(v) => append(&v.to_le_bytes()),
+        Datum::Dur(v) => append(&v.to_nanos().to_le_bytes()),
+        Datum::U64(v) => append(&v.to_le_bytes()),
+        Datum::Bytes(v) => append(v),
+        Datum::Null => {
+            col_buf.push_null();
+            Ok(())
+        }
+        Datum::F64(v) => append(&v.to_le_bytes()),
+        Datum::Dec(v) => append(&decode_decimal_as_int(col_info, v)?),
+        Datum::VectorFloat32(v) => {
+            let mut buf = vec![];
+            buf.write_vector_float32(v.as_ref())?;
+            append(&buf)
+        }
+        Datum::Json(v) => {
+            let mut buf = vec![];
+            buf.write_json(v.as_ref())?;
+            append(&buf)
+        }
+        _ => Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
+            "unsupported datum {datum:?}"
+        ))),
     }
 }
 
@@ -6781,6 +6780,32 @@ pub mod tests {
     }
 
     #[test]
+    fn test_table_rejects_version_directory_pointing_to_handle_packs() {
+        let schema = new_schema(1, false);
+        let block = build_clean_block(&schema, 0, 8, 100);
+        let file = build_columnar_file_from_block(1, &schema, &block, 4, 2);
+        let columnar =
+            ColumnarFile::open(file.clone(), None, ColumnarMetaCache::default()).unwrap();
+        let mut bytes = file.read_all().unwrap().to_vec();
+        let handle_start = columnar.get_index_offset() as usize + 4;
+        let (handle, rest) = ColumnMeta::parse(&bytes[handle_start..]).unwrap();
+        let version_start = bytes.len() - rest.len();
+        // Alias just the physical offsets. Row boundaries and pack checksums are
+        // intact.
+        let offset_bytes = (handle.pack_offsets.num_packs() + 1) * 4;
+        bytes.copy_within(
+            handle_start + 4..handle_start + 4 + offset_bytes,
+            version_start + 4,
+        );
+        let file = Arc::new(InMemFile::new(1, bytes.into()));
+        let columnar = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+        assert!(matches!(
+            columnar.try_get_table(schema.table_id),
+            Err(table::Error::InvalidFileSize)
+        ));
+    }
+
+    #[test]
     fn test_table_metadata_rejects_inconsistent_pack_rows() {
         let schema = new_schema(1, false);
         let block = build_clean_block(&schema, 0, 8, 100);
@@ -7347,6 +7372,23 @@ pub mod tests {
         match err {
             table::Error::SchemaOutOfDate(info) => assert_eq!(info.detail, "null_in_not_null"),
             other => panic!("unexpected error: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_v1_datum_width_error_preserves_column() {
+        let schema = new_schema(1, false);
+        let col_info = &schema.columns[0];
+        let mut col = ColumnBuffer::new_from_col_info(col_info);
+        append_v1_datum(&mut col, col_info, &Datum::I64(42)).unwrap();
+        for len in [1, 9] {
+            let err = append_v1_datum(&mut col, col_info, &Datum::Bytes(vec![0; len])).unwrap_err();
+            assert!(matches!(
+                err,
+                tidb_query_datatype::codec::Error::CorruptedData(_)
+            ));
+            assert_eq!(col.data_buf, 42i64.to_le_bytes());
+            assert_eq!(col.nulls.len(), 1);
         }
     }
 

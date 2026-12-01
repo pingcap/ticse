@@ -134,6 +134,10 @@ impl TableOffsets {
         }
     }
 
+    pub(crate) fn pack_range(&self, i: usize) -> std::ops::Range<u32> {
+        self.packs_offsets[i]..self.packs_offsets[i + 1]
+    }
+
     pub(crate) fn get_index_range(&self, i: usize) -> (u32, u32) {
         (self.index_offsets[i], self.index_offsets[i + 1])
     }

@@ -380,16 +380,16 @@ impl IaFile {
         };
 
         let mut builder = SegmentOffsetsBuilder::new(inner.mgr.segment_size() as u64);
-        for i in 0..footer.number_tables {
-            let (idx_start, idx_end) = table_offsets.get_index_range(i as usize);
+        for (i, &table_id) in table_offsets.table_ids.iter().enumerate() {
+            let packs = table_offsets.pack_range(i);
+            let (idx_start, idx_end) = table_offsets.get_index_range(i);
             let table_index_data = inner.read_table_meta(
                 table_meta_off + idx_start as u64,
                 (idx_end - idx_start) as usize,
             )?;
-            let table_meta =
-                TableMeta::parse(table_offsets.table_ids[i as usize], &table_index_data)?;
+            let table_meta = TableMeta::parse(table_id, packs.clone(), &table_index_data)?;
             builder.push_from_columnar_table_meta(&table_meta);
-            builder.finish_data_section(u64::from(table_offsets.packs_offsets[i as usize + 1]))?;
+            builder.finish_data_section(u64::from(packs.end))?;
         }
         inner.segment_offsets = builder.finish().offsets;
 

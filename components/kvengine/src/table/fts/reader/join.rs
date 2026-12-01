@@ -26,7 +26,7 @@ use tidb_query_datatype::{
             BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG, FLOAT_FLAG, INT_FLAG,
             JSON_FLAG, NIL_FLAG, UINT_FLAG, VAR_INT_FLAG, VAR_UINT_FLAG, VECTOR_FLOAT32_FLAG,
         },
-        mysql::{DecimalDecoder, JsonEncoder, VectorFloat32Encoder},
+        mysql::DecimalDecoder,
         row::v2::{CODEC_VERSION, RowSlice, decode_v2_i64, decode_v2_u64},
         table::{append_common_handle_row_key, append_row_key},
     },
@@ -43,8 +43,8 @@ use crate::{
         self, Error, InnerKey, Iterator as TableIterator, Result,
         blobtable::BlobTables,
         columnar::{
-            Block, ColumnBuffer, ColumnarFilterReader, decode_decimal_as_int, parse_default_val,
-            parse_v1_datum_map,
+            Block, ColumnBuffer, ColumnarFilterReader, append_v1_datum, decode_decimal_as_int,
+            parse_default_val, parse_v1_datum_map,
         },
         schema_file::Schema,
     },
@@ -346,7 +346,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
     ) -> table::Result<()> {
         let col_id = col_info.get_column_id();
         if let Some(d) = datums_map.get(&col_id) {
-            Self::push_col_buf_with_row_v1_datum(col_buf, col_info, d)
+            append_v1_datum(col_buf, col_info, d)
                 .map_err(|e| table::Error::Other(e.to_string()))?;
             return Ok(());
         }
@@ -446,52 +446,6 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
             | FieldTypeTp::Geometry
             | FieldTypeTp::TiDbVectorFloat32 => {
                 col_buf.push_value(col_val);
-            }
-        }
-        Ok(())
-    }
-
-    fn push_col_buf_with_row_v1_datum(
-        col_buf: &mut ColumnBuffer,
-        col_info: &tipb::ColumnInfo,
-        datum: &Datum,
-    ) -> tidb_query_datatype::codec::Result<()> {
-        match datum {
-            Datum::I64(v) => {
-                col_buf.push_value(&v.to_le_bytes());
-            }
-            Datum::Dur(ref d) => {
-                col_buf.push_value(&d.to_nanos().to_le_bytes());
-            }
-            Datum::U64(v) => {
-                col_buf.push_value(&v.to_le_bytes());
-            }
-            Datum::Bytes(ref bs) => {
-                col_buf.push_value(bs);
-            }
-            Datum::Null => {
-                col_buf.push_null();
-            }
-            Datum::F64(v) => {
-                col_buf.push_value(&v.to_le_bytes());
-            }
-            Datum::Dec(ref d) => {
-                col_buf.push_value(&decode_decimal_as_int(col_info, d)?);
-            }
-            Datum::VectorFloat32(ref v) => {
-                let mut buf = vec![];
-                buf.write_vector_float32(v.as_ref())?;
-                col_buf.push_value(&buf);
-            }
-            Datum::Json(ref j) => {
-                let mut buf = vec![];
-                buf.write_json(j.as_ref())?;
-                col_buf.push_value(&buf);
-            }
-            _ => {
-                return Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
-                    "unsupported datum {datum:?}"
-                )));
             }
         }
         Ok(())
@@ -1014,8 +968,9 @@ mod tests {
     #[rstest::rstest]
     #[case::v2(vec![tidb_query_datatype::codec::row::v2::CODEC_VERSION, 0, 1, 0, 0, 0, 5, 1, 0])]
     #[case::v1(datum::encode_value(&mut EvalContext::default(), &[Datum::I64(5)]).unwrap())]
+    #[case::v1_wrong_width(datum::encode_value(&mut EvalContext::default(), &[Datum::I64(5), Datum::Bytes(vec![1])]).unwrap())]
     #[tokio::test]
-    async fn rejects_truncated_projected_row_value(#[case] value: Vec<u8>) {
+    async fn rejects_malformed_projected_row_value(#[case] value: Vec<u8>) {
         let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID).schema();
         let block = new_block::<IntPk>(&inner_schema, |row| row(1, 10, false, |_| {}));
         let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
