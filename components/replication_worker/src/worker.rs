@@ -2973,7 +2973,7 @@ mod tests {
             delegate
                 .finish_scan_locks(old_scan, Ok(Vec::new()), &conns)
                 .unwrap();
-            assert!(handler.check_alive().is_ok());
+            handler.check_alive().unwrap();
             delegate
                 .finish_scan_locks(current_scan, failure(), &conns)
                 .unwrap_err();
@@ -2997,7 +2997,10 @@ mod tests {
         assert_eq!((terminal.region_id, terminal.request_id), (1, 23));
         assert!(terminal.get_error().has_server_is_busy());
         assert!(events.next().now_or_never().is_none());
-        assert!(handler.check_alive().is_err());
+        assert!(matches!(
+            handler.check_alive(),
+            Err(Error::RegisterCancelled(_))
+        ));
 
         request.checkpoint_ts = 42;
         delegate
