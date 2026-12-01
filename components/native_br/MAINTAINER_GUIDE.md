@@ -62,7 +62,7 @@ They are the minimum set you need to keep a correct mental model.
 ### Time markers
 - **backup_ts**: The timestamp at which a backup is taken.
   This is the upper bound of data included in the backup.
-- **safe_ts**: The lower bound for a point-in-time restore.
+- **safe_ts**: The GC safe point at backup time.
   A restore should not use data older than this without extra checks.
 - **truncate_ts**: The target time for PITR-like restore.
   Must satisfy `safe_ts <= truncate_ts <= backup_ts`.
@@ -253,10 +253,9 @@ Key design choices:
   - `backup_cluster` and the periodic `BackupWorker` pin protection before
     capture and require `backup_ts` to reach the pinned timestamp. The worker
     refreshes the pin after half its TTL, including before delayed capture.
-    Protected chains set `ClusterBackupMeta.safe_ts` to the greater of the
-    unified safe point and the chain floor, which rises on periodic explicit
-    advancement even when the renewal outcome is uncertain. Protected captures
-    check the conservative lease deadline before publishing `.meta`.
+    Protected captures check the conservative lease deadline before publishing
+    `.meta` (`ClusterBackupMeta.safe_ts` keeps its existing `get_gc_safe_point`
+    semantics).
   - Explicit advancement follows the metadata write. An unsafe rejection fails
     the backup, triggers best-effort `.meta` deletion, and prompts the owner to
     re-pin. Uncertain renewal errors keep `.meta` durable in case PD already

@@ -299,17 +299,21 @@ pub fn is_unsafe_backup_ts(err: &Error) -> bool {
 }
 
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
-    match block_on(pd_client.get_min_tso()) {
-        Ok(ts) => Ok(ts.into_inner()),
+    let ts = match block_on(pd_client.get_min_tso()) {
+        Ok(ts) => ts.into_inner(),
         Err(e) => {
             if pd_client::grpc_error_is_unimplemented(&e) {
                 info!("get_min_tso is unimplemented, fall back to get_tso");
-                Ok(block_on(pd_client.get_tso())?.into_inner())
+                block_on(pd_client.get_tso())?.into_inner()
             } else {
-                Err(e.into())
+                return Err(e.into());
             }
         }
+    };
+    if ts == 0 {
+        return Err(Error::BackupError("PD returned zero backup_ts".to_owned()));
     }
+    Ok(ts)
 }
 
 fn wait_for_protected_backup_ts(
@@ -344,7 +348,7 @@ pub fn backup_cluster(
     let pin_started_at = Instant::now_coarse();
     let pinned_barrier_ts = init_gc_barrier(pd_client)?;
     let backup_ts = wait_for_protected_backup_ts(pd_client, pinned_barrier_ts, config.timeout.0)?;
-    let ret = backup_cluster_with_ts_and_floor(
+    let ret = backup_cluster_with_ts_and_deadline(
         config.clone(),
         backup_type,
         name,
@@ -352,7 +356,6 @@ pub fn backup_cluster(
         backup_ts,
         last_backup_meta,
         None,
-        Some(pinned_barrier_ts),
         Some(pin_started_at + BACKUP_GC_BARRIER_TTL),
     )?;
     // Advance the barrier only after the backup metadata is durable.
@@ -412,7 +415,7 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<&dyn PdMetaProvider>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    backup_cluster_with_ts_and_floor(
+    backup_cluster_with_ts_and_deadline(
         config,
         backup_type,
         name,
@@ -421,11 +424,10 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
         last_backup_meta,
         pd_meta_provider,
         None,
-        None,
     )
 }
 
-pub(crate) fn backup_cluster_with_ts_and_floor(
+pub(crate) fn backup_cluster_with_ts_and_deadline(
     config: BackupConfig,
     backup_type: BackupType,
     name: String,
@@ -433,7 +435,6 @@ pub(crate) fn backup_cluster_with_ts_and_floor(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<&dyn PdMetaProvider>,
-    min_safe_ts: Option<u64>,
     barrier_deadline: Option<Instant>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let begin = Instant::now();
@@ -516,9 +517,7 @@ pub(crate) fn backup_cluster_with_ts_and_floor(
     };
 
     let alloc_id = pd_client.alloc_id()?;
-    let safe_ts = runtime
-        .block_on(pd_client.get_gc_safe_point())?
-        .max(min_safe_ts.unwrap_or(0));
+    let safe_ts = runtime.block_on(pd_client.get_gc_safe_point())?;
     if safe_ts > backup_ts {
         return Err(Error::TsError(safe_ts, backup_ts));
     }
@@ -1245,38 +1244,16 @@ mod tests {
         config.pd.endpoints = vec![format!("{host}:{port}")];
 
         let (path, meta) =
-            backup_cluster(config.clone(), BackupType::Full, String::new(), &pd, None).unwrap();
+            backup_cluster(config, BackupType::Full, String::new(), &pd, None).unwrap();
         assert!(path.ends_with("000002.meta"));
         assert_eq!(meta.backup_ts, pd.caught_up_ts);
-        assert_eq!(meta.safe_ts, pd.floor);
+        assert_eq!(meta.safe_ts, safe_ts);
         assert_eq!(meta.meta_revision, 1);
         assert!(meta.stores.is_empty());
         assert_eq!(
             pd.inner.global_gc_barrier(BACKUP_GC_BARRIER_ID).unwrap().0,
             meta.backup_ts
         );
-
-        // With a newer shared barrier, unified GC can catch up past the chain floor.
-        let unified_safe_ts = TimeStamp::compose(2_500, 0).into_inner();
-        let backup_ts = TimeStamp::compose(2_600, 0).into_inner();
-        update_gc_barrier(&pd, backup_ts).unwrap();
-        assert_eq!(
-            pd.inner.set_gc_safe_point(unified_safe_ts).unwrap(),
-            unified_safe_ts
-        );
-        let (_, meta) = backup_cluster_with_ts_and_floor(
-            config,
-            BackupType::Full,
-            "unified-ahead.meta".to_owned(),
-            &pd,
-            backup_ts,
-            None,
-            None,
-            Some(pd.floor),
-            None,
-        )
-        .unwrap();
-        assert_eq!(meta.safe_ts, unified_safe_ts);
 
         block_on(etcd.shutdown()).unwrap();
         oss.shutdown();
@@ -1339,7 +1316,7 @@ mod tests {
         };
         config.pd.endpoints = vec![format!("{host}:{port}")];
 
-        let err = backup_cluster_with_ts_and_floor(
+        let err = backup_cluster_with_ts_and_deadline(
             config,
             BackupType::Full,
             String::new(),
@@ -1347,7 +1324,6 @@ mod tests {
             backup_ts,
             None,
             None,
-            Some(initial_floor),
             Some(Instant::now_coarse() - Duration::from_secs(1)),
         )
         .unwrap_err();
