@@ -287,7 +287,8 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
     result.map_err(Error::PdError)
 }
 
-pub(crate) fn is_unsafe_backup_ts(err: &Error) -> bool {
+/// Returns whether PD explicitly rejected an unsafe backup timestamp.
+pub fn is_unsafe_backup_ts(err: &Error) -> bool {
     matches!(
         err,
         Error::PdError(
@@ -343,13 +344,15 @@ pub fn backup_cluster(
 ) -> Result<(String, ClusterBackupMeta)> {
     let min_protected_ts = init_service_safe_point(pd_client)?;
     let backup_ts = wait_for_protected_backup_ts(pd_client, min_protected_ts, config.timeout.0)?;
-    let ret = backup_cluster_with_ts(
+    let ret = backup_cluster_with_ts_and_floor(
         config.clone(),
         backup_type,
         name,
         pd_client,
         backup_ts,
         last_backup_meta,
+        None,
+        Some(min_protected_ts),
     )?;
     // Advance the barrier only after the backup metadata is durable.
     match update_service_safe_point(pd_client, backup_ts) {
@@ -407,6 +410,28 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<&dyn PdMetaProvider>,
+) -> Result<(String, ClusterBackupMeta)> {
+    backup_cluster_with_ts_and_floor(
+        config,
+        backup_type,
+        name,
+        pd_client,
+        backup_ts,
+        last_backup_meta,
+        pd_meta_provider,
+        None,
+    )
+}
+
+pub(crate) fn backup_cluster_with_ts_and_floor(
+    config: BackupConfig,
+    backup_type: BackupType,
+    name: String,
+    pd_client: &dyn PdClient,
+    backup_ts: u64,
+    last_backup_meta: Option<ClusterBackupMeta>,
+    pd_meta_provider: Option<&dyn PdMetaProvider>,
+    min_safe_ts: Option<u64>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let begin = Instant::now();
     let mut stores = get_all_stores_except_tiflash(pd_client)?;
@@ -488,7 +513,9 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
     };
 
     let alloc_id = pd_client.alloc_id()?;
-    let safe_ts = runtime.block_on(pd_client.get_gc_safe_point())?;
+    let safe_ts = runtime
+        .block_on(pd_client.get_gc_safe_point())?
+        .max(min_safe_ts.unwrap_or(0));
     if safe_ts > backup_ts {
         return Err(Error::TsError(safe_ts, backup_ts));
     }
@@ -1197,7 +1224,7 @@ mod tests {
         let pd = CatchingUpPd {
             inner: bootstrapped_pd(),
             floor: TimeStamp::compose(2_000, 0).into_inner(),
-            caught_up_ts: TimeStamp::compose(3_000, 0).into_inner(),
+            caught_up_ts: TimeStamp::compose(2_100, 0).into_inner(),
         };
         let initial_ts = TimeStamp::compose(1_000, 0).into_inner();
         let safe_ts = TimeStamp::compose(500, 0).into_inner();
@@ -1214,10 +1241,10 @@ mod tests {
         config.pd.endpoints = vec![format!("{host}:{port}")];
 
         let (path, meta) =
-            backup_cluster(config, BackupType::Full, String::new(), &pd, None).unwrap();
-        assert!(path.ends_with("000003.meta"));
+            backup_cluster(config.clone(), BackupType::Full, String::new(), &pd, None).unwrap();
+        assert!(path.ends_with("000002.meta"));
         assert_eq!(meta.backup_ts, pd.caught_up_ts);
-        assert_eq!(meta.safe_ts, safe_ts);
+        assert_eq!(meta.safe_ts, pd.floor);
         assert_eq!(meta.meta_revision, 1);
         assert!(meta.stores.is_empty());
         assert_eq!(
@@ -1227,6 +1254,27 @@ mod tests {
                 .0,
             meta.backup_ts
         );
+
+        // With a newer shared barrier, unified GC can catch up past the chain floor.
+        let unified_safe_ts = TimeStamp::compose(2_500, 0).into_inner();
+        let backup_ts = TimeStamp::compose(2_600, 0).into_inner();
+        update_service_safe_point(&pd, backup_ts).unwrap();
+        assert_eq!(
+            pd.inner.set_gc_safe_point(unified_safe_ts).unwrap(),
+            unified_safe_ts
+        );
+        let (_, meta) = backup_cluster_with_ts_and_floor(
+            config,
+            BackupType::Full,
+            "unified-ahead.meta".to_owned(),
+            &pd,
+            backup_ts,
+            None,
+            None,
+            Some(pd.floor),
+        )
+        .unwrap();
+        assert_eq!(meta.safe_ts, unified_safe_ts);
 
         block_on(etcd.shutdown()).unwrap();
         oss.shutdown();

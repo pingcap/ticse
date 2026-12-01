@@ -62,7 +62,7 @@ They are the minimum set you need to keep a correct mental model.
 ### Time markers
 - **backup_ts**: The timestamp at which a backup is taken.
   This is the upper bound of data included in the backup.
-- **safe_ts**: The GC safe point at backup time.
+- **safe_ts**: The lower bound for a point-in-time restore.
   A restore should not use data older than this without extra checks.
 - **truncate_ts**: The target time for PITR-like restore.
   Must satisfy `safe_ts <= truncate_ts <= backup_ts`.
@@ -253,9 +253,12 @@ Key design choices:
   - `backup_cluster` and the periodic `BackupWorker` pin protection before
     capture and require `backup_ts` to reach the pinned timestamp. The worker
     refreshes the pin after half its TTL, including before delayed capture.
-    Explicit advancement follows the metadata write. If PD rejects the
-    timestamp as unsafe, the backup fails and its `.meta` is deleted on a
-    best-effort basis. The owner re-pins for subsequent attempts.
+    Protected chains set `ClusterBackupMeta.safe_ts` to
+    `max(unified_safe_ts, pinned_floor)`.
+  - Explicit advancement follows the metadata write. An unsafe rejection fails
+    the backup, triggers best-effort `.meta` deletion, and prompts the owner to
+    re-pin. Uncertain renewal errors keep `.meta` durable in case PD already
+    advanced the barrier.
   - With `periodic_backup_interval == 0`, instant worker requests skip shared
     GC barrier management.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up

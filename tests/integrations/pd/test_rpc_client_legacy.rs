@@ -1108,3 +1108,65 @@ fn test_set_global_gc_barrier_retries_transient_transport_error() {
         case.assert_native_request(index, client.get_cluster_id().unwrap(), 42, 43200);
     }
 }
+
+#[test]
+fn test_set_global_gc_barrier_retry_exhaustion_is_not_an_unsafe_rejection() {
+    // MockServer maps handler errors to UNKNOWN. Serve UNAVAILABLE directly.
+    #[derive(Clone)]
+    struct UnavailableBarrierPd {
+        members: Arc<Service>,
+        barrier_calls: Arc<AtomicUsize>,
+    }
+
+    impl pdpb::Pd for UnavailableBarrierPd {
+        fn get_members(
+            &mut self,
+            ctx: grpcio::RpcContext<'_>,
+            req: pdpb::GetMembersRequest,
+            sink: grpcio::UnarySink<pdpb::GetMembersResponse>,
+        ) {
+            let response = self.members.get_members(&req).unwrap().unwrap();
+            ctx.spawn(async move {
+                let _ = sink.success(response).await;
+            });
+        }
+
+        fn set_global_gc_barrier(
+            &mut self,
+            ctx: grpcio::RpcContext<'_>,
+            _: pdpb::SetGlobalGcBarrierRequest,
+            sink: grpcio::UnarySink<pdpb::SetGlobalGcBarrierResponse>,
+        ) {
+            self.barrier_calls.fetch_add(1, Ordering::SeqCst);
+            ctx.spawn(async move {
+                let _ = sink.fail(RpcStatus::new(RpcStatusCode::UNAVAILABLE)).await;
+            });
+        }
+    }
+
+    let members = Arc::new(Service::default());
+    let barrier_calls = Arc::new(AtomicUsize::new(0));
+    let service = pdpb::create_pd(UnavailableBarrierPd {
+        members: members.clone(),
+        barrier_calls: barrier_calls.clone(),
+    });
+    let mut server = grpcio::ServerBuilder::new(Arc::new(EnvBuilder::new().cq_count(1).build()))
+        .bind("127.0.0.1", 0)
+        .register_service(service)
+        .build()
+        .unwrap();
+    let addr = server.bind_addrs().next().unwrap();
+    members.set_endpoints(vec![format!("{}:{}", addr.0, addr.1)]);
+    let endpoints = vec![(addr.0.clone(), addr.1)];
+    server.start();
+    let client = new_client(endpoints, None);
+
+    let err = backup::update_service_safe_point(&client, 42).unwrap_err();
+    assert!(matches!(
+        &err,
+        BackupError::PdError(PdError::Other(message))
+            if message.to_string().ends_with("request retry exceeds limit")
+    ));
+    assert!(!backup::is_unsafe_backup_ts(&err));
+    assert!(barrier_calls.load(Ordering::SeqCst) > 1);
+}
