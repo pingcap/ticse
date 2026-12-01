@@ -2698,6 +2698,14 @@ impl RegisterHandler {
             }
             let um = UserMeta::try_from_slice(val.user_meta())
                 .map_err(|e| cdc::Error::Other(Box::new(e)))?;
+            if um.commit_ts != val.version {
+                return Err(cdc::Error::Other(box_err!(
+                    "WRITE_CF commit ts {} differs from version {}",
+                    um.commit_ts,
+                    val.version
+                ))
+                .into());
+            }
             let mut event_row = EventRow::new();
             event_row.set_start_ts(um.start_ts);
             event_row.set_commit_ts(um.commit_ts);
@@ -3006,37 +3014,28 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::metadata(false)]
-    #[case::missing_old_blob(true)]
-    fn incremental_read_error_reports_registration_result(#[case] missing_old_blob: bool) {
+    #[case::truncated(vec![1], "invalid MVCC user metadata")]
+    #[case::zero_commit_ts(UserMeta::new(6, 0).to_array().to_vec(), "commit ts 0 differs from version 10")]
+    #[case::missing_old_blob(UserMeta::new(6, 10).to_array().to_vec(), "missing blob table")]
+    fn incremental_read_error_reports_registration_result(
+        #[case] user_meta: Vec<u8>,
+        #[case] expected: &str,
+    ) {
         let (kv, _tx) = kvengine::test_engine::new_test_engine_api_v2();
         let key = kv.key_builder().i_to_outer_key(1);
         let mut wb = kvengine::WriteBatch::default();
         wb.reset(1);
         wb.set_sequence(10);
-        let expected = if missing_old_blob {
-            let um = UserMeta::new(1, 5).to_array();
-            wb.put(
-                WRITE_CF,
-                &key,
-                &[0; std::mem::size_of::<kvengine::table::blobtable::BlobRef>()],
-                kvengine::table::BIT_BLOB_REF,
-                &um,
-                5,
-            );
-            wb.put(
-                WRITE_CF,
-                &key,
-                b"new",
-                0,
-                &UserMeta::new(6, 10).to_array(),
-                10,
-            );
-            "missing blob table"
-        } else {
-            wb.put(WRITE_CF, &key, b"new", 0, &[1], 10);
-            "invalid MVCC user metadata"
-        };
+        // The preceding version references a missing blob for the old-value read.
+        wb.put(
+            WRITE_CF,
+            &key,
+            &[0; std::mem::size_of::<kvengine::table::blobtable::BlobRef>()],
+            kvengine::table::BIT_BLOB_REF,
+            &UserMeta::new(1, 5).to_array(),
+            5,
+        );
+        wb.put(WRITE_CF, &key, b"new", 0, &user_meta, 10);
         kv.write(&mut wb, &[]);
         let snap = kv.get_shard(1).unwrap().try_new_snap_access().unwrap();
         let conn_id = ConnId::new();

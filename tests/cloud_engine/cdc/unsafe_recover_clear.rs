@@ -596,7 +596,7 @@ fn check_active_cdc_request_cleanup(fixture: &UnsafeRecoverFixture, target: &Man
         .iter()
         .find(|e| e.region_id == target_region.id && e.request_id == request_id)
         .unwrap();
-    assert!(event.get_error().has_server_is_busy(), "{event:?}");
+    assert!(event.get_error().has_server_is_busy(), "{:?}", event);
     assert!(
         event
             .get_error()
@@ -742,7 +742,7 @@ fn wait_for_cdc_initialized(
             while let Some(batch) = rx.try_next().await.unwrap() {
                 for event in batch.get_events() {
                     if event.region_id == region_id && event.request_id == request_id {
-                        assert!(!event.has_error(), "{event:?}");
+                        assert!(!event.has_error(), "{:?}", event);
                         if event
                             .get_entries()
                             .get_entries()

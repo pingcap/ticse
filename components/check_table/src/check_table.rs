@@ -95,7 +95,10 @@ pub struct CheckTableParams {
     pub ends_to_table_id: Option<i64>,
 }
 
-pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
+pub fn execute_check_table(
+    config: CheckTableConfig,
+    params: CheckTableParams,
+) -> Result<(), String> {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
@@ -208,8 +211,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
             backup_reader.clone(),
             &keyspace_prefix,
             TimeStamp::new(check_table_ts),
-        ))
-        .unwrap();
+        ))?;
         let starts_from_table_id = if idx == 0 {
             params.starts_from_table_id
         } else {
@@ -229,9 +231,10 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
                 &backup_reader,
                 &keyspace_prefix,
                 &task,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -324,7 +327,7 @@ fn run_task(
     reader: &BackupReader,
     keyspace: &[u8],
     task: &CheckTableTask,
-) {
+) -> Result<(), String> {
     let table_id = task.partition_id.unwrap_or(task.table_id);
     let mut row_start = keyspace.to_vec();
     row_start.extend_from_slice(&encode_row_key(table_id, i64::MIN));
@@ -350,7 +353,7 @@ fn run_task(
                 *num_cols,
                 segment_count,
             )
-            .unwrap();
+            .map_err(|e| format!("table {table_id} index {idx_id}: {e}"))?;
         info!("table {} index {} count {}", table_id, idx_id, idx_count);
     }
     let row_count = reader
@@ -362,14 +365,14 @@ fn run_task(
             &table_path,
             segment_count,
         )
-        .unwrap();
+        .map_err(|e| format!("table {table_id} rows: {e}"))?;
     info!("table {} row count {}", table_id, row_count);
     let checker = TableChecker::new(table_path.clone(), segment_count, task);
     let (invalid_rows, invalid_indices) = checker.check();
     fs::remove_dir_all(&table_path).unwrap();
     if invalid_rows.len() + invalid_indices.len() == 0 {
         info!("table {} {} check ok", task.table_name, task.table_id);
-        return;
+        return Ok(());
     }
     error!(
         "keyspace {} table {} {} invalid rows {}, invalid indices {}",
@@ -426,6 +429,7 @@ fn run_task(
     let mut schema_file = File::create(schema_file_path).unwrap();
     let schema_str = serde_json::to_string_pretty(&task.table_info).unwrap();
     schema_file.write_all(schema_str.as_bytes()).unwrap();
+    Ok(())
 }
 
 fn table_path(dir: &Path, keyspace_id: u32, table_id: i64) -> PathBuf {
@@ -950,12 +954,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backup_scan_reports_truncated_mvcc_metadata() {
+    fn backup_table_task_reports_row_and_index_metadata_errors() {
         let (kv, _tx) = kvengine::test_engine::new_test_engine();
         let mut wb = kvengine::WriteBatch::default();
         wb.reset(1);
         wb.set_sequence(10);
-        wb.put(kvengine::WRITE_CF, b"k", b"v", 0, &[1], 10);
+        wb.put(kvengine::WRITE_CF, &encode_row_key(1, 1), b"v", 0, &[1], 10);
+        wb.put(
+            kvengine::WRITE_CF,
+            &encode_index_seek_key(2, 1, &[]),
+            b"v",
+            0,
+            &[1],
+            10,
+        );
         kv.write(&mut wb, &[]);
         let meta = ShardMeta::new(1, &kvengine::test_engine::new_initial_cs(false));
         let reader = BackupReader::new(
@@ -966,9 +978,28 @@ mod tests {
             kv.get_master_key(),
             kv.get_txn_chunk_manager(),
         );
-        let err = reader
-            .iterate(b"k", b"z", |_, _, _| panic!("invalid row was emitted"))
-            .unwrap_err();
-        assert!(err.contains("invalid MVCC user metadata"), "{err}");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = CheckTableConfig {
+            data_dir: dir.path().display().to_string(),
+            ..Default::default()
+        };
+        for (table_id, indices, context) in [
+            (1, vec![], "table 1 rows"),
+            (2, vec![(1, 0)], "table 2 index 1"),
+        ] {
+            let task = CheckTableTask {
+                table_name: "test".into(),
+                table_id,
+                is_common_handle: false,
+                partition_id: None,
+                indices,
+                table_info: TableInfo::default(),
+            };
+            let err = run_task(&cfg, 0, &reader, &[], &task).unwrap_err();
+            assert!(
+                err.contains(context) && err.contains("invalid MVCC user metadata"),
+                "{err}"
+            );
+        }
     }
 }
