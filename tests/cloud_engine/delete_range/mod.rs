@@ -25,26 +25,26 @@ fn test_delete_range() {
     let store_id = cluster.get_stores()[0];
     destroy_range(&mut client, store_id, "x123key_20".as_bytes());
     let snap = cluster.get_snap(node_id, "x123key_".as_bytes());
-    assert!(!snap.has_data_in_prefix("x123key_200".as_bytes()));
-    assert!(!snap.has_data_in_prefix("x123key_209".as_bytes()));
+    assert!(!snap.has_data_in_prefix("x123key_200".as_bytes()).unwrap());
+    assert!(!snap.has_data_in_prefix("x123key_209".as_bytes()).unwrap());
 
-    assert!(snap.has_data_in_prefix("x123key_24".as_bytes()));
+    assert!(snap.has_data_in_prefix("x123key_24".as_bytes()).unwrap());
 
     destroy_range(&mut client, store_id, "x123key_22".as_bytes());
     let snap = cluster.get_snap(node_id, "x123key_".as_bytes());
-    assert!(!snap.has_data_in_prefix("x123key_20".as_bytes()));
-    assert!(!snap.has_data_in_prefix("x123key_22".as_bytes()));
+    assert!(!snap.has_data_in_prefix("x123key_20".as_bytes()).unwrap());
+    assert!(!snap.has_data_in_prefix("x123key_22".as_bytes()).unwrap());
 
-    assert!(snap.has_data_in_prefix("x123key_21".as_bytes()));
+    assert!(snap.has_data_in_prefix("x123key_21".as_bytes()).unwrap());
 
     destroy_range(&mut client, store_id, "x123key_2".as_bytes());
     let snap = cluster.get_snap(node_id, "x123key_".as_bytes());
-    assert!(!snap.has_data_in_prefix("x123key_20".as_bytes()));
-    assert!(!snap.has_data_in_prefix("x123key_21".as_bytes()));
-    assert!(!snap.has_data_in_prefix("x123key_22".as_bytes()));
-    assert!(!snap.has_data_in_prefix("x123key_23".as_bytes()));
+    assert!(!snap.has_data_in_prefix("x123key_20".as_bytes()).unwrap());
+    assert!(!snap.has_data_in_prefix("x123key_21".as_bytes()).unwrap());
+    assert!(!snap.has_data_in_prefix("x123key_22".as_bytes()).unwrap());
+    assert!(!snap.has_data_in_prefix("x123key_23".as_bytes()).unwrap());
 
-    assert!(snap.has_data_in_prefix("x123key_3".as_bytes()));
+    assert!(snap.has_data_in_prefix("x123key_3".as_bytes()).unwrap());
     cluster.stop();
 }
 

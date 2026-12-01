@@ -149,7 +149,7 @@ async fn test_large_value_survives_memtable_flush() {
     );
     {
         let snap = shard.new_snap_access();
-        let item = snap.get(WRITE_CF, key, u64::MAX).await;
+        let item = snap.get(WRITE_CF, key, u64::MAX).await.unwrap();
         assert_eq!(item.get_value(), value);
     }
 
@@ -164,15 +164,15 @@ async fn test_large_value_survives_memtable_flush() {
     );
 
     let snap = shard.new_snap_access();
-    let item = snap.get(WRITE_CF, key, u64::MAX).await;
+    let item = snap.get(WRITE_CF, key, u64::MAX).await.unwrap();
     assert_eq!(item.get_value(), value);
-    let item = snap.get(WRITE_CF, versioned_key, 1).await;
+    let item = snap.get(WRITE_CF, versioned_key, 1).await.unwrap();
     assert_eq!(item.get_value(), b"version-1");
-    let item = snap.get(WRITE_CF, versioned_key, u64::MAX).await;
+    let item = snap.get(WRITE_CF, versioned_key, u64::MAX).await.unwrap();
     assert_eq!(item.get_value(), b"version-2");
-    let item = snap.get(WRITE_CF, deleted_key, 1).await;
+    let item = snap.get(WRITE_CF, deleted_key, 1).await.unwrap();
     assert_eq!(item.get_value(), b"before-delete");
-    let item = snap.get(WRITE_CF, deleted_key, u64::MAX).await;
+    let item = snap.get(WRITE_CF, deleted_key, u64::MAX).await.unwrap();
     assert!(item.is_deleted());
 }
 
@@ -1093,9 +1093,9 @@ async fn test_read_iterator_all_versions() {
     builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(cf, false, true, None, false).await;
-    iter.seek(shard.outer_start.chunk()).await;
+    iter.seek(shard.outer_start.chunk()).await.unwrap();
 
     let mut expected_keys = Vec::with_capacity(160);
     for i in 0..50 {
@@ -1122,8 +1122,8 @@ async fn test_read_iterator_all_versions() {
             .key_builder
             .i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
         assert_eq!(iter.key(), key.as_slice());
-        assert_eq!(iter.val(), key.repeat(2).as_slice());
-        iter.next().await;
+        assert_eq!(iter.val().unwrap(), key.repeat(2).as_slice());
+        iter.next().await.unwrap();
     }
 }
 
@@ -1160,48 +1160,48 @@ fn test_delta_iterator_basic() {
 
     // Create snapshot and set a very large managed_ts so parse_item doesn't filter
     // by read_ts.
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
 
     let lower = Bytes::from(snap.get_start_key().to_vec());
     let upper = Bytes::from(snap.get_end_key().to_vec());
 
     // since_ts = 0 -> expect two versions per key
     let mut it = snap.new_delta_iterator(false, 0);
-    it.set_range(lower.clone(), upper.clone());
+    it.set_range(lower.clone(), upper.clone()).unwrap();
     let mut cnt = 0;
     while it.valid() {
         cnt += 1;
-        it.next();
+        it.next().unwrap();
     }
     assert_eq!(cnt, 50 /* keys */ * 2 /* versions */);
 
     // since_ts = 150 -> expect only version 200
     let mut it2 = snap.new_delta_iterator(false, 150);
-    it2.set_range(lower.clone(), upper.clone());
+    it2.set_range(lower.clone(), upper.clone()).unwrap();
     let mut cnt2 = 0;
     while it2.valid() {
         cnt2 += 1;
-        it2.next();
+        it2.next().unwrap();
     }
     assert_eq!(cnt2, 50);
 
     // since_ts = 100 -> expect only version 200
     let mut it3 = snap.new_delta_iterator(false, 100);
-    it3.set_range(lower.clone(), upper.clone());
+    it3.set_range(lower.clone(), upper.clone()).unwrap();
     let mut cnt3 = 0;
     while it3.valid() {
         cnt3 += 1;
-        it3.next();
+        it3.next().unwrap();
     }
     assert_eq!(cnt3, 50);
 
     // since_ts = 200 -> expect no newer version
     let mut it4 = snap.new_delta_iterator(false, 200);
-    it4.set_range(lower, upper);
+    it4.set_range(lower, upper).unwrap();
     let mut cnt4 = 0;
     while it4.valid() {
         cnt4 += 1;
-        it4.next();
+        it4.next().unwrap();
     }
     assert_eq!(cnt4, 0);
 }
@@ -1250,7 +1250,7 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
     builder.set_cfs([write_cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_delta_write_iterator(since_ts);
     iter.rewind();
 
@@ -1296,14 +1296,15 @@ fn test_iterator_range_clamped_to_snapshot_bounds() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
-    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key4.clone()));
+    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key4.clone()))
+        .unwrap();
 
     let mut keys = Vec::new();
     while iter.valid() {
         keys.push(iter.key().to_vec());
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(keys, vec![key2, key3]);
 }
@@ -1323,10 +1324,10 @@ fn test_iterator_range_preserves_x_prefixed_inner_bound(#[case] crossbeam: bool)
     write_data(wb, &applier_tx);
 
     let shard = engine.get_shard(1).unwrap();
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
     // The t-prefixed row is below xabc0; stripping xabc would admit it.
-    iter.set_range(outer(b"xabc0"), outer(b"z"));
+    iter.set_range(outer(b"xabc0"), outer(b"z")).unwrap();
     assert!(!iter.valid());
 }
 
@@ -1352,14 +1353,15 @@ fn test_iterator_range_outside_snapshot_upper_should_not_leak() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
-    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key5.clone()));
+    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key5.clone()))
+        .unwrap();
 
     let mut keys = Vec::new();
     while iter.valid() {
         keys.push(iter.key().to_vec());
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(keys, vec![key2, key3]);
 }
@@ -1384,9 +1386,9 @@ fn test_iterator_seek_before_snapshot_start_should_not_leak() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
-    iter.seek(&key1);
+    iter.seek(&key1).unwrap();
     assert!(iter.valid());
     assert_eq!(iter.key(), key2.as_slice());
 }
@@ -1411,9 +1413,9 @@ fn test_reverse_iterator_seek_after_snapshot_end_should_not_leak() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, true, false, Some(u64::MAX), true);
-    iter.seek(&key5);
+    iter.seek(&key5).unwrap();
     assert!(iter.valid());
     assert_eq!(iter.key(), key3.as_slice());
 }
@@ -1437,9 +1439,9 @@ fn test_reverse_iterator_seek_before_snapshot_start_should_be_invalid() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, true, false, Some(u64::MAX), true);
-    iter.seek(&key1);
+    iter.seek(&key1).unwrap();
     assert!(!iter.valid());
 }
 
@@ -1465,14 +1467,15 @@ fn test_reverse_iterator_range_outside_snapshot_lower_should_not_leak() {
     builder.set_range(ShardRange::new(&key2, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, true, false, Some(u64::MAX), true);
-    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key5.clone()));
+    iter.set_range(Bytes::from(key1.clone()), Bytes::from(key5.clone()))
+        .unwrap();
 
     let mut keys = Vec::new();
     while iter.valid() {
         keys.push(iter.key().to_vec());
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(keys, vec![key3, key2]);
 }
@@ -1497,15 +1500,16 @@ fn test_iterator_rewind_respects_range_forward() {
     builder.set_range(ShardRange::new(&key1, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
-    iter.set_range(Bytes::from(key2.clone()), Bytes::from(key4.clone()));
-    iter.rewind();
+    iter.set_range(Bytes::from(key2.clone()), Bytes::from(key4.clone()))
+        .unwrap();
+    iter.rewind().unwrap();
 
     let mut keys = Vec::new();
     while iter.valid() {
         keys.push(iter.key().to_vec());
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(keys, vec![key2, key3]);
 }
@@ -1530,15 +1534,16 @@ fn test_iterator_rewind_respects_range_reverse() {
     builder.set_range(ShardRange::new(&key1, &key4));
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_iterator(WRITE_CF, true, false, Some(u64::MAX), true);
-    iter.set_range(Bytes::from(key2.clone()), Bytes::from(key4.clone()));
-    iter.rewind();
+    iter.set_range(Bytes::from(key2.clone()), Bytes::from(key4.clone()))
+        .unwrap();
+    iter.rewind().unwrap();
 
     let mut keys = Vec::new();
     while iter.valid() {
         keys.push(iter.key().to_vec());
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(keys, vec![key3, key2]);
 }
@@ -1556,7 +1561,7 @@ fn test_lock_cf_repeatable_read() {
     let verify_locks = |snap: &SnapAccess, start: usize, end: usize, version: u64, del: bool| {
         let tag = format!("{start}->{end}, {version}, {del}");
         let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
-        it.seek(&kb.i_to_outer_key(start));
+        it.seek(&kb.i_to_outer_key(start)).unwrap();
 
         if del {
             assert!(
@@ -1572,7 +1577,7 @@ fn test_lock_cf_repeatable_read() {
             assert_eq!(it.key(), kb.i_to_outer_key(i).as_slice(), "{}", tag);
             assert_eq!(it.version(), version, "{}", tag);
             assert_eq!(table::is_deleted(it.meta()), del, "{}", tag);
-            it.next();
+            it.next().unwrap();
         }
     };
 
@@ -3424,7 +3429,7 @@ fn parse_test_user_meta(user_meta: &[u8], key: impl AsRef<[u8]>) -> UserMeta {
 
 fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
     let mut it = snap.new_iterator(LOCK_CF, false, all_versions, read_ts, false);
-    it.rewind();
+    it.rewind().unwrap();
     while it.valid() {
         debug!(
             "key: {:?}, version: {:?}, meta: {:?}",
@@ -3432,7 +3437,7 @@ fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
             it.version(),
             it.meta()
         );
-        it.next();
+        it.next().unwrap();
     }
 }
 
@@ -4159,10 +4164,10 @@ async fn check_get(
     for i in begin..end {
         let key = i_to_key(i as i32, min_blob_size);
         let shard = get_shard_for_key(key.as_bytes(), en);
-        let snap = SnapAccess::new(&shard);
+        let snap = SnapAccess::new(&shard).unwrap();
         for &cf in cfs {
             let version = if cf == 1 { 0 } else { version };
-            let item = snap.get(cf, key.as_bytes(), version).await;
+            let item = snap.get(cf, key.as_bytes(), version).await.unwrap();
             if item.is_valid() {
                 if !exist {
                     if item.is_deleted() {
@@ -4201,18 +4206,18 @@ async fn check_iterator(begin: usize, end: usize, en: &Engine) {
         let ids = vec![1];
         for id in ids {
             let shard = en.get_shard(id).unwrap();
-            let snap = SnapAccess::new(&shard);
+            let snap = SnapAccess::new(&shard).unwrap();
             let mut iter = snap.new_iterator(cf, false, false, None, true).await;
-            iter.seek(shard.outer_start.chunk()).await;
+            iter.seek(shard.outer_start.chunk()).await.unwrap();
             while iter.valid() {
                 if iter.key.chunk() >= shard.outer_end.chunk() {
                     break;
                 }
                 let key = i_to_key(i as i32, en.opts.blob_table_build_options.min_blob_size);
                 assert_eq!(iter.key(), key.as_bytes());
-                assert_eq!(iter.val(), key.repeat(cf + 2).as_bytes());
+                assert_eq!(iter.val().unwrap(), key.repeat(cf + 2).as_bytes());
                 i += 1;
-                iter.next().await;
+                iter.next().await.unwrap();
             }
         }
         assert_eq!(i, end);

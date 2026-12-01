@@ -610,7 +610,7 @@ fn test_pessimistic_lock_cleanup_happens_in_commit_phase() {
     write_data(wb, &tx);
 
     let snap = engine.get_snap_access(1).unwrap();
-    let item = snap.get(LOCK_CF, &key, 0);
+    let item = snap.get(LOCK_CF, &key, 0).unwrap();
     let lock = txn_types::parse_non_shared_lock(item.get_value()).unwrap();
     assert!(lock.is_txn_file);
     assert_eq!(lock.lock_type, txn_types::LockType::Put);
@@ -619,12 +619,12 @@ fn test_pessimistic_lock_cleanup_happens_in_commit_phase() {
     assert!(snap.get_lock_txn_file(start_ts).is_some());
 
     let mut iter = snap.new_iterator(LOCK_CF, false, false, None, false);
-    iter.rewind();
+    iter.rewind().unwrap();
     assert!(iter.valid());
-    let lock = txn_types::parse_non_shared_lock(iter.val()).unwrap();
+    let lock = txn_types::parse_non_shared_lock(iter.val().unwrap()).unwrap();
     assert!(lock.is_txn_file);
     assert_eq!(lock.short_value.unwrap(), kb.i_to_key(1).as_slice());
-    iter.next();
+    iter.next().unwrap();
     assert!(!iter.valid());
 
     let commit_ts = start_ts + 2;
@@ -642,13 +642,13 @@ fn test_pessimistic_lock_cleanup_happens_in_commit_phase() {
     write_data(wb, &tx);
 
     let snap = engine.get_snap_access(1).unwrap();
-    let item = snap.get(LOCK_CF, &key, 0);
+    let item = snap.get(LOCK_CF, &key, 0).unwrap();
     assert!(item.is_value_empty());
     assert!(snap.get_lock_txn_file(start_ts).is_none());
     verify_write(&engine, 1, 2, kb);
 
     let mut iter = snap.new_iterator(LOCK_CF, false, false, None, false);
-    iter.rewind();
+    iter.rewind().unwrap();
     assert!(!iter.valid());
 }
 
@@ -947,7 +947,7 @@ fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) {
     for i in start..end {
         let key = kb.i_to_outer_key(i);
         let val = kb.i_to_key(i);
-        let item = snap.get(LOCK_CF, &key, 0);
+        let item = snap.get(LOCK_CF, &key, 0).unwrap();
         assert!(item.is_valid());
         let lock = txn_types::parse_non_shared_lock(item.get_value()).unwrap();
         assert_eq!(lock.primary, kb.i_to_outer_key(0));
@@ -955,13 +955,13 @@ fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) {
         assert_eq!(lock.short_value.unwrap(), val.as_slice());
     }
     let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
-    it.rewind();
+    it.rewind().unwrap();
     let mut i = start;
     while it.valid() {
-        let lock = txn_types::parse_non_shared_lock(it.val()).unwrap();
+        let lock = txn_types::parse_non_shared_lock(it.val().unwrap()).unwrap();
         let val = kb.i_to_key(i);
         assert_eq!(lock.short_value.unwrap(), val.as_slice());
-        it.next();
+        it.next().unwrap();
         i += 1;
     }
     assert_eq!(i, end);
@@ -972,16 +972,16 @@ fn verify_write(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) 
     for i in start..end {
         let key = kb.i_to_outer_key(i);
         let val = kb.i_to_key(i);
-        let item = snap.get(WRITE_CF, &key, u64::MAX);
+        let item = snap.get(WRITE_CF, &key, u64::MAX).unwrap();
         assert_eq!(item.get_value(), val.as_slice());
     }
     let mut it = snap.new_iterator(WRITE_CF, false, false, None, false);
-    it.rewind();
+    it.rewind().unwrap();
     let mut i = start;
     while it.valid() {
         let val = kb.i_to_key(i);
-        assert_eq!(it.val(), val.as_slice());
-        it.next();
+        assert_eq!(it.val().unwrap(), val.as_slice());
+        it.next().unwrap();
         i += 1;
     }
     assert_eq!(i, end);

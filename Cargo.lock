@@ -1962,6 +1962,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "tempfile",
  "tidb_query_datatype",
  "tikv_util",
  "tokio",

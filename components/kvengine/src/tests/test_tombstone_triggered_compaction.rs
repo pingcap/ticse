@@ -383,6 +383,7 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
         shard
             .new_snap_access()
             .get(WRITE_CF, &key.as_ref(), 50)
+            .unwrap()
             .get_value(),
         b"version-20"
     );
@@ -413,10 +414,10 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
     };
     compact(101);
     let snap = shard.new_snap_access();
-    let value = snap.get(WRITE_CF, &key.as_ref(), 50);
+    let value = snap.get(WRITE_CF, &key.as_ref(), 50).unwrap();
     assert_eq!(value.version, 20);
     assert_eq!(value.get_value(), b"version-20");
-    assert_eq!(snap.get(WRITE_CF, &key.as_ref(), 100).version, 80);
+    assert_eq!(snap.get(WRITE_CF, &key.as_ref(), 100).unwrap().version, 80);
     drop(snap);
 
     // Default's own safe point authorizes normal reclamation once it advances.
@@ -426,8 +427,8 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
     );
     compact(102);
     let snap = shard.new_snap_access();
-    assert!(snap.get(WRITE_CF, &key.as_ref(), 50).is_empty());
-    assert_eq!(snap.get(WRITE_CF, &key.as_ref(), 100).version, 80);
+    assert!(snap.get(WRITE_CF, &key.as_ref(), 50).unwrap().is_empty());
+    assert_eq!(snap.get(WRITE_CF, &key.as_ref(), 100).unwrap().version, 80);
 }
 
 fn new_engine_with_major_thresholds(count: u64, ratio: f64) -> TestEngine {

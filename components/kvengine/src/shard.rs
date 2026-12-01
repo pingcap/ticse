@@ -3205,22 +3205,15 @@ impl Shard {
     /// callers should prefer [`Self::try_new_snap_access`] so they can
     /// return an error instead; existing callers will be migrated gradually.
     pub fn new_snap_access(&self) -> SnapAccess {
-        self.ensure_encryption_key_ready().unwrap_or_else(|err| {
-            panic!(
-                "[CMEK] {} failed to create snapshot because KMS key is unavailable: {}",
-                self.tag(),
-                err
-            )
-        });
-        SnapAccess::new(self)
+        self.try_new_snap_access()
+            .unwrap_or_else(|err| panic!("{} failed to create snapshot: {}", self.tag(), err))
     }
 
     /// Returns a snapshot, reporting encryption-key readiness failures.
     ///
     /// This is the fallible counterpart of [`Self::new_snap_access`].
     pub fn try_new_snap_access(&self) -> Result<SnapAccess> {
-        self.ensure_encryption_key_ready()?;
-        Ok(SnapAccess::new(self))
+        SnapAccess::new(self)
     }
 
     pub fn get_writable_mem_table_state(
@@ -3445,11 +3438,6 @@ impl Shard {
 
     pub fn set_encryption_state(&self, key_state: EncryptionState) {
         *self.encryption_state.write().unwrap() = key_state;
-    }
-
-    /// Ensures the shard-held encryption key can decrypt data.
-    pub(crate) fn ensure_encryption_key_ready(&self) -> Result<()> {
-        self.try_get_encryption_key().map(|_| ())
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -4922,7 +4910,7 @@ impl LevelHandler {
         Some(DataBound::new(first.smallest(), last.biggest(), true))
     }
 
-    pub(crate) fn range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> usize {
+    pub(crate) fn range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> table::Result<usize> {
         let mut blocks_size = 0;
         let mut prev_table_id = 0;
         let mut prev_block_right = 0;
@@ -4936,8 +4924,10 @@ impl LevelHandler {
             }
             let overlap_tables = &self.tables[left..right];
             let first_table = overlap_tables.first().unwrap();
-            let first_idx = first_table.load_index(true);
-            let first_avg_block_size = first_table.kv_size as usize / first_idx.num_blocks();
+            let first_idx = first_table.try_load_index(true)?;
+            let first_avg_block_size = (first_table.kv_size as usize)
+                .checked_div(first_idx.num_blocks())
+                .ok_or(table::Error::InvalidFileSize)?;
             let first_block_left = first_idx.seek_block(start_key).saturating_sub(1);
             let first_block_right = if overlap_tables.len() == 1 {
                 first_idx.seek_block_bigger_or_equal(end_key)
@@ -4961,14 +4951,16 @@ impl LevelHandler {
                 }
             }
             let last_table = overlap_tables.last().unwrap();
-            let last_idx = last_table.load_index(true);
+            let last_idx = last_table.try_load_index(true)?;
             let last_block_right = last_idx.seek_block_bigger_or_equal(end_key);
-            let last_avg_block_size = last_table.kv_size as usize / last_idx.num_blocks();
+            let last_avg_block_size = (last_table.kv_size as usize)
+                .checked_div(last_idx.num_blocks())
+                .ok_or(table::Error::InvalidFileSize)?;
             blocks_size += last_block_right * last_avg_block_size;
             prev_table_id = last_table.id();
             prev_block_right = last_block_right;
         }
-        blocks_size
+        Ok(blocks_size)
     }
 }
 

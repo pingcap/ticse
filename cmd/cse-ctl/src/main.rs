@@ -122,9 +122,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             execute_resolve_lock(arg);
         }
         CheckTable(args) => {
-            execute_check_table(args);
+            execute_check_table(args)?;
         }
-        Mvcc(args) => execute_mvcc(args),
+        Mvcc(args) => execute_mvcc(args)?,
         Show(args) => {
             execute_show(args)?;
         }

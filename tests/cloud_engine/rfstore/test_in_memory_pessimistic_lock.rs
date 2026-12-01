@@ -197,6 +197,6 @@ fn test_merge_pessimistic_locks_repeated_merge() {
     cluster.clear_send_filters();
     pd_client.check_merged_timeout(left.id, Duration::from_secs(5));
     let snapshot = cluster.must_get_snapshot_of_region(right.id);
-    let value = snapshot.snap.get(LOCK_CF, b"k1", 0);
+    let value = snapshot.snap.get(LOCK_CF, b"k1", 0).unwrap();
     assert_eq!(value.get_value(), lock.into_lock().to_bytes());
 }
