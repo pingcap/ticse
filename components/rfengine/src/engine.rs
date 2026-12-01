@@ -156,8 +156,8 @@ pub struct RfEngineCore {
     /// A concurrent map for storing all peers' in-memory state.
     pub(crate) peers: RaftPeers,
 
-    /// For each `region_id`, holds a set of peer IDs that depend on this
-    /// region’s logs, preventing their early truncation.
+    /// Maps each parent Region to the dependent Region IDs and historical
+    /// parent versions that still require its Raft logs.
     pub(crate) dependants: papaya::HashMap<u64, RwLock<HashMap<u64, u64>>>,
 
     /// A channel sender used to schedule background tasks (e.g., WAL rotation,
@@ -520,8 +520,10 @@ impl RfEngineCore {
         generations.get(&dependent_id).copied()
     }
 
-    /// Releases a durable transition only if its original split still owns the
-    /// edge.
+    /// Releases only the matching historical parent generation. An older
+    /// callback can arrive after a re-split, and a newer callback certifies
+    /// only its own generation. On either mismatch, keep the registered edge
+    /// for its own release or a later split to replace.
     pub fn release_dependent(&self, edge: SplitDependency) -> (usize, bool) {
         let dependants = self.dependants.pin();
         let Some(bucket) = dependants.get(&edge.parent_id) else {
@@ -1825,6 +1827,8 @@ mod tests {
         };
         assert!(engine.add_dependent(first));
         assert!(!engine.add_dependent(first));
+        assert_eq!(engine.release_dependent(next), (1, false));
+        assert_eq!(engine.dependent_version(1, 1), Some(first.parent_version));
         assert!(engine.add_dependent(next));
         assert!(!engine.add_dependent(first));
         assert_eq!(engine.release_dependent(first), (1, false));

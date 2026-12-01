@@ -107,7 +107,7 @@ Invariant:
 ### Dependents (split safety)
 
 - Identify a split edge by its parent ID, dependent ID and historical parent version from `ShardMeta.parent`. Rebuild the same generation on reopen.
-- Deferred releases compare the generation under the registry lock so an old flush cannot clear a later split of the retained Region.
+- A deferred release removes only its exact generation under the registry lock. A different version leaves the edge in place for its own release or a newer registration.
 - `has_dependents` and `with_dependents` allow callers to gate truncation.
 
 Rationale:
