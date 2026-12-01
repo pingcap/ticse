@@ -285,7 +285,10 @@ impl SsTable {
             return Ok((vec![], 0));
         }
 
-        let idx = self.load_index(true);
+        let idx = self.try_load_index(true)?;
+        if idx.num_blocks() == 0 {
+            return Ok((vec![], 0));
+        }
         let (first_block, exclusive_last_block) = idx.seek_overlap_blocks(data_bound);
         let start_off = idx.get_block_addr(first_block).curr_off as u64;
         let end_off = if exclusive_last_block < idx.num_blocks() {
@@ -596,7 +599,16 @@ impl SsTableCore {
         } else {
             Bytes::copy_from_slice(idx_data.chunk())
         };
-        Index::new(idx_data)
+        let index = Index::new(idx_data)?;
+        let data_len = if offset == self.footer.index_offset {
+            self.footer.data_len()
+        } else {
+            self.footer.old_data_len()
+        };
+        if index.num_blocks() == 0 && data_len != 0 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        Ok(index)
     }
 
     /// Loads the current-version block index.
@@ -715,7 +727,7 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<DataBlockHandle> {
-        let (address, length) = self.data_block_addr_len(section, index, position);
+        let (address, length) = self.data_block_addr_len(section, index, position)?;
         self.load_data_block_by_addr_len(address, length, buf, decryption_buf, fill_cache)
             .await
     }
@@ -725,18 +737,30 @@ impl SsTableCore {
         section: DataBlockSection,
         index: &Index,
         position: usize,
-    ) -> (BlockAddress, usize) {
+    ) -> Result<(BlockAddress, usize)> {
+        if position >= index.num_blocks() {
+            return Err(table::Error::InvalidFileSize);
+        }
         let address = index.get_block_addr(position);
-        let end = if position + 1 < index.num_blocks() {
-            index.get_block_addr(position + 1).curr_off as usize
-        } else {
-            self.start_off as usize
-                + match section {
-                    DataBlockSection::Current => self.footer.data_len(),
-                    DataBlockSection::Old => self.footer.index_offset as usize,
-                }
+        let main_end = self.start_off + self.footer.data_len() as u64;
+        let (section_start, section_end) = match section {
+            DataBlockSection::Current => (self.start_off, main_end),
+            DataBlockSection::Old => (
+                main_end,
+                self.start_off + u64::from(self.footer.index_offset),
+            ),
         };
-        (address, end - address.curr_off as usize)
+        let end = if position + 1 < index.num_blocks() {
+            u64::from(index.get_block_addr(position + 1).curr_off)
+        } else {
+            section_end
+        };
+        let start = u64::from(address.curr_off);
+        if start < section_start || end > section_end || end < start + size_of::<u32>() as u64 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        let length = (end - start) as usize;
+        Ok((address, length))
     }
 
     fn load_data_block_by_addr_len(
@@ -806,7 +830,7 @@ impl SsTableCore {
                 raw_block = Bytes::from(block)
             }
             self.validate_checksum_with_fix(raw_block.chunk())?;
-            return Ok(raw_block.slice(4..));
+            return super::BlockIterator::validate_header(raw_block.slice(4..));
         }
         buf.resize(length, 0);
         if let Some(encryption_key) = self.ready_encryption_key()? {
@@ -827,10 +851,22 @@ impl SsTableCore {
         }
         self.validate_checksum_with_fix(buf)?;
         let content = &buf[4..];
-        match compression_type {
+        let body = match compression_type {
             LZ4_COMPRESSION => {
-                let block = lz4::block::decompress(content, None)
+                let mut compressed = content;
+                let len = compressed
+                    .try_get_i32_le()
+                    .map_err(|_| table::Error::InvalidFileSize)?;
+                // A match-length extension encodes at most 255 output bytes per byte.
+                if len < 0 || len as usize > compressed.len().saturating_mul(255) {
+                    return Err(table::Error::InvalidFileSize);
+                }
+                let mut block = vec![0; len as usize];
+                let written = lz4::block::decompress_to_buffer(compressed, Some(len), &mut block)
                     .table_ctx(self.file.id(), "sst.read_block.lz4_decompress")?;
+                if written != block.len() {
+                    return Err(table::Error::InvalidFileSize);
+                }
                 Ok(Bytes::from(block))
             }
             ZSTD_COMPRESSION => {
@@ -840,7 +876,15 @@ impl SsTableCore {
                         content.len(),
                     ) as usize
                 };
-                let mut block = Vec::<u8>::with_capacity(capacity);
+                let mut block = Vec::<u8>::new();
+                // Invalid frames and frames without a content size return
+                // sentinel sizes that cannot be allocated.
+                block.try_reserve_exact(capacity).map_err(|err| {
+                    table::Error::Other(format!(
+                        "sst {} invalid zstd frame size {capacity}: {err}",
+                        self.file.id()
+                    ))
+                })?;
                 unsafe {
                     let result = zstd_sys::ZSTD_decompress(
                         block.as_mut_ptr() as *mut libc::c_void,
@@ -848,13 +892,22 @@ impl SsTableCore {
                         content.as_ptr() as *const libc::c_void,
                         content.len(),
                     );
-                    assert_eq!(zstd_sys::ZSTD_isError(result), 0u32);
-                    block.set_len(capacity);
+                    if zstd_sys::ZSTD_isError(result) != 0 || result != capacity {
+                        return Err(table::Error::Other(format!(
+                            "sst {} zstd decompression failed: result {result}, expected {capacity}",
+                            self.file.id()
+                        )));
+                    }
+                    block.set_len(result);
                 }
                 Ok(Bytes::from(block))
             }
-            _ => panic!("unknown compression type {}", compression_type),
-        }
+            _ => Err(table::Error::Other(format!(
+                "sst {} unknown compression type {compression_type}",
+                self.file.id()
+            ))),
+        }?;
+        super::BlockIterator::validate_header(body)
     }
 
     fn ready_encryption_key(&self) -> Result<Option<EncryptionKey>> {
@@ -916,10 +969,21 @@ impl SsTableCore {
             .file
             .read_table_meta(self.filter_offset() as u64, self.filter_size() as usize)?;
         self.validate_checksum_with_fix(data.chunk())?;
-        data.get_u32_le();
-        assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
-        let len = data.get_u32_le();
-        assert_eq!(len as usize, data.len());
+        data.advance(4); // checksum verified above
+        Self::parse_filter_payload(data)
+    }
+
+    fn parse_filter_payload(mut data: Bytes) -> Result<Bytes> {
+        let format = data.try_get_u32_le().map_err(|_| Error::InvalidFileSize)?;
+        if format != AUX_INDEX_BINARY_FUSE8 {
+            return Err(Error::Other(format!(
+                "unsupported SST filter format {format}"
+            )));
+        }
+        let len = data.try_get_u32_le().map_err(|_| Error::InvalidFileSize)? as usize;
+        if len != data.len() {
+            return Err(Error::InvalidFileSize);
+        }
         Ok(data)
     }
 
@@ -1761,7 +1825,7 @@ pub fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     Ok((key, val, remained))
 }
 
-fn parse_u32_property(val: &[u8]) -> Result<u32> {
+pub(crate) fn parse_u32_property(val: &[u8]) -> Result<u32> {
     if val.len() != std::mem::size_of::<u32>() {
         return Err(table::Error::InvalidFileSize);
     }
@@ -2107,6 +2171,24 @@ mod tests {
         assert_eq!(build(Some(100)).blob_eligible_inline_size, Some(270));
         // Without the threshold the size is unknown rather than zero.
         assert_eq!(build(None).blob_eligible_inline_size, None);
+    }
+
+    #[test]
+    fn test_filter_rejects_invalid_framing() {
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(Bytes::new()),
+            Err(Error::InvalidFileSize)
+        ));
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(Bytes::from_static(&[255; 8])),
+            Err(Error::Other(_))
+        ));
+        let mut data = AUX_INDEX_BINARY_FUSE8.to_le_bytes().to_vec();
+        data.extend_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(data.into()),
+            Err(Error::InvalidFileSize)
+        ));
     }
 
     #[test]

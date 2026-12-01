@@ -53,8 +53,8 @@ use crate::{
     metrics::*,
     table::{
         AsyncMergeIterator, BoundedDataSet, DataBound, EntryChecker, InnerKey, IterStats,
-        Iterator as TableIterator, OwnedInnerKey, SkipOpTxnFileIterator, SnapVersion, TxnFile,
-        TxnFileIterator, Value,
+        Iterator as TableIterator, OwnedInnerKey, SkipOpTxnFileIterator, SnapVersion,
+        TxnChunkIterator, TxnFile, TxnFileIterator, Value,
         blobtable::{
             BlobRef,
             blobtable::{BlobPrefetcher, BlobTable},
@@ -2074,47 +2074,40 @@ impl SnapAccessCore {
             // It is more efficient to iterate the txn file when it is small.
             let mut other_lock_txn_files = self.data.lock_txn_files.clone();
             other_lock_txn_files.retain(|f| f.start_ts() != txn_file.start_ts());
-            let mut txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
-            txn_file_iter.rewind();
-            while txn_file_iter.valid() {
-                let mut val = vec![];
-                let txn_file_key = txn_file_iter.key();
-                let version = self.get_mem_table_snap_version().into_inner();
-                let lock_val = self.get_value(
-                    LOCK_CF,
-                    txn_file_key,
-                    version,
-                    &mut AccessPath::default(),
-                    &mut val,
-                    &other_lock_txn_files,
-                );
-                if lock_val.is_valid() && !lock_val.is_deleted() {
-                    let conflict_lock = txn_types::parse_lock(lock_val.get_value()).unwrap();
-                    // Return outer key.
-                    let mut key = self.data.keyspace_prefix().to_vec();
-                    key.extend_from_slice(txn_file_key.deref());
-                    return Some((key, conflict_lock));
-                }
-                txn_file_iter.next();
-            }
-            return None;
+            let bounds = DataBound::new(txn_file.lower_bound(), txn_file.upper_bound(), false);
+            return txn_file
+                .find_map_key(bounds, |txn_file_key| {
+                    let mut val = vec![];
+                    let version = self.get_mem_table_snap_version().into_inner();
+                    let lock_val = self.get_value(
+                        LOCK_CF,
+                        txn_file_key,
+                        version,
+                        &mut AccessPath::default(),
+                        &mut val,
+                        &other_lock_txn_files,
+                    );
+                    if lock_val.is_valid() && !lock_val.is_deleted() {
+                        let conflict_lock = txn_types::parse_lock(lock_val.get_value()).unwrap();
+                        // Return outer key.
+                        let mut key = self.data.keyspace_prefix().to_vec();
+                        key.extend_from_slice(txn_file_key.deref());
+                        return Some((key, conflict_lock));
+                    }
+                    None
+                })
+                .expect("failed to read txn file keys for lock conflict check");
         }
         let mut lock_iter =
             self.new_table_iterator(LOCK_CF, false, true, Some(txn_file.start_ts()));
         self.seek_txn_file(&mut lock_iter, txn_file);
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
-        let mut outer_val_buf = vec![];
         while lock_iter.valid() {
             if lock_iter.key() >= upper_bound {
                 return None;
             }
-            if !table::is_deleted(lock_iter.meta())
-                && txn_file
-                    .get_value(lock_iter.key(), &mut outer_val_buf)
-                    .1
-                    .is_valid()
-            {
+            if !table::is_deleted(lock_iter.meta()) && txn_file.contains_key(lock_iter.key()) {
                 let lock_iter_val = lock_iter.value();
                 let conflict_lock = txn_types::parse_lock(lock_iter_val.get_value()).unwrap();
                 // Return outer key.
@@ -2143,17 +2136,11 @@ impl SnapAccessCore {
         self.seek_txn_file(&mut write_iter, txn_file).await;
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
-        let mut outer_val_buf = vec![];
         while write_iter.valid() {
             if write_iter.key() >= upper_bound {
                 break;
             }
-            if !table::is_deleted(write_iter.meta())
-                && txn_file
-                    .get_value(write_iter.key(), &mut outer_val_buf)
-                    .1
-                    .is_valid()
-            {
+            if !table::is_deleted(write_iter.meta()) && txn_file.contains_key(write_iter.key()) {
                 let write_iter_val = write_iter.value();
                 debug_assert!(
                     !write_iter_val.user_meta().is_empty(),
@@ -2244,13 +2231,13 @@ impl SnapAccessCore {
         &self,
         txn_file: &TxnFile,
         read_ts: u64,
-    ) -> Option<Vec<u8> /* already_exist_key */> {
+    ) -> table::Result<Option<Vec<u8> /* already_exist_key */>> {
         self.check_sync(WRITE_CF).await;
         let mut checker = TxnFileConstraintChecker::new(self, read_ts);
         txn_file
             .iter_check_entries(self.data.data_bound(), &mut checker)
-            .await;
-        checker.already_exist_key
+            .await?;
+        Ok(checker.already_exist_key)
     }
 
     pub fn get_lock_txn_file(&self, start_ts: u64) -> Option<TxnFile> {
@@ -5761,12 +5748,13 @@ impl<'a> TxnFileConstraintChecker<'a> {
 
 #[maybe_async::async_trait]
 impl EntryChecker for TxnFileConstraintChecker<'_> {
-    fn should_check(&self, op: u8, _action: u8) -> bool {
-        op == OP_INSERT || op == OP_CHECK_NOT_EXIST
+    fn should_check(&self, entry: &TxnChunkIterator) -> table::Result<bool> {
+        Ok(matches!(entry.get_op()?, OP_INSERT | OP_CHECK_NOT_EXIST))
     }
 
     #[maybe_async]
-    async fn check(&mut self, _op: u8, _action: u8, key: InnerKey<'_>) -> bool {
+    async fn check(&mut self, entry: &TxnChunkIterator) -> bool {
+        let key = entry.key();
         self.item.path = AccessPath::default();
         self.item.val = self
             .snap
