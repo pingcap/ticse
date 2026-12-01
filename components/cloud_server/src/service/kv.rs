@@ -48,15 +48,10 @@ use tikv::{
         CodecMethod, RpcTaskType, RpcWorkerError, RpcWorkerPoolHandle, codec_check_reschedule,
     },
     server::{
-<<<<<<< HEAD
-        KEYSPACE_ID_METADATA_KEY, Proxy, config::RpcWorkerRuntimeConfig,
-        load_statistics::ThreadLoadPool, metrics::*,
-=======
         KEYSPACE_ID_METADATA_KEY, Proxy,
-        config::{RpcWorkerRuntimeConfig, RpcWorkerTasks, TxnProtocolAdmissionConfig},
+        config::{RpcWorkerRuntimeConfig, RpcWorkerTasks},
         load_statistics::ThreadLoadPool,
         metrics::*,
->>>>>>> a7313e9cb2 (rpc_worker: streamline inline codecs when heavy codec is disabled (#7301))
     },
     storage::{
         SecondaryLocksStatus, Storage, TxnStatus,
