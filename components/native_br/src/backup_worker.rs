@@ -18,6 +18,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use futures::{
+    future::{Either, select},
+    pin_mut,
+};
 use pd_client::PdClient;
 use rfenginepb::ClusterBackupMeta;
 use tikv_util::{
@@ -134,18 +138,29 @@ impl BackupWorker {
     ) -> Result<Arc<InstantBackupResult>> {
         let mut last_err = None;
         let start_time = Instant::now_coarse();
-        while start_time.saturating_elapsed() < timeout {
-            match self.instant_backup().await {
-                Ok(res) => return Ok(res),
-                Err(e) => {
-                    if Self::is_err_retryable(&e) {
-                        last_err = Some(e);
-                        sleep_async(Duration::from_millis(500)).await;
-                    } else {
-                        return Err(e);
-                    }
-                }
+        loop {
+            let remaining = timeout.saturating_sub(start_time.saturating_elapsed());
+            if remaining.is_zero() {
+                break;
             }
+
+            let wait = sleep_async(remaining);
+            let attempt = self.instant_backup();
+            pin_mut!(wait, attempt);
+            let Either::Right((res, _)) = select(wait, attempt).await else {
+                break;
+            };
+            match res {
+                Ok(res) => return Ok(res),
+                Err(e) if Self::is_err_retryable(&e) => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+
+            let remaining = timeout.saturating_sub(start_time.saturating_elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            sleep_async(Duration::from_millis(500).min(remaining)).await;
         }
         Err(last_err.unwrap_or_else(|| Error::BackupError("instant backup timed out".to_owned())))
     }
@@ -199,7 +214,7 @@ struct BackupRunner {
     last_backup_time: Instant, // The `backup_time` of last batch.
     last_backup_ts: u64,       // The `backup_ts` of last successful backup.
     pinned_barrier_ts: Option<u64>,
-    // Keep the pin floor for PITR even after TSO has caught up to it.
+    // Earliest PITR timestamp still protected across pins and explicit advances.
     chain_safe_ts_floor: Option<u64>,
     // Start of the last acknowledged RPC, a conservative bound for the TTL.
     barrier_renewed_at: Option<Instant>,
@@ -415,6 +430,8 @@ impl BackupRunner {
             self.last_backup_meta.clone(),
             self.pd_meta_provider.as_deref(),
             self.chain_safe_ts_floor,
+            self.barrier_renewed_at
+                .map(|at| at + backup::BACKUP_GC_BARRIER_TTL),
         );
         if let Some(backup_path) = self.handle_backup_result(backup_ts, res, batch) {
             backup::remove_unprotected_backup_meta(self.config.dfs.clone(), backup_path);
@@ -464,6 +481,7 @@ impl BackupRunner {
                 }
             }
             Err(err) => {
+                // An expired lease triggers a fresh pin before the next batch.
                 NATIVE_BR_BACKUP_ERROR.inc();
                 let err = SharedError::from(err);
                 for req in batch.reqs {
@@ -481,6 +499,7 @@ impl BackupRunner {
             Ok(()) => {
                 self.pinned_barrier_ts = None;
                 self.barrier_renewed_at = Some(started_at);
+                self.raise_chain_safe_ts_floor(backup_ts);
                 SafePointUpdateOutcome::Updated
             }
             Err(err) if backup::is_unsafe_backup_ts(&err) => {
@@ -503,6 +522,8 @@ impl BackupRunner {
             Err(err) => {
                 error!("backup worker: update safepoint failed"; "err" => ?err);
                 NATIVE_BR_BACKUP_ERROR.inc();
+                // PD may have applied the explicit advance before losing its reply.
+                self.raise_chain_safe_ts_floor(backup_ts);
                 // Tolerate an uncertain update while the previous pin is still valid.
                 if self
                     .barrier_renewed_at
@@ -543,6 +564,10 @@ impl BackupRunner {
 
     fn record_barrier_pin(&mut self, safe_point: u64, started_at: Instant) {
         self.barrier_renewed_at = Some(started_at);
+        self.raise_chain_safe_ts_floor(safe_point);
+    }
+
+    fn raise_chain_safe_ts_floor(&mut self, safe_point: u64) {
         self.chain_safe_ts_floor = Some(
             self.chain_safe_ts_floor
                 .map_or(safe_point, |prev| prev.max(safe_point)),
@@ -645,10 +670,70 @@ struct BackupBatch {
 
 #[cfg(test)]
 mod tests {
+    use kvengine::dfs::new_dfs_from_config;
+    use protobuf::Message;
+    use test_cloud_server::oss::prepare_dfs;
     use test_pd_client::TestPdClient;
     use txn_types::TimeStamp;
 
     use super::*;
+    use crate::pd_meta::PdMetaSnapshot;
+
+    #[test]
+    fn test_periodic_backup_uses_advanced_barrier_for_next_manifest() {
+        struct EmptyPdMeta;
+
+        impl PdMetaProvider for EmptyPdMeta {
+            fn snapshot(&self, _: Duration) -> Result<PdMetaSnapshot> {
+                Ok(PdMetaSnapshot {
+                    revision: 1,
+                    kvs: Default::default(),
+                })
+            }
+        }
+
+        let pd = Arc::new(TestPdClient::new(1, false));
+        pd.set_bootstrap(true);
+        let ts = |seconds: u64| TimeStamp::compose(seconds * 1000, 0).into_inner();
+        pd.set_gc_safe_point(ts(80)).unwrap();
+        pd.set_tso_window_floor(Some(ts(100)));
+        let (_dir, mut oss, dfs_config) = prepare_dfs("periodic-barrier-floor");
+        let dfs = new_dfs_from_config(dfs_config.clone());
+        let config = BackupConfig {
+            dfs: dfs_config,
+            ..Default::default()
+        };
+        let mut runner =
+            BackupRunner::new(config, pd.clone(), MIN_BACKUP_INTERVAL, MIN_BATCH_INTERVAL);
+        runner.pd_meta_provider = Some(Arc::new(EmptyPdMeta));
+        runner.init();
+        assert_eq!(runner.chain_safe_ts_floor, Some(ts(100)));
+
+        for (backup_ts, safe_ts) in [(ts(200), ts(100)), (ts(300), ts(200))] {
+            pd.set_group_tso(0, backup_ts);
+            runner
+                .pending_reqs
+                .push(BackupRequest::new_periodic_backup());
+            runner.handle_pending_backups();
+
+            assert_eq!(runner.chain_safe_ts_floor, Some(backup_ts));
+            assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, backup_ts);
+            let path =
+                IncrementalBackupFile::from_backup_ts(backup_ts).full_path(&dfs.get_prefix());
+            let bytes = dfs
+                .get_runtime()
+                .block_on(dfs.get_object(path.clone(), path, Default::default()))
+                .unwrap();
+            let mut meta = ClusterBackupMeta::new();
+            meta.merge_from_bytes(&bytes).unwrap();
+            assert_eq!(meta.safe_ts, safe_ts);
+        }
+        assert_eq!(
+            futures::executor::block_on(pd.get_gc_safe_point()).unwrap(),
+            ts(80)
+        );
+        oss.shutdown();
+    }
 
     #[test]
     fn test_periodic_backup_repins_barrier_after_unsafe_update() {
@@ -687,7 +772,7 @@ mod tests {
         ));
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, ts(3));
         assert_eq!(runner.pinned_barrier_ts, None);
-        assert_eq!(runner.chain_safe_ts_floor, Some(ts(2)));
+        assert_eq!(runner.chain_safe_ts_floor, Some(ts(3)));
 
         pd.advance_global_gc_barrier_clock(Duration::from_secs(12 * 60 * 60 + 1));
         let errors = NATIVE_BR_BACKUP_ERROR.get();
@@ -706,7 +791,7 @@ mod tests {
         ));
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, ts(7));
         assert_eq!(runner.pinned_barrier_ts, None);
-        assert_eq!(runner.chain_safe_ts_floor, Some(ts(6)));
+        assert_eq!(runner.chain_safe_ts_floor, Some(ts(7)));
 
         // A lower PD pin after expiry cannot widen the advertised PITR window.
         runner.barrier_renewed_at = Some(Instant::now_coarse() - backup::BACKUP_GC_BARRIER_TTL);
@@ -714,7 +799,7 @@ mod tests {
         pd.set_tso_window_floor(Some(ts(4)));
         runner.pin_barrier_if_needed().unwrap();
         assert_eq!(runner.pinned_barrier_ts, Some(ts(4)));
-        assert_eq!(runner.chain_safe_ts_floor, Some(ts(6)));
+        assert_eq!(runner.chain_safe_ts_floor, Some(ts(7)));
     }
 
     #[test]
@@ -876,27 +961,36 @@ mod tests {
                 ts: TimeStamp,
                 ttl: Duration,
             ) -> pd_client::PdFuture<TimeStamp> {
+                let update = self.0.set_global_gc_barrier(id, ts, ttl);
                 if ts.is_zero() {
-                    self.0.set_global_gc_barrier(id, ts, ttl)
+                    update
                 } else {
-                    Box::pin(futures::future::err(pd_client::Error::Other(
-                        "request retry exceeds limit".into(),
-                    )))
+                    Box::pin(async move {
+                        // PD applied the update, but the client never received the reply.
+                        update.await?;
+                        Err(pd_client::Error::Other(
+                            "request retry exceeds limit".into(),
+                        ))
+                    })
                 }
             }
         }
 
         let pd = TestPdClient::new(1, false);
         pd.set_bootstrap(true);
-        pd.set_tso_window_floor(Some(42));
+        let ts = |seconds: u64| TimeStamp::compose(seconds * 1000, 0).into_inner();
+        pd.set_tso_window_floor(Some(ts(100)));
+        let pd = Arc::new(ExhaustedUpdatePd(pd));
         let mut runner = BackupRunner::new(
             BackupConfig::default(),
-            Arc::new(ExhaustedUpdatePd(pd)),
+            pd.clone(),
             Duration::from_secs(1),
             Duration::from_secs(1),
         );
         runner.init();
-        let pinned_at = runner.barrier_renewed_at.unwrap();
+        // Age the confirmed pin so a mistaken refresh is visible on the coarse clock.
+        let pinned_at = runner.barrier_renewed_at.unwrap() - Duration::from_secs(1);
+        runner.barrier_renewed_at = Some(pinned_at);
         let handle = |runner: &mut BackupRunner, backup_ts| {
             let (cb, rx) = paired_callback();
             let path =
@@ -916,10 +1010,12 @@ mod tests {
             );
             rx.recv().unwrap()
         };
-        let first_ts = TimeStamp::compose(2_000, 0).into_inner();
+        let first_ts = ts(200);
         assert_eq!(handle(&mut runner, first_ts).unwrap().backup_ts, first_ts);
+        assert_eq!(pd.0.global_gc_barrier("native_br").unwrap().0, first_ts);
         assert_eq!(runner.barrier_renewed_at, Some(pinned_at));
-        assert_eq!(runner.pinned_barrier_ts, Some(42));
+        assert_eq!(runner.pinned_barrier_ts, Some(ts(100)));
+        assert_eq!(runner.chain_safe_ts_floor, Some(first_ts));
         assert_eq!(runner.last_backup_ts, first_ts);
         assert_eq!(
             runner.last_backup_meta.as_ref().unwrap().backup_ts,
@@ -928,14 +1024,17 @@ mod tests {
 
         runner.barrier_renewed_at = Some(pinned_at - backup::BACKUP_GC_BARRIER_TTL);
         let previous_meta = runner.last_backup_meta.clone();
-        let err = handle(&mut runner, TimeStamp::compose(3_000, 0).into_inner()).unwrap_err();
+        let second_ts = ts(300);
+        let err = handle(&mut runner, second_ts).unwrap_err();
         assert!(matches!(
             err.inner(),
             Error::PdError(pd_client::Error::Other(message))
                 if message.to_string() == "request retry exceeds limit"
         ));
         assert!(BackupWorker::is_err_retryable(err.inner()));
+        assert_eq!(pd.0.global_gc_barrier("native_br").unwrap().0, second_ts);
         assert!(runner.barrier_renewed_at.is_none());
+        assert_eq!(runner.chain_safe_ts_floor, Some(second_ts));
         assert_eq!(runner.last_backup_ts, first_ts);
         assert_eq!(runner.last_backup_meta, previous_meta);
     }
@@ -1089,10 +1188,33 @@ mod tests {
             err
         );
         assert!(
-            elapsed < Duration::from_secs(4),
+            elapsed < Duration::from_millis(1450),
             "instant_backup_with_retry exceeded bounded timeout: {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn test_instant_backup_times_out_waiting_for_callback() {
+        // Keep the callback queued without starting the worker.
+        let worker = LazyWorker::new("stalled-backup-worker");
+        let scheduler = worker.scheduler();
+        let worker = BackupWorker { worker, scheduler };
+        let start = Instant::now();
+        let err = futures::executor::block_on(async {
+            let backup = worker.instant_backup_with_retry(Duration::from_millis(100));
+            let watchdog = sleep_async(Duration::from_secs(1));
+            pin_mut!(backup, watchdog);
+            let Either::Left((result, _)) = select(backup, watchdog).await else {
+                panic!("instant backup kept waiting for its callback");
+            };
+            result.unwrap_err()
+        });
+        let elapsed = start.saturating_elapsed();
+        assert!(
+            matches!(err, Error::BackupError(message) if message == "instant backup timed out")
+        );
+        assert!(elapsed < Duration::from_millis(500), "elapsed: {elapsed:?}");
     }
 
     #[test]

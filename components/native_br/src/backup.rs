@@ -341,6 +341,7 @@ pub fn backup_cluster(
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
+    let pin_started_at = Instant::now_coarse();
     let pinned_barrier_ts = init_gc_barrier(pd_client)?;
     let backup_ts = wait_for_protected_backup_ts(pd_client, pinned_barrier_ts, config.timeout.0)?;
     let ret = backup_cluster_with_ts_and_floor(
@@ -352,6 +353,7 @@ pub fn backup_cluster(
         last_backup_meta,
         None,
         Some(pinned_barrier_ts),
+        Some(pin_started_at + BACKUP_GC_BARRIER_TTL),
     )?;
     // Advance the barrier only after the backup metadata is durable.
     match update_gc_barrier(pd_client, backup_ts) {
@@ -419,6 +421,7 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
         last_backup_meta,
         pd_meta_provider,
         None,
+        None,
     )
 }
 
@@ -431,6 +434,7 @@ pub(crate) fn backup_cluster_with_ts_and_floor(
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<&dyn PdMetaProvider>,
     min_safe_ts: Option<u64>,
+    barrier_deadline: Option<Instant>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let begin = Instant::now();
     let mut stores = get_all_stores_except_tiflash(pd_client)?;
@@ -526,6 +530,13 @@ pub(crate) fn backup_cluster_with_ts_and_floor(
 
     let backup_key = backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
     let backup_data = Bytes::from(cluster_backup_meta.write_to_bytes().unwrap());
+    if let Some(deadline) = barrier_deadline {
+        if Instant::now_coarse() >= deadline {
+            return Err(Error::BackupError(format!(
+                "global gc barrier lease expired before publishing backup at ts {backup_ts}"
+            )));
+        }
+    }
     runtime
         .block_on(dfs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
         .unwrap();
@@ -1262,6 +1273,7 @@ mod tests {
             None,
             None,
             Some(pd.floor),
+            None,
         )
         .unwrap();
         assert_eq!(meta.safe_ts, unified_safe_ts);
@@ -1300,6 +1312,58 @@ mod tests {
                 .unwrap();
             assert!(objects.is_empty());
         }
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_backup_cluster_skips_metadata_after_barrier_deadline() {
+        let pd = bootstrapped_pd();
+        let initial_floor = TimeStamp::compose(100_000, 0).into_inner();
+        let other_floor = TimeStamp::compose(200_000, 0);
+        let backup_ts = TimeStamp::compose(250_000, 0).into_inner();
+        pd.set_tso_window_floor(Some(initial_floor));
+        assert_eq!(init_gc_barrier(&pd).unwrap(), initial_floor);
+        block_on(pd.set_global_gc_barrier("other".into(), other_floor, BACKUP_GC_BARRIER_TTL * 2))
+            .unwrap();
+        pd.advance_global_gc_barrier_clock(BACKUP_GC_BARRIER_TTL + Duration::from_secs(1));
+        pd.set_tso_window_floor(Some(backup_ts + 1));
+
+        let (_dir, mut oss, dfs_config) = prepare_dfs("backup-expired-lease");
+        let dfs = new_dfs_from_config(dfs_config.clone());
+        let path = backup_file_full_path(dfs.get_prefix(), String::new(), Some(backup_ts));
+        let mut etcd = empty_etcd_server();
+        let (host, port) = etcd.bind_addrs().next().unwrap();
+        let mut config = BackupConfig {
+            dfs: dfs_config,
+            ..Default::default()
+        };
+        config.pd.endpoints = vec![format!("{host}:{port}")];
+
+        let err = backup_cluster_with_ts_and_floor(
+            config,
+            BackupType::Full,
+            String::new(),
+            &pd,
+            backup_ts,
+            None,
+            None,
+            Some(initial_floor),
+            Some(Instant::now_coarse() - Duration::from_secs(1)),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::BackupError(message) if message == format!(
+                "global gc barrier lease expired before publishing backup at ts {backup_ts}"
+            ))
+        );
+        assert!(
+            !dfs.get_runtime()
+                .block_on(dfs.exist(path.clone(), path))
+                .unwrap()
+        );
+        // The surviving barrier would have allowed the explicit update.
+        update_gc_barrier(&pd, backup_ts).unwrap();
+        block_on(etcd.shutdown()).unwrap();
         oss.shutdown();
     }
 

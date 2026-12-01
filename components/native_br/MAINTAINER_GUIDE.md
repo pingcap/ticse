@@ -253,8 +253,10 @@ Key design choices:
   - `backup_cluster` and the periodic `BackupWorker` pin protection before
     capture and require `backup_ts` to reach the pinned timestamp. The worker
     refreshes the pin after half its TTL, including before delayed capture.
-    Protected chains set `ClusterBackupMeta.safe_ts` to
-    `max(unified_safe_ts, pinned_floor)`.
+    Protected chains set `ClusterBackupMeta.safe_ts` to the greater of the
+    unified safe point and the chain floor, which rises on periodic explicit
+    advancement even when the renewal outcome is uncertain. Protected captures
+    check the conservative lease deadline before publishing `.meta`.
   - Explicit advancement follows the metadata write. An unsafe rejection fails
     the backup, triggers best-effort `.meta` deletion, and prompts the owner to
     re-pin. Uncertain renewal errors keep `.meta` durable in case PD already
