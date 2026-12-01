@@ -205,7 +205,7 @@ impl ColumnarTableReader {
         filter_op: Option<FilterOperator>,
         encryption_key: Option<EncryptionKey>,
     ) -> table::Result<ColumnarTableReader> {
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id)?;
         debug_assert_eq!(table_meta.table_id, schema.table_id);
         let packs_filter = filter_op
             .as_ref()
@@ -692,6 +692,7 @@ impl ColumnarColumnReader {
                 &mut self.pack_buffer,
                 pack_start,
                 pack_end,
+                (pack_row_end - pack_row_start) as usize,
                 &mut self.decryption_buf,
             )
             .await?;
@@ -1010,7 +1011,7 @@ impl LateColumnAccessor {
         col_id: i64,
         encryption_key: Option<EncryptionKey>,
     ) -> crate::table::Result<Self> {
-        let table_meta = columnar_file.get_table(schema.table_id);
+        let table_meta = columnar_file.try_get_table(schema.table_id)?;
         let col_info = schema.find_column_by_id(col_id).ok_or_else(|| {
             table::Error::Other(format!("late column {} is absent from the schema", col_id))
         })?;
@@ -1225,7 +1226,8 @@ impl PackLoader {
             self.segment_content.resize(read_size, 0);
             self.file
                 .read_at_async(&mut self.segment_content, pack_offset as u64)
-                .await?;
+                .await
+                .inspect_err(|_| self.segment_content.clear())?;
             self.segment_content_offset = pack_offset;
             self.segment_ident = segment_ident;
         }
@@ -1250,8 +1252,12 @@ impl PackLoader {
         col_buf: &mut ColumnBuffer,
         pack_offset: u32,
         pack_end_offset: u32,
+        rows: usize,
         decryption_buf: &mut Vec<u8>,
     ) -> crate::table::Result<()> {
+        if u64::from(pack_end_offset) > self.file.size() {
+            return Err(table::Error::InvalidFileSize);
+        }
         let length = (pack_end_offset - pack_offset) as usize;
         if let Some(encryption_key) = self.encryption_key.clone() {
             decryption_buf.resize(length, 0);
@@ -1288,8 +1294,8 @@ impl PackLoader {
                 self.read_from_segment_cache(None, pack_offset).await?;
             }
         }
-        decompress_pack(&self.compressed_buf, &mut self.uncompressed_buf);
-        col_buf.parse(&self.uncompressed_buf);
+        decompress_pack(&self.compressed_buf, &mut self.uncompressed_buf)?;
+        col_buf.parse(&self.uncompressed_buf, Some(rows))?;
         Ok(())
     }
 }
@@ -2777,7 +2783,7 @@ pub(crate) fn parse_default_val(col_info: &ColumnInfo) -> table::Result<Option<V
             .to_vec(),
         DECIMAL_FLAG => {
             let decimal = default_val.read_decimal().map_err(|e| decode_err(&e))?;
-            decode_decimal_as_int(col_info, &decimal)
+            decode_decimal_as_int(col_info, &decimal).map_err(|e| decode_err(&e))?
         }
         VECTOR_FLOAT32_FLAG => {
             warn!("unimplemented vector default");
@@ -2868,14 +2874,17 @@ impl ColumnarRowTableReader {
         }
     }
 
-    fn push_handle_from_key(&self, block: &mut Block, key: InnerKey<'_>) {
+    fn push_handle_from_key(&self, block: &mut Block, key: InnerKey<'_>) -> table::Result<()> {
         if self.is_int_handle {
-            let int_handle = decode_int_handle(key.deref()).unwrap();
+            let int_handle =
+                decode_int_handle(key.deref()).map_err(|e| table::Error::Other(e.to_string()))?;
             block.handles.push_value(&int_handle.to_le_bytes());
         } else {
-            let common_handle = decode_common_handle(key.deref()).unwrap();
+            let common_handle = decode_common_handle(key.deref())
+                .map_err(|e| table::Error::Other(e.to_string()))?;
             block.handles.push_value(common_handle);
         }
+        Ok(())
     }
 
     fn build_row_key_from_handle_bytes(&self, handle: &[u8]) -> Vec<u8> {
@@ -2933,7 +2942,7 @@ impl ColumnarRowTableReader {
     }
 
     fn decode_row_columns(&self, block: &mut Block, row_value: &[u8]) -> table::Result<()> {
-        if row_value[0] == CODEC_VERSION {
+        if *row_value.first().ok_or(table::Error::InvalidFileSize)? == CODEC_VERSION {
             self.decode_row_columns_v2(block, row_value)
         } else {
             self.decode_row_columns_v1(block, row_value)
@@ -2957,24 +2966,19 @@ impl ColumnarRowTableReader {
             let col_id = col_info.get_column_id();
             let col_buf = &mut block.columns[offset];
 
-            if datums_map.contains_key(&col_id) {
-                if self.check_schema
-                    && matches!(datums_map.get(&col_id).unwrap(), Datum::Null)
-                    && !col_buf.nullable
-                {
+            if let Some(datum) = datums_map.get(&col_id) {
+                if self.check_schema && matches!(datum, Datum::Null) && !col_buf.nullable {
                     return Err(self.schema_out_of_date(col_id, "null_in_not_null"));
                 }
-                Self::push_col_buf_with_row_v1_datum(
-                    col_buf,
-                    col_info,
-                    datums_map.get(&col_id).unwrap(),
-                );
+                Self::push_col_buf_with_row_v1_datum(col_buf, col_info, datum)
+                    .map_err(|e| table::Error::Other(e.to_string()))?;
             } else if !self.is_int_handle && get_primary_key(col_info) {
                 // get value from common handle
                 let mut common_handle =
                     block.handles.get_not_null_value(block.handles.length() - 1);
                 for &pk_col_id in &self.schema.pk_col_ids {
-                    let (datum, remain) = datum::split_datum(common_handle, false).unwrap();
+                    let (datum, remain) = datum::split_datum(common_handle, false)
+                        .map_err(|e| table::Error::Other(e.to_string()))?;
                     if pk_col_id == col_id {
                         if let Err(e) =
                             Self::push_col_buf_with_common_handle_datum(col_buf, col_info, datum)
@@ -3010,7 +3014,8 @@ impl ColumnarRowTableReader {
     }
 
     fn decode_row_columns_v2(&self, block: &mut Block, row_value: &[u8]) -> table::Result<()> {
-        let row_slice = RowSlice::from_bytes(row_value).unwrap();
+        let row_slice =
+            RowSlice::from_bytes(row_value).map_err(|e| table::Error::Other(e.to_string()))?;
         if self.check_schema {
             let row_max_col_id = row_slice.max_col_id();
             if self.max_col_id < row_max_col_id {
@@ -3021,7 +3026,6 @@ impl ColumnarRowTableReader {
             }
         }
 
-        let values = row_slice.values();
         for (offset, col_info) in self.schema.columns.iter().enumerate() {
             let col_id = col_info.get_column_id();
             let col_buf = &mut block.columns[offset];
@@ -3033,8 +3037,10 @@ impl ColumnarRowTableReader {
                 col_buf.push_null();
                 continue;
             }
-            if let Some((start, end)) = row_slice.search_in_non_null_ids(col_id).unwrap() {
-                let col_val = &values[start..end];
+            if let Some(col_val) = row_slice
+                .get(col_id)
+                .map_err(|e| table::Error::Other(e.to_string()))?
+            {
                 if let Err(e) = Self::push_col_buf_with_field_type(col_buf, col_info, col_val) {
                     error!(
                         "decode_row_columns_v2: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}, schema: {:?}",
@@ -3053,7 +3059,8 @@ impl ColumnarRowTableReader {
                 let mut common_handle =
                     block.handles.get_not_null_value(block.handles.length() - 1);
                 for &pk_col_id in &self.schema.pk_col_ids {
-                    let (datum, remain) = datum::split_datum(common_handle, false).unwrap();
+                    let (datum, remain) = datum::split_datum(common_handle, false)
+                        .map_err(|e| table::Error::Other(e.to_string()))?;
                     if pk_col_id == col_id {
                         if let Err(e) =
                             Self::push_col_buf_with_common_handle_datum(col_buf, col_info, datum)
@@ -3102,7 +3109,7 @@ impl ColumnarRowTableReader {
             | FieldTypeTp::Long
             | FieldTypeTp::LongLong => {
                 if is_unsigned(col_info) {
-                    let v = decode_v2_u64(col_val).unwrap();
+                    let v = decode_v2_u64(col_val)?;
                     col_buf.push_value(&v.to_le_bytes());
                 } else {
                     let v = decode_v2_i64(col_val)?;
@@ -3134,8 +3141,8 @@ impl ColumnarRowTableReader {
             FieldTypeTp::NewDecimal => {
                 // Marshal decimal in TiFlash compatible format.
                 let mut val = col_val;
-                let decimal = val.read_decimal().unwrap();
-                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal));
+                let decimal = val.read_decimal()?;
+                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal)?);
             }
             FieldTypeTp::Unspecified
             | FieldTypeTp::VarChar
@@ -3158,7 +3165,7 @@ impl ColumnarRowTableReader {
         col_buf: &mut ColumnBuffer,
         col_info: &ColumnInfo,
         datum: &Datum,
-    ) {
+    ) -> tidb_query_datatype::codec::Result<()> {
         match datum {
             Datum::I64(v) => {
                 col_buf.push_value(&v.to_le_bytes());
@@ -3179,22 +3186,25 @@ impl ColumnarRowTableReader {
                 col_buf.push_value(&v.to_le_bytes());
             }
             Datum::Dec(ref d) => {
-                col_buf.push_value(&decode_decimal_as_int(col_info, d));
+                col_buf.push_value(&decode_decimal_as_int(col_info, d)?);
             }
             Datum::VectorFloat32(ref v) => {
                 let mut buf = vec![];
-                buf.write_vector_float32(v.as_ref()).unwrap();
+                buf.write_vector_float32(v.as_ref())?;
                 col_buf.push_value(&buf);
             }
             Datum::Json(ref j) => {
                 let mut buf = vec![];
-                buf.write_json(j.as_ref()).unwrap();
+                buf.write_json(j.as_ref())?;
                 col_buf.push_value(&buf);
             }
             _ => {
-                panic!("unsupported datum type: {:?}", datum);
+                return Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                    "unsupported datum {datum:?}"
+                )));
             }
         }
+        Ok(())
     }
 
     fn push_col_buf_with_common_handle_datum(
@@ -3202,7 +3212,9 @@ impl ColumnarRowTableReader {
         col_info: &ColumnInfo,
         mut datum: &[u8],
     ) -> tidb_query_datatype::codec::Result<()> {
-        let flag = datum.get_u8();
+        let flag = datum.try_get_u8().map_err(|_| {
+            tidb_query_datatype::codec::Error::CorruptedData("empty handle datum".into())
+        })?;
         match flag {
             INT_FLAG | DURATION_FLAG => {
                 let v = decode_i64(&mut datum)?;
@@ -3232,8 +3244,8 @@ impl ColumnarRowTableReader {
                 // col_buf.push_value(&buf);
                 //
                 // Marshal decimal to TiFlash compatible format.
-                let decimal = datum.read_decimal().unwrap();
-                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal));
+                let decimal = datum.read_decimal()?;
+                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal)?);
             }
             JSON_FLAG | VECTOR_FLOAT32_FLAG | VAR_UINT_FLAG | VAR_INT_FLAG | COMPACT_BYTES_FLAG => {
                 return Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
@@ -3286,7 +3298,7 @@ impl ColumnarReader for ColumnarRowTableReader {
                 break;
             }
             let value = self.iter.value();
-            self.push_handle_from_key(block, key);
+            self.push_handle_from_key(block, key)?;
             self.push_row_value(block, value, "ColumnarRowTableReader")
                 .await?;
             read_rows += 1;
@@ -3512,7 +3524,7 @@ impl ColumnarReader for RowMvccReader {
             let key = self.row_reader.iter.key();
             let value = self.row_reader.iter.value();
 
-            self.row_reader.push_handle_from_key(block, key);
+            self.row_reader.push_handle_from_key(block, key)?;
             self.row_reader
                 .push_row_value(block, value, "RowMvccReader")
                 .await?;
@@ -3677,7 +3689,7 @@ impl ColumnarFilterReader for RowToColumnarReader {
                     value.value_len() as u64
                 };
                 let kv_bytes = (key.len() + value.user_meta_len()) as u64 + value_len;
-                self.row_reader.push_handle_from_key(block, key);
+                self.row_reader.push_handle_from_key(block, key)?;
                 self.row_reader
                     .push_row_value(block, value, "RowToColumnarReader")
                     .await?;
@@ -3974,7 +3986,7 @@ impl ColumnarPackCleanReader {
         read_ts: u64,
         encryption_key: Option<EncryptionKey>,
         filter_op: Option<FilterOperator>,
-    ) -> Self {
+    ) -> table::Result<Self> {
         let mut runtime_stats = ColumnarRuntimeStats::default();
         let files: Vec<ColumnarFile> = files
             .iter()
@@ -3983,12 +3995,12 @@ impl ColumnarPackCleanReader {
             .collect();
         if let Some(op) = filter_op.as_ref() {
             for file in &files {
-                let table_meta = file.get_table(schema.table_id);
+                let table_meta = file.try_get_table(schema.table_id)?;
                 let stats = collect_rough_check_stats(op.rough_check(&table_meta).as_ref());
                 runtime_stats.merge(&stats);
             }
         }
-        Self {
+        Ok(Self {
             schema,
             files,
             read_ts,
@@ -3999,7 +4011,7 @@ impl ColumnarPackCleanReader {
             clean_reader: None,
             normal_reader: None,
             runtime_stats,
-        }
+        })
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
@@ -4842,27 +4854,47 @@ fn int_handle_range_is_empty(start_handle: i64, end_handle: Option<i64>) -> bool
     end_handle.map(|end| start_handle >= end).unwrap_or(false)
 }
 
-pub fn decode_decimal_as_int(col_info: &ColumnInfo, decimal: &Decimal) -> Vec<u8> {
-    let mut buf = vec![];
+/// Encodes an unscaled decimal using the TiFlash width for its declared
+/// precision.
+pub fn decode_decimal_as_int(
+    col_info: &ColumnInfo,
+    decimal: &Decimal,
+) -> tidb_query_datatype::codec::Result<Vec<u8>> {
     let mut decimal_str = decimal.to_string();
     decimal_str.retain(|c| c != '.');
     let prec = col_info.get_column_len();
-    if prec <= 9 {
-        let val = decimal_str.parse::<i32>().unwrap_or_default();
-        buf.extend_from_slice(&val.to_le_bytes());
-    } else if prec <= 18 {
-        let val = decimal_str.parse::<i64>().unwrap_or_default();
-        buf.extend_from_slice(&val.to_le_bytes());
-    } else if prec <= 38 {
-        let val = decimal_str.parse::<i128>().unwrap_or_default();
-        buf.extend_from_slice(&val.to_le_bytes());
-    } else if prec <= 65 {
-        let val = decimal_str.parse::<i256>().unwrap_or_default();
-        buf.extend_from_slice(&val.to_le_bytes());
-    } else {
-        panic!("unsupported precision: {}", prec);
-    }
-    buf
+    let overflow = || {
+        tidb_query_datatype::codec::Error::CorruptedData(format!(
+            "decimal does not fit column precision {prec}"
+        ))
+    };
+    Ok(match prec {
+        ..=9 => decimal_str
+            .parse::<i32>()
+            .map_err(|_| overflow())?
+            .to_le_bytes()
+            .to_vec(),
+        10..=18 => decimal_str
+            .parse::<i64>()
+            .map_err(|_| overflow())?
+            .to_le_bytes()
+            .to_vec(),
+        19..=38 => decimal_str
+            .parse::<i128>()
+            .map_err(|_| overflow())?
+            .to_le_bytes()
+            .to_vec(),
+        39..=65 => decimal_str
+            .parse::<i256>()
+            .map_err(|_| overflow())?
+            .to_le_bytes()
+            .to_vec(),
+        _ => {
+            return Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                "unsupported decimal precision {prec}"
+            )));
+        }
+    })
 }
 
 #[cfg(test)]
@@ -5852,7 +5884,8 @@ pub mod tests {
         counting_file.clear_reads();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -5897,7 +5930,8 @@ pub mod tests {
             200,
             None,
             Some(filter_op),
-        );
+        )
+        .unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -5938,7 +5972,8 @@ pub mod tests {
             200,
             None,
             Some(filter_op),
-        );
+        )
+        .unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -5976,7 +6011,7 @@ pub mod tests {
         counting_file.clear_reads();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 50, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 50, None, None).unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -6023,7 +6058,8 @@ pub mod tests {
         counting_file.clear_reads();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
         let out = block_on(reader.read_all());
 
@@ -6111,7 +6147,8 @@ pub mod tests {
         counting_file.clear_reads();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_int_handle_range(1, Some(3))).unwrap();
         let out = block_on(reader.read_all());
 
@@ -6142,7 +6179,8 @@ pub mod tests {
         counting_file.clear_reads();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_int_handle_range(1, None)).unwrap();
         assert!(
             counting_file.reads().is_empty(),
@@ -6187,7 +6225,8 @@ pub mod tests {
         let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
 
         let mut first_block = Block::new(&schema);
@@ -6212,7 +6251,8 @@ pub mod tests {
         let columnar_file = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
 
         let mut reader =
-            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None);
+            ColumnarPackCleanReader::new(&[columnar_file], schema.clone(), 200, None, None)
+                .unwrap();
         block_on(reader.set_int_handle_range(1, Some(7))).unwrap();
 
         let mut first_block = Block::new(&schema);
@@ -7177,7 +7217,7 @@ pub mod tests {
         column_info.set_column_len(10);
         column_info.set_decimal(2);
         let decimal = "12345678.90".parse::<Decimal>().unwrap();
-        let expected = decode_decimal_as_int(&column_info, &decimal);
+        let expected = decode_decimal_as_int(&column_info, &decimal).unwrap();
         let mut default_val = vec![DECIMAL_FLAG];
         let res = default_val.write_decimal(&decimal, 10, 2).unwrap();
         assert!(res.is_ok(), "unexpected decimal encode result: {:?}", res);

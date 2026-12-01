@@ -667,7 +667,10 @@ fn check_biggest_handle(snap: &SnapAccess) -> Result<bool, String> {
         let Some(schema) = schema_file.get_table(biggest_table_id) else {
             continue;
         };
-        let Some(last_handle) = file.get_table_last_handle(biggest_table_id) else {
+        let Some(last_handle) = file
+            .get_table_last_handle(biggest_table_id)
+            .map_err(|err| err.to_string())?
+        else {
             continue;
         };
         let is_common_handle = schema.is_common_handle();

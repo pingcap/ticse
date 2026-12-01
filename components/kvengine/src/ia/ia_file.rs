@@ -359,14 +359,15 @@ impl IaFile {
         from_ia_region: bool,
     ) -> Result<Self> {
         let footer_data = table_meta_file.read_footer(ColumnarFileFooter::compute_size())?;
-        let footer = ColumnarFileFooter::parse(&footer_data);
+        let footer = ColumnarFileFooter::parse(&footer_data)?;
         let meta_size = table_meta_file.size();
         let table_offsets_size = TableOffsets::compute_size(footer.number_tables as usize) as u64;
-        let table_offsets_offset =
-            meta_size - ColumnarFileFooter::compute_size() as u64 - table_offsets_size;
+        let table_offsets_offset = meta_size
+            .checked_sub(ColumnarFileFooter::compute_size() as u64 + table_offsets_size)
+            .ok_or(Error::InvalidFileSize)?;
         let table_offsets_data =
             table_meta_file.read_table_meta(table_offsets_offset, table_offsets_size as usize)?;
-        let table_offsets = TableOffsets::parse(&table_offsets_data, footer.number_tables);
+        let table_offsets = TableOffsets::parse(&table_offsets_data, footer.number_tables)?;
         let table_meta_off = table_offsets.index_offset() as u64;
         let mut inner = IaFileInner {
             id,
@@ -386,9 +387,9 @@ impl IaFile {
                 (idx_end - idx_start) as usize,
             )?;
             let table_meta =
-                TableMeta::parse(table_offsets.table_ids[i as usize], &table_index_data);
+                TableMeta::parse(table_offsets.table_ids[i as usize], &table_index_data)?;
             builder.push_from_columnar_table_meta(&table_meta);
-            builder.push_boundary(table_meta_off + idx_start as u64);
+            builder.finish_data_section(u64::from(table_offsets.packs_offsets[i as usize + 1]))?;
         }
         inner.segment_offsets = builder.finish().offsets;
 
@@ -411,6 +412,9 @@ impl IaFile {
         let mut footer = VectorIndexFileFooter::default();
         footer.unmarshal(&footer_data);
         let meta_size = footer.props_size() + footer_size;
+        if meta_size as u64 > file_len {
+            return Err(Error::InvalidFileSize);
+        }
         let (file_size, meta_offset) = if fm.table_meta_off == 0 {
             // If the table_meta_off is 0, it means the vector index file is built by old
             // version, and the table_meta_file is the whole file.
@@ -1310,6 +1314,38 @@ mod tests {
         },
         sstable::{SsTable, test_util::new_table_builder_for_test},
     };
+
+    #[test]
+    fn test_columnar_segments_end_at_each_tables_pack_boundary() {
+        use crate::table::columnar::{
+            ColumnarFile, ColumnarMetaCache,
+            tests::{build_mixed_table, new_schema},
+        };
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let mgr = engine.new_ia_manager(
+            crate::ia::util::IaManagerOptionsBuilder::default()
+                .build()
+                .unwrap(),
+        );
+        let schemas = [new_schema(1, false), new_schema(2, true)];
+        let (file, _) = build_mixed_table(10, &schemas, 0, 32, 3);
+        let columnar =
+            ColumnarFile::open(file.clone(), None, ColumnarMetaCache::default()).unwrap();
+        let data_end = u64::from(columnar.get_meta_offset());
+        let (second_start, _) = columnar
+            .try_get_table(2)
+            .unwrap()
+            .handle_column
+            .pack_offsets
+            .get(0);
+        let meta = file
+            .read(data_end, (file.size() - data_end) as usize)
+            .unwrap();
+        let ia =
+            IaFile::open_for_columnar(10, Arc::new(InMemFile::new(10, meta)), mgr, true).unwrap();
+        assert!(ia.segment_offsets.contains(&u64::from(second_start)));
+        assert_eq!(ia.segment_offsets.last(), Some(&data_end));
+    }
 
     #[test]
     fn test_sst_segment_offsets_cover_both_sections() {

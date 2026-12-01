@@ -320,7 +320,7 @@ fn execute_show(args: ShowArgs) -> kvengine::table::Result<()> {
             execute_show_sst(args);
         }
         ShowCommands::Columnar(args) => {
-            execute_show_columnar(args);
+            execute_show_columnar(args)?;
         }
         ShowCommands::Fts(args) => {
             execute_show_fts(args);

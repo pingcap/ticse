@@ -325,7 +325,8 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
             None => return Ok(false),
         };
         for &pk_col_id in &self.output_schema.pk_col_ids {
-            let (datum_bytes, remain) = datum::split_datum(common_handle, false).unwrap();
+            let (datum_bytes, remain) = datum::split_datum(common_handle, false)
+                .map_err(|e| table::Error::Other(e.to_string()))?;
             if pk_col_id == col_info.get_column_id() {
                 Self::push_col_buf_with_common_handle_datum(col_buf, col_info, datum_bytes)
                     .map_err(|e| table::Error::Other(e.to_string()))?;
@@ -346,7 +347,8 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
     ) -> table::Result<()> {
         let col_id = col_info.get_column_id();
         if let Some(d) = datums_map.get(&col_id) {
-            Self::push_col_buf_with_row_v1_datum(col_buf, col_info, d);
+            Self::push_col_buf_with_row_v1_datum(col_buf, col_info, d)
+                .map_err(|e| table::Error::Other(e.to_string()))?;
             return Ok(());
         }
         if self.push_pk_from_common_handle(col_buf, col_info, common_handle)? {
@@ -362,7 +364,6 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
         col_info: &tipb::ColumnInfo,
         common_handle: Option<&[u8]>,
         row_slice: &RowSlice<'_>,
-        values: &[u8],
         out_idx: usize,
     ) -> table::Result<()> {
         let col_id = col_info.get_column_id();
@@ -370,8 +371,10 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
             col_buf.push_null();
             return Ok(());
         }
-        if let Some((start, end)) = row_slice.search_in_non_null_ids(col_id).unwrap() {
-            let col_val = &values[start..end];
+        if let Some(col_val) = row_slice
+            .get(col_id)
+            .map_err(|e| table::Error::Other(e.to_string()))?
+        {
             Self::push_col_buf_with_field_type(col_buf, col_info, col_val)
                 .map_err(|e| table::Error::Other(e.to_string()))?;
             return Ok(());
@@ -398,7 +401,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
             | FieldTypeTp::Long
             | FieldTypeTp::LongLong => {
                 if col_info.flag().contains(FieldTypeFlag::UNSIGNED) {
-                    let v = decode_v2_u64(col_val).unwrap();
+                    let v = decode_v2_u64(col_val)?;
                     col_buf.push_value(&v.to_le_bytes());
                 } else {
                     let v = decode_v2_i64(col_val)?;
@@ -428,8 +431,8 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
             }
             FieldTypeTp::NewDecimal => {
                 let mut val = col_val;
-                let decimal = val.read_decimal().unwrap();
-                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal));
+                let decimal = val.read_decimal()?;
+                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal)?);
             }
             FieldTypeTp::Unspecified
             | FieldTypeTp::NewDate
@@ -453,7 +456,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
         col_buf: &mut ColumnBuffer,
         col_info: &tipb::ColumnInfo,
         datum: &Datum,
-    ) {
+    ) -> tidb_query_datatype::codec::Result<()> {
         match datum {
             Datum::I64(v) => {
                 col_buf.push_value(&v.to_le_bytes());
@@ -474,22 +477,25 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
                 col_buf.push_value(&v.to_le_bytes());
             }
             Datum::Dec(ref d) => {
-                col_buf.push_value(&decode_decimal_as_int(col_info, d));
+                col_buf.push_value(&decode_decimal_as_int(col_info, d)?);
             }
             Datum::VectorFloat32(ref v) => {
                 let mut buf = vec![];
-                buf.write_vector_float32(v.as_ref()).unwrap();
+                buf.write_vector_float32(v.as_ref())?;
                 col_buf.push_value(&buf);
             }
             Datum::Json(ref j) => {
                 let mut buf = vec![];
-                buf.write_json(j.as_ref()).unwrap();
+                buf.write_json(j.as_ref())?;
                 col_buf.push_value(&buf);
             }
             _ => {
-                panic!("unsupported datum type: {:?}", datum);
+                return Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                    "unsupported datum {datum:?}"
+                )));
             }
         }
+        Ok(())
     }
 
     fn push_col_buf_with_common_handle_datum(
@@ -497,7 +503,9 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
         col_info: &tipb::ColumnInfo,
         mut datum: &[u8],
     ) -> tidb_query_datatype::codec::Result<()> {
-        let flag = datum.get_u8();
+        let flag = datum.try_get_u8().map_err(|_| {
+            tidb_query_datatype::codec::Error::CorruptedData("empty handle datum".into())
+        })?;
         match flag {
             INT_FLAG | DURATION_FLAG => {
                 let v = decode_i64(&mut datum)?;
@@ -531,8 +539,8 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
                 col_buf.push_value(&v.to_le_bytes());
             }
             DECIMAL_FLAG => {
-                let decimal = datum.read_decimal().unwrap();
-                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal));
+                let decimal = datum.read_decimal()?;
+                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal)?);
             }
             JSON_FLAG | VECTOR_FLOAT32_FLAG => {
                 return Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
@@ -759,15 +767,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsJoinReader<R> {
                 }
 
                 if let Some(ref row_slice) = row_slice_opt {
-                    let values = row_slice.values();
-                    self.push_from_row_v2(
-                        col_buf,
-                        col_info,
-                        common_handle,
-                        row_slice,
-                        values,
-                        out_idx,
-                    )?;
+                    self.push_from_row_v2(col_buf, col_info, common_handle, row_slice, out_idx)?;
                 } else {
                     self.push_from_row_v1(
                         col_buf,
@@ -1026,6 +1026,31 @@ mod tests {
             });
         });
         assert!(out.eq(&expected));
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_projected_row_value() {
+        let inner_schema = SchemaBuilder::<IntPk>::new(TABLE_ID).schema();
+        let block = new_block::<IntPk>(&inner_schema, |row| row(1, 10, false, |_| {}));
+        let schema = SchemaBuilder::<IntPk>::new(TABLE_ID)
+            .column(5, FieldTypeTp::LongLong)
+            .schema();
+        // Small row v2: column 5 ends at offset 1, but its value is missing.
+        let iter = new_write_batch()
+            .table::<IntPk>(&schema, |row| {
+                row.raw(1, 10, 0, vec![super::CODEC_VERSION, 0, 1, 0, 0, 0, 5, 1, 0]);
+            })
+            .finish();
+        let mut reader = FtsJoinReader::new(
+            MockColumnarFilterReader::new(inner_schema, block),
+            vec![iter],
+            schema,
+            Arc::new(BlobTables::default()),
+            None,
+        )
+        .unwrap();
+        let mut out = Block::new(reader.get_schema());
+        reader.try_read_block(&mut out, 1).await.unwrap_err();
     }
 
     #[test]

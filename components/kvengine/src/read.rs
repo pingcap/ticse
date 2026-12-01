@@ -2589,7 +2589,7 @@ impl SnapAccessCore {
                     read_ts,
                     self.encryption_key.clone(),
                     filter_op.clone(),
-                ))));
+                )?)));
             }
         }
         for columnar_level in &self.data.col_levels.levels {
