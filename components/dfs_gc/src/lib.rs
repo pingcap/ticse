@@ -31,16 +31,21 @@ use futures::{StreamExt, TryStreamExt, stream};
 use kvengine::dfs::{self, Dfs, FileType, try_parse_all_file_id};
 use kvenginepb::PackedBackup;
 use kvproto::metapb::Store;
+use native_br::{
+    backup::ONLINE_PACKED_BACKUP_PREFIX,
+    error::{Error, Result},
+};
 use pd_client::{PdClient, util::get_all_stores_except_tiflash};
 use protobuf::Message;
 use security::SecurityManager;
+use serde::{Deserialize, Serialize};
 use tikv_util::{box_err, error, info, warn};
 
-use crate::{
-    backup::ONLINE_PACKED_BACKUP_PREFIX,
-    common::DFS_GC_MIN_START_TIME_SAFE_INTERVAL,
-    error::{Error, Result},
-};
+/// Minimum production start-time safety interval for DFS GC.
+///
+/// This must remain larger than online snapshot restore's recent-file retain
+/// skip interval so clock drift cannot make both sides skip the same file.
+pub const DFS_GC_MIN_START_TIME_SAFE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 // All Store inventories must describe one short observation window, before
 // peer movement can hide a file from every observed replica.
@@ -668,10 +673,10 @@ mod tests {
     use engine_traits::GetObjectOptions;
     use kvengine::dfs::{InMemFs, Options};
     use kvenginepb::FileRef;
+    use native_br::backup::packed_backup_prefixed;
     use security::GetSecurityManager;
 
     use super::*;
-    use crate::backup::packed_backup_prefixed;
 
     #[derive(Default)]
     struct TestPd {

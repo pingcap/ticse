@@ -323,7 +323,7 @@ caller is cancelled. Route all online packs to this worker and exclude external
 GC commands while it runs;
 there is no cross-process coordination.
 
-Scheduled GC invokes the same `native_br::dfs_gc::run_gc` implementation as
+Scheduled GC invokes the same `dfs_gc::run_gc` implementation as
 `cse-ctl dfsgc`, with a separate daily-cleanup policy: 50 concurrent requests,
 no permanent deletion, and a configurable last-modified protection window
 defaulting to one day. `dfsgc.start_time_safe_interval` accepts duration strings

@@ -15,12 +15,9 @@
 use std::{collections::BTreeMap, ops::Bound, sync::Arc, time::Duration};
 
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
+use dfs_gc::{DFS_GC_MIN_START_TIME_SAFE_INTERVAL, GcOptions, run_gc};
 use hyper::{Body, Method, Request, Response, StatusCode, body::HttpBody};
 use kvengine::dfs::{self, Dfs};
-use native_br::{
-    common::DFS_GC_MIN_START_TIME_SAFE_INTERVAL,
-    dfs_gc::{GcOptions, run_gc},
-};
 use serde::{Deserialize, Serialize};
 use tikv_util::{HandyRwLock, box_err, config::ReadableDuration, info, warn};
 

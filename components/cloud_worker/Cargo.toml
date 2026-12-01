@@ -18,6 +18,7 @@ cloud_server = { workspace = true }
 crc32c = { workspace = true }
 crc32fast = { workspace = true }
 dashmap = { workspace = true }
+dfs_gc = { workspace = true }
 encryption_conf_change = { workspace = true }
 fail = { workspace = true }
 file_system = { workspace = true }

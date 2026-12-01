@@ -1742,13 +1742,13 @@ pub mod v1x {
     };
 
     use chrono::{DateTime, DurationRound, NaiveDate, NaiveDateTime, Utc};
+    pub use dfs_gc::VerifyGcResponse;
     use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
     use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
     use kvengine::dfs::{DFSConfig, Dfs};
     use kvenginepb::PackedBackup;
     use kvproto::metapb::Store;
-    pub use native_br::dfs_gc::VerifyGcResponse;
     use native_br::{
         archive::get_latest_archive_date,
         backup::{IncrementalBackupFile, backup_file_full_path},
@@ -3552,7 +3552,7 @@ pub mod v1x {
             .clone()
             .spawn_blocking(move || {
                 let _guard = guard;
-                native_br::dfs_gc::verify_gc(br.context.pd_client.clone(), br.context.dfs.clone())
+                dfs_gc::verify_gc(br.context.pd_client.clone(), br.context.dfs.clone())
                     .map_err(Error::from)
             })
             .await

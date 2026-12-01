@@ -4,11 +4,9 @@
 use std::{path::PathBuf, result::Result as StdResult, sync::Arc, thread, time::Duration};
 
 use clap::Args;
+use dfs_gc::{DFS_GC_MIN_START_TIME_SAFE_INTERVAL, GcOptions, run_gc};
 use kvengine::dfs::{DFSConfig, FileType, new_dfs_from_config};
-use native_br::{
-    common::{DFS_GC_MIN_START_TIME_SAFE_INTERVAL, create_pd_client},
-    dfs_gc::{GcOptions, run_gc},
-};
+use native_br::common::create_pd_client;
 use security::SecurityConfig;
 use tikv_util::{config::ReadableDuration, error};
 

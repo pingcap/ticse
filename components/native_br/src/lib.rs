@@ -22,7 +22,6 @@ pub mod archive;
 pub mod backup;
 pub mod backup_worker;
 pub mod common;
-pub mod dfs_gc;
 pub mod error;
 pub mod limiter;
 pub mod lock;
