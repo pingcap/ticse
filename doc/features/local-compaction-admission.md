@@ -37,7 +37,7 @@ The controller publishes gauges with the prefix `tikv_server_local_compaction_`:
 | --- | --- |
 | `proposed_limit` | Current proposed local concurrency limit (`K`). |
 | `decision` | Latest policy decision: the current `reason` series has value `1`. |
-| `cpu_pressure_ratio` | Process CPU usage as a fraction of effective CPU capacity, for `window="5s"` and `window="60s"`. |
+| `cpu_pressure_ratio` | Process CPU usage as a fraction of the effective CPU capacity captured at startup, for `window="5s"` and `window="60s"`. |
 | `cpu_sample_age_seconds` | Age of the latest CPU sample. |
 | `overdue_jobs` | Local and remote jobs that have occupied a runner slot for at least `kvengine.compaction-running-timeout` (default `5m`). Queue time is excluded. |
 
