@@ -45,10 +45,12 @@ use rfstore::{
 use tikv::{
     coprocessor::Endpoint,
     forward_duplex, forward_unary,
-    rpc_worker::{CodecMethod, RpcTaskType, RpcWorkerError, RpcWorkerPoolHandle},
+    rpc_worker::{
+        CodecMethod, RpcTaskType, RpcWorkerError, RpcWorkerPoolHandle, codec_check_reschedule,
+    },
     server::{
         KEYSPACE_ID_METADATA_KEY, Proxy,
-        config::{RpcWorkerRuntimeConfig, TxnProtocolAdmissionConfig},
+        config::{RpcWorkerRuntimeConfig, RpcWorkerTasks, TxnProtocolAdmissionConfig},
         load_statistics::ThreadLoadPool,
         metrics::*,
     },
@@ -502,6 +504,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
     /// the service.
     fn codec_batch_commands_recv_stream<Q, QC>(
         &self,
+        heavy_codec: bool,
         keyspace_id: Option<u32>,
         stream: RequestStream<Q>,
         codec: QC,
@@ -510,14 +513,19 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         Q: Send + 'static,
         QC: CodecMethod<GrpcResult<Q>, GrpcResult<BatchCommandsRequest>> + Send + 'static,
     {
-        self.rpc_worker_pool
+        if !heavy_codec {
+            return future::Either::Left(inline_batch_commands_codec_stream(stream, codec));
+        }
+        let outputs = self
+            .rpc_worker_pool
             .codec_handle()
             .codec_stream(keyspace_id, RpcTaskType::ServerDecode, stream, codec)
             .map(|result| {
                 result
                     .map_err(GrpcError::from)
                     .and_then(|(result, _)| result)
-            })
+            });
+        future::Either::Right(Box::pin(outputs))
     }
 
     /// Encodes response bodies inline or on RPC workers and preserves write
@@ -525,6 +533,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
     /// service.
     fn codec_batch_commands_send_stream<R, RC>(
         &self,
+        heavy_codec: bool,
         keyspace_id: Option<u32>,
         stream: impl Stream<Item = GrpcResult<(MeasuredBatchResponse, WriteFlags)>> + Send + 'static,
         codec: RC,
@@ -537,14 +546,19 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             > + Send
             + 'static,
     {
-        self.rpc_worker_pool
+        if !heavy_codec {
+            return future::Either::Left(inline_batch_commands_codec_stream(stream, codec));
+        }
+        let outputs = self
+            .rpc_worker_pool
             .codec_handle()
             .codec_stream(keyspace_id, RpcTaskType::ServerEncode, stream, codec)
             .map(|result| {
                 result
                     .map_err(GrpcError::from)
                     .and_then(|(result, _)| result)
-            })
+            });
+        future::Either::Right(Box::pin(outputs))
     }
 
     /// Dispatches request and response codecs through the shared RPC pool.
@@ -568,7 +582,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             + 'static,
     {
         let keyspace_id = extract_keyspace_id_from_rpc(&ctx);
-        let stream = self.codec_batch_commands_recv_stream(keyspace_id, stream, request_codec);
+        let heavy_codec = self
+            .rpc_worker_runtime_config
+            .tasks()
+            .contains(RpcWorkerTasks::HEAVY_CODEC);
+        let stream =
+            self.codec_batch_commands_recv_stream(heavy_codec, keyspace_id, stream, request_codec);
         let service = self.clone();
         forward_duplex!(
             self.proxy,
@@ -577,7 +596,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             stream,
             sink,
             responses => {
-                service.codec_batch_commands_send_stream(keyspace_id, responses, sink_codec)
+                service.codec_batch_commands_send_stream(heavy_codec, keyspace_id, responses, sink_codec)
             }
         );
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
@@ -667,8 +686,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             ))
         });
 
-        let responses =
-            self.codec_batch_commands_send_stream(keyspace_id, response_retriever, sink_codec);
+        let responses = self.codec_batch_commands_send_stream(
+            heavy_codec,
+            keyspace_id,
+            response_retriever,
+            sink_codec,
+        );
         let send_task = async move {
             let recv_done = async {
                 match recv_done_rx.await {
@@ -775,6 +798,24 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         });
         Ok(())
     }
+}
+
+/// Runs the codec inline and checks for rescheduling after each 256 KiB of
+/// actual codec work. Callers box the worker stream so its larger state does
+/// not contribute to the inline stream size.
+fn inline_batch_commands_codec_stream<I, O, C: CodecMethod<I, O>>(
+    stream: impl Stream<Item = I>,
+    _codec: C,
+) -> impl Stream<Item = O> {
+    let mut processed_bytes = 0;
+    stream.then(move |input| {
+        let (output, size) = C::codec(input);
+        let checkpoint = codec_check_reschedule(&mut processed_bytes, size);
+        async move {
+            checkpoint.await;
+            output
+        }
+    })
 }
 
 fn batch_commands_recv_error_status(error: GrpcError) -> RpcStatus {
@@ -3369,6 +3410,34 @@ mod tests {
         response.mut_responses().push(item);
         response.set_transport_layer_load(23);
         response
+    }
+
+    #[test]
+    fn test_inline_batch_commands_codec_checkpoints_actual_bytes() {
+        struct InlineCodec;
+        impl CodecMethod<usize, usize> for InlineCodec {
+            fn codec(bytes: usize) -> (usize, usize) {
+                (bytes, bytes)
+            }
+
+            fn estimate_offload(&self, _: &usize) -> bool {
+                panic!("inline streams must skip offload estimation")
+            }
+        }
+
+        let window = 256 * 1024;
+        let inputs = futures::stream::iter([window - 1, 1, window]);
+        let mut output = Box::pin(inline_batch_commands_codec_stream(inputs, InlineCodec));
+        let _guard = tikv_util::task_reschedule::PollRescheduleContextGuard::new(
+            std::time::Instant::now(),
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(output.next().now_or_never(), Some(Some(window - 1)));
+        for expected in [1, window] {
+            assert!(output.next().now_or_never().is_none());
+            assert_eq!(output.next().now_or_never(), Some(Some(expected)));
+        }
+        assert_eq!(output.next().now_or_never(), Some(None));
     }
 
     #[test]
