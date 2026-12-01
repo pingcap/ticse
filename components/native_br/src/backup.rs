@@ -56,8 +56,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum BackupType {
+    /// Rebuild keyspace metadata without reusing a previous backup.
     Full,
-    Incremental,
+    /// Reuse keyspace metadata from a previous backup when available.
     Lightweight,
 }
 
@@ -88,76 +89,6 @@ pub fn packed_backup_prefixed(prefix: &str, name: &str) -> String {
     format!("{rel_prefix}/packed_backup/{rel_name}")
 }
 
-pub fn execute_incremental_backup(
-    config: BackupConfig,
-    name: String,
-    interval: Duration,
-) -> Result<()> {
-    if !name.is_empty() {
-        return Err(Error::BackupError(
-            "Don't support non-empty name for incremental backup.".to_string(),
-        ));
-    }
-
-    if interval.is_zero() {
-        return Err(Error::BackupError(
-            "Interval must be positive for incremental backup. Use full or lightweight instead to backup once.".to_string(),
-        ));
-    }
-
-    let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
-    let start_time = StdInstant::now()
-        .checked_add(Duration::from_secs(gap))
-        .unwrap();
-    let mut interval = GLOBAL_TIMER_HANDLE.interval(start_time, interval).compat();
-    let pd_client = create_pd_client(&config.security, &config.pd);
-    let mut cluster_backup_meta = None;
-    while let Some(Ok(_)) = block_on(interval.next()) {
-        match backup_cluster(
-            config.clone(),
-            BackupType::Incremental,
-            name.clone(),
-            &pd_client,
-            cluster_backup_meta.clone(),
-        ) {
-            Ok((_, meta)) => {
-                cluster_backup_meta = Some(meta);
-            }
-            Err(e) => {
-                // For other errors, retry incremental backup later.
-                if need_full_backup(&e) {
-                    warn!("Incremental backup fails {:?}, fallback to full backup", e);
-                    // If incremental backup fails, restart full backup automatically.
-                    match backup_cluster(
-                        config.clone(),
-                        BackupType::Full,
-                        name.clone(),
-                        &pd_client,
-                        None,
-                    ) {
-                        Ok((_, meta)) => cluster_backup_meta = Some(meta),
-                        Err(e) => {
-                            return Err(Error::BackupError(format!(
-                                "Full backup still fail {:?}",
-                                e
-                            )));
-                        }
-                    }
-                } else {
-                    warn!("Incremental backup fails {:?}, retry later", e);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn execute_full_backup(config: BackupConfig, name: String) -> Result<()> {
-    // TODO: Set safepoint before backup and delete it after backup.
-    let pd_client = create_pd_client(&config.security, &config.pd);
-    backup_cluster(config, BackupType::Full, name, &pd_client, None).map(|_| ())
-}
 // Backup once if interval is 0.
 pub fn execute_lightweight_backup(
     config: BackupConfig,
@@ -302,10 +233,7 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
     let dfs_conf = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_conf);
     let mut cluster_backup_meta = ClusterBackupMeta::new();
-    let last_backup_meta = if matches!(
-        backup_type,
-        BackupType::Incremental | BackupType::Lightweight
-    ) {
+    let last_backup_meta = if backup_type == BackupType::Lightweight {
         last_backup_meta.or_else(|| {
             match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
                 Ok(latest) => Some(latest),
@@ -558,10 +486,6 @@ fn check_backup_meta_intact(
     } else {
         Err(missing_stores)
     }
-}
-
-pub fn need_full_backup(err: &Error) -> bool {
-    matches!(err, Error::TopoChanged(_) | Error::MetaNotFound(_))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]

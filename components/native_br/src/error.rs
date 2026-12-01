@@ -58,8 +58,6 @@ impl PdMetaWatchCacheError {
 pub enum Error {
     #[error("Other error {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
-    #[error("Cluster topology error {0}")]
-    TopoChanged(String),
     #[error("Backup meta of cluster {0} is not found")]
     MetaNotFound(u64),
     #[error("DFS error {0}")]
