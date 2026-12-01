@@ -280,11 +280,12 @@ fn test_txn_file_conflict_readers_see_concurrently_committed_extra_cf() {
                             mode,
                             resume
                         );
-                        let lock_absent = snap.get(LOCK_CF, &key, u64::MAX).value_len() == 0;
-                        let write_absent = !snap.get(WRITE_CF, &key, u64::MAX).exists();
+                        let lock_absent =
+                            snap.get(LOCK_CF, &key, u64::MAX).unwrap().value_len() == 0;
+                        let write_absent = !snap.get(WRITE_CF, &key, u64::MAX).unwrap().exists();
                         let status_key =
                             encode_extra_txn_status_key(&key, lock_start_ts.into_inner());
-                        let status = snap.get(EXTRA_CF, &status_key, u64::MAX);
+                        let status = snap.get(EXTRA_CF, &status_key, u64::MAX).unwrap();
                         let physical = if status.exists() && !status.is_deleted() {
                             let meta = UserMeta::from_slice(status.user_meta());
                             Some((meta.start_ts, meta.commit_ts))

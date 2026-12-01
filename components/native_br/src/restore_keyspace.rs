@@ -1633,7 +1633,8 @@ impl schema::KvGetter for BackupSchemaReader {
         let snapshot = self.snapshot(shard)?;
         let item = snapshot
             .get_async(WRITE_CF, key, start_ts.into_inner())
-            .await;
+            .await
+            .map_err(|e| e.to_string())?;
         let value = item.get_value();
         // Committed MVCC deletes are stored as empty user values rather than table
         // tombstones. Hide them to match transactional snapshot semantics.
@@ -1679,9 +1680,12 @@ impl schema::KvScanner for BackupSchemaReader {
                 .new_iterator_async(WRITE_CF, false, false, Some(start_ts.into_inner()), true)
                 .await;
             let scan_start = cmp::max(start, shard.start_key.as_ref());
-            iterator.seek_async(scan_start).await;
+            iterator
+                .seek_async(scan_start)
+                .await
+                .map_err(|e| e.to_string())?;
             while iterator.valid() && iterator.key() < end {
-                let value = iterator.val().to_vec();
+                let value = iterator.val().map_err(|err| err.to_string())?.to_vec();
                 // See `get`: an empty value represents a committed MVCC delete.
                 if !value.is_empty() {
                     pairs.push((iterator.key().to_vec(), value));
@@ -1689,7 +1693,7 @@ impl schema::KvScanner for BackupSchemaReader {
                         return Ok(pairs);
                     }
                 }
-                iterator.next_async().await;
+                iterator.next_async().await.map_err(|e| e.to_string())?;
             }
         }
         Ok(pairs)
@@ -6852,7 +6856,8 @@ mod tests {
             if !fail_second_parent {
                 let snapshot = engine.try_get_snap_access(3, 1).unwrap().unwrap();
                 let item =
-                    futures::executor::block_on(snapshot.get_async(WRITE_CF, b"a", u64::MAX));
+                    futures::executor::block_on(snapshot.get_async(WRITE_CF, b"a", u64::MAX))
+                        .unwrap();
                 assert_eq!(item.get_value(), b"child value");
             }
         }

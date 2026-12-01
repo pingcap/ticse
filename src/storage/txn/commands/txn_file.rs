@@ -416,7 +416,9 @@ impl TxnFileCommand {
         let mut snap_iter = snap_access
             .new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true)
             .await;
-        snap_iter.set_range(start_key.into(), end_key.into()).await;
+        snap_iter
+            .set_range(start_key.into(), end_key.into())
+            .await?;
         txn_file_iter.rewind();
         let mut processed = 0;
         while txn_file_iter.valid() && snap_iter.valid() {
@@ -424,10 +426,10 @@ impl TxnFileCommand {
             let snap_key = snap_iter.key();
             match &snap_key[prefix_len..].cmp(txn_key.deref()) {
                 Ordering::Less => {
-                    snap_iter.next().await;
+                    snap_iter.next().await?;
                 }
                 Ordering::Equal => {
-                    if !snap_iter.val().is_empty()
+                    if !snap_iter.val()?.is_empty()
                         && matches!(txn_file_iter.get_op()?, OP_INSERT | OP_CHECK_NOT_EXIST)
                     {
                         return Err(ErrorInner::AlreadyExist {
@@ -435,7 +437,7 @@ impl TxnFileCommand {
                         }
                         .into());
                     }
-                    snap_iter.next().await;
+                    snap_iter.next().await?;
                     txn_file_iter.next();
                 }
                 Ordering::Greater => {
@@ -1095,7 +1097,7 @@ impl TxnFileCommand {
         primary_key: Vec<u8>,
         advise_ttl: u64,
     ) -> MvccResult<ProcessResult> {
-        let item = snap_access.get(LOCK_CF, &primary_key, 0);
+        let item = snap_access.get(LOCK_CF, &primary_key, 0)?;
         let start_ts = TimeStamp::new(self.start_ts);
         if item.is_value_empty() {
             return Err(ErrorInner::TxnNotFound {
@@ -1678,7 +1680,7 @@ impl TxnFilePessimisticActionChecker {
     ) -> MvccResult<()> {
         if let Some((ts, write)) = self
             .reader
-            .get_extra_with_raw_key(&self.current_raw_key, self.start_ts)
+            .get_extra_with_raw_key(&self.current_raw_key, self.start_ts)?
         {
             return self.write_conflict_error(
                 self.current_raw_key.clone(),

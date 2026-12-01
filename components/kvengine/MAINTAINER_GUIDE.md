@@ -523,7 +523,9 @@ Why:
 ### 8.5 Blob Reference Resolution
 
 - Values may be stored as BlobRef in the main LSM.
-- Resolve BlobRef via (file id, offset).
+- Resolve BlobRef via (file id, offset). Point and batch reads propagate blob
+  errors. Scans report them during positioning or advancing for eager reads,
+  and from `val()` for deferred reads. The caller must stop on either error.
 - Reads may prefetch blob data to reduce tail latency. Prefetching reads
   synchronously, so it is used only when every blob table is local; a snapshot
   with async (IA) blob tables is async and resolves blobs with async reads.

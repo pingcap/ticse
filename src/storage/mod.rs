@@ -3216,7 +3216,7 @@ mod tests {
         let shard = kv_engine.get_shard(1).unwrap();
         let engine = GetThreadRecorderEngine {
             engine,
-            snap_access: kvengine::SnapAccess::new(&shard),
+            snap_access: kvengine::SnapAccess::new(&shard).unwrap(),
             snapshot_threads: snapshot_threads.clone(),
             value_threads: value_threads.clone(),
         };

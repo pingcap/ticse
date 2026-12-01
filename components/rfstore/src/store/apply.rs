@@ -799,7 +799,9 @@ impl Applier {
             self.snap = Some(self.checked_snap_for_apply(kv, log_index)?);
         }
         let mut snap = self.snap.clone().unwrap();
-        let item = snap.get(mvcc::LOCK_CF, key, u64::MAX);
+        let item = snap
+            .get(mvcc::LOCK_CF, key, u64::MAX)
+            .expect("read while applying committed entry");
         if item.value_len() > 0 {
             return Ok(item.get_value().to_vec());
         }
@@ -835,7 +837,9 @@ impl Applier {
             snap = self.checked_snap_for_apply(kv, log_index)?;
             self.snap = Some(snap.clone());
         }
-        let item = snap.get(mvcc::WRITE_CF, key, u64::MAX);
+        let item = snap
+            .get(mvcc::WRITE_CF, key, u64::MAX)
+            .expect("read while applying committed entry");
         let old_commit_ts = if item.user_meta_len() == 0 {
             0
         } else {
@@ -1039,7 +1043,9 @@ impl Applier {
                         start_ts,
                     );
                 } else {
-                    let item = snap.get(LOCK_CF, primary_key, 0);
+                    let item = snap
+                        .get(LOCK_CF, primary_key, 0)
+                        .expect("read while applying committed entry");
                     let primary_lock =
                         txn_types::parse_non_shared_lock(item.get_value()).unwrap_or_else(|err| {
                             panic!(
@@ -4796,7 +4802,8 @@ mod tests {
 
         let snap = engine.get_shard(1).unwrap().new_snap_access();
         let lock =
-            txn_types::parse_non_shared_lock(snap.get(LOCK_CF, &secondary, 0).get_value()).unwrap();
+            txn_types::parse_non_shared_lock(snap.get(LOCK_CF, &secondary, 0).unwrap().get_value())
+                .unwrap();
         assert!(lock.is_txn_file);
         assert_eq!(lock.for_update_ts, for_update_ts.into());
         assert!(snap.get_lock_txn_file(start_ts).is_some());
@@ -4814,8 +4821,8 @@ mod tests {
 
         let shard = engine.get_shard(1).unwrap();
         let snap = shard.new_snap_access();
-        assert!(snap.get(LOCK_CF, &primary, 0).is_value_empty());
-        assert!(snap.get(LOCK_CF, &secondary, 0).is_value_empty());
+        assert!(snap.get(LOCK_CF, &primary, 0).unwrap().is_value_empty());
+        assert!(snap.get(LOCK_CF, &secondary, 0).unwrap().is_value_empty());
         assert!(snap.get_lock_txn_file(start_ts).is_none());
         assert!(shard.get_property(TXN_FILE_REF).unwrap().is_empty());
     }
@@ -4868,13 +4875,20 @@ mod tests {
         let rollback_key = mvcc::encode_extra_txn_status_key(&key, start_ts);
         let double_prefixed_rollback_key =
             mvcc::encode_extra_txn_status_key(&double_prefixed_key, start_ts);
-        assert!(snap.get(EXTRA_CF, rollback_key.chunk(), 0).is_value_empty());
+        assert!(
+            snap.get(EXTRA_CF, rollback_key.chunk(), 0)
+                .unwrap()
+                .is_value_empty()
+        );
         assert!(
             snap.get(EXTRA_CF, double_prefixed_rollback_key.chunk(), 0)
+                .unwrap()
                 .is_value_empty()
         );
         assert_eq!(
-            snap.get(LOCK_CF, &double_prefixed_key, 0).get_value(),
+            snap.get(LOCK_CF, &double_prefixed_key, 0)
+                .unwrap()
+                .get_value(),
             lock.as_slice()
         );
     }
@@ -4913,9 +4927,14 @@ mod tests {
         let rollback_key = mvcc::encode_extra_txn_status_key(&key, start_ts);
         let double_prefixed_rollback_key =
             mvcc::encode_extra_txn_status_key(&double_prefixed_key, start_ts);
-        assert!(snap.get(EXTRA_CF, rollback_key.chunk(), 0).is_value_empty());
+        assert!(
+            snap.get(EXTRA_CF, rollback_key.chunk(), 0)
+                .unwrap()
+                .is_value_empty()
+        );
         assert!(
             snap.get(EXTRA_CF, double_prefixed_rollback_key.chunk(), 0)
+                .unwrap()
                 .is_value_empty()
         );
     }
@@ -5023,24 +5042,27 @@ mod tests {
         }
 
         let snap = engine.get_shard(1).unwrap().new_snap_access();
-        assert!(snap.get(LOCK_CF, &primary, 0).is_value_empty());
+        assert!(snap.get(LOCK_CF, &primary, 0).unwrap().is_value_empty());
 
-        let primary_item = snap.get(WRITE_CF, &primary, u64::MAX);
+        let primary_item = snap.get(WRITE_CF, &primary, u64::MAX).unwrap();
         assert_eq!(primary_item.get_value(), value.as_slice());
         let primary_meta = UserMeta::from_slice(primary_item.user_meta());
         assert_eq!(primary_meta.start_ts, primary_start_ts);
         assert_eq!(primary_meta.commit_ts, commit_ts);
 
-        let shared_lock =
-            match txn_types::parse_lock(snap.get(LOCK_CF, &shared, 0).get_value()).unwrap() {
-                Either::Right(shared_locks) => shared_locks,
-                Either::Left(lock) => panic!("expected remaining shared locks, got {:?}", lock),
-            };
+        let shared_lock = match txn_types::parse_lock(
+            snap.get(LOCK_CF, &shared, 0).unwrap().get_value(),
+        )
+        .unwrap()
+        {
+            Either::Right(shared_locks) => shared_locks,
+            Either::Left(lock) => panic!("expected remaining shared locks, got {:?}", lock),
+        };
         assert!(!shared_lock.contains_start_ts(shared_start_ts.into()));
         assert!(shared_lock.contains_start_ts(remaining_start_ts.into()));
 
         let extra_key = mvcc::encode_extra_txn_status_key(&shared, shared_start_ts);
-        let extra_item = snap.get(EXTRA_CF, extra_key.chunk(), u64::MAX);
+        let extra_item = snap.get(EXTRA_CF, extra_key.chunk(), u64::MAX).unwrap();
         assert_eq!(extra_item.get_value(), &[0]);
         let extra_meta = UserMeta::from_slice(extra_item.user_meta());
         assert_eq!(extra_meta.start_ts, shared_start_ts);
@@ -5088,7 +5110,7 @@ mod tests {
         }
 
         let snap = engine.get_shard(1).unwrap().new_snap_access();
-        match txn_types::parse_lock(snap.get(LOCK_CF, &key, 0).get_value()).unwrap() {
+        match txn_types::parse_lock(snap.get(LOCK_CF, &key, 0).unwrap().get_value()).unwrap() {
             Either::Right(shared_locks) => {
                 assert!(shared_locks.contains_start_ts(start_ts.into()));
             }
@@ -5113,7 +5135,7 @@ mod tests {
         }
 
         let snap = engine.get_shard(1).unwrap().new_snap_access();
-        assert!(snap.get(LOCK_CF, &key, 0).is_value_empty());
+        assert!(snap.get(LOCK_CF, &key, 0).unwrap().is_value_empty());
     }
 
     #[test]
