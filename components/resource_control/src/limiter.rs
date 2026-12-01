@@ -71,7 +71,7 @@ impl ReadLimiterCore {
             legacy_read_limiter_allowed,
             enabled: AtomicBool::from(config.get_read_enabled()),
             dry_run: AtomicBool::from(config.dry_run),
-            startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
+            startup_max_read_cpu_ratio: config.max_read_cpu_ratio(),
             timeout: AtomicDuration::new(timeout, TimeUnit::Millisecond),
             stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
             // Preserve the pre-fairness startup behavior. The legacy config is

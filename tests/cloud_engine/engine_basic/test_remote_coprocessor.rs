@@ -33,6 +33,7 @@ use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
     client::{ClusterClient, ClusterClientOptions, TxnMutations, TxnWriteMethod},
     oss::{ObjectStorageService, prepare_dfs},
+    tikv_worker_cop_url,
     util::{Mutation, request_major_compaction},
 };
 use test_coprocessor::{
@@ -44,7 +45,10 @@ use tidb_query_datatype::{
     codec::{Datum, datum, table},
     expr::EvalContext,
 };
-use tikv::coprocessor::{Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
+use tikv::{
+    coprocessor::{Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG},
+    server::config::RpcWorkerTasks,
+};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     deadline::Deadline,
@@ -55,7 +59,9 @@ use tikv_util::{
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
 
-use crate::{alloc_node_id, alloc_node_id_vec, wait_for_keyspace_stats};
+use crate::{
+    alloc_node_id, alloc_node_id_vec, rpc_worker::heavy_codec_samples, wait_for_keyspace_stats,
+};
 
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
 const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
@@ -284,6 +290,59 @@ fn test_analyze(#[case] enable_ia: bool) {
         Err(e) => panic!("Analyze failed: {:?}!", e),
     }
     dag_test.check_ia();
+}
+
+#[test]
+fn test_remote_coprocessor_offloads_heavy_response_decode() {
+    let worker_ids = alloc_node_id_vec(1);
+    let worker_url = tikv_worker_cop_url(worker_ids[0]);
+    let mut cluster = ServerClusterBuilder::new(vec![alloc_node_id()], |_, conf| {
+        conf.kvengine.remote_coprocessor_addr = worker_url.clone();
+        conf.kvengine.remote_coprocessor_min_blocks_size = 0;
+        conf.kvengine.remote_coprocessor_load_aware = false;
+        conf.readpool.unified.keyspace_fairness.enabled = true;
+        conf.readpool.unified.enable_yatp_keyspace_metrics = true;
+        conf.server.rpc_worker.tasks = RpcWorkerTasks::HEAVY_CODEC;
+        conf.server.rpc_worker.heavy_codec_threshold = ReadableSize::kb(1);
+        conf.server.rpc_worker.heavy_codec_max_concurrency = Some(1);
+    })
+    .pd_server_cnt(1)
+    .build_ext();
+    cluster.start_tikv_workers(worker_ids, TikvWorkerOptions::default());
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    // The unflushed row makes the result large.
+    let table = ProductTable::new();
+    let name = "v".repeat(4096);
+    let mut rows = RowCache::new(&table);
+    rows.add_rows(&[(1, Some(name.as_str()), 1)]);
+    Insert::new(&mut client, false).execute(rows);
+
+    let mut range = table.get_record_range_all();
+    encode_key_range(&mut range);
+    let req = DagSelect::from(&table)
+        .output_offsets(Some(vec![1]))
+        .key_ranges(vec![range])
+        .start_ts(client.get_ts())
+        .build();
+    let before = heavy_codec_samples(["client_decode"]);
+    let resp = client.simple_cop_request(req);
+    assert!(
+        !resp.has_region_error() && resp.get_other_error().is_empty(),
+        "{:?}",
+        resp
+    );
+    let mut result = tipb::SelectResponse::default();
+    result.merge_from_bytes(resp.get_data()).unwrap();
+    assert_eq!(
+        datum::decode(&mut result.get_chunks()[0].get_rows_data()).unwrap(),
+        vec![Datum::Bytes(name.into_bytes())]
+    );
+    assert_eq!(
+        heavy_codec_samples(["client_decode"]),
+        before.map(|count| count + 1)
+    );
 }
 
 #[rstest]

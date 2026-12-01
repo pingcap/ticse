@@ -19,7 +19,10 @@ pub use self::{
     metrics::{
         CONFIG_ROCKSDB_GAUGE, CPU_CORES_QUOTA_GAUGE, MEM_TRACE_SUM_GAUGE, MEMORY_LIMIT_GAUGE,
     },
-    proxy::{Proxy, build_forward_option, get_target_address},
+    proxy::{
+        KEYSPACE_ID_METADATA_KEY, Proxy, build_forward_option, build_forwarded_call_option,
+        get_target_address,
+    },
     raftkv::RaftKv,
     resolve::StoreAddrResolver,
 };
