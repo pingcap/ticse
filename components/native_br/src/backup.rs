@@ -54,12 +54,6 @@ pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum BackupType {
-    Full,
-    Incremental,
-    Lightweight,
-}
 
 /// Generate full path `/<prefix>/backup/<name>`.
 /// When `name` is empty, `backup_ts` must be some.
@@ -88,75 +82,6 @@ pub fn packed_backup_prefixed(prefix: &str, name: &str) -> String {
     format!("{rel_prefix}/packed_backup/{rel_name}")
 }
 
-pub fn execute_incremental_backup(
-    config: BackupConfig,
-    name: String,
-    interval: Duration,
-) -> Result<()> {
-    if !name.is_empty() {
-        return Err(Error::BackupError(
-            "Don't support non-empty name for incremental backup.".to_string(),
-        ));
-    }
-
-    if interval.is_zero() {
-        return Err(Error::BackupError(
-            "Interval must be positive for incremental backup. Use full or lightweight instead to backup once.".to_string(),
-        ));
-    }
-
-    let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
-    let start_time = StdInstant::now()
-        .checked_add(Duration::from_secs(gap))
-        .unwrap();
-    let mut interval = GLOBAL_TIMER_HANDLE.interval(start_time, interval).compat();
-    let pd_client = create_pd_client(&config.security, &config.pd);
-    let mut cluster_backup_meta = None;
-    while let Some(Ok(_)) = block_on(interval.next()) {
-        match backup_cluster(
-            config.clone(),
-            BackupType::Incremental,
-            name.clone(),
-            &pd_client,
-            cluster_backup_meta.clone(),
-        ) {
-            Ok((_, meta)) => {
-                cluster_backup_meta = Some(meta);
-            }
-            Err(e) => {
-                // For other errors, retry incremental backup later.
-                if need_full_backup(&e) {
-                    warn!("Incremental backup fails {:?}, fallback to full backup", e);
-                    // If incremental backup fails, restart full backup automatically.
-                    match backup_cluster(
-                        config.clone(),
-                        BackupType::Full,
-                        name.clone(),
-                        &pd_client,
-                        None,
-                    ) {
-                        Ok((_, meta)) => cluster_backup_meta = Some(meta),
-                        Err(e) => {
-                            return Err(Error::BackupError(format!(
-                                "Full backup still fail {:?}",
-                                e
-                            )));
-                        }
-                    }
-                } else {
-                    warn!("Incremental backup fails {:?}, retry later", e);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn execute_full_backup(config: BackupConfig, name: String) -> Result<()> {
-    let pd_client = create_pd_client(&config.security, &config.pd);
-    backup_cluster(config, BackupType::Full, name, &pd_client, None).map(|_| ())
-}
 // Backup once if interval is 0.
 pub fn execute_lightweight_backup(
     config: BackupConfig,
@@ -167,7 +92,7 @@ pub fn execute_lightweight_backup(
 
     // Once lightweight backup.
     if interval.is_zero() {
-        return backup_cluster(config, BackupType::Lightweight, name, &pd_client, None).map(|_| ());
+        return backup_cluster(config, name, &pd_client, None).map(|_| ());
     }
 
     // Cron lightweight backup.
@@ -181,7 +106,6 @@ pub fn execute_lightweight_backup(
     while let Some(Ok(_)) = block_on(interval.next()) {
         match backup_cluster(
             config.clone(),
-            BackupType::Lightweight,
             name.clone(),
             &pd_client,
             cluster_backup_meta.clone(),
@@ -298,13 +222,20 @@ pub fn is_unsafe_backup_ts(err: &Error) -> bool {
     )
 }
 
+/// Selects a backup timestamp safe across TSO groups, with legacy PD fallback.
 pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
-    let ts = match block_on(pd_client.get_min_tso()) {
+    block_on(get_backup_ts_async(pd_client))
+}
+
+/// Asynchronously selects the minimum timestamp across TSO groups. Falls back
+/// to ordinary TSO allocation only when PD does not implement GetMinTS.
+pub async fn get_backup_ts_async(pd_client: &dyn PdClient) -> Result<u64> {
+    let ts = match pd_client.get_min_tso().await {
         Ok(ts) => ts.into_inner(),
         Err(e) => {
             if pd_client::grpc_error_is_unimplemented(&e) {
                 info!("get_min_tso is unimplemented, fall back to get_tso");
-                block_on(pd_client.get_tso())?.into_inner()
+                pd_client.get_tso().await?.into_inner()
             } else {
                 return Err(e.into());
             }
@@ -337,10 +268,10 @@ fn wait_for_protected_backup_ts(
     }
 }
 
-// return backup file key(full path) and ClusterBackupMeta
+/// Creates a lightweight backup while pinning and advancing the global GC
+/// barrier. Returns the full object key and cluster backup metadata.
 pub fn backup_cluster(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
@@ -350,7 +281,6 @@ pub fn backup_cluster(
     let backup_ts = wait_for_protected_backup_ts(pd_client, pinned_barrier_ts, config.timeout.0)?;
     let ret = backup_cluster_with_ts_and_deadline(
         config.clone(),
-        backup_type,
         name,
         pd_client,
         backup_ts,
@@ -387,9 +317,10 @@ pub(crate) fn remove_unprotected_backup_meta(config: DFSConfig, backup_path: Str
     }
 }
 
+/// Creates a lightweight backup at the supplied timestamp without advancing
+/// the GC service safepoint.
 pub fn backup_cluster_with_ts(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
@@ -397,7 +328,6 @@ pub fn backup_cluster_with_ts(
 ) -> Result<(String, ClusterBackupMeta)> {
     backup_cluster_with_ts_and_pd_meta_provider(
         config,
-        backup_type,
         name,
         pd_client,
         backup_ts,
@@ -406,9 +336,10 @@ pub fn backup_cluster_with_ts(
     )
 }
 
+/// Creates a lightweight backup at the supplied timestamp, optionally using
+/// a PD metadata provider. The caller manages the GC service safepoint.
 pub fn backup_cluster_with_ts_and_pd_meta_provider(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
@@ -417,7 +348,6 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
 ) -> Result<(String, ClusterBackupMeta)> {
     backup_cluster_with_ts_and_deadline(
         config,
-        backup_type,
         name,
         pd_client,
         backup_ts,
@@ -429,7 +359,6 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
 
 pub(crate) fn backup_cluster_with_ts_and_deadline(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
@@ -451,22 +380,15 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
     let dfs_conf = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_conf);
     let mut cluster_backup_meta = ClusterBackupMeta::new();
-    let last_backup_meta = if matches!(
-        backup_type,
-        BackupType::Incremental | BackupType::Lightweight
-    ) {
-        last_backup_meta.or_else(|| {
-            match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
-                Ok(latest) => Some(latest),
-                Err(err) => {
-                    warn!("get latest backup meta failed"; "err" => ?err);
-                    None
-                }
+    let last_backup_meta = last_backup_meta.or_else(|| {
+        match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
+            Ok(latest) => Some(latest),
+            Err(err) => {
+                warn!("get latest backup meta failed"; "err" => ?err);
+                None
             }
-        })
-    } else {
-        None
-    };
+        }
+    });
     if let Some(mut last_backup_meta) = last_backup_meta {
         // Incremental backup of keyspace meta.
         cluster_backup_meta.set_meta_revision(last_backup_meta.meta_revision);
@@ -561,7 +483,7 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
         cluster_backup_meta.get_tolerated_err(),
         backup_key,
     );
-    info!("backup done"; "takes" => ?begin.saturating_elapsed(), "backup_type" => ?backup_type);
+    info!("backup done"; "takes" => ?begin.saturating_elapsed());
     Ok((backup_key, cluster_backup_meta))
 }
 
@@ -714,10 +636,6 @@ fn check_backup_meta_intact(
     } else {
         Err(missing_stores)
     }
-}
-
-pub fn need_full_backup(err: &Error) -> bool {
-    matches!(err, Error::TopoChanged(_) | Error::MetaNotFound(_))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -1243,8 +1161,7 @@ mod tests {
         };
         config.pd.endpoints = vec![format!("{host}:{port}")];
 
-        let (path, meta) =
-            backup_cluster(config, BackupType::Full, String::new(), &pd, None).unwrap();
+        let (path, meta) = backup_cluster(config, String::new(), &pd, None).unwrap();
         assert!(path.ends_with("000002.meta"));
         assert_eq!(meta.backup_ts, pd.caught_up_ts);
         assert_eq!(meta.safe_ts, safe_ts);
@@ -1275,8 +1192,7 @@ mod tests {
                 timeout: ReadableDuration(timeout),
                 ..Default::default()
             };
-            let err =
-                backup_cluster(config, BackupType::Full, String::new(), &pd, None).unwrap_err();
+            let err = backup_cluster(config, String::new(), &pd, None).unwrap_err();
             assert!(
                 matches!(err, Error::BackupError(message) if message == format!(
                     "backup_ts {backup_ts} is behind pinned global gc barrier {floor}"
@@ -1318,7 +1234,6 @@ mod tests {
 
         let err = backup_cluster_with_ts_and_deadline(
             config,
-            BackupType::Full,
             String::new(),
             &pd,
             backup_ts,
@@ -1364,8 +1279,7 @@ mod tests {
         config.pd.endpoints = vec![format!("{host}:{port}")];
 
         let result = std::thread::scope(|scope| {
-            let backup =
-                scope.spawn(|| backup_cluster(config, BackupType::Full, String::new(), &pd, None));
+            let backup = scope.spawn(|| backup_cluster(config, String::new(), &pd, None));
             let release = dfs.get_runtime().block_on(async {
                 tokio::time::timeout(Duration::from_secs(10), puts.recv()).await
             });
@@ -1398,6 +1312,58 @@ mod tests {
         );
         block_on(etcd.shutdown()).unwrap();
         oss.shutdown();
+    }
+
+    #[test]
+    fn test_backup_timestamp_uses_slowest_tso_group() {
+        let pd = TestPdClient::new(1, false);
+        pd.set_group_tso(1, 500);
+        pd.set_group_tso(0, 1000);
+        assert_eq!(get_backup_ts(&pd).unwrap(), 500);
+        assert_eq!(block_on(get_backup_ts_async(&pd)).unwrap(), 500);
+    }
+
+    struct TimestampPd {
+        status: grpcio::RpcStatusCode,
+    }
+    impl security::GetSecurityManager for TimestampPd {}
+    impl PdClient for TimestampPd {
+        fn get_min_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+            let error = grpcio::Error::RpcFailure(grpcio::RpcStatus::new(self.status));
+            Box::pin(async { Err(error.into()) })
+        }
+        fn get_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+            assert_eq!(self.status, grpcio::RpcStatusCode::UNIMPLEMENTED);
+            Box::pin(async { Ok(1000.into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_backup_timestamp_falls_back_only_when_unimplemented() {
+        let pd = TimestampPd {
+            status: grpcio::RpcStatusCode::UNIMPLEMENTED,
+        };
+        assert_eq!(get_backup_ts_async(&pd).await.unwrap(), 1000);
+        let pd = TimestampPd {
+            status: grpcio::RpcStatusCode::UNAVAILABLE,
+        };
+        get_backup_ts_async(&pd)
+            .await
+            .expect_err("PD failures must not fall back to group 0");
+    }
+
+    #[tokio::test]
+    async fn test_backup_timestamp_wait_remains_cancellable() {
+        struct PendingPd;
+        impl security::GetSecurityManager for PendingPd {}
+        impl PdClient for PendingPd {
+            fn get_min_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+                Box::pin(futures::future::pending())
+            }
+        }
+        tokio::time::timeout(Duration::from_millis(20), get_backup_ts_async(&PendingPd))
+            .await
+            .expect_err("timestamp selection must respect its enclosing deadline");
     }
 
     #[test]

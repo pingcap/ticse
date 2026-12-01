@@ -228,12 +228,11 @@ impl TryFrom<online_config::ConfigValue> for RpcWorkerTasks {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct RpcWorkerConfig {
-    /// Comma-separated task categories offloaded from the gRPC executor to the
-    /// unified read pool. An empty string disables offloading; `all` enables
-    /// every category. Whitespace around names is ignored; empty names are
-    /// invalid.
+    /// Comma-separated RPC task categories offloaded to the unified read pool.
+    /// An empty string disables offloading; `all` enables every category.
+    /// Whitespace around names is ignored; empty names are invalid.
     pub tasks: RpcWorkerTasks,
-    /// Protobuf message size above which `heavy-codec` offloads codec work.
+    /// Message size threshold for `heavy-codec` offloading.
     /// Must be at least 1 KiB. Defaults to 8 MiB.
     pub heavy_codec_threshold: ReadableSize,
     /// Maximum number of concurrently executing heavy codec tasks, shared by
@@ -247,7 +246,7 @@ pub struct RpcWorkerConfig {
     /// shared by all streams and both encoding and decoding. Further
     /// submissions wait when the limit is reached; tasks waiting for
     /// admission are not bounded by this limit. Slots are released before
-    /// codec execution. Must be between 1 and 65535, inclusive. Defaults to 64.
+    /// codec execution. Must be between 1 and 65535, inclusive. Defaults to 16.
     pub heavy_codec_backlog_limit_per_keyspace: usize,
 }
 
@@ -257,7 +256,7 @@ impl Default for RpcWorkerConfig {
             tasks: RpcWorkerTasks::empty(),
             heavy_codec_threshold: ReadableSize::mb(8),
             heavy_codec_max_concurrency: None,
-            heavy_codec_backlog_limit_per_keyspace: 64,
+            heavy_codec_backlog_limit_per_keyspace: 16,
         }
     }
 }
@@ -265,8 +264,8 @@ impl Default for RpcWorkerConfig {
 /// Shared RPC worker settings that can change online.
 ///
 /// Clones share the same state, updated by the server configuration manager.
-/// Stream placement is read when each task is spawned, so online changes
-/// apply to streams created afterwards. Codec settings are read per message.
+/// Stream placement and eligibility for heavy codec are selected at stream
+/// creation. Eligible streams read the offload settings for each message.
 #[derive(Clone, Debug)]
 pub struct RpcWorkerRuntimeConfig {
     tasks: Arc<AtomicU8>,

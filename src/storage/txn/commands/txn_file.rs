@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{cmp::Ordering, convert::TryFrom, iter::Iterator as StdIterator, mem, ops::Deref};
+use std::{cmp::Ordering, iter::Iterator as StdIterator, mem, ops::Deref};
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use concurrency_manager::ConcurrencyManager;
 use kvengine::{
     Iterator, LOCK_CF, SnapAccess, UserMeta, WRITE_CF,
     table::{
-        BoundedDataSet, InnerKey, PessimisticAction,
+        BoundedDataSet, InnerKey, PessimisticAction, TxnChunkIterator,
         txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT, TxnCtx, TxnFile, TxnFileId, TxnFileIterator},
     },
     txn_chunk_manager::TxnChunkManager,
@@ -388,7 +388,7 @@ impl TxnFileCommand {
     async fn check_constraint(&self, snap_access: &SnapAccess) -> MvccResult<()> {
         if let Some(already_exist_key) = snap_access
             .check_txn_file_constraint(self.txn_file(), self.ts().into_inner())
-            .await
+            .await?
         {
             return Err(ErrorInner::AlreadyExist {
                 key: already_exist_key,
@@ -422,14 +422,13 @@ impl TxnFileCommand {
         while txn_file_iter.valid() && snap_iter.valid() {
             let txn_key = txn_file_iter.key();
             let snap_key = snap_iter.key();
-            let txn_op = txn_file_iter.get_op();
             match &snap_key[prefix_len..].cmp(txn_key.deref()) {
                 Ordering::Less => {
                     snap_iter.next().await;
                 }
                 Ordering::Equal => {
                     if !snap_iter.val().is_empty()
-                        && (txn_op == OP_INSERT || txn_op == OP_CHECK_NOT_EXIST)
+                        && matches!(txn_file_iter.get_op()?, OP_INSERT | OP_CHECK_NOT_EXIST)
                     {
                         return Err(ErrorInner::AlreadyExist {
                             key: snap_iter.key().to_vec(),
@@ -506,7 +505,10 @@ impl TxnFileCommand {
     ) -> MvccResult<ProcessResult> {
         self.txn_file().validate()?;
 
-        if !self.txn_file().has_data_in_bound(snap_access.data_bound()) {
+        if !self
+            .txn_file()
+            .has_data_in_bound(snap_access.data_bound())?
+        {
             error!("process_prewrite: txn file has no data in region"; "start_ts" => self.ts());
             return Err(box_err!("txn file has no data in region"));
         }
@@ -600,7 +602,10 @@ impl TxnFileCommand {
             self.lock_prefix.as_ref().unwrap().for_update_ts
         );
 
-        if !self.txn_file().has_data_in_bound(snap_access.data_bound()) {
+        if !self
+            .txn_file()
+            .has_data_in_bound(snap_access.data_bound())?
+        {
             error!("process_pessimistic_prewrite: txn file has no data in region"; "start_ts" => self.ts());
             return Err(box_err!("txn file has no data in region"));
         }
@@ -656,7 +661,7 @@ impl TxnFileCommand {
             };
             self.txn_file()
                 .iter_check_entries(snap_access.data_bound(), &mut checker)
-                .await;
+                .await?;
             if let Some(err) = checker.err.take() {
                 return Err(err);
             }
@@ -1668,7 +1673,7 @@ impl TxnFilePessimisticActionChecker {
     #[maybe_async::both]
     async fn check_for_newer_version(
         &mut self,
-        op: u8,
+        entry: &TxnChunkIterator,
         action: PessimisticAction,
     ) -> MvccResult<()> {
         if let Some((ts, write)) = self
@@ -1684,7 +1689,7 @@ impl TxnFilePessimisticActionChecker {
         }
         // TODO(#6549): Check other transactions' committed EXTRA_CF lock records for
         // pessimistic txn-file prewrite, including unconstrained SkipCheck entries.
-        let should_not_exist = matches!(op, OP_INSERT | OP_CHECK_NOT_EXIST);
+        let should_not_exist = matches!(entry.get_op()?, OP_INSERT | OP_CHECK_NOT_EXIST);
         // new version should not exist for insert.
         if !should_not_exist {
             // DoConstraintCheck: For keys that do not acquire pessimistic locks
@@ -1833,10 +1838,8 @@ impl TxnFilePessimisticActionChecker {
     }
 
     #[maybe_async::both]
-    async fn check_pessimistic_action(&mut self, op: u8, action: u8) -> MvccResult<()> {
-        // We need to verify the action byte again in case the file is corrupted.
-        let action = PessimisticAction::try_from(action)
-            .map_err(|e| MvccError::from(ErrorInner::Other(e.into())))?;
+    async fn check_pessimistic_action(&mut self, entry: &TxnChunkIterator) -> MvccResult<()> {
+        let action = entry.pessimistic_action()?;
         if let Some(lock_or_shared) = self.reader.load_lock_with_raw_key(&self.current_raw_key)? {
             match lock_or_shared {
                 Either::Left(lock) => self.check_lock(lock, action)?,
@@ -1867,7 +1870,7 @@ impl TxnFilePessimisticActionChecker {
             action,
             PessimisticAction::DoConstraintCheck | PessimisticAction::SkipCheck
         ) {
-            self.check_for_newer_version(op, action).await?;
+            self.check_for_newer_version(entry, action).await?;
         }
         Ok(())
     }
@@ -1876,9 +1879,9 @@ impl TxnFilePessimisticActionChecker {
 #[maybe_async::async_trait]
 impl kvengine::table::txn_file::EntryChecker for TxnFilePessimisticActionChecker {
     #[maybe_async]
-    async fn check(&mut self, op: u8, action: u8, key: InnerKey<'_>) -> bool {
-        self.set_current_inner_key(key);
-        if let Err(e) = self.check_pessimistic_action(op, action).await {
+    async fn check(&mut self, entry: &TxnChunkIterator) -> bool {
+        self.set_current_inner_key(entry.key());
+        if let Err(e) = self.check_pessimistic_action(entry).await {
             self.err = Some(e);
             return false;
         }

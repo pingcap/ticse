@@ -569,6 +569,11 @@ Keyspace fairness and admission:
   interval since the later of the previous pop and current enqueue, task-slice
   CPU duration after every poll, plus a periodically refreshed gauge for the
   current number of keyspace groups.
+- Read and foreground scheduler pools publish `tikv_yatp_pool_keyspace_last_active_ts`
+  during metrics maintenance, converting each keyspace's last recorded activity
+  to Unix seconds. The gauge expires with the other keyspace series. Shared
+  Resource Diagnosis uses it to map keyspace names to IDs. The pool-level
+  `tikv_yatp_pool_keyspace_last_maintain_ts` records the last completed pass.
 - The `yatp-sim` developer tool and its configuration and report contracts are
   documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
   controlled workloads against the keyspace-fair or regular multilevel YATP
@@ -652,6 +657,9 @@ Keyspace fairness and admission:
 
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
+
+For HTTP DAG and DB9 offload, TiKV decodes large worker responses with the
+RPC worker codec budget it shares with BatchCommands. See the [cloud_server codec contract](components/cloud_server/MAINTAINER_GUIDE.md#coprocessor-requests).
 
 For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
 while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable
