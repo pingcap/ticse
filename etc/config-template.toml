@@ -334,8 +334,9 @@
 ## and sends responses. Task names are comma-separated, for example:
 ## "stream-recv,stream-send".
 ## "heavy-codec" runs large BatchCommands codecs and remote coprocessor
-## response decoding on the unified read pool. This selection is independent
-## of stream placement and is checked for each codec operation.
+## response decoding on the unified read pool, independently of stream placement.
+## BatchCommands streams created with "heavy-codec" disabled stay inline for
+## their lifetime. Other streams and remote responses check it per message.
 ## An empty string disables offloading. Whitespace around each name is ignored,
 ## as are duplicate names. "all" enables all current and future task categories
 ## and can be combined with other valid names. Unknown names and empty entries
