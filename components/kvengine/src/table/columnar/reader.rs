@@ -6781,24 +6781,32 @@ pub mod tests {
     }
 
     #[test]
-    fn test_table_metadata_rejects_inconsistent_column_row_totals() {
+    fn test_table_metadata_rejects_inconsistent_pack_rows() {
         let schema = new_schema(1, false);
-        let (file, _) = build_table(1, &schema, 0, 8, 2);
+        let (file, _) = build_table(1, &schema, 0, 32, 2);
         let columnar =
             ColumnarFile::open(file.clone(), None, ColumnarMetaCache::default()).unwrap();
         let original = file.read_all().unwrap();
-        // Skip the table column count and the complete handle directory.
         let handle_start = columnar.get_index_offset() as usize + 4;
         let (_, rest) = ColumnMeta::parse(&original[handle_start..]).unwrap();
         let version_start = original.len() - rest.len();
         let (_, rest) = ColumnMeta::parse(rest).unwrap();
-        let value_start = original.len() - rest.len();
-        for start in [version_start, value_start] {
+        let fixed_start = original.len() - rest.len();
+        let (_, rest) = ColumnMeta::parse(rest).unwrap();
+        let variable_start = original.len() - rest.len();
+        for start in [version_start, fixed_start, variable_start] {
             let mut bytes = original.to_vec();
             let entries = (&bytes[start..]).get_u32_le() as usize;
-            let last_row = start + entries * 8;
-            let rows = (&bytes[last_row..]).get_u32_le();
-            bytes[last_row..last_row + 4].copy_from_slice(&(rows + 1).to_le_bytes());
+            let row_offset = if start == variable_start {
+                // Change only the total number of rows.
+                start + entries * 8
+            } else {
+                // Shift the first pack boundary, preserving monotonicity and the total.
+                assert!(entries > 2);
+                start + 4 + entries * 4 + 4
+            };
+            let rows = (&bytes[row_offset..]).get_u32_le();
+            bytes[row_offset..row_offset + 4].copy_from_slice(&(rows - 1).to_le_bytes());
             let file = Arc::new(InMemFile::new(1, bytes.into()));
             let columnar = ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
             assert!(matches!(
