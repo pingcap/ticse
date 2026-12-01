@@ -23,7 +23,12 @@ mode = "dry-run"
 - CPU pressure uses cumulative process CPU time divided by elapsed monotonic
   time and the effective CPU quota captured at startup, including fractional
   quotas. Changes to the CPU quota require a server restart for the controller
-  to use the new quota. Missing, replayed, or reset samples break the window.
+  to use the new quota. Both pressure readings become unavailable once the
+  latest sample is more than two collection intervals old. If the gap between
+  samples is at most five collection intervals, a new sample can immediately
+  restore readings that have enough retained history. A longer gap clears
+  the history when sampling resumes. Replayed samples and CPU counter resets
+  also clear the history.
   The monitor keeps all samples in the last 60 seconds plus the sample at or
   immediately before that cutoff. Use a resource control collection interval
   of at most one second. Resource control itself may be disabled.
@@ -38,8 +43,8 @@ mode = "dry-run"
   seconds above it, the controller reports `critical` and resets `K` to zero,
   including during the growth observation window. A confirmed episode is
   retained across polls even if CPU pressure recovers. A reading at or below
-  the threshold, a sampling gap, or a critical threshold change breaks ongoing
-  confirmation.
+  the threshold, a gap of more than two collection intervals, or a critical
+  threshold change breaks ongoing confirmation.
 - Increasing `K` by one requires the 5-second pressure to be strictly below the
   critical threshold and the 60-second pressure to be strictly below the
   stressed threshold. Otherwise, with both windows available and no critical
