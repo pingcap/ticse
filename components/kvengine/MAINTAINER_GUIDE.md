@@ -1083,13 +1083,20 @@ Fallback behavior:
   task, regardless of whether that task executes remotely or falls back to local
   compaction. `Clear` can make a task's result obsolete, but it must not release
   that task's running slot until the spawned future finishes.
-- The optional [shadow observer](src/compaction/observation.rs) estimates
-  demand from all runnable pending tasks. A bounded scan with unseen waiters
-  cannot certify an empty queue. `dry-run` starts the observation window when
-  it proposes a slot; `enforce` starts it when the compaction client actually
-  starts a local task in that slot. The watchdog counts runner slots occupied
-  for at least `compaction-running-timeout`, including obsolete jobs. Pending
-  time is excluded, and the count does not gate proposal growth.
+- In `enforce`, the runner keeps shard identities in `pending` until it can
+  dispatch under `num_compactors`. A rewrite reserves local capacity at
+  dispatch or selects an accepting remote endpoint; retryable replies return
+  to pending for a new decision. Metadata-only work can still proceed without
+  either route. See the [placement table](../../doc/features/local-compaction-admission.md#placement-and-retry).
+- The local reservation spans execution and owned DFS cleanup. Probe credit
+  starts with actual execution at the new limit and excludes idle time or
+  late starts from older admissions. `notified` fences a successful result
+  until `Applied` or a lifecycle `Clear`. An uncertain remote attempt retains
+  its runner slot even after `Clear`.
+- The [observer](src/compaction/observation.rs) bounds its pending scan; unseen
+  waiters cannot establish idleness. The watchdog counts runner slots occupied
+  for at least `compaction-running-timeout`, including obsolete jobs, and
+  excludes pending time.
 
 Why:
 

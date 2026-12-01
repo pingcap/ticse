@@ -216,7 +216,7 @@ impl Engine {
                 opts.for_restore,
                 columnar_meta_cache,
             )
-            .with_observation(opts.observe_local_compaction),
+            .with_admission(opts.local_compaction_admission),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
             rate_limiter,

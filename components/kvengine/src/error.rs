@@ -50,6 +50,12 @@ pub enum Error {
     RemoteCompactorIsBusy(String),
     #[error("fallback to local compactor disabled")]
     FallbackLocalCompactorDisabled,
+    #[error("waiting for a compaction route")]
+    CompactionWaitingForRoute,
+    #[error("remote compaction must be retried: {0}")]
+    CompactionRemoteRetry(String),
+    #[error("remote compaction may still be running at {url}: {error}")]
+    CompactionRemoteUncertain { url: String, error: String },
     #[error("not retryable compaction error {0}")]
     CompactionNotRetryable(String),
     #[error("remote read error {0}")]

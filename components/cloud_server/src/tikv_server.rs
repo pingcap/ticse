@@ -571,12 +571,6 @@ impl TikvServer {
         }
         self.resource_controller.run();
         let admission = &self.config.kvengine.local_compaction_admission;
-        if admission.mode == LocalCompactionAdmissionMode::Enforce {
-            // TODO: Apply the proposed limit to local compaction dispatch in enforce mode.
-            warn!(
-                "kvengine.local-compaction-admission enforce mode is not implemented; the proposed limit will not be enforced"
-            );
-        }
         if admission.mode != LocalCompactionAdmissionMode::Off {
             crate::local_compaction_admission::spawn(
                 &self.background_worker,
@@ -1548,8 +1542,7 @@ impl TikvServer {
             }
         }
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
-        kv_opts.observe_local_compaction =
-            conf.kvengine.local_compaction_admission.mode != LocalCompactionAdmissionMode::Off;
+        kv_opts.local_compaction_admission = conf.kvengine.local_compaction_admission.mode;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
         kv_opts.enable_crossbeam_memtable = conf.kvengine.enable_crossbeam_memtable;
         if kv_opts.max_mem_table_size > kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE {

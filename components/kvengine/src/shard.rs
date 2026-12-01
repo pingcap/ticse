@@ -3171,6 +3171,11 @@ impl Shard {
         self.data.read().unwrap().clone()
     }
 
+    /// Read the current data revision without cloning the shard snapshot.
+    pub(crate) fn data_update_counter(&self) -> u64 {
+        self.data.read().unwrap().update_counter
+    }
+
     pub(crate) fn set_data(&self, data: ShardData) {
         self.set_data_opt(data, true);
     }

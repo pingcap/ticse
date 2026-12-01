@@ -24,7 +24,7 @@ use crate::{
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO, DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
         DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS, DEFAULT_FILE_GC_COMPACTION_RATIO,
-        DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO,
+        DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO, LocalCompactionAdmissionMode,
     },
     ia::util::IaConfig,
     table::{
@@ -59,8 +59,9 @@ pub struct Options {
     /// Number of compaction workers to run concurrently.
     pub num_compactors: usize,
 
-    /// Record local compaction activity for the live store's shadow policy.
-    pub observe_local_compaction: bool,
+    /// The live store's compaction admission mode. Embedded engines default to
+    /// off.
+    pub local_compaction_admission: LocalCompactionAdmissionMode,
 
     pub table_builder_options: sstable::TableBuilderOptions,
 
@@ -182,7 +183,7 @@ impl Default for Options {
             max_block_cache_size: 0,
             dfs_load_memory_limit: 0, // Set during server startup from memory ratio.
             num_compactors: 3,
-            observe_local_compaction: false,
+            local_compaction_admission: LocalCompactionAdmissionMode::Off,
             table_builder_options: Default::default(),
             blob_table_build_options: Default::default(),
             columnar_build_options: Default::default(),

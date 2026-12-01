@@ -121,7 +121,7 @@ pub enum LocalCompactionAdmissionMode {
     Off,
     /// Evaluate the policy without changing compaction dispatch or fallback.
     DryRun,
-    /// Currently runs the policy without applying its limit to dispatch.
+    /// Prefer admitted local execution and otherwise wait for remote capacity.
     Enforce,
 }
 

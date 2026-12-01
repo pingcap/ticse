@@ -1277,7 +1277,7 @@ fn test_compact_dispatch_size_driven_l0_moves_down_movable_split_l0() {
 fn test_local_compaction_admission_move_down_does_not_start_probe() {
     let (engine, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
-            opts.observe_local_compaction = true;
+            opts.local_compaction_admission = crate::config::LocalCompactionAdmissionMode::Enforce;
         });
     let movable = build_split_l0_with_tombs(&engine, 8021, 0, 200, 50, 0);
     let shard = install_layout(&engine, vec![movable], vec![]);
@@ -1287,22 +1287,182 @@ fn test_local_compaction_admission_move_down_does_not_start_probe() {
         file_candidate: None,
     });
 
-    engine.observe_compaction_limit(1);
     engine.trigger_compact(shard.id_ver());
     engine.fs.as_ref().get_runtime().block_on(async {
-        let work = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !shard.get_data().l0_tbls.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("metadata-only move-down should apply even at K=0 with no workers");
+        let work = engine.observe_compaction().await.unwrap();
+        assert_eq!(work.active, 0);
+        assert!(work.probe_started_at.is_none());
+    });
+}
+
+#[test]
+fn test_local_compaction_admission_probes_with_no_accepting_worker() {
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
+            opts.local_compaction_admission = crate::config::LocalCompactionAdmissionMode::Enforce;
+            opts.num_compactors = 1;
+        });
+    let table = build_l0_with_tombs(&engine, 8031, 0, 100, 50, 2);
+    let shard = install_layout(&engine, vec![table], vec![]);
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::L0 {
+        score: 2.0,
+        size_triggered: false,
+        file_candidate: None,
+    });
+    engine.trigger_compact(shard.id_ver());
+
+    engine.fs.get_runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // The rewrite must give up its slot without building the request.
+            loop {
+                if engine.observe_compaction().await.unwrap().waiting == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(engine.is_shard_compacting(shard.id), Some(false));
+            assert_eq!(shard.get_data().l0_tbls.len(), 1);
+
+            // Publishing K alone wakes the pending rewrite. No new shard
+            // trigger and no remote endpoint are needed.
+            engine.observe_compaction_limit(1, true);
             loop {
                 let work = engine.observe_compaction().await.unwrap();
-                if work.last_activity_end_at.is_some() {
-                    break work;
+                if work.probe_started_at.is_some() && shard.get_data().l0_tbls.is_empty() {
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the runner should report the completed move-down");
-        assert_eq!(work.active, 0);
-        assert!(work.probe_started_at.is_none());
+        .expect("pending rewrite should run and apply after local admission opens");
+    });
+}
+
+#[test]
+fn test_local_compaction_admission_waits_for_worker_readiness_and_retries_without_fallback() {
+    use std::{
+        convert::Infallible,
+        net::TcpListener,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use hyper::{Body, Response, StatusCode, service};
+
+    #[derive(Default)]
+    struct WorkerState {
+        accepting: AtomicBool,
+        probes: AtomicUsize,
+        attempts: AtomicUsize,
+    }
+
+    let worker = TcpListener::bind("127.0.0.1:0").unwrap();
+    worker.set_nonblocking(true).unwrap();
+    let addr = worker.local_addr().unwrap();
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
+            opts.local_compaction_admission = crate::config::LocalCompactionAdmissionMode::Enforce;
+            opts.num_compactors = 1;
+        });
+    let table = build_l0_with_tombs(&engine, 8041, 0, 100, 50, 2);
+    let shard = install_layout(&engine, vec![table], vec![]);
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::L0 {
+        score: 2.0,
+        size_triggered: false,
+        file_candidate: None,
+    });
+
+    engine.fs.get_runtime().block_on(async {
+        let state = Arc::new(WorkerState::default());
+        let service_state = state.clone();
+        let server = tokio::spawn(hyper::Server::from_tcp(worker).unwrap().serve(
+            service::make_service_fn(move |_| {
+                let state = service_state.clone();
+                async move {
+                    Ok::<_, Infallible>(service::service_fn(move |req: hyper::Request<Body>| {
+                        let state = state.clone();
+                        async move {
+                            let status = match req.uri().path() {
+                                "/readyz" => {
+                                    state.probes.fetch_add(1, Ordering::SeqCst);
+                                    if state.accepting.load(Ordering::SeqCst) {
+                                        StatusCode::OK
+                                    } else {
+                                        StatusCode::SERVICE_UNAVAILABLE
+                                    }
+                                }
+                                "/compact" => {
+                                    let _ = hyper::body::to_bytes(req.into_body()).await.unwrap();
+                                    if state.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                                        StatusCode::NOT_IMPLEMENTED
+                                    } else {
+                                        StatusCode::SERVICE_UNAVAILABLE
+                                    }
+                                }
+                                _ => StatusCode::NOT_FOUND,
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                        }
+                    }))
+                }
+            }),
+        ));
+        engine
+            .comp_client
+            .add_remote_compactor(format!("http://{addr}/compact"));
+        engine.trigger_compact(shard.id_ver());
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            // Registration alone cannot dispatch. Wait for multiple failed probes.
+            while state.probes.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(state.attempts.load(Ordering::SeqCst), 0);
+            state.accepting.store(true, Ordering::SeqCst);
+
+            // A readiness change wakes pending work. Both incompatibility and
+            // temporary rejection leave a retryable descriptor at K=0.
+            while state.attempts.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(shard.get_data().l0_tbls.len(), 1);
+            assert!(
+                engine
+                    .observe_compaction()
+                    .await
+                    .unwrap()
+                    .probe_started_at
+                    .is_none()
+            );
+
+            engine.observe_compaction_limit(1, true);
+            while !shard.get_data().l0_tbls.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                engine
+                    .observe_compaction()
+                    .await
+                    .unwrap()
+                    .probe_started_at
+                    .is_some()
+            );
+        })
+        .await
+        .expect("registered worker should become accepting and retries should honor K");
+        server.abort();
     });
 }
 

@@ -29,7 +29,11 @@ use prometheus::{
 };
 use prometheus_static_metric::{make_static_metric, register_static_int_gauge_vec};
 use resource_control::{TotalCpuMonitor, TotalCpuPressure};
-use tikv_util::{retry::sleep_async, worker::Worker};
+use tikv_util::{
+    retry::sleep_async,
+    sys::{disk, memory_usage_reaches_high_water},
+    worker::Worker,
+};
 
 const TICK: Duration = Duration::from_secs(1);
 const OBSERVATION: Duration = Duration::from_secs(120);
@@ -42,6 +46,7 @@ make_static_metric! {
         critical_confirming,
         critical,
         stressed,
+        resource_pressure,
         no_excess_work,
         cooldown,
         awaiting_start,
@@ -60,7 +65,7 @@ make_static_metric! {
 lazy_static::lazy_static! {
     static ref PROPOSED_LIMIT: IntGauge = register_int_gauge!(
         "tikv_server_local_compaction_proposed_limit",
-        "Shadow local compaction concurrency limit; not enforced",
+        "Local compaction concurrency limit proposed by the policy",
     ).unwrap();
     static ref CPU_PRESSURE: GaugeVec = register_gauge_vec!(
         "tikv_server_local_compaction_cpu_pressure_ratio",
@@ -78,7 +83,7 @@ lazy_static::lazy_static! {
     static ref DECISION: DecisionGaugeVec = register_static_int_gauge_vec!(
         DecisionGaugeVec,
         "tikv_server_local_compaction_decision",
-        "Latest shadow decision reason (1 for the current reason)",
+        "Latest local compaction policy decision (1 for the current reason)",
         &["reason"],
     ).unwrap();
 }
@@ -96,6 +101,7 @@ struct Policy {
     last_handled_critical_at: Option<Instant>,
     cooldown_until: Option<Instant>,
     next_cooldown: Duration,
+    resources_available: bool,
 }
 
 impl Policy {
@@ -108,6 +114,7 @@ impl Policy {
             last_handled_critical_at: None,
             cooldown_until: None,
             next_cooldown: OBSERVATION,
+            resources_available: true,
         }
     }
 
@@ -178,6 +185,9 @@ impl Policy {
     }
 
     fn consider_growth(&mut self, now: Instant, work: Option<CompactionObservation>) -> Reason {
+        if !self.resources_available {
+            return Reason::resource_pressure;
+        }
         if self.cooldown_until.is_some_and(|until| now < until) {
             return Reason::cooldown;
         }
@@ -187,23 +197,23 @@ impl Policy {
         // Excess work in dry-run means running local tasks plus waiters exceed
         // the proposed limit. In enforce mode, waiters must exceed free local
         // slots, so being over the limit with no waiters does not count.
-        let (observation_start, observing, has_excess_work) = match self.growth_observation {
+        let (observation_time, observing, has_excess_work) = match self.growth_observation {
             GrowthObservation::Proposal { last_increase_at } => (
-                last_increase_at,
+                last_increase_at.map(|started| now.saturating_duration_since(started)),
                 Reason::observing_proposal,
                 work.waiting.saturating_add(work.local_running) > self.limit,
             ),
             GrowthObservation::LocalStart => (
-                work.probe_started_at,
+                work.probe_started_at.map(|_| work.probe_active_for),
                 Reason::observing_probe,
                 work.waiting > self.limit.saturating_sub(work.local_running),
             ),
         };
         if self.limit > 0 {
-            let Some(started) = observation_start else {
+            let Some(observed) = observation_time else {
                 return Reason::awaiting_start;
             };
-            if now.saturating_duration_since(started) < OBSERVATION {
+            if observed < OBSERVATION {
                 return observing;
             }
             self.next_cooldown = OBSERVATION;
@@ -218,8 +228,6 @@ impl Policy {
                 Reason::no_excess_work
             };
         }
-        // TODO: Consider memory pressure, disk space, and foreground read latency
-        // before increasing the proposed limit.
         self.limit += 1;
         if let GrowthObservation::Proposal { last_increase_at } = &mut self.growth_observation {
             *last_increase_at = Some(now);
@@ -231,6 +239,7 @@ impl Policy {
 struct AdmissionController {
     policy: Policy,
     last_reason: Option<Reason>,
+    published_limit: Option<(usize, bool)>,
 }
 
 impl AdmissionController {
@@ -242,10 +251,22 @@ impl AdmissionController {
     ) {
         let now = Instant::now();
         let cpu = cpu.pressure(now);
-        let old_limit = self.policy.limit;
+        // Keep using the Store's existing pressure signals for the live path.
+        let mut memory_usage = 0;
+        self.policy.resources_available = matches!(
+            self.policy.growth_observation,
+            GrowthObservation::Proposal { .. }
+        ) || (!memory_usage_reaches_high_water(
+            &mut memory_usage,
+        ) && memory_usage != 0
+            && disk::get_disk_capacity() != 0
+            && engine.available_space() != u64::MAX
+            && !engine.is_critical_low_space());
         let reason = self.policy.evaluate(now, cpu, work);
-        if old_limit != self.policy.limit {
-            engine.observe_compaction_limit(self.policy.limit);
+        let limit = (self.policy.limit, self.policy.resources_available);
+        if self.published_limit != Some(limit) {
+            engine.observe_compaction_limit(limit.0, limit.1);
+            self.published_limit = Some(limit);
         }
         PROPOSED_LIMIT.set(self.policy.limit as i64);
         CPU_PRESSURE
@@ -281,6 +302,7 @@ pub(super) fn spawn(
     let controller = Arc::new(Mutex::new(AdmissionController {
         policy: Policy::new(engine.opts.num_compactors, growth_observation),
         last_reason: None,
+        published_limit: None,
     }));
     worker.spawn_interval_async_task(TICK, move || {
         let (engine, cpu, controller) = (engine.clone(), cpu.clone(), controller.clone());
@@ -320,6 +342,7 @@ mod tests {
             active: 0,
             local_running: 0,
             probe_started_at: None,
+            probe_active_for: Duration::ZERO,
             last_activity_end_at: None,
         }
     }
@@ -440,11 +463,13 @@ mod tests {
             work.probe_started_at = Some(started);
             work.active = 1;
             work.local_running = 1;
+            work.probe_active_for = OBSERVATION / 2;
             assert_eq!(
                 policy.evaluate(started + OBSERVATION / 2, cpu(0.25), Some(work)),
                 Reason::observing_probe
             );
             assert_eq!(policy.limit, 1);
+            work.probe_active_for = OBSERVATION;
             assert_eq!(
                 policy.evaluate(started + OBSERVATION, cpu(0.25), Some(work)),
                 Reason::increased
@@ -593,6 +618,7 @@ mod tests {
         work.probe_started_at = Some(probe_started);
         work.active = 2;
         work.local_running = 1;
+        work.probe_active_for = OBSERVATION;
         assert_eq!(
             policy.evaluate(probe_started + OBSERVATION, cpu(0.25), Some(work)),
             Reason::increased
