@@ -2233,7 +2233,13 @@ impl Shard {
                 {
                     continue;
                 }
-                let tbl_meta = file.get_table(table_id);
+                let tbl_meta = match file.try_get_table(table_id) {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        warn!("cannot estimate vector index size"; "file" => file.id(), "error" => %err);
+                        return false;
+                    }
+                };
                 let (_, row_count) = tbl_meta.handle_column.pack_offsets.end_offset();
                 total_row_count += row_count as usize;
             }

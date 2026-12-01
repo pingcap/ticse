@@ -1832,7 +1832,7 @@ pub(crate) fn parse_u32_property(val: &[u8]) -> Result<u32> {
     Ok(LittleEndian::read_u32(val))
 }
 
-fn parse_u64_property(val: &[u8]) -> Result<u64> {
+pub(crate) fn parse_u64_property(val: &[u8]) -> Result<u64> {
     if val.len() != std::mem::size_of::<u64>() {
         return Err(table::Error::InvalidFileSize);
     }
