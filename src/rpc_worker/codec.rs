@@ -938,7 +938,7 @@ fn account_codec_bytes(processed_bytes: &mut usize, new_processed_bytes: usize) 
 /// Updates the caller's byte window immediately and returns a checkpoint future
 /// that borrows no state. The scheduling check runs when that future is polled.
 #[inline]
-fn codec_check_reschedule(
+pub fn codec_check_reschedule(
     processed_bytes: &mut usize,
     new_processed_bytes: usize,
 ) -> impl Future<Output = ()> + Send + 'static {
