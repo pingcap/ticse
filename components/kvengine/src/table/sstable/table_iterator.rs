@@ -102,7 +102,8 @@ impl TableIterator {
         }
     }
 
-    /// Returns the block cursor status, including EOF after successful navigation.
+    /// Returns the block cursor status, including EOF after successful
+    /// navigation.
     pub fn error(&self) -> &Option<table::Error> {
         &self.err
     }
