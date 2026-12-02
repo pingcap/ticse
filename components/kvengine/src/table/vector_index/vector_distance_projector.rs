@@ -21,13 +21,10 @@ use tidb_query_datatype::{
 };
 use tipb::{AnnQueryInfo, ColumnInfo};
 
-use crate::{
-    ia::types::FileSegmentIdent,
-    table::{
-        Error, Result,
-        columnar::{Block, ColumnBuffer, ColumnarReader, ColumnarRuntimeStats},
-        schema_file::{Schema, SchemaBuf},
-    },
+use crate::table::{
+    Error, Result,
+    columnar::{Block, ColumnBuffer, ColumnarReader, ColumnarRemoteSegments, ColumnarRuntimeStats},
+    schema_file::{Schema, SchemaBuf},
 };
 
 pub const VIRTUAL_DISTANCE_COLUMN_ID: i64 = -2000;
@@ -257,7 +254,7 @@ impl ColumnarReader for VectorDistanceProjector {
         Ok(total_read_row)
     }
 
-    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+    fn get_remote_segments(&self) -> crate::table::Result<ColumnarRemoteSegments> {
         self.inner.get_remote_segments()
     }
 

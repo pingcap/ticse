@@ -82,6 +82,10 @@ use crate::{
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
 const PACK_CACHE_THRESHOLD: usize = 256 * 1024; // 256KB
 
+/// Missing IA segments with their DFS object type, plus the total segment
+/// count.
+pub type ColumnarRemoteSegments = (Vec<(FileSegmentIdent, FileType)>, usize);
+
 pub type ColumnarPrefetchResult = crate::table::Result<(Option<f64>, Vec<PrefetchedSegment>)>;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,7 +178,7 @@ pub trait ColumnarReader: Send {
     fn reset(&mut self) -> crate::table::Result<()> {
         Ok(())
     }
-    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+    fn get_remote_segments(&self) -> crate::table::Result<ColumnarRemoteSegments> {
         Ok((vec![], 0))
     }
 
@@ -472,7 +476,7 @@ impl ColumnarReader for ColumnarTableReader {
         self.read_impl(block, None, limit).await
     }
 
-    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+    fn get_remote_segments(&self) -> crate::table::Result<ColumnarRemoteSegments> {
         let file = self.get_file();
         let mut ranges = vec![];
         // handle segment
@@ -486,7 +490,14 @@ impl ColumnarReader for ColumnarTableReader {
             let (start_off, _) = col.col_meta.pack_offsets.get(0);
             ranges.push((start_off as u64, start_off as u64 + 1));
         }
-        file.get_remote_segments(&ranges)
+        let (idents, count) = file.get_remote_segments(&ranges)?;
+        Ok((
+            idents
+                .into_iter()
+                .map(|ident| (ident, FileType::Columnar))
+                .collect(),
+            count,
+        ))
     }
 
     fn runtime_stats(&self) -> ColumnarRuntimeStats {
@@ -1474,19 +1485,15 @@ async fn prefetch_ia_remote_segments_by_idents(
     ia_mgr: &IaManager,
     keyspace_id: u32,
     timeout: Duration,
-    idents: Vec<FileSegmentIdent>,
+    mut segments: Vec<(FileSegmentIdent, FileType)>,
     total_segments: usize,
 ) -> ColumnarPrefetchResult {
-    if idents.is_empty() || total_segments == 0 {
+    if segments.is_empty() || total_segments == 0 {
         // No need to prefetch, return 1.0 cache hit.
         return Ok((Some(1.0), Vec::new()));
     }
 
     let deadline = Deadline::from_now(timeout);
-    let mut segments = idents
-        .into_iter()
-        .map(|ident| (ident, FileType::Columnar))
-        .collect::<Vec<_>>();
     segments.sort_unstable();
     segments.dedup();
     let Some(reservations) = timeout_at(deadline, ia_mgr.reserve_prefetch(&segments))
@@ -2235,7 +2242,7 @@ impl ColumnarReader for ColumnarMergeReader {
         Ok(read_row)
     }
 
-    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+    fn get_remote_segments(&self) -> crate::table::Result<ColumnarRemoteSegments> {
         let mut col_idents = vec![];
         let mut seg_count = 0;
         for reader in &self.heap {
@@ -2370,7 +2377,7 @@ impl HybridReaderBuffer {
         Ok(())
     }
 
-    fn remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+    fn remote_segments(&self) -> crate::table::Result<ColumnarRemoteSegments> {
         match &self.source {
             HybridSourceReader::Eager(reader) => reader.get_remote_segments(),
             HybridSourceReader::L2 { reader, .. } => reader.get_remote_segments(),
@@ -2588,7 +2595,7 @@ impl HybridMergeReader {
         Ok(rows)
     }
 
-    pub(crate) fn remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+    pub(crate) fn remote_segments(&self) -> crate::table::Result<ColumnarRemoteSegments> {
         let mut idents = vec![];
         let mut count = 0;
         for buffer in self.heap.iter().chain(self.origin_heap.iter()) {
@@ -3884,7 +3891,7 @@ impl ColumnarReader for ColumnarConcatReader {
         Ok(read_rows)
     }
 
-    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+    fn get_remote_segments(&self) -> crate::table::Result<ColumnarRemoteSegments> {
         let mut seg_idents = vec![];
         let mut seg_count = 0;
         for file in &self.files {
@@ -4026,7 +4033,7 @@ impl ColumnarPackCleanReader {
         })
     }
 
-    fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
+    fn get_remote_segments(&self) -> crate::table::Result<ColumnarRemoteSegments> {
         let mut seg_idents = vec![];
         let mut seg_count = 0;
         for file in &self.files {
@@ -4050,7 +4057,7 @@ impl ColumnarPackCleanReader {
                 }
             }
             let (idents, count) = file_reader.get_remote_segments(&ranges)?;
-            seg_idents.extend(idents);
+            seg_idents.extend(idents.into_iter().map(|ident| (ident, FileType::Columnar)));
             seg_count += count;
         }
         Ok((seg_idents, seg_count))
@@ -4957,6 +4964,82 @@ pub mod tests {
             schema_file::{SchemaBuf, SchemaBufBuilder},
         },
     };
+
+    #[test]
+    fn test_prefetch_vector_and_columnar_segments() {
+        use crate::dfs::{Dfs, LocalFs, Options};
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dfs = Arc::new(LocalFs::new(dir.path()));
+        let mgr = IaManager::new(
+            crate::ia::util::IaManagerOptionsBuilder::default()
+                .dfs_concurrency(2, 2)
+                .build()
+                .unwrap(),
+            dfs.clone(),
+            None,
+            runtime.handle().clone().into(),
+        )
+        .unwrap();
+        runtime.block_on(async {
+            let segments = vec![
+                (FileSegmentIdent::new(1, 0, 64), FileType::VectorIndex),
+                (FileSegmentIdent::new(2, 64, 128), FileType::Columnar),
+            ];
+            for (ident, ftype) in &segments {
+                dfs.create(
+                    ident.file_id,
+                    Bytes::from(vec![ident.file_id as u8; 128]),
+                    Options::default().with_type(*ftype),
+                )
+                .await
+                .unwrap();
+            }
+            let mut duplicated = segments.clone();
+            duplicated.push(segments[0]);
+            let (hit, _retained) = prefetch_ia_remote_segments_by_idents(
+                "mixed",
+                &mgr,
+                9,
+                Duration::from_secs(5),
+                duplicated,
+                2,
+            )
+            .await
+            .unwrap();
+            assert_eq!(hit, Some(0.0));
+            assert_eq!(mgr.remote_read_total_bytes_consumed(), 128);
+            for (ident, ftype) in segments {
+                dfs.permanently_remove(ident.file_id, Options::default().with_type(ftype))
+                    .await
+                    .unwrap();
+                let handle = mgr
+                    .get_segment_handle(ident, ftype, None, true, true)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    handle.into_inner().read_all().unwrap().as_ref(),
+                    &[ident.file_id as u8; 64]
+                );
+            }
+            assert_eq!(mgr.remote_read_total_bytes_consumed(), 128);
+            assert_eq!(
+                prefetch_ia_remote_segments_by_idents(
+                    "hot",
+                    &mgr,
+                    9,
+                    Duration::from_secs(5),
+                    vec![],
+                    2,
+                )
+                .await
+                .unwrap()
+                .0,
+                Some(1.0)
+            );
+        });
+    }
 
     /// A simple `ColumnarFilterReader` implementation for tests that returns a
     /// prebuilt block once.
