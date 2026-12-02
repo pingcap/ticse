@@ -2914,7 +2914,7 @@ impl ColumnarRowTableReader {
         }
 
         if value.is_blob_ref() {
-            let blob_ref = value.get_blob_ref()?;
+            let blob_ref = value.get_blob_ref();
             let blob_tbl = self
                 .blob_tbls
                 .as_ref()
@@ -3696,7 +3696,7 @@ impl ColumnarFilterReader for RowToColumnarReader {
             let is_deleted = value.is_deleted() || value.is_value_empty();
             if !(at_gc_boundary && self.level == 2 && is_deleted) {
                 let value_len = if value.is_blob_ref() {
-                    value.get_blob_ref()?.original_len as u64
+                    value.get_blob_ref().original_len as u64
                 } else {
                     value.value_len() as u64
                 };

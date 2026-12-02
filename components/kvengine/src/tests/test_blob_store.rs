@@ -594,7 +594,7 @@ fn test_l0_compaction_writes_checksummed_blob_tables() {
         .unwrap();
     let mut iter = load_sst(&engine, sst_create.get_id()).new_iterator(false, false);
     iter.rewind().unwrap();
-    let blob_ref = iter.value().get_blob_ref().unwrap();
+    let blob_ref = iter.value().get_blob_ref();
     let fs = engine.fs.as_ref();
     let blob_opts = dfs::Options::default().with_type(FileType::Blob);
     let mut blob_data = fs

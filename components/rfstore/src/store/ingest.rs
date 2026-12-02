@@ -19,6 +19,7 @@ struct RocksEntriesIterator {
     write: RocksMultiFileIterator,
 
     cur_entry: Option<Entry>,
+    result: crate::Result<()>,
 }
 
 impl table::Iterator for RocksEntriesIterator {
@@ -31,7 +32,8 @@ impl table::Iterator for RocksEntriesIterator {
                 Ok(())
             }
         });
-        self.handle_result(res)
+        self.handle_result(res);
+        Ok(())
     }
 
     fn next_version(&mut self) -> table::Result<bool> {
@@ -39,8 +41,11 @@ impl table::Iterator for RocksEntriesIterator {
     }
 
     fn rewind(&mut self) -> table::Result<()> {
+        self.result = Ok(());
+
         let res = self.rewind_impl().and_then(|_| self.fill_cur_entry());
-        self.handle_result(res)
+        self.handle_result(res);
+        Ok(())
     }
 
     fn seek(&mut self, _key: InnerKey<'_>) -> table::Result<()> {
@@ -89,21 +94,21 @@ impl RocksEntriesIterator {
             default: RocksMultiFileIterator::new(importer.clone(), default_metas),
             write: RocksMultiFileIterator::new(importer, write_metas),
             cur_entry: None,
+            result: Ok(()),
         })
     }
 
-    fn handle_result(&mut self, res: crate::Result<()>) -> table::Result<()> {
+    fn handle_result(&mut self, res: crate::Result<()>) {
         if let Err(err) = res {
             error!(
                 ?err;
                 "RocksEntriesIterator: encountered an error, the backup data may be invalid."
             );
+            self.result = Err(err);
             self.cur_entry = None;
             self.write.make_invalid();
             self.default.make_invalid();
-            return Err(table::Error::Other(err.to_string()));
         }
-        Ok(())
     }
 
     fn ingest_id(&self) -> crate::Result<&[u8]> {
@@ -334,6 +339,7 @@ pub(crate) fn convert_sst(
     let mut it = RocksEntriesIterator::new(importer, req)?;
     let ingest_id = it.ingest_id()?.to_vec();
     let cs = kv.build_ingest_files(region_id, region_ver, &mut it, ingest_id, shard_meta)?;
+    it.result?;
     Ok(cs)
 }
 
@@ -461,15 +467,13 @@ mod tests {
         entries.push(write_entry(b"b", write_type, short_value));
         let meta = new_sst(&importer, CF_WRITE, &entries);
         let mut iter = RocksEntriesIterator::new(importer, &new_request(vec![meta])).unwrap();
-        let result = iter.rewind();
-        let err = if after_valid_entry {
-            result.unwrap();
+        iter.rewind().unwrap();
+        if after_valid_entry {
             assert!(iter.valid());
-            iter.next().unwrap_err()
-        } else {
-            result.unwrap_err()
-        };
+            iter.next().unwrap();
+        }
         assert!(!iter.valid());
+        let err = iter.result.unwrap_err();
         assert!(err.to_string().contains("unsupported SST write type"));
     }
 
@@ -516,6 +520,7 @@ mod tests {
         );
         iter.next().unwrap();
         assert!(!iter.valid());
+        iter.result.unwrap();
     }
 
     #[rstest]
@@ -543,8 +548,9 @@ mod tests {
             metas.push(new_sst(&importer, CF_DEFAULT, &entries));
         }
         let mut iter = RocksEntriesIterator::new(importer, &new_request(metas)).unwrap();
-        let err = iter.rewind().unwrap_err();
+        iter.rewind().unwrap();
         assert!(!iter.valid());
+        let err = iter.result.unwrap_err();
         assert!(err.to_string().contains("default not found for key"));
     }
 }

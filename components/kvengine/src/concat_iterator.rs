@@ -69,16 +69,22 @@ impl ConcatIterator {
         self.level.tables.len()
     }
 
-    fn set_idx(&mut self, idx: i32) {
+    #[maybe_async::both]
+    async fn set_idx(&mut self, idx: i32) -> crate::table::Result<()> {
         if self.idx == idx {
-            return;
+            return Ok(());
         }
-        self.iter = self
-            .level
-            .tables
-            .get(idx as usize)
-            .map(|table| table.new_iterator(self.reversed, self.fill_cache));
         self.idx = idx;
+        if idx < 0 || idx as usize >= self.num_tables() {
+            self.iter = None;
+        } else {
+            let mut iter = self
+                .get_table(idx as usize)
+                .new_iterator(self.reversed, self.fill_cache);
+            iter.rewind().await?;
+            self.iter = Some(iter);
+        }
+        Ok(())
     }
 }
 
@@ -97,9 +103,9 @@ impl Iterator for ConcatIterator {
         }
         loop {
             if !self.reversed {
-                self.set_idx(self.idx + 1);
+                self.set_idx(self.idx + 1).await?;
             } else {
-                self.set_idx(self.idx - 1);
+                self.set_idx(self.idx - 1).await?;
             }
             match &mut self.iter {
                 None => return Ok(()),
@@ -141,9 +147,9 @@ impl Iterator for ConcatIterator {
             return Ok(());
         }
         if !self.reversed {
-            self.set_idx(0);
+            self.set_idx(0).await?;
         } else {
-            self.set_idx(self.num_tables() as i32 - 1);
+            self.set_idx(self.num_tables() as i32 - 1).await?;
         }
         self.iter.as_mut().unwrap().rewind().await?;
         Ok(())
@@ -163,7 +169,7 @@ impl Iterator for ConcatIterator {
             }) as i32;
             n as i32 - 1 - ridx
         };
-        self.set_idx(idx);
+        self.set_idx(idx).await?;
         if let Some(iter) = self.iter.as_mut() {
             iter.seek(key).await?;
         }
@@ -201,7 +207,7 @@ impl Iterator for ConcatIterator {
     fn rewind_and_dump(&mut self) -> Vec<(String, Vec<crate::table::DumpKv>)> {
         let mut kvs = vec![];
         for idx in 0..self.num_tables() {
-            self.set_idx(idx as i32);
+            self.set_idx(idx as i32).unwrap();
             kvs.extend(self.iter.as_mut().unwrap().rewind_and_dump());
         }
         kvs

@@ -3637,10 +3637,7 @@ fn test_txn_file_extra_cf_greatest_key_sources(#[case] flush: bool, #[case] stab
     }
 
     let snap = engine.get_snap_access(1).unwrap();
-    let (conflict_key, meta) = snap
-        .get_txn_file_conflict_write(&txn_file)
-        .unwrap()
-        .unwrap();
+    let (conflict_key, meta) = snap.get_txn_file_conflict_write(&txn_file).unwrap();
     assert_eq!(conflict_key, key);
     assert_eq!((meta.start_ts, meta.commit_ts), (10, 20));
 }
@@ -3671,7 +3668,6 @@ fn test_txn_file_extra_cf_status_semantics(
     let snap = shard.new_snap_access();
     let actual = snap
         .get_txn_file_conflict_write(&txn_file)
-        .unwrap()
         .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts));
     assert_eq!(
         actual,
@@ -3735,7 +3731,6 @@ fn test_txn_file_extra_cf_tombstone_hides_old_status(
     let snap = engine.get_snap_access(1).unwrap();
     assert_eq!(
         snap.get_txn_file_conflict_write(&txn_file)
-            .unwrap()
             .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
         later_status.then(|| (key_builder.i_to_outer_key(13), 11, 21))
     );
@@ -3772,7 +3767,6 @@ fn test_txn_file_extra_cf_half_open_bounds(
     let snap = shard.new_snap_access();
     assert_eq!(
         snap.get_txn_file_conflict_write(&txn_file)
-            .unwrap()
             .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
         conflicts.then(|| (kb.i_to_outer_key(status_index), 10, 20))
     );
@@ -3842,7 +3836,6 @@ fn test_txn_file_extra_cf_ignores_side_data(
     let snap = engine.get_snap_access(1).unwrap();
     let conflict = snap
         .get_txn_file_conflict_write(&txn_file)
-        .unwrap()
         .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts));
     assert_eq!(
         conflict,
@@ -3865,7 +3858,6 @@ fn test_txn_file_extra_cf_preserves_write_cf_precedence() {
     let snap = shard.new_snap_access();
     assert_eq!(
         snap.get_txn_file_conflict_write(&txn_file)
-            .unwrap()
             .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
         Some((kb.i_to_outer_key(13), 11, 21))
     );

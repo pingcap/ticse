@@ -279,7 +279,7 @@ impl Engine {
             for lvl in &scf.levels {
                 for tbl in lvl.tables.iter() {
                     if task.table_double_overbound(tbl.smallest(), tbl.biggest())
-                        && !tbl.has_overlap_async(task.range.data_bound()).await?
+                        && !tbl.has_overlap_async(task.range.data_bound()).await
                     {
                         // only double overbound tables may not have any data in the shard range.
                         continue;

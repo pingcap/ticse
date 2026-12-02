@@ -623,9 +623,7 @@ Why:
   parsing and cursor; table navigation uses block operations, not byte offsets.
 - ConcatIterator stitches files in a level that are already non-overlapping.
 - MergeIterator merges multiple sorted iterators into one stream. Navigation
-  returns storage errors through concat and merge, including from children that
-  have not yet supplied a row. Discard the cursor after an error: children can
-  already have moved. Successful positioning with an invalid cursor means EOF.
+  returns a `Result`; discard the cursor on error because a child may have moved.
 
 ### 9.2 Version Iteration
 
@@ -1178,7 +1176,7 @@ Why:
   compaction reads further ahead than the levels above it, an old-version
   region at most 2, and a blob table by how many bottom-level SSTs its key
   range spans (`sst_read_ahead_segments`, `blob_read_ahead_segments`).
-  A failed segment read is returned to the compaction caller.
+  A failed segment read on an SST input panics, as on the online IA read path.
 - A streaming compaction reserves `estimated_peak_memory`, sized from the inputs'
   meta tails; any other compaction reserves `input_size * 2`. A key's
   old-version block is bounded by the SST property `old_kv_size`, so an input
@@ -1801,7 +1799,8 @@ Why:
   Prefetch skips under pressure. Remote Copr async execution retries every 50 ms
   while reads already holding loading locks and full quota finish; later reads
   do not extend that batch. After a final reclaim, exhaustion aborts at the handler
-  boundary, releasing request guards and returning a retryable quota error. Legacy synchronous
+  boundary, releasing request guards and returning a retryable quota error
+  before SST block navigation. Legacy synchronous
   reads retain their quota wait. RSS pressure rejects new worker requests and
   bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
 - SST request prefetch reserves the whole missing batch before IO. Prefetch, handles

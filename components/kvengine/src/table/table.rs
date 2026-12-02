@@ -250,9 +250,7 @@ pub trait Iterator: Send {
     fn rewind_and_dump(&mut self) -> Vec<(String, Vec<DumpKv>)> {
         use bytes::Bytes;
         let mut kvs = vec![];
-        if self.rewind().is_err() {
-            return vec![];
-        }
+        self.rewind().expect("dump table iterator");
         while self.valid() {
             let key = OwnedInnerKey::from(self.key());
             let v = self.value();
@@ -266,9 +264,7 @@ pub trait Iterator: Send {
                 ver: v.version,
                 value,
             });
-            if self.next_all_version().is_err() {
-                break;
-            }
+            self.next_all_version().expect("dump table iterator");
         }
         vec![(self.tag(), kvs)]
     }
@@ -645,10 +641,9 @@ impl Value {
         self.encoded_size_of_preamble() + size_of::<BlobRef>()
     }
 
-    /// Decodes the reference of a value marked as blob-backed.
-    pub fn get_blob_ref(&self) -> Result<BlobRef> {
+    pub fn get_blob_ref(&self) -> BlobRef {
         assert!(self.is_blob_ref());
-        BlobRef::try_deserialize(self.get_value())
+        BlobRef::deserialize(self.get_value())
     }
 
     #[inline(always)]
@@ -1647,7 +1642,6 @@ mod tests {
     fn test_value_get_blob_ref() {
         let mut value = Value::new_with_version(b"", 100);
         value.set_blob_ref(); // Set as blob reference
-        assert!(matches!(value.get_blob_ref(), Err(Error::InvalidFileSize)));
         let buf = vec![0; 100];
         value.fill_in_blob(&buf);
         assert!(!value.is_blob_ref());

@@ -277,7 +277,7 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
                 return Ok(RowLookup::Deleted);
             }
             if val.is_blob_ref() {
-                let blob_ref = val.get_blob_ref()?;
+                let blob_ref = val.get_blob_ref();
                 let blob_tbl = self.blob_tbls.get_by_ref(&blob_ref).ok_or_else(|| {
                     Error::Other(format!(
                         "FtsJoinReader blob table not found (fid={})",

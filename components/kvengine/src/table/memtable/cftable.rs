@@ -273,10 +273,7 @@ impl CfTableCore {
         for cf in 0..NUM_CFS {
             let tbl = &self.tbls[cf];
             let mut iter = tbl.new_iterator(false);
-            // A failed txn-file read cannot establish that the range is empty.
-            if iter.seek(bound.lower_bound).is_err() {
-                return true;
-            }
+            iter.seek(bound.lower_bound).expect("seek memtable range");
             if iter.valid() && !bound.less_than_key(iter.key()) {
                 return true;
             }
@@ -340,8 +337,7 @@ mod tests {
         let mut owner = Vec::new();
         let value = table
             .get_cf(WRITE_CF)
-            .get(InnerKey::from_inner_buf(b"key"), 10, &mut owner)
-            .unwrap();
+            .get(InnerKey::from_inner_buf(b"key"), 10, &mut owner);
         assert_eq!(value.get_value(), b"value");
         // Switching generations starts fresh progress, independent of old aliases.
         let next = table.new_empty_like();

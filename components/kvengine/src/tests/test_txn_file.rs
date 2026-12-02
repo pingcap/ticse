@@ -148,14 +148,10 @@ fn test_txn_file_conflict_checks_ignore_incoming_flags(#[case] scan_incoming: bo
     );
     let (written_key, meta) = snap
         .get_txn_file_conflict_write(&conflict_txn_file)
-        .unwrap()
         .unwrap();
     assert_eq!(written_key, kb.i_to_outer_key(300));
     assert_eq!(meta.commit_ts, 3001);
-    let (key, lock) = snap
-        .get_txn_file_conflict_lock(&conflict_txn_file)
-        .unwrap()
-        .unwrap();
+    let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
     assert_eq!(key, kb.i_to_outer_key(300));
     match lock {
         Either::Left(lock) => panic!("unexpected non-shared lock: {:?}", lock),
@@ -327,14 +323,10 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     let snap = engine.get_snap_access(1).unwrap();
     let (key, um) = snap
         .get_txn_file_conflict_write(&conflict_txn_file)
-        .unwrap()
         .unwrap();
     assert_eq!(key, kb.i_to_outer_key(250));
     assert_eq!(um.start_ts, txn1_start_ts);
-    let (key, lock) = snap
-        .get_txn_file_conflict_lock(&conflict_txn_file)
-        .unwrap()
-        .unwrap();
+    let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
     assert_eq!(key, kb.i_to_outer_key(300));
     match lock {
         Either::Left(lock) => assert_eq!(lock.ts.into_inner(), txn2_start_ts),
@@ -347,16 +339,8 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
         conflict_ctx,
     )
     .unwrap();
-    assert!(
-        snap.get_txn_file_conflict_write(&empty_txn_file)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        snap.get_txn_file_conflict_lock(&empty_txn_file)
-            .unwrap()
-            .is_none()
-    );
+    assert!(snap.get_txn_file_conflict_write(&empty_txn_file).is_none());
+    assert!(snap.get_txn_file_conflict_lock(&empty_txn_file).is_none());
 
     verify_write(&engine, 200, 300, kb);
     verify_lock(&engine, 300, 400, kb);
@@ -421,10 +405,7 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
                 conflict_ctx.clone(),
             )
             .unwrap();
-            match snap
-                .get_txn_file_conflict_write(&conflict_txn_file)
-                .unwrap()
-            {
+            match snap.get_txn_file_conflict_write(&conflict_txn_file) {
                 Some((key, um)) => {
                     let (conflict_key, conflict_start_ts, conflict_commit_ts) = expected.unwrap();
                     assert_eq!(key, kb.i_to_outer_key(conflict_key));
@@ -758,7 +739,7 @@ fn build_attached_prewrite_wb(
     let txn_file = TxnFile::new(
         TxnFileId::new(1, 1, start_ts),
         vec![chunk],
-        TxnCtx::from_txn_file_ref(txn_file_ref).unwrap(),
+        TxnCtx::from_txn_file_ref(txn_file_ref),
     )
     .unwrap();
 

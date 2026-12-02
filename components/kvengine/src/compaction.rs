@@ -2138,7 +2138,7 @@ impl Engine {
                         deletes.push(delete);
                     } else if t
                         .has_any_overlap_async(del_prefixes.inner_delete_bounds())
-                        .await?
+                        .await
                     {
                         overlaps.push((t.id(), lh.level as u32, cf as i32));
                         total_size += t.size();
@@ -7185,13 +7185,13 @@ async fn compact_for_cf_internal(
                 } else {
                     // If it is a blob link, we need to deref it and may need to decompress it as
                     // well.
-                    let blob_ref = val.get_blob_ref()?;
-                    let blob_table = blob_tables.get_by_ref(&blob_ref).ok_or_else(|| {
-                        table::Error::Other(format!(
-                            "[{shard_id}] blob table {} not found",
-                            blob_ref.fid
-                        ))
-                    })?;
+                    let blob_ref = val.get_blob_ref();
+                    let blob_table = blob_tables.get_by_ref(&blob_ref).unwrap_or_else(|| {
+                        panic!(
+                            "[{}] blob table {} not found for key {:?}",
+                            shard_id, blob_ref.fid, key,
+                        )
+                    });
                     if blob_table.compression_tp() != bt_config.compression_type
                         || blob_table.min_blob_size() != bt_config.min_blob_size
                     {
@@ -7250,13 +7250,13 @@ async fn compact_for_cf_internal(
             // values when the caller provides the referenced blob tables (e.g.
             // blob enabled -> disabled).
             if val.is_blob_ref() && !blob_tables.files.is_empty() {
-                let blob_ref = val.get_blob_ref()?;
-                let blob_table = blob_tables.get_by_ref(&blob_ref).ok_or_else(|| {
-                    table::Error::Other(format!(
-                        "[{shard_id}] blob table {} not found",
-                        blob_ref.fid
-                    ))
-                })?;
+                let blob_ref = val.get_blob_ref();
+                let blob_table = blob_tables.get_by_ref(&blob_ref).unwrap_or_else(|| {
+                    panic!(
+                        "[{}] blob table {} not found for key {:?}",
+                        shard_id, blob_ref.fid, key,
+                    )
+                });
                 blob_entry = blob_table.read_entry_async(&blob_ref).await?;
                 let blob = blob_table.decode_entry(
                     &blob_ref,

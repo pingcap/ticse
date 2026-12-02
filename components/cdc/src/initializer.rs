@@ -553,14 +553,14 @@ impl Initializer {
                 }
                 TableRef::L0(l) => {
                     if let Some(tbl) = l.get_cf(WRITE_CF) {
-                        if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range).unwrap_or(true) {
+                        if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range) {
                             filtered_bytes += tbl.kv_size;
                         }
                         total_bytes += tbl.kv_size;
                     }
                 }
                 TableRef::SsTable(tbl) => {
-                    if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range).unwrap_or(true) {
+                    if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range) {
                         filtered_bytes += tbl.kv_size;
                     }
                     total_bytes += tbl.kv_size;

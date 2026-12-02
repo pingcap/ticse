@@ -218,10 +218,7 @@ fn test_txn_file_conflict_readers_see_concurrently_committed_extra_cf() {
                     snap.get_lock_txn_file(target_start_ts.into_inner())
                         .is_none()
                 );
-                let (live_key, live_lock) = snap
-                    .get_txn_file_conflict_lock(&prospective)
-                    .unwrap()
-                    .unwrap();
+                let (live_key, live_lock) = snap.get_txn_file_conflict_lock(&prospective).unwrap();
                 let live_lock = live_lock.left().unwrap();
                 assert_eq!(live_key, key);
                 assert_eq!(live_lock.ts, lock_start_ts);
@@ -295,13 +292,10 @@ fn test_txn_file_conflict_readers_see_concurrently_committed_extra_cf() {
                         } else {
                             None
                         };
-                        let lock_conflict_absent = snap
-                            .get_txn_file_conflict_lock(&prospective)
-                            .unwrap()
-                            .is_none();
+                        let lock_conflict_absent =
+                            snap.get_txn_file_conflict_lock(&prospective).is_none();
                         let conflict = snap
                             .get_txn_file_conflict_write(&prospective)
-                            .unwrap()
                             .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts));
                         println!(
                             "{mode}: hook=true same_snapshot=true lock_absent={lock_absent} write_absent={write_absent} exact_extra_key={status_key:?} physical={physical:?} lock_conflict_absent={lock_conflict_absent} write_helper={conflict:?}"

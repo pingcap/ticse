@@ -22,6 +22,7 @@ struct MetadataOnlyIterator {
     key_index: usize,
     version_index: usize,
     versions: [u64; 2],
+    fail_seek: bool,
 }
 
 #[maybe_async::async_trait]
@@ -50,6 +51,9 @@ impl Iterator for MetadataOnlyIterator {
     }
 
     fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
+        if self.fail_seek {
+            return Err(crate::table::Error::Io("child seek".into()));
+        }
         self.key_index = if key <= InnerKey::from_inner_buf(b"a") {
             0
         } else if key <= InnerKey::from_inner_buf(b"b") {
@@ -96,6 +100,7 @@ async fn test_merge_metadata_filter_and_stats_do_not_read_payload() {
                 Box::new(MetadataOnlyIterator {
                     key_index: 0,
                     version_index: 0,
+                    fail_seek: false,
                     versions: [100 - index as u64 * 10, 50 - index as u64 * 10],
                 }) as Box<dyn Iterator>
             })
@@ -134,4 +139,22 @@ async fn test_merge_metadata_filter_and_stats_do_not_read_payload() {
         assert_eq!(iter.key(), InnerKey::from_inner_buf(b"a"));
         assert_eq!(iter.version(), 100);
     }
+}
+
+#[maybe_async::test]
+async fn test_merge_returns_child_seek_error() {
+    let children = [false, true]
+        .into_iter()
+        .map(|fail_seek| {
+            Box::new(MetadataOnlyIterator {
+                key_index: 0,
+                version_index: 0,
+                versions: [2, 1],
+                fail_seek,
+            }) as Box<dyn Iterator>
+        })
+        .collect();
+    let mut iter = new_merge_iterator(children, false).await;
+    let result = iter.seek(InnerKey::from_inner_buf(b"a")).await;
+    assert!(matches!(result, Err(crate::table::Error::Io(message)) if message == "child seek"));
 }

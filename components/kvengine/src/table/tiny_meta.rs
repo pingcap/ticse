@@ -1458,14 +1458,12 @@ mod tests {
             .unwrap();
             let level = LevelHandler::new(1, vec![table]);
             let mut value_buf = Vec::new();
-            let value = level
-                .get(
-                    InnerKey::from_inner_buf(b"x"),
-                    u64::MAX,
-                    farmhash::fingerprint64(b"x"),
-                    &mut value_buf,
-                )
-                .unwrap();
+            let value = level.get(
+                InnerKey::from_inner_buf(b"x"),
+                u64::MAX,
+                farmhash::fingerprint64(b"x"),
+                &mut value_buf,
+            );
             assert_eq!(value.get_value(), b"value");
             assert!(reader.is_empty());
             assert_eq!(

@@ -431,28 +431,22 @@ fn run_deep_chain_profile(backend: Backend) {
         let mut value_owner = Vec::new();
         let start = Instant::now();
         for _ in 0..get_repeats {
-            black_box(
-                table
-                    .get_cf(WRITE_CF)
-                    .get(
-                        InnerKey::from_inner_buf(b"hot-key"),
-                        u64::MAX,
-                        &mut value_owner,
-                    )
-                    .unwrap(),
-            );
+            black_box(table.get_cf(WRITE_CF).get(
+                InnerKey::from_inner_buf(b"hot-key"),
+                u64::MAX,
+                &mut value_owner,
+            ));
             value_owner.clear();
         }
         let get_latest_ns = elapsed_ns(start) / get_repeats as u128;
 
         let start = Instant::now();
         for _ in 0..get_repeats {
-            black_box(
-                table
-                    .get_cf(WRITE_CF)
-                    .get(InnerKey::from_inner_buf(b"hot-key"), 1, &mut value_owner)
-                    .unwrap(),
-            );
+            black_box(table.get_cf(WRITE_CF).get(
+                InnerKey::from_inner_buf(b"hot-key"),
+                1,
+                &mut value_owner,
+            ));
             value_owner.clear();
         }
         let get_oldest_ns = elapsed_ns(start) / get_repeats as u128;
@@ -720,10 +714,11 @@ fn main() {
             bencher.iter(|| {
                 let mut value_owner = Vec::new();
                 for key in &scan_keys {
-                    let value = table
-                        .get_cf(WRITE_CF)
-                        .get(InnerKey::from_inner_buf(key), u64::MAX, &mut value_owner)
-                        .unwrap();
+                    let value = table.get_cf(WRITE_CF).get(
+                        InnerKey::from_inner_buf(key),
+                        u64::MAX,
+                        &mut value_owner,
+                    );
                     black_box(value.get_value());
                     value_owner.clear();
                 }
@@ -736,10 +731,11 @@ fn main() {
                 bencher.iter(|| {
                     let mut value_owner = Vec::new();
                     for key in &missing_keys {
-                        let value = table
-                            .get_cf(WRITE_CF)
-                            .get(InnerKey::from_inner_buf(key), u64::MAX, &mut value_owner)
-                            .unwrap();
+                        let value = table.get_cf(WRITE_CF).get(
+                            InnerKey::from_inner_buf(key),
+                            u64::MAX,
+                            &mut value_owner,
+                        );
                         black_box(value.get_value());
                         value_owner.clear();
                     }
@@ -787,14 +783,11 @@ fn main() {
                 bencher.iter(|| {
                     let mut value_owner = Vec::new();
                     for _ in 0..ENTRY_COUNT {
-                        let value = table
-                            .get_cf(WRITE_CF)
-                            .get(
-                                InnerKey::from_inner_buf(&hot_key[0]),
-                                u64::MAX,
-                                &mut value_owner,
-                            )
-                            .unwrap();
+                        let value = table.get_cf(WRITE_CF).get(
+                            InnerKey::from_inner_buf(&hot_key[0]),
+                            u64::MAX,
+                            &mut value_owner,
+                        );
                         black_box(value.get_value());
                         value_owner.clear();
                     }
@@ -804,10 +797,11 @@ fn main() {
                 bencher.iter(|| {
                     let mut value_owner = Vec::new();
                     for _ in 0..ENTRY_COUNT {
-                        let value = table
-                            .get_cf(WRITE_CF)
-                            .get(InnerKey::from_inner_buf(&hot_key[0]), 1, &mut value_owner)
-                            .unwrap();
+                        let value = table.get_cf(WRITE_CF).get(
+                            InnerKey::from_inner_buf(&hot_key[0]),
+                            1,
+                            &mut value_owner,
+                        );
                         black_box(value.get_value());
                         value_owner.clear();
                     }

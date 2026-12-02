@@ -810,9 +810,7 @@ impl Applier {
         self.snap = Some(snap.clone());
         // If the lock is txn file, the commit will be executed in exec_txn_file_ref.
         // So we don't need to read the txn files here.
-        let item = snap
-            .get_non_txn_file_lock(key)
-            .expect("read while applying committed entry");
+        let item = snap.get_non_txn_file_lock(key);
         if item.value_len() > 0 {
             return Ok(item.get_value().to_vec());
         }
@@ -1031,9 +1029,7 @@ impl Applier {
                 self.delete_pessimistic_locks_from_txn_file(&snap, wb, &lock_txn_file);
             }
             let primary_key = lock.primary.as_slice();
-            let is_primary = lock_txn_file
-                .contains_key(InnerKey::from_outer_key(primary_key))
-                .expect("read primary key while applying committed entry");
+            let is_primary = lock_txn_file.contains_key(InnerKey::from_outer_key(primary_key));
             if is_primary {
                 if txn_file_um.is_rollback() {
                     let rollback_key = encode_extra_txn_status_key(primary_key, start_ts);
@@ -3807,9 +3803,9 @@ impl EntryChecker for CollectPessimisticLockChecker {
     }
 
     #[maybe_async]
-    async fn check(&mut self, entry: &TxnChunkIterator) -> kvengine::table::Result<bool> {
+    async fn check(&mut self, entry: &TxnChunkIterator) -> bool {
         self.locks.push(entry.key().to_vec());
-        Ok(true)
+        true
     }
 }
 

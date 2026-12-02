@@ -447,7 +447,7 @@ impl<S: Snapshot> CloudStore<S> {
             // be reused by a later timestamp just because the snapshot data
             // version still matches. `has_newer` intentionally does not resolve
             // a hidden blob value because only version existence matters here.
-            if snap.has_newer(WRITE_CF, &raw_key, start_ts).await? {
+            if snap.has_newer(WRITE_CF, &raw_key, start_ts).await {
                 mark_met_newer_ts_data(met_newer_ts_data);
             }
         }

@@ -584,7 +584,7 @@ impl TxnChunkManagerCore {
             };
             chunks.push(txn_chunk);
         }
-        let txn_ctx = TxnCtx::from_txn_file_ref(txn_file_ref)?;
+        let txn_ctx = TxnCtx::from_txn_file_ref(txn_file_ref);
         let txn_file_id = TxnFileId::new(shard_id, shard_ver, txn_file_ref.start_ts);
         Ok(TxnFile::new(txn_file_id, chunks, txn_ctx)?)
     }

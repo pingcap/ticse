@@ -1322,8 +1322,11 @@ impl EngineCore {
                     let fs = self.fs.clone();
                     let atx = tx.clone();
                     self.fs.get_runtime().spawn(async move {
-                        // The source iterator may already have returned a read error.
-                        let _ = atx.send(fs.create(id, buf.into(), opts).await);
+                        if let Err(err) = fs.create(id, buf.into(), opts).await {
+                            atx.send(Err(err)).unwrap();
+                        } else {
+                            atx.send(Ok(())).unwrap();
+                        }
                     });
                     break;
                 }

@@ -144,14 +144,14 @@ impl TxnCtx {
         }
     }
 
-    pub fn from_txn_file_ref(txn_file_ref: &kvenginepb::TxnFileRef) -> Result<Self> {
+    pub fn from_txn_file_ref(txn_file_ref: &kvenginepb::TxnFileRef) -> Self {
         let version = if !txn_file_ref.user_meta.is_empty() {
-            let um = UserMeta::try_from_slice(&txn_file_ref.user_meta)?;
+            let um = UserMeta::from_slice(&txn_file_ref.user_meta);
             um.commit_ts
         } else {
             txn_file_ref.version
         };
-        Ok(Self {
+        Self {
             user_meta: txn_file_ref.user_meta.clone().into(),
             lock_val_prefix: txn_file_ref.lock_val_prefix.clone().into(),
             version,
@@ -159,7 +159,7 @@ impl TxnCtx {
             upper_bound: OwnedInnerKey::new_end_key(Bytes::from(
                 txn_file_ref.inner_upper_bound.clone(),
             )),
-        })
+        }
     }
 
     // Keyspace ID is not prepend here, as the generated `TxnFileRef` is only used
@@ -232,50 +232,49 @@ impl TxnFile {
         })
     }
 
-    pub fn get_value(
-        &self,
-        key: InnerKey<'_>,
-        outer_val_owner: &mut Vec<u8>,
-    ) -> Result<(u8, Value)> {
+    pub fn get_value(&self, key: InnerKey<'_>, outer_val_owner: &mut Vec<u8>) -> (u8, Value) {
         if self.is_empty() || key < self.txn_ctx.lower_bound() || key >= self.txn_ctx.upper_bound()
         {
-            return Ok((0, Value::new()));
+            return (0, Value::new());
         }
         for (i, chunk) in self.chunks.iter().enumerate() {
-            if let Some(chunk_iter) = chunk.get_value(key)? {
+            if let Some(chunk_iter) = chunk
+                .get_value(key)
+                .expect("failed to read txn chunk entry")
+            {
                 let mut file_iter = TxnFileIterator::new(self.clone(), false);
                 file_iter.chunk_iter = Some(chunk_iter);
                 file_iter.chunk_idx = i;
-                file_iter.sync_val()?;
-                let op = file_iter.get_op()?;
+                file_iter.sync_val();
+                let op = file_iter.get_op().expect("invalid txn operation");
                 let value = file_iter.value();
-                return Ok((op, encode_val_to_outer_val_owner(value, outer_val_owner)));
+                return (op, encode_val_to_outer_val_owner(value, outer_val_owner));
             }
         }
-        Ok((0, Value::new()))
+        (0, Value::new())
     }
 
-    pub fn contains_key(&self, key: InnerKey<'_>) -> Result<bool> {
+    pub fn contains_key(&self, key: InnerKey<'_>) -> bool {
         if self.is_empty() || key < self.txn_ctx.lower_bound() || key >= self.txn_ctx.upper_bound()
         {
-            return Ok(false);
+            return false;
         }
-        for chunk in &self.chunks {
-            if chunk.get_value(key)?.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.chunks.iter().any(|chunk| {
+            chunk
+                .get_value(key)
+                .expect("failed to read txn chunk entry")
+                .is_some()
+        })
     }
 
-    pub fn key_hash_exists(&self, key_hashes: &[u64]) -> Result<bool> {
+    pub fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {
         for chunk in &self.chunks {
-            let hash_index = chunk.load_hash_index()?;
+            let hash_index = chunk.load_hash_index().unwrap();
             if hash_index.any_exists(key_hashes) {
-                return Ok(true);
+                return true;
             }
         }
-        Ok(false)
+        false
     }
 
     pub fn expire_ttl_cache(&self) {
@@ -316,7 +315,7 @@ impl TxnFile {
         Self::new(
             id,
             self.chunks.clone(),
-            TxnCtx::from_txn_file_ref(txn_file_ref)?,
+            TxnCtx::from_txn_file_ref(txn_file_ref),
         )
     }
 
@@ -402,7 +401,7 @@ impl TxnFile {
     /// Test key existence within both bounds without materializing a lock or
     /// write value.
     pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> Result<bool> {
-        Ok(self.find_map_key(bound, |_| Ok(Some(())))?.is_some())
+        Ok(self.find_map_key(bound, |_| Some(()))?.is_some())
     }
 
     /// Visit raw keys in order, stopping at the first match. The callback does
@@ -410,7 +409,7 @@ impl TxnFile {
     pub(crate) fn find_map_key<T>(
         &self,
         bound: DataBound<'_>,
-        mut visit: impl FnMut(InnerKey<'_>) -> Result<Option<T>>,
+        mut visit: impl FnMut(InnerKey<'_>) -> Option<T>,
     ) -> Result<Option<T>> {
         let lower = bound.lower_bound.max(self.lower_bound());
         let upper = self.upper_bound();
@@ -431,7 +430,7 @@ impl TxnFile {
                 if key >= upper || bound.less_than_key(key) {
                     return Ok(None);
                 }
-                if let Some(result) = visit(key)? {
+                if let Some(result) = visit(key) {
                     return Ok(Some(result));
                 }
                 iter.next()?;
@@ -508,7 +507,7 @@ pub trait EntryChecker {
 
     /// Return false to indicate that the check failed and stop iteration.
     #[maybe_async]
-    async fn check(&mut self, entry: &TxnChunkIterator) -> Result<bool>;
+    async fn check(&mut self, entry: &TxnChunkIterator) -> bool;
 }
 
 pub struct TxnFileInner {
@@ -670,7 +669,7 @@ impl TxnChunk {
                     return Ok(false);
                 }
 
-                if checker.should_check(&iter)? && !checker.check(&iter).await? {
+                if checker.should_check(&iter)? && !checker.check(&iter).await {
                     return Ok(false);
                 }
 
@@ -1033,17 +1032,17 @@ impl SkipOpTxnFileIterator {
         }
     }
 
-    fn should_skip(&self) -> Result<bool> {
+    fn should_skip(&self) -> bool {
         if self.inner.valid() && (self.skip_lock || self.skip_check_not_exist) {
-            let op = self.inner.get_op()?;
+            let op = self.inner.get_op().expect("invalid txn operation");
             if self.skip_lock && op == OP_LOCK {
-                return Ok(true);
+                return true;
             }
             if self.skip_check_not_exist && op == OP_CHECK_NOT_EXIST {
-                return Ok(true);
+                return true;
             }
         }
-        Ok(false)
+        false
     }
 }
 
@@ -1051,7 +1050,7 @@ impl Iterator for SkipOpTxnFileIterator {
     fn next(&mut self) -> Result<()> {
         loop {
             self.inner.next()?;
-            if self.should_skip()? {
+            if self.should_skip() {
                 continue;
             }
             break;
@@ -1065,7 +1064,7 @@ impl Iterator for SkipOpTxnFileIterator {
 
     fn rewind(&mut self) -> Result<()> {
         self.inner.rewind()?;
-        if self.should_skip()? {
+        if self.should_skip() {
             self.next()?;
         }
         Ok(())
@@ -1073,7 +1072,7 @@ impl Iterator for SkipOpTxnFileIterator {
 
     fn seek(&mut self, key: InnerKey<'_>) -> Result<()> {
         self.inner.seek(key)?;
-        if self.should_skip()? {
+        if self.should_skip() {
             self.next()?;
         }
         Ok(())
@@ -1141,22 +1140,28 @@ impl TxnFileIterator {
         self.chunk_iter.as_ref().unwrap().get_op()
     }
 
-    fn seek_chunk(&mut self, chunk_idx: usize, chunk: TxnChunk, key: InnerKey<'_>) -> Result<()> {
+    fn seek_chunk(&mut self, chunk_idx: usize, chunk: TxnChunk, key: InnerKey<'_>) {
         self.chunk_idx = chunk_idx;
         let mut chunk_iter = TxnChunkIterator::new(chunk, self.reverse);
         if self.reverse && chunk_idx + 1 == self.file.chunks.len() && key >= self.file.upper_bound()
         {
-            chunk_iter.seek(self.file.upper_bound())?;
+            chunk_iter
+                .seek(self.file.upper_bound())
+                .expect("failed to read txn chunk entry");
             if chunk_iter.valid() && chunk_iter.key() == self.file.upper_bound() {
-                chunk_iter.next()?;
+                chunk_iter.next().expect("failed to read txn chunk entry");
             }
         } else if !self.reverse && chunk_idx == 0 && key < self.file.lower_bound() {
-            chunk_iter.seek(self.file.lower_bound())?;
+            chunk_iter
+                .seek(self.file.lower_bound())
+                .expect("failed to read txn chunk entry");
         } else {
-            chunk_iter.seek(key)?;
+            chunk_iter
+                .seek(key)
+                .expect("failed to read txn chunk entry");
         }
         self.chunk_iter = Some(chunk_iter);
-        self.sync_val()
+        self.sync_val();
     }
 
     fn sync_over_bound(&mut self) -> bool /* over_bounded */ {
@@ -1170,12 +1175,12 @@ impl TxnFileIterator {
         self.over_bounded
     }
 
-    fn sync_val(&mut self) -> Result<()> {
+    fn sync_val(&mut self) {
         if !self.valid() {
-            return Ok(());
+            return;
         }
         if self.sync_over_bound() {
-            return Ok(());
+            return;
         }
 
         let chunk_iter = self.chunk_iter.as_ref().unwrap();
@@ -1183,7 +1188,8 @@ impl TxnFileIterator {
         if self.file.txn_ctx.is_lock() {
             // op of the lock may be different for each entry, it's at the first byte of the
             // lock prefix we need to sync it.
-            self.val_buf[0] = Self::op_to_lock_op(chunk_iter.get_op()?);
+            self.val_buf[0] =
+                Self::op_to_lock_op(chunk_iter.get_op().expect("invalid txn lock operation"));
             self.val_buf
                 .truncate(self.file.txn_ctx.lock_val_prefix.len());
             self.val_buf.push(txn_types::SHORT_VALUE_PREFIX);
@@ -1193,7 +1199,6 @@ impl TxnFileIterator {
             self.val_buf.truncate(USER_META_SIZE);
             self.val_buf.extend_from_slice(val);
         }
-        Ok(())
     }
 
     fn op_to_lock_op(op: u8) -> u8 {
@@ -1211,7 +1216,7 @@ impl Iterator for TxnFileIterator {
             return Ok(());
         }
         let chunk_iter = self.chunk_iter.as_mut().unwrap();
-        chunk_iter.next()?;
+        chunk_iter.next().expect("failed to read txn chunk entry");
         if !chunk_iter.valid() {
             if self.reverse {
                 if self.chunk_idx == 0 {
@@ -1228,10 +1233,13 @@ impl Iterator for TxnFileIterator {
             }
             let mut new_chunk_iter =
                 TxnChunkIterator::new(self.file.chunks[self.chunk_idx].clone(), self.reverse);
-            new_chunk_iter.rewind()?;
+            new_chunk_iter
+                .rewind()
+                .expect("failed to read txn chunk entry");
             self.chunk_iter = Some(new_chunk_iter);
         }
-        self.sync_val()
+        self.sync_val();
+        Ok(())
     }
 
     fn next_version(&mut self) -> Result<bool> {
@@ -1260,7 +1268,7 @@ impl Iterator for TxnFileIterator {
         if self.reverse {
             for (i, chunk) in self.file.chunks.iter().enumerate().rev() {
                 if key >= chunk.index.smallest() {
-                    self.seek_chunk(i, chunk.clone(), key)?;
+                    self.seek_chunk(i, chunk.clone(), key);
                     return Ok(());
                 }
             }
@@ -1268,7 +1276,7 @@ impl Iterator for TxnFileIterator {
         } else {
             for (i, chunk) in self.file.chunks.iter().enumerate() {
                 if key <= chunk.index.biggest() {
-                    self.seek_chunk(i, chunk.clone(), key)?;
+                    self.seek_chunk(i, chunk.clone(), key);
                     return Ok(());
                 }
             }
@@ -2332,14 +2340,6 @@ mod tests {
             let mut checker = DummyConstraintChecker::default();
             let result = locked.iter_check_entries(chunk.data_bound(), &mut checker);
             if invalid_op {
-                // Navigation and point reads interpret the op to build the lock value.
-                let mut file_iter = TxnFileIterator::new(locked.clone(), false);
-                file_iter.seek(first).unwrap();
-                assert!(matches!(file_iter.next(), Err(Error::Other(_))));
-                assert!(matches!(
-                    locked.get_value(second, &mut Vec::new()),
-                    Err(Error::Other(_))
-                ));
                 assert!(matches!(result, Err(Error::Other(_))));
                 assert_eq!(checker.entries, vec![first.to_vec()]);
             } else {
@@ -2901,7 +2901,7 @@ mod tests {
         let mut outer_owner = vec![];
         for i in 50..300 {
             let key = kb.i_to_inner_key(i);
-            let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner).unwrap();
+            let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
             if i % 2 == 0 {
                 assert!(got_val.is_valid());
                 let val = get_test_value(i);
@@ -3059,7 +3059,7 @@ mod tests {
         };
         for i in 50..300 {
             let key = kb.i_to_inner_key(i);
-            let (_, val) = txn_file.get_value(key.as_ref(), &mut outer_owner).unwrap();
+            let (_, val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
             if i % 2 == 0 {
                 assert!(val.is_valid());
                 let lock = txn_types::parse_non_shared_lock(val.get_value()).unwrap();
@@ -3312,8 +3312,8 @@ mod tests {
                     let key = kb.i_to_inner_key(key);
 
                     {
-                        let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner).unwrap();
-                        prop_assert_eq!(txn_file.contains_key(key.as_ref()).unwrap(), got_val.is_valid());
+                        let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
+                        prop_assert_eq!(txn_file.contains_key(key.as_ref()), got_val.is_valid());
                         if let Some(r) = chunk_ref.get_value(key.as_ref()) {
                             prop_assert!(got_val.is_valid());
                             prop_assert_eq!(got_val.get_value(), r.val.as_bytes());
@@ -3426,31 +3426,11 @@ mod tests {
         );
         let txn_file = TxnFile::new(id, vec![chunk], txn_ctx).unwrap();
 
-        assert!(
-            txn_file
-                .contains_key(kb.i_to_inner_key(10).as_ref())
-                .unwrap()
-        );
-        assert!(
-            txn_file
-                .contains_key(kb.i_to_inner_key(18).as_ref())
-                .unwrap()
-        );
-        assert!(
-            !txn_file
-                .contains_key(kb.i_to_inner_key(11).as_ref())
-                .unwrap()
-        );
-        assert!(
-            !txn_file
-                .contains_key(kb.i_to_inner_key(8).as_ref())
-                .unwrap()
-        );
-        assert!(
-            !txn_file
-                .contains_key(kb.i_to_inner_key(20).as_ref())
-                .unwrap()
-        );
+        assert!(txn_file.contains_key(kb.i_to_inner_key(10).as_ref()));
+        assert!(txn_file.contains_key(kb.i_to_inner_key(18).as_ref()));
+        assert!(!txn_file.contains_key(kb.i_to_inner_key(11).as_ref()));
+        assert!(!txn_file.contains_key(kb.i_to_inner_key(8).as_ref()));
+        assert!(!txn_file.contains_key(kb.i_to_inner_key(20).as_ref()));
     }
 
     #[derive(Debug, Clone)]
@@ -3582,9 +3562,9 @@ mod tests {
         }
 
         #[maybe_async]
-        async fn check(&mut self, entry: &TxnChunkIterator) -> super::Result<bool> {
+        async fn check(&mut self, entry: &TxnChunkIterator) -> bool {
             self.entries.push(entry.key().to_vec());
-            Ok(true)
+            true
         }
     }
 

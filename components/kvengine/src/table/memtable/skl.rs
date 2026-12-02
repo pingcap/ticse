@@ -389,8 +389,7 @@ impl SkipListCore {
                     || snap
                         .map(|snap| {
                             !snap.is_cf_sync(cf)
-                                // An unreadable older table can still contain this key.
-                                || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf).unwrap_or(true)
+                                || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
                         })
                         .unwrap_or_default()
                 {

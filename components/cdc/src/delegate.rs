@@ -898,8 +898,7 @@ impl Delegate {
             );
         }
 
-        let user_meta = UserMeta::try_from_slice(txn_file_ref.get_user_meta())
-            .map_err(|e| Error::Other(Box::new(e)))?;
+        let user_meta = UserMeta::from_slice(txn_file_ref.get_user_meta());
         let is_commit = user_meta.is_commit();
         if is_commit {
             self.sink_committed_txn_file_rows(

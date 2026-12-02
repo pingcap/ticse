@@ -475,8 +475,7 @@ impl SkipListCore {
                     || snap
                         .map(|snap| {
                             !snap.is_cf_sync(cf)
-                                // An unreadable older table can still contain this key.
-                                || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf).unwrap_or(true)
+                                || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
                         })
                         .unwrap_or_default()
                 {
@@ -679,14 +678,15 @@ impl Iterator for SkIterator {
     }
 
     fn next_version(&mut self) -> crate::table::Result<bool> {
-        let Some(older) = self
+        if let Some(older) = self
             .current_value_node()
             .and_then(|value| value.older.clone())
-        else {
-            return Ok(false);
-        };
-        self.older_value_node = Some(older);
-        Ok(true)
+        {
+            self.older_value_node = Some(older);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn rewind(&mut self) -> crate::table::Result<()> {
