@@ -519,10 +519,9 @@ source-keyspace `schedule=deny` lease while it discovers the source topology,
 prepares the empty target, and captures every source Region from its leader.
 Installing the rule does not
 cancel operators that PD already accepted: the adapter snapshots active
-operators before its first Region scan, waits only for merge or peer-movement
-operators whose Region IDs occur in that scan, and then rescans the source
-keyspace. Unrelated-keyspace, leader-only, and split operators do not block
-capture. After that stable scan, the target's `schedule=deny` lease is installed
+operators before its first Region scan, waits for all active operators on
+the scanned Region IDs, and then rescans the source keyspace after a wait.
+After that stable scan, the target's `schedule=deny` lease is installed
 before a lightweight plan splits and places the empty target once under both
 scheduling guards. Only then does the adapter prepare current leader Stores
 with the existing backup-ts barrier and begin capture. A leader transfer lazily prepares
