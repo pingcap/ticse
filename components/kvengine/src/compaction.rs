@@ -9984,7 +9984,13 @@ mod tests {
             assert_eq!(runner.columnar_sync_bytes_to_report(id_ver, &result), None);
             shard.set_active(true);
             for (task_id, obsolete) in [(1, true), (2, false)] {
-                runner.running.insert(id_ver, task_id);
+                runner.running.insert(
+                    id_ver,
+                    RunningCompaction {
+                        task_id,
+                        obsolete: false,
+                    },
+                );
                 if obsolete {
                     runner.clear(id_ver);
                 }
