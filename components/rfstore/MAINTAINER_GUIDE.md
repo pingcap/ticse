@@ -900,7 +900,10 @@ Split and merge are the most complex admin flows in rfstore.
 They involve preprocess, apply, store FSM updates, and PD coordination.
 
 Split flow (high level).
-- A split is scheduled by PD or by local key count checks.
+- The peer FSM and load-based split controller share the store's
+  `SplitValidator` with the PD worker, which updates it from `ChangeSplit`
+  heartbeat responses. Suppressed regions still refresh split-check
+  statistics and report bucket updates, and explicit admin splits can proceed.
 - `validate_split_region` verifies leader role and epoch match.
 - Initial flush is required to avoid deadlocks during snapshot creation.
 - Txn file locks are checked to prevent unsafe splitting.
