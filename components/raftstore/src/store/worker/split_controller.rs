@@ -3,7 +3,11 @@
 
 use std::{collections::HashMap, convert::TryFrom, sync::Arc, time::Duration};
 
-use kvproto::{kvrpcpb::KeyRange, metapb, pdpb::QueryKind};
+use kvproto::{
+    kvrpcpb::{Context, KeyRange},
+    metapb,
+    pdpb::QueryKind,
+};
 use pd_client::{BucketMeta, BucketStat, merge_bucket_stats, new_bucket_stats};
 use rand::Rng;
 use tikv_util::store::{QueryStats, is_read_query};
@@ -93,9 +97,30 @@ impl RegionInfo {
     }
 }
 
+/// The Region and local peer that a buffered statistics sample targets.
+/// A request with no peer ID can still contribute to store totals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RegionPeerId {
+    pub region_id: u64,
+    pub peer_id: u64,
+}
+
+impl RegionPeerId {
+    /// Identifies a peer within a Region.
+    pub fn new(region_id: u64, peer_id: u64) -> Self {
+        Self { region_id, peer_id }
+    }
+}
+
+impl From<&Context> for RegionPeerId {
+    fn from(ctx: &Context) -> Self {
+        Self::new(ctx.get_region_id(), ctx.get_peer().get_id())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ReadStats {
-    // RegionID -> RegionInfo
+    // Keep observations for different peers in the same Region separate.
     // There are four methods that can insert a `RegionInfo` into the map:
     //   1. add_query_num
     //   2. add_query_num_batch
@@ -103,9 +128,9 @@ pub struct ReadStats {
     //   4. add_flow
     // The count-only and flow methods do not update `key_ranges`, so callers
     // must handle a `RegionInfo` without sampled ranges.
-    pub region_infos: HashMap<u64, RegionInfo>,
+    pub region_infos: HashMap<RegionPeerId, RegionInfo>,
     pub sample_num: usize,
-    pub region_buckets: HashMap<u64, BucketStat>,
+    pub region_buckets: HashMap<RegionPeerId, BucketStat>,
 }
 
 impl ReadStats {
@@ -117,13 +142,13 @@ impl ReadStats {
         }
     }
 
-    pub fn add_query_num(&mut self, region_id: u64, key_range: KeyRange, kind: QueryKind) {
-        self.add_query_num_batch(region_id, vec![key_range], kind);
+    pub fn add_query_num(&mut self, peer: RegionPeerId, key_range: KeyRange, kind: QueryKind) {
+        self.add_query_num_batch(peer, vec![key_range], kind);
     }
 
     pub fn add_query_num_batch(
         &mut self,
-        region_id: u64,
+        peer: RegionPeerId,
         key_ranges: Vec<KeyRange>,
         kind: QueryKind,
     ) {
@@ -131,7 +156,7 @@ impl ReadStats {
         let query_num = key_ranges.len() as u64;
         let region_info = self
             .region_infos
-            .entry(region_id)
+            .entry(peer)
             .or_insert_with(|| RegionInfo::new(sample_num));
         if is_read_query(kind) {
             region_info.add_key_ranges(key_ranges);
@@ -140,18 +165,18 @@ impl ReadStats {
     }
 
     /// Records query counts without allocating or sampling key ranges.
-    pub fn add_query_count(&mut self, region_id: u64, kind: QueryKind, query_num: u64) {
+    pub fn add_query_count(&mut self, peer: RegionPeerId, kind: QueryKind, query_num: u64) {
         let sample_num = self.sample_num;
         let region_info = self
             .region_infos
-            .entry(region_id)
+            .entry(peer)
             .or_insert_with(|| RegionInfo::new(sample_num));
         region_info.add_query_num(kind, query_num);
     }
 
     pub fn add_flow(
         &mut self,
-        region_id: u64,
+        peer: RegionPeerId,
         buckets: Option<&Arc<BucketMeta>>,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
@@ -161,12 +186,12 @@ impl ReadStats {
         let num = self.sample_num;
         let region_info = self
             .region_infos
-            .entry(region_id)
+            .entry(peer)
             .or_insert_with(|| RegionInfo::new(num));
         region_info.flow.add(write);
         region_info.flow.add(data);
         if let Some(buckets) = buckets {
-            let bucket_stat = self.region_buckets.entry(region_id).or_insert_with(|| {
+            let bucket_stat = self.region_buckets.entry(peer).or_insert_with(|| {
                 let stats = new_bucket_stats(buckets);
                 BucketStat::new(buckets.clone(), stats)
             });
@@ -224,12 +249,12 @@ impl Default for ReadStats {
 
 #[derive(Clone, Debug, Default)]
 pub struct WriteStats {
-    pub region_infos: HashMap<u64, QueryStats>,
+    pub region_infos: HashMap<RegionPeerId, QueryStats>,
 }
 
 impl WriteStats {
-    pub fn add_query_num(&mut self, region_id: u64, kind: QueryKind) {
-        let query_stats = self.region_infos.entry(region_id).or_default();
+    pub fn add_query_num(&mut self, peer: RegionPeerId, kind: QueryKind) {
+        let query_stats = self.region_infos.entry(peer).or_default();
         query_stats.add_query_num(kind, 1);
     }
 
@@ -252,20 +277,26 @@ mod tests {
 
     #[test]
     fn test_read_qps_uses_report_interval() {
+        let peer = RegionPeerId::new(1, 2);
         let mut read_stats = ReadStats::with_sample_num(1);
-        read_stats.add_query_num_batch(1, vec![KeyRange::default(); 6], QueryKind::Get);
-        read_stats.region_infos.get_mut(&1).unwrap().flow.read_bytes = 120;
+        read_stats.add_query_num_batch(peer, vec![KeyRange::default(); 6], QueryKind::Get);
+        read_stats
+            .region_infos
+            .get_mut(&peer)
+            .unwrap()
+            .flow
+            .read_bytes = 120;
 
-        assert_eq!(read_stats.region_infos[&1].get_read_qps(), 6);
-        assert_eq!(read_stats.region_infos[&1].get_read_bytes_per_sec(), 120);
+        assert_eq!(read_stats.region_infos[&peer].get_read_qps(), 6);
+        assert_eq!(read_stats.region_infos[&peer].get_read_bytes_per_sec(), 120);
 
         read_stats.set_report_interval(Duration::from_secs(2));
-        assert_eq!(read_stats.region_infos[&1].get_read_qps(), 3);
-        assert_eq!(read_stats.region_infos[&1].get_read_bytes_per_sec(), 60);
+        assert_eq!(read_stats.region_infos[&peer].get_read_qps(), 3);
+        assert_eq!(read_stats.region_infos[&peer].get_read_bytes_per_sec(), 60);
 
         read_stats.set_report_interval(Duration::from_millis(500));
-        assert_eq!(read_stats.region_infos[&1].get_read_qps(), 12);
-        assert_eq!(read_stats.region_infos[&1].get_read_bytes_per_sec(), 240);
+        assert_eq!(read_stats.region_infos[&peer].get_read_qps(), 12);
+        assert_eq!(read_stats.region_infos[&peer].get_read_bytes_per_sec(), 240);
     }
 
     #[test]
@@ -284,9 +315,10 @@ mod tests {
     fn test_query_count_does_not_allocate_key_range_reservoir() {
         let mut read_stats = ReadStats::with_sample_num(DEFAULT_SAMPLE_NUM);
 
-        read_stats.add_query_count(1, QueryKind::Get, 3);
+        let peer = RegionPeerId::new(1, 2);
+        read_stats.add_query_count(peer, QueryKind::Get, 3);
 
-        let region_info = &read_stats.region_infos[&1];
+        let region_info = &read_stats.region_infos[&peer];
         assert_eq!(region_info.query_stats.get_read_query_num(), 3);
         assert!(region_info.key_ranges.is_empty());
         assert_eq!(region_info.key_ranges.capacity(), 0);

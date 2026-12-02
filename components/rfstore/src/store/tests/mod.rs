@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod test_pd_worker;
+pub(crate) mod test_pd_worker;
 mod test_peer_fsm;
 mod test_startup_batch;
 
