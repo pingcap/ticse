@@ -48,19 +48,20 @@ impl<'a> MergeIteratorChild<'a> {
 }
 
 impl Iterator for MergeIterator<'_> {
-    fn next(&mut self) {
-        self.smaller.iter.next();
+    fn next(&mut self) -> crate::table::Result<()> {
+        self.smaller.iter.next()?;
         self.smaller.reset();
         if self.same_key && self.bigger.valid {
-            self.bigger.iter.next();
+            self.bigger.iter.next()?;
             self.bigger.reset();
         }
-        self.fix()
+        self.fix();
+        Ok(())
     }
 
-    fn next_version(&mut self) -> bool {
+    fn next_version(&mut self) -> crate::table::Result<bool> {
         let curr_version = self.smaller.ver;
-        if self.smaller.iter.next_version() {
+        if self.smaller.iter.next_version()? {
             self.smaller.reset();
             if self.same_key
                 && self.bigger.valid
@@ -69,16 +70,16 @@ impl Iterator for MergeIterator<'_> {
             {
                 self.swap();
             }
-            return true;
+            return Ok(true);
         }
         if !self.same_key {
-            return false;
+            return Ok(false);
         }
         if !self.bigger.valid {
-            return false;
+            return Ok(false);
         }
         if self.smaller.ver < self.bigger.ver {
-            return false;
+            return Ok(false);
         }
         if self.smaller.ver == self.bigger.ver {
             debug_assert!(false, "ver is equal: {:?}", {
@@ -86,31 +87,33 @@ impl Iterator for MergeIterator<'_> {
                 (current, self.rewind_and_dump())
             });
             // have duplicated key in the two iterators.
-            if self.bigger.iter.next_version() {
+            if self.bigger.iter.next_version()? {
                 self.bigger.reset();
                 self.swap();
-                return true;
+                return Ok(true);
             }
-            return false;
+            return Ok(false);
         }
         self.swap();
-        true
+        Ok(true)
     }
 
-    fn rewind(&mut self) {
-        self.smaller.iter.rewind();
+    fn rewind(&mut self) -> crate::table::Result<()> {
+        self.smaller.iter.rewind()?;
         self.smaller.reset();
-        self.bigger.iter.rewind();
+        self.bigger.iter.rewind()?;
         self.bigger.reset();
         self.fix();
+        Ok(())
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
-        self.smaller.iter.seek(key);
+    fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
+        self.smaller.iter.seek(key)?;
         self.smaller.reset();
-        self.bigger.iter.seek(key);
+        self.bigger.iter.seek(key)?;
         self.bigger.reset();
         self.fix();
+        Ok(())
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -250,9 +253,10 @@ impl<'a> HeapNode<'a> {
 
     #[maybe_async::both]
     #[inline]
-    async fn next(&mut self) {
-        self.iter.next().await;
+    async fn next(&mut self) -> crate::table::Result<()> {
+        self.iter.next().await?;
         self.reset();
+        Ok(())
     }
 
     // To make `HeapNode` be able to use with `next!`.
@@ -263,10 +267,10 @@ impl<'a> HeapNode<'a> {
 
     #[maybe_async::both]
     #[inline]
-    async fn next_version(&mut self) -> bool {
-        let ok = self.iter.next_version().await;
+    async fn next_version(&mut self) -> crate::table::Result<bool> {
+        let ok = self.iter.next_version().await?;
         self.ver = ok.then(|| self.iter.version());
-        ok
+        Ok(ok)
     }
 
     #[inline]
@@ -372,9 +376,9 @@ impl<'a> AsyncMergeIterator<'a> {
 #[maybe_async::async_trait]
 impl Iterator for AsyncMergeIterator<'_> {
     #[maybe_async]
-    async fn next(&mut self) {
+    async fn next(&mut self) -> crate::table::Result<()> {
         if self.len == 0 {
-            return;
+            return Ok(());
         }
 
         // SAFETY: extend the lifetime. The following loop will not change
@@ -389,7 +393,7 @@ impl Iterator for AsyncMergeIterator<'_> {
                     && (!self.reverse && key >= last_key || self.reverse && key <= last_key)
             );
             if i == 0 || key == last_key {
-                next!(self.heap[i]).await;
+                next!(self.heap[i]).await?;
                 if self.heap[i].valid {
                     self.down(i);
                 } else {
@@ -397,6 +401,7 @@ impl Iterator for AsyncMergeIterator<'_> {
                 }
             }
         }
+        Ok(())
     }
 
     fn is_next_sync(&self) -> bool {
@@ -414,14 +419,14 @@ impl Iterator for AsyncMergeIterator<'_> {
     }
 
     #[maybe_async]
-    async fn next_version(&mut self) -> bool {
+    async fn next_version(&mut self) -> crate::table::Result<bool> {
         if self.len == 0 || self.heap[0].ver.is_none() {
-            return false;
+            return Ok(false);
         }
 
-        next_version!(self.heap[0]).await;
+        next_version!(self.heap[0]).await?;
         self.down(0);
-        self.heap[0].ver.is_some()
+        Ok(self.heap[0].ver.is_some())
     }
 
     fn is_next_version_sync(&self) -> bool {
@@ -429,31 +434,33 @@ impl Iterator for AsyncMergeIterator<'_> {
     }
 
     #[maybe_async]
-    async fn rewind(&mut self) {
+    async fn rewind(&mut self) -> crate::table::Result<()> {
         for n in self.heap.iter_mut() {
             #[allow(clippy::if_same_then_else)]
             if self.is_always_sync {
-                n.iter.rewind();
+                n.iter.rewind()?;
             } else {
-                n.iter.rewind().await;
+                n.iter.rewind().await?;
             }
             n.reset()
         }
         self.init_heap();
+        Ok(())
     }
 
     #[maybe_async]
-    async fn seek(&mut self, key: InnerKey<'_>) {
+    async fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
         for n in self.heap.iter_mut() {
             #[allow(clippy::if_same_then_else)]
             if self.is_always_sync {
-                n.iter.seek(key);
+                n.iter.seek(key)?;
             } else {
-                n.iter.seek(key).await;
+                n.iter.seek(key).await?;
             }
             n.reset();
         }
         self.init_heap();
+        Ok(())
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -465,7 +472,7 @@ impl Iterator for AsyncMergeIterator<'_> {
     }
 
     fn version(&self) -> u64 {
-        // A failed next_version clears the heap's version marker but leaves
+        // Exhausting older versions clears the heap's version marker but leaves
         // the child positioned on its last valid entry.
         self.heap[0].iter.version()
     }

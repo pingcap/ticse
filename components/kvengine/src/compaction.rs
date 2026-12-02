@@ -5773,7 +5773,7 @@ async fn compact_destroy_range(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    iter.seek(req.inner_start())?;
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -5783,7 +5783,7 @@ async fn compact_destroy_range(
                             builder.add(cf, key, &iter.value(), None)?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -5809,7 +5809,7 @@ async fn compact_destroy_range(
                 builder.set_min_blob_size(min_blob_size);
             }
             let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            iter.seek(req.inner_start())?;
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -5819,7 +5819,7 @@ async fn compact_destroy_range(
                     builder.add(key, &iter.value(), None)?;
                     output_rows += 1;
                 }
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -6077,7 +6077,7 @@ async fn compact_truncate_ts(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.rewind();
+                    iter.rewind()?;
                     while iter.valid() {
                         let key = iter.key();
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
@@ -6087,7 +6087,7 @@ async fn compact_truncate_ts(
                             builder.add(cf, key, &value, None)?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -6113,7 +6113,7 @@ async fn compact_truncate_ts(
                 builder.set_min_blob_size(min_blob_size);
             }
             let mut iter = t.new_iterator(false, false);
-            iter.rewind();
+            iter.rewind()?;
             while iter.valid() {
                 let key = iter.key();
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
@@ -6123,7 +6123,7 @@ async fn compact_truncate_ts(
                     builder.add(key, &value, None)?;
                     output_rows += 1;
                 }
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -6364,7 +6364,7 @@ async fn compact_trim_over_bound(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    iter.seek(req.inner_start())?;
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -6372,7 +6372,7 @@ async fn compact_trim_over_bound(
                         }
                         builder.add(cf, key, &iter.value(), None)?;
                         output_rows += 1;
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -6398,7 +6398,7 @@ async fn compact_trim_over_bound(
                 builder.set_min_blob_size(min_blob_size);
             }
             let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            iter.seek(req.inner_start())?;
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -6406,7 +6406,7 @@ async fn compact_trim_over_bound(
                 }
                 builder.add(key, &iter.value(), None)?;
                 output_rows += 1;
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -7080,13 +7080,13 @@ async fn compact_for_cf_internal(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
-    iter.seek_async(start).await;
+    iter.seek_async(start).await?;
     while iter.valid() && iter.key() < end {
         let key = iter.key();
         // See if we need to skip this key.
         if key.deref() == last_key {
             if skip_same_key {
-                next_all_version_async!(iter);
+                next_all_version_async!(iter)?;
                 continue;
             }
         } else {
@@ -7137,7 +7137,7 @@ async fn compact_for_cf_internal(
 
             if val.is_deleted() {
                 if !keep_latest_obsolete_tombstone {
-                    next_all_version_async!(iter);
+                    next_all_version_async!(iter)?;
                     continue;
                 }
             } else {
@@ -7153,11 +7153,11 @@ async fn compact_for_cf_internal(
                             )?;
                             output_rows += 1;
                         }
-                        next_all_version_async!(iter);
+                        next_all_version_async!(iter)?;
                         continue;
                     }
                     if cf == EXTRA_CF && um.start_ts < gc_safe_point {
-                        next_all_version_async!(iter);
+                        next_all_version_async!(iter)?;
                         continue;
                     }
                 }
@@ -7271,7 +7271,7 @@ async fn compact_for_cf_internal(
             sst_builder.add(key, &val, None)?;
             output_rows += 1;
         }
-        next_all_version_async!(iter);
+        next_all_version_async!(iter)?;
     }
     if !sst_builder.is_empty() {
         persist_sst(
@@ -10689,11 +10689,11 @@ mod tests {
         let t = sstable::SsTable::new(file, BlockCache::None, encryption).unwrap();
         let mut it = t.new_iterator(false, false);
         let mut out = vec![];
-        it.rewind();
+        it.rewind().unwrap();
         while it.valid() {
             let v = it.value();
             out.push((it.key().deref().to_vec(), v.version, v.get_value().to_vec()));
-            it.next_all_version();
+            it.next_all_version().unwrap();
         }
         out
     }

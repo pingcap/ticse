@@ -21,7 +21,7 @@ async fn test_merge_single() {
     let vals = vec!["v1", "v2", "v3"];
     let it = SimpleIterator::new(keys.clone(), vals.clone(), false, 1).await;
     let mut merge_it = new_merge_iterator(vec![Box::new(it)], false).await;
-    merge_it.rewind().await;
+    merge_it.rewind().await.unwrap();
     let (n_keys, n_vals) = get_all(merge_it.as_mut()).await;
     for i in 0..keys.len() {
         assert_eq!(keys[i].as_bytes(), n_keys[i]);
@@ -35,7 +35,7 @@ async fn test_merge_single_reversed() {
     let vals = vec!["v1", "v2", "v3"];
     let it = SimpleIterator::new(keys.clone(), vals.clone(), true, 1).await;
     let mut merge_it = new_merge_iterator(vec![Box::new(it)], true).await;
-    merge_it.rewind().await;
+    merge_it.rewind().await.unwrap();
     let (n_keys, n_vals) = get_all(merge_it.as_mut()).await;
     for i in 0..keys.len() {
         let reverse_idx = keys.len() - 1 - i;
@@ -56,7 +56,7 @@ async fn test_merge_more() {
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3, it4], false).await;
     let expected_keys = ["1", "2", "3", "5", "7", "9"];
     let expected_vals = ["a1", "b2", "a3", "b5", "a7", "d9"];
-    merge_it.rewind().await;
+    merge_it.rewind().await.unwrap();
     let (keys, vals) = get_all(merge_it.as_mut()).await;
     for i in 0..expected_keys.len() {
         assert_eq!(expected_keys[i].as_bytes(), keys[i]);
@@ -71,7 +71,7 @@ async fn test_merge_iterator_nested() {
     let it = Box::new(SimpleIterator::new(keys.clone(), vals.clone(), false, 1).await);
     let merge1 = new_merge_iterator(vec![it], false).await;
     let mut merge2 = new_merge_iterator(vec![merge1], false).await;
-    merge2.rewind().await;
+    merge2.rewind().await.unwrap();
     let (n_keys, n_vals) = get_all(merge2.as_mut()).await;
     for i in 0..keys.len() {
         assert_eq!(keys[i].as_bytes(), n_keys[i]);
@@ -91,7 +91,8 @@ async fn test_merge_iterator_seek() {
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3, it4], false).await;
     merge_it
         .seek(InnerKey::from_inner_buf("4".as_bytes()))
-        .await;
+        .await
+        .unwrap();
     let (keys, vals) = get_all(merge_it.as_mut()).await;
     let expected_keys = ["5", "7", "9"];
     let expected_vals = ["b5", "a7", "d9"];
@@ -113,7 +114,8 @@ async fn test_merge_iterator_seek_reversed() {
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3, it4], true).await;
     merge_it
         .seek(InnerKey::from_inner_buf("5".as_bytes()))
-        .await;
+        .await
+        .unwrap();
     let (keys, vals) = get_all(merge_it.as_mut()).await;
     let expected_keys = ["5", "3", "2", "1"];
     let expected_vals = ["b5", "a3", "b2", "a1"];
@@ -135,7 +137,8 @@ async fn test_merge_iterator_seek_invalid() {
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3, it4], false).await;
     merge_it
         .seek(InnerKey::from_inner_buf("f".as_bytes()))
-        .await;
+        .await
+        .unwrap();
     assert!(!merge_it.valid());
 }
 
@@ -151,7 +154,8 @@ async fn test_merge_iterator_seek_invalid_reversed() {
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3, it4], true).await;
     merge_it
         .seek(InnerKey::from_inner_buf("0".as_bytes()))
-        .await;
+        .await
+        .unwrap();
     assert!(!merge_it.valid());
 }
 
@@ -162,12 +166,12 @@ async fn merge_iterator_duplicated() {
     let it2 = Box::new(SimpleIterator::new(vec!["1"], vec!["1"], false, 8).await);
     let it3 = Box::new(SimpleIterator::new(vec!["2"], vec!["2"], false, 7).await);
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3], false).await;
-    merge_it.rewind().await;
+    merge_it.rewind().await.unwrap();
     let mut cnt = 0;
     while merge_it.valid() {
         assert_eq!(cnt + 48, merge_it.key()[0] as i32);
         cnt += 1;
-        next!(merge_it).await;
+        next!(merge_it).await.unwrap();
     }
     assert_eq!(cnt, 3);
 }
@@ -181,25 +185,25 @@ async fn test_multi_version_merge_iterator() {
         let it3 = Box::new(SimpleIterator::new_multi_version(80, 70, reversed).await);
         let it4 = Box::new(SimpleIterator::new_multi_version(70, 60, reversed).await);
         let mut it = new_merge_iterator(vec![it1, it2, it3, it4], reversed).await;
-        it.rewind();
+        it.rewind().unwrap();
         let mut cur_key = Bytes::copy_from_slice(it.key().deref());
         for _ in 1..100 {
-            next!(it).await;
+            next!(it).await.unwrap();
             assert_eq!(it.valid(), true);
             assert_ne!(cur_key.chunk(), it.key().deref());
             cur_key = Bytes::copy_from_slice(it.key().deref());
             let cur_ver = it.value().version;
-            while next_version!(it).await {
+            while next_version!(it).await.unwrap() {
                 assert_eq!(it.value().version < cur_ver, true);
             }
         }
         for _ in 0..100 {
             let key = Bytes::from(format!("key{:03}", rnd.gen_range::<u8, _>(0..100)));
-            it.seek(InnerKey::from_inner_buf(&key));
+            it.seek(InnerKey::from_inner_buf(&key)).unwrap();
             assert_eq!(it.valid(), true);
             assert_eq!(it.key().deref(), key.chunk());
             let mut cur_ver = it.value().version;
-            while next_version!(it).await {
+            while next_version!(it).await.unwrap() {
                 assert_eq!(it.value().version < cur_ver, true);
                 cur_ver = it.value().version;
             }

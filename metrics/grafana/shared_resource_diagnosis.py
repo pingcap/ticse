@@ -270,15 +270,20 @@ def quantile(buckets: str) -> str:
 
 def keyspace_mapping() -> str:
     """Return one selected KSID per name, with values normalized to one."""
-    scope = POOL + ',keyspace_id=~"[0-9]+",keyspace_name=~".+"'
     labels = "keyspace_id, keyspace_name"
+    matchers = 'keyspace_id=~"[0-9]+",keyspace_name=~".+"'
+
+    def samples(selection: str = "") -> str:
+        # Tenant activity carries the shared pool and logical cluster IDs.
+        # Dedicated series can lack the shared pool label.
+        shared = f'{KEYSPACE_LAST_ACTIVE_TS}{{sharedpool_id="$tidb_cluster",{matchers}{selection}}}'
+        dedicated = f'{KEYSPACE_LAST_ACTIVE_TS}{{{POOL},sharedpool_id="",{matchers}{selection}}}'
+        return f"({shared} or {dedicated})"
+
     # Deduplicate pools and stores. If a name has two IDs, choose the ID with
     # the most recent activity before applying the KSID selection.
-    latest = (
-        "topk by (keyspace_name) (1, "
-        f"max by ({labels}) ({KEYSPACE_LAST_ACTIVE_TS}{{{scope}}}))"
-    )
-    selected = f'{KEYSPACE_LAST_ACTIVE_TS}{{{scope},keyspace_id=~"$keyspace_id"}}'
+    latest = f"topk by (keyspace_name) (1, max by ({labels}) ({samples()}))"
+    selected = samples(KEYSPACE_SELECTION)
     return f"group by ({labels}) ({latest} and on ({labels}) {selected})"
 
 

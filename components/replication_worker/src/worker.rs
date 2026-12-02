@@ -2611,7 +2611,8 @@ impl RegisterHandler {
             .await;
         write_iter
             .seek_async(InnerKey::from_outer_key(&self.start_key))
-            .await;
+            .await
+            .map_err(|err| cdc::Error::Other(Box::new(err)))?;
         let end_key = self.end_key.clone();
         let inner_end_key = InnerKey::from_outer_end_key(&end_key);
         while write_iter.valid() {
@@ -2621,7 +2622,10 @@ impl RegisterHandler {
             }
             let val = write_iter.value();
             if is_index_key(key.deref()) || val.is_deleted() || val.version <= self.checkpoint_ts {
-                write_iter.next_async().await;
+                write_iter
+                    .next_async()
+                    .await
+                    .map_err(|err| cdc::Error::Other(Box::new(err)))?;
                 continue;
             }
             let um = UserMeta::try_from_slice(val.user_meta())
@@ -2662,7 +2666,10 @@ impl RegisterHandler {
                 CDC_SCAN_BYTES.inc_by(entries_bytes as u64);
                 entries_bytes = 0;
             }
-            write_iter.next_all_version_async().await;
+            write_iter
+                .next_all_version_async()
+                .await
+                .map_err(|err| cdc::Error::Other(Box::new(err)))?;
         }
         let mut init_row = EventRow::new();
         init_row.set_type(EventLogType::Initialized);

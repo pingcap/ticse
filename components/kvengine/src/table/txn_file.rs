@@ -1047,32 +1047,35 @@ impl SkipOpTxnFileIterator {
 }
 
 impl Iterator for SkipOpTxnFileIterator {
-    fn next(&mut self) {
+    fn next(&mut self) -> Result<()> {
         loop {
-            self.inner.next();
+            self.inner.next()?;
             if self.should_skip() {
                 continue;
             }
             break;
         }
+        Ok(())
     }
 
-    fn next_version(&mut self) -> bool {
-        false
+    fn next_version(&mut self) -> Result<bool> {
+        Ok(false)
     }
 
-    fn rewind(&mut self) {
-        self.inner.rewind();
+    fn rewind(&mut self) -> Result<()> {
+        self.inner.rewind()?;
         if self.should_skip() {
-            self.next();
+            self.next()?;
         }
+        Ok(())
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
-        self.inner.seek(key);
+    fn seek(&mut self, key: InnerKey<'_>) -> Result<()> {
+        self.inner.seek(key)?;
         if self.should_skip() {
-            self.next();
+            self.next()?;
         }
+        Ok(())
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -1208,9 +1211,9 @@ impl TxnFileIterator {
 }
 
 impl Iterator for TxnFileIterator {
-    fn next(&mut self) {
+    fn next(&mut self) -> Result<()> {
         if !self.valid() {
-            return;
+            return Ok(());
         }
         let chunk_iter = self.chunk_iter.as_mut().unwrap();
         chunk_iter.next().expect("failed to read txn chunk entry");
@@ -1218,13 +1221,13 @@ impl Iterator for TxnFileIterator {
             if self.reverse {
                 if self.chunk_idx == 0 {
                     self.chunk_iter = None;
-                    return;
+                    return Ok(());
                 }
                 self.chunk_idx -= 1;
             } else {
                 if self.chunk_idx == self.file.chunks.len() - 1 {
                     self.chunk_iter = None;
-                    return;
+                    return Ok(());
                 }
                 self.chunk_idx += 1;
             }
@@ -1236,35 +1239,37 @@ impl Iterator for TxnFileIterator {
             self.chunk_iter = Some(new_chunk_iter);
         }
         self.sync_val();
+        Ok(())
     }
 
-    fn next_version(&mut self) -> bool {
-        false
+    fn next_version(&mut self) -> Result<bool> {
+        Ok(false)
     }
 
-    fn rewind(&mut self) {
+    fn rewind(&mut self) -> Result<()> {
         if self.file.is_empty() {
-            return;
+            return Ok(());
         }
         self.over_bounded = false;
         let file = self.file.clone();
         if self.reverse {
-            self.seek(file.upper_bound());
+            self.seek(file.upper_bound())?;
         } else {
-            self.seek(file.lower_bound());
+            self.seek(file.lower_bound())?;
         }
+        Ok(())
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
+    fn seek(&mut self, key: InnerKey<'_>) -> Result<()> {
         if self.file.is_empty() {
-            return;
+            return Ok(());
         }
         self.over_bounded = false;
         if self.reverse {
             for (i, chunk) in self.file.chunks.iter().enumerate().rev() {
                 if key >= chunk.index.smallest() {
                     self.seek_chunk(i, chunk.clone(), key);
-                    return;
+                    return Ok(());
                 }
             }
             // key is smaller than first chunk smallest.
@@ -1272,12 +1277,13 @@ impl Iterator for TxnFileIterator {
             for (i, chunk) in self.file.chunks.iter().enumerate() {
                 if key <= chunk.index.biggest() {
                     self.seek_chunk(i, chunk.clone(), key);
-                    return;
+                    return Ok(());
                 }
             }
             // key is greater than last chunk biggest.
         }
         self.chunk_iter = None;
+        Ok(())
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -2907,7 +2913,7 @@ mod tests {
         }
         // test iterate forward
         let mut iter = TxnFileIterator::new(txn_file.clone(), false);
-        iter.rewind();
+        iter.rewind().unwrap();
         let mut i = 50;
         while iter.valid() {
             let key = kb.i_to_inner_key(i);
@@ -2916,13 +2922,13 @@ mod tests {
             assert_eq!(iter.get_op().unwrap(), op_fn(i));
             let iter_val = iter.value();
             assert_eq!(iter_val.get_value(), val.as_bytes());
-            iter.next();
+            iter.next().unwrap();
             i += 2;
         }
         assert_eq!(i, 300);
         for i in 50..300 {
             let seek_key = kb.i_to_inner_key(i);
-            iter.seek(seek_key.as_ref());
+            iter.seek(seek_key.as_ref()).unwrap();
             let expect_key = kb.i_to_inner_key(i + i % 2);
             let expect_val = get_test_value(i + i % 2);
             if i == 299 {
@@ -2935,7 +2941,7 @@ mod tests {
                 if next_i < 300 {
                     // next after seek.
                     let next_key = kb.i_to_inner_key(next_i);
-                    iter.next();
+                    iter.next().unwrap();
                     assert!(iter.valid());
                     assert_eq!(iter.key(), next_key.as_ref());
                 }
@@ -2943,7 +2949,7 @@ mod tests {
         }
         // test reverse iterate.
         iter = TxnFileIterator::new(txn_file.clone(), true);
-        iter.rewind();
+        iter.rewind().unwrap();
         let mut i = 300;
         while iter.valid() {
             i -= 2;
@@ -2953,12 +2959,12 @@ mod tests {
             assert_eq!(iter.get_op().unwrap(), op_fn(i));
             let iter_val = iter.value();
             assert_eq!(iter_val.get_value(), val.as_bytes());
-            iter.next();
+            iter.next().unwrap();
         }
         assert_eq!(i, 50);
         for i in 49..300 {
             let seek_key = kb.i_to_inner_key(i);
-            iter.seek(seek_key.as_ref());
+            iter.seek(seek_key.as_ref()).unwrap();
             let expect_key = kb.i_to_inner_key(i - i % 2);
             let expect_val = get_test_value(i - i % 2);
             if i == 49 {
@@ -2971,7 +2977,7 @@ mod tests {
                 if next_i >= 50 {
                     // next after seek.
                     let next_key = kb.i_to_inner_key(next_i);
-                    iter.next();
+                    iter.next().unwrap();
                     assert!(iter.valid());
                     assert_eq!(iter.key(), next_key.as_ref(), "{}", i);
                 }
@@ -2980,25 +2986,27 @@ mod tests {
         // test SkipOpTxnFileIterator.
         iter = TxnFileIterator::new(txn_file.clone(), false);
         let mut skip_op_iter = SkipOpTxnFileIterator::new(iter, false, true);
-        skip_op_iter.rewind();
+        skip_op_iter.rewind().unwrap();
         let mut cnt = 0;
         while skip_op_iter.valid() {
-            skip_op_iter.next();
+            skip_op_iter.next().unwrap();
             cnt += 1;
         }
         assert_eq!(cnt, 100);
         let check_not_exist_start_key = kb.i_to_inner_key(150);
-        skip_op_iter.seek(check_not_exist_start_key.as_ref());
+        skip_op_iter
+            .seek(check_not_exist_start_key.as_ref())
+            .unwrap();
         let expect_key = kb.i_to_inner_key(200);
         assert!(skip_op_iter.valid());
         assert_eq!(skip_op_iter.key(), expect_key.as_ref());
 
         iter = TxnFileIterator::new(txn_file.clone(), false);
         let mut skip_op_iter = SkipOpTxnFileIterator::new(iter, true, true);
-        skip_op_iter.rewind();
+        skip_op_iter.rewind().unwrap();
         cnt = 0;
         while skip_op_iter.valid() {
-            skip_op_iter.next();
+            skip_op_iter.next().unwrap();
             cnt += 1;
         }
         assert_eq!(cnt, 75);
@@ -3061,7 +3069,7 @@ mod tests {
             }
         }
         iter = TxnFileIterator::new(txn_file, false);
-        iter.rewind();
+        iter.rewind().unwrap();
         let mut i = 50;
         while iter.valid() {
             let key = kb.i_to_inner_key(i);
@@ -3070,7 +3078,7 @@ mod tests {
             let lock = txn_types::parse_non_shared_lock(val.get_value()).unwrap();
             check_lock(&lock, i);
             i += 2;
-            iter.next();
+            iter.next().unwrap();
         }
     }
 
@@ -3285,7 +3293,7 @@ mod tests {
                 let txn_file = TxnFile::new(id, chunks.clone(), txn_ctx).unwrap();
 
                 let mut iter = TxnFileIterator::new(txn_file.clone(), reverse);
-                iter.rewind();
+                iter.rewind().unwrap();
 
                 let chunk_ref = chunk_ref.slice(lower_bound_key.as_ref(), upper_bound_key.as_ref());
                 for r in chunk_ref.iter(reverse) {
@@ -3295,7 +3303,7 @@ mod tests {
                     prop_assert_eq!(key, r.key.as_ref());
                     prop_assert_eq!(iter.get_op().unwrap(), r.op);
                     prop_assert_eq!(val.get_value(), r.val.as_bytes());
-                    iter.next();
+                    iter.next().unwrap();
                 }
                 prop_assert!(!iter.valid(), "iter: {:?}, chunk_ref: {:?}", iter, chunk_ref);
 
@@ -3316,7 +3324,7 @@ mod tests {
                     }
 
                     {
-                        iter.seek(key.as_ref());
+                        iter.seek(key.as_ref()).unwrap();
                         for r in chunk_ref.seek(key.as_ref(), reverse) {
                             prop_assert!(iter.valid());
                             let key = iter.key();
@@ -3324,7 +3332,7 @@ mod tests {
                             prop_assert_eq!(key, r.key.as_ref());
                             prop_assert_eq!(iter.get_op().unwrap(), r.op);
                             prop_assert_eq!(val.get_value(), r.val.as_bytes());
-                            iter.next();
+                            iter.next().unwrap();
                         }
                         prop_assert!(!iter.valid(), "case {}, key {:?}, iter {:?}", i, key, iter);
                     }

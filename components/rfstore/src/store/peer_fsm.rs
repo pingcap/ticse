@@ -93,7 +93,7 @@ use crate::{
             INGEST_TRIGGER_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
             TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
         },
-        msg::Callback,
+        msg::{Callback, RaftCommandKind},
         notify_req_region_removed,
         peer::{
             ColdPeerState, Peer, ProposalSource, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX,
@@ -827,10 +827,10 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    let source = if cmd.is_inline_mvcc() {
-                        ProposalSource::InlineMvcc
-                    } else {
-                        ProposalSource::Other
+                    let source = match cmd.kind {
+                        RaftCommandKind::Default => ProposalSource::Other,
+                        RaftCommandKind::InlineMvcc => ProposalSource::InlineMvcc,
+                        RaftCommandKind::LoadSplit => ProposalSource::LoadSplit,
                     };
                     self.propose_raft_command_impl(
                         cmd.request,
@@ -898,10 +898,11 @@ impl<'a> PeerMsgHandler<'a> {
                 self.on_schedule_half_split_region(region_epoch, policy, source);
             }
             CasualMessage::HalfSplitKeyRange {
+                peer_id,
                 region_epoch,
                 key_range,
             } => {
-                self.on_schedule_half_split_key_range(region_epoch, key_range);
+                self.on_schedule_half_split_key_range(peer_id, region_epoch, key_range);
             }
             CasualMessage::DeletePrefix {
                 region_version,
@@ -2397,6 +2398,14 @@ impl<'a> PeerMsgHandler<'a> {
         // not. If it's not a leader, the proposing command log entry can't be
         // committed.
 
+        // Import mode can change while PD allocates the split IDs.
+        if source == ProposalSource::LoadSplit
+            && self.ctx.global.importer.get_mode() == SwitchMode::Import
+        {
+            cb.invoke_with_response(message_error("skip load-based split during import mode"));
+            return;
+        }
+
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
@@ -2506,11 +2515,21 @@ impl<'a> PeerMsgHandler<'a> {
 
     pub(crate) fn on_schedule_half_split_key_range(
         &mut self,
+        peer_id: u64,
         region_epoch: RegionEpoch,
         key_range: KeyRange,
     ) {
         let region_id = self.region_id();
         info!("on half split key range"; "region_id" => region_id);
+        if peer_id != self.fsm.peer_id() {
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
+        if self.ctx.global.importer.get_mode() == SwitchMode::Import {
+            debug!("skip half split key range during import mode"; "region_id" => region_id);
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
             warn!("not leader, skip half split key range"; "region_id" => region_id);
@@ -2546,7 +2565,7 @@ impl<'a> PeerMsgHandler<'a> {
                     region_epoch,
                     vec![split_key],
                     Callback::None,
-                    SplitSource::Load,
+                    SplitSource::Load { peer_id },
                 );
             }
             BucketSplitDecision::CheckSst {
@@ -2557,6 +2576,7 @@ impl<'a> PeerMsgHandler<'a> {
                 CHECK_SPLIT_COUNTER.all.inc();
                 let task = SplitCheckTask::ApproximateHalfSplit {
                     region_id,
+                    peer_id,
                     region_epoch,
                     start_key,
                     end_key,
@@ -2823,8 +2843,18 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         source: SplitSource,
     ) {
-        let is_load_split = source == SplitSource::Load;
-        let mut validation_result = self.validate_split_region(&region_epoch, &split_keys);
+        let is_load_split = matches!(source, SplitSource::Load { .. });
+        let mut validation_result = match source {
+            SplitSource::Load { peer_id } if peer_id != self.fsm.peer_id() => {
+                Err(box_err!("load-based split target peer was replaced"))
+            }
+            SplitSource::Load { .. }
+                if self.ctx.global.importer.get_mode() == SwitchMode::Import =>
+            {
+                Err(box_err!("skip load-based split during import mode"))
+            }
+            _ => self.validate_split_region(&region_epoch, &split_keys),
+        };
         if validation_result.is_ok() && is_load_split {
             validation_result = split_keys.iter().try_for_each(|key| {
                 _util::check_key_in_region_exclusive(key, self.fsm.peer.region())
@@ -2857,7 +2887,7 @@ impl<'a> PeerMsgHandler<'a> {
         // requests are admin splits and must not be blocked by PD's auto-split
         // disable signal, which applies to Size/Load automatic split only.
         let reason = match &source {
-            SplitSource::Load => SplitReason::Load,
+            SplitSource::Load { .. } => SplitReason::Load,
             SplitSource::Schema | SplitSource::Pd(_) | SplitSource::Peer(_) => SplitReason::Admin,
         };
         let task = PdTask::AskBatchSplit {

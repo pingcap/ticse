@@ -2429,7 +2429,12 @@ fn test_split_source_schedules_expected_reason() {
     fsm.peer.raft_group.raft.state = Leader;
     let region = fsm.peer.region().clone();
     let cases = [
-        (SplitSource::Load, SplitReason::Load),
+        (
+            SplitSource::Load {
+                peer_id: fsm.peer_id(),
+            },
+            SplitReason::Load,
+        ),
         (SplitSource::Schema, SplitReason::Admin),
         (SplitSource::Pd("test"), SplitReason::Admin),
         (
@@ -2500,23 +2505,24 @@ fn test_load_split_revalidates_current_peer_state() {
     let (tx, rx) = tikv_util::mpsc::unbounded();
     assert!(pd_worker.start(CapturePdTaskRunner { sender: tx }));
 
-    // The routed message contains no sampled peer identity, so the current FSM
-    // peer must be used for the PD task.
     fsm.peer.raft_group.raft.state = Leader;
 
-    let new_load_split = |epoch| {
+    let new_load_split = |peer_id, epoch| {
         PeerMsg::CasualMessage(CasualMessage::SplitRegion {
             region_epoch: epoch,
             split_keys: vec![encode_bytes(b"k1")],
             callback: Callback::None,
-            source: SplitSource::Load,
+            source: SplitSource::Load { peer_id },
         })
     };
     let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
     handle_peer_msgs(
         &mut fsm,
         &mut raft_ctx,
-        vec![new_load_split(current_region.get_region_epoch().clone())],
+        vec![new_load_split(
+            current_peer.get_id(),
+            current_region.get_region_epoch().clone(),
+        )],
     );
     wait_for_task_completion(&pd_scheduler);
     match rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap() {
@@ -2534,21 +2540,55 @@ fn test_load_split_revalidates_current_peer_state() {
     }
     assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
 
-    fsm.peer.raft_group.raft.state = Follower;
+    // A former peer's queued split cannot use the replacement peer's epoch.
     handle_peer_msgs(
         &mut fsm,
         &mut raft_ctx,
-        vec![new_load_split(current_region.get_region_epoch().clone())],
+        vec![new_load_split(1, current_region.get_region_epoch().clone())],
     );
     wait_for_task_completion(&pd_scheduler);
     assert!(rx.try_recv().is_err());
     assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
 
-    fsm.peer.raft_group.raft.state = Leader;
-    handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![new_load_split(stale_epoch)]);
+    let fallback_failed = LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange {
+            peer_id: 1,
+            region_epoch: current_region.get_region_epoch().clone(),
+            key_range: raftstore::store::util::build_key_range(b"a", b"z", false),
+        })],
+    );
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+        fallback_failed + 1
+    );
+
+    fsm.peer.raft_group.raft.state = Follower;
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![new_load_split(
+            current_peer.get_id(),
+            current_region.get_region_epoch().clone(),
+        )],
+    );
     wait_for_task_completion(&pd_scheduler);
     assert!(rx.try_recv().is_err());
     assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 2);
+
+    fsm.peer.raft_group.raft.state = Leader;
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![new_load_split(current_peer.get_id(), stale_epoch)],
+    );
+    wait_for_task_completion(&pd_scheduler);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 3);
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
@@ -2579,7 +2619,9 @@ fn test_only_load_split_rejects_out_of_region_keys_early() {
         region_epoch: region.get_region_epoch().clone(),
         split_keys: vec![encode_bytes(b"z")],
         callback: Callback::None,
-        source: SplitSource::Load,
+        source: SplitSource::Load {
+            peer_id: fsm.peer_id(),
+        },
     });
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
     handler.handle_msgs(&mut vec![Box::new(load_msg)]);
@@ -2600,6 +2642,70 @@ fn test_only_load_split_rejects_out_of_region_keys_early() {
         Ok(PdTask::AskBatchSplit { .. })
     ));
 
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_import_mode_suppresses_load_split_only() {
+    let _metrics = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (scheduler, mut tasks) = tikv_util::worker::dummy_scheduler();
+    let (mut fsm, mut ctx, _tmp_dir) = build_test_env(TestConfig {
+        pd_scheduler: Some(scheduler.clone()),
+    });
+    fsm.peer.raft_group.raft.state = Leader;
+    let epoch = fsm.peer.region().get_region_epoch().clone();
+    let peer_id = fsm.peer_id();
+    let split = |source, callback| {
+        PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+            region_epoch: epoch.clone(),
+            split_keys: vec![encode_bytes(b"k1")],
+            callback,
+            source,
+        })
+    };
+
+    ctx.global.importer.enter_import_mode().unwrap();
+    let split_failed = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+    let fallback_failed = LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cb = Callback::read(Box::new(move |resp| tx.send(resp).unwrap()));
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![split(SplitSource::Load { peer_id }, cb)],
+    );
+    let response = rx.try_recv().unwrap();
+    let header = response.response.get_header();
+    assert!(header.get_error().get_message().contains("import mode"));
+    let range =
+        raftstore::store::util::build_key_range(&encode_bytes(b"a"), &encode_bytes(b"z"), false);
+    PeerMsgHandler::new(&mut fsm, &mut ctx).on_schedule_half_split_key_range(
+        peer_id,
+        epoch.clone(),
+        range,
+    );
+    assert_eq!(scheduler.pending_tasks(), 0);
+    assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), split_failed + 1);
+    assert_eq!(
+        LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+        fallback_failed + 1
+    );
+
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![split(SplitSource::Schema, Callback::None)],
+    );
+    assert!(matches!(
+        tasks.recv_timeout(TASK_RECV_TIMEOUT).unwrap(),
+        Some(PdTask::AskBatchSplit {
+            reason: SplitReason::Admin,
+            ..
+        })
+    ));
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
@@ -2942,6 +3048,7 @@ fn test_half_split_range_respects_auto_split_disable_but_admin_can_split() {
         pd_scheduler: Some(pd_scheduler),
     });
     fsm.peer.raft_group.raft.state = Leader;
+    let peer_id = fsm.peer_id();
     let region = fsm.peer.region().clone();
     let epoch = region.get_region_epoch();
     let split_key = encode_bytes(b"m");
@@ -2968,14 +3075,17 @@ fn test_half_split_range_respects_auto_split_disable_but_admin_can_split() {
     let split_failed = LOAD_BASE_SPLIT_EVENT.split_failed.get();
     // With no buckets the range would dispatch SST work. With buckets it would
     // split at m.
-    PeerMsgHandler::new(&mut fsm, &mut ctx)
-        .on_schedule_half_split_key_range(epoch.clone(), key_range.clone());
+    PeerMsgHandler::new(&mut fsm, &mut ctx).on_schedule_half_split_key_range(
+        peer_id,
+        epoch.clone(),
+        key_range.clone(),
+    );
     fsm.peer.buckets = Some(pd_client::BucketStat {
         meta: Arc::new(bucket_meta),
         ..Default::default()
     });
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
-    handler.on_schedule_half_split_key_range(epoch.clone(), key_range.clone());
+    handler.on_schedule_half_split_key_range(peer_id, epoch.clone(), key_range.clone());
     CHECK_SPLIT_COUNTER.flush();
     assert_eq!(check_split.get(), checked);
     assert_eq!(LOAD_BASE_SPLIT_EVENT.fallback_bucket.get(), bucket);
@@ -2996,7 +3106,7 @@ fn test_half_split_range_respects_auto_split_disable_but_admin_can_split() {
             if split_keys == [split_key.clone()]
     ));
     validator.enable(region.get_id());
-    handler.on_schedule_half_split_key_range(epoch.clone(), key_range);
+    handler.on_schedule_half_split_key_range(peer_id, epoch.clone(), key_range);
     assert!(matches!(
         pd_tasks.recv_timeout(TASK_RECV_TIMEOUT).unwrap(),
         Some(PdTask::AskBatchSplit { reason: SplitReason::Load, split_keys, .. })
