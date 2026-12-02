@@ -2149,6 +2149,7 @@ dependencies = [
  "tracker",
  "url",
  "workspace-hack",
+ "yatp",
 ]
 
 [[package]]
@@ -10986,6 +10987,7 @@ dependencies = [
  "async-trait",
  "backtrace",
  "bincode",
+ "bitflags 1.3.2",
  "byteorder",
  "bytes",
  "case_macros",
@@ -11083,6 +11085,7 @@ dependencies = [
  "slog-global",
  "smallvec",
  "sst_importer",
+ "static_assertions",
  "strum 0.20.0",
  "sync_wrapper",
  "tempfile",
@@ -11271,6 +11274,7 @@ name = "tikv_util"
 version = "0.1.0"
 dependencies = [
  "arc-swap 1.7.1",
+ "async-channel",
  "async-speed-limit",
  "backtrace",
  "byteorder",
@@ -11281,6 +11285,7 @@ dependencies = [
  "cpu-time",
  "crc32fast",
  "crossbeam",
+ "dashmap 5.5.3",
  "derive_more",
  "error_code",
  "fail 0.5.0",
@@ -11321,6 +11326,7 @@ dependencies = [
  "slog-global",
  "slog-json",
  "slog-term",
+ "static_assertions",
  "sysinfo",
  "tempfile",
  "thiserror 1.0.44",

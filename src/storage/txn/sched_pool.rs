@@ -17,7 +17,7 @@ use collections::HashMap;
 use cpu_time::ThreadTime;
 use file_system::{IoType, set_io_type};
 use kvproto::{kvrpcpb::CommandPri, pdpb::QueryKind};
-use pd_client::{Feature, FeatureGate};
+use pd_client::{Feature, FeatureGate, keyspace::to_keyspace_name};
 use pin_project::pin_project;
 use prometheus::local::*;
 use raftstore::store::WriteStats;
@@ -25,9 +25,10 @@ use tikv_util::{
     sys::{SysQuota, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
     yatp_pool::{
-        self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceMetricsKey,
+        self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceMetricsKeyResolver,
         KeyspaceQueuePolicy, KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle,
         ScalableTokioRuntime, TaskMetadata, YatpKeyspaceFairQueue, YatpPoolBuilder,
+        keyspace_metrics_key_resolver,
     },
 };
 use tracker::TrackedFuture;
@@ -66,7 +67,7 @@ pub enum SchedPool {
         pool: FuturePool,
         fair_queue: Option<Arc<YatpKeyspaceFairQueue>>,
         fairness_config: SchedulerKeyspaceFairnessConfig,
-        keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
+        keyspace_metrics: Option<(Arc<KeyspaceMetrics>, KeyspaceMetricsKeyResolver)>,
     },
     Tokio {
         handle: ScalableTokioHandle,
@@ -164,8 +165,8 @@ impl SchedPool {
             pool_size,
             std::cmp::max(4, SysQuota::cpu_cores_quota() as usize),
         );
-        let keyspace_metrics =
-            enable_keyspace_metrics.then(|| yatp_pool::create_keyspace_metrics(name_prefix));
+        let keyspace_metrics = enable_keyspace_metrics
+            .then(|| yatp_pool::create_keyspace_metrics(name_prefix, to_keyspace_name));
         let mut builder = YatpPoolBuilder::new(SchedTicker {
             reporter: reporter.clone(),
         });
@@ -201,6 +202,8 @@ impl SchedPool {
         } else {
             (builder.build_future_pool(), None)
         };
+        let keyspace_metrics = keyspace_metrics
+            .map(|metrics| (metrics, keyspace_metrics_key_resolver(fair_queue.clone())));
         SchedPool::Yatp {
             pool,
             fair_queue,
@@ -324,13 +327,9 @@ impl SchedPool {
                 if fair_queue.is_none() && keyspace_metrics.is_none() {
                     return pool.spawn(tracked_future);
                 }
-                let metrics = keyspace_metrics.as_ref().map(|metrics| {
-                    metrics.clear_inactive_keyspace_metrics_if_needed();
-                    let key = match fair_queue {
-                        Some(queue) => queue.metrics_key(keyspace_id),
-                        None => KeyspaceMetricsKey::Keyspace(keyspace_id),
-                    };
-                    KeyspaceTaskObserver::new(metrics.get_keyspace_metrics(key))
+                let metrics = keyspace_metrics.as_ref().map(|(metrics, resolve_key)| {
+                    metrics.maintain_keyspace_metrics_if_needed();
+                    KeyspaceTaskObserver::new(metrics.clone(), keyspace_id, resolve_key.clone())
                 });
                 let recorder = fair_queue.as_ref().map(|queue| {
                     queue.maintain_queue_if_needed();

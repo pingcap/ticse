@@ -449,14 +449,14 @@ impl RfEngineCore {
     /// able to recover the new region. So we can call `add_dependent` after
     /// split to protect the raft log. After the new region is initially
     /// flushed or re-ingested or destroyed, call `remove_dependent` to
-    /// resume truncating the raft log.
-    pub fn add_dependent(&self, region_id: u64, dependent_id: u64) {
+    /// resume truncating the raft log. Returns true when a new edge was added.
+    pub fn add_dependent(&self, region_id: u64, dependent_id: u64) -> bool {
         let dependants = self.dependants.pin();
         let hs_ref = dependants.get_or_insert_with(region_id, || RwLock::new(HashSet::new()));
         let mut hs = hs_ref.write().unwrap();
         let newly_inserted = hs.insert(dependent_id);
         if !newly_inserted {
-            return;
+            return false;
         }
         let len = hs.len();
         drop(hs);
@@ -465,24 +465,30 @@ impl RfEngineCore {
             "{} add dependent {}, dependents_len {}",
             tag, dependent_id, len
         );
+        true
     }
 
     pub fn remove_dependent(&self, region_id: u64, dependent_id: u64) -> usize {
+        self.remove_dependent_with_status(region_id, dependent_id).0
+    }
+
+    /// Returns the number of remaining dependents and whether the edge existed.
+    pub fn remove_dependent_with_status(&self, region_id: u64, dependent_id: u64) -> (usize, bool) {
         let dependants = self.dependants.pin();
         dependants
             .get(&region_id)
             .map(|hs| {
-                let len = {
+                let (len, removed) = {
                     let mut hs = hs.write().unwrap();
-                    hs.remove(&dependent_id);
-                    hs.len()
+                    let removed = hs.remove(&dependent_id);
+                    (hs.len(), removed)
                 };
                 let tag = PeerTag::new(self.get_engine_id(), region_id);
                 info!(
                     "{} remove dependent {}, dependents_len {}",
                     tag, dependent_id, len
                 );
-                len
+                (len, removed)
             })
             .unwrap_or_default()
     }
@@ -1774,10 +1780,13 @@ mod tests {
         assert_eq!(count, 2);
 
         // Test `add_dependent` and `remove_dependent`.
-        engine.add_dependent(1, 1);
+        assert!(engine.add_dependent(1, 1));
+        assert!(!engine.add_dependent(1, 1));
         let dependants = engine.dependants.pin();
         assert!(dependants.get(&1).unwrap().read().unwrap().contains(&1));
-        engine.remove_dependent(1, 1);
+        assert_eq!(engine.remove_dependent_with_status(1, 2), (1, false));
+        assert_eq!(engine.remove_dependent_with_status(1, 1), (0, true));
+        assert_eq!(engine.remove_dependent_with_status(1, 1), (0, false));
         assert!(!dependants.get(&1).unwrap().read().unwrap().contains(&1));
     }
 
@@ -2240,6 +2249,67 @@ mod tests {
         // get_region_peer_map should pick peer 7 for region 20.
         let map = engine.get_region_peer_map();
         assert_eq!(map.get(&20), Some(&7), "peer 7 should override peer 5");
+    }
+
+    #[test]
+    fn test_region_peer_map_recovery_ignores_cross_keyspace_persist_order() {
+        for old_destroyed in [false, true] {
+            for new_destroyed in [false, true] {
+                for reverse in [false, true] {
+                    for merged in [false, true] {
+                        let dir = tempfile::tempdir().unwrap();
+                        let mut cfg = Config::new(16 * 1024 * 1024);
+                        cfg.disable_compaction = true;
+                        let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+                        let mut batches = Vec::new();
+                        // A new peer incarnation may have different keyspace attribution.
+                        // Recovery must choose the higher peer ID, not the last WAL record.
+                        for (peer_id, keyspace_id, destroyed) in
+                            [(10, 42, old_destroyed), (20, 44, new_destroyed)]
+                        {
+                            let mut wb = WriteBatch::new();
+                            wb.append_raft_log(
+                                peer_id,
+                                100,
+                                keyspace_id,
+                                &new_raft_entry(EntryType::EntryNormal, 1, 1, b"data", 0),
+                            );
+                            if destroyed {
+                                wb.truncate_raft_log(peer_id, 100, keyspace_id, TRUNCATE_ALL_INDEX);
+                            }
+                            engine.apply(&wb);
+                            batches.push(wb);
+                        }
+                        if reverse {
+                            batches.reverse();
+                        }
+                        if merged {
+                            let mut combined = WriteBatch::new();
+                            for wb in batches {
+                                combined.merge_write_batch(wb);
+                            }
+                            engine.persist(combined).unwrap();
+                        } else {
+                            for wb in batches {
+                                engine.persist(wb).unwrap();
+                            }
+                        }
+                        let expected = if new_destroyed { None } else { Some(20) };
+                        assert_eq!(engine.get_region_peer_map().get(&100).copied(), expected);
+                        engine.stop_worker(false);
+                        drop(engine);
+
+                        let reopened = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+                        assert_eq!(
+                            reopened.get_region_peer_map().get(&100).copied(),
+                            expected,
+                            "old_destroyed={old_destroyed}, new_destroyed={new_destroyed}, reverse={reverse}, merged={merged}"
+                        );
+                        reopened.stop_worker(true);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

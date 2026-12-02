@@ -10,6 +10,10 @@ To add or update panels on the dashboard, make your changes in
 
 Please avoid manually modifying `tikv_details.json`.
 
+The **Raft IO Keyspace Fairness** row shows per-Store and per-keyspace queues,
+scheduling charges, sampled persist latency, barriers, and batch sizes. See the
+[metrics contract](../../doc/features/raft-io-keyspace-fairness.md#metrics).
+
 ## Keyspace scheduler panels
 
 The **Scheduler Keyspace Metrics** row in TiKV Details uses
