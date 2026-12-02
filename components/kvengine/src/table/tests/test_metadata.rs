@@ -144,8 +144,8 @@ async fn test_merge_metadata_filter_and_stats_do_not_read_payload() {
 #[maybe_async::test]
 async fn test_merge_returns_child_seek_error() {
     let children = [false, true]
-        .into_iter()
-        .map(|fail_seek| {
+        .iter()
+        .map(|&fail_seek| {
             Box::new(MetadataOnlyIterator {
                 key_index: 0,
                 version_index: 0,
