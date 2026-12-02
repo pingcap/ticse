@@ -2116,12 +2116,14 @@ impl Engine {
                 delete.set_level(0);
                 delete.set_cf(-1);
                 deletes.push(delete);
-            } else if del_prefixes
-                .inner_delete_bounds()
-                .any(|bound| t.has_data_in_bound(bound))
-            {
-                overlaps.push((t.id(), 0, -1));
-                total_size += t.size();
+            } else {
+                for bound in del_prefixes.inner_delete_bounds() {
+                    if t.has_data_in_bound(bound)? {
+                        overlaps.push((t.id(), 0, -1));
+                        total_size += t.size();
+                        break;
+                    }
+                }
             }
         }
         for cf in 0..NUM_CFS {
@@ -2138,7 +2140,7 @@ impl Engine {
                         deletes.push(delete);
                     } else if t
                         .has_any_overlap_async(del_prefixes.inner_delete_bounds())
-                        .await
+                        .await?
                     {
                         overlaps.push((t.id(), lh.level as u32, cf as i32));
                         total_size += t.size();

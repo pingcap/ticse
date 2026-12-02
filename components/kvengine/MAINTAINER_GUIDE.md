@@ -460,6 +460,8 @@ Why:
 
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
+- Row point reads and range probes carry misses, empty ranges and absent
+  conflicts in the successful `Result` value.
 - Sample the published write sequence around `ShardData` acquisition and retry
   if it changes. Otherwise a concurrent switch can pair an old sequence with a
   new empty writable generation, whose zero watermark cannot reveal that write.

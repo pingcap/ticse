@@ -157,7 +157,7 @@ impl SsTable {
         mut key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
-    ) -> table::Value {
+    ) -> Result<table::Value> {
         // For small value on level 3, load the filter is not cost-effective.
         // TODO: avoid build filter on level 3 small value table.
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
@@ -166,27 +166,27 @@ impl SsTable {
         if self.filter_size() > 0 && !skip_filter {
             let filter = self.get_filter();
             if !filter.contains(&key_hash) {
-                return table::Value::new();
+                return Ok(table::Value::new());
             }
         }
         let mut it = self.new_iterator(false, true);
         it.seek(key).await.expect("seek SST");
         if !it.valid() || key != it.key() {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         while it.value().version > version {
             if !next_version!(it)
                 .await
                 .expect("SST version navigation failed")
             {
-                return table::Value::new();
+                return Ok(table::Value::new());
             }
         }
         // Reconstruct the value to avoid the lifetime issue.
         let val = it.value();
         out_val_owner.resize(val.encoded_size(), 0);
         val.encode(out_val_owner.as_mut_slice());
-        Value::decode(out_val_owner.as_slice())
+        Ok(Value::decode(out_val_owner.as_slice()))
     }
 
     fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
@@ -198,43 +198,43 @@ impl SsTable {
     }
 
     #[maybe_async::both]
-    async fn check_overlap_by_seek(&self, data_bound: DataBound<'_>) -> bool {
+    async fn check_overlap_by_seek(&self, data_bound: DataBound<'_>) -> Result<bool> {
         let mut it = self.new_iterator(false, true);
         it.seek(data_bound.lower_bound).await.expect("seek SST");
         if !it.valid() {
-            return it.error().is_some();
+            return Ok(it.error().is_some());
         }
-        !data_bound.less_than_key(it.key())
+        Ok(!data_bound.less_than_key(it.key()))
     }
 
     #[maybe_async::both]
-    pub async fn has_overlap(&self, data_bound: DataBound<'_>) -> bool {
+    pub async fn has_overlap(&self, data_bound: DataBound<'_>) -> Result<bool> {
         if !self.data_bound().overlap_bound(data_bound) {
-            return false;
+            return Ok(false);
         }
         self.check_overlap_by_seek(data_bound).await
     }
 
     /// Used when seek on async tables is expensive and strictly overlapped is
     /// not necessary.
-    pub fn has_overlap_loose(&self, data_bound: DataBound<'_>) -> bool {
+    pub fn has_overlap_loose(&self, data_bound: DataBound<'_>) -> Result<bool> {
         if !self.data_bound().overlap_bound(data_bound) {
-            return false;
+            return Ok(false);
         }
-        !self.is_sync() || self.check_overlap_by_seek(data_bound)
+        Ok(!self.is_sync() || self.check_overlap_by_seek(data_bound)?)
     }
 
     #[maybe_async::both]
     pub async fn has_any_overlap<'a>(
         &self,
         bounds: impl std::iter::Iterator<Item = DataBound<'a>>,
-    ) -> bool {
+    ) -> Result<bool> {
         for bound in bounds {
-            if self.has_overlap(bound).await {
-                return true;
+            if self.has_overlap(bound).await? {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     #[maybe_async::both]
@@ -245,17 +245,17 @@ impl SsTable {
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
-    ) -> table::Value {
+    ) -> Result<table::Value> {
         if self.max_ts <= version {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         let val = self
             .get(key, u64::MAX, key_hash, out_val_owner, level)
-            .await;
+            .await?;
         if val.version > version {
-            return val;
+            return Ok(val);
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     pub(crate) fn clone_smallest(&self) -> Bytes {
@@ -2834,7 +2834,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .unwrap();
             assert!(!v.is_empty())
         }
         for i in 8000..10000 {
@@ -2849,7 +2850,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .unwrap();
             assert!(v.is_empty())
         }
     }
@@ -2879,7 +2881,8 @@ mod tests {
                     &mut owned_value,
                     1,
                 )
-                .await;
+                .await
+                .unwrap();
             assert_eq!(got.get_value(), value.as_bytes());
         }
     }
@@ -3138,7 +3141,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .unwrap();
             if !val.is_empty() {
                 assert!(val.version <= ver);
             }
@@ -3412,7 +3416,7 @@ mod tests {
                 upper_bound,
                 upper_inclusive,
             };
-            let has_overlap = t.has_overlap(data_bound).await;
+            let has_overlap = t.has_overlap(data_bound).await.unwrap();
             assert_eq!(
                 has_overlap, expected,
                 "case: {} {} {} {}",
@@ -3450,14 +3454,14 @@ mod tests {
                 upper_inclusive,
             };
 
-            let has_overlap = t_sync.has_overlap_loose(data_bound);
+            let has_overlap = t_sync.has_overlap_loose(data_bound).unwrap();
             assert_eq!(
                 has_overlap, sync_expected,
                 "sync case: {} {} {} {}",
                 lower, upper, upper_inclusive, sync_expected
             );
 
-            let has_overlap = t_async.has_overlap_loose(data_bound);
+            let has_overlap = t_async.has_overlap_loose(data_bound).unwrap();
             assert_eq!(
                 has_overlap, async_expected,
                 "async case: {} {} {} {}",
