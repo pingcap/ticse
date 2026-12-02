@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::Future,
     mem,
     pin::Pin,
@@ -49,13 +49,15 @@ pub struct SchedLocalMetrics {
 }
 
 thread_local! {
-    static TLS_SCHED_METRICS: RefCell<SchedLocalMetrics> = RefCell::new(
-        SchedLocalMetrics {
+    static TLS_SCHED_METRICS_INITIALIZED: Cell<bool> = const { Cell::new(false) };
+    static TLS_SCHED_METRICS: RefCell<SchedLocalMetrics> = {
+        TLS_SCHED_METRICS_INITIALIZED.set(true);
+        RefCell::new(SchedLocalMetrics {
             local_scan_details: HashMap::default(),
             command_keyread_histogram_vec: KV_COMMAND_KEYREAD_HISTOGRAM_VEC.local(),
-            local_write_stats:WriteStats::default(),
-        }
-    );
+            local_write_stats: WriteStats::default(),
+        })
+    };
 
     static TLS_FEATURE_GATE: RefCell<FeatureGate> = RefCell::new(latest_feature_gate());
 
@@ -387,6 +389,11 @@ pub fn tls_collect_scan_details(cmd: &'static str, stats: &Statistics) {
             .or_default()
             .add(stats);
     });
+}
+
+/// Checks whether this thread has collected scheduler metrics.
+pub(crate) fn tls_metrics_initialized() -> bool {
+    TLS_SCHED_METRICS_INITIALIZED.get()
 }
 
 pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {

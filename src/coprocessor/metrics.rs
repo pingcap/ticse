@@ -1,7 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cell::RefCell, mem, sync::Arc};
+use std::{cell::RefCell, mem, num::NonZeroU64, sync::Arc};
 
 use collections::HashMap;
 use kvproto::pdpb::QueryKind;
@@ -9,7 +9,7 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, RegionPeerId, util::build_key_range};
+use raftstore::store::{ReadStats, RegionPeerId, next_read_stats_source_id, util::build_key_range};
 use tikv_util::memory::MemoryQuota;
 
 use crate::{
@@ -252,6 +252,7 @@ lazy_static! {
 pub struct CopLocalMetrics {
     local_scan_details: HashMap<ReqTag, Statistics>,
     local_read_stats: ReadStats,
+    source_id: NonZeroU64,
     read_stats_window_start: tikv_util::time::Instant,
 }
 
@@ -279,6 +280,7 @@ thread_local! {
         CopLocalMetrics {
             local_scan_details: HashMap::default(),
             local_read_stats: ReadStats::default(),
+            source_id: next_read_stats_source_id(),
             read_stats_window_start: tikv_util::time::Instant::now_coarse(),
         }
     );
@@ -339,6 +341,7 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
         // Report PD metrics
         if !m.local_read_stats.is_empty() {
             let mut read_stats = mem::take(&mut m.local_read_stats);
+            read_stats.source_id = Some(m.source_id);
             read_stats.set_report_interval(report_interval);
             reporter.report_read_stats(read_stats);
         }
@@ -388,9 +391,12 @@ pub fn tls_collect_query(
     TLS_COP_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         if load_based_split_enabled {
-            let key_range = build_key_range(start_key, end_key, false);
-            m.local_read_stats
-                .add_query_num(peer, key_range, QueryKind::Coprocessor);
+            m.local_read_stats.add_sampled_queries(
+                peer,
+                QueryKind::Coprocessor,
+                std::iter::once(()),
+                |_| build_key_range(start_key, end_key, false),
+            );
         } else {
             m.local_read_stats
                 .add_query_count(peer, QueryKind::Coprocessor, 1);

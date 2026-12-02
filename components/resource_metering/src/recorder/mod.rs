@@ -351,7 +351,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        TagInfos,
+        ReadCpuTag, TagInfos,
         recorder::localstorage::{LocalStorage, LocalStorageRef},
     };
 
@@ -377,7 +377,13 @@ mod tests {
             records: &mut RawRecords,
             _thread_stores: &mut HashMap<Pid, LocalStorage>,
         ) {
-            let tag = Arc::new(TagInfos::new(0, 0, 0, vec![], [1].to_vec().into()));
+            let tag = Arc::new(TagInfos::new(
+                0,
+                0,
+                0,
+                ReadCpuTag::Excluded,
+                [1].to_vec().into(),
+            ));
             records.records.entry(tag).or_default().cpu_time = 2;
         }
 

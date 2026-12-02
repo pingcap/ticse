@@ -257,11 +257,6 @@ fn decide_bucket_split(
     bucket_meta: Option<&BucketMeta>,
     raw_range: &KeyRange,
 ) -> BucketSplitDecision {
-    if !raw_range.get_start_key().is_empty() && raw_range.get_start_key() == raw_range.get_end_key()
-    {
-        return BucketSplitDecision::NoCandidate;
-    }
-
     // A range recorded before the PD refresh may no longer overlap this
     // Region. Reject it before selecting from current buckets or SSTs.
     let Some((start, end)) = intersect_raw_range(region, raw_range) else {
@@ -292,18 +287,14 @@ fn decide_bucket_split(
 
     // The first and last entries are Region bounds, not split candidates.
     let internal_keys = &keys[1..keys.len() - 1];
-    if end.is_empty() || start < end {
-        let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
-        let last = if end.is_empty() {
-            internal_keys.len()
-        } else {
-            internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
-        };
-        if first < last {
-            return BucketSplitDecision::SplitKey(
-                internal_keys[first + (last - first) / 2].clone(),
-            );
-        }
+    let first = internal_keys.partition_point(|key| key.as_slice() <= start.as_slice());
+    let last = if end.is_empty() {
+        internal_keys.len()
+    } else {
+        internal_keys.partition_point(|key| key.as_slice() < end.as_slice())
+    };
+    if first < last {
+        return BucketSplitDecision::SplitKey(internal_keys[first + (last - first) / 2].clone());
     }
 
     // No bucket key sits inside the hot span. Try SST metadata in that span
@@ -322,6 +313,9 @@ fn check_sst_for_encoded_range(
     else {
         return BucketSplitDecision::NoCandidate;
     };
+    if resource_metering::is_raw_point_range(&start_key, &end_key) {
+        return BucketSplitDecision::NoCandidate;
+    }
     BucketSplitDecision::CheckSst {
         start_key,
         end_key,
@@ -829,8 +823,8 @@ impl<'a> PeerMsgHandler<'a> {
                     }
                     let source = match cmd.kind {
                         RaftCommandKind::Default => ProposalSource::Other,
-                        RaftCommandKind::InlineMvcc => ProposalSource::InlineMvcc,
                         RaftCommandKind::LoadSplit => ProposalSource::LoadSplit,
+                        RaftCommandKind::InlineMvcc => ProposalSource::InlineMvcc,
                     };
                     self.propose_raft_command_impl(
                         cmd.request,
@@ -2398,12 +2392,18 @@ impl<'a> PeerMsgHandler<'a> {
         // not. If it's not a leader, the proposing command log entry can't be
         // committed.
 
-        // Import mode can change while PD allocates the split IDs.
-        if source == ProposalSource::LoadSplit
-            && self.ctx.global.importer.get_mode() == SwitchMode::Import
-        {
-            cb.invoke_with_response(message_error("skip load-based split during import mode"));
-            return;
+        if source == ProposalSource::LoadSplit {
+            let global = &self.ctx.global;
+            if global.importer.get_mode() == SwitchMode::Import {
+                cb.invoke_with_response(message_error("skip load-based split during import mode"));
+                return;
+            }
+            if global.split_validator.is_disabled(self.region_id()) {
+                cb.invoke_with_response(message_error(
+                    "skip load-based split because auto split is disabled",
+                ));
+                return;
+            }
         }
 
         let mut resp = RaftCmdResponse::default();
@@ -2574,7 +2574,7 @@ impl<'a> PeerMsgHandler<'a> {
                 fallback_key,
             } => {
                 CHECK_SPLIT_COUNTER.all.inc();
-                let task = SplitCheckTask::ApproximateHalfSplit {
+                let task = SplitCheckTask {
                     region_id,
                     peer_id,
                     region_epoch,
@@ -2852,6 +2852,17 @@ impl<'a> PeerMsgHandler<'a> {
                 if self.ctx.global.importer.get_mode() == SwitchMode::Import =>
             {
                 Err(box_err!("skip load-based split during import mode"))
+            }
+            SplitSource::Load { .. }
+                if self
+                    .ctx
+                    .global
+                    .split_validator
+                    .is_disabled(self.region_id()) =>
+            {
+                Err(box_err!(
+                    "skip load-based split because auto split is disabled"
+                ))
             }
             _ => self.validate_split_region(&region_epoch, &split_keys),
         };
@@ -5178,7 +5189,7 @@ mod tests {
         let (region, buckets) = region_with_buckets(&keys);
 
         assert_eq!(
-            decide_bucket_split(&region, Some(&buckets), &raw_range(b"e", b"e")),
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"e", b"e\0")),
             BucketSplitDecision::NoCandidate
         );
         assert_eq!(
@@ -5187,6 +5198,12 @@ mod tests {
         );
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"z", b"z")),
+            BucketSplitDecision::NoCandidate
+        );
+        let keys = [b"e", b"m", b"z"].map(|key| key.to_vec());
+        let (region, buckets) = region_with_buckets(&keys);
+        assert_eq!(
+            decide_bucket_split(&region, Some(&buckets), &raw_range(b"a", b"e\0")),
             BucketSplitDecision::NoCandidate
         );
     }

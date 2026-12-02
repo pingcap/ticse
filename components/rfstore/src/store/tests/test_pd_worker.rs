@@ -806,7 +806,7 @@ pub(crate) fn deliver_region_stats(
     use kvproto::pdpb::QueryKind;
     use pd_client::BucketMeta;
     use raftstore::store::{FlowStatistics, ReadStats, WriteStats};
-    use resource_metering::{RawRecord, RawRecords, TagInfos, ThreadPoolType};
+    use resource_metering::{RawRecord, RawRecords, ReadCpuTag, TagInfos, ThreadPoolType};
     use tikv_util::worker::Runnable;
 
     let mut read_stats = ReadStats::default();
@@ -845,7 +845,7 @@ pub(crate) fn deliver_region_stats(
                 store_id,
                 peer.region_id,
                 peer.peer_id,
-                vec![(b"a".to_vec(), b"z".to_vec())],
+                ReadCpuTag::Span(b"a".as_slice().into(), b"z".as_slice().into()),
                 Arc::default(),
             ));
             raw_records.records.insert(tag, record);

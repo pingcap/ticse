@@ -1,7 +1,16 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::HashMap, convert::TryFrom, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    convert::TryFrom,
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use kvproto::{
     kvrpcpb::{Context, KeyRange},
@@ -17,6 +26,8 @@ use crate::store::worker::{
     split_config::{DEFAULT_SAMPLE_NUM, get_sample_num},
 };
 
+const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
 // RegionInfo maintains up to sample_num key ranges by reservoir sampling and
 // tracks query and flow statistics.
 #[derive(Debug, Clone)]
@@ -25,7 +36,8 @@ pub struct RegionInfo {
     pub query_stats: QueryStats,
     pub key_ranges: Vec<KeyRange>,
     pub flow: FlowStatistics,
-    report_interval: Duration,
+    /// Wall-clock interval covered by these counters.
+    pub report_interval: Duration,
 }
 
 impl RegionInfo {
@@ -35,58 +47,58 @@ impl RegionInfo {
             query_stats: QueryStats::default(),
             key_ranges: Vec::new(),
             flow: FlowStatistics::default(),
-            report_interval: Duration::from_secs(1),
+            report_interval: DEFAULT_REPORT_INTERVAL,
         }
     }
 
     pub fn get_read_qps(&self) -> usize {
-        self.normalize_per_second(self.query_stats.get_read_query_num() as u128)
+        Self::normalize_per_second(
+            self.query_stats.get_read_query_num() as u128,
+            self.report_interval,
+        )
     }
 
     /// Returns the read bytes normalized to a one-second reporting interval.
     pub fn get_read_bytes_per_sec(&self) -> usize {
-        self.normalize_per_second(self.flow.read_bytes as u128)
+        Self::normalize_per_second(self.flow.read_bytes as u128, self.report_interval)
     }
 
-    fn normalize_per_second(&self, value: u128) -> usize {
-        let duration_nanos = self.report_interval.as_nanos();
-        if duration_nanos == 0 {
-            return value.min(usize::MAX as u128) as usize;
+    /// Converts accumulated observations into a rate for the reporting window.
+    pub fn normalize_per_second(value: u128, interval: Duration) -> usize {
+        if interval < Duration::from_millis(1) {
+            return 0;
         }
         let value_per_sec =
-            value.saturating_mul(Duration::from_secs(1).as_nanos()) / duration_nanos;
+            value.saturating_mul(Duration::from_secs(1).as_nanos()) / interval.as_nanos();
         value_per_sec.min(usize::MAX as u128) as usize
     }
 
-    pub fn get_key_ranges_mut(&mut self) -> &mut Vec<KeyRange> {
-        &mut self.key_ranges
-    }
-
-    fn add_key_ranges(&mut self, key_ranges: Vec<KeyRange>) {
-        self.add_key_ranges_with_rng(key_ranges, &mut rand::thread_rng());
-    }
-
-    fn add_key_ranges_with_rng<R: Rng + ?Sized>(&mut self, key_ranges: Vec<KeyRange>, rng: &mut R) {
-        if !key_ranges.is_empty() && self.key_ranges.capacity() == 0 {
+    fn sample_key_ranges<T>(
+        &mut self,
+        observations: impl ExactSizeIterator<Item = T>,
+        mut build: impl FnMut(T) -> KeyRange,
+        rng: &mut impl Rng,
+    ) {
+        if observations.len() != 0 && self.key_ranges.capacity() == 0 {
             // Most Regions only see flow or query-count updates. Allocate the
             // reservoir only when range sampling is actually enabled.
             self.key_ranges
                 .reserve(self.sample_num.min(DEFAULT_SAMPLE_NUM));
         }
-        for (i, key_range) in key_ranges.into_iter().enumerate() {
+        for (i, observation) in observations.enumerate() {
             // Reservoir weights are based on the raw number of observations.
             // Rate normalization is only for load-threshold evaluation.
             let n = usize::try_from(self.query_stats.get_read_query_num())
                 .unwrap_or(usize::MAX)
                 .saturating_add(i);
             if self.key_ranges.len() < self.sample_num {
-                self.key_ranges.push(key_range);
+                self.key_ranges.push(build(observation));
             } else {
                 // This is the (n + 1)th observation, so it must be selected with
                 // probability sample_num / (n + 1).
                 let j = rng.gen_range(0..=n);
                 if j < self.sample_num {
-                    self.key_ranges[j] = key_range;
+                    self.key_ranges[j] = build(observation);
                 }
             }
         }
@@ -121,15 +133,13 @@ impl From<&Context> for RegionPeerId {
 #[derive(Clone, Debug)]
 pub struct ReadStats {
     // Keep observations for different peers in the same Region separate.
-    // There are four methods that can insert a `RegionInfo` into the map:
-    //   1. add_query_num
-    //   2. add_query_num_batch
-    //   3. add_query_count
-    //   4. add_flow
-    // The count-only and flow methods do not update `key_ranges`, so callers
-    // must handle a `RegionInfo` without sampled ranges.
     pub region_infos: HashMap<RegionPeerId, RegionInfo>,
     pub sample_num: usize,
+    /// Identifies successive reporting windows from the same producer.
+    pub source_id: Option<NonZeroU64>,
+    /// Duration of this reporting window, including time with no reads for a
+    /// peer.
+    pub report_interval: Duration,
     pub region_buckets: HashMap<RegionPeerId, BucketStat>,
 }
 
@@ -139,27 +149,28 @@ impl ReadStats {
             region_infos: HashMap::default(),
             region_buckets: HashMap::default(),
             sample_num,
+            source_id: None,
+            report_interval: DEFAULT_REPORT_INTERVAL,
         }
     }
 
-    pub fn add_query_num(&mut self, peer: RegionPeerId, key_range: KeyRange, kind: QueryKind) {
-        self.add_query_num_batch(peer, vec![key_range], kind);
-    }
-
-    pub fn add_query_num_batch(
+    /// Records every observation and builds ranges only for reservoir
+    /// selections.
+    pub fn add_sampled_queries<T>(
         &mut self,
         peer: RegionPeerId,
-        key_ranges: Vec<KeyRange>,
         kind: QueryKind,
+        observations: impl ExactSizeIterator<Item = T>,
+        build: impl FnMut(T) -> KeyRange,
     ) {
         let sample_num = self.sample_num;
-        let query_num = key_ranges.len() as u64;
+        let query_num = observations.len() as u64;
         let region_info = self
             .region_infos
             .entry(peer)
             .or_insert_with(|| RegionInfo::new(sample_num));
         if is_read_query(kind) {
-            region_info.add_key_ranges(key_ranges);
+            region_info.sample_key_ranges(observations, build, &mut rand::thread_rng());
         }
         region_info.add_query_num(kind, query_num);
     }
@@ -231,6 +242,7 @@ impl ReadStats {
     /// duration before reporting so query and byte rates can be normalized
     /// consistently.
     pub fn set_report_interval(&mut self, report_interval: Duration) {
+        self.report_interval = report_interval;
         for region_info in self.region_infos.values_mut() {
             region_info.report_interval = report_interval;
         }
@@ -239,12 +251,14 @@ impl ReadStats {
 
 impl Default for ReadStats {
     fn default() -> ReadStats {
-        ReadStats {
-            sample_num: get_sample_num(),
-            region_infos: HashMap::default(),
-            region_buckets: HashMap::default(),
-        }
+        Self::with_sample_num(get_sample_num())
     }
+}
+
+/// Allocates an identity for a producer of read statistics windows.
+pub fn next_read_stats_source_id() -> NonZeroU64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NonZeroU64::new(NEXT_ID.fetch_add(1, Ordering::Relaxed)).unwrap()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -271,15 +285,74 @@ pub enum SplitConfigChange {
 
 #[cfg(test)]
 mod tests {
-    use rand::rngs::mock::StepRng;
+    use rand::{
+        SeedableRng,
+        rngs::{StdRng, mock::StepRng},
+    };
 
     use super::*;
+
+    fn range_for_sample(sample: u8) -> KeyRange {
+        let mut range = KeyRange::default();
+        range.set_start_key(vec![sample]);
+        range
+    }
+
+    #[test]
+    fn test_presampled_reservoir_matches_eager_observations() {
+        let mut eager = RegionInfo::new(5);
+        let mut lazy = RegionInfo::new(5);
+        let mut eager_rng = StdRng::seed_from_u64(42);
+        let mut lazy_rng = eager_rng.clone();
+        let mut built = 0;
+        for i in 0..100u8 {
+            eager.sample_key_ranges(
+                std::iter::once(range_for_sample(i)),
+                |range| range,
+                &mut eager_rng,
+            );
+            lazy.sample_key_ranges(
+                std::iter::once(i),
+                |i| {
+                    built += 1;
+                    range_for_sample(i)
+                },
+                &mut lazy_rng,
+            );
+            assert_eq!(eager.key_ranges, lazy.key_ranges);
+            eager.add_query_num(QueryKind::Get, 1);
+            lazy.add_query_num(QueryKind::Get, 1);
+        }
+        assert!((5..100).contains(&built));
+    }
+
+    #[test]
+    fn test_sample_key_ranges_batch_matches_sequential_observations() {
+        let mut sequential = RegionInfo::new(5);
+        let mut batched = RegionInfo::new(5);
+        let mut sequential_rng = StdRng::seed_from_u64(42);
+        let mut batch_rng = sequential_rng.clone();
+        for batch in [0..3, 3..23, 23..100] {
+            for i in batch.clone() {
+                sequential.sample_key_ranges(
+                    std::iter::once(i),
+                    range_for_sample,
+                    &mut sequential_rng,
+                );
+                sequential.add_query_num(QueryKind::Get, 1);
+            }
+            let count = batch.len() as u64;
+            batched.sample_key_ranges(batch, range_for_sample, &mut batch_rng);
+            batched.add_query_num(QueryKind::Get, count);
+            assert_eq!(batched.key_ranges, sequential.key_ranges);
+        }
+    }
 
     #[test]
     fn test_read_qps_uses_report_interval() {
         let peer = RegionPeerId::new(1, 2);
         let mut read_stats = ReadStats::with_sample_num(1);
-        read_stats.add_query_num_batch(peer, vec![KeyRange::default(); 6], QueryKind::Get);
+        read_stats.add_query_count(peer, QueryKind::Get, 6);
         read_stats
             .region_infos
             .get_mut(&peer)
@@ -306,7 +379,7 @@ mod tests {
         assert_eq!(region_info.sample_num, usize::MAX);
         assert_eq!(region_info.key_ranges.capacity(), 0);
 
-        region_info.add_key_ranges(vec![KeyRange::default()]);
+        region_info.sample_key_ranges(0..1, range_for_sample, &mut rand::thread_rng());
 
         assert_eq!(region_info.key_ranges.capacity(), DEFAULT_SAMPLE_NUM);
     }
@@ -336,7 +409,11 @@ mod tests {
         // [0, 1] range, so the second observation is not placed in a reservoir of one.
         // An exclusive [0, 1) range would always replace the first observation.
         let mut rng = StepRng::new(1 << 63, 0);
-        region_info.add_key_ranges_with_rng(vec![first.clone(), second], &mut rng);
+        region_info.sample_key_ranges(
+            IntoIterator::into_iter([first.clone(), second]),
+            |range| range,
+            &mut rng,
+        );
 
         assert_eq!(region_info.key_ranges, vec![first]);
     }
