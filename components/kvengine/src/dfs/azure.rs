@@ -41,10 +41,10 @@ use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
-    Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options,
-    ReservableWriter, STORAGE_CLASS_DEFAULT, STORAGE_CLASS_GLACIER_IR,
+    AZURE_REFRESH_OBJECT_SIZE_LIMIT, Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_THROUGHPUT,
+    MetricsFileType, Options, ReservableWriter, STORAGE_CLASS_DEFAULT, STORAGE_CLASS_GLACIER_IR,
     STORAGE_CLASS_INTELLIGENT_TIERING, STORAGE_CLASS_STANDARD, STORAGE_CLASS_STANDARD_IA,
-    StorageClass,
+    StorageClass, check_refresh_object_size,
     config::{AzureConfig, Config, ConnOptions},
     get_file_type_from_key,
 };
@@ -479,13 +479,20 @@ impl AzureFsCore {
     }
 
     async fn object_size_inner(&self, key: &str) -> crate::dfs::Result<u64> {
+        Ok(self.head_object_inner(key).await?.size)
+    }
+
+    async fn head_object_inner(&self, key: &str) -> crate::dfs::Result<crate::dfs::HeadObject> {
         let result = self
             .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
                 self.blob_client(key).get_properties().await
             })
             .await;
         match result {
-            Ok(resp) => Ok(resp.blob.properties.content_length),
+            Ok(resp) => Ok(crate::dfs::HeadObject {
+                last_modified: azure_core::date::to_rfc3339(&resp.blob.properties.last_modified),
+                size: resp.blob.properties.content_length,
+            }),
             Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => {
                 Err(Error::NoSuchKey(key.to_string()))
             }
@@ -1046,6 +1053,11 @@ impl Dfs for AzureFs {
         self.object_size_inner(&key).await
     }
 
+    async fn head_object(&self, key: &str) -> crate::dfs::Result<crate::dfs::HeadObject> {
+        let object_key = format!("{}/{}", self.prefix, key);
+        self.head_object_inner(&object_key).await
+    }
+
     async fn list_folders(
         &self,
         prefix: &str,
@@ -1129,6 +1141,33 @@ impl Dfs for AzureFs {
         _target_storage_class: Option<&str>,
     ) -> crate::dfs::Result<()> {
         self.raw_copy_object_inner(source_key, target_key).await
+    }
+
+    async fn refresh_object_timestamp(&self, key: &str, size: u64) -> crate::dfs::Result<()> {
+        if self.read_only {
+            return Err(Error::Other("refresh_object_timestamp: read only".into()));
+        }
+        check_refresh_object_size(key, size, AZURE_REFRESH_OBJECT_SIZE_LIMIT)?;
+        // Use the blob's own URL as copy source so Azure path encoding does not
+        // depend on S3-style copy-source headers.
+        //
+        // Tags are unsupported: sync copy defaults to REPLACE with no
+        // `x-ms-tags`, so any existing tags would be dropped. Callers must only
+        // refresh untagged objects (e.g. store_backup snapshot / WAL).
+        //
+        // Object-level SSE is unsupported. Access tier matches `put_objects`:
+        // no explicit tier is set (same as that upload path).
+        let object_key = format!("{}/{}", self.prefix, key);
+        let blob = self.blob_client(&object_key);
+        let source_url = blob
+            .url()
+            .map_err(|e| Error::Other(format!("refresh_object_timestamp source url: {}", e)))?;
+        self.timeout_or_io_err(self.opts.dispatch_timeout.0, async {
+            blob.copy_from_url(source_url).is_synchronous(true).await
+        })
+        .await
+        .map_err(|e| Error::Other(format!("refresh_object_timestamp: {}", e)))?;
+        Ok(())
     }
 }
 
@@ -1229,6 +1268,7 @@ mod tests {
     };
 
     use bytes::Bytes;
+    use chrono::DateTime;
     use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCache, ObjectCacheWithHook};
     use rand::Rng;
     use tokio::runtime::Runtime;
@@ -1276,6 +1316,29 @@ mod tests {
         assert_eq!(
             build_list_start_from("root/prefix/", "obj-001"),
             Some("root/prefix/obj-001".to_string())
+        );
+    }
+
+    #[test]
+    fn test_check_refresh_object_size_azure_limit() {
+        use crate::dfs::{AZURE_REFRESH_OBJECT_SIZE_LIMIT, check_refresh_object_size};
+
+        check_refresh_object_size(
+            "k",
+            AZURE_REFRESH_OBJECT_SIZE_LIMIT,
+            AZURE_REFRESH_OBJECT_SIZE_LIMIT,
+        )
+        .unwrap();
+        let err = check_refresh_object_size(
+            "k",
+            AZURE_REFRESH_OBJECT_SIZE_LIMIT + 1,
+            AZURE_REFRESH_OBJECT_SIZE_LIMIT,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("too large to refresh"),
+            "unexpected err: {}",
+            err
         );
     }
 
@@ -1651,6 +1714,42 @@ mod tests {
         runtime
             .block_on(dfs.delete_object(object_key, "test".to_string()))
             .unwrap();
+    }
+
+    #[test]
+    fn test_azurite_refresh_object_timestamp() {
+        test_util::init_log_for_test();
+        if std::env::var("TIKV_AZURITE_TEST").ok().as_deref() != Some("1") {
+            eprintln!("skip azurite refresh test; set TIKV_AZURITE_TEST=1 to enable");
+            return;
+        }
+        std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
+
+        let cfg = azurite_config();
+        create_azurite_container(&cfg);
+        let dfs = new_dfs_from_config(cfg);
+        let runtime = dfs.get_runtime();
+
+        // Relative key: refresh_object_timestamp prepends the DFS prefix, same
+        // as put_objects.
+        let relative_key = "objects/refresh".to_string();
+        let data = Bytes::from_static(b"azurite-refresh");
+        dfs.put_objects(vec![(relative_key.clone(), data.clone())])
+            .unwrap();
+
+        let head = runtime.block_on(dfs.head_object(&relative_key)).unwrap();
+        assert_eq!(head.size as usize, data.len());
+        DateTime::parse_from_rfc3339(&head.last_modified).unwrap();
+
+        runtime
+            .block_on(dfs.refresh_object_timestamp(&relative_key, data.len() as u64))
+            .unwrap();
+
+        let full_key = format!("{}/{}", dfs.get_prefix(), relative_key);
+        let fetched = runtime
+            .block_on(dfs.get_object(full_key, "refresh".to_string(), GetObjectOptions::default()))
+            .unwrap();
+        assert_eq!(fetched, data);
     }
 
     #[test]

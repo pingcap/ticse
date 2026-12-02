@@ -158,6 +158,34 @@ pub trait Dfs: Any + Sync + Send {
         Err(Error::Other("raw_copy_object is unsupported".to_string()))
     }
 
+    /// Refreshes object-storage timestamps used by lifecycle expiration for
+    /// `key` (relative to the DFS prefix; the prefix is applied internally).
+    ///
+    /// `size` is the object size in bytes (e.g. from list). Backends reject
+    /// objects above their synchronous self-copy limit via
+    /// [`check_refresh_object_size`].
+    ///
+    /// Same-bucket/container self-copy. On GCS this must be a generation-pinned
+    /// rewrite; a plain same-key copy is only a metadata update and does not
+    /// reset `timeCreated` / Custom-Time based lifecycle clocks.
+    ///
+    /// Does not support object tags: callers must only refresh untagged objects
+    /// (e.g. `store_backup/` snapshot / WAL uploads). Tag preservation is not
+    /// part of this API.
+    ///
+    /// Does not support object-level SSE overrides (SSE-C, or copy-time SSE /
+    /// KMS headers). Encryption follows the bucket/container default.
+    ///
+    /// Storage class / access tier is chosen the same way as `put_objects` /
+    /// `begin_upload` for those objects: backend-internal default, not a
+    /// caller argument. On S3-compatible backends that is
+    /// [`StorageClass::Default`]; on Azure no explicit access tier is set.
+    async fn refresh_object_timestamp(&self, _key: &str, _size: u64) -> Result<()> {
+        Err(Error::Other(
+            "refresh_object_timestamp is unsupported".to_string(),
+        ))
+    }
+
     /// Lists objects in the DFS.
     ///
     /// Returns a tuple containing:
@@ -228,6 +256,14 @@ pub trait Dfs: Any + Sync + Send {
 
     async fn exist(&self, _key: String, _file_name: String) -> Result<bool> {
         Err(Error::Other("exist is unsupported".to_string()))
+    }
+
+    /// HEADs `key` (relative to the DFS prefix; the prefix is applied
+    /// internally) and returns object metadata.
+    ///
+    /// `last_modified` is RFC 3339, same as `list` / `list_objects`.
+    async fn head_object(&self, _key: &str) -> Result<HeadObject> {
+        Err(Error::Other("head_object is unsupported".to_string()))
     }
 
     async fn retain_file(&self, _file_key: &str) -> Result<()> {
@@ -880,6 +916,44 @@ impl Options {
 
 pub type Result<T> = result::Result<T, Error>;
 
+/// Metadata from a single-object HEAD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadObject {
+    /// RFC 3339 timestamp, matching `ListObjectContent::last_modified`.
+    pub last_modified: String,
+    /// Object size in bytes.
+    pub size: u64,
+}
+
+/// Parses an object-storage Last-Modified header into RFC 3339.
+///
+/// S3 / GCS HEAD returns HTTP Date (RFC 2822); try that first, then RFC 3339.
+pub fn parse_object_last_modified(raw: &str) -> Result<String> {
+    use chrono::{DateTime, Utc};
+    if let Ok(dt) = DateTime::parse_from_rfc2822(raw) {
+        return Ok(dt.with_timezone(&Utc).to_rfc3339());
+    }
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+        .map_err(|err| Error::Other(format!("invalid Last-Modified {raw}: {err}")))
+}
+
+/// S3 / GCS single-request CopyObject size used by `refresh_object_timestamp`.
+pub const S3_REFRESH_OBJECT_SIZE_LIMIT: u64 = 5_000_000_000;
+
+/// Azure synchronous Copy Blob From URL limit (`x-ms-requires-sync`).
+pub const AZURE_REFRESH_OBJECT_SIZE_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// Rejects objects that exceed the backend synchronous self-copy size limit.
+pub fn check_refresh_object_size(key: &str, size: u64, limit: u64) -> Result<()> {
+    if size > limit {
+        return Err(Error::Other(format!(
+            "object {key} is too large to refresh by single copy, size {size}, limit {limit}"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Error, Clone)]
 pub enum Error {
     #[error("IO error: {0}")]
@@ -1002,6 +1076,15 @@ mod tests {
 
     use super::*;
     use crate::dfs::LocalFs;
+
+    #[test]
+    fn test_parse_object_last_modified() {
+        let rfc3339 = parse_object_last_modified("2026-09-29T10:00:00Z").unwrap();
+        assert_eq!(rfc3339, "2026-09-29T10:00:00+00:00");
+        let from_http = parse_object_last_modified("Tue, 29 Sep 2026 10:00:00 GMT").unwrap();
+        assert_eq!(from_http, "2026-09-29T10:00:00+00:00");
+        parse_object_last_modified("not-a-date").unwrap_err();
+    }
 
     #[test]
     fn test_retry_sleep_duration_is_checked_and_bounded() {

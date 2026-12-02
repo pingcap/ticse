@@ -637,7 +637,12 @@ tuple for the catch-up `Sync`, so both begin from one WAL position. Initial
 process startup still seeds the DFS worker from shared service-worker epoch
 progress. Initialization reuses an existing snapshot and continuous WAL chain.
 It asks the compact worker for a snapshot only under the normal recovery
-conditions: initialization failure or excessive snapshot lag.
+conditions: initialization failure or excessive snapshot lag. When
+`snapshot_refresh_interval` is set, if remote objects needed to restore from
+the latest snapshot, including complete WAL chunks after the snapshot manifest
+epoch, are older than that interval, initialization refreshes their
+object-storage `last_modified` timestamps instead of requesting a replacement
+snapshot.
 
 Initialization deliberately does not inspect the open epoch, because async WAL
 may still be catching up during process startup. Runtime enable keeps the same
@@ -975,6 +980,30 @@ durability and retention implications.
 - Controls the size of WAL chunks uploaded to object storage.
 - Larger chunks reduce the number of objects but increase retry cost.
 - Smaller chunks improve incremental recovery but increase object count.
+
+### `force_rotate_interval`
+
+- While lightweight backup is enabled, a write after this interval forces WAL
+  rotation and requests a snapshot on the rotation.
+- This interval is not a standalone timer. Without writes, it does not create
+  new epochs or snapshots by itself.
+
+### `snapshot_refresh_interval`
+
+- Only used when lightweight backup / DFS worker initialization runs.
+- When set, initialization refreshes object-storage `last_modified` timestamps
+  for the latest discovered snapshot and complete WAL chunks after its manifest
+  epoch if they are older than this interval. Snapshot meta and rlog are
+  evaluated independently (meta can be older when rlog upload is slow): meta
+  freshness comes from DFS `head_object`; rlog uses the list-discovered
+  timestamp.
+- Refresh uses DFS `refresh_object_timestamp` (same-object server-side
+  self-copy). On GCS this is a generation-pinned rewrite so lifecycle age /
+  Custom-Time clocks reset; a plain same-key copy would only update
+  `LastModified`. Objects above the backend single-copy limit (S3/GCS 5 GB,
+  Azure sync Copy Blob From URL 256 MiB) fail initialization instead of
+  refreshing.
+- `None` (default) disables the refresh.
 
 ### `snapshot_rlog_multipart_upload_threshold`
 

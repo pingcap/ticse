@@ -46,7 +46,7 @@ use crate::dfs::{
     self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
     KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_S3_ERROR_COUNTER_VEC,
     KVENGINE_DFS_THROTTLED, KVENGINE_DFS_THROUGHPUT, MetricsFileType, MultipartUploadPart, Options,
-    ReservableWriter, S3ErrorClass,
+    ReservableWriter, S3_REFRESH_OBJECT_SIZE_LIMIT, S3ErrorClass, check_refresh_object_size,
     config::{Config, ConnOptions},
     fingerprint64, get_file_type_from_key, retry_sleep_duration,
 };
@@ -1036,6 +1036,25 @@ impl S3FsCore {
         }
     }
 
+    /// HEADs a key relative to the DFS prefix.
+    pub async fn head_object_meta(&self, key: &str) -> Result<dfs::HeadObject, dfs::Error> {
+        let object_key = format!("{}/{}", self.prefix, key);
+        let headers = self
+            .head_object(object_key.clone(), key.to_string())
+            .await?;
+        let last_modified = headers.get("Last-Modified").ok_or_else(|| {
+            dfs::Error::Other(format!("HEAD of {object_key} has no Last-Modified"))
+        })?;
+        let size = headers
+            .get("Content-Length")
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        Ok(dfs::HeadObject {
+            last_modified: dfs::parse_object_last_modified(last_modified)?,
+            size,
+        })
+    }
+
     pub async fn head_object(
         &self,
         key: String,
@@ -1811,6 +1830,86 @@ impl S3FsCore {
         Ok(())
     }
 
+    /// Refreshes lifecycle-facing object timestamps via same-bucket self-copy.
+    ///
+    /// `key` is relative to the DFS prefix (same convention as `put_objects` /
+    /// `begin_upload`). `size` is checked against
+    /// [`S3_REFRESH_OBJECT_SIZE_LIMIT`] before copying. On GCS a same-key
+    /// copy without a pinned source generation is only an in-place metadata
+    /// update: XML `LastModified` can advance while `timeCreated` and
+    /// Custom-Time do not, so age / `daysSinceCustomTime` rules stay armed.
+    /// Pinning the generation forces a rewrite that creates a new
+    /// generation (and resets those clocks). On S3 a plain self-copy is
+    /// enough to refresh expiration based on object modification time.
+    ///
+    /// Tags are unsupported: `target_tagging` is always `None`. Intended only
+    /// for untagged objects such as `store_backup/` snapshot / WAL uploads.
+    ///
+    /// Object-level SSE is unsupported: no SSE-C / SSE / KMS headers are set on
+    /// the copy; encryption follows the bucket default.
+    ///
+    /// Storage class matches `put_objects` / `begin_upload`: internally
+    /// [`StorageClass::Default`] (ignored on GCS).
+    pub async fn refresh_object_timestamp(&self, key: &str, size: u64) -> Result<(), dfs::Error> {
+        check_refresh_object_size(key, size, S3_REFRESH_OBJECT_SIZE_LIMIT)?;
+        let object_key = format!("{}/{}", self.prefix, key);
+        let storage_class = Some(self.storage_class_str(StorageClass::Default));
+        if self.is_on_gcs() {
+            return self
+                .refresh_object_timestamp_on_gcs(&object_key, storage_class)
+                .await;
+        }
+        self.copy_object(
+            &object_key,
+            &object_key,
+            None,
+            storage_class,
+            GcsCopyOpts::default(),
+        )
+        .await
+    }
+
+    async fn refresh_object_timestamp_on_gcs(
+        &self,
+        object_key: &str,
+        storage_class: Option<&str>,
+    ) -> Result<(), dfs::Error> {
+        // Same lost-response reconciliation as `retain_file_on_gcs`: a rewrite
+        // that committed but lost its response has already retired the pinned
+        // generation, so retry once after a fresh HEAD.
+        for attempt in 0..2 {
+            let headers = self
+                .head_object(object_key.to_string(), object_key.to_string())
+                .await?;
+            let generation = headers
+                .get(GCS_GENERATION_HEADER)
+                .map(|generation| generation.trim().to_string())
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "GCS HEAD of {object_key} has no {GCS_GENERATION_HEADER}"
+                    ))
+                })?;
+            match self
+                .copy_object(
+                    object_key,
+                    object_key,
+                    None,
+                    storage_class,
+                    GcsCopyOpts {
+                        source_generation: Some(&generation),
+                        ..GcsCopyOpts::default()
+                    },
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err) if attempt == 1 => return Err(err),
+                Err(err) => warn!("retry refresh {}: {:?}", object_key, err),
+            }
+        }
+        Ok(())
+    }
+
     /// Whether these response headers carry the GCS delete marker.
     ///
     /// The marker is the Custom-Time stamp. The `deleted` metadata is read as
@@ -2511,6 +2610,10 @@ impl Dfs for S3Fs {
         self.core.object_size(key, file_name).await
     }
 
+    async fn head_object(&self, key: &str) -> crate::dfs::Result<crate::dfs::HeadObject> {
+        self.core.head_object_meta(key).await
+    }
+
     async fn list_folders(
         &self,
         prefix: &str,
@@ -2617,6 +2720,10 @@ impl Dfs for S3Fs {
             GcsCopyOpts::default(),
         )
         .await
+    }
+
+    async fn refresh_object_timestamp(&self, key: &str, size: u64) -> crate::dfs::Result<()> {
+        self.core.refresh_object_timestamp(key, size).await
     }
 
     fn get_runtime(&self) -> &Runtime {
@@ -4169,6 +4276,81 @@ mod tests {
     }
 
     #[test]
+    fn test_gcs_refresh_object_timestamp_rewrites_with_source_generation() {
+        // Lifecycle age / Custom-Time clocks only reset on a real rewrite. A
+        // same-key copy without x-goog-copy-source-generation is a metadata
+        // update, so refresh must pin the generation even when the object is
+        // live (no delete marker).
+        let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = copies.clone();
+        let body = "<CopyObjectResult></CopyObjectResult>";
+        let dispatcher = MockRequestDispatcher::with_status(200)
+            .with_body(body)
+            .with_header("Content-Length", &body.len().to_string())
+            .with_header(GCS_GENERATION_HEADER, "1789353629659704")
+            .with_request_checker(move |request| {
+                if request.method != "PUT" {
+                    return;
+                }
+                seen.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(
+                    request.headers().get("x-goog-copy-source").unwrap()[0],
+                    b"/bucket/prefix/key"
+                );
+                assert_eq!(
+                    request
+                        .headers()
+                        .get(GCS_COPY_SOURCE_GENERATION_HEADER)
+                        .unwrap()[0],
+                    b"1789353629659704"
+                );
+                assert!(
+                    !request.headers().contains_key(GCS_CUSTOM_TIME_HEADER),
+                    "refresh must not stamp custom-time"
+                );
+            });
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            no_retry_conn_options(),
+            false,
+        );
+
+        core.runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.refresh_object_timestamp("key", 0))
+            .unwrap();
+        assert_eq!(
+            copies.load(Ordering::Relaxed),
+            1,
+            "refresh should have issued exactly one generation-pinned copy"
+        );
+    }
+
+    #[test]
+    fn test_check_refresh_object_size_s3_limit() {
+        check_refresh_object_size(
+            "k",
+            S3_REFRESH_OBJECT_SIZE_LIMIT,
+            S3_REFRESH_OBJECT_SIZE_LIMIT,
+        )
+        .unwrap();
+        assert!(
+            check_refresh_object_size(
+                "k",
+                S3_REFRESH_OBJECT_SIZE_LIMIT + 1,
+                S3_REFRESH_OBJECT_SIZE_LIMIT
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn test_gcs_retain_accepts_a_rewrite_whose_response_was_lost() {
         // A rewrite that commits but loses its response has already retired the
         // generation it pinned, so repeating it can only 404. Reading the object
@@ -4354,19 +4536,14 @@ mod tests {
         uploader.complete().expect("complete multipart upload");
 
         // Read it back through the same client, so a completed-but-empty object
-        // cannot pass. head_object takes the full key, prefix included.
-        let full_key = format!("tmp-oauth-multipart-test/{}", key);
-        let headers = s3fs
+        // cannot pass.
+        let head = s3fs
             .get_runtime()
-            .block_on(s3fs.head_object(full_key.clone(), full_key.clone()))
+            .block_on(s3fs.head_object(&key))
             .expect("head uploaded object");
-        let len: usize = headers
-            .get("content-length")
-            .expect("content-length")
-            .parse()
-            .expect("numeric content-length");
-        assert_eq!(len, TOTAL, "uploaded object size");
+        assert_eq!(head.size, TOTAL as u64, "uploaded object size");
 
+        let full_key = format!("tmp-oauth-multipart-test/{}", key);
         s3fs.get_runtime()
             .block_on(s3fs.delete_object(full_key.clone(), full_key))
             .expect("clean up probe object");

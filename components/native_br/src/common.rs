@@ -42,8 +42,7 @@ use pd_client::{PdClient, RpcClient};
 use protobuf::Message;
 use rfengine::{
     MAX_EPOCH_BACKWARD, RfEngine, WalChunkMeta, find_latest_snapshot, get_integral_wal_chunks,
-    parse_delayed_to_epoch_from_snapshot_key, snapshot_store_meta_key, wal_chunk_file_prefix,
-    wal_chunk_file_suffix,
+    snapshot_store_meta_key, wal_chunk_file_prefix, wal_chunk_file_suffix,
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::state::RaftState;
@@ -987,9 +986,8 @@ pub fn collect_snapshot_meta_rlog_files(
         "try to find snapshot before backup epoch {} for store {} ",
         epoch_id, store_id,
     );
-    let snap_key = find_latest_snapshot(dfs.clone(), prefix, store_id, epoch_id)?;
-    let snap_delayed_to_epoch = parse_delayed_to_epoch_from_snapshot_key(snap_key.as_deref());
-    if snap_delayed_to_epoch.is_none() {
+    let snap_object = find_latest_snapshot(dfs.clone(), prefix, store_id, epoch_id)?;
+    if snap_object.is_none() {
         // If no snapshot available and the epoch_id > MAX_EPOCH_BACKWARD, it means
         // data incomplete.
         if epoch_id > MAX_EPOCH_BACKWARD {
@@ -1010,13 +1008,11 @@ pub fn collect_snapshot_meta_rlog_files(
             ..Default::default()
         });
     }
-    let snap_delayed_to_epoch = snap_delayed_to_epoch.unwrap();
+    let snap_object = snap_object.unwrap();
+    let snap_delayed_to_epoch = snap_object.snap_delayed_to_epoch;
     info!(
         "fetch last snapshot {} snap_delayed_to_epoch {} before backup epoch {} for store {}",
-        snap_key.as_deref().unwrap(),
-        snap_delayed_to_epoch,
-        epoch_id,
-        store_id
+        snap_object.key, snap_delayed_to_epoch, epoch_id, store_id
     );
     let store_meta_key = snapshot_store_meta_key(store_id, snap_delayed_to_epoch);
     let full_key = format!("{}/{}", dfs.get_prefix(), store_meta_key);
@@ -1047,10 +1043,9 @@ pub fn collect_snapshot_meta_rlog_files(
 
     info!(
         "collect snapshot rlog {:?} for store {}",
-        snap_key.as_deref().unwrap(),
-        store_id,
+        snap_object.key, store_id,
     );
-    let raft_file_key = snap_key.unwrap();
+    let raft_file_key = snap_object.key;
     let full_key = format!("{}/{}", dfs.get_prefix(), raft_file_key);
     let rlog_data = dfs
         .get_runtime()

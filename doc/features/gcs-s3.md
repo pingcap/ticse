@@ -51,6 +51,14 @@ A file left with a stale custom time would keep the lifecycle rule armed while
 in use, and could never be marked again: the next deletion would have to move
 custom time backwards.
 
+## Refreshing lifecycle clocks
+
+`refresh_object_timestamp` (used by rfengine lightweight-backup init when
+`snapshot_refresh_interval` is set) must also pin `x-goog-copy-source-generation`.
+Without it a same-key copy only advances XML `LastModified`; GCS lifecycle age
+is measured from `timeCreated`, and any existing Custom-Time stays in place.
+A generation-pinned rewrite creates a new generation so those clocks reset.
+
 ## Write integrity
 
 Every object write carries a checksum that GCS recomputes and compares, so a
