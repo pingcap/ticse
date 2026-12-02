@@ -20,9 +20,9 @@ pub use gc_states::{
 };
 use kvproto::kvrpcpb;
 pub use lock::{
-    Lock, LockInfoExt, LockOrSharedLocks, LockType, PessimisticLock, SharedLocks,
-    check_ts_conflict, decode_lock_max_ts, decode_lock_start_ts, decode_lock_type, parse_lock,
-    parse_non_shared_lock,
+    BypassLock, CheckTsConflictStatus, Lock, LockInfoExt, LockOrSharedLocks, LockType,
+    LockWithValueRef, PessimisticLock, ReadLockAction, SharedLocks, check_lock_for_read,
+    decode_lock_max_ts, decode_lock_start_ts, decode_lock_type, parse_lock, parse_non_shared_lock,
 };
 use thiserror::Error;
 pub use timestamp::{TSO_PHYSICAL_SHIFT_BITS, TimeStamp, TsSet};

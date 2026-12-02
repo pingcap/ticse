@@ -108,7 +108,15 @@ fn cloud_store_async_get(b: &mut Bencher<'_>, options: &(usize, bool, SnapAccess
 
     b.iter(|| {
         let snapshot = RegionSnapshot::from_snapshot(snap.clone(), None, None);
-        let mut store = CloudStore::new(snapshot, read_ts, TsSet::Empty, true, false);
+        let mut store = CloudStore::new(
+            snapshot,
+            read_ts,
+            TsSet::Empty,
+            TsSet::Empty,
+            true,
+            false,
+            Default::default(),
+        );
         if use_async {
             block_on(async move {
                 for i in 0..data_count {

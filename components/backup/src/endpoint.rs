@@ -289,8 +289,12 @@ impl BackupRange {
                         key,
                         backup_ts,
                         &Default::default(),
+                        // Committed locks cannot be in the memory lock table,
+                        // so no committed_locks hints are needed.
+                        &Default::default(),
                         IsolationLevel::Si,
                     )
+                    .map(|_| ())
                 },
             )
             .map_err(MvccError::from)
@@ -319,8 +323,10 @@ impl BackupRange {
             snapshot,
             backup_ts.into_inner(),
             Default::default(),
+            Default::default(),
             false,
             false,
+            Default::default(),
         );
         let start_key = self.start_key.clone();
         let end_key = self.end_key.clone();
