@@ -790,6 +790,60 @@ mod tests {
     }
 
     #[test]
+    fn test_japanese_match_ignores_separators_in_index_and_fallback() -> Result<()> {
+        use tipb::ScalarFuncSig::{FtsMatchPrefix, FtsMatchWord};
+
+        let field = Field::from_field_id(0);
+        let layout = crate::IndexLayout::from_field_names(["0"]);
+        let mut index_field = FullTextIndexFieldDef::new();
+        index_field.set_col_id(101);
+        let option = index_field.mut_index_field_option();
+        option.set_analyzer_type(FullTextAnalyzerType::FtsAnalyzerJapaneseV1);
+        option.set_enable_bm25(true);
+        let index_fields = [index_field];
+        let docs = ["東京\u{3000}京都", "東京・京都", "大阪。", "서울", "㈱"];
+        let mut writer =
+            crate::TantivyIndexWriter::new_in_memory_with_index_fields(&index_fields, &layout)?;
+        for text in docs {
+            writer.add_document_fields([(field, text)])?;
+        }
+        let reader = crate::IndexReader::from_tantivy_index(writer.finalize()?)?;
+
+        for (sig, text, expected) in [
+            (FtsMatchWord, "東京。", &[0, 1][..]),
+            (FtsMatchWord, "。", &[]),
+            (FtsMatchWord, "서울", &[3]),
+            (FtsMatchWord, "㈱", &[4]),
+            (FtsMatchPrefix, "東京 京都", &[0, 1]),
+        ] {
+            let mut info = PlainFtsQueryInfo::default().as_query_info();
+            info.set_query_type(tipb::FtsQueryType::FtsQueryTypeNoScore);
+            info.mut_match_expr().push(match_leaf(
+                sig,
+                "inherit",
+                text,
+                vec![field_ref(101, "JAPANESE_V1")],
+            ));
+            let query = Query::new_with_index_layout(info, &index_fields, &layout)?;
+            let mut results = Vec::new();
+            reader.search(&query, &mut results)?;
+            assert_eq!(doc_ids(&results), expected, "{text}");
+
+            let mut brute = crate::BruteScoredSearcher::new(&query)?;
+            for (id, doc) in docs.iter().enumerate() {
+                let mut document = tantivy::TantivyDocument::new();
+                document.add_text(field, *doc);
+                let matched = matches!(
+                    brute.evaluate_document(&document)?,
+                    DocumentEvaluation::Match(_)
+                );
+                assert_eq!(matched, expected.contains(&(id as u32)), "{text} in {doc}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_match_expr_prefix_matches_with_brute_force() -> Result<()> {
         let layout = crate::IndexLayout::from_field_names(["0"]);
         let index_fields = vec![standard_index_field(101, true)];
