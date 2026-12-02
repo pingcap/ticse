@@ -510,31 +510,37 @@ mod tests {
     #[test]
     fn test_drop_initialized_tracker_records_request_duration_without_region_stats() {
         let _reset = reset_metrics();
-        let req_tag = ReqTag::select;
         let mut context = kvrpcpb::Context::default();
         context.set_region_id(1);
         context.mut_peer().set_id(11);
         let req = req_ctx(context, &[(b"a", b"z")], false);
-        let mut tracker = Tracker::<BTreeEngine>::new(req, req_tag, Duration::ZERO);
-        tracker.load_based_split_enabled = true;
-        tracker.total_storage_stats.write.flow_stats.read_keys = 5;
 
-        let before = COPR_REQ_HISTOGRAM_STATIC
-            .get(req_tag)
-            .get_sample_count();
+        // Index checksum requests are otherwise unused in the library tests.
+        let req_tag = ReqTag::checksum_index;
+        let local_histogram = COPR_REQ_HISTOGRAM_STATIC.get(req_tag);
+        let histogram = COPR_REQ_HISTOGRAM_VEC.with_label_values(&[req_tag.get_str()]);
+        local_histogram.flush();
+        let before = histogram.get_sample_count();
+
         // Dropping an `Initialized` tracker models a request rejected by
         // admission control before it entered the read pool.
-        drop(tracker);
+        for tag in [ReqTag::select, req_tag] {
+            let mut tracker = Tracker::<BTreeEngine>::new(req.clone(), tag, Duration::ZERO);
+            tracker.load_based_split_enabled = true;
+            tracker.total_storage_stats.write.flow_stats.read_keys = 5;
+            drop(tracker);
+        }
 
+        local_histogram.flush();
         assert_eq!(
-            COPR_REQ_HISTOGRAM_STATIC.get(req_tag).get_sample_count(),
+            histogram.get_sample_count(),
             before + 1,
             "request duration should be observed exactly once",
         );
         TLS_COP_METRICS.with(|m| {
             let metrics = m.borrow();
             assert!(metrics.local_read_stats().is_empty());
-            assert!(!metrics.local_scan_details().contains_key(&req_tag));
+            assert!(metrics.local_scan_details().is_empty());
         });
     }
 
