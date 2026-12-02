@@ -1,5 +1,65 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+use mock_engine_store::interfaces_ffi::ColumnFamilyType;
+use raftstore::store::rlog;
+use test_raftstore::new_base_request;
+use txn_types::{Key, Lock, LockType};
+
 use crate::proxy::*;
+
+#[test]
+fn test_one_pc_extra_record_only_forwards_lock_delete() {
+    let (mut cluster, _) = new_mock_cluster(0, 1);
+    disable_auto_gen_compact_log(&mut cluster);
+    cluster.run();
+
+    let key = b"lock_key";
+    let encoded_key = Key::from_raw(key).into_encoded();
+    let region = cluster.get_region(key);
+    let region_id = region.get_id();
+    let lock_cf = ColumnFamilyType::Lock as usize;
+    let mut request = new_base_request(region_id, region.get_region_epoch().clone(), false);
+
+    let lock = Lock::new(
+        LockType::Pessimistic,
+        key.to_vec(),
+        7.into(),
+        3000,
+        None,
+        7.into(),
+        0,
+        8.into(),
+    );
+    let lock_value = lock.to_bytes();
+    let mut lock_log = rlog::CustomBuilder::new();
+    lock_log.set_type(rlog::TYPE_PESSIMISTIC_LOCK);
+    lock_log.append_lock(key, &lock_value);
+    request.set_custom_request(lock_log.build());
+    let response = cluster
+        .call_command_on_leader(request.clone(), Duration::from_secs(3))
+        .unwrap();
+    assert!(!response.get_header().has_error(), "{:?}", response);
+    iter_ffi_helpers(&cluster, None, &mut |_, _, ffi| {
+        let region = &ffi.engine_store_server.kvstore[&region_id];
+        assert_eq!(region.data[lock_cf].get(&encoded_key), Some(&lock_value));
+    });
+
+    let mut one_pc_log = rlog::CustomBuilder::new();
+    one_pc_log.set_type(rlog::TYPE_ONE_PC);
+    one_pc_log.append_one_pc(key, b"", true, true, 7, 42);
+    request.set_custom_request(one_pc_log.build());
+    let response = cluster
+        .call_command_on_leader(request, Duration::from_secs(3))
+        .unwrap();
+    assert!(!response.get_header().has_error(), "{:?}", response);
+    iter_ffi_helpers(&cluster, None, &mut |_, _, ffi| {
+        let region = &ffi.engine_store_server.kvstore[&region_id];
+        assert!(region.data.iter().all(|cf| cf.is_empty()));
+        assert!(region.pending_delete[lock_cf].contains(&encoded_key));
+        let deleted_key_count = region.pending_delete.iter().flatten().count();
+        assert_eq!(deleted_key_count, 1);
+    });
+    cluster.shutdown();
+}
 
 #[test]
 fn test_interaction() {

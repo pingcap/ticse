@@ -52,34 +52,6 @@ fn push_lock_delete(write_cmds: &mut Vec<WriteCmd>, lock_key: Key) {
     ));
 }
 
-fn apply_one_pc_log(log: &rlog::CustomRaftLog<'_>, write_cmds: &mut Vec<WriteCmd>) {
-    log.iterate_one_pc(|key, value, is_extra, del_lock, start_ts, commit_ts| {
-        // Extra CF records carry transaction status. Lock CF deletes still
-        // need to be forwarded for the same key.
-        if !is_extra {
-            let write_key = Key::from_raw(key)
-                .append_ts(commit_ts.into())
-                .into_encoded();
-            let write_type = if value.is_empty() {
-                txn_types::WriteType::Delete
-            } else {
-                txn_types::WriteType::Put
-            };
-            let write = txn_types::Write::new(write_type, start_ts.into(), Some(value.to_vec()));
-            let write_val = write.as_ref().to_bytes();
-            write_cmds.push(WriteCmd::new(
-                write_key,
-                write_val,
-                WriteCmdType::Put,
-                ColumnFamilyType::Write,
-            ));
-        }
-        if del_lock {
-            push_lock_delete(write_cmds, Key::from_raw(key));
-        }
-    });
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum SharedLockModifyAction<'a> {
     ForwardWritePut {
@@ -520,7 +492,31 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                     );
                 });
             }
-            rlog::TYPE_ONE_PC => apply_one_pc_log(&cl, &mut write_cmds),
+            rlog::TYPE_ONE_PC => {
+                cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
+                    if !is_extra {
+                        let write_key = Key::from_raw(k).append_ts(commit_ts.into()).into_encoded();
+                        let write_type = if v.is_empty() {
+                            txn_types::WriteType::Delete
+                        } else {
+                            txn_types::WriteType::Put
+                        };
+                        let write =
+                            txn_types::Write::new(write_type, start_ts.into(), Some(v.to_vec()));
+                        let write_val = write.as_ref().to_bytes();
+                        write_cmds.push(WriteCmd::new(
+                            write_key,
+                            write_val,
+                            WriteCmdType::Put,
+                            ColumnFamilyType::Write,
+                        ));
+                    }
+                    // Extra CF records can also release an existing pessimistic lock.
+                    if del_lock {
+                        Self::del_lock(&mut write_cmds, Key::from_raw(k));
+                    }
+                })
+            }
             rlog::TYPE_ROLLBACK => cl.iterate_rollback(|k, start_ts, del_lock| {
                 if del_lock {
                     Self::del_lock(&mut write_cmds, Key::from_raw(k));
@@ -818,26 +814,6 @@ fn get_outer_key(key_prefix: &[u8], key: &InnerKey<'_>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_one_pc_extra_record_only_forwards_lock_delete() {
-        let key = b"lock_key";
-        let mut builder = rlog::CustomBuilder::new();
-        builder.set_type(rlog::TYPE_ONE_PC);
-        builder.append_one_pc(key, b"", true, true, 7, 42);
-        let request = builder.build();
-        let log = rlog::CustomRaftLog::new_from_data(request.get_data());
-
-        let mut write_cmds = vec![];
-        apply_one_pc_log(&log, &mut write_cmds);
-
-        assert_eq!(write_cmds.len(), 1);
-        let cmd = &write_cmds[0];
-        assert_eq!(cmd.key, Key::from_raw(key).into_encoded());
-        assert!(cmd.val.is_empty());
-        assert_eq!(cmd.cmd_type, WriteCmdType::Del);
-        assert_eq!(cmd.cf, ColumnFamilyType::Lock);
-    }
 
     fn write_bytes(
         write_type: txn_types::WriteType,
