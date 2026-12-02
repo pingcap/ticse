@@ -3048,6 +3048,7 @@ fn test_half_split_range_respects_auto_split_disable_but_admin_can_split() {
         pd_scheduler: Some(pd_scheduler),
     });
     fsm.peer.raft_group.raft.state = Leader;
+    let peer_id = fsm.peer_id();
     let region = fsm.peer.region().clone();
     let epoch = region.get_region_epoch();
     let split_key = encode_bytes(b"m");
@@ -3074,14 +3075,17 @@ fn test_half_split_range_respects_auto_split_disable_but_admin_can_split() {
     let split_failed = LOAD_BASE_SPLIT_EVENT.split_failed.get();
     // With no buckets the range would dispatch SST work. With buckets it would
     // split at m.
-    PeerMsgHandler::new(&mut fsm, &mut ctx)
-        .on_schedule_half_split_key_range(epoch.clone(), key_range.clone());
+    PeerMsgHandler::new(&mut fsm, &mut ctx).on_schedule_half_split_key_range(
+        peer_id,
+        epoch.clone(),
+        key_range.clone(),
+    );
     fsm.peer.buckets = Some(pd_client::BucketStat {
         meta: Arc::new(bucket_meta),
         ..Default::default()
     });
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
-    handler.on_schedule_half_split_key_range(epoch.clone(), key_range.clone());
+    handler.on_schedule_half_split_key_range(peer_id, epoch.clone(), key_range.clone());
     CHECK_SPLIT_COUNTER.flush();
     assert_eq!(check_split.get(), checked);
     assert_eq!(LOAD_BASE_SPLIT_EVENT.fallback_bucket.get(), bucket);
@@ -3102,7 +3106,7 @@ fn test_half_split_range_respects_auto_split_disable_but_admin_can_split() {
             if split_keys == [split_key.clone()]
     ));
     validator.enable(region.get_id());
-    handler.on_schedule_half_split_key_range(epoch.clone(), key_range);
+    handler.on_schedule_half_split_key_range(peer_id, epoch.clone(), key_range);
     assert!(matches!(
         pd_tasks.recv_timeout(TASK_RECV_TIMEOUT).unwrap(),
         Some(PdTask::AskBatchSplit { reason: SplitReason::Load, split_keys, .. })
