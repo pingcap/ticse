@@ -2524,6 +2524,11 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
+        if self.ctx.global.split_validator.is_disabled(region_id) {
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            return;
+        }
+
         let decision = decide_bucket_split(
             region,
             self.fsm
@@ -2625,13 +2630,6 @@ impl<'a> PeerMsgHandler<'a> {
             if self.ctx.global.importer.get_mode() == SwitchMode::Import {
                 return false;
             }
-            if self.ctx.cfg.region_split_keys < 10 {
-                // For some tests to be effective, we need to split tiny regions.
-                // But tiny region only has mem-table, get_suggest_split_key will return None.
-                // So we handle it specially.
-                self.split_by_iterate(shard);
-                return true;
-            }
             if self.fsm.peer.last_bucket_update_meta_sequence != shard.get_meta_sequence() {
                 // In case the region is under heavy write, we need to update the bucket more
                 // frequently than pd heartbeat.
@@ -2640,6 +2638,25 @@ impl<'a> PeerMsgHandler<'a> {
                 if self.fsm.peer.update_buckets(self.ctx) {
                     self.fsm.peer.heartbeat_pd(self.ctx, false);
                 }
+            }
+            if self.ctx.cfg.region_split_keys >= 10 {
+                raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM
+                    .observe(estimated_size as f64);
+                raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
+                    .observe(estimated_entries as f64);
+            }
+            if self
+                .ctx
+                .global
+                .split_validator
+                .is_disabled(self.region_id())
+            {
+                return false;
+            }
+            if self.ctx.cfg.region_split_keys < 10 {
+                // Tiny test regions can have only a memtable and no suggested split key.
+                self.split_by_iterate(shard);
+                return true;
             }
             let mut region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
             let mut region_max_entries = self.ctx.cfg.region_split_keys * 3 / 2;
@@ -2655,10 +2672,6 @@ impl<'a> PeerMsgHandler<'a> {
                 region_max_entries =
                     (region_max_entries as f64 * keyspace_config.split_size_factor) as u64;
             }
-            raftstore::coprocessor::metrics::REGION_SIZE_HISTOGRAM.observe(estimated_size as f64);
-            raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
-                .observe(estimated_entries as f64);
-
             let table_count = shard.get_columnar_table_ids().len();
             let max_tables_threshold = fail::eval("max_columnar_tables_threshold", |t| {
                 t.and_then(|s: String| s.parse::<usize>().ok())

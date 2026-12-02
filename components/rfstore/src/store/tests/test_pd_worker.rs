@@ -29,13 +29,17 @@ use yatp::task::future;
 use super::GC_SAFE_POINT_METRICS_TEST_LOCK;
 use crate::{
     RaftRouter,
-    store::{Config, CpuUtilCollector, Engines, PdRunner, PdTask, worker::AutoSplitController},
+    store::{
+        Config, CpuUtilCollector, Engines, PdRunner, PdTask, SplitValidator,
+        worker::AutoSplitController,
+    },
 };
 
 struct TestPdRunnerSuite {
     pd_worker: tikv_util::worker::LazyWorker<PdTask>,
     background_worker: tikv_util::worker::Worker,
     engines: Engines,
+    split_validator: SplitValidator,
     pool: yatp::ThreadPool<future::TaskCell>,
     idle_notification: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
     _temp_dir: TempDir,
@@ -115,6 +119,7 @@ impl TestPdRunnerSuite {
         let auto_split_controller =
             AutoSplitController::new(SplitConfigManager::default(), 1, 1, None);
         let collector_reg_handle = CollectorRegHandle::new_for_test();
+        let split_validator = SplitValidator::new();
         let pd_runner = PdRunner::new(
             &rf_store_cfg,
             cold_region_cfg_tracker,
@@ -122,6 +127,7 @@ impl TestPdRunnerSuite {
             pd_client,
             router,
             Arc::default(),
+            split_validator.clone(),
             pd_worker.scheduler(),
             auto_split_controller,
             collector_reg_handle,
@@ -141,6 +147,7 @@ impl TestPdRunnerSuite {
         Self {
             _temp_dir: temp_dir,
             engines: engine,
+            split_validator,
             pool: yatp_pool,
             idle_notification,
             background_worker,
@@ -280,7 +287,10 @@ fn test_update_gc_safe_point_avoiding_concurrent_running() {
     assert_eq!(pd.call_count.load(Ordering::SeqCst), 1);
 }
 
+type HeartbeatHandler = Box<dyn Fn(RegionHeartbeatResponse) + Send>;
+
 struct WatchPdClient {
+    heartbeat_handler_tx: Option<std::sync::mpsc::Sender<HeartbeatHandler>>,
     watch_results:
         std::sync::Mutex<std::collections::VecDeque<pd_client::Result<pd_client::GcStatesStream>>>,
     watch_calls: AtomicUsize,
@@ -294,6 +304,7 @@ struct WatchPdClient {
 impl WatchPdClient {
     fn new() -> Self {
         Self {
+            heartbeat_handler_tx: None,
             watch_results: Default::default(),
             watch_calls: AtomicUsize::new(0),
             poll_calls: AtomicUsize::new(0),
@@ -323,11 +334,10 @@ impl PdClient for WatchPdClient {
     fn get_cluster_id(&self) -> pd_client::Result<u64> {
         Ok(1)
     }
-    fn handle_region_heartbeat_response(
-        &self,
-        _: u64,
-        _: Box<dyn Fn(RegionHeartbeatResponse) + Send + 'static>,
-    ) -> PdFuture<()> {
+    fn handle_region_heartbeat_response(&self, _: u64, handler: HeartbeatHandler) -> PdFuture<()> {
+        if let Some(tx) = &self.heartbeat_handler_tx {
+            tx.send(handler).unwrap();
+        }
         Box::pin(async { Ok(()) })
     }
     fn watch_gc_states(&self) -> PdFuture<pd_client::GcStatesStream> {
@@ -367,6 +377,32 @@ impl PdClient for WatchPdClient {
         self.legacy_calls.fetch_add(1, Ordering::SeqCst);
         let point = self.point.load(Ordering::SeqCst);
         Box::pin(async move { Ok(point) })
+    }
+}
+
+#[test]
+fn test_change_split_updates_shared_split_validator() {
+    let (handler_tx, handler_rx) = std::sync::mpsc::channel();
+    let suite = TestPdRunnerSuite::with_pd_client(Arc::new(WatchPdClient {
+        heartbeat_handler_tx: Some(handler_tx),
+        ..WatchPdClient::new()
+    }));
+    let region_id = 1;
+    suite
+        .pd_worker
+        .scheduler()
+        .schedule(PdTask::DestroyPeer {
+            region_id,
+            keyspace_id: None,
+        })
+        .unwrap();
+    let handler = handler_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    for enabled in [false, true] {
+        let mut response = RegionHeartbeatResponse::default();
+        response.set_region_id(region_id);
+        response.mut_change_split().set_auto_split_enabled(enabled);
+        handler(response);
+        assert_eq!(suite.split_validator.is_disabled(region_id), !enabled);
     }
 }
 
