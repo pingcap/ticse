@@ -3411,7 +3411,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_v1_native_br_routes_to_global_gc_barrier_when_native_is_enabled() {
+    async fn test_legacy_native_br_routes_to_global_gc_barrier_when_native_is_enabled() {
         let pd = TestPdClient::new(1, false);
         pd.set_bootstrap(true);
         let ttl = Duration::from_secs(60);

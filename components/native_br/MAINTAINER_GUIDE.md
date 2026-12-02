@@ -247,7 +247,7 @@ Key design choices:
   so all stores share a consistent time boundary.
 - **GC protection follows the entry point**:
   - One backup owner writes the shared `"native_br"` ID via `SetGlobalGCBarrier`.
-    gRPC `UNIMPLEMENTED` selects the V1 service safe point path. An older
+    gRPC `UNIMPLEMENTED` selects the legacy service safe point path. An older
     Nextgen PD can also select that path for initialization by rejecting the
     automatic timestamp (`0`) as behind the transaction safe point.
   - `backup_cluster` and the periodic `BackupWorker` pin protection before

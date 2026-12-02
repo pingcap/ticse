@@ -501,7 +501,7 @@ mod tests {
         pd.set_bootstrap(true);
         pd.set_gc_safe_point(50).unwrap();
 
-        // On legacy Starter PD (without SetGlobalGCBarrier), V1 native_br updates
+        // On legacy Starter PD (without SetGlobalGCBarrier), legacy native_br updates
         // the legacy service safe point table.
         pd.set_global_gc_barrier_unimplemented(true);
         let resp = service.update_service_gc_safe_point(&req).unwrap().unwrap();
@@ -516,7 +516,7 @@ mod tests {
         assert_eq!(resp.get_min_safe_point(), 50);
         assert_eq!(resp.get_service_id(), b"gc_worker");
 
-        // On Nextgen PD, V1 native_br shares admission with the global GC barrier.
+        // On Nextgen PD, legacy native_br shares admission with the global GC barrier.
         pd.set_global_gc_barrier_unimplemented(false);
         pd.set_tso_window_floor(Some(70));
         req.set_service_id(b"native_br".to_vec());

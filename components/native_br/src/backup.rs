@@ -203,20 +203,23 @@ pub fn init_gc_barrier(pd_client: &dyn PdClient) -> Result<u64> {
             Ok(ts.into_inner())
         }
         Err(pd_client::Error::RpcUnimplemented(_)) => {
-            info!("set_global_gc_barrier is unimplemented, fall back to V1 service safe point");
-            init_v1_service_safe_point(pd_client)
+            info!("set_global_gc_barrier is unimplemented, fall back to legacy service safe point");
+            init_legacy_service_safe_point(pd_client)
         }
         Err(pd_client::Error::GlobalGcBarrierBehindTxnSafePoint { .. }) => {
             info!(
-                "PD does not support automatic barrier timestamp selection (pre-#11623 Nextgen PD), fall back to V1 service safe point"
+                "PD does not support automatic barrier timestamp selection (pre-#11623 Nextgen PD), fall back to legacy service safe point"
             );
-            init_v1_service_safe_point(pd_client)
+            init_legacy_service_safe_point(pd_client)
         }
         Err(err) => Err(Error::PdError(err)),
     }
 }
 
-fn update_v1_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> pd_client::Result<()> {
+fn update_legacy_service_safe_point(
+    pd_client: &dyn PdClient,
+    safepoint: u64,
+) -> pd_client::Result<()> {
     block_on(pd_client.update_service_safe_point(
         BACKUP_GC_BARRIER_ID.to_string(),
         TimeStamp::from(safepoint),
@@ -224,10 +227,10 @@ fn update_v1_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> pd_
     ))
 }
 
-fn init_v1_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
+fn init_legacy_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
     let mut safe_point = block_on(pd_client.get_gc_safe_point())?;
     loop {
-        match update_v1_service_safe_point(pd_client, safe_point) {
+        match update_legacy_service_safe_point(pd_client, safe_point) {
             Ok(()) => {
                 info!("backup service safe point pinned"; "safepoint" => safe_point);
                 return Ok(safe_point);
@@ -266,8 +269,8 @@ pub fn update_gc_barrier(pd_client: &dyn PdClient, safepoint: u64) -> Result<()>
             )));
         }
         Err(pd_client::Error::RpcUnimplemented(_)) => {
-            info!("set_global_gc_barrier is unimplemented, fall back to V1 service safe point");
-            update_v1_service_safe_point(pd_client, safepoint)
+            info!("set_global_gc_barrier is unimplemented, fall back to legacy service safe point");
+            update_legacy_service_safe_point(pd_client, safepoint)
         }
         Err(err) => Err(err),
     };
@@ -944,7 +947,7 @@ mod tests {
 
             assert_eq!(init_gc_barrier(&pd).unwrap(), gc_safe_point);
             update_gc_barrier(&pd, ts(2)).unwrap();
-            // The V1 helper must retry at current_minimal if the old record is ahead.
+            // The legacy helper must retry at current_minimal if the old record is ahead.
             assert_eq!(block_on(pd.get_gc_safe_point()).unwrap(), gc_safe_point);
             assert_eq!(init_gc_barrier(&pd).unwrap(), ts(2));
             assert!(pd.global_gc_barrier(BACKUP_GC_BARRIER_ID).is_none());
