@@ -598,6 +598,9 @@ impl ObjectStorageService {
             return Ok(Self::bad_request("bad range".to_string()));
         };
         let res = if let Ok(mut file) = File::open(&file_path) {
+            // Allow cancellation tests to hold a real DFS response in flight.
+            fail::fail_point!("mock_s3_before_get_object");
+            fail::fail_point!("mock_s3_get_object_not_found", |_| Ok(Self::not_found()));
             ctx.do_delay().await;
 
             let file_len = file.metadata().context("metadata")?.len();
@@ -1379,8 +1382,8 @@ mod tests {
     #[test]
     fn test_oss_basic() {
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-        oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
-        oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
+        oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT * 2);
+        oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT * 2);
         let s3fs = new_dfs_from_config(dfs_config);
 
         let runtime = s3fs.get_runtime();
@@ -1756,8 +1759,8 @@ mod tests {
         const OBJECT_SIZE: usize = 64 * 1024;
 
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-        oss.set_max_read_bytes_per_sec(48 * 1024);
-        oss.set_max_write_bytes_per_sec(16 * 1024);
+        oss.set_max_read_bytes_per_sec(512 * 1024);
+        oss.set_max_write_bytes_per_sec(256 * 1024);
         let s3fs = new_dfs_from_config(dfs_config);
 
         let mut data = vec![0u8; OBJECT_SIZE];

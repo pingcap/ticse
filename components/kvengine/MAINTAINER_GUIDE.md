@@ -442,6 +442,12 @@ Why:
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
+- `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
+  scheduler while entering the DFS runtime for each poll. Otherwise preparation
+  runs on DFS tasks. A caller using this mode must drain started preparation
+  before releasing request memory and admission: txn-file loads and IA-meta
+  reads/writes use non-abortable `spawn_blocking` work. Segment prefetch is
+  caller-owned async IO and does not require that cancellation shield.
 
 ### 8.2 Read Timestamp Selection
 
@@ -998,11 +1004,19 @@ Fallback behavior:
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff.
 - Non-permanent remote endpoints can be removed after repeated failures.
+- `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
+  task, regardless of whether that task executes remotely or falls back to local
+  compaction. `Clear` can make a task's result obsolete, but it must not release
+  that task's running slot until the spawned future finishes. Obsolete completion
+  resets the same-version shard's compacting flag and refreshes its state so
+  reactivation requests dropped while the old task ran do not stall compaction.
 
 Why:
 
 - Remote compaction reduces compute pressure on TiKV nodes;
 - ChangeSet boundary keeps metadata deterministic even when work is remote.
+- Fallback must preserve progress without bypassing the existing compaction
+  concurrency limit.
 
 ## 16. Row-Store Compaction Details
 

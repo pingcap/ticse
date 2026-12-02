@@ -25,6 +25,7 @@ use kvengine::{
     },
     table_id::{has_consistent_tracked_fts_indexes, is_table_boundary_key},
 };
+use kvenginepb::fts::FtsFieldLayout;
 use kvproto::{
     import_sstpb::SwitchMode,
     kvrpcpb,
@@ -142,6 +143,45 @@ fn tracked_fts_indexes_from_shard_meta(shard_meta: &kvengine::ShardMeta) -> Trac
             .or_insert_with(|| new_legacy_tracked_index_meta(table_id, index_id));
     }
     tracked_indexes
+}
+
+/// Compare FTS indexes for commit merge.
+///
+/// When building runtime `ShardData`, `sync_tracked_index_layouts` can fill
+/// empty legacy `index_fields` from schema. The source initial flush exports
+/// those fields in a change set that updates its persisted Raft `ShardMeta`.
+/// `schedule_merge` serializes that metadata into `CommitMerge.source_meta`.
+/// The target Raft `ShardMeta` can still have empty fields. Ignore that
+/// difference only for matching legacy layouts. Compare all layout values
+/// and populated target fields exactly.
+fn has_consistent_commit_merge_fts_indexes(
+    mut source: TrackedFtsIndexMap,
+    target: &TrackedFtsIndexMap,
+    source_bound: DataBound<'_>,
+    target_bound: DataBound<'_>,
+) -> bool {
+    for (table_id, source_indexes) in &mut source {
+        let Some(target_indexes) = target.get(table_id) else {
+            continue;
+        };
+        for (index_id, source_meta) in source_indexes {
+            let Some(target_meta) = target_indexes.get(index_id) else {
+                continue;
+            };
+            let layout = source_meta.get_field_layout();
+            if layout == target_meta.get_field_layout()
+                && matches!(
+                    layout,
+                    FtsFieldLayout::FtsFieldLayoutUnspecified
+                        | FtsFieldLayout::FtsFieldLayoutLegacyBody
+                )
+                && target_meta.get_index_fields().is_empty()
+            {
+                source_meta.clear_index_fields();
+            }
+        }
+    }
+    has_consistent_tracked_fts_indexes(&source, target, source_bound, target_bound)
 }
 
 fn new_read_index_request(
@@ -661,7 +701,8 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    self.propose_raft_command(cmd.request, cmd.callback, None);
+                    let inline_mvcc = cmd.is_inline_mvcc();
+                    self.propose_raft_command_impl(cmd.request, cmd.callback, None, inline_mvcc);
                 }
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ColdRegionTick(sweep_id) => self.on_cold_region_tick(sweep_id),
@@ -1153,7 +1194,7 @@ impl<'a> PeerMsgHandler<'a> {
             // need to check if snapshot is applied.
             return;
         }
-        if peer.pending_merge_state.is_some() && peer.get_store().initial_flushed() {
+        if peer.ready_to_check_merge() {
             self.ctx
                 .global
                 .router
@@ -1955,8 +1996,8 @@ impl<'a> PeerMsgHandler<'a> {
             );
             if !clear_source
                 && !clear_target
-                && !has_consistent_tracked_fts_indexes(
-                    &source_fts_indexes,
+                && !has_consistent_commit_merge_fts_indexes(
+                    source_fts_indexes,
                     &target_fts_indexes,
                     source_data_bound,
                     target_data_bound,
@@ -2114,6 +2155,16 @@ impl<'a> PeerMsgHandler<'a> {
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
+        self.propose_raft_command_impl(msg, cb, store_meta, false);
+    }
+
+    fn propose_raft_command_impl(
+        &mut self,
+        msg: RaftCmdRequest,
+        cb: Callback,
+        store_meta: Option<&mut StoreMeta>,
+        inline_mvcc: bool,
+    ) {
         if self.fsm.peer.pending_remove {
             notify_req_region_removed(self.region_id(), cb);
             return;
@@ -2178,7 +2229,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm.peer.propose(self.ctx, cb, msg, resp);
+        self.fsm.peer.propose(self.ctx, cb, msg, resp, inline_mvcc);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
@@ -3265,7 +3316,7 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
+        self.fsm.peer.on_persist_ready(self.ctx, ready);
     }
 
     pub(crate) fn on_prepared_change_set(
@@ -3483,14 +3534,18 @@ impl<'a> PeerMsgHandler<'a> {
                     if self.ctx.cfg.enable_kv_engine_meta_diff {
                         write_engine_meta_diff(
                             &self.ctx.global.engines.raft,
-                            &mut self.ctx.raft_wb,
+                            self.ctx.persist.unclassified_writes(),
                             peer_id,
                             &shard_meta,
                             None,
                             self.ctx.cfg.kv_engine_meta_diff_rewrite_percent,
                         );
                     } else {
-                        write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);
+                        write_engine_meta(
+                            self.ctx.persist.unclassified_writes(),
+                            peer_id,
+                            &shard_meta,
+                        );
                     }
                     self.peer.mut_store().shard_meta = Some(shard_meta);
                     persisted_log_idx = to_truncate_idx;
@@ -3516,13 +3571,13 @@ impl<'a> PeerMsgHandler<'a> {
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             // mem::take and mem::replace is a workaround for borrow checker.
-            let mut raft_wb = std::mem::take(&mut self.ctx.raft_wb);
+            let mut raft_wb = std::mem::take(self.ctx.persist.unclassified_writes());
             self.peer.mut_store().truncate_raft_log(
                 &mut raft_wb,
                 to_truncate_idx,
                 to_truncate_term,
             );
-            let _ = std::mem::replace(&mut self.ctx.raft_wb, raft_wb);
+            let _ = std::mem::replace(self.ctx.persist.unclassified_writes(), raft_wb);
             info!(
                 "{} truncate raft logs to {}, term {}",
                 self.peer.tag(),
@@ -3653,7 +3708,7 @@ impl<'a> PeerMsgHandler<'a> {
                 rfengine::raft_state_key(version),
                 rfengine::region_state_key(version),
             ] {
-                self.ctx.raft_wb.set_state_bytes(
+                self.ctx.persist.unclassified_writes().set_state_bytes(
                     peer_id,
                     region_id,
                     keyspace_id,
@@ -3942,7 +3997,9 @@ impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn on_check_merge(&mut self, store_meta: &mut StoreMeta) {
         if self.fsm.stopped
             || self.fsm.peer.pending_remove
-            || self.fsm.peer.pending_merge_state.is_none()
+            || self.fsm.peer.is_applying_snapshot()
+            || self.fsm.peer.has_pending_snapshot()
+            || !self.fsm.peer.ready_to_check_merge()
         {
             return;
         }
@@ -4882,5 +4939,96 @@ mod tests {
             tracked_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
+    }
+
+    #[test]
+    fn test_commit_merge_fts_indexes_legacy_compatibility() {
+        // Construct persisted metadata directly: the normal constructor converts
+        // unspecified layout to legacy and rejects empty ordinal definitions.
+        let persisted_meta = |fields: Vec<FullTextIndexFieldDef>, layout| {
+            let mut meta = new_legacy_tracked_index_meta(7, 9);
+            meta.set_index_fields(fields.into());
+            meta.set_field_layout(layout);
+            meta
+        };
+        let layouts = [
+            FtsFieldLayout::FtsFieldLayoutUnspecified,
+            FtsFieldLayout::FtsFieldLayoutLegacyBody,
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        ];
+        let bound = DataBound::new(
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(b""),
+            true,
+        );
+        // Require exact layout equality, including for the two legacy values.
+        // Only matching legacy layouts allow empty target fields to differ.
+        for source_layout in layouts {
+            for target_layout in layouts {
+                for source_fields in [vec![], vec![tracked_field(2)]] {
+                    for target_fields in [vec![], vec![tracked_field(2)], vec![tracked_field(7)]] {
+                        let mut snapshot = kvenginepb::Snapshot::default();
+                        snapshot
+                            .mut_fts_index_metas()
+                            .push(persisted_meta(source_fields.clone(), source_layout));
+                        let source = tracked_fts_indexes_from_snapshot(&snapshot);
+                        let mut shard_meta = kvengine::ShardMeta::default();
+                        shard_meta
+                            .fts_index_metas
+                            .entry(7)
+                            .or_default()
+                            .insert(9, persisted_meta(target_fields.clone(), target_layout));
+                        let target = tracked_fts_indexes_from_shard_meta(&shard_meta);
+                        let expected = source_layout == target_layout
+                            && (source_fields == target_fields
+                                || (target_fields.is_empty()
+                                    && target_layout
+                                        != FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString));
+                        assert_eq!(
+                            has_consistent_commit_merge_fts_indexes(source, &target, bound, bound),
+                            expected,
+                            "source={:?}/{:?}, target={:?}/{:?}",
+                            source_layout,
+                            source_fields,
+                            target_layout,
+                            target_fields
+                        );
+                    }
+                }
+            }
+        }
+
+        // ID-only target metadata uses the same legacy compatibility rule.
+        let mut snapshot = kvenginepb::Snapshot::default();
+        snapshot.mut_fts_index_metas().push(new_tracked_index_meta(
+            7,
+            9,
+            vec![tracked_field(2)],
+            FtsFieldLayout::FtsFieldLayoutLegacyBody,
+        ));
+        let source = tracked_fts_indexes_from_snapshot(&snapshot);
+        let mut shard_meta = kvengine::ShardMeta::default();
+        shard_meta.fts_indexes.insert((7, 9));
+        assert!(has_consistent_commit_merge_fts_indexes(
+            source.clone(),
+            &tracked_fts_indexes_from_shard_meta(&shard_meta),
+            bound,
+            bound,
+        ));
+        // Compatibility must not hide missing or additional indexes.
+        shard_meta.fts_indexes.clear();
+        assert!(!has_consistent_commit_merge_fts_indexes(
+            source.clone(),
+            &tracked_fts_indexes_from_shard_meta(&shard_meta),
+            bound,
+            bound,
+        ));
+        shard_meta.fts_indexes.extend([(7, 9), (7, 10)]);
+        assert!(!has_consistent_commit_merge_fts_indexes(
+            source,
+            &tracked_fts_indexes_from_shard_meta(&shard_meta),
+            bound,
+            bound,
+        ));
     }
 }

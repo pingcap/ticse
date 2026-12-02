@@ -392,8 +392,15 @@ mod tests {
 
         let check_future = CpuTokenCheckFuture::new(
             async {
-                // Long-running task
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                // Long-running task that burns enough CPU per poll to trigger
+                // periodic token allocation and hit the short request deadline.
+                for _ in 0..200 {
+                    let spin_start = Instant::now();
+                    while spin_start.elapsed() < Duration::from_micros(100) {
+                        std::hint::spin_loop();
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 42
             },
             handle.clone(),
@@ -404,7 +411,7 @@ mod tests {
 
         match check_future.await {
             Ok(_) => {
-                // May succeed if task completes quickly
+                panic!("Expected timeout waiting for tokens");
             }
             Err(CpuTokenError::Timeout) => {
                 // Expected: timeout waiting for tokens

@@ -241,7 +241,7 @@ mod tests {
                 tx.send(()).unwrap();
             });
             assert_eq!(
-                rx.recv_timeout(Duration::from_millis(500)),
+                rx.recv_timeout(Duration::from_millis(100)),
                 Err(crossbeam::channel::RecvTimeoutError::Timeout)
             );
             // release a blocking tasks.

@@ -66,7 +66,10 @@ pub use self::{
     endpoint::Endpoint,
     error::{Error, Result},
 };
-use crate::storage::{Statistics, mvcc::TimeStamp};
+use crate::{
+    rpc_worker::CodecTaskMetering,
+    storage::{Statistics, mvcc::TimeStamp},
+};
 
 pub const REQ_TYPE_DAG: i64 = 103;
 pub const REQ_TYPE_ANALYZE: i64 = 104;
@@ -128,6 +131,9 @@ pub trait RequestHandler: Send {
         _observer: Box<dyn FnOnce(Arc<CpuTokenHandle>) + Send>,
     ) {
     }
+
+    /// Installs the request's resource attribution for offloaded codec work.
+    fn set_codec_metering(&mut self, _metering: CodecTaskMetering) {}
 
     /// Collects executor inputs for RUV2 billing.
     fn collect_executor_inputs(&self, _dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
@@ -343,24 +349,30 @@ impl ReqContext {
     }
 
     pub fn build_task_id(&self) -> u64 {
-        const ID_SHIFT: u32 = 16;
-        const MASK: u64 = u64::MAX >> ID_SHIFT;
-        const MAX_TS: u64 = u64::MAX;
-        let base = match self.txn_start_ts.into_inner() {
-            0 | MAX_TS => thread_rng().next_u64(),
-            start_ts => start_ts,
-        };
-        let task_id: u64 = self.context.get_task_id();
-        if task_id > 0 {
-            // It is assumed that the lower bits of task IDs in a single transaction
-            // tend to be different. So if task_id is provided, we concatenate the
-            // low 16 bits of the task_id and the low 48 bits of the start_ts to build
-            // the final task id.
-            (task_id << (64 - ID_SHIFT)) | (base & MASK)
-        } else {
-            // Otherwise we use the start_ts as the task_id.
-            base
-        }
+        build_task_id(self.txn_start_ts.into_inner(), self.context.get_task_id())
+    }
+}
+
+/// Identifies coprocessor tasks belonging to the same query for multilevel
+/// scheduling. The request task ID distinguishes statements sharing a start
+/// timestamp. Requests without a usable timestamp receive an independent ID.
+pub fn build_task_id(start_ts: u64, task_id: u64) -> u64 {
+    const ID_SHIFT: u32 = 16;
+    const MASK: u64 = u64::MAX >> ID_SHIFT;
+    const MAX_TS: u64 = u64::MAX;
+    let base = match start_ts {
+        0 | MAX_TS => thread_rng().next_u64(),
+        start_ts => start_ts,
+    };
+    if task_id > 0 {
+        // It is assumed that the lower bits of task IDs in a single transaction
+        // tend to be different. So if task_id is provided, we concatenate the
+        // low 16 bits of the task_id and the low 48 bits of the start_ts to build
+        // the final task id.
+        (task_id << (64 - ID_SHIFT)) | (base & MASK)
+    } else {
+        // Otherwise we use the start_ts as the task_id.
+        base
     }
 }
 
@@ -398,10 +410,13 @@ mod tests {
         inner.context.set_task_id(1);
         let ctx: ReqContext = inner.clone().into();
         assert_eq!(ctx.build_task_id(), 0x0001_1BFA_2648_324A);
+        assert_eq!(build_task_id(start_ts, 1), ctx.build_task_id());
+        assert_ne!(build_task_id(start_ts, 2), ctx.build_task_id());
 
         inner.context.set_task_id(0);
         let ctx: ReqContext = inner.clone().into();
         assert_eq!(ctx.build_task_id(), start_ts);
+        assert_eq!(build_task_id(start_ts, 0), ctx.build_task_id());
     }
 
     #[test]

@@ -324,6 +324,11 @@ Shutdown principles:
 cloud_worker intentionally uses a split runtime model.
 It builds separate Tokio runtimes for heavy work and HTTP serving.
 This prevents request parsing from being blocked by long-running tasks.
+The optional startup-only `coprocessor-fairness` executor moves HTTP cop snapshot
+preparation, prefetch, execution and encoding to a worker-owned keyspace-fair YATP
+pool with the same effective thread count. Tokio drives IO. There is no CPU cap.
+The pool owns cancellation and drains tasks before Tokio/resource-metering
+shutdown. See `components/cloud_worker/MAINTAINER_GUIDE.md` for lifetime rules.
 
 High-level sequence (simplified):
 1) Build worker-server runtime for heavy tasks.
@@ -487,8 +492,9 @@ Keyspace fairness and admission:
 - The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
   `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
   `YatpKeyspaceFairQueue` routes tasks by keyspace, and
-  `KeyspaceInnerQueue` uses multilevel ordering within each selected
-  read-pool group.
+  `KeyspaceInnerQueue` orders tasks inside the selected keyspace. The default
+  policy preserves Yatp-style multilevel priority. The HTTP coprocessor worker
+  selects FIFO for ready task slices, without query-history demotion.
 - `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
   Virtual time is measured in microseconds and is charged by the read-pool
   execution path, not by queue pop itself.
@@ -528,6 +534,11 @@ Keyspace fairness and admission:
   interval since the later of the previous pop and current enqueue, task-slice
   CPU duration after every poll, plus a periodically refreshed gauge for the
   current number of keyspace groups.
+- Read and foreground scheduler pools publish `tikv_yatp_pool_keyspace_last_active_ts`
+  during metrics maintenance, converting each keyspace's last recorded activity
+  to Unix seconds. The gauge expires with the other keyspace series. The
+  pool-level `tikv_yatp_pool_keyspace_last_maintain_ts` records the last
+  completed pass.
 - The `yatp-sim` developer tool and its configuration and report contracts are
   documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
   controlled workloads against the keyspace-fair or regular multilevel YATP
@@ -544,8 +555,9 @@ Keyspace fairness and admission:
   exists. The context starts at the beginning of each `Future::poll`, is
   discarded whenever that poll returns, and is rebuilt after `Pending`.
   Deadline-bypassed tasks therefore still receive wall-time rescheduling even
-  without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
-  and standalone remote-coprocessor execution do not.
+  without a fair-CPU permit, while fairness-disabled tasks and Tokio read pools
+  do not. The optional HTTP worker fair pool installs the same reschedule context
+  without attaching a global CPU gate.
 - `tikv_util::task_reschedule` owns only the poll's wall-time slice. Its context
   contains `poll_started_at` and the slice snapshotted when the context was
   installed, and its helper performs a work-conserving Yatp reschedule when that
@@ -610,6 +622,9 @@ Keyspace fairness and admission:
 
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
+
+For HTTP DAG offload, TiKV decodes large worker responses with the
+RPC worker codec budget it shares with BatchCommands. See the [cloud_server codec contract](components/cloud_server/MAINTAINER_GUIDE.md#coprocessor-requests).
 
 For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
 while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable

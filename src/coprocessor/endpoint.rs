@@ -12,7 +12,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -28,6 +28,7 @@ use concurrency_manager::ConcurrencyManager;
 use futures::{
     channel::{mpsc, oneshot},
     prelude::*,
+    stream::FuturesUnordered,
 };
 use kvengine::{
     KvEngineConfig, SnapAccess,
@@ -55,8 +56,8 @@ use resource_control::{
     ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{
-    FutureExt, ResourceTagFactory, StreamExt, record_logical_read_bytes, record_network_in_bytes,
-    record_network_out_bytes,
+    FutureExt, ResourceMeteringTag, ResourceTagFactory, StreamExt, record_logical_read_bytes,
+    record_network_in_bytes, record_network_out_bytes,
 };
 use security::SecurityManager;
 use tidb_query_common::{
@@ -105,7 +106,8 @@ use crate::{
         FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, ReadPoolTaskPollCpuRecorder,
         sync_read_pool_metrics_to_current_tracker,
     },
-    server::Config,
+    rpc_worker::{CodecHandle, CodecTaskMetering},
+    server::{Config, config::RpcWorkerRuntimeConfig},
     storage::{
         self, Engine, Snapshot,
         config::{ReadRescheduleConfig, ReadRescheduleOptions},
@@ -394,7 +396,6 @@ struct CoprReadPoolPollCpuRecorder {
     resource_debug: bool,
     token_handle: Mutex<Option<Arc<CpuTokenHandle>>>,
     poll_cpu_us: AtomicU64,
-    finished: AtomicBool,
     resource_publisher: Arc<dyn ResourcePublisher>,
 }
 
@@ -421,7 +422,6 @@ impl CoprReadPoolPollCpuRecorder {
             resource_debug,
             token_handle: Mutex::new(None),
             poll_cpu_us: AtomicU64::new(0),
-            finished: AtomicBool::new(false),
             resource_publisher,
         }
     }
@@ -436,13 +436,13 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
         self.poll_cpu_us
             .fetch_add(duration_to_us(cpu_time), Ordering::AcqRel);
     }
+}
 
-    fn finish(&self) {
-        if self.finished.swap(true, Ordering::AcqRel) {
-            return;
-        }
-
-        let poll_cpu_us = self.poll_cpu_us.load(Ordering::Acquire);
+impl Drop for CoprReadPoolPollCpuRecorder {
+    fn drop(&mut self) {
+        // A synchronous decode can outlive the request deadline. Both tasks
+        // own this recorder until they have added their last CPU sample.
+        let poll_cpu_us = *self.poll_cpu_us.get_mut();
         if poll_cpu_us == 0 {
             return;
         }
@@ -452,7 +452,7 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
             .with_label_values(&[&keyspace_id])
             .observe(poll_cpu_us as f64 / 1_000_000.0);
 
-        if let Some(token_handle) = self.token_handle.lock().unwrap().clone() {
+        if let Some(token_handle) = self.token_handle.get_mut().unwrap() {
             token_handle.record_actual_usage(poll_cpu_us);
             let actual_cpu_us = token_handle.actual_used();
             if actual_cpu_us > token_handle.allocated() {
@@ -876,6 +876,19 @@ impl<E: Engine> Endpoint<E> {
             self.status_addr.clone(),
         ));
         self.remote_pool = Some(pool);
+    }
+
+    /// Shares the server's RPC codec dispatcher with the configured remote
+    /// coprocessor endpoint. Response bodies that wait for the dispatcher are
+    /// charged to this endpoint's memory quota.
+    pub fn set_remote_coprocessor_codec(
+        &mut self,
+        handle: CodecHandle,
+        config: RpcWorkerRuntimeConfig,
+    ) {
+        if let Some(remote_ctx) = &mut self.remote_ctx {
+            remote_ctx.set_rpc_codec(handle, config, Arc::clone(&self.memory_quota));
+        }
     }
 
     /// Shares storage's online read-reschedule settings with local
@@ -1427,6 +1440,7 @@ impl<E: Engine> Endpoint<E> {
         request_memory_quota_guard: Option<SharedOwnedAllocated>,
         remote_ctx: Option<RemoteContext>,
         tracker_token: TrackerToken,
+        resource_tag: ResourceMeteringTag,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
         fair_global_cpu_gate_active: bool,
@@ -1492,6 +1506,13 @@ impl<E: Engine> Endpoint<E> {
             is_remote = tracker.req_info.is_remote;
         });
         if is_remote {
+            // Share the request's CPU recorder with offloaded decodes.
+            handler.set_codec_metering(CodecTaskMetering {
+                resource_tag,
+                cpu_recorder: poll_cpu_recorder
+                    .clone()
+                    .map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
+            });
             if let Some(recorder) = &poll_cpu_recorder {
                 let recorder = recorder.clone();
                 handler.set_fallback_cpu_token_observer(Box::new(move |handle| {
@@ -1793,6 +1814,7 @@ impl<E: Engine> Endpoint<E> {
             Some(Arc::clone(&request_memory_quota_guard)),
             remote_ctx,
             tracker_token,
+            resource_tag.clone(),
             resource_publisher,
             poll_cpu_recorder.clone(),
             fair_global_cpu_gate_active,
@@ -2743,6 +2765,9 @@ pub async fn prefetch_ia_remote_segments(
     let mut segments = vec![];
     let mut total_segments = 0;
     for ran in ranges {
+        if snap_ctx.prepare_on_caller {
+            tikv_util::cooperative_checkpoint().await;
+        }
         let (segs, total) = snap_access
             .get_ia_remote_segments((ran.get_start(), ran.get_end()))
             .map_err(|err| -> Error {
@@ -2772,12 +2797,14 @@ pub async fn prefetch_ia_remote_segments(
     let keyspace_id = snap_access.get_keyspace_id();
     let from_ia_region = snap_access.from_ia_region();
     let mut tasks = tokio::task::JoinSet::new();
+    let inline_tasks = snap_ctx.prepare_on_caller.then(FuturesUnordered::new);
     for (ident, ftype) in segments {
         let reservation = reservations.next();
         let tag = tag.to_string();
         let mgr = ia_mgr.clone();
         let dfs = snap_ctx.dfs.clone();
         let task = async move {
+            fail_point!("cop_prefetch_segment");
             mgr.prefetch_segment(
                 ident,
                 ftype,
@@ -2795,7 +2822,17 @@ pub async fn prefetch_ia_remote_segments(
                 }
             }).await
         };
-        {
+        if let Some(inline_tasks) = &inline_tasks {
+            let ia_mgr = ia_mgr.clone();
+            inline_tasks.push(async move {
+                let mut task = std::pin::pin!(task);
+                futures::future::poll_fn(|cx| {
+                    let _enter = ia_mgr.enter_runtime();
+                    task.as_mut().poll(cx)
+                })
+                .await
+            });
+        } else {
             let _enter = ia_mgr.enter_runtime();
             tasks.spawn(tikv_util::init_task_local(TrackedFuture::new(task)));
         }
@@ -2803,6 +2840,12 @@ pub async fn prefetch_ia_remote_segments(
 
     let collect = async move {
         let mut retained = Vec::new();
+        if let Some(mut inline_tasks) = inline_tasks {
+            while let Some(segment) = inline_tasks.try_next().await? {
+                retained.extend(segment);
+            }
+            return Ok(retained);
+        }
         while let Some(result) = tasks.join_next().await {
             let segment = result.map_err(|err| -> Error {
                 box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
@@ -3538,6 +3581,7 @@ mod tests {
             None,
             copr.remote_ctx.clone(),
             tracker_token,
+            resource_metering::ResourceTagFactory::new_for_test().new_tag(&Default::default()),
             copr.resource_publisher.clone(),
             poll_cpu_recorder,
             fair_global_cpu_gate_active,
@@ -4463,8 +4507,8 @@ mod tests {
     fn test_handle_time() {
         use tikv_util::config::ReadableDuration;
 
-        /// Asserted that the snapshot can be retrieved in 500ms.
-        const SNAPSHOT_DURATION_MS: u64 = 500;
+        /// Asserted that the snapshot can be retrieved in 250ms.
+        const SNAPSHOT_DURATION_MS: u64 = 250;
 
         /// Asserted that the delay caused by OS scheduling other tasks is
         /// smaller than 200ms. This is mostly for CI.
@@ -4476,8 +4520,8 @@ mod tests {
         const COARSE_ERROR_MS: u64 = 50;
 
         /// The duration that payload executes.
-        const PAYLOAD_SMALL: u64 = 3000;
-        const PAYLOAD_LARGE: u64 = 6000;
+        const PAYLOAD_SMALL: u64 = 700;
+        const PAYLOAD_LARGE: u64 = 1200;
 
         let engine = TestEngineBuilder::new().build().unwrap();
 
@@ -4520,11 +4564,14 @@ mod tests {
             let mut wait_time: u64 = 0;
 
             // Request 1: Unary, success response.
-            let handler_builder = Box::new(|_, _: &_| {
-                Ok(
-                    UnaryFixture::new_with_duration(Ok(coppb::Response::default()), PAYLOAD_SMALL)
-                        .into_boxed(),
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let handler_builder = Box::new(move |_, _: &_| {
+                Ok(UnaryFixture::new_with_duration_and_start_signal(
+                    Ok(coppb::Response::default()),
+                    PAYLOAD_SMALL,
+                    started_tx.clone(),
                 )
+                .into_boxed())
             });
             let resp_future_1 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
@@ -4534,8 +4581,9 @@ mod tests {
             });
             let sender = tx.clone();
             thread::spawn(move || sender.send(vec![block_on(resp_future_1).unwrap()]).unwrap());
-            // Sleep a while to make sure that thread is spawn and snapshot is taken.
-            thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
+            // Wait until Request 1 holds the single read-pool worker before submitting
+            // Request 2.
+            started_rx.recv().unwrap();
 
             // Request 2: Unary, error response.
             let handler_builder = Box::new(|_, _: &_| {
@@ -4552,7 +4600,6 @@ mod tests {
             });
             let sender = tx.clone();
             thread::spawn(move || sender.send(vec![block_on(resp_future_2).unwrap()]).unwrap());
-            thread::sleep(Duration::from_millis(SNAPSHOT_DURATION_MS));
 
             // Response 1
             let resp = &rx.recv().unwrap()[0];
@@ -4581,7 +4628,7 @@ mod tests {
                     .get_wait_wall_time_ms(),
                 wait_time + HANDLE_ERROR_MS + COARSE_ERROR_MS
             );
-            wait_time += PAYLOAD_SMALL - SNAPSHOT_DURATION_MS;
+            wait_time += PAYLOAD_SMALL;
 
             // Response 2
             let resp = &rx.recv().unwrap()[0];
@@ -5107,6 +5154,43 @@ mod tests {
 
         let first_resp = rx.recv().unwrap().unwrap();
         assert!(first_resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_remote_decode_cpu_is_included_after_parent_finishes() {
+        struct Publisher(mpsc::Sender<ResourceEvent>);
+        impl ResourcePublisher for Publisher {
+            fn publish(&self, event: ResourceEvent) {
+                self.0.send(event).unwrap();
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let parent = Arc::new(CoprReadPoolPollCpuRecorder::new(
+            7,
+            0,
+            false,
+            Arc::new(Publisher(tx)),
+        ));
+        let worker = Arc::clone(&parent);
+        parent.observe_poll_cpu_time(Duration::from_millis(250));
+        parent.finish();
+        drop(parent);
+        assert!(rx.try_recv().is_err());
+        worker.observe_poll_cpu_time(Duration::from_millis(500));
+        drop(worker);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ResourceEvent::CollectMetric(Metric {
+                resource: Resource::Cpu {
+                    cpu_type: resource_control::CpuType::UnifiedReadPool,
+                    cpu_time: 0.75
+                },
+                scope: Scope::Keyspace { keyspace_id: 7 },
+                ..
+            }))
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
