@@ -482,6 +482,10 @@ impl Dfs for InMemFs {
     }
 
     async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
+        fail::fail_point!("in_mem_fs_before_create");
+        fail::fail_point!("in_mem_fs_create_error", |_| Err(Error::Io(
+            "injected DFS create error".into()
+        )));
         self.files.insert(file_id, data);
         Ok(())
     }
