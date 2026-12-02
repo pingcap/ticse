@@ -324,6 +324,11 @@ Shutdown principles:
 cloud_worker intentionally uses a split runtime model.
 It builds separate Tokio runtimes for heavy work and HTTP serving.
 This prevents request parsing from being blocked by long-running tasks.
+The optional startup-only `coprocessor-fairness` executor moves HTTP cop snapshot
+preparation, prefetch, execution and encoding to a worker-owned keyspace-fair YATP
+pool with the same effective thread count. Tokio drives IO. There is no CPU cap.
+The pool owns cancellation and drains tasks before Tokio/resource-metering
+shutdown. See `components/cloud_worker/MAINTAINER_GUIDE.md` for lifetime rules.
 
 High-level sequence (simplified):
 1) Build worker-server runtime for heavy tasks.
@@ -487,8 +492,9 @@ Keyspace fairness and admission:
 - The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
   `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
   `YatpKeyspaceFairQueue` routes tasks by keyspace, and
-  `KeyspaceInnerQueue` uses multilevel ordering within each selected
-  read-pool group.
+  `KeyspaceInnerQueue` orders tasks inside the selected keyspace. The default
+  policy preserves Yatp-style multilevel priority. The HTTP coprocessor worker
+  selects FIFO for ready task slices, without query-history demotion.
 - `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
   Virtual time is measured in microseconds and is charged by the read-pool
   execution path, not by queue pop itself.
@@ -549,8 +555,9 @@ Keyspace fairness and admission:
   exists. The context starts at the beginning of each `Future::poll`, is
   discarded whenever that poll returns, and is rebuilt after `Pending`.
   Deadline-bypassed tasks therefore still receive wall-time rescheduling even
-  without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
-  and standalone remote-coprocessor execution do not.
+  without a fair-CPU permit, while fairness-disabled tasks and Tokio read pools
+  do not. The optional HTTP worker fair pool installs the same reschedule context
+  without attaching a global CPU gate.
 - `tikv_util::task_reschedule` owns only the poll's wall-time slice. Its context
   contains `poll_started_at` and the slice snapshotted when the context was
   installed, and its helper performs a work-conserving Yatp reschedule when that

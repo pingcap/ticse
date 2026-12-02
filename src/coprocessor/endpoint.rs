@@ -28,6 +28,7 @@ use concurrency_manager::ConcurrencyManager;
 use futures::{
     channel::{mpsc, oneshot},
     prelude::*,
+    stream::FuturesUnordered,
 };
 use kvengine::{
     KvEngineConfig, SnapAccess,
@@ -2764,6 +2765,9 @@ pub async fn prefetch_ia_remote_segments(
     let mut segments = vec![];
     let mut total_segments = 0;
     for ran in ranges {
+        if snap_ctx.prepare_on_caller {
+            tikv_util::cooperative_checkpoint().await;
+        }
         let (segs, total) = snap_access
             .get_ia_remote_segments((ran.get_start(), ran.get_end()))
             .map_err(|err| -> Error {
@@ -2793,12 +2797,14 @@ pub async fn prefetch_ia_remote_segments(
     let keyspace_id = snap_access.get_keyspace_id();
     let from_ia_region = snap_access.from_ia_region();
     let mut tasks = tokio::task::JoinSet::new();
+    let inline_tasks = snap_ctx.prepare_on_caller.then(FuturesUnordered::new);
     for (ident, ftype) in segments {
         let reservation = reservations.next();
         let tag = tag.to_string();
         let mgr = ia_mgr.clone();
         let dfs = snap_ctx.dfs.clone();
         let task = async move {
+            fail_point!("cop_prefetch_segment");
             mgr.prefetch_segment(
                 ident,
                 ftype,
@@ -2816,7 +2822,17 @@ pub async fn prefetch_ia_remote_segments(
                 }
             }).await
         };
-        {
+        if let Some(inline_tasks) = &inline_tasks {
+            let ia_mgr = ia_mgr.clone();
+            inline_tasks.push(async move {
+                let mut task = std::pin::pin!(task);
+                futures::future::poll_fn(|cx| {
+                    let _enter = ia_mgr.enter_runtime();
+                    task.as_mut().poll(cx)
+                })
+                .await
+            });
+        } else {
             let _enter = ia_mgr.enter_runtime();
             tasks.spawn(tikv_util::init_task_local(TrackedFuture::new(task)));
         }
@@ -2824,6 +2840,12 @@ pub async fn prefetch_ia_remote_segments(
 
     let collect = async move {
         let mut retained = Vec::new();
+        if let Some(mut inline_tasks) = inline_tasks {
+            while let Some(segment) = inline_tasks.try_next().await? {
+                retained.extend(segment);
+            }
+            return Ok(retained);
+        }
         while let Some(result) = tasks.join_next().await {
             let segment = result.map_err(|err| -> Error {
                 box_err!("{} prefetch: join tasks failed: {:?}", tag, err)

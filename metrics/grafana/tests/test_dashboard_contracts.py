@@ -122,3 +122,24 @@ class DashboardContractsTest(unittest.TestCase):
         self.assertIn("rfstore_io_keyspace_persist_stage_seconds_count", query)
         self.assertIn("rfstore_io_fair_keyspace_pending_units", query)
         self.assertTrue(variable["includeAll"])
+
+    def test_worker_sync_ia_reads_show_cumulative_totals_per_instance(self):
+        dashboard = json.loads(DETAILS_JSON.read_text())
+        row = find_row(dashboard, "Cloud Worker Service")
+        panel = find_graph_panel(row, "Worker Synchronous IA Reads")
+        expressions = target_expressions(panel)
+        self.assertTrue(expressions)
+        for expression in expressions:
+            for term in (
+                "kv_engine_ia_cop_worker_sync_read_total",
+                'instance=~"$worker_instance"',
+                'job=~"coprocessor-worker"',
+                "by (instance)",
+            ):
+                self.assertIn(term, expression)
+            for term in ("rate(", "increase(", "keyspace_id", 'name="cop-worker"'):
+                self.assertNotIn(term, expression)
+
+
+if __name__ == "__main__":
+    unittest.main()

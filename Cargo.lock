@@ -2149,6 +2149,7 @@ dependencies = [
  "tracker",
  "url",
  "workspace-hack",
+ "yatp",
 ]
 
 [[package]]
