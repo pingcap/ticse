@@ -166,7 +166,12 @@ fn test_extra_cf_point_lookup_uses_descending_encoding_only() {
 
         let snapshot = engine.get_snap_access(shard_id).unwrap();
         let mut reader = CloudReader::new(snapshot, false);
-        assert!(reader.get_extra(&key, TimeStamp::new(start_ts)).is_none());
+        assert!(
+            reader
+                .get_extra(&key, TimeStamp::new(start_ts))
+                .unwrap()
+                .is_none()
+        );
         assert!(matches!(
             reader
                 .get_txn_commit_record(&key, TimeStamp::new(start_ts))
@@ -196,6 +201,7 @@ fn test_extra_cf_point_lookup_uses_descending_encoding_only() {
         assert!(
             reader
                 .get_extra(&key, TimeStamp::new(start_ts + 1))
+                .unwrap()
                 .is_none()
         );
     }

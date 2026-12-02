@@ -159,11 +159,19 @@ impl File for IaAutoFile {
     }
 
     fn mmap(&self) -> Result<MmapData> {
-        unimplemented!()
+        if let Some(file) = self.local_file() {
+            file.mmap()
+        } else {
+            self.ia_file.mmap()
+        }
     }
 
     fn mmap2(&self) -> Result<Bytes> {
-        unimplemented!()
+        if let Some(file) = self.local_file() {
+            file.mmap2()
+        } else {
+            self.ia_file.mmap2()
+        }
     }
 
     async fn mmap_async(&self) -> Result<MmapData> {

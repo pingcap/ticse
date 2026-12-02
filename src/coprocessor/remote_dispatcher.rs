@@ -702,7 +702,9 @@ pub(crate) fn try_remote_dag_handler(
         ranges.push((start, end))
     }
     let blocks_size = blocks_size_from_range_count.unwrap_or_else(|| {
-        estimate_blocks_size(&ranges, |ranges| snap.estimated_range_blocks_size(ranges))
+        estimate_blocks_size(&ranges, |ranges| {
+            snap.estimated_range_blocks_size(ranges).unwrap_or(0)
+        })
     });
     remote_ctx.remote_offload_reason(
         load_state,
@@ -781,7 +783,9 @@ pub(crate) fn try_remote_db9_handler(
         ranges.push((start, end))
     }
     let blocks_size = blocks_size_from_range_count.unwrap_or_else(|| {
-        estimate_blocks_size(&ranges, |ranges| snap.estimated_range_blocks_size(ranges))
+        estimate_blocks_size(&ranges, |ranges| {
+            snap.estimated_range_blocks_size(ranges).unwrap_or(0)
+        })
     });
     remote_ctx.remote_offload_reason(load_state, blocks_size, req_ctx.txn_start_ts, None)?;
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
@@ -1284,7 +1288,9 @@ impl RemoteDagDispatcher {
             NewerTsCheckState::Unknown
         };
         for (start, end) in &self.ranges {
-            lock_iter.set_range(start.clone(), end.clone());
+            lock_iter
+                .set_range(start.clone(), end.clone())
+                .map_err(crate::storage::mvcc::Error::from)?;
             check_locks(
                 &mut lock_iter,
                 &self.bypass_locks,

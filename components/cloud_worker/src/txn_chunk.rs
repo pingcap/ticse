@@ -985,7 +985,7 @@ mod tests {
                     while iter.valid() {
                         assert_eq!(iter.key().deref(), format!("key{:03}", i).as_bytes());
                         assert_eq!(iter.value().get_value(), format!("val{:03}", i).as_bytes());
-                        assert_eq!(iter.get_op(), super::OP_PUT);
+                        assert_eq!(iter.get_op().unwrap(), super::OP_PUT);
                         iter.next();
                         i += 1;
                     }

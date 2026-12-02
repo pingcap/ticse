@@ -900,7 +900,10 @@ Split and merge are the most complex admin flows in rfstore.
 They involve preprocess, apply, store FSM updates, and PD coordination.
 
 Split flow (high level).
-- A split is scheduled by PD or by local key count checks.
+- The peer FSM and load-based split controller share the store's
+  `SplitValidator` with the PD worker, which updates it from `ChangeSplit`
+  heartbeat responses. Suppressed regions still refresh split-check
+  statistics and report bucket updates, and explicit admin splits can proceed.
 - `validate_split_region` verifies leader role and epoch match.
 - Initial flush is required to avoid deadlocks during snapshot creation.
 - Txn file locks are checked to prevent unsafe splitting.
@@ -1647,7 +1650,9 @@ Merge sequence (prepare and commit).
 - Leader proposes `PrepareMerge` with min index check.
 - Preprocess validates sibling regions and shard compatibility.
 - `ApplyResult::PrepareMerge` updates region metadata.
-- Leader proposes `CommitMerge` after merge conditions hold.
+- While merging, the source leader eagerly broadcasts the committed initial-flush index.
+- Persistence of the Ready that makes source metadata merge-ready triggers a local merge check.
+  The target leader proposes `CommitMerge` once the checks pass. The base tick retries pending merges.
 - Source change set is prepared in background.
 - Apply commits merge and emits `ExecResult::CommitMerge`.
 - Store FSM updates target region and destroys source peer when safe.

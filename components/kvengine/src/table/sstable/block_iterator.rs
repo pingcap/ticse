@@ -69,6 +69,30 @@ impl fmt::Debug for BlockIterator {
 }
 
 impl BlockIterator {
+    /// Check the block envelope before caching. Navigation uses the writer's
+    /// entry layout.
+    pub(super) fn validate_header(body: Bytes) -> table::Result<Bytes> {
+        use crate::table::Error::InvalidFileSize;
+
+        let mut data = body.as_ref();
+        if data.try_get_u32_le().ok() != Some(BLOCK_FORMAT_V1) {
+            return Err(table::Error::Other(
+                "invalid SST data block format".to_owned(),
+            ));
+        }
+        let count = data.try_get_u32_le().map_err(|_| InvalidFileSize)? as usize;
+        if count == 0 || count > data.len() / size_of::<u32>() {
+            return Err(InvalidFileSize);
+        }
+        let (offsets, mut payload) = data.split_at(count * size_of::<u32>());
+        let prefix_len = payload.try_get_u16_le().map_err(|_| InvalidFileSize)? as usize;
+        let entries = payload.get(prefix_len..).ok_or(InvalidFileSize)?;
+        if LittleEndian::read_u32(offsets) != 0 || entries.is_empty() {
+            return Err(InvalidFileSize);
+        }
+        Ok(body)
+    }
+
     /// Takes ownership of a loaded block without copying its backing bytes.
     pub(super) fn set_block(&mut self, block: DataBlockHandle) -> table::Result<()> {
         self.b = block.into_block_v1()?;
@@ -313,6 +337,21 @@ mod tests {
         builder.finish_block(sst_fid, checksum_type).unwrap();
         let block_data = builder.get_buf()[4..].to_vec(); // Skip the first 4 bytes of the buffer, which is the checksum
         Bytes::from(block_data)
+    }
+
+    #[test]
+    fn test_sst_block_rejects_invalid_header() {
+        let valid = create_test_block_data(2);
+        BlockIterator::validate_header(valid.clone()).unwrap();
+        for end in 0..12 {
+            BlockIterator::validate_header(valid.slice(..end)).unwrap_err();
+        }
+        let mut data = valid.to_vec();
+        LittleEndian::write_u32(&mut data[8..], u32::MAX);
+        assert!(matches!(
+            BlockIterator::validate_header(data.into()),
+            Err(table::Error::InvalidFileSize)
+        ));
     }
 
     #[test]
