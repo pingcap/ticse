@@ -212,7 +212,6 @@ struct BackupRunner {
     last_backup_time: Instant, // The `backup_time` of last batch.
     last_backup_ts: u64,       // The `backup_ts` of last successful backup.
     pinned_barrier_ts: Option<u64>,
-    // Earliest PITR timestamp still protected across pins and explicit advances.
     // Start of the last acknowledged RPC, a conservative bound for the TTL.
     barrier_renewed_at: Option<Instant>,
     last_backup_meta: Option<ClusterBackupMeta>,

@@ -739,10 +739,10 @@ fn test_update_service_gc_safepoint() {
 struct GlobalGcBarrierCase<F> {
     reply: F,
     native_requests: Mutex<Vec<pdpb::SetGlobalGcBarrierRequest>>,
-    v1_requests: Mutex<Vec<pdpb::UpdateServiceGcSafePointRequest>>,
-    v1_gc_safe_point: Option<u64>,
-    v1_get_calls: AtomicUsize,
-    v1_min_safe_point: Option<u64>,
+    legacy_requests: Mutex<Vec<pdpb::UpdateServiceGcSafePointRequest>>,
+    legacy_gc_safe_point: Option<u64>,
+    legacy_get_calls: AtomicUsize,
+    legacy_min_safe_point: Option<u64>,
 }
 
 impl<F> GlobalGcBarrierCase<F>
@@ -756,17 +756,17 @@ where
         Self {
             reply,
             native_requests: Mutex::default(),
-            v1_requests: Mutex::default(),
-            v1_gc_safe_point: None,
-            v1_get_calls: AtomicUsize::new(0),
-            v1_min_safe_point: None,
+            legacy_requests: Mutex::default(),
+            legacy_gc_safe_point: None,
+            legacy_get_calls: AtomicUsize::new(0),
+            legacy_min_safe_point: None,
         }
     }
 
-    fn assert_call_counts(&self, native: usize, v1_get: usize, v1_update: usize) {
+    fn assert_call_counts(&self, native: usize, legacy_get: usize, legacy_update: usize) {
         assert_eq!(self.native_requests.lock().unwrap().len(), native);
-        assert_eq!(self.v1_get_calls.load(Ordering::SeqCst), v1_get);
-        assert_eq!(self.v1_requests.lock().unwrap().len(), v1_update);
+        assert_eq!(self.legacy_get_calls.load(Ordering::SeqCst), legacy_get);
+        assert_eq!(self.legacy_requests.lock().unwrap().len(), legacy_update);
     }
 
     fn assert_native_request(&self, index: usize, cluster_id: u64, ts: u64, ttl: i64) {
@@ -802,9 +802,9 @@ where
         &self,
         _: &pdpb::GetGcSafePointRequest,
     ) -> Option<test_pd::Result<pdpb::GetGcSafePointResponse>> {
-        self.v1_get_calls.fetch_add(1, Ordering::SeqCst);
+        self.legacy_get_calls.fetch_add(1, Ordering::SeqCst);
         let mut resp = pdpb::GetGcSafePointResponse::default();
-        resp.set_safe_point(self.v1_gc_safe_point?);
+        resp.set_safe_point(self.legacy_gc_safe_point?);
         Some(Ok(resp))
     }
 
@@ -812,10 +812,10 @@ where
         &self,
         req: &pdpb::UpdateServiceGcSafePointRequest,
     ) -> Option<test_pd::Result<pdpb::UpdateServiceGcSafePointResponse>> {
-        self.v1_requests.lock().unwrap().push(req.clone());
+        self.legacy_requests.lock().unwrap().push(req.clone());
         let mut resp = pdpb::UpdateServiceGcSafePointResponse::default();
         let min_safe_point = self
-            .v1_min_safe_point
+            .legacy_min_safe_point
             .map_or(req.get_safe_point(), |floor| {
                 floor.max(req.get_safe_point())
             });
@@ -874,10 +874,10 @@ fn test_set_global_gc_barrier_wire_round_trip() {
 }
 
 #[test]
-fn test_set_global_gc_barrier_unimplemented_falls_back_to_v1() {
+fn test_set_global_gc_barrier_unimplemented_falls_back_to_legacy() {
     for gc_safe_point in [0, 42] {
         let mut case = GlobalGcBarrierCase::new(|_, _| None);
-        case.v1_gc_safe_point = Some(gc_safe_point);
+        case.legacy_gc_safe_point = Some(gc_safe_point);
         let case = Arc::new(case);
         let server = MockServer::with_case(1, case.clone());
         let client = new_client(server.bind_addrs(), None);
@@ -903,7 +903,7 @@ fn test_set_global_gc_barrier_unimplemented_falls_back_to_v1() {
         case.assert_native_request(1, cluster_id, 0, 43200);
         case.assert_native_request(2, cluster_id, 43, 43200);
         for (req, ts) in case
-            .v1_requests
+            .legacy_requests
             .lock()
             .unwrap()
             .iter()
@@ -932,7 +932,7 @@ fn test_set_global_gc_barrier_legacy_timestamp_rejection_falls_back_only_at_init
         }
         Some(Ok(resp))
     });
-    case.v1_gc_safe_point = Some(FLOOR);
+    case.legacy_gc_safe_point = Some(FLOOR);
     let case = Arc::new(case);
     let server = MockServer::with_case(1, case.clone());
     let client = new_client(server.bind_addrs(), None);
@@ -942,7 +942,7 @@ fn test_set_global_gc_barrier_legacy_timestamp_rejection_falls_back_only_at_init
     case.assert_native_request(0, cluster_id, 0, 43200);
     case.assert_call_counts(1, 1, 1);
     {
-        let requests = case.v1_requests.lock().unwrap();
+        let requests = case.legacy_requests.lock().unwrap();
         let req = &requests[0];
         assert_eq!(req.get_service_id(), b"native_br");
         assert_eq!(req.get_safe_point(), FLOOR);
@@ -968,18 +968,18 @@ fn test_set_global_gc_barrier_switches_to_native_after_leader_change() {
                 Some(Ok(barrier_response(req, req.get_barrier_ts().max(45))))
             }
         });
-        case.v1_gc_safe_point = Some(42);
-        case.v1_min_safe_point = Some(45);
+        case.legacy_gc_safe_point = Some(42);
+        case.legacy_min_safe_point = Some(45);
         let case = Arc::new(case);
         let server = MockServer::with_case(1, case.clone());
         let client = new_client(server.bind_addrs(), None);
 
-        // The old leader lacks the native RPC; leader change happens before the V1
+        // The old leader lacks the native RPC; leader change happens before the legacy
         // fallback reaches PD, and the new Nextgen PD enforces the shared floor.
         if init {
             assert_eq!(backup::init_gc_barrier(&client).unwrap(), 45);
             case.assert_call_counts(1, 1, 2);
-            let requests = case.v1_requests.lock().unwrap();
+            let requests = case.legacy_requests.lock().unwrap();
             assert_eq!(requests[0].get_service_id(), b"native_br");
             assert_eq!(requests[0].get_safe_point(), 42);
             assert_eq!(requests[1].get_service_id(), b"native_br");
@@ -987,12 +987,13 @@ fn test_set_global_gc_barrier_switches_to_native_after_leader_change() {
         } else {
             backup::update_gc_barrier(&client, 45).unwrap();
             case.assert_call_counts(1, 0, 1);
-            let requests = case.v1_requests.lock().unwrap();
+            let requests = case.legacy_requests.lock().unwrap();
             assert_eq!(requests[0].get_service_id(), b"native_br");
             assert_eq!(requests[0].get_safe_point(), 45);
         }
 
-        // The next call tries the native RPC again and succeeds without V1.
+        // The next call tries the native RPC again and succeeds without legacy
+        // fallback.
         let ts = if init {
             assert_eq!(backup::init_gc_barrier(&client).unwrap(), 45);
             0
