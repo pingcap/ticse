@@ -7143,7 +7143,7 @@ async fn compact_for_cf_internal(
             } else {
                 let user_meta = val.user_meta();
                 if user_meta.len() == USER_META_SIZE {
-                    let um = UserMeta::try_from_slice(user_meta)?;
+                    let um = UserMeta::from_slice(user_meta);
                     if cf == WRITE_CF && um.commit_ts < gc_safe_point && val.is_value_empty() {
                         if keep_latest_obsolete_tombstone {
                             sst_builder.add(
