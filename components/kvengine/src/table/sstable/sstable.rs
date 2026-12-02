@@ -169,7 +169,7 @@ impl SsTable {
                 return table::Value::new();
             }
         }
-        let mut it = self.new_iterator(false, true);
+        let mut it = TableIterator::new(self.clone(), false, true);
         it.seek(key).await;
         if !it.valid() || key != it.key() {
             return table::Value::new();
@@ -2813,6 +2813,63 @@ mod tests {
                 count += 1;
                 next!(it).await;
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_point_get_future_sizes_and_mvcc_results() {
+        use std::mem::{size_of, size_of_val};
+
+        use crate::shard::LevelHandler;
+
+        let table = SsTable::new(
+            build_test_multi_version_table_file_async("key", 200).await,
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+        let level = LevelHandler::new(1, vec![table.clone()]);
+        let key = InnerKey::from_inner_buf(b"key0099");
+        let hash = farmhash::fingerprint64(key.deref());
+        let (mut get_owner, mut outer_owner) = (Vec::new(), Vec::new());
+        let get = table.get_async(key, 1, hash, &mut get_owner, 1);
+        // Real enclosing storage call, without constructing an Engine/RPC fixture.
+        let outer = level.get_async(key, 1, hash, &mut outer_owner);
+        println!(
+            "point_get_future_sizes {}",
+            serde_json::json!({
+                "table_iterator_bytes": size_of::<TableIterator>(),
+                "get_async_bytes": size_of_val(&get),
+                "level_get_async_bytes": size_of_val(&outer),
+                "scope": "unpolled future storage; excludes separately allocated heap data",
+            })
+        );
+
+        // Poll the same measured futures. Version 1 must traverse MVCC history,
+        // and returned values must remain usable after each iterator is dropped.
+        for value in [get.await, outer.await] {
+            assert!(!value.is_empty());
+            assert_eq!(value.version, 1);
+            assert_eq!(value.user_meta(), &[0]);
+            assert_eq!(value.get_value(), b"99_1");
+        }
+        for owner in [&get_owner, &outer_owner] {
+            let value = Value::decode(owner);
+            assert_eq!(value.version, 1);
+            assert_eq!(value.get_value(), b"99_1");
+        }
+        // Also exercise no visible version and a key outside the table bounds.
+        for (raw_key, version) in [(b"key0099", 0), (b"key9999", u64::MAX)] {
+            let mut owner = Vec::new();
+            let value = level
+                .get_async(
+                    InnerKey::from_inner_buf(raw_key),
+                    version,
+                    farmhash::fingerprint64(raw_key),
+                    &mut owner,
+                )
+                .await;
+            assert!(value.is_empty());
         }
     }
 
