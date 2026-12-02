@@ -254,6 +254,14 @@ impl<E: Engine> Tracker<E> {
         self.track();
     }
 
+    /// Observes the end-to-end request duration. The histogram's sample count
+    /// is the request count read by Grafana's "Total Requests" panel.
+    fn observe_request_duration(&self, req_lifetime: Duration) {
+        COPR_REQ_HISTOGRAM_STATIC
+            .get(self.req_tag)
+            .observe(time::duration_to_sec(req_lifetime));
+    }
+
     fn track(&mut self) {
         if self.current_stage != TrackerState::AllItemFinished {
             return;
@@ -314,9 +322,7 @@ impl<E: Engine> Tracker<E> {
         }
 
         // req time
-        COPR_REQ_HISTOGRAM_STATIC
-            .get(self.req_tag)
-            .observe(time::duration_to_sec(self.req_lifetime));
+        self.observe_request_duration(self.req_lifetime);
 
         // wait time
         COPR_REQ_WAIT_TIME_STATIC
@@ -387,6 +393,14 @@ impl<E: Engine> Drop for Tracker<E> {
     /// exited early, for example during snapshot acquisition.
     fn drop(&mut self) {
         if self.current_stage == TrackerState::Initialized {
+            // The request was rejected before entering the read pool, for
+            // example by memory quota admission. The normal tracking chain
+            // below never runs, so record the request duration here to keep the
+            // request count and latency histogram accurate. Region load and
+            // flow statistics stay skipped because no data was read.
+            self.req_lifetime = Instant::now() - self.request_begin_at;
+            self.observe_request_duration(self.req_lifetime);
+            self.current_stage = TrackerState::Tracked;
             return;
         }
         if let TrackerState::Scheduled(_) = self.current_stage {
@@ -491,6 +505,37 @@ mod tests {
                 assert_eq!(bytes, expected_bytes.as_ref().map(|bytes| bytes.as_slice()));
             });
         }
+    }
+
+    #[test]
+    fn test_drop_initialized_tracker_records_request_duration_without_region_stats() {
+        let _reset = reset_metrics();
+        let req_tag = ReqTag::select;
+        let mut context = kvrpcpb::Context::default();
+        context.set_region_id(1);
+        context.mut_peer().set_id(11);
+        let req = req_ctx(context, &[(b"a", b"z")], false);
+        let mut tracker = Tracker::<BTreeEngine>::new(req, req_tag, Duration::ZERO);
+        tracker.load_based_split_enabled = true;
+        tracker.total_storage_stats.write.flow_stats.read_keys = 5;
+
+        let before = COPR_REQ_HISTOGRAM_STATIC
+            .get(req_tag)
+            .get_sample_count();
+        // Dropping an `Initialized` tracker models a request rejected by
+        // admission control before it entered the read pool.
+        drop(tracker);
+
+        assert_eq!(
+            COPR_REQ_HISTOGRAM_STATIC.get(req_tag).get_sample_count(),
+            before + 1,
+            "request duration should be observed exactly once",
+        );
+        TLS_COP_METRICS.with(|m| {
+            let metrics = m.borrow();
+            assert!(metrics.local_read_stats().is_empty());
+            assert!(!metrics.local_scan_details().contains_key(&req_tag));
+        });
     }
 
     #[test]
