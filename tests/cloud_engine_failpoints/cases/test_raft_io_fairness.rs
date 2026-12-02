@@ -696,9 +696,9 @@ fn assert_keyspace_prefix_empty(engine: &kvengine::Engine, region_id: u64, keysp
     let snap = engine.get_snap_access(region_id).unwrap();
     let prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
     let has_data = if snap.is_sync() {
-        snap.has_data_in_prefix(&prefix)
+        snap.has_data_in_prefix(&prefix).unwrap()
     } else {
-        futures::executor::block_on(snap.has_data_in_prefix_async(&prefix))
+        futures::executor::block_on(snap.has_data_in_prefix_async(&prefix)).unwrap()
     };
     assert!(
         !has_data,
@@ -1478,14 +1478,17 @@ fn check_memtable_switch_recovery(fairness_enabled: bool) {
         // The durable suffix may need the single voter to commit after restart.
         wait_until(
             || {
-                engine
-                    .get_snap_access(region.id)
-                    .is_some_and(|snap| snap.get(kvengine::WRITE_CF, key, 30).get_value() == second)
+                engine.get_snap_access(region.id).is_some_and(|snap| {
+                    snap.get(kvengine::WRITE_CF, key, 30).unwrap().get_value() == second
+                })
             },
             "recovered latest version",
         );
         let snap = engine.get_snap_access(region.id).unwrap();
-        assert_eq!(snap.get(kvengine::WRITE_CF, key, 10).get_value(), first);
+        assert_eq!(
+            snap.get(kvengine::WRITE_CF, key, 10).unwrap().get_value(),
+            first
+        );
     }
 }
 
@@ -1978,8 +1981,9 @@ fn check_maintenance_crash(
     let eng = cluster.get_engine(STORE_ID);
     wait_until(
         || {
-            eng.get_snap_access(victim.id)
-                .is_some_and(|s| s.get(kvengine::WRITE_CF, &vk, 30).get_value() == b"after")
+            eng.get_snap_access(victim.id).is_some_and(|s| {
+                s.get(kvengine::WRITE_CF, &vk, 30).unwrap().get_value() == b"after"
+            })
         },
         "victim recovery",
     );
@@ -1987,7 +1991,10 @@ fn check_maintenance_crash(
         wait_until(
             || {
                 eng.get_snap_access(offender.id).is_some_and(|s| {
-                    s.get(kvengine::WRITE_CF, &offender_key, 40).get_value() == b"later"
+                    s.get(kvengine::WRITE_CF, &offender_key, 40)
+                        .unwrap()
+                        .get_value()
+                        == b"later"
                 })
             },
             "acknowledged offender write after quorum catch-up",
@@ -2010,11 +2017,14 @@ fn check_maintenance_crash(
         );
     }
     let vs = eng.get_snap_access(victim.id).unwrap();
-    assert_eq!(vs.get(kvengine::WRITE_CF, &vk, 10).get_value(), b"before");
+    assert_eq!(
+        vs.get(kvengine::WRITE_CF, &vk, 10).unwrap().get_value(),
+        b"before"
+    );
     let os = eng.get_snap_access(offender.id).unwrap();
     for (key, val) in rows {
         assert_eq!(
-            os.get(kvengine::WRITE_CF, &key, 20).get_value(),
+            os.get(kvengine::WRITE_CF, &key, 20).unwrap().get_value(),
             val.as_slice()
         );
     }

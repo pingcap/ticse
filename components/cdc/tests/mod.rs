@@ -560,7 +560,7 @@ pub fn must_get_kvengine(
 ) {
     let snap = e.get_snap_access(region_id).unwrap();
     for _ in 1..300 {
-        let res = snap.get(cf, key, u64::MAX);
+        let res = snap.get(cf, key, u64::MAX).unwrap();
         if value.is_none() && res.is_value_empty() {
             return;
         }
@@ -573,7 +573,7 @@ pub fn must_get_kvengine(
         std::thread::sleep(Duration::from_millis(20));
     }
     debug!("last try to get {}", log_wrappers::hex_encode_upper(key));
-    let res = snap.get(cf, key, u64::MAX);
+    let res = snap.get(cf, key, u64::MAX).unwrap();
     if value.is_none() && res.is_value_empty()
         || value.is_some() && !res.is_value_empty() && value.unwrap() == res.get_value()
     {

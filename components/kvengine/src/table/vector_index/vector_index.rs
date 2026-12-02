@@ -559,7 +559,9 @@ impl VectorIndexFile {
         let file_len = file.size();
         let mut footer = VectorIndexFileFooter::default();
         let footer_len = VectorIndexFileFooter::size();
-        let footer_offset = file_len - footer_len as u64;
+        let footer_offset = file_len
+            .checked_sub(footer_len as u64)
+            .ok_or(Error::InvalidFileSize)?;
         let footer_data = file.read_footer(footer_len)?;
         footer.unmarshal(footer_data.chunk());
         if footer.magic_number != MAGIC_NUMBER {
@@ -572,7 +574,12 @@ impl VectorIndexFile {
             )));
         }
         let prop_size = footer.props_size as usize;
-        let prop_offset = footer_offset - prop_size as u64;
+        let prop_offset = footer_offset
+            .checked_sub(prop_size as u64)
+            .ok_or(Error::InvalidFileSize)?;
+        if footer.index_size as u64 > prop_offset {
+            return Err(Error::InvalidFileSize);
+        }
         let prop_data = file.read_table_meta(prop_offset, prop_size)?;
         let mut prop_data_buf = prop_data.chunk();
         let mut snap_version = SnapVersion::zero();
@@ -583,32 +590,44 @@ impl VectorIndexFile {
         let mut is_common_handle = false;
         let mut smallest = vec![];
         let mut biggest = vec![];
-        while prop_data_buf.len() > 2 {
-            let prop_key_len = prop_data_buf.get_u16_le();
-            if prop_key_len == 0 {
+        while !prop_data_buf.is_empty() {
+            // Older files can have zero padding at the end of their properties.
+            if prop_data_buf[0] == 0 && prop_data_buf.iter().all(|&byte| byte == 0) {
                 break;
             }
-            let prop_key = &prop_data_buf[..prop_key_len as usize];
-            prop_data_buf.advance(prop_key_len as usize);
-            let prop_val_len = prop_data_buf.get_u32_le();
-            let mut prop_value = &prop_data_buf[..prop_val_len as usize];
-            prop_data_buf.advance(prop_val_len as usize);
+            let (prop_key, mut prop_value, rest) =
+                crate::table::sstable::parse_prop_data(prop_data_buf)?;
+            prop_data_buf = rest;
             if prop_key == PROP_SMALLEST.as_bytes() {
                 smallest = prop_value.to_vec();
             } else if prop_key == PROP_BIGGEST.as_bytes() {
                 biggest = prop_value.to_vec();
             } else if prop_key == PROP_TABLE_ID.as_bytes() {
-                table_id = prop_value.get_i64_le();
+                table_id = prop_value
+                    .try_get_i64_le()
+                    .map_err(|_| Error::InvalidFileSize)?;
             } else if prop_key == PROP_INDEX_ID.as_bytes() {
-                index_id = prop_value.get_i32_le();
+                index_id = prop_value
+                    .try_get_i32_le()
+                    .map_err(|_| Error::InvalidFileSize)?;
             } else if prop_key == PROP_COLUMN_ID.as_bytes() {
-                column_id = prop_value.get_i32_le();
+                column_id = prop_value
+                    .try_get_i32_le()
+                    .map_err(|_| Error::InvalidFileSize)?;
             } else if prop_key == PROP_IS_COMMON_HANDLE.as_bytes() {
-                is_common_handle = prop_value.get_u8() == 1;
+                is_common_handle = prop_value
+                    .try_get_u8()
+                    .map_err(|_| Error::InvalidFileSize)?
+                    == 1;
             } else if prop_key == PROP_METRIC_REPR.as_bytes() {
-                metric_repr = prop_value.get_i32_le();
+                metric_repr = prop_value
+                    .try_get_i32_le()
+                    .map_err(|_| Error::InvalidFileSize)?;
             } else if prop_key == PROP_SNAP_VERSION.as_bytes() {
-                snap_version = prop_value.get_u64_le().into();
+                snap_version = prop_value
+                    .try_get_u64_le()
+                    .map_err(|_| Error::InvalidFileSize)?
+                    .into();
             }
         }
         Ok(VectorIndexFile {
@@ -665,7 +684,9 @@ impl VectorIndexFile {
             self.file.mmap_async().await?
         };
 
-        let index_data = &file_data[..self.index_size() as usize];
+        let index_data = file_data
+            .get(..self.index_size() as usize)
+            .ok_or(Error::InvalidFileSize)?;
         let mut opts = new_index_opts();
         opts.metric.repr = self.metric_repr;
         let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
@@ -675,23 +696,50 @@ impl VectorIndexFile {
                 .map_err(|e| Other(e.to_string()))?;
         }
         let versions_start = (index_data.len() + 7) & !7; // aligned to 8 bytes
-        let versions_end = versions_start + index.size() * 8;
-        let mut handles_start = versions_end;
-        let handles_end;
-        if self.is_common_handle {
-            handles_start = versions_end + (index.size() + 1) * 4;
-            let handle_offsets = &file_data[versions_end..handles_start];
-            let handle_data_length =
-                (&handle_offsets[handle_offsets.len() - 4..]).get_u32_le() as usize;
-            handles_end = handles_start + handle_data_length;
+        let rows = index.size();
+        // All side arrays use 32-bit file offsets. Bound the row count before
+        // deriving their lengths, then validate each array before exposing it.
+        if rows > u32::MAX as usize / 8 {
+            return Err(Error::InvalidFileSize);
+        }
+        let versions_end = versions_start + rows * 8;
+        let versions = file_data
+            .get(versions_start..versions_end)
+            .ok_or(Error::InvalidFileSize)?;
+        bytemuck::try_cast_slice::<u8, u64>(versions).map_err(|_| Error::InvalidFileSize)?;
+        let (handles_start, handles_end) = if self.is_common_handle {
+            let start = versions_end + (rows + 1) * 4;
+            let bytes = file_data
+                .get(versions_end..start)
+                .ok_or(Error::InvalidFileSize)?;
+            let offsets =
+                bytemuck::try_cast_slice::<u8, u32>(bytes).map_err(|_| Error::InvalidFileSize)?;
+            if offsets[0] != 0 || !offsets.is_sorted() {
+                return Err(Error::InvalidFileSize);
+            }
+            (start, start + offsets[rows] as usize)
         } else {
-            handles_end = handles_start + index.size() * 8;
+            (versions_end, versions_end + rows * 8)
         };
-        let mut nulls_start = 0;
-        let mut nulls_end = 0;
-        if self.footer.format_version() == FORMAT_VERSION_V2 {
-            nulls_start = handles_end;
-            nulls_end = nulls_start + index.size();
+        let (nulls_start, nulls_end) = if self.footer.format_version() == FORMAT_VERSION_V2 {
+            (handles_end, handles_end + rows)
+        } else {
+            (0, 0)
+        };
+        let end = handles_end.max(nulls_end);
+        let props_offset = self
+            .file
+            .size()
+            .checked_sub(VectorIndexFileFooter::size() as u64 + self.footer.props_size as u64)
+            .ok_or(Error::InvalidFileSize)?;
+        // Some V1 writers appended unused delete flags. In V2 the flags end
+        // exactly where the properties start.
+        if end > u32::MAX as usize
+            || end > file_data.len()
+            || end as u64 > props_offset
+            || (self.footer.format_version() == FORMAT_VERSION_V2 && end as u64 != props_offset)
+        {
+            return Err(Error::InvalidFileSize);
         }
 
         let index_data = Arc::new(IndexData {
@@ -1645,6 +1693,53 @@ mod tests {
         snap_version: SnapVersion,
     ) -> VectorIndexFile {
         build_vector_index_file_with_deleted(common_handle, start, end, 0, 0, snap_version)
+    }
+
+    #[test]
+    fn test_vector_index_rejects_side_array_overlapping_properties() {
+        let original = build_vector_index_file(false, 1, 4, 1.into());
+        let mut bytes = original.file.read_all().unwrap().to_vec();
+        let props_start =
+            bytes.len() - super::VectorIndexFileFooter::size() - original.footer.props_size();
+        bytes.remove(props_start - 1);
+        let file = crate::table::file::InMemFile::new(2, bytes.into());
+        let index = VectorIndexFile::new(Arc::new(file), 0, None).unwrap();
+        assert!(matches!(
+            block_on(index.load_data()),
+            Err(super::Error::InvalidFileSize)
+        ));
+        assert!(!index.is_loaded());
+    }
+
+    #[test]
+    fn test_vector_index_rejects_shifted_v2_delete_flags() {
+        let original = build_vector_index_file(true, 1, 4, 1.into());
+        block_on(original.load_data()).unwrap();
+        let mut bytes = original.file.read_all().unwrap().to_vec();
+        let end = original.index_data().handles_start as usize;
+        let last_offset = original.get_handles_offsets().last().unwrap();
+        bytes[end - 4..end].copy_from_slice(&(last_offset - 1).to_le_bytes());
+        let file = crate::table::file::InMemFile::new(2, bytes.into());
+        let index = VectorIndexFile::new(Arc::new(file), 0, None).unwrap();
+        assert!(matches!(
+            block_on(index.load_data()),
+            Err(super::Error::InvalidFileSize)
+        ));
+        assert!(!index.is_loaded());
+    }
+
+    #[test]
+    fn test_vector_index_accepts_v1_with_trailing_delete_flags() {
+        let original = build_vector_index_file(true, 1, 4, 1.into());
+        let mut bytes = original.file.read_all().unwrap().to_vec();
+        let mut footer = original.footer.clone();
+        footer.format_ver = super::FORMAT_VERSION;
+        let start = bytes.len() - super::VectorIndexFileFooter::size();
+        bytes[start..].copy_from_slice(&footer.marshal());
+        let file = crate::table::file::InMemFile::new(2, bytes.into());
+        let index = VectorIndexFile::new(Arc::new(file), 0, None).unwrap();
+        block_on(index.load_data()).unwrap();
+        assert_eq!(index.get_handle(2), i_to_common_handle(3));
     }
 
     #[test]

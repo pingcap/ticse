@@ -406,7 +406,9 @@ fn check_snapshot_cache_rejects_resolve(crossbeam: bool, race: SnapshotRace) {
             MemoryLimiter::new(u64::MAX, None),
         ))
         .unwrap();
-    let value = snapshot.get(WRITE_CF, &secondary, read_ts.into_inner());
+    let value = snapshot
+        .get(WRITE_CF, &secondary, read_ts.into_inner())
+        .unwrap();
     assert_eq!(value.version, commit_ts.into_inner());
     assert_eq!(value.get_value(), b"new");
     warm_cache(&read_uri);
