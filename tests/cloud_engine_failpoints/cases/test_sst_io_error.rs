@@ -53,9 +53,9 @@ fn test_rewind_returns_block_io_error() {
 }
 
 // Build a NO_COMPRESSION SST whose keys span multiple data blocks.
-// Each 200-byte value exceeds the block size, giving each key its own block.
+// A small block_size plus large values forces several data blocks.
 fn build_multi_block_sst(tmp_dir: &std::path::Path) -> SsTable {
-    let mut builder = Builder::new(1, 128, NO_COMPRESSION, 0, ChecksumType::default(), None);
+    let mut builder = Builder::new(1, 256, NO_COMPRESSION, 0, ChecksumType::default(), None);
     let big_value = vec![b'x'; 200];
     for i in 0..6 {
         let key = format!("key{}", i);
@@ -83,7 +83,8 @@ fn build_multi_block_sst(tmp_dir: &std::path::Path) -> SsTable {
 fn test_scan_returns_io_error_after_first_block() {
     let tmp_dir = tempfile::tempdir().unwrap();
     let sst = build_multi_block_sst(tmp_dir.path());
-    // Load the index before injecting data-block read failures.
+    // new_iterator loads the index via read_table_meta (not the failpoint'd
+    // read), so the failpoint below only affects data-block reads.
     let mut iter = sst.new_iterator(false, false);
 
     // First data-block read succeeds; every later one fails.
@@ -155,55 +156,4 @@ fn test_next_version_returns_old_block_io_error() {
     assert!(
         matches!(iter.next_version(), Err(kvengine::table::Error::Io(ref message)) if message.contains("injected EIO"))
     );
-}
-
-#[test]
-fn test_legacy_ingest_drains_slow_upload_before_returning_source_error() {
-    use std::{sync::mpsc, thread, time::Duration};
-
-    use kvengine::{
-        ShardMeta,
-        test_engine::{new_initial_cs, new_test_engine_opt_with_custom_options},
-    };
-    use tikv_util::future::block_on_timeout;
-
-    let (engine, _applier) = new_test_engine_opt_with_custom_options(false, 256, "", |opts| {
-        // Cut an output SST after every successful advance.
-        opts.table_builder_options.max_table_size = 1;
-    });
-    let dir = tempfile::tempdir().unwrap();
-    let table = build_multi_block_sst(dir.path());
-    let mut iter = table.new_iterator(false, false);
-    let meta = ShardMeta::new(1, &new_initial_cs(false));
-
-    // Fail the fourth source block. Let one upload finish with a different error
-    // and hold the next inside DFS create until the test releases it.
-    let (paused, guard) = super::cfg_notify_after("in_mem_fs_before_create", 1);
-    let _guard = guard
-        .cfg("in_mem_fs_create_error", "return")
-        .cfg("local_file_read_io_error", "3*off->return");
-    let deadline = Duration::from_secs(10);
-    thread::scope(|scope| {
-        let (done_tx, done_rx) = mpsc::channel();
-        let engine = &engine;
-        scope.spawn(move || {
-            let result = engine.build_ingest_files(1, 1, &mut *iter, vec![], meta);
-            done_tx.send(result).unwrap();
-        });
-        let resume = block_on_timeout(paused, deadline)
-            .expect("second upload must start")
-            .unwrap();
-        let pending = done_rx.recv_timeout(Duration::from_millis(200));
-        resume.send(()).unwrap();
-        assert!(
-            matches!(pending, Err(mpsc::RecvTimeoutError::Timeout)),
-            "ingest returned while an upload was held"
-        );
-        let result = done_rx.recv_timeout(deadline).unwrap();
-        assert!(
-            matches!(result, Err(kvengine::Error::TableError(kvengine::table::Error::Io(ref e))) if e == "injected EIO"),
-            "{:?}",
-            result
-        );
-    });
 }

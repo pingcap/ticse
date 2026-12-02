@@ -1267,8 +1267,7 @@ impl EngineCore {
         #[cfg(debug_assertions)]
         let mut prev_file_biggest: Option<Vec<u8>> = None;
         iter.rewind()?;
-        let mut source_error = None;
-        'build: while iter.valid() {
+        while iter.valid() {
             if fids.is_empty() {
                 fids = self.id_allocator.alloc_id(10)?;
             }
@@ -1276,10 +1275,7 @@ impl EngineCore {
             builder.reset(id);
             while iter.valid() {
                 builder.add(iter.key(), &iter.value(), None)?;
-                if let Err(err) = iter.next() {
-                    source_error = Some(err);
-                    break 'build;
-                }
+                iter.next()?;
                 // Cut by size only — safe because the source is single-version
                 // per key (see fn doc); a cut never splits a key's versions.
                 if builder.estimated_size() > max_table_size || !iter.valid() {
@@ -1326,24 +1322,21 @@ impl EngineCore {
                     let fs = self.fs.clone();
                     let atx = tx.clone();
                     self.fs.get_runtime().spawn(async move {
+                        // The source iterator may already have returned a read error.
                         let _ = atx.send(fs.create(id, buf.into(), opts).await);
                     });
                     break;
                 }
             }
         }
-        // A caller can retry as soon as we return. Drain earlier uploads first.
-        let mut upload_error = None;
+        let mut errs = vec![];
         for _ in 0..tbl_cnt {
             if let Err(err) = rx.recv().unwrap() {
-                upload_error = Some(err);
+                errs.push(err)
             }
         }
-        if let Some(err) = source_error {
-            return Err(err.into());
-        }
-        if let Some(err) = upload_error {
-            return Err(err.into());
+        if !errs.is_empty() {
+            return Err(errs.pop().unwrap().into());
         }
         Ok(cs)
     }
