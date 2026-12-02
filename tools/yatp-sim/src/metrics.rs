@@ -14,9 +14,7 @@ use prometheus::{
 };
 use serde::Serialize;
 use tikv::read_pool::YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS;
-use tikv_util::yatp_pool::{
-    KeyspaceInnerMetrics, KeyspaceMetrics, RpcTaskMetricType, RpcWorkerCodecMetrics,
-};
+use tikv_util::yatp_pool::{KeyspaceInnerMetrics, KeyspaceMetrics, RpcWorkerCodecMetrics};
 
 use crate::config::SimulatorConfig;
 
@@ -122,11 +120,15 @@ impl KeyspaceMetricStore {
                 "CPU time consumed by each RPC worker task poll",
             )
             .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
-            &["keyspace_id", "type"],
+            &["name", "keyspace_id", "type"],
         )?;
         let fair_queue_keyspace_count = IntGauge::new(
             "yatp_sim_keyspace_fair_queue_group_count",
             "Current number of groups in the keyspace fair queue",
+        )?;
+        let last_maintain_ts = IntGauge::new(
+            "yatp_sim_keyspace_last_maintain_ts",
+            "Unix timestamp of the last completed keyspace metrics maintenance pass",
         )?;
 
         // Keep codec collectors unregistered, like the other production metrics
@@ -160,11 +162,9 @@ impl KeyspaceMetricStore {
         let create_queue_length = queue_length.clone();
         let keyspace_metrics = KeyspaceMetrics::new(
             fair_queue_keyspace_count,
+            last_maintain_ts,
             move |keyspace_id: &str| {
                 let labels = [keyspace_id];
-                let rpc_poll_cpu_durations = RpcTaskMetricType::ALL.map(|task_type| {
-                    rpc_poll_cpu_duration.with_label_values(&[keyspace_id, task_type.label()])
-                });
                 KeyspaceInnerMetrics::new(
                     create_queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
@@ -173,10 +173,10 @@ impl KeyspaceMetricStore {
                     task_slice_cpu_duration.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
                     task_active_wall_duration.with_label_values(&labels),
-                    rpc_poll_cpu_durations,
                     RpcWorkerCodecMetrics {
                         pool_name: "yatp_sim".to_owned(),
                         keyspace_label: keyspace_id.to_owned(),
+                        poll_cpu_duration: rpc_poll_cpu_duration.clone(),
                         heavy_codec_permit_wait_duration: heavy_codec_permit_wait_duration.clone(),
                         heavy_codec_backlog_at_entry: heavy_codec_backlog_at_entry.clone(),
                         heavy_codec: heavy_codec.clone(),
@@ -184,7 +184,8 @@ impl KeyspaceMetricStore {
                     },
                 )
             },
-            |_| {},
+            |_, _| {},
+            |_| None,
         );
 
         Ok(Self {

@@ -197,8 +197,10 @@ fn update_server_config(status_addr: String, key: &str, value: &str) {
     });
 }
 
-fn heavy_codec_samples() -> [u64; 2] {
-    let mut counts = [0; 2];
+const SERVER_CODEC_TYPES: [&str; 2] = ["server_decode", "server_encode"];
+
+pub(super) fn heavy_codec_samples<const N: usize>(types: [&str; N]) -> [u64; N] {
+    let mut counts = [0; N];
     for family in prometheus::gather() {
         if family.get_name() != "tikv_rpc_worker_heavy_codec_bytes" {
             continue;
@@ -209,12 +211,9 @@ fn heavy_codec_samples() -> [u64; 2] {
                 .iter()
                 .find(|label| label.get_name() == "type")
                 .map(|label| label.get_value());
-            let index = match codec_type {
-                Some("server_decode") => 0,
-                Some("server_encode") => 1,
-                _ => continue,
-            };
-            counts[index] += metric.get_histogram().get_sample_count();
+            if let Some(index) = types.iter().position(|kind| Some(*kind) == codec_type) {
+                counts[index] += metric.get_histogram().get_sample_count();
+            }
         }
     }
     counts
@@ -228,7 +227,7 @@ fn assert_heavy_codec_round_trip(
     data: &[(&[u8], &[u8])],
     offloaded: bool,
 ) {
-    let before = heavy_codec_samples();
+    let before = heavy_codec_samples(SERVER_CODEC_TYPES);
     let requests = data
         .iter()
         .enumerate()
@@ -264,7 +263,7 @@ fn assert_heavy_codec_round_trip(
             assert_eq!(get.get_value(), data[id].1);
         }
     }
-    let after = heavy_codec_samples();
+    let after = heavy_codec_samples(SERVER_CODEC_TYPES);
     if offloaded {
         assert!(after[0] > before[0], "request decoding did not offload");
         assert!(
@@ -718,7 +717,7 @@ fn test_manual_batch_commands_rejects_invalid_protobuf() {
     // Both inline and offloaded decoding must cancel the RPC after a protobuf
     // error.
     for size in [4, 4096] {
-        let before = heavy_codec_samples();
+        let before = heavy_codec_samples(SERVER_CODEC_TYPES);
         let mut metadata = MetadataBuilder::with_capacity(1);
         metadata.add_str("tikv-keyspace-id", "42").unwrap();
         let (mut sender, mut receiver) = raw_client
@@ -746,7 +745,7 @@ fn test_manual_batch_commands_rejects_invalid_protobuf() {
             "invalid protobuf must cancel the RPC, got {:?}",
             error
         );
-        let after = heavy_codec_samples();
+        let after = heavy_codec_samples(SERVER_CODEC_TYPES);
         if size >= 1024 {
             assert!(
                 after[0] > before[0],
