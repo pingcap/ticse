@@ -875,7 +875,7 @@ impl Delegate {
 
         let mut iter =
             SkipOpTxnFileIterator::new(TxnFileIterator::new(txn_file, false), true, true);
-        iter.rewind();
+        iter.rewind().map_err(|e| Error::Other(Box::new(e)))?;
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(loader.keyspace_id);
 
         if txn_file_ref.is_locked() {
@@ -898,7 +898,8 @@ impl Delegate {
             );
         }
 
-        let user_meta = UserMeta::from_slice(txn_file_ref.get_user_meta());
+        let user_meta = UserMeta::try_from_slice(txn_file_ref.get_user_meta())
+            .map_err(|e| Error::Other(Box::new(e)))?;
         let is_commit = user_meta.is_commit();
         if is_commit {
             self.sink_committed_txn_file_rows(
@@ -959,7 +960,7 @@ impl Delegate {
                 self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)?;
                 rows_size = 0;
             }
-            iter.next();
+            iter.next().map_err(|e| Error::Other(Box::new(e)))?;
         }
 
         self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)
@@ -1016,7 +1017,7 @@ impl Delegate {
                 self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)?;
                 rows_size = 0;
             }
-            iter.next();
+            iter.next().map_err(|e| Error::Other(Box::new(e)))?;
         }
 
         self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)
@@ -1056,7 +1057,7 @@ impl Delegate {
                 self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)?;
                 rows_size = 0;
             }
-            iter.next();
+            iter.next().map_err(|e| Error::Other(Box::new(e)))?;
         }
 
         self.flush_txn_file_rows(&mut rows, old_value_cb, old_value_cache, statistics)

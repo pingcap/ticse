@@ -317,7 +317,7 @@ fn execute_show(args: ShowArgs) -> kvengine::table::Result<()> {
             execute_show_backup_list(args);
         }
         ShowCommands::Sst(args) => {
-            execute_show_sst(args);
+            execute_show_sst(args)?;
         }
         ShowCommands::Columnar(args) => {
             execute_show_columnar(args)?;
@@ -329,7 +329,7 @@ fn execute_show(args: ShowArgs) -> kvengine::table::Result<()> {
             execute_scan_bad_table(args);
         }
         ShowCommands::Archive(args) => {
-            execute_show_archive(args);
+            execute_show_archive(args)?;
         }
         ShowCommands::TxnChunk(args) => {
             execute_show_txn_chunk(args)?;

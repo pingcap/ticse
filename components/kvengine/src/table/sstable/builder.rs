@@ -423,7 +423,10 @@ impl<B: BlockBuilder> BuilderImpl<B> {
         blob_ref: Option<BlobRef>,
     ) -> Result<()> {
         let key = inner_key.deref();
-        let value_blob_ref = blob_ref.or_else(|| val.is_blob_ref().then(|| val.get_blob_ref()));
+        let value_blob_ref = match blob_ref {
+            None if val.is_blob_ref() => Some(val.get_blob_ref()?),
+            reference => reference,
+        };
         match self.block_builder.last_key_order(key) {
             Some(Ordering::Equal) => {
                 self.block_builder

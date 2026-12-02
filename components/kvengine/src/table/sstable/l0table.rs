@@ -340,7 +340,7 @@ impl L0TableCore {
         self.cfs
             .iter()
             .filter_map(|t| t.as_ref())
-            .any(|t| t.has_overlap(bound))
+            .any(|t| t.has_overlap(bound).unwrap_or(true))
     }
 
     pub fn total_blob_size(&self) -> u64 {

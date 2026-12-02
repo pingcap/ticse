@@ -184,7 +184,7 @@ pub struct ShowArchiveConfig {
     pub dfs: DFSConfig,
 }
 
-pub fn execute_show_archive(args: ShowArchiveArgs) {
+pub fn execute_show_archive(args: ShowArchiveArgs) -> kvengine::table::Result<()> {
     let mut config = ShowBackupConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
@@ -202,16 +202,17 @@ pub fn execute_show_archive(args: ShowArchiveArgs) {
             let l0 = L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
                 .unwrap()
                 .unwrap();
-            print_l0_table(&l0);
+            print_l0_table(&l0)?;
         } else if level == BLOB_LEVEL_FLAG {
             let blob = BlobTable::new(file).unwrap();
             print_blob_table(&blob);
         } else {
             let ln = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
             println!("[SST {}, level {}]", ln.id(), level);
-            print_sstable(&ln, 2);
+            print_sstable(&ln, 2)?;
         }
     } else {
         println!("archive file ids: {:?}", reader.get_file_ids());
     }
+    Ok(())
 }

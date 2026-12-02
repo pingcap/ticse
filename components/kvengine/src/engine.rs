@@ -1266,7 +1266,7 @@ impl EngineCore {
         // never splits a key's versions across two files (see fn doc).
         #[cfg(debug_assertions)]
         let mut prev_file_biggest: Option<Vec<u8>> = None;
-        iter.rewind();
+        iter.rewind()?;
         while iter.valid() {
             if fids.is_empty() {
                 fids = self.id_allocator.alloc_id(10)?;
@@ -1275,7 +1275,7 @@ impl EngineCore {
             builder.reset(id);
             while iter.valid() {
                 builder.add(iter.key(), &iter.value(), None)?;
-                iter.next();
+                iter.next()?;
                 // Cut by size only — safe because the source is single-version
                 // per key (see fn doc); a cut never splits a key's versions.
                 if builder.estimated_size() > max_table_size || !iter.valid() {
@@ -1322,11 +1322,8 @@ impl EngineCore {
                     let fs = self.fs.clone();
                     let atx = tx.clone();
                     self.fs.get_runtime().spawn(async move {
-                        if let Err(err) = fs.create(id, buf.into(), opts).await {
-                            atx.send(Err(err)).unwrap();
-                        } else {
-                            atx.send(Ok(())).unwrap();
-                        }
+                        // The source iterator may already have returned a read error.
+                        let _ = atx.send(fs.create(id, buf.into(), opts).await);
                     });
                     break;
                 }

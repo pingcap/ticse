@@ -21,11 +21,9 @@ use kvengine::table::{
     sstable::{BlockCache, BlockCacheType, Builder, SsTable},
 };
 
-// A block-load I/O error must fail-stop (panic), not silently leave the
-// iterator empty.
+// The first read must surface the injected local I/O error to the caller.
 #[test]
-#[should_panic(expected = "failed to load block")]
-fn test_set_block_panics_on_io_failure() {
+fn test_rewind_returns_block_io_error() {
     let mut builder = Builder::new(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
     let key = b"key00";
     let value_buf = Value::encode_buf(0, &[0], 0, key);
@@ -48,7 +46,10 @@ fn test_set_block_panics_on_io_failure() {
     let mut iter = sst.new_iterator(false, false);
 
     fail::cfg("local_file_read_io_error", "return").unwrap();
-    iter.rewind();
+    let error = iter.rewind().unwrap_err();
+    assert!(
+        matches!(error, kvengine::table::Error::Io(ref message) if message.contains("injected EIO"))
+    );
 }
 
 // Build a NO_COMPRESSION SST whose keys span multiple data blocks.
@@ -77,13 +78,9 @@ fn build_multi_block_sst(tmp_dir: &std::path::Path) -> SsTable {
     SsTable::new(Arc::new(local_file), cache, EncryptionState::Disabled).unwrap()
 }
 
-// A block-load failure in the middle of a scan must fail-stop (panic), not
-// silently truncate the result set. The first data block loads, then every
-// later data block read fails with an injected I/O error (transient S3/IA
-// jitter mid-scan).
+// Return the first block before the failure on the next block boundary.
 #[test]
-#[should_panic(expected = "failed to load block")]
-fn test_scan_panics_on_block_io_error_no_silent_truncation() {
+fn test_scan_returns_io_error_after_first_block() {
     let tmp_dir = tempfile::tempdir().unwrap();
     let sst = build_multi_block_sst(tmp_dir.path());
     // new_iterator loads the index via read_table_meta (not the failpoint'd
@@ -92,16 +89,41 @@ fn test_scan_panics_on_block_io_error_no_silent_truncation() {
 
     // First data-block read succeeds; every later one fails.
     fail::cfg("local_file_read_io_error", "1*off->return").unwrap();
-    iter.rewind();
-    while iter.valid() {
-        iter.next();
-    }
+    iter.rewind().unwrap();
+    assert!(iter.valid());
+    let error = loop {
+        match iter.next() {
+            Ok(()) => assert!(iter.valid(), "unexpected EOF before injected read failure"),
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        matches!(error, kvengine::table::Error::Io(ref message) if message.contains("injected EIO"))
+    );
+}
+
+#[test]
+fn test_merge_rewind_returns_second_child_io_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = build_multi_block_sst(dir.path());
+    let mut merge = kvengine::table::new_merge_iterator(
+        vec![
+            table.new_iterator(false, false),
+            table.new_iterator(false, false),
+        ],
+        false,
+    );
+
+    // The first child is positioned when the second child fails.
+    fail::cfg("local_file_read_io_error", "1*off->return").unwrap();
+    assert!(
+        matches!(merge.rewind(), Err(kvengine::table::Error::Io(message)) if message.contains("injected EIO"))
+    );
 }
 
 // A history read failure must not look like a key with no older version.
 #[test]
-#[should_panic(expected = "failed to seek old-version block")]
-fn test_next_version_panics_on_old_block_io_failure() {
+fn test_next_version_returns_old_block_io_error() {
     let mut builder = Builder::new(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
     for version in [2, 1] {
         let encoded = Value::encode_buf(0, &[0], version, b"value");
@@ -123,13 +145,15 @@ fn test_next_version_panics_on_old_block_io_failure() {
     let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
     let table = SsTable::new(Arc::new(file), cache, EncryptionState::Disabled).unwrap();
     // Cache only the old index so the injected failure reaches the data block.
-    table.load_old_index(true);
+    table.load_old_index(true).unwrap();
     let mut iter = table.new_iterator(false, false);
 
     // Load the latest value before injecting the old-section read failure.
-    iter.rewind();
+    iter.rewind().unwrap();
     assert!(iter.valid());
     assert_eq!(iter.version(), 2);
     fail::cfg("local_file_read_io_error", "return").unwrap();
-    iter.next_version();
+    assert!(
+        matches!(iter.next_version(), Err(kvengine::table::Error::Io(ref message)) if message.contains("injected EIO"))
+    );
 }

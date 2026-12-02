@@ -19,11 +19,10 @@ struct RocksEntriesIterator {
     write: RocksMultiFileIterator,
 
     cur_entry: Option<Entry>,
-    result: crate::Result<()>,
 }
 
 impl table::Iterator for RocksEntriesIterator {
-    fn next(&mut self) {
+    fn next(&mut self) -> table::Result<()> {
         let res = self.move_to_next_entry().and_then(|has_next| {
             if has_next {
                 self.fill_cur_entry()
@@ -35,18 +34,16 @@ impl table::Iterator for RocksEntriesIterator {
         self.handle_result(res)
     }
 
-    fn next_version(&mut self) -> bool {
+    fn next_version(&mut self) -> table::Result<bool> {
         unreachable!()
     }
 
-    fn rewind(&mut self) {
-        self.result = Ok(());
-
+    fn rewind(&mut self) -> table::Result<()> {
         let res = self.rewind_impl().and_then(|_| self.fill_cur_entry());
-        self.handle_result(res);
+        self.handle_result(res)
     }
 
-    fn seek(&mut self, _key: InnerKey<'_>) {
+    fn seek(&mut self, _key: InnerKey<'_>) -> table::Result<()> {
         unreachable!()
     }
 
@@ -92,21 +89,21 @@ impl RocksEntriesIterator {
             default: RocksMultiFileIterator::new(importer.clone(), default_metas),
             write: RocksMultiFileIterator::new(importer, write_metas),
             cur_entry: None,
-            result: Ok(()),
         })
     }
 
-    fn handle_result(&mut self, res: crate::Result<()>) {
+    fn handle_result(&mut self, res: crate::Result<()>) -> table::Result<()> {
         if let Err(err) = res {
             error!(
                 ?err;
                 "RocksEntriesIterator: encountered an error, the backup data may be invalid."
             );
-            self.result = Err(err);
             self.cur_entry = None;
             self.write.make_invalid();
             self.default.make_invalid();
+            return Err(table::Error::Other(err.to_string()));
         }
+        Ok(())
     }
 
     fn ingest_id(&self) -> crate::Result<&[u8]> {
@@ -337,7 +334,6 @@ pub(crate) fn convert_sst(
     let mut it = RocksEntriesIterator::new(importer, req)?;
     let ingest_id = it.ingest_id()?.to_vec();
     let cs = kv.build_ingest_files(region_id, region_ver, &mut it, ingest_id, shard_meta)?;
-    it.result?;
     Ok(cs)
 }
 
@@ -465,13 +461,15 @@ mod tests {
         entries.push(write_entry(b"b", write_type, short_value));
         let meta = new_sst(&importer, CF_WRITE, &entries);
         let mut iter = RocksEntriesIterator::new(importer, &new_request(vec![meta])).unwrap();
-        iter.rewind();
-        if after_valid_entry {
+        let result = iter.rewind();
+        let err = if after_valid_entry {
+            result.unwrap();
             assert!(iter.valid());
-            iter.next();
-        }
+            iter.next().unwrap_err()
+        } else {
+            result.unwrap_err()
+        };
         assert!(!iter.valid());
-        let err = iter.result.unwrap_err();
         assert!(err.to_string().contains("unsupported SST write type"));
     }
 
@@ -504,7 +502,7 @@ mod tests {
         }
         let mut iter = RocksEntriesIterator::new(importer, &new_request(metas)).unwrap();
         assert_eq!(iter.ingest_id().unwrap(), uuid);
-        iter.rewind();
+        iter.rewind().unwrap();
         assert!(iter.valid());
         assert_eq!(iter.cur_entry.as_ref().unwrap().key, b"key");
         let expected = if write_type == WriteType::Put {
@@ -516,9 +514,8 @@ mod tests {
             iter.cur_entry.as_ref().unwrap().val,
             encode_table_value(UserMeta::new(10, 20), expected)
         );
-        iter.next();
+        iter.next().unwrap();
         assert!(!iter.valid());
-        iter.result.unwrap();
     }
 
     #[rstest]
@@ -546,9 +543,8 @@ mod tests {
             metas.push(new_sst(&importer, CF_DEFAULT, &entries));
         }
         let mut iter = RocksEntriesIterator::new(importer, &new_request(metas)).unwrap();
-        iter.rewind();
+        let err = iter.rewind().unwrap_err();
         assert!(!iter.valid());
-        let err = iter.result.unwrap_err();
         assert!(err.to_string().contains("default not found for key"));
     }
 }

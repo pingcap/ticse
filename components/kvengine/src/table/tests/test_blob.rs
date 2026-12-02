@@ -42,7 +42,7 @@ pub(crate) fn generate_key_values(prefix: &str, n: usize) -> Vec<(String, String
 #[cfg(test)]
 fn test_fetch_value_from_blob_table(bt: &BlobTable, v: Value) -> Result<Vec<u8>> {
     assert!(v.is_blob_ref());
-    let blob_ref = v.get_blob_ref();
+    let blob_ref = v.get_blob_ref().unwrap();
     assert_eq!(bt.id(), blob_ref.fid);
     bt.get_by_ref(&blob_ref, &mut vec![], None)
 }
@@ -111,13 +111,13 @@ fn test_value_external_storage() {
     let ((t, bt), _) = create_blob_sst_table("key", 10000);
     let mut it = t.new_iterator(false, true);
     let mut count = 0;
-    it.rewind();
+    it.rewind().unwrap();
     while it.valid() {
         let k = it.key();
         assert_eq!(k.deref(), get_test_key("key", count).as_bytes());
         let value = test_fetch_value_from_blob_table(&bt, it.value());
         assert_eq!(value.unwrap(), get_blob_test_value(count).as_bytes());
         count += 1;
-        it.next()
+        it.next().unwrap();
     }
 }

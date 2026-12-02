@@ -1252,7 +1252,7 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
 
     let snap = SnapAccess::new(&shard).unwrap();
     let mut iter = snap.new_delta_write_iterator(since_ts);
-    iter.rewind();
+    iter.rewind().unwrap();
 
     let mut expected = 5;
     while iter.valid() {
@@ -1271,7 +1271,7 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
         };
         assert_eq!(iter.value().version, expected_version);
         expected += 1;
-        iter.next();
+        iter.next().unwrap();
     }
     assert_eq!(expected, 25);
 }
@@ -2878,7 +2878,7 @@ fn test_build_pruned_extra_cf_iters_never_prunes_writable_memtable() {
     assert_eq!(stats.candidate_memtables, 1);
     assert_eq!(stats.pruned_memtables_by_max_ts, 0);
     assert_eq!(stats.surviving_memtables, 1);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     assert!(iter.valid());
 }
 
@@ -2914,7 +2914,7 @@ fn test_build_pruned_extra_cf_iters_uses_per_cf_memtable_max_ts() {
     assert_eq!(stats.candidate_memtables, 1);
     assert_eq!(stats.pruned_memtables_by_max_ts, 1);
     assert_eq!(stats.surviving_memtables, 0);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     assert!(!iter.valid());
 }
 
@@ -2962,12 +2962,12 @@ fn test_build_pruned_extra_cf_iters_prunes_old_sources() {
     assert_eq!(stats.candidate_stables, 1);
     assert_eq!(stats.pruned_stables_by_max_ts, 1);
     assert_eq!(stats.surviving_stables, 0);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     assert!(iter.valid());
     let um = parse_test_user_meta(iter.value().user_meta(), iter.key().deref());
     assert_eq!(um.start_ts, 400);
     assert_eq!(um.commit_ts, 400);
-    iter.next();
+    iter.next().unwrap();
     assert!(!iter.valid() || !iter.key().starts_with(raw_key));
 }
 
@@ -3139,7 +3139,7 @@ fn collect_pruned_extra_cf_user_metas(
 ) -> (read::TsFilterStats, Vec<UserMeta>) {
     let mut stats = read::TsFilterStats::default();
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     if !iter.valid() {
         return (stats, Vec::new());
     }
@@ -3152,7 +3152,7 @@ fn collect_pruned_extra_cf_user_metas(
                 iter.key().deref(),
             ));
         }
-        iter.next();
+        iter.next().unwrap();
     }
     (stats, metas)
 }
@@ -3357,7 +3357,7 @@ fn collect_full_extra_cf_conflicts(
     }
 
     let mut iter = table::new_merge_iterator(iters, false);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     let mut conflicts = Vec::new();
     while iter.valid() && iter.key().starts_with(raw_key) {
         if !iter.value().is_deleted() {
@@ -3366,7 +3366,7 @@ fn collect_full_extra_cf_conflicts(
                 conflicts.push((user_meta.start_ts, user_meta.commit_ts));
             }
         }
-        iter.next();
+        iter.next().unwrap();
     }
     conflicts
 }
@@ -3378,7 +3378,7 @@ fn collect_pruned_extra_cf_conflicts(
 ) -> Vec<(u64, u64)> {
     let mut stats = read::TsFilterStats::default();
     let mut iter = snap.build_pruned_extra_cf_iter(raw_key, threshold, true, &mut stats);
-    iter.seek(InnerKey::from_inner_buf(raw_key));
+    iter.seek(InnerKey::from_inner_buf(raw_key)).unwrap();
     if !iter.valid() {
         return Vec::new();
     }
@@ -3390,7 +3390,7 @@ fn collect_pruned_extra_cf_conflicts(
                 conflicts.push((user_meta.start_ts, user_meta.commit_ts));
             }
         }
-        iter.next();
+        iter.next().unwrap();
     }
     conflicts
 }
@@ -3637,7 +3637,10 @@ fn test_txn_file_extra_cf_greatest_key_sources(#[case] flush: bool, #[case] stab
     }
 
     let snap = engine.get_snap_access(1).unwrap();
-    let (conflict_key, meta) = snap.get_txn_file_conflict_write(&txn_file).unwrap();
+    let (conflict_key, meta) = snap
+        .get_txn_file_conflict_write(&txn_file)
+        .unwrap()
+        .unwrap();
     assert_eq!(conflict_key, key);
     assert_eq!((meta.start_ts, meta.commit_ts), (10, 20));
 }
@@ -3668,6 +3671,7 @@ fn test_txn_file_extra_cf_status_semantics(
     let snap = shard.new_snap_access();
     let actual = snap
         .get_txn_file_conflict_write(&txn_file)
+        .unwrap()
         .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts));
     assert_eq!(
         actual,
@@ -3731,6 +3735,7 @@ fn test_txn_file_extra_cf_tombstone_hides_old_status(
     let snap = engine.get_snap_access(1).unwrap();
     assert_eq!(
         snap.get_txn_file_conflict_write(&txn_file)
+            .unwrap()
             .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
         later_status.then(|| (key_builder.i_to_outer_key(13), 11, 21))
     );
@@ -3767,6 +3772,7 @@ fn test_txn_file_extra_cf_half_open_bounds(
     let snap = shard.new_snap_access();
     assert_eq!(
         snap.get_txn_file_conflict_write(&txn_file)
+            .unwrap()
             .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
         conflicts.then(|| (kb.i_to_outer_key(status_index), 10, 20))
     );
@@ -3836,6 +3842,7 @@ fn test_txn_file_extra_cf_ignores_side_data(
     let snap = engine.get_snap_access(1).unwrap();
     let conflict = snap
         .get_txn_file_conflict_write(&txn_file)
+        .unwrap()
         .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts));
     assert_eq!(
         conflict,
@@ -3858,6 +3865,7 @@ fn test_txn_file_extra_cf_preserves_write_cf_precedence() {
     let snap = shard.new_snap_access();
     assert_eq!(
         snap.get_txn_file_conflict_write(&txn_file)
+            .unwrap()
             .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts)),
         Some((kb.i_to_outer_key(13), 11, 21))
     );

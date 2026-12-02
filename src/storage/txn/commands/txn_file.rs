@@ -285,7 +285,7 @@ impl TxnFileCommand {
         let txn_file_snapshot = if Self::is_prewrite_cmd(&cmd) {
             let txn_file_ref = Self::try_build_prewrite_txn_file_ref(&cmd, snap)?;
             let mut txn_chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
-            let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref);
+            let txn_ctx = TxnCtx::from_txn_file_ref(&txn_file_ref)?;
             for &chunk_id in &txn_file_ref.chunk_ids {
                 let txn_chunk = txn_chunk_manager
                     .get(chunk_id)
@@ -361,28 +361,6 @@ impl TxnFileCommand {
         }
     }
 
-    fn get_conflict_lock(
-        &self,
-        snap_access: &SnapAccess,
-    ) -> Option<(Vec<u8>, txn_types::LockOrSharedLocks)> {
-        if let Some((key, conflict_lock)) = snap_access.get_txn_file_conflict_lock(self.txn_file())
-        {
-            return Some((key, conflict_lock));
-        }
-        None
-    }
-
-    #[maybe_async::both]
-    async fn get_conflict_write(&self, snap_access: &SnapAccess) -> Option<(Vec<u8>, UserMeta)> {
-        if let Some((key, um)) = snap_access
-            .get_txn_file_conflict_write(self.txn_file())
-            .await
-        {
-            return Some((key, um));
-        }
-        None
-    }
-
     // TODO: choose best match algorithm based on stats.
     #[maybe_async::both]
     async fn check_constraint(&self, snap_access: &SnapAccess) -> MvccResult<()> {
@@ -419,7 +397,7 @@ impl TxnFileCommand {
         snap_iter
             .set_range(start_key.into(), end_key.into())
             .await?;
-        txn_file_iter.rewind();
+        txn_file_iter.rewind()?;
         let mut processed = 0;
         while txn_file_iter.valid() && snap_iter.valid() {
             let txn_key = txn_file_iter.key();
@@ -438,10 +416,10 @@ impl TxnFileCommand {
                         .into());
                     }
                     snap_iter.next().await?;
-                    txn_file_iter.next();
+                    txn_file_iter.next()?;
                 }
                 Ordering::Greater => {
-                    txn_file_iter.next();
+                    txn_file_iter.next()?;
                 }
             }
             processed += 1;
@@ -529,7 +507,9 @@ impl TxnFileCommand {
                     return Err(err.into());
                 }
             }
-            if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
+            if let Some((key, conflict_lock)) =
+                snap_access.get_txn_file_conflict_lock(self.txn_file())?
+            {
                 match conflict_lock {
                     Either::Left(conflict_lock) => {
                         if conflict_lock.ts != self.ts() {
@@ -562,7 +542,10 @@ impl TxnFileCommand {
                 }
                 .into());
             }
-            if let Some((key, conflict_um)) = self.get_conflict_write(snap_access).await {
+            if let Some((key, conflict_um)) = snap_access
+                .get_txn_file_conflict_write(self.txn_file())
+                .await?
+            {
                 let lock_prefix = self.lock_prefix.as_ref().unwrap();
                 return Err(ErrorInner::WriteConflict {
                     start_ts: self.ts(),
@@ -778,7 +761,7 @@ impl TxnFileCommand {
         }
 
         let is_primary_txn_file =
-            lock_txn_file.contains_key(InnerKey::from_outer_key(&lock.primary));
+            lock_txn_file.contains_key(InnerKey::from_outer_key(&lock.primary))?;
         if !is_primary_txn_file {
             let txn_lock_not_found = || -> mvcc::Error {
                 ErrorInner::TxnLockNotFound {
@@ -1881,13 +1864,13 @@ impl TxnFilePessimisticActionChecker {
 #[maybe_async::async_trait]
 impl kvengine::table::txn_file::EntryChecker for TxnFilePessimisticActionChecker {
     #[maybe_async]
-    async fn check(&mut self, entry: &TxnChunkIterator) -> bool {
+    async fn check(&mut self, entry: &TxnChunkIterator) -> kvengine::table::Result<bool> {
         self.set_current_inner_key(entry.key());
         if let Err(e) = self.check_pessimistic_action(entry).await {
             self.err = Some(e);
-            return false;
+            return Ok(false);
         }
-        true
+        Ok(true)
     }
 }
 

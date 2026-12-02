@@ -140,7 +140,7 @@ fn detect_sst_type(file: &dyn File) -> SstType {
     SstType::Unknown
 }
 
-pub fn execute_show_sst(args: ShowSstArgs) {
+pub fn execute_show_sst(args: ShowSstArgs) -> kvengine::table::Result<()> {
     let dump_cf = resolve_dump_cf(args.dump_cf);
     let mut config = ShowSstConfig::default();
     if args.config.exists() {
@@ -157,36 +157,36 @@ pub fn execute_show_sst(args: ShowSstArgs) {
     let sst_type = detect_sst_type(file.as_ref());
     match sst_type {
         SstType::L0 => {
-            let l0 = L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)
-                .unwrap()
-                .unwrap();
-            print_l0_table(&l0);
+            let l0 = L0Table::new(file, BlockCache::None, false, EncryptionState::Disabled)?
+                .ok_or(kvengine::table::Error::InvalidFileSize)?;
+            print_l0_table(&l0)?;
             if let Some(dump_cf) = dump_cf {
-                print_l0_cf_dump(&l0, dump_cf, 2);
+                print_l0_cf_dump(&l0, dump_cf, 2)?;
             }
         }
         SstType::Blob => {
-            let blob = BlobTable::new(file).unwrap();
+            let blob = BlobTable::new(file)?;
             print_blob_table(&blob);
             if dump_cf.is_some() {
                 eprintln!("--dump-cf only supports SST tables");
             }
         }
         SstType::L1Plus => {
-            let ln = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+            let ln = SsTable::new(file, BlockCache::None, EncryptionState::Disabled)?;
             println!("[SST {}, level 1+]", ln.id());
-            print_sstable(&ln, 2);
+            print_sstable(&ln, 2)?;
             if let Some(dump_cf) = dump_cf {
-                print_sstable_cf_dump(&ln, dump_cf, 2);
+                print_sstable_cf_dump(&ln, dump_cf, 2)?;
             }
         }
         SstType::Unknown => {
             eprintln!("Not a valid SST file");
         }
     }
+    Ok(())
 }
 
-pub(crate) fn print_l0_table(l0: &L0Table) {
+pub(crate) fn print_l0_table(l0: &L0Table) -> kvengine::table::Result<()> {
     println!("[SST {}, level 0]", l0.id());
     println!("  size: {}", l0.size());
     println!("  max_ts: {}", l0.max_ts());
@@ -208,11 +208,12 @@ pub(crate) fn print_l0_table(l0: &L0Table) {
     for cf in 0..kvengine::NUM_CFS {
         println!("  [CF {}]", cf);
         if let Some(tbl) = l0.get_cf(cf) {
-            print_sstable(tbl, 4);
+            print_sstable(tbl, 4)?;
         } else {
             println!("    None");
         }
     }
+    Ok(())
 }
 
 pub(crate) fn print_blob_table(blob: &BlobTable) {
@@ -259,23 +260,25 @@ struct RawCfDumpEntry {
     value: String,
 }
 
-fn print_l0_cf_dump(l0: &L0Table, cf: usize, indent: usize) {
+fn print_l0_cf_dump(l0: &L0Table, cf: usize, indent: usize) -> kvengine::table::Result<()> {
     let indent = " ".repeat(indent);
     println!("{}[CF {} {} dump]", indent, cf, CF_NAMES[cf]);
     let Some(tbl) = l0.get_cf(cf).as_ref() else {
         println!("{}  None", indent);
-        return;
+        return Ok(());
     };
-    print_cf_dump_body(tbl, cf, indent.len() + 2);
+    print_cf_dump_body(tbl, cf, indent.len() + 2)?;
+    Ok(())
 }
 
-fn print_sstable_cf_dump(tbl: &SsTable, cf: usize, indent: usize) {
+fn print_sstable_cf_dump(tbl: &SsTable, cf: usize, indent: usize) -> kvengine::table::Result<()> {
     let indent = " ".repeat(indent);
     println!("{}[CF {} {} dump]", indent, cf, CF_NAMES[cf]);
-    print_cf_dump_body(tbl, cf, indent.len() + 2);
+    print_cf_dump_body(tbl, cf, indent.len() + 2)?;
+    Ok(())
 }
 
-fn print_cf_dump_body(tbl: &SsTable, cf: usize, indent: usize) {
+fn print_cf_dump_body(tbl: &SsTable, cf: usize, indent: usize) -> kvengine::table::Result<()> {
     match cf {
         WRITE_CF => print_write_cf_dump_body(tbl, indent),
         LOCK_CF | EXTRA_CF => print_raw_cf_dump_body(tbl, indent),
@@ -283,8 +286,8 @@ fn print_cf_dump_body(tbl: &SsTable, cf: usize, indent: usize) {
     }
 }
 
-fn print_write_cf_dump_body(tbl: &SsTable, indent: usize) {
-    let result = collect_write_cf_dump(tbl);
+fn print_write_cf_dump_body(tbl: &SsTable, indent: usize) -> kvengine::table::Result<()> {
+    let result = collect_write_cf_dump(tbl)?;
     let indent = " ".repeat(indent);
     if result.entries.is_empty() {
         println!("{}No row-record keys found.", indent);
@@ -309,14 +312,15 @@ fn print_write_cf_dump_body(tbl: &SsTable, indent: usize) {
             indent, result.skipped_non_record_keys
         );
     }
+    Ok(())
 }
 
-fn print_raw_cf_dump_body(tbl: &SsTable, indent: usize) {
-    let entries = collect_raw_cf_dump(tbl);
+fn print_raw_cf_dump_body(tbl: &SsTable, indent: usize) -> kvengine::table::Result<()> {
+    let entries = collect_raw_cf_dump(tbl)?;
     let indent = " ".repeat(indent);
     if entries.is_empty() {
         println!("{}No entries found.", indent);
-        return;
+        return Ok(());
     }
     for (idx, entry) in entries.iter().enumerate() {
         println!(
@@ -332,34 +336,35 @@ fn print_raw_cf_dump_body(tbl: &SsTable, indent: usize) {
             entry.value
         );
     }
+    Ok(())
 }
 
-fn collect_write_cf_dump(tbl: &SsTable) -> WriteCfDumpResult {
+fn collect_write_cf_dump(tbl: &SsTable) -> kvengine::table::Result<WriteCfDumpResult> {
     let mut iter = tbl.new_iterator(false, true);
     let mut result = WriteCfDumpResult::default();
-    iter.rewind();
+    iter.rewind()?;
     while iter.valid() {
         collect_current_write_cf_entry(&mut result, iter.key(), iter.value());
-        while iter.next_version() {
+        while iter.next_version()? {
             collect_current_write_cf_entry(&mut result, iter.key(), iter.value());
         }
-        iter.next();
+        iter.next()?;
     }
-    result
+    Ok(result)
 }
 
-fn collect_raw_cf_dump(tbl: &SsTable) -> Vec<RawCfDumpEntry> {
+fn collect_raw_cf_dump(tbl: &SsTable) -> kvengine::table::Result<Vec<RawCfDumpEntry>> {
     let mut iter = tbl.new_iterator(false, true);
     let mut entries = Vec::new();
-    iter.rewind();
+    iter.rewind()?;
     while iter.valid() {
         entries.push(raw_cf_dump_entry(iter.key(), iter.value()));
-        while iter.next_version() {
+        while iter.next_version()? {
             entries.push(raw_cf_dump_entry(iter.key(), iter.value()));
         }
-        iter.next();
+        iter.next()?;
     }
-    entries
+    Ok(entries)
 }
 
 fn collect_current_write_cf_entry(
@@ -416,7 +421,7 @@ fn raw_cf_dump_entry(key: kvengine::table::InnerKey<'_>, value: Value) -> RawCfD
     }
 }
 
-pub(crate) fn print_sstable(tbl: &SsTable, indent: usize) {
+pub(crate) fn print_sstable(tbl: &SsTable, indent: usize) -> kvengine::table::Result<()> {
     let indent = " ".repeat(indent);
     println!("{}size: {}", indent, tbl.size());
     println!("{}index_size: {}", indent, tbl.index_size());
@@ -440,8 +445,9 @@ pub(crate) fn print_sstable(tbl: &SsTable, indent: usize) {
     println!("{}total_blob_size: {}", indent, tbl.total_blob_size());
     println!("{}encryption_ver: {}", indent, tbl.encryption_ver());
 
-    let idx = tbl.load_index(true);
+    let idx = tbl.try_load_index(true)?;
     println!("{}num_blocks: {}", indent, idx.num_blocks());
+    Ok(())
 }
 
 #[derive(Args)]
