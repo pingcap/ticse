@@ -162,12 +162,12 @@ fn build_l0(table: &CfTable, iterator_kind: FlushIteratorKind) -> bytes::Bytes {
         FlushIteratorKind::Regular => table.get_cf(WRITE_CF).new_iterator(false),
         FlushIteratorKind::Flush => table.get_cf(WRITE_CF).new_flush_iterator(),
     };
-    iterator.rewind();
+    iterator.rewind().unwrap();
     while iterator.valid() {
         let key = iterator.key();
         let value = iterator.value();
         builder.add(WRITE_CF, key, &value, None).unwrap();
-        iterator.next_all_version();
+        iterator.next_all_version().unwrap();
     }
     builder.finish().unwrap().1
 }
@@ -452,10 +452,10 @@ fn run_deep_chain_profile(backend: Backend) {
         let get_oldest_ns = elapsed_ns(start) / get_repeats as u128;
 
         let mut iterator = table.get_cf(WRITE_CF).new_iterator(false);
-        iterator.rewind();
+        iterator.rewind().unwrap();
         let start = Instant::now();
         let mut traversed_versions = 1;
-        while iterator.next_version() {
+        while iterator.next_version().unwrap() {
             black_box(iterator.value());
             traversed_versions += 1;
         }
@@ -746,11 +746,11 @@ fn main() {
         group.bench_function(BenchmarkId::new("scan", backend.name()), |bencher| {
             bencher.iter(|| {
                 let mut iterator = table.get_cf(WRITE_CF).new_iterator(false);
-                iterator.rewind();
+                iterator.rewind().unwrap();
                 while iterator.valid() {
                     black_box(iterator.key());
                     black_box(iterator.value());
-                    iterator.next();
+                    iterator.next().unwrap();
                 }
             });
         });
@@ -760,11 +760,11 @@ fn main() {
             |bencher| {
                 bencher.iter(|| {
                     let mut iterator = table.get_cf(WRITE_CF).new_iterator(true);
-                    iterator.rewind();
+                    iterator.rewind().unwrap();
                     while iterator.valid() {
                         black_box(iterator.key());
                         black_box(iterator.value());
-                        iterator.next();
+                        iterator.next().unwrap();
                     }
                 });
             },
@@ -819,11 +819,11 @@ fn main() {
             group.bench_function(BenchmarkId::new(direction, backend.name()), |bencher| {
                 bencher.iter(|| {
                     let mut iterator = table.get_cf(WRITE_CF).new_iterator(reversed);
-                    iterator.rewind();
+                    iterator.rewind().unwrap();
                     while iterator.valid() {
                         black_box(iterator.key());
                         black_box(iterator.value());
-                        iterator.next();
+                        iterator.next().unwrap();
                     }
                 });
             });
@@ -847,12 +847,12 @@ fn main() {
                     bencher.iter(|| {
                         let mut iterator = table.get_cf(WRITE_CF).new_iterator(reversed);
                         for key in &seek_keys {
-                            iterator.seek(InnerKey::from_inner_buf(key));
+                            iterator.seek(InnerKey::from_inner_buf(key)).unwrap();
                             for _ in 0..scan_length {
                                 assert!(iterator.valid());
                                 black_box(iterator.key());
                                 black_box(iterator.value());
-                                iterator.next();
+                                iterator.next().unwrap();
                             }
                         }
                     });

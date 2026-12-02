@@ -170,12 +170,15 @@ impl SsTable {
             }
         }
         let mut it = self.new_iterator(false, true);
-        it.seek(key).await;
+        it.seek(key).await.expect("seek SST");
         if !it.valid() || key != it.key() {
             return table::Value::new();
         }
         while it.value().version > version {
-            if !next_version!(it).await {
+            if !next_version!(it)
+                .await
+                .expect("SST version navigation failed")
+            {
                 return table::Value::new();
             }
         }
@@ -197,7 +200,7 @@ impl SsTable {
     #[maybe_async::both]
     async fn check_overlap_by_seek(&self, data_bound: DataBound<'_>) -> bool {
         let mut it = self.new_iterator(false, true);
-        it.seek(data_bound.lower_bound).await;
+        it.seek(data_bound.lower_bound).await.expect("seek SST");
         if !it.valid() {
             return it.error().is_some();
         }
@@ -285,7 +288,10 @@ impl SsTable {
             return Ok((vec![], 0));
         }
 
-        let idx = self.load_index(true);
+        let idx = self.try_load_index(true)?;
+        if idx.num_blocks() == 0 {
+            return Ok((vec![], 0));
+        }
         let (first_block, exclusive_last_block) = idx.seek_overlap_blocks(data_bound);
         let start_off = idx.get_block_addr(first_block).curr_off as u64;
         let end_off = if exclusive_last_block < idx.num_blocks() {
@@ -596,7 +602,16 @@ impl SsTableCore {
         } else {
             Bytes::copy_from_slice(idx_data.chunk())
         };
-        Index::new(idx_data)
+        let index = Index::new(idx_data)?;
+        let data_len = if offset == self.footer.index_offset {
+            self.footer.data_len()
+        } else {
+            self.footer.old_data_len()
+        };
+        if index.num_blocks() == 0 && data_len != 0 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        Ok(index)
     }
 
     /// Loads the current-version block index.
@@ -715,7 +730,7 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<DataBlockHandle> {
-        let (address, length) = self.data_block_addr_len(section, index, position);
+        let (address, length) = self.data_block_addr_len(section, index, position)?;
         self.load_data_block_by_addr_len(address, length, buf, decryption_buf, fill_cache)
             .await
     }
@@ -725,18 +740,30 @@ impl SsTableCore {
         section: DataBlockSection,
         index: &Index,
         position: usize,
-    ) -> (BlockAddress, usize) {
+    ) -> Result<(BlockAddress, usize)> {
+        if position >= index.num_blocks() {
+            return Err(table::Error::InvalidFileSize);
+        }
         let address = index.get_block_addr(position);
-        let end = if position + 1 < index.num_blocks() {
-            index.get_block_addr(position + 1).curr_off as usize
-        } else {
-            self.start_off as usize
-                + match section {
-                    DataBlockSection::Current => self.footer.data_len(),
-                    DataBlockSection::Old => self.footer.index_offset as usize,
-                }
+        let main_end = self.start_off + self.footer.data_len() as u64;
+        let (section_start, section_end) = match section {
+            DataBlockSection::Current => (self.start_off, main_end),
+            DataBlockSection::Old => (
+                main_end,
+                self.start_off + u64::from(self.footer.index_offset),
+            ),
         };
-        (address, end - address.curr_off as usize)
+        let end = if position + 1 < index.num_blocks() {
+            u64::from(index.get_block_addr(position + 1).curr_off)
+        } else {
+            section_end
+        };
+        let start = u64::from(address.curr_off);
+        if start < section_start || end > section_end || end < start + size_of::<u32>() as u64 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        let length = (end - start) as usize;
+        Ok((address, length))
     }
 
     fn load_data_block_by_addr_len(
@@ -806,7 +833,7 @@ impl SsTableCore {
                 raw_block = Bytes::from(block)
             }
             self.validate_checksum_with_fix(raw_block.chunk())?;
-            return Ok(raw_block.slice(4..));
+            return super::BlockIterator::validate_header(raw_block.slice(4..));
         }
         buf.resize(length, 0);
         if let Some(encryption_key) = self.ready_encryption_key()? {
@@ -827,10 +854,22 @@ impl SsTableCore {
         }
         self.validate_checksum_with_fix(buf)?;
         let content = &buf[4..];
-        match compression_type {
+        let body = match compression_type {
             LZ4_COMPRESSION => {
-                let block = lz4::block::decompress(content, None)
+                let mut compressed = content;
+                let len = compressed
+                    .try_get_i32_le()
+                    .map_err(|_| table::Error::InvalidFileSize)?;
+                // A match-length extension encodes at most 255 output bytes per byte.
+                if len < 0 || len as usize > compressed.len().saturating_mul(255) {
+                    return Err(table::Error::InvalidFileSize);
+                }
+                let mut block = vec![0; len as usize];
+                let written = lz4::block::decompress_to_buffer(compressed, Some(len), &mut block)
                     .table_ctx(self.file.id(), "sst.read_block.lz4_decompress")?;
+                if written != block.len() {
+                    return Err(table::Error::InvalidFileSize);
+                }
                 Ok(Bytes::from(block))
             }
             ZSTD_COMPRESSION => {
@@ -840,7 +879,15 @@ impl SsTableCore {
                         content.len(),
                     ) as usize
                 };
-                let mut block = Vec::<u8>::with_capacity(capacity);
+                let mut block = Vec::<u8>::new();
+                // Invalid frames and frames without a content size return
+                // sentinel sizes that cannot be allocated.
+                block.try_reserve_exact(capacity).map_err(|err| {
+                    table::Error::Other(format!(
+                        "sst {} invalid zstd frame size {capacity}: {err}",
+                        self.file.id()
+                    ))
+                })?;
                 unsafe {
                     let result = zstd_sys::ZSTD_decompress(
                         block.as_mut_ptr() as *mut libc::c_void,
@@ -848,13 +895,22 @@ impl SsTableCore {
                         content.as_ptr() as *const libc::c_void,
                         content.len(),
                     );
-                    assert_eq!(zstd_sys::ZSTD_isError(result), 0u32);
-                    block.set_len(capacity);
+                    if zstd_sys::ZSTD_isError(result) != 0 || result != capacity {
+                        return Err(table::Error::Other(format!(
+                            "sst {} zstd decompression failed: result {result}, expected {capacity}",
+                            self.file.id()
+                        )));
+                    }
+                    block.set_len(result);
                 }
                 Ok(Bytes::from(block))
             }
-            _ => panic!("unknown compression type {}", compression_type),
-        }
+            _ => Err(table::Error::Other(format!(
+                "sst {} unknown compression type {compression_type}",
+                self.file.id()
+            ))),
+        }?;
+        super::BlockIterator::validate_header(body)
     }
 
     fn ready_encryption_key(&self) -> Result<Option<EncryptionKey>> {
@@ -916,10 +972,21 @@ impl SsTableCore {
             .file
             .read_table_meta(self.filter_offset() as u64, self.filter_size() as usize)?;
         self.validate_checksum_with_fix(data.chunk())?;
-        data.get_u32_le();
-        assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
-        let len = data.get_u32_le();
-        assert_eq!(len as usize, data.len());
+        data.advance(4); // checksum verified above
+        Self::parse_filter_payload(data)
+    }
+
+    fn parse_filter_payload(mut data: Bytes) -> Result<Bytes> {
+        let format = data.try_get_u32_le().map_err(|_| Error::InvalidFileSize)?;
+        if format != AUX_INDEX_BINARY_FUSE8 {
+            return Err(Error::Other(format!(
+                "unsupported SST filter format {format}"
+            )));
+        }
+        let len = data.try_get_u32_le().map_err(|_| Error::InvalidFileSize)? as usize;
+        if len != data.len() {
+            return Err(Error::InvalidFileSize);
+        }
         Ok(data)
     }
 
@@ -1761,14 +1828,14 @@ pub fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     Ok((key, val, remained))
 }
 
-fn parse_u32_property(val: &[u8]) -> Result<u32> {
+pub(crate) fn parse_u32_property(val: &[u8]) -> Result<u32> {
     if val.len() != std::mem::size_of::<u32>() {
         return Err(table::Error::InvalidFileSize);
     }
     Ok(LittleEndian::read_u32(val))
 }
 
-fn parse_u64_property(val: &[u8]) -> Result<u64> {
+pub(crate) fn parse_u64_property(val: &[u8]) -> Result<u64> {
     if val.len() != std::mem::size_of::<u64>() {
         return Err(table::Error::InvalidFileSize);
     }
@@ -2107,6 +2174,24 @@ mod tests {
         assert_eq!(build(Some(100)).blob_eligible_inline_size, Some(270));
         // Without the threshold the size is unknown rather than zero.
         assert_eq!(build(None).blob_eligible_inline_size, None);
+    }
+
+    #[test]
+    fn test_filter_rejects_invalid_framing() {
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(Bytes::new()),
+            Err(Error::InvalidFileSize)
+        ));
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(Bytes::from_static(&[255; 8])),
+            Err(Error::Other(_))
+        ));
+        let mut data = AUX_INDEX_BINARY_FUSE8.to_le_bytes().to_vec();
+        data.extend_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(data.into()),
+            Err(Error::InvalidFileSize)
+        ));
     }
 
     #[test]
@@ -2722,14 +2807,14 @@ mod tests {
             let (t, _) = create_sst_table("key", n).await;
             let mut it = t.new_iterator(false, true);
             let mut count = 0;
-            it.rewind().await;
+            it.rewind().await.unwrap();
             while it.valid() {
                 let k = it.key();
                 assert_eq!(k.deref(), get_test_key("key", count).as_bytes());
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(count).as_bytes());
                 count += 1;
-                next!(it).await;
+                next!(it).await.unwrap();
             }
         }
     }
@@ -2806,7 +2891,7 @@ mod tests {
             let (t, _) = create_sst_table("key", *n).await;
             let mut it = t.new_iterator(false, true);
             // Seek to the first element, if the iterator is not in reversed mode.
-            it.rewind().await;
+            it.rewind().await.unwrap();
             assert!(it.valid());
             let v = it.value();
             assert_eq!(v.get_value(), get_test_value(0).as_bytes());
@@ -2835,13 +2920,13 @@ mod tests {
         for n in nums {
             let (t, _) = create_sst_table("key", n).await;
             let mut it = t.new_iterator(true, true);
-            it.rewind().await;
+            it.rewind().await.unwrap();
             assert!(it.valid());
             let v = it.value();
             assert_eq!(v.get_value(), get_test_value(n - 1).as_bytes());
             assert!(!v.is_blob_ref());
             assert_eq!(v.user_meta(), &[0u8]);
-            next!(it).await;
+            next!(it).await.unwrap();
             assert!(it.valid());
             let v = it.value();
             assert_eq!(v.get_value(), get_test_value(n - 2).as_bytes());
@@ -2864,7 +2949,9 @@ mod tests {
         let (t, _) = create_sst_table("k", 10000).await;
         let mut it = t.new_iterator(false, true);
         for td in test_datas {
-            it.seek(InnerKey::from_inner_buf(td.input.as_bytes())).await;
+            it.seek(InnerKey::from_inner_buf(td.input.as_bytes()))
+                .await
+                .unwrap();
             if !td.valid {
                 assert!(!it.valid());
                 continue;
@@ -2888,7 +2975,9 @@ mod tests {
         let (t, _) = create_sst_table("k", 10000).await;
         let mut it = t.new_iterator(true, true);
         for td in test_datas {
-            it.seek(InnerKey::from_inner_buf(td.input.as_bytes())).await;
+            it.seek(InnerKey::from_inner_buf(td.input.as_bytes()))
+                .await
+                .unwrap();
             if !td.valid {
                 assert!(!it.valid());
                 continue;
@@ -2905,7 +2994,7 @@ mod tests {
             let (t, _) = create_sst_table("key", n).await;
             let mut it = t.new_iterator(false, true);
             let mut count = 0;
-            it.rewind().await;
+            it.rewind().await.unwrap();
             assert!(it.valid());
             while it.valid() {
                 let k = it.key();
@@ -2914,7 +3003,7 @@ mod tests {
                 assert_eq!(v.get_value(), get_test_value(count).as_bytes());
                 assert!(!v.is_blob_ref());
                 count += 1;
-                next!(it).await
+                next!(it).await.unwrap()
             }
         }
     }
@@ -2925,17 +3014,19 @@ mod tests {
         for n in nums {
             let (t, _) = create_sst_table("key", n).await;
             let mut it = t.new_iterator(true, true);
-            it.seek(InnerKey::from_inner_buf("zzzzzz".as_bytes())).await; // Seek to end, an invalid element.
+            it.seek(InnerKey::from_inner_buf("zzzzzz".as_bytes()))
+                .await
+                .unwrap(); // Seek to end, an invalid element.
             assert!(it.valid());
-            it.rewind().await;
+            it.rewind().await.unwrap();
             for i in (0..n).rev() {
                 assert!(it.valid());
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(i).as_bytes());
                 assert!(!v.is_blob_ref());
-                next!(it).await;
+                next!(it).await.unwrap();
             }
-            next!(it).await;
+            next!(it).await.unwrap();
             assert!(!it.valid());
         }
     }
@@ -2946,22 +3037,26 @@ mod tests {
         let mut it = t.new_iterator(false, true);
         let mut kid = 1010_usize;
         let seek = get_test_key("key", kid);
-        it.seek(InnerKey::from_inner_buf(seek.as_bytes())).await;
+        it.seek(InnerKey::from_inner_buf(seek.as_bytes()))
+            .await
+            .unwrap();
         while it.valid() {
             assert_eq!(it.key().deref(), get_test_key("key", kid).as_bytes());
             kid += 1;
-            next!(it).await;
+            next!(it).await.unwrap();
         }
         assert_eq!(kid, 10000);
 
         it.seek(InnerKey::from_inner_buf(
             get_test_key("key", 99999).as_bytes(),
         ))
-        .await;
+        .await
+        .unwrap();
         assert!(!it.valid());
 
         it.seek(InnerKey::from_inner_buf(get_test_key("kex", 0).as_bytes()))
-            .await;
+            .await
+            .unwrap();
         assert!(it.valid());
         assert_eq!(it.key().deref(), get_test_key("key", 0).as_bytes());
     }
@@ -2971,36 +3066,39 @@ mod tests {
         let (t, _) = create_sst_table("key", 10000).await;
         let seek = get_test_key("key", 1010);
         let mut it = t.new_iterator(false, true);
-        it.seek(InnerKey::from_inner_buf(seek.as_bytes())).await;
+        it.seek(InnerKey::from_inner_buf(seek.as_bytes()))
+            .await
+            .unwrap();
         assert!(it.valid());
         assert_eq!(it.key().deref(), seek.as_bytes());
 
         it.set_reversed(true);
-        next!(it).await;
-        next!(it).await;
+        next!(it).await.unwrap();
+        next!(it).await.unwrap();
         assert!(it.valid());
         assert_eq!(it.key().deref(), get_test_key("key", 1008).as_bytes());
 
         it.set_reversed(false);
-        next!(it).await;
-        next!(it).await;
+        next!(it).await.unwrap();
+        next!(it).await.unwrap();
         assert_eq!(it.valid(), true);
         assert_eq!(it.key().deref(), get_test_key("key", 1010).as_bytes());
 
         it.seek(InnerKey::from_inner_buf(
             get_test_key("key", 2000).as_bytes(),
         ))
-        .await;
+        .await
+        .unwrap();
         assert_eq!(it.valid(), true);
         assert_eq!(it.key().deref(), get_test_key("key", 2000).as_bytes());
 
         it.set_reversed(true);
-        next!(it).await;
+        next!(it).await.unwrap();
         assert_eq!(it.valid(), true);
         assert_eq!(it.key().deref(), get_test_key("key", 1999).as_bytes());
 
         it.set_reversed(false);
-        it.rewind().await;
+        it.rewind().await.unwrap();
         assert_eq!(it.key().deref(), get_test_key("key", 0).as_bytes());
     }
 
@@ -3012,7 +3110,7 @@ mod tests {
         let mut it = t.new_iterator(false, true);
         let mut it_cnt = 0;
         let mut last_key = BytesMut::new();
-        it.rewind().await;
+        it.rewind().await.unwrap();
         while it.valid() {
             if !last_key.is_empty() {
                 assert!(last_key < it.key().deref());
@@ -3020,10 +3118,10 @@ mod tests {
             last_key.truncate(0);
             last_key.extend_from_slice(it.key().deref());
             it_cnt += 1;
-            while next_version!(it).await {
+            while next_version!(it).await.unwrap() {
                 it_cnt += 1;
             }
-            next!(it).await;
+            next!(it).await.unwrap();
         }
         assert_eq!(it_cnt, all_cnt);
         let mut r = rand::thread_rng();
@@ -3047,19 +3145,22 @@ mod tests {
         }
         let mut rev_it = t.new_iterator(true, true);
         last_key.truncate(0);
-        rev_it.rewind().await;
+        rev_it.rewind().await.unwrap();
         while rev_it.valid() {
             if !last_key.is_empty() {
                 assert!(last_key > rev_it.key().deref());
             }
             last_key.truncate(0);
             last_key.extend_from_slice(rev_it.key().deref());
-            next!(rev_it).await;
+            next!(rev_it).await.unwrap();
         }
         for _ in 0..1000 {
             let k = get_test_key("key", r.gen_range(0..num));
             // reverse iterator never seek to the same key with smaller version.
-            rev_it.seek(InnerKey::from_inner_buf(k.as_bytes())).await;
+            rev_it
+                .seek(InnerKey::from_inner_buf(k.as_bytes()))
+                .await
+                .unwrap();
             if !rev_it.valid() {
                 continue;
             }
@@ -3135,28 +3236,28 @@ mod tests {
 
             for reversed in [false, true] {
                 let mut iter = table.new_iterator(reversed, false);
-                iter.rewind().await;
+                iter.rewind().await.unwrap();
                 for first in if reversed { [3, 0] } else { [0, 3] } {
                     assert_entry(&iter, first);
                     for index in first + 1..=first + 2 {
-                        let has_version = next_version!(iter).await;
+                        let has_version = next_version!(iter).await.unwrap();
                         assert!(has_version);
                         assert_entry(&iter, index);
                     }
                     // Repeated exhaustion must retain both the key and its last value.
                     for _ in 0..2 {
-                        let has_version = next_version!(iter).await;
+                        let has_version = next_version!(iter).await.unwrap();
                         assert!(!has_version);
                         assert_entry(&iter, first + 2);
                     }
-                    next!(iter).await;
+                    next!(iter).await.unwrap();
                 }
                 assert!(!iter.valid());
 
                 // Seeking after exhaustion restarts at the latest version.
-                iter.seek(InnerKey::from_inner_buf(b"a")).await;
+                iter.seek(InnerKey::from_inner_buf(b"a")).await.unwrap();
                 assert_entry(&iter, 0);
-                let has_version = next_version!(iter).await;
+                let has_version = next_version!(iter).await.unwrap();
                 assert!(has_version);
                 assert_entry(&iter, 1);
             }
@@ -3165,22 +3266,22 @@ mod tests {
             // was left on a later version before changing scan direction.
             for exhaust_history in [false, true] {
                 let mut iter = table.new_iterator(false, false);
-                iter.rewind().await;
+                iter.rewind().await.unwrap();
                 for index in 1..=2 {
-                    let has_version = next_version!(iter).await;
+                    let has_version = next_version!(iter).await.unwrap();
                     assert!(has_version);
                     assert_entry(&iter, index);
                 }
                 if exhaust_history {
-                    let has_version = next_version!(iter).await;
+                    let has_version = next_version!(iter).await.unwrap();
                     assert!(!has_version);
                 }
-                next!(iter).await;
+                next!(iter).await.unwrap();
                 assert_entry(&iter, 3);
                 iter.set_reversed(true);
-                next!(iter).await;
+                next!(iter).await.unwrap();
                 assert_entry(&iter, 0);
-                let has_version = next_version!(iter).await;
+                let has_version = next_version!(iter).await.unwrap();
                 assert!(has_version);
                 assert_entry(&iter, 1);
             }
@@ -3193,26 +3294,26 @@ mod tests {
         {
             let mut it = t.new_iterator(false, true);
             let mut cnt = 0;
-            it.rewind().await;
+            it.rewind().await.unwrap();
             while it.valid() {
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(cnt).as_bytes());
                 assert!(!v.is_blob_ref());
                 cnt += 1;
-                next!(it).await;
+                next!(it).await.unwrap();
             }
             assert_eq!(cnt, 10000);
         }
         {
             let mut it = t.new_iterator(true, true);
             let mut cnt = 0;
-            it.rewind().await;
+            it.rewind().await.unwrap();
             while it.valid() {
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(10000 - 1 - cnt).as_bytes());
                 assert!(!v.is_blob_ref());
                 cnt += 1;
-                next!(it).await;
+                next!(it).await.unwrap();
             }
         }
     }
@@ -3235,16 +3336,20 @@ mod tests {
         let mut it = t.new_iterator(false, true);
 
         for (k, _) in kvs {
-            it.seek(InnerKey::from_inner_buf(k.as_bytes())).await;
+            it.seek(InnerKey::from_inner_buf(k.as_bytes()))
+                .await
+                .unwrap();
             assert!(it.valid());
-            next_version!(it).await;
-            next_version!(it).await; // Reach the second version in old block.
+            next_version!(it).await.unwrap();
+            next_version!(it).await.unwrap(); // Reach the second version in old block.
 
-            it.seek(InnerKey::from_inner_buf(k.as_bytes())).await;
+            it.seek(InnerKey::from_inner_buf(k.as_bytes()))
+                .await
+                .unwrap();
             assert!(it.valid());
             // If old block iterator is not reset, it will point to the second version and
             // panic for version not match.
-            next_version!(it).await;
+            next_version!(it).await.unwrap();
         }
     }
 
@@ -3254,9 +3359,9 @@ mod tests {
         {
             let (t, _) = create_sst_table_async("key", 10).await;
             let mut it = t.new_iterator(false, true);
-            it.rewind_async().await;
+            it.rewind_async().await.unwrap();
             assert!(it.is_next_version_sync());
-            assert!(!next_version_async!(it));
+            assert!(!next_version_async!(it).unwrap());
         }
 
         // No more version.
@@ -3264,10 +3369,10 @@ mod tests {
             let kvs = generate_key_values("key", 10);
             let (t, _) = create_multi_version_sst_async(&kvs).await;
             let mut it = t.new_iterator(false, true);
-            it.rewind_async().await;
-            while next_version_async!(it) {}
+            it.rewind_async().await.unwrap();
+            while next_version_async!(it).unwrap() {}
             assert!(it.is_next_version_sync());
-            assert!(!next_version_async!(it));
+            assert!(!next_version_async!(it).unwrap());
         }
     }
 

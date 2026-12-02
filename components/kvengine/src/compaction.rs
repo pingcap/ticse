@@ -2148,11 +2148,11 @@ impl Engine {
         }
 
         let mut columnar_deletes = vec![];
-        data.for_each_columnar_level(|cl| {
+        for cl in &data.col_levels.levels {
             for t in cl.files.iter() {
                 if del_prefixes.cover_range(t.get_smallest(), t.get_biggest()) {
                     direct_destroy_stats.input_kv_from_columnar += t.get_estimated_kv_size() as u64;
-                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows() as u64;
+                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows()? as u64;
                     let mut delete = pb::ColumnarDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
@@ -2177,8 +2177,7 @@ impl Engine {
                     total_size += t.size();
                 }
             }
-            false
-        });
+        }
 
         let fts_pending = collect_fts_destroy_tasks(&data.fts_levels, &del_prefixes);
         total_size += fts_pending.input_bytes;
@@ -2388,14 +2387,14 @@ impl Engine {
             false
         });
         let mut columnar_deletes = vec![];
-        data.for_each_columnar_level(|cl| {
+        for cl in &data.col_levels.levels {
             for t in cl.files.iter() {
                 let table_bound = t.data_bound();
                 if !shard_bound.overlap_bound(table_bound) {
                     // -----smallest-----biggest-----[start----------end)
                     // [start----------end)-----smallest-----biggest-----
                     direct_destroy_stats.input_kv_from_columnar += t.get_estimated_kv_size() as u64;
-                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows() as u64;
+                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows()? as u64;
                     let mut delete = pb::ColumnarDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
@@ -2405,8 +2404,7 @@ impl Engine {
                     total_size += t.size();
                 }
             }
-            false
-        });
+        }
 
         let fts_pending = collect_fts_trim_overbound_tasks(&data.fts_levels, shard_bound);
         total_size += fts_pending.input_bytes;
@@ -5106,10 +5104,10 @@ fn files_to_tables(
 fn files_to_columnar_tables(
     files: Vec<Arc<dyn File>>,
     columnar_meta_cache: ColumnarMetaCache,
-) -> Vec<ColumnarFile> {
+) -> table::Result<Vec<ColumnarFile>> {
     files
         .into_iter()
-        .map(|f| ColumnarFile::open(f, None, columnar_meta_cache.clone()).unwrap())
+        .map(|f| ColumnarFile::open(f, None, columnar_meta_cache.clone()))
         .collect()
 }
 
@@ -5775,7 +5773,7 @@ async fn compact_destroy_range(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    iter.seek(req.inner_start())?;
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -5785,7 +5783,7 @@ async fn compact_destroy_range(
                             builder.add(cf, key, &iter.value(), None)?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -5811,7 +5809,7 @@ async fn compact_destroy_range(
                 builder.set_min_blob_size(min_blob_size);
             }
             let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            iter.seek(req.inner_start())?;
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -5821,7 +5819,7 @@ async fn compact_destroy_range(
                     builder.add(key, &iter.value(), None)?;
                     output_rows += 1;
                 }
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -5931,10 +5929,9 @@ async fn compact_destroy_range_for_columnar(
     columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file =
-            ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows()? as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -6080,7 +6077,7 @@ async fn compact_truncate_ts(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.rewind();
+                    iter.rewind()?;
                     while iter.valid() {
                         let key = iter.key();
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
@@ -6090,7 +6087,7 @@ async fn compact_truncate_ts(
                             builder.add(cf, key, &value, None)?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -6116,7 +6113,7 @@ async fn compact_truncate_ts(
                 builder.set_min_blob_size(min_blob_size);
             }
             let mut iter = t.new_iterator(false, false);
-            iter.rewind();
+            iter.rewind()?;
             while iter.valid() {
                 let key = iter.key();
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
@@ -6126,7 +6123,7 @@ async fn compact_truncate_ts(
                     builder.add(key, &value, None)?;
                     output_rows += 1;
                 }
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -6223,10 +6220,9 @@ async fn compact_truncate_ts_for_columnar(
     columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file =
-            ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows()? as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -6368,7 +6364,7 @@ async fn compact_trim_over_bound(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    iter.seek(req.inner_start())?;
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -6376,7 +6372,7 @@ async fn compact_trim_over_bound(
                         }
                         builder.add(cf, key, &iter.value(), None)?;
                         output_rows += 1;
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -6402,7 +6398,7 @@ async fn compact_trim_over_bound(
                 builder.set_min_blob_size(min_blob_size);
             }
             let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            iter.seek(req.inner_start())?;
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -6410,7 +6406,7 @@ async fn compact_trim_over_bound(
                 }
                 builder.add(key, &iter.value(), None)?;
                 output_rows += 1;
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -6507,10 +6503,9 @@ async fn compact_trim_over_bound_for_columnar(
     columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file =
-            ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows()? as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -7085,13 +7080,13 @@ async fn compact_for_cf_internal(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
-    iter.seek_async(start).await;
+    iter.seek_async(start).await?;
     while iter.valid() && iter.key() < end {
         let key = iter.key();
         // See if we need to skip this key.
         if key.deref() == last_key {
             if skip_same_key {
-                next_all_version_async!(iter);
+                next_all_version_async!(iter)?;
                 continue;
             }
         } else {
@@ -7142,7 +7137,7 @@ async fn compact_for_cf_internal(
 
             if val.is_deleted() {
                 if !keep_latest_obsolete_tombstone {
-                    next_all_version_async!(iter);
+                    next_all_version_async!(iter)?;
                     continue;
                 }
             } else {
@@ -7158,11 +7153,11 @@ async fn compact_for_cf_internal(
                             )?;
                             output_rows += 1;
                         }
-                        next_all_version_async!(iter);
+                        next_all_version_async!(iter)?;
                         continue;
                     }
                     if cf == EXTRA_CF && um.start_ts < gc_safe_point {
-                        next_all_version_async!(iter);
+                        next_all_version_async!(iter)?;
                         continue;
                     }
                 }
@@ -7276,7 +7271,7 @@ async fn compact_for_cf_internal(
             sst_builder.add(key, &val, None)?;
             output_rows += 1;
         }
-        next_all_version_async!(iter);
+        next_all_version_async!(iter)?;
     }
     if !sst_builder.is_empty() {
         persist_sst(
@@ -7980,7 +7975,7 @@ async fn columnar_major_compact_for_clear_tables(
         let file = columnar_files.remove(&file_id).unwrap();
         let columnar_table = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_table.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += columnar_table.estimated_rows() as u64;
+        stats.input_rows_from_columnar += columnar_table.estimated_rows()? as u64;
         let mut overlap_tables = schema_file
             .overlap_columnar_tables(columnar_table.get_smallest(), columnar_table.get_biggest());
         if overlap_tables.is_empty() {
@@ -8384,10 +8379,10 @@ async fn compact_columnar_l0_files(
         None,
     )
     .await?;
-    let col_tbls = files_to_columnar_tables(col_files, ctx.columnar_meta_cache.clone());
+    let col_tbls = files_to_columnar_tables(col_files, ctx.columnar_meta_cache.clone())?;
     for col_tbl in &col_tbls {
         stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
+        stats.input_rows_from_columnar += col_tbl.estimated_rows()? as u64;
     }
     let snap_version = col_tbls
         .iter()
@@ -8529,7 +8524,7 @@ async fn compact_columnar_l1_files(
     if l1_tbl_files.is_empty() {
         return Ok(ret);
     }
-    let l1_tbls = files_to_columnar_tables(l1_tbl_files, ctx.columnar_meta_cache.clone());
+    let l1_tbls = files_to_columnar_tables(l1_tbl_files, ctx.columnar_meta_cache.clone())?;
     let mut smallest = l1_tbls.iter().map(|f| f.get_smallest()).min().unwrap();
     let mut biggest = l1_tbls.iter().map(|f| f.get_biggest()).max().unwrap();
     for tbl in &l1_tbls {
@@ -8548,11 +8543,11 @@ async fn compact_columnar_l1_files(
         None,
     )
     .await?;
-    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files, ctx.columnar_meta_cache.clone());
+    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files, ctx.columnar_meta_cache.clone())?;
     l2_tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
     for col_tbl in l1_tbls.iter().chain(l2_tbls.iter()) {
         stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
+        stats.input_rows_from_columnar += col_tbl.estimated_rows()? as u64;
     }
     for tbl in &l2_tbls {
         smallest = smallest.min(tbl.get_smallest());
@@ -8710,7 +8705,7 @@ async fn compact_all_columnar_files(
             None,
         )
         .await?;
-        let mut tbls = files_to_columnar_tables(tbl_files, ctx.columnar_meta_cache.clone());
+        let mut tbls = files_to_columnar_tables(tbl_files, ctx.columnar_meta_cache.clone())?;
         if level == 2 {
             tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
         }
@@ -8725,7 +8720,7 @@ async fn compact_all_columnar_files(
     for tbls in all_col_tbls.values() {
         for col_tbl in tbls {
             stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
-            stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
+            stats.input_rows_from_columnar += col_tbl.estimated_rows()? as u64;
         }
     }
     // TODO: remove the sort here after tikv-server upgraded.
@@ -10694,11 +10689,11 @@ mod tests {
         let t = sstable::SsTable::new(file, BlockCache::None, encryption).unwrap();
         let mut it = t.new_iterator(false, false);
         let mut out = vec![];
-        it.rewind();
+        it.rewind().unwrap();
         while it.valid() {
             let v = it.value();
             out.push((it.key().deref().to_vec(), v.version, v.get_value().to_vec()));
-            it.next_all_version();
+            it.next_all_version().unwrap();
         }
         out
     }

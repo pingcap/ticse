@@ -381,10 +381,12 @@ fn build_columnar_scanner_internal(
     // Check locks before create columnar reader. Or the locks may be committed
     // after the reader created. It will result to data loss.
     let mut lock_iter = snap.new_iterator(LOCK_CF, false, false, None, true);
-    lock_iter.set_range(
-        Bytes::copy_from_slice(key_range.get_start()),
-        Bytes::copy_from_slice(key_range.get_end()),
-    );
+    lock_iter
+        .set_range(
+            Bytes::copy_from_slice(key_range.get_start()),
+            Bytes::copy_from_slice(key_range.get_end()),
+        )
+        .map_err(kvengine::Error::from)?;
     check_locks(&mut lock_iter, start_ts)?;
 
     if let Some(fts_query) = fts_query {
@@ -553,7 +555,7 @@ fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
     while lock_iter.valid() {
         let raw_key = lock_iter.key();
         let key = Key::from_raw(raw_key);
-        let val = lock_iter.val();
+        let val = lock_iter.val().map_err(kvengine::Error::from)?;
         let lock = txn_types::LockWithValueRef::parse(val)
             .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
         txn_types::check_lock_for_read(
@@ -571,7 +573,7 @@ fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
             }
             _ => ErrorInner::Evaluate(EvaluateError::Other(e.to_string())),
         })?;
-        lock_iter.next();
+        lock_iter.next().map_err(kvengine::Error::from)?;
     }
     Ok(())
 }

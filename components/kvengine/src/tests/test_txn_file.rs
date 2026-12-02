@@ -44,8 +44,10 @@ fn encryption_state_from_test_key(enc_key: Option<&EncryptionKey>) -> Encryption
     enc_key.to_encryption_state()
 }
 
-#[test]
-fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
+#[rstest]
+#[case::probe_incoming_keys(false)]
+#[case::scan_incoming_keys(true)]
+fn test_txn_file_conflict_checks_ignore_incoming_flags(#[case] scan_incoming: bool) {
     ::test_util::init_log_for_test();
     let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
     let kb = engine.key_builder();
@@ -86,10 +88,18 @@ fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
         &[],
         0,
     );
+    wb.put(
+        WRITE_CF,
+        &kb.i_to_outer_key(300),
+        b"v",
+        0,
+        &UserMeta::new(3000, 3001).to_array(),
+        3001,
+    );
     write_data(wb, &_tx);
 
     let chunk_id = 201;
-    build_txn_chunk(&engine, 250, 350, chunk_id, |_| OP_PUT, None);
+    build_txn_chunk(&engine, 250, 350, chunk_id, |_| u8::MAX, None);
     engine
         .txn_chunk_mgr
         .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
@@ -109,7 +119,38 @@ fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
     )
     .unwrap();
 
+    if scan_incoming {
+        // Put an unrelated SST in the lock CF so the cost heuristic scans the incoming
+        // keys.
+        use crate::shard::{ShardCf, ShardCfBuilder, ShardDataBuilder};
+        let padding = super::new_table(&engine, 7001, 1000, 6000, 1, false, &mut Vec::new());
+        let shard = engine.get_shard(1).unwrap();
+        let mut cf = ShardCfBuilder::new(LOCK_CF);
+        cf.add_table(padding, 1);
+        let mut data = ShardDataBuilder::new(shard.get_data());
+        data.set_cfs([
+            ShardCf::new(WRITE_CF),
+            cf.build(),
+            ShardCf::new(crate::EXTRA_CF),
+        ]);
+        shard.set_data(data.build());
+    }
     let snap = engine.get_snap_access(1).unwrap();
+    assert_eq!(
+        conflict_txn_file.size()
+            < engine
+                .get_shard(1)
+                .unwrap()
+                .get_data()
+                .get_cf(LOCK_CF)
+                .size() as usize,
+        scan_incoming
+    );
+    let (written_key, meta) = snap
+        .get_txn_file_conflict_write(&conflict_txn_file)
+        .unwrap();
+    assert_eq!(written_key, kb.i_to_outer_key(300));
+    assert_eq!(meta.commit_ts, 3001);
     let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
     assert_eq!(key, kb.i_to_outer_key(300));
     match lock {
@@ -569,7 +610,7 @@ fn test_pessimistic_lock_cleanup_happens_in_commit_phase() {
     write_data(wb, &tx);
 
     let snap = engine.get_snap_access(1).unwrap();
-    let item = snap.get(LOCK_CF, &key, 0);
+    let item = snap.get(LOCK_CF, &key, 0).unwrap();
     let lock = txn_types::parse_non_shared_lock(item.get_value()).unwrap();
     assert!(lock.is_txn_file);
     assert_eq!(lock.lock_type, txn_types::LockType::Put);
@@ -578,12 +619,12 @@ fn test_pessimistic_lock_cleanup_happens_in_commit_phase() {
     assert!(snap.get_lock_txn_file(start_ts).is_some());
 
     let mut iter = snap.new_iterator(LOCK_CF, false, false, None, false);
-    iter.rewind();
+    iter.rewind().unwrap();
     assert!(iter.valid());
-    let lock = txn_types::parse_non_shared_lock(iter.val()).unwrap();
+    let lock = txn_types::parse_non_shared_lock(iter.val().unwrap()).unwrap();
     assert!(lock.is_txn_file);
     assert_eq!(lock.short_value.unwrap(), kb.i_to_key(1).as_slice());
-    iter.next();
+    iter.next().unwrap();
     assert!(!iter.valid());
 
     let commit_ts = start_ts + 2;
@@ -601,13 +642,13 @@ fn test_pessimistic_lock_cleanup_happens_in_commit_phase() {
     write_data(wb, &tx);
 
     let snap = engine.get_snap_access(1).unwrap();
-    let item = snap.get(LOCK_CF, &key, 0);
+    let item = snap.get(LOCK_CF, &key, 0).unwrap();
     assert!(item.is_value_empty());
     assert!(snap.get_lock_txn_file(start_ts).is_none());
     verify_write(&engine, 1, 2, kb);
 
     let mut iter = snap.new_iterator(LOCK_CF, false, false, None, false);
-    iter.rewind();
+    iter.rewind().unwrap();
     assert!(!iter.valid());
 }
 
@@ -894,7 +935,7 @@ fn check_txn_file_constraint<F: Fn(usize) -> u8>(
 ) -> Option<Vec<u8> /* already_exist_key */> {
     let txn_file = build_txn_file(engine, start, end, start_ts, None, op_fn, enc_key);
     let snap = engine.get_snap_access(1).unwrap();
-    snap.check_txn_file_constraint(&txn_file, start_ts)
+    snap.check_txn_file_constraint(&txn_file, start_ts).unwrap()
 }
 
 fn make_user_meta(start_ts: u64, commit_ts: u64) -> Vec<u8> {
@@ -906,7 +947,7 @@ fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) {
     for i in start..end {
         let key = kb.i_to_outer_key(i);
         let val = kb.i_to_key(i);
-        let item = snap.get(LOCK_CF, &key, 0);
+        let item = snap.get(LOCK_CF, &key, 0).unwrap();
         assert!(item.is_valid());
         let lock = txn_types::parse_non_shared_lock(item.get_value()).unwrap();
         assert_eq!(lock.primary, kb.i_to_outer_key(0));
@@ -914,13 +955,13 @@ fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) {
         assert_eq!(lock.short_value.unwrap(), val.as_slice());
     }
     let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
-    it.rewind();
+    it.rewind().unwrap();
     let mut i = start;
     while it.valid() {
-        let lock = txn_types::parse_non_shared_lock(it.val()).unwrap();
+        let lock = txn_types::parse_non_shared_lock(it.val().unwrap()).unwrap();
         let val = kb.i_to_key(i);
         assert_eq!(lock.short_value.unwrap(), val.as_slice());
-        it.next();
+        it.next().unwrap();
         i += 1;
     }
     assert_eq!(i, end);
@@ -931,16 +972,16 @@ fn verify_write(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) 
     for i in start..end {
         let key = kb.i_to_outer_key(i);
         let val = kb.i_to_key(i);
-        let item = snap.get(WRITE_CF, &key, u64::MAX);
+        let item = snap.get(WRITE_CF, &key, u64::MAX).unwrap();
         assert_eq!(item.get_value(), val.as_slice());
     }
     let mut it = snap.new_iterator(WRITE_CF, false, false, None, false);
-    it.rewind();
+    it.rewind().unwrap();
     let mut i = start;
     while it.valid() {
         let val = kb.i_to_key(i);
-        assert_eq!(it.val(), val.as_slice());
-        it.next();
+        assert_eq!(it.val().unwrap(), val.as_slice());
+        it.next().unwrap();
         i += 1;
     }
     assert_eq!(i, end);

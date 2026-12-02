@@ -900,7 +900,10 @@ Split and merge are the most complex admin flows in rfstore.
 They involve preprocess, apply, store FSM updates, and PD coordination.
 
 Split flow (high level).
-- A split is scheduled by PD or by local key count checks.
+- The peer FSM and load-based split controller share the store's
+  `SplitValidator` with the PD worker, which updates it from `ChangeSplit`
+  heartbeat responses. Suppressed regions still refresh split-check
+  statistics and report bucket updates, and explicit admin splits can proceed.
 - `validate_split_region` verifies leader role and epoch match.
 - Initial flush is required to avoid deadlocks during snapshot creation.
 - Txn file locks are checked to prevent unsafe splitting.
@@ -1279,8 +1282,10 @@ Flow stats reporting.
   config on the hot path.
 - Resource metering CPU records are accumulated independently for region
   heartbeat and store heartbeat. Region heartbeat is sent by the leader, but
-  it drains the same local-peer scoped counters as read bytes, read keys, and
-  query stats, so follower or stale reads served by this store can be included.
+  it drains the same local-peer scoped counters as read and query stats, so
+  follower or stale reads served by this store can be included. The PD worker
+  matches buffered samples to the current read delegate by Region and peer ID.
+  Store totals still include read flow and query counts without a live peer.
   Real store heartbeat consumes the store-side copy for hot read peer
   reporting. Fake store heartbeats must not drain these records because the
   next real heartbeat still needs a full interval.
@@ -1296,10 +1301,13 @@ Flow stats reporting.
   detection tick. A TLS or resource-metering window already in progress can
   still arrive after the drain; the boundary is best effort until producers
   carry a configuration generation.
-- Normal load-split candidates carry only the Region id and split key. The PD
-  worker refreshes the Region epoch, then routes the request through the
-  current local peer FSM; that peer revalidates leadership, epoch, key range,
-  and supplies its current peer identity before asking PD for split ids.
+- Load-split samples, recorder history, and candidates are scoped to the local
+  peer ID as well as the Region ID. The PD worker refreshes the Region epoch
+  and forwards the sampled peer ID. Both key and CPU-range candidates retain
+  that identity through the peer FSM and asynchronous SST lookup. The FSM
+  checks peer identity, leadership, epoch, key range, and import mode before
+  asking PD for split IDs, and checks import mode again before proposing the
+  split.
 - Candidate dispatch is store local. A hotspot observed only through follower
   reads is rejected by the local leadership check; forwarding such candidates
   to the Region leader is not implemented. Region refreshes are also performed
@@ -1347,9 +1355,10 @@ Flow stats reporting.
   their resource-metering tags, and the load-split CPU collector ignores records
   without ranges. Dispatch failures before current-Peer split validation are
   counted separately from final Raft split failures.
-- CPU fallback dispatch starts a cooldown of `2 * detect_times` seconds for each `(Region ID, start, end)`.
-  A suppressed candidate yields to the next eligible Region. Cooldowns survive dropped recorders
-  and reset when load split is disabled, its configuration changes, or the Unified Read Pool is resized.
+- CPU fallback dispatch starts a cooldown of `2 * detect_times` seconds for each local peer and
+  key range. A suppressed candidate yields to the next eligible candidate. Cooldowns survive
+  dropped recorders and reset when load split is disabled, its configuration changes, or the
+  Unified Read Pool is resized.
 - Unified Read Pool "busy" is `thread_count * unified_read_pool_thread_cpu_overload_threshold_ratio`
   (default 0.4). It does not use the effective global read CPU budget
   (`max_read_cpu_ratio`). A store whose reads are quota-capped can stay below
@@ -1641,7 +1650,9 @@ Merge sequence (prepare and commit).
 - Leader proposes `PrepareMerge` with min index check.
 - Preprocess validates sibling regions and shard compatibility.
 - `ApplyResult::PrepareMerge` updates region metadata.
-- Leader proposes `CommitMerge` after merge conditions hold.
+- While merging, the source leader eagerly broadcasts the committed initial-flush index.
+- Persistence of the Ready that makes source metadata merge-ready triggers a local merge check.
+  The target leader proposes `CommitMerge` once the checks pass. The base tick retries pending merges.
 - Source change set is prepared in background.
 - Apply commits merge and emits `ExecResult::CommitMerge`.
 - Store FSM updates target region and destroys source peer when safe.

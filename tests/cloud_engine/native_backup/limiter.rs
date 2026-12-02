@@ -111,7 +111,6 @@ fn test_restore_keyspace_throughput_limit() {
     let backup_ts = client.get_ts().into_inner();
     backup::backup_cluster_with_ts(
         backup_config,
-        backup::BackupType::Lightweight,
         backup_name.clone(),
         cluster.get_pd_client().as_ref(),
         backup_ts,
@@ -156,7 +155,7 @@ fn test_restore_keyspace_throughput_limit() {
         restore_keyspace::restore_keyspace(
             KEYSPACE_ID,
             KEYSPACE_ID,
-            &backup_name,
+            restore_keyspace::RestoreSource::BackupName(backup_name.to_owned()),
             None,
             s3fs.clone(),
             restore_config.clone(),
