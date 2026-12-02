@@ -6,11 +6,11 @@
 `backup_pd_keyspace_meta` to copy PD metadata into
 `ClusterBackupMeta.keyspace_meta`.
 
-Each scan reads a complete PD/etcd metadata image at one fixed revision.
-This includes deletion: an old name mapping or keyspace record must disappear
-from subsequent backups after reclamation. Reading only modified live keys
-would leave deleted records in the previous image. With many keyspaces and a
-short backup interval, repeated full scans can put avoidable pressure on PD.
+Scan mode reads values changed since the previous backup and supplements them
+with deletion events from a temporary watch. This preserves incremental value
+transfer when keyspaces are reclaimed. etcd still reads the range before
+filtering values by revision; a long-lived watch cache avoids those repeated
+server-side scans and short-lived watch setup during frequent backups.
 
 Current path:
 
@@ -80,7 +80,7 @@ NativeBrManager -> BackupWorker
     v
 PdMetaWatchCache bootstrap
     |
-    +-- full snapshot at a fixed revision
+    +-- latest backup image, or full snapshot when no seed is available
             |
             +-- watch all keys from snapshot_revision + 1
 
@@ -121,11 +121,11 @@ new config flag is enabled.
 
 ## Bootstrap
 
-The cache starts from a full etcd snapshot. Older backup images may contain
-stale records from the former incremental scan, so they are not used as seeds.
+The cache first tries the latest backup image and resumes from its revision.
+If no usable backup exists, or the watch history was compacted, it rebuilds:
 
-1. Read one metadata prefix at the latest revision and record the response
-   header revision as `snapshot_revision`.
+1. Issue an exact-key read and record the response header revision as
+   `snapshot_revision`; this avoids scanning or counting a metadata prefix.
 2. Read all metadata prefixes at `snapshot_revision` with
    `GetOptions::with_revision(snapshot_revision)`.
 3. Populate the cache with the returned KV pairs.
@@ -133,6 +133,25 @@ stale records from the former incremental scan, so they are not used as seeds.
 
 Using one fixed revision keeps the initial cache internally consistent across
 all prefixes.
+
+## Incremental scan fallback
+
+The scan path reads live values modified after the previous backup at one fixed
+revision. A temporary all-key watch filters out Put events on the server and
+collects in-scope deletions through that revision. Watch progress establishes
+that deletion history is complete; event response headers alone are insufficient.
+The backup applies deletes first, then the scanned final values, handling keys
+that were deleted and recreated between backups.
+
+Only changed values and deleted keys are buffered. A successful read updates the
+existing map in place; read failures leave its map and revision intact. A timeout
+or transport error fails the backup. Initial collection and compacted deletion
+history require a full snapshot. Compaction can make full reads recur if the
+backup interval exceeds etcd's retained history window.
+
+Existing backup images are seeds at their recorded revisions. Deploy this
+collector before enabling reclamation; an image already containing stale records
+from an older collector needs a fresh full backup to repair them.
 
 ## Watch Handling
 
