@@ -419,7 +419,7 @@ impl TxnFileCommand {
         snap_iter
             .set_range(start_key.into(), end_key.into())
             .await?;
-        txn_file_iter.rewind();
+        txn_file_iter.rewind()?;
         let mut processed = 0;
         while txn_file_iter.valid() && snap_iter.valid() {
             let txn_key = txn_file_iter.key();
@@ -438,10 +438,10 @@ impl TxnFileCommand {
                         .into());
                     }
                     snap_iter.next().await?;
-                    txn_file_iter.next();
+                    txn_file_iter.next()?;
                 }
                 Ordering::Greater => {
-                    txn_file_iter.next();
+                    txn_file_iter.next()?;
                 }
             }
             processed += 1;

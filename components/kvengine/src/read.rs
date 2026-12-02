@@ -1764,7 +1764,9 @@ impl SnapAccessCore {
 
         let inner_start = self.get_inner_start();
         let inner_end = self.get_inner_end();
-        merge_iter.seek(inner_start);
+        merge_iter
+            .seek(inner_start)
+            .expect("in-memory skiplist navigation");
         while merge_iter.valid() && merge_iter.key() < inner_end {
             let key = merge_iter.key().to_vec();
             let mut versions = Vec::new();
@@ -1779,13 +1781,16 @@ impl SnapAccessCore {
                         value: value.get_value().to_vec(),
                     });
                 }
-                if !merge_iter.next_version() {
+                if !merge_iter
+                    .next_version()
+                    .expect("in-memory skiplist navigation")
+                {
                     break;
                 }
             }
             versions.reverse();
             rows.extend(versions);
-            merge_iter.next();
+            merge_iter.next().expect("in-memory skiplist navigation");
         }
 
         let mem_size = bincode::serialized_size(&rows)
@@ -2058,9 +2063,13 @@ impl SnapAccessCore {
     #[maybe_async::both]
     async fn seek_txn_file(&self, iter: &mut Box<dyn table::Iterator>, txn_file: &TxnFile) {
         if txn_file.smallest() < self.data.inner_start() {
-            iter.seek(self.data.inner_start()).await;
+            iter.seek(self.data.inner_start())
+                .await
+                .expect("read table iterator");
         } else {
-            iter.seek(txn_file.smallest()).await;
+            iter.seek(txn_file.smallest())
+                .await
+                .expect("read table iterator");
         }
     }
 
@@ -2126,7 +2135,7 @@ impl SnapAccessCore {
                 key.extend_from_slice(lock_iter.key().as_ref());
                 return Some((key, conflict_lock));
             }
-            lock_iter.next();
+            lock_iter.next().expect("read table iterator");
         }
         None
     }
@@ -2166,7 +2175,7 @@ impl SnapAccessCore {
                     return Some((key, um));
                 }
             }
-            next!(write_iter).await;
+            next!(write_iter).await.expect("read table iterator");
         }
         self.get_txn_file_extra_cf_conflict_write(txn_file).await
     }
@@ -2194,30 +2203,30 @@ impl SnapAccessCore {
             .max(txn_file.lower_bound())
             .max(self.data.inner_start());
         let upper_bound = txn_file.upper_bound().min(self.data.inner_end());
-        iter.seek(lower_bound).await;
+        iter.seek(lower_bound).await.expect("read table iterator");
         while iter.valid() {
             let status_key = iter.key();
             let value = iter.value();
             if value.is_deleted() {
-                next!(iter).await;
+                next!(iter).await.expect("read table iterator");
                 continue;
             }
             if status_key.len() < U64_SIZE {
                 ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
-                next!(iter).await;
+                next!(iter).await.expect("read table iterator");
                 continue;
             }
             let (raw_key, mut start_ts_suffix) = status_key.split_at(status_key.len() - U64_SIZE);
             let meta = value.user_meta();
             if meta.len() != USER_META_SIZE || meta[0] != USER_META_FORMAT_V1 {
                 ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
-                next!(iter).await;
+                next!(iter).await.expect("read table iterator");
                 continue;
             }
             let user_meta = UserMeta::from_slice(meta);
             if user_meta.start_ts != !start_ts_suffix.get_u64() {
                 ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
-                next!(iter).await;
+                next!(iter).await.expect("read table iterator");
                 continue;
             }
             let raw_key = InnerKey::from_inner_buf(raw_key);
@@ -2232,7 +2241,7 @@ impl SnapAccessCore {
                 outer_key.extend_from_slice(raw_key.as_ref());
                 return Some((outer_key, user_meta));
             }
-            next!(iter).await;
+            next!(iter).await.expect("read table iterator");
         }
         None
     }
@@ -3261,7 +3270,8 @@ impl SnapAccessCore {
             if table_id >= delta_data_table_id {
                 // Check data exists in the snapshot delta data.
                 let table_key_prefix = encode_table_prefix_key(table_id);
-                iter.seek(table_key_prefix.as_ref());
+                iter.seek(table_key_prefix.as_ref())
+                    .expect("read table iterator");
                 if iter.valid() {
                     let key = iter.key();
                     delta_data_table_id = decode_table_id(key.deref()).unwrap_or(i64::MAX);
@@ -3478,14 +3488,14 @@ impl Iterator {
         self.val = table::Value::new();
         if self.all_versions
             && was_valid
-            && next_version!(self.inner, &mut self.iter_stats).await
+            && next_version!(self.inner, &mut self.iter_stats).await?
             && !table::is_deleted(self.inner.meta())
         {
             self.update_item();
             self.maybe_resolve_blob_ref().await?;
             return Ok(());
         }
-        next!(self.inner, &mut self.iter_stats).await;
+        next!(self.inner, &mut self.iter_stats).await?;
         self.parse_item().await?;
 
         ENGINE_SEEK_DURATION_STATIC
@@ -3541,15 +3551,15 @@ impl Iterator {
                 if !self
                     .inner
                     .seek_to_version(self.read_ts, &mut self.iter_stats)
-                    .await
+                    .await?
                 {
-                    next!(self.inner, &mut self.iter_stats).await;
+                    next!(self.inner, &mut self.iter_stats).await?;
                     continue;
                 }
             }
             if table::is_deleted(self.inner.meta()) {
                 self.skipped_tombstones += 1;
-                next!(self.inner, &mut self.iter_stats).await;
+                next!(self.inner, &mut self.iter_stats).await?;
                 continue;
             }
             self.update_item();
@@ -3575,13 +3585,13 @@ impl Iterator {
 
         let (inner_lower_bound, inner_upper_bound) = self.current_inner_range_owned();
         if key.len() <= self.data.inner_key_off {
-            self.inner.rewind().await;
+            self.inner.rewind().await?;
         } else {
-            self.inner.seek(InnerKey::from_outer_key(key)).await;
+            self.inner.seek(InnerKey::from_outer_key(key)).await?;
         }
         self.record_inner_kv();
         self.clamp_cursor_to_bounds(inner_lower_bound.as_ref(), inner_upper_bound.as_ref())
-            .await;
+            .await?;
         self.parse_item().await?;
         self.seek_version = completed_version;
 
@@ -3612,26 +3622,27 @@ impl Iterator {
         &mut self,
         inner_lower_bound: InnerKey<'_>,
         inner_upper_bound: InnerKey<'_>,
-    ) {
+    ) -> crate::table::Result<()> {
         // The upper bound is exclusive.
         if self.inner.valid() && self.inner.key() == inner_upper_bound {
-            next!(self.inner, &mut self.iter_stats).await;
+            next!(self.inner, &mut self.iter_stats).await?;
         }
         if !self.inner.valid() {
-            return;
+            return Ok(());
         }
         if self.reversed {
             if self.inner.key() >= inner_upper_bound {
-                self.inner.seek(inner_upper_bound).await;
+                self.inner.seek(inner_upper_bound).await?;
                 self.record_inner_kv();
                 if self.inner.valid() && self.inner.key() == inner_upper_bound {
-                    next!(self.inner, &mut self.iter_stats).await;
+                    next!(self.inner, &mut self.iter_stats).await?;
                 }
             }
         } else if self.inner.key() < inner_lower_bound {
-            self.inner.seek(inner_lower_bound).await;
+            self.inner.seek(inner_lower_bound).await?;
             self.record_inner_kv();
         }
+        Ok(())
     }
 
     // rewind would rewind the iterator cursor all the way to zero-th position,
@@ -3648,10 +3659,10 @@ impl Iterator {
             .get_write_completed_version();
 
         let (inner_lower_bound, inner_upper_bound) = self.current_inner_range_owned();
-        self.inner.rewind().await;
+        self.inner.rewind().await?;
         self.record_inner_kv();
         self.clamp_cursor_to_bounds(inner_lower_bound.as_ref(), inner_upper_bound.as_ref())
-            .await;
+            .await?;
         self.parse_item().await?;
         self.seek_version = completed_version;
 
@@ -3708,19 +3719,19 @@ impl Iterator {
                     // If the new inner_upper_bound is greater than the current key, we can
                     // continue to use the current key to iterate backward, avoid the seek.
                     if self.inner.key() > inner_upper_bound {
-                        self.inner.seek(inner_upper_bound).await;
+                        self.inner.seek(inner_upper_bound).await?;
                         self.record_inner_kv();
                         seeked = true;
                     }
                     // the upper bound is exclusive, so we need to skip the current key.
                     if self.inner.key() == inner_upper_bound {
-                        next!(self.inner, &mut self.iter_stats).await;
+                        next!(self.inner, &mut self.iter_stats).await?;
                     }
                 } else {
                     // If the new inner_lower_bound is greater than or equal to the current key,
                     // we can continue to use the current key to iterate forward, avoid the seek.
                     if self.inner.key() < inner_lower_bound {
-                        self.inner.seek(inner_lower_bound).await;
+                        self.inner.seek(inner_lower_bound).await?;
                         self.record_inner_kv();
                         seeked = true;
                     }
@@ -3729,13 +3740,13 @@ impl Iterator {
         } else {
             // always seek if not reset monotonic range.
             if self.reversed {
-                self.inner.seek(inner_upper_bound).await;
+                self.inner.seek(inner_upper_bound).await?;
                 self.record_inner_kv();
                 if self.inner.valid() && self.inner.key() == inner_upper_bound {
-                    next!(self.inner, &mut self.iter_stats).await;
+                    next!(self.inner, &mut self.iter_stats).await?;
                 }
             } else {
-                self.inner.seek(inner_lower_bound).await;
+                self.inner.seek(inner_lower_bound).await?;
                 self.record_inner_kv();
             }
             seeked = true;
@@ -6139,14 +6150,14 @@ mod tests {
         }
 
         let mut write_iter = restored[0].get_cf(WRITE_CF).new_iterator(false);
-        write_iter.rewind();
+        write_iter.rewind().unwrap();
         assert!(write_iter.valid());
         assert_eq!(write_iter.value().version, 20);
         assert!(write_iter.value().is_deleted());
-        assert!(write_iter.next_version());
+        assert!(write_iter.next_version().unwrap());
         assert_eq!(write_iter.value().version, 10);
         assert_eq!(write_iter.value().get_value(), b"value");
-        write_iter.next();
+        write_iter.next().unwrap();
         assert!(!write_iter.valid(), "out-of-range row was captured");
 
         for (cf, version, value) in [
@@ -6154,7 +6165,7 @@ mod tests {
             (EXTRA_CF, 40, b"extra-value".as_slice()),
         ] {
             let mut iter = restored[0].get_cf(cf).new_iterator(false);
-            iter.rewind();
+            iter.rewind().unwrap();
             assert!(iter.valid());
             assert_eq!(iter.value().version, version);
             assert_eq!(iter.value().get_value(), value);
@@ -7481,7 +7492,7 @@ mod tests {
         let mut iter = table::new_merge_iterator(mem_iters, false);
         let mut count = 0;
         for &(start, end) in ranges {
-            iter.seek(start);
+            iter.seek(start).unwrap();
             while iter.valid() && iter.key() < end {
                 count += 1;
                 let expect = ref_store.get_value(iter.key(), iter.value().version);
@@ -7489,7 +7500,7 @@ mod tests {
                 let val = iter.value();
                 prop_assert_eq!(val.get_value(), expect.unwrap().as_bytes());
 
-                iter.next_all_version();
+                iter.next_all_version().unwrap();
             }
         }
         prop_assert_eq!(count, ref_store.len());

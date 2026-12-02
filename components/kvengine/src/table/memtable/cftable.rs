@@ -273,7 +273,7 @@ impl CfTableCore {
         for cf in 0..NUM_CFS {
             let tbl = &self.tbls[cf];
             let mut iter = tbl.new_iterator(false);
-            iter.seek(bound.lower_bound);
+            iter.seek(bound.lower_bound).expect("seek memtable range");
             if iter.valid() && !bound.less_than_key(iter.key()) {
                 return true;
             }
@@ -420,8 +420,8 @@ mod tests {
 
         let mut regular = table.get_cf(WRITE_CF).new_iterator(false);
         let mut flush = table.get_cf(WRITE_CF).new_flush_iterator();
-        regular.rewind();
-        flush.rewind();
+        regular.rewind().unwrap();
+        flush.rewind().unwrap();
         assert_eq!(regular.key(), flush.key());
         assert_eq!(regular.value().get_value(), flush.value().get_value());
 
@@ -429,7 +429,7 @@ mod tests {
         wb.put(InnerKey::from_inner_buf(b"key"), 0, &[], 2, b"value-2");
         table.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
         let mut iterator = table.get_cf(WRITE_CF).new_flush_iterator();
-        iterator.rewind();
+        iterator.rewind().unwrap();
         assert_eq!(iterator.value().get_value(), b"value-2");
     }
 
@@ -508,7 +508,7 @@ mod tests {
         for cf in 0..NUM_CFS {
             let tbl = table.get_cf(cf);
             let mut it = tbl.new_iterator(false);
-            it.rewind();
+            it.rewind().unwrap();
             assert!(it.valid());
             assert_eq!(it.key().deref(), format!("key_{}", cf).as_bytes());
         }
