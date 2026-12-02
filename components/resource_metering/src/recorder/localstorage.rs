@@ -10,6 +10,7 @@ use collections::HashMap;
 use crossbeam::atomic::AtomicCell;
 use tikv_util::sys::thread::Pid;
 
+use super::cpu_time::CpuTime;
 use crate::{TagInfos, model::SummaryRecord};
 
 thread_local! {
@@ -28,6 +29,7 @@ pub struct LocalStorage {
     pub register_failed_times: u32,
     pub is_set: bool,
     pub attached_tag: SharedTagInfos,
+    pub cpu_time: CpuTime,
     pub summary_enable: Arc<AtomicBool>,
     pub summary_cur_record: Arc<SummaryRecord>,
     pub summary_records: Arc<Mutex<HashMap<Arc<TagInfos>, SummaryRecord>>>,

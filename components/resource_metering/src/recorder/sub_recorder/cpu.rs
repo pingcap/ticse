@@ -2,20 +2,19 @@
 // Modifications Copyright 2024 PingCAP, Inc.
 
 use collections::HashMap;
-use tikv_util::sys::thread::{self, Pid, THREAD_NAME_HASHMAP, matches_thread_name_prefix};
+use tikv_util::sys::thread::{Pid, THREAD_NAME_HASHMAP, matches_thread_name_prefix};
 
 use crate::{
     RawRecords, ThreadPoolType,
     metrics::STAT_TASK_COUNT,
-    recorder::{
-        SubRecorder,
-        localstorage::{LocalStorage, SharedTagInfos},
-    },
+    recorder::{SubRecorder, cpu_time::CpuTime, localstorage::LocalStorage},
 };
 
 /// An implementation of [SubRecorder] for collecting cpu statistics.
 ///
-/// `CpuRecorder` collects cpu usage at a fixed frequency.
+/// `CpuRecorder` periodically collects CPU measured at tag boundaries,
+/// including the unreported CPU of active tags. Attribution among tags remains
+/// sampled.
 ///
 /// See [SubRecorder] for more relevant designs.
 ///
@@ -23,6 +22,7 @@ use crate::{
 #[derive(Default)]
 pub struct CpuRecorder {
     thread_stats: HashMap<Pid, ThreadStat>,
+    enabled: bool,
 }
 
 const UNIFIED_READ_POOL_THREAD: &str = "unified-read";
@@ -56,21 +56,16 @@ fn detect_thread_pool_type(tid: Pid) -> ThreadPoolType {
 impl SubRecorder for CpuRecorder {
     fn tick(&mut self, records: &mut RawRecords, _: &mut HashMap<Pid, LocalStorage>) {
         let records = &mut records.records;
-        let pid = thread::process_id();
-        self.thread_stats.iter_mut().for_each(|(tid, thread_stat)| {
-            let cur_tag = thread_stat.attached_tag.load_full();
-            if let Some(cur_tag) = cur_tag {
-                if let Ok(cur_stat) = thread::thread_stat(pid, *tid) {
-                    STAT_TASK_COUNT.inc();
-                    let last_stat = &thread_stat.stat;
-                    if *last_stat != cur_stat {
-                        let delta_ms =
-                            (cur_stat.total_cpu_time() - last_stat.total_cpu_time()) * 1_000.;
-                        let record = records.entry(cur_tag).or_default();
-                        record.add_cpu_time(delta_ms as u32, thread_stat.pool_type);
-                    }
-                    thread_stat.stat = cur_stat;
-                }
+        self.thread_stats.values_mut().for_each(|thread_stat| {
+            let (tag, cpu_ms, sampled) = thread_stat.cpu_time.take();
+            if sampled {
+                STAT_TASK_COUNT.inc();
+            }
+            if let Some(tag) = tag {
+                records
+                    .entry(tag)
+                    .or_default()
+                    .add_cpu_time(cpu_ms, thread_stat.pool_type);
             }
         });
     }
@@ -78,9 +73,12 @@ impl SubRecorder for CpuRecorder {
     fn cleanup(
         &mut self,
         _records: &mut RawRecords,
-        _thread_stores: &mut HashMap<Pid, LocalStorage>,
+        thread_stores: &mut HashMap<Pid, LocalStorage>,
     ) {
         const THREAD_STAT_LEN_THRESHOLD: usize = 500;
+
+        self.thread_stats
+            .retain(|tid, _| thread_stores.contains_key(tid));
 
         if self.thread_stats.capacity() > THREAD_STAT_LEN_THRESHOLD
             && self.thread_stats.len() < THREAD_STAT_LEN_THRESHOLD / 2
@@ -94,19 +92,34 @@ impl SubRecorder for CpuRecorder {
         _records: &mut RawRecords,
         _thread_stores: &mut HashMap<Pid, LocalStorage>,
     ) {
-        let pid = thread::process_id();
-        for (tid, stat) in &mut self.thread_stats {
-            stat.stat = thread::thread_stat(pid, *tid).unwrap_or_default();
+        self.enabled = true;
+        for stat in self.thread_stats.values_mut() {
+            stat.cpu_time.resume();
+        }
+    }
+
+    fn pause(
+        &mut self,
+        _records: &mut RawRecords,
+        _thread_stores: &mut HashMap<Pid, LocalStorage>,
+    ) {
+        self.enabled = false;
+        for stat in self.thread_stats.values_mut() {
+            stat.cpu_time.pause();
         }
     }
 
     fn thread_created(&mut self, id: Pid, store: &LocalStorage) {
         let pool_type = detect_thread_pool_type(id);
+        if self.enabled {
+            store.cpu_time.resume();
+        } else {
+            store.cpu_time.pause();
+        }
         self.thread_stats.insert(
             id,
             ThreadStat {
-                attached_tag: store.attached_tag.clone(),
-                stat: Default::default(),
+                cpu_time: store.cpu_time.clone(),
                 pool_type,
             },
         );
@@ -114,9 +127,16 @@ impl SubRecorder for CpuRecorder {
 }
 
 struct ThreadStat {
-    attached_tag: SharedTagInfos,
-    stat: thread::ThreadStat,
+    cpu_time: CpuTime,
     pool_type: ThreadPoolType,
+}
+
+impl Drop for CpuRecorder {
+    fn drop(&mut self) {
+        for stat in self.thread_stats.values() {
+            stat.cpu_time.pause();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -138,8 +158,10 @@ mod tests {
 mod tests {
     use std::sync::Arc;
 
+    use tikv_util::sys::thread;
+
     use super::*;
-    use crate::{RawRecords, TagInfos};
+    use crate::{RawRecords, TagInfos, recorder::localstorage::SharedTagInfos};
 
     fn heavy_job() -> u64 {
         let m: u64 = rand::random();
@@ -152,26 +174,198 @@ mod tests {
         m.wrapping_sub(n)
     }
 
-    #[test]
-    fn test_record() {
-        let info = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"abc".to_vec())));
-        let store = LocalStorage {
-            attached_tag: SharedTagInfos::new(info),
-            ..Default::default()
-        };
-        let mut recorder = CpuRecorder::default();
-        recorder.thread_created(thread::thread_id(), &store);
-        let pid = thread::process_id();
-        let tid = thread::thread_id();
-        let prev_stat = &recorder.thread_stats.get(&tid).unwrap().stat;
-        loop {
-            let stat = thread::thread_stat(pid, tid).unwrap();
-            let delta = stat.total_cpu_time() - prev_stat.total_cpu_time();
-            if delta >= 0.001 {
-                break;
-            }
+    fn consume_cpu_time(ms: u32) {
+        let begin = thread::current_thread_stat().unwrap().total_cpu_time();
+        while thread::current_thread_stat().unwrap().total_cpu_time() - begin
+            < f64::from(ms) / 1_000.
+        {
             heavy_job();
         }
+    }
+
+    fn tagged_store(region_id: u64) -> LocalStorage {
+        let tag = Arc::new(TagInfos::new(0, region_id, 0, vec![], Arc::new(vec![])));
+        let store = LocalStorage {
+            attached_tag: SharedTagInfos::new(tag.clone()),
+            cpu_time: CpuTime::with_seed(42),
+            ..Default::default()
+        };
+        store.cpu_time.attach(tag);
+        store
+    }
+
+    fn running_recorder(store: &LocalStorage) -> CpuRecorder {
+        let mut recorder = CpuRecorder::default();
+        recorder.resume(&mut RawRecords::default(), &mut HashMap::default());
+        recorder.thread_created(thread::thread_id(), store);
+        recorder
+    }
+
+    fn assert_recorded_cpu(records: &RawRecords, tag: &Arc<TagInfos>, expected_ms: u32) {
+        let actual_ms = records.records.get(tag).map_or(0, |record| record.cpu_time);
+        // Allow for OS counter resolution and the CPU needed to sample the thread.
+        const MAX_DRIFT_MS: u32 = 20;
+        assert!(
+            actual_ms.abs_diff(expected_ms) <= MAX_DRIFT_MS,
+            "expected {} ms of tagged CPU, got {} ms",
+            expected_ms,
+            actual_ms
+        );
+    }
+
+    #[test]
+    fn test_excludes_cpu_before_thread_registration() {
+        consume_cpu_time(200);
+        let store = tagged_store(1);
+        let tag = store.attached_tag.load_full().unwrap();
+        let mut recorder = running_recorder(&store);
+
+        consume_cpu_time(50);
+        let mut records = RawRecords::default();
+        recorder.tick(&mut records, &mut HashMap::default());
+        assert_recorded_cpu(&records, &tag, 50);
+    }
+
+    #[test]
+    fn test_excludes_untagged_cpu_before_next_tag() {
+        check_cpu_after_untagged_interval(|| consume_cpu_time(200));
+    }
+
+    #[test]
+    fn test_sleep_between_tags_records_current_cpu() {
+        check_cpu_after_untagged_interval(|| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+    }
+
+    fn check_cpu_after_untagged_interval(untagged_work: impl FnOnce()) {
+        let store = tagged_store(1);
+        let mut recorder = running_recorder(&store);
+        recorder.tick(&mut RawRecords::default(), &mut HashMap::default());
+
+        store.cpu_time.detach();
+        store.attached_tag.swap(None);
+        untagged_work();
+        let mut records = RawRecords::default();
+        recorder.tick(&mut records, &mut HashMap::default());
+        assert!(records.records.is_empty());
+
+        let next_tag = tagged_store(2).attached_tag.load_full().unwrap();
+        store.attached_tag.swap(Some(next_tag.clone()));
+        store.cpu_time.attach(next_tag.clone());
+        consume_cpu_time(50);
+        recorder.tick(&mut records, &mut HashMap::default());
+        assert_recorded_cpu(&records, &next_tag, 50);
+    }
+
+    #[test]
+    fn test_records_tagged_bursts_separated_by_untagged_ticks() {
+        let store = tagged_store(1);
+        let tag = store.attached_tag.load_full().unwrap();
+        let mut recorder = running_recorder(&store);
+        let mut records = RawRecords::default();
+        let begin = thread::current_thread_stat().unwrap().total_cpu_time();
+
+        for _ in 0..20 {
+            store.cpu_time.detach();
+            store.attached_tag.swap(None);
+            recorder.tick(&mut records, &mut HashMap::default());
+            store.attached_tag.swap(Some(tag.clone()));
+            store.cpu_time.attach(tag.clone());
+            consume_cpu_time(5);
+            recorder.tick(&mut records, &mut HashMap::default());
+        }
+
+        let elapsed_ms = (thread::current_thread_stat().unwrap().total_cpu_time() - begin) * 1_000.;
+        assert_recorded_cpu(&records, &tag, elapsed_ms as u32);
+    }
+
+    #[test]
+    fn test_records_completed_bursts_between_ticks() {
+        let store = tagged_store(1);
+        let tag = store.attached_tag.load_full().unwrap();
+        let mut recorder = running_recorder(&store);
+        let mut records = RawRecords::default();
+        store.cpu_time.detach();
+        let begin = thread::current_thread_stat().unwrap().total_cpu_time();
+
+        for _ in 0..20 {
+            store.cpu_time.attach(tag.clone());
+            consume_cpu_time(5);
+            store.cpu_time.detach();
+            recorder.tick(&mut records, &mut HashMap::default());
+        }
+
+        let elapsed_ms = (thread::current_thread_stat().unwrap().total_cpu_time() - begin) * 1_000.;
+        assert_recorded_cpu(&records, &tag, elapsed_ms as u32);
+    }
+
+    #[test]
+    fn test_active_samples_and_detach_do_not_double_count_cpu() {
+        let store = tagged_store(1);
+        let tag = store.attached_tag.load_full().unwrap();
+        let mut recorder = running_recorder(&store);
+        let mut records = RawRecords::default();
+
+        consume_cpu_time(50);
+        recorder.tick(&mut records, &mut HashMap::default());
+        consume_cpu_time(50);
+        store.cpu_time.detach();
+        recorder.tick(&mut records, &mut HashMap::default());
+        assert_recorded_cpu(&records, &tag, 100);
+
+        consume_cpu_time(200);
+        recorder.tick(&mut records, &mut HashMap::default());
+        assert_recorded_cpu(&records, &tag, 100);
+    }
+
+    #[test]
+    fn test_drop_disables_thread_recording() {
+        let store = tagged_store(1);
+        let recorder = running_recorder(&store);
+        drop(recorder);
+        consume_cpu_time(5);
+        let (tag, cpu_ns, sampled) = store.cpu_time.take();
+        assert!(tag.is_none());
+        assert_eq!(cpu_ns, 0);
+        assert!(!sampled);
+    }
+
+    #[test]
+    fn test_cleanup_stops_sampling_removed_threads() {
+        let store = tagged_store(1);
+        let mut recorder = running_recorder(&store);
+        let tid = thread::thread_id();
+        let mut stores = HashMap::default();
+        stores.insert(tid, store);
+
+        recorder.cleanup(&mut RawRecords::default(), &mut stores);
+        assert!(recorder.thread_stats.contains_key(&tid));
+        stores.clear();
+        recorder.cleanup(&mut RawRecords::default(), &mut stores);
+        assert!(recorder.thread_stats.is_empty());
+    }
+
+    #[test]
+    fn test_resume_excludes_cpu_while_paused() {
+        let store = tagged_store(1);
+        let tag = store.attached_tag.load_full().unwrap();
+        let mut recorder = running_recorder(&store);
+
+        recorder.pause(&mut RawRecords::default(), &mut HashMap::default());
+        consume_cpu_time(200);
+        let mut records = RawRecords::default();
+        recorder.resume(&mut records, &mut HashMap::default());
+        consume_cpu_time(50);
+        recorder.tick(&mut records, &mut HashMap::default());
+        assert_recorded_cpu(&records, &tag, 50);
+    }
+
+    #[test]
+    fn test_record() {
+        let store = tagged_store(1);
+        let mut recorder = running_recorder(&store);
+        consume_cpu_time(5);
         let mut records = RawRecords::default();
         recorder.tick(&mut records, &mut HashMap::default());
         assert!(!records.records.is_empty());
