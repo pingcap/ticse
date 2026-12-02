@@ -164,7 +164,7 @@ impl SsTable {
         let skip_filter = small_value && level == 3;
         self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
-            let filter = self.get_filter();
+            let filter = self.get_filter().expect("load filter");
             if !filter.contains(&key_hash) {
                 return Ok(table::Value::new());
             }
@@ -638,22 +638,19 @@ impl SsTableCore {
         }
     }
 
-    pub fn load_index(&self, fill_cache: bool) -> Arc<Index> {
-        self.try_load_index(fill_cache).expect("load index")
-    }
-
-    pub fn load_old_index(&self, fill_cache: bool) -> Arc<Index> {
+    /// Loads the historical-version index using the same cache policy as the
+    /// current index.
+    pub fn try_load_old_index(&self, fill_cache: bool) -> Result<Arc<Index>> {
         let key = self.old_index_cache_key();
         let (offset, length) = (self.footer.old_index_offset, self.footer.old_index_len());
         if fill_cache {
             self.cache
                 .try_get_index_with(key, || self.init_index(offset, length))
-                .expect("load old index")
         } else if let Some(index) = self.cache.get_cached_index(&key) {
-            index
+            Ok(index)
         } else {
             self.cache.report_cache_miss();
-            Arc::new(self.init_index(offset, length).expect("load old index"))
+            self.init_index(offset, length).map(Arc::new)
         }
     }
 
@@ -941,23 +938,21 @@ impl SsTableCore {
             .into_block_v1()
     }
 
-    fn get_filter(&self) -> Arc<BinaryFuse8> {
-        self.cache
-            .try_get_filter_with(self.filter_cache_key(), || {
-                let filter_data = self.read_filter_data_from_file()?;
-                // decode_filter (try_from_bytes) shares filter_data zero-copy,
-                // so copy first when it slices into a larger shared buffer (an
-                // InMemFile whole-file load) to keep the cached filter from
-                // pinning that file. A standalone allocation (a LocalFile pread)
-                // is already unique and pins nothing, so keep it as-is.
-                let filter_data = if filter_data.is_unique() {
-                    filter_data
-                } else {
-                    Bytes::copy_from_slice(filter_data.chunk())
-                };
-                self.decode_filter(&filter_data)
-            })
-            .expect("load filter")
+    fn get_filter(&self) -> Result<Arc<BinaryFuse8>> {
+        self.cache.try_get_filter_with(self.filter_cache_key(), || {
+            let filter_data = self.read_filter_data_from_file()?;
+            // decode_filter (try_from_bytes) shares filter_data zero-copy,
+            // so copy first when it slices into a larger shared buffer (an
+            // InMemFile whole-file load) to keep the cached filter from
+            // pinning that file. A standalone allocation (a LocalFile pread)
+            // is already unique and pins nothing, so keep it as-is.
+            let filter_data = if filter_data.is_unique() {
+                filter_data
+            } else {
+                Bytes::copy_from_slice(filter_data.chunk())
+            };
+            self.decode_filter(&filter_data)
+        })
     }
 
     fn filter_cache_key(&self) -> BlockCacheKey {
@@ -2561,10 +2556,10 @@ mod tests {
         let table =
             SsTable::new(sst_file.clone(), cache.clone(), EncryptionState::Disabled).unwrap();
 
-        let filter = table.get_filter();
+        let filter = table.get_filter().unwrap();
 
         let reopened = SsTable::new(sst_file, cache, EncryptionState::Disabled).unwrap();
-        let reopened_filter = reopened.get_filter();
+        let reopened_filter = reopened.get_filter().unwrap();
         assert!(Arc::ptr_eq(&filter, &reopened_filter));
     }
 
@@ -2576,8 +2571,8 @@ mod tests {
         )
         .await;
 
-        let first_filter = table.get_filter();
-        let second_filter = table.get_filter();
+        let first_filter = table.get_filter().unwrap();
+        let second_filter = table.get_filter().unwrap();
 
         assert!(!Arc::ptr_eq(&first_filter, &second_filter));
         assert!(first_filter.contains(&farmhash::fingerprint64(b"key0000")));
@@ -2595,7 +2590,7 @@ mod tests {
         let table = SsTable::new(sst_file, cache.clone(), EncryptionState::Disabled).unwrap();
 
         // Load one data block through the block cache.
-        let idx = table.load_index(true);
+        let idx = table.try_load_index(true).unwrap();
         let addr = idx.get_block_addr(0);
         let block = table
             .load_block(&idx, 0, &mut vec![], &mut vec![], true)
@@ -2617,13 +2612,13 @@ mod tests {
         let table =
             SsTable::new(sst_file.clone(), cache.clone(), EncryptionState::Disabled).unwrap();
 
-        let index = table.load_index(true);
-        let old_index = table.load_old_index(true);
+        let index = table.try_load_index(true).unwrap();
+        let old_index = table.try_load_old_index(true).unwrap();
         assert!(old_index.num_blocks() > 0);
 
         let reopened = SsTable::new(sst_file, cache, EncryptionState::Disabled).unwrap();
-        let reopened_index = reopened.load_index(true);
-        let reopened_old_index = reopened.load_old_index(true);
+        let reopened_index = reopened.try_load_index(true).unwrap();
+        let reopened_old_index = reopened.try_load_old_index(true).unwrap();
         assert!(Arc::ptr_eq(&index, &reopened_index));
         assert!(Arc::ptr_eq(&old_index, &reopened_old_index));
     }
@@ -2637,12 +2632,12 @@ mod tests {
         )
         .unwrap();
 
-        let first_index = table.load_index(true);
-        let second_index = table.load_index(true);
+        let first_index = table.try_load_index(true).unwrap();
+        let second_index = table.try_load_index(true).unwrap();
         assert!(!Arc::ptr_eq(&first_index, &second_index));
 
-        let first_old_index = table.load_old_index(true);
-        let second_old_index = table.load_old_index(true);
+        let first_old_index = table.try_load_old_index(true).unwrap();
+        let second_old_index = table.try_load_old_index(true).unwrap();
         assert!(!Arc::ptr_eq(&first_old_index, &second_old_index));
     }
 
@@ -2664,40 +2659,38 @@ mod tests {
 
         // fill_cache=true caches it; a later fill_cache=false reuses the cached
         // entry instead of inserting a new one.
-        let cached = table.load_index(true);
+        let cached = table.try_load_index(true).unwrap();
         let reused = table.try_load_index(false).unwrap();
         assert!(Arc::ptr_eq(&cached, &reused));
     }
 
     #[maybe_async::test]
-    async fn test_try_load_index_returns_checksum_error() {
-        let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let mut builder = new_table_builder_for_test(file_id);
-        for (key, value) in generate_key_values("key", 200) {
-            let value_buf = Value::encode_buf(0, &[0], 0, value.as_bytes());
-            builder
-                .add(
-                    InnerKey::from_inner_buf(key.as_bytes()),
-                    &Value::decode(&value_buf),
-                    None,
-                )
-                .unwrap();
+    async fn test_sst_metadata_loaders_return_checksum_errors() {
+        let file = build_test_multi_version_table_file("key", 200).await;
+        let table =
+            SsTable::new(file.clone(), BlockCache::None, EncryptionState::Disabled).unwrap();
+        let mut bytes = file.mmap2().unwrap().to_vec();
+        for offset in [
+            table.index_offset(),
+            table.old_index_offset(),
+            table.filter_offset(),
+        ] {
+            bytes[offset as usize] ^= 1;
         }
-        let mut file_data = Vec::with_capacity(builder.estimated_size());
-        builder.finish(0, &mut file_data).unwrap();
 
-        let clean_file = Arc::new(file::InMemFile::new(file_id, file_data.clone().into()).await);
-        let clean_table =
-            SsTable::new(clean_file, BlockCache::None, EncryptionState::Disabled).unwrap();
-        file_data[clean_table.index_offset() as usize] ^= 1;
-
-        let corrupted_file = Arc::new(file::InMemFile::new(file_id, file_data.into()).await);
-        let corrupted_table =
-            SsTable::new(corrupted_file, BlockCache::None, EncryptionState::Disabled).unwrap();
-        assert!(matches!(
-            corrupted_table.try_load_index(false),
-            Err(crate::table::Error::InvalidChecksum(_))
-        ));
+        let corrupt = Arc::new(file::InMemFile::new(file.id(), bytes.into()).await);
+        let table = SsTable::new(corrupt, new_test_cache(), EncryptionState::Disabled).unwrap();
+        for fill_cache in [false, true] {
+            assert!(matches!(
+                table.try_load_index(fill_cache),
+                Err(Error::InvalidChecksum(_))
+            ));
+            assert!(matches!(
+                table.try_load_old_index(fill_cache),
+                Err(Error::InvalidChecksum(_))
+            ));
+        }
+        assert!(matches!(table.get_filter(), Err(Error::InvalidChecksum(_))));
     }
 
     #[maybe_async::test]
@@ -3234,7 +3227,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                table.load_old_index(false).num_blocks(),
+                table.try_load_old_index(false).unwrap().num_blocks(),
                 if block_size == 1 { 2 } else { 1 }
             );
 

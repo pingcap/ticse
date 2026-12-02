@@ -1154,7 +1154,7 @@ impl Shard {
                             // ignore small l0 table.
                             continue;
                         }
-                        let idx = tbl.load_index(true);
+                        let idx = tbl.try_load_index(true).expect("load index");
                         if idx.num_blocks() <= step {
                             continue;
                         }
