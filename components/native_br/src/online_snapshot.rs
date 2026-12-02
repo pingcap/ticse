@@ -29,10 +29,14 @@ use kvproto::{
     coprocessor::DelegateResponse,
     metapb::{Peer, Region, Store},
 };
+<<<<<<< HEAD
 use pd_client::{
     PdClient,
     pd_control::{OpKind, Operator, PdControl},
 };
+=======
+use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash_async};
+>>>>>>> b0def20bdc (native_br: drain all source Region operators before online snapshots (#7316))
 use protobuf::Message;
 use security::{HttpClient, SecurityManager};
 use slog_global::{info, warn};
@@ -368,30 +372,6 @@ fn validate_source_region_version_transition(
     Ok(())
 }
 
-fn changes_source_topology(operator: &Operator) -> bool {
-    let topology_kind_mask = OpKind::OpMerge as u32 | OpKind::OpRegion as u32;
-    operator.kind_mask & topology_kind_mask != 0
-}
-
-fn source_topology_operator_region_ids(
-    operators: &[Operator],
-    regions: &[(Region, Peer)],
-) -> HashSet<u64> {
-    let source_region_ids = regions
-        .iter()
-        .map(|(region, _)| region.get_id())
-        .collect::<HashSet<_>>();
-    operators
-        .iter()
-        .filter(|operator| changes_source_topology(operator))
-        .filter_map(|operator| {
-            source_region_ids
-                .contains(&operator.region_id)
-                .then_some(operator.region_id)
-        })
-        .collect()
-}
-
 async fn scan_source_regions_after_operator_drain(
     pd_client: &dyn PdClient,
     pd_control: &PdControl,
@@ -407,16 +387,21 @@ async fn scan_source_regions_after_operator_drain(
     let operators = pd_control.get_operators().await?;
     scheduling_guard.check_healthy()?;
     let regions = scan_source_regions(pd_client, keyspace_id).await?;
-    let operator_region_ids = source_topology_operator_region_ids(&operators, &regions);
-    if operator_region_ids.is_empty() {
+    let source_region_ids: HashSet<_> = regions.iter().map(|(region, _)| region.get_id()).collect();
+    let active_count = operators
+        .iter()
+        .filter(|operator| source_region_ids.contains(&operator.region_id))
+        .count();
+    if active_count == 0 {
         return Ok(regions);
     }
 
     info!(
-        "waiting for existing source topology operators";
+        "waiting for active source Region operators";
         "source_keyspace_id" => keyspace_id,
-        "operators" => operator_region_ids.len(),
+        "operators" => active_count,
     );
+<<<<<<< HEAD
     loop {
         deadline.remaining("source operator drain")?;
         scheduling_guard.check_healthy()?;
@@ -429,6 +414,21 @@ async fn scan_source_regions_after_operator_drain(
             .count();
         if active_count == 0 {
             break;
+=======
+    let drain = async {
+        loop {
+            deadline.remaining("source operator drain")?;
+            scheduling_guard.check_healthy()?;
+            let has_active_operator = pd_control
+                .get_operators()
+                .await?
+                .iter()
+                .any(|operator| source_region_ids.contains(&operator.region_id));
+            if !has_active_operator {
+                return Ok(());
+            }
+            tokio::time::sleep(SOURCE_OPERATOR_POLL_INTERVAL).await;
+>>>>>>> b0def20bdc (native_br: drain all source Region operators before online snapshots (#7316))
         }
         tokio::time::sleep(SOURCE_OPERATOR_POLL_INTERVAL).await;
     }
@@ -437,7 +437,7 @@ async fn scan_source_regions_after_operator_drain(
     scheduling_guard.check_healthy()?;
     let rescanned_regions = scan_source_regions(pd_client, keyspace_id).await?;
     info!(
-        "rescanned source Regions after existing topology operators finished";
+        "rescanned source Regions after active operators finished";
         "source_keyspace_id" => keyspace_id,
         "previous_regions" => regions.len(),
         "current_regions" => rescanned_regions.len(),
@@ -1239,6 +1239,7 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn test_source_operator_filter_waits_only_for_overlapping_topology_changes() {
         let operator = |region_id, kind| Operator {
             region_id,
@@ -1258,11 +1259,130 @@ mod tests {
             operator(4, OpKind::OpLeader),
             operator(99, OpKind::OpRegion),
         ];
+=======
+    fn test_online_pack_validates_unordered_capture_versions_against_baseline() {
+        let baseline = versions(&[
+            source_region_with_version(1, 7, b"a", b"m"),
+            source_region_with_version(2, 11, b"m", b"z"),
+        ]);
+        let snapshot = |(region, leader)| OnlineSnapshotShard::<Vec<u8>> {
+            region,
+            leader,
+            change_set: ChangeSet::default(),
+            mem_table_data: vec![],
+        };
+        // Capture order is arbitrary; valid split children remain acceptable.
+        let mut captured = vec![
+            snapshot(source_region_with_version(2, 11, b"m", b"z")),
+            snapshot(source_region_with_version(1, 8, b"f", b"m")),
+            snapshot(source_region_with_version(3, 8, b"a", b"f")),
+        ];
+        validate_captured_source_versions(&baseline, &captured).unwrap();
 
-        assert_eq!(
-            source_topology_operator_region_ids(&operators, &regions),
-            HashSet::from_iter([1, 2])
-        );
+        // A RestoreShard reflected in any capture must fail without consulting PD
+        // again.
+        captured[0].region.mut_region_epoch().set_version(12);
+        let err = validate_captured_source_versions(&baseline, &captured).unwrap_err();
+        assert!(err.to_string().contains("RestoreShard"), "{err:?}");
+        assert!(err.to_string().contains("Region 2:12"), "{err:?}");
+
+        captured.pop();
+        validate_captured_source_versions(&baseline, &captured)
+            .expect_err("incomplete captured coverage");
+    }
+
+    #[tokio::test]
+    async fn test_source_operator_drain_waits_for_all_kinds_on_source_regions() {
+        use std::{convert::Infallible, net::TcpListener, sync::atomic::AtomicUsize};
+>>>>>>> b0def20bdc (native_br: drain all source Region operators before online snapshots (#7316))
+
+        use hyper::{
+            Response, Server,
+            service::{make_service_fn, service_fn},
+        };
+
+        let keyspace_id = 42;
+        let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let start = Key::from_raw(&start).into_encoded();
+        let end = Key::from_raw(&end).into_encoded();
+        let (region, leader) = source_region(1, &start, &end);
+        let pd_client = TestPdClient::new(1, false);
+        pd_client.set_bootstrap(true);
+        pd_client.add_region(&region);
+        pd_client
+            .region_heartbeat(
+                1,
+                region,
+                leader,
+                pd_client::RegionStat::default(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Use the wire values for PD's merge, region, and affinity operators.
+        for kind in [4, 128, 2] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let observed_requests = requests.clone();
+            let service = make_service_fn(move |_| {
+                let requests = observed_requests.clone();
+                async move {
+                    Ok::<_, Infallible>(service_fn(move |request: Request<Body>| {
+                        assert_eq!(request.method(), http::Method::GET);
+                        assert_eq!(request.uri().path(), "/pd/api/v1/operators");
+                        assert_eq!(request.uri().query(), Some("object=1"));
+                        let request_index = requests.fetch_add(1, Ordering::SeqCst);
+                        let operator = |region_id| {
+                            serde_json::json!({
+                                "desc": "operator", "brief": "pending", "region_id": region_id,
+                                "region_epoch": {"conf_ver": 1, "version": 1}, "kind": kind,
+                            })
+                        };
+                        let mut operators = vec![operator(99)];
+                        // The source operator is active during discovery and the first poll.
+                        if request_index < 2 {
+                            operators.push(operator(1));
+                        }
+                        std::future::ready(Ok::<_, Infallible>(Response::new(Body::from(
+                            serde_json::to_vec(&operators).unwrap(),
+                        ))))
+                    }))
+                }
+            });
+            let server = tokio::spawn(Server::from_tcp(listener).unwrap().serve(service));
+            let pd_control = PdControl::new(
+                pd_client::Config::new(vec![endpoint]),
+                Arc::new(SecurityManager::new(&Default::default()).unwrap()),
+            )
+            .unwrap();
+            let timeout = Duration::from_secs(10);
+            let guard = RestoreScheduleGuardState::with_valid_until_for_test(
+                std::time::Instant::now() + timeout,
+            );
+            let regions = scan_source_regions_after_operator_drain(
+                &pd_client,
+                &pd_control,
+                keyspace_id,
+                &guard,
+                RestoreDeadline::after(timeout).unwrap(),
+                timeout,
+            )
+            .await
+            .unwrap();
+            server.abort();
+
+            assert_eq!(regions.len(), 1);
+            assert_eq!(regions[0].0.get_id(), 1);
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                3,
+                "PD operator kind {kind}"
+            );
+        }
     }
 
     #[test]
