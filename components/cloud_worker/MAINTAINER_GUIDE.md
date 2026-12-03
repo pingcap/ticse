@@ -355,9 +355,9 @@ match the top request's type and payload, and checks every item against the
 blacklist before any permit or snapshot is acquired.
 Each item then runs on the worker runtime with its own tracker,
 resource-metering tag, and keyspace permit, serially or concurrently as the
-envelope requests. Items do not use the optional `coprocessor-fairness` pool,
-even when it is on: the store sends batches to its `remote-worker-addr` worker,
-and that pool targets DAG requests on the `remote-coprocessor-addr` worker.
+envelope requests. Batch items use the worker runtime even when the optional
+`coprocessor-fairness` pool is on. The store prefers `remote-worker-addr` for
+Analyze and uses `remote-coprocessor-addr` when the dedicated address is empty.
 A coordinator and its task sets enforce the deadline on the
 items, including while an item is inside a long poll. A serial batch gives its
 items the request budget minus one item's share. At that deadline it keeps the

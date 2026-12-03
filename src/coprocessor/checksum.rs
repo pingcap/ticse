@@ -13,7 +13,7 @@ use tidb_query_common::storage::{
     Range,
     scanner::{RangesScanner, RangesScannerOptions},
 };
-use tikv_util::{deadline::Deadline, time::Instant};
+use tikv_util::time::Instant;
 use tipb::{ChecksumAlgorithm, ChecksumRequest, ChecksumResponse};
 
 use crate::{
@@ -32,15 +32,8 @@ use crate::{
 pub struct ChecksumContext<S: Snapshot> {
     req: ChecksumRequest,
     scanner: RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>,
-    remote: Option<RemoteChecksum>,
+    remote: Option<(RemoteContext, RemoteRequest)>,
     remote_exec_details: Option<ExecDetailsV2>,
-}
-
-struct RemoteChecksum {
-    context: RemoteContext,
-    url: Arc<str>,
-    request: RemoteRequest,
-    deadline: Deadline,
 }
 
 impl<S: Snapshot> ChecksumContext<S> {
@@ -77,15 +70,15 @@ impl<S: Snapshot> ChecksumContext<S> {
                 snapshot,
                 true,
             );
-            Some(RemoteChecksum {
+            Some((
                 context,
-                url,
-                request: RemoteRequest {
+                RemoteRequest {
                     key: format!("checksum:{key}"),
                     req_body: Bytes::from(req_body),
+                    worker_url: url,
+                    deadline: req_ctx.deadline,
                 },
-                deadline: req_ctx.deadline,
-            })
+            ))
         } else {
             None
         };
@@ -166,19 +159,11 @@ impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
         let remote_tag = self
             .remote
             .as_ref()
-            .map(|remote| format!(" url [{}] [{}]", remote.url, remote.request.key))
+            .map(|(_, request)| format!(" url [{}] [{}]", request.worker_url, request.key))
             .unwrap_or_default();
         let tag = format!("is remote {}{}", is_remote, remote_tag);
-        let ret = if let Some(remote) = &self.remote {
-            remote_handle_request_with_retry(
-                "checksum",
-                &tag,
-                &remote.context,
-                &remote.url,
-                &remote.request,
-                remote.deadline,
-            )
-            .await
+        let ret = if let Some((context, request)) = &self.remote {
+            remote_handle_request_with_retry("checksum", &tag, context, request).await
             // Do not fallback to local if remote checksum failed. Or else it
             // may cause server overloaded.
         } else {
