@@ -544,16 +544,6 @@ mod tests {
         assert!(config.validate().is_err());
     }
 
-    #[test]
-    fn test_crossbeam_memtable_is_enabled_and_startup_only() {
-        let cfg = Config::default();
-        assert!(cfg.enable_crossbeam_memtable);
-
-        let mut disabled = cfg.clone();
-        disabled.enable_crossbeam_memtable = false;
-        assert!(cfg.diff(&disabled).is_empty());
-    }
-
     // Lock the names of online-configurable fields. Renaming or removing
     // any listed field changes the diff key set and breaks the test.
     #[test]

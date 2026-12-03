@@ -10,7 +10,7 @@ use kvengine::KvEngineConfig;
 use kvproto::{
     coprocessor::{Request, Response, StoreBatchTask},
     errorpb,
-    kvrpcpb::{Context, IsolationLevel, LockInfo},
+    kvrpcpb::{ApiVersion, Context, IsolationLevel, LockInfo},
     metapb::{Peer, Region},
 };
 use protobuf::{Message, SingularPtrField};
@@ -21,7 +21,10 @@ use test_raftstore::{Cluster, ServerCluster};
 use test_storage::*;
 use tidb_query_datatype::{
     FieldTypeTp,
-    codec::{Datum, datum, table::encode_row_key},
+    codec::{
+        Datum, datum,
+        table::{encode_row, encode_row_key},
+    },
     expr::EvalContext,
 };
 use tikv::{
@@ -29,7 +32,10 @@ use tikv::{
     coprocessor::{Endpoint, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, readpool_impl},
     read_pool::ReadPool,
     server::Config,
-    storage::TestEngineBuilder,
+    storage::{
+        TestEngineBuilder,
+        txn::tests::{must_commit, must_prewrite_put},
+    },
 };
 use tikv_kv::{
     Engine, RocksEngine, Snapshot, SnapshotExt, destroy_tls_engine, set_tls_engine, with_tls_engine,
@@ -1852,8 +1858,8 @@ fn test_cache_hit_skips_remote_coprocessor_dispatch() {
     endpoint.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
         remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
         remote_coprocessor_min_blocks_size: 0,
-        remote_coprocessor_num_ranges: 1,
         remote_coprocessor_min_process_duration: ReadableDuration::millis(1),
+        remote_coprocessor_load_aware: false,
         ..KvEngineConfig::default()
     })));
 
@@ -1885,22 +1891,42 @@ fn test_cache_hit_skips_remote_coprocessor_dispatch() {
 #[test]
 fn test_stream_cache_match_does_not_use_coprocessor_cache_hit() {
     let mut engine = TestKvEngine::new().unwrap();
-    let endpoint = build_kvengine_test_endpoint(engine.clone());
+    let row_key = encode_row_key(1, 0);
+    let row_value = encode_row(&mut EvalContext::default(), vec![Datum::I64(1)], &[1]).unwrap();
+    must_prewrite_put(&mut engine, &row_key, &row_value, &row_key, 1);
+    must_commit(&mut engine, &row_key, 1, 2);
+
     let snapshot = block_on(engine.async_snapshot(Default::default())).unwrap();
     let data_version = snapshot.ext().get_data_version().unwrap();
+    let mut endpoint = build_kvengine_test_endpoint(engine);
+    endpoint.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
+        remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
+        remote_coprocessor_min_blocks_size: 0,
+        remote_coprocessor_min_process_duration: ReadableDuration::millis(1),
+        remote_coprocessor_load_aware: false,
+        ..KvEngineConfig::default()
+    })));
 
-    let responses = block_on_stream(endpoint.parse_and_handle_stream_request(
-        make_remote_cache_test_dag_request(&snapshot, data_version),
-        None,
-    ))
-    .collect::<Vec<_>>();
+    let keyspace_id = snapshot.get_kvengine_snap().unwrap().get_keyspace_id();
+    let mut start = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    let mut end = start.clone();
+    start.extend(row_key);
+    end.extend(encode_row_key(1, 1));
+    let mut request = make_remote_cache_test_dag_request(&snapshot, data_version);
+    request.mut_context().set_api_version(ApiVersion::V2);
+    request.mut_context().set_keyspace_id(keyspace_id);
+    request.mut_ranges()[0].set_start(start);
+    request.mut_ranges()[0].set_end(end);
 
-    assert!(!responses.is_empty());
+    let responses = block_on_stream(endpoint.parse_and_handle_stream_request(request, None))
+        .collect::<Vec<_>>();
+    assert_eq!(responses.len(), 1);
+    assert!(!responses[0].get_is_cache_hit());
+    assert!(!responses[0].has_region_error(), "{:?}", responses[0]);
     assert!(
-        responses
-            .iter()
-            .all(|response| !response.get_is_cache_hit()),
-        "streaming requests must not use the coprocessor cache-hit response"
+        responses[0].get_other_error().is_empty(),
+        "cache-valid streaming request should run locally, got: {}",
+        responses[0].get_other_error()
     );
 }
 

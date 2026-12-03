@@ -66,8 +66,8 @@ The tikv-server encodes the offload request with related memtable and snapshot d
 
 ### Offload decision
 
-TiKV decides where a DAG or DB9 request that passes the static checks runs, in
-this order:
+TiKV decides where a DAG request that passes the static checks runs in this
+order:
 
 1. With `remote-coprocessor-load-aware` on and the TiKV process CPU ratio idle,
    the request runs locally whatever its size. The switch can be changed online.
@@ -76,8 +76,8 @@ this order:
    With the switch on, requests with at least
    `remote-coprocessor-num-ranges` ranges (default 8192) skip the blocks-size
    estimate when TiKV's CPU is busy or load-aware routing is off.
-   DAG requests at this threshold also need a history of expensive executions
-   for the same scan pattern.
+   This shortcut also requires a history of expensive executions for the same
+   scan pattern.
 3. Otherwise the request offloads when its estimated blocks size reaches
    `remote-coprocessor-min-blocks-size` (lowered for long queries). A request
    with a lazy remote pattern also needs its pattern window to say so.

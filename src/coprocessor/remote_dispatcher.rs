@@ -691,95 +691,6 @@ pub(crate) fn try_remote_dag_handler(
     )
 }
 
-pub(crate) fn try_remote_db9_handler(
-    snap: Option<&kvengine::SnapAccess>,
-    db9: &Db9DagRequest,
-    req_ctx: &ReqContext,
-    remote_ctx: Option<RemoteContext>,
-) -> Option<Box<dyn RequestHandler>> {
-    let remote_ctx = remote_ctx?;
-    if !is_remote_db9_static_candidate(db9) {
-        return None;
-    }
-    let start_ts = req_ctx.txn_start_ts.into_inner();
-    let snap = snap.cloned()?;
-    let worker_addr = remote_ctx
-        .cop_worker_provider
-        .get(snap.get_keyspace_id(), start_ts)?;
-    let load_state = remote_ctx.load_aware_state();
-    let kv_cfg = remote_ctx.kvengine_config.value();
-    if let Some(reason) = keep_local_reason(
-        load_state,
-        req_ctx.ranges.len(),
-        kv_cfg.remote_coprocessor_num_ranges_enable,
-    ) {
-        remote_ctx.record_remote_decision(reason, false);
-        return None;
-    }
-    let blocks_size_from_range_count =
-        can_skip_blocks_size_estimate(&kv_cfg, req_ctx.ranges.len(), load_state)
-            .then_some(kv_cfg.remote_coprocessor_min_blocks_size);
-    drop(kv_cfg);
-    let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
-    for ran in &req_ctx.ranges {
-        let start = Bytes::copy_from_slice(&ran.start);
-        let end = Bytes::copy_from_slice(&ran.end);
-        ranges.push((start, end))
-    }
-    let blocks_size = blocks_size_from_range_count.unwrap_or_else(|| {
-        estimate_blocks_size(&ranges, |ranges| snap.estimated_range_blocks_size(ranges))
-    });
-    remote_ctx.remote_offload_reason(load_state, blocks_size, req_ctx.txn_start_ts, None)?;
-    COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
-    let tag = remote_cop_request_tag(&snap, req_ctx);
-    let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
-    info!(
-        "{} send remote db9 coprocessor blocks_size:{} ranges:{}",
-        tag,
-        blocks_size,
-        ranges.len(),
-        ;
-        "query_digest" => &query_digest,
-    );
-    let cop_req = build_remote_db9_request(db9, req_ctx);
-    Some(
-        RemoteDagDispatcher::new(
-            cop_req,
-            snap,
-            ranges,
-            req_ctx.bypass_locks.clone(),
-            remote_ctx,
-            worker_addr,
-            tag,
-            req_ctx.deadline,
-        )
-        .into_boxed(),
-    )
-}
-
-pub(crate) fn unsupported_remote_db9_request_reason(db9: &Db9DagRequest) -> Option<&'static str> {
-    // This guard is mirrored by the server-side dispatcher, which falls back
-    // to local execution. The remote worker still keeps the same checks as a
-    // hard fail-closed boundary for malformed or future-regressed callers.
-    if db9.has_limit() {
-        return Some("remote DB9 cop does not support pushed LIMIT requests");
-    }
-    // Index scans require base-table row fetches. The remote snapshot only covers
-    // the index key ranges, and the worker uses StubAccessor::none(), so any
-    // cross-region row fetch silently returns a miss. Keep the worker path
-    // fail-closed even if a caller forgets to screen these requests first.
-    if matches!(
-        db9.get_scan().get_kind(),
-        Db9ScanKind::Db9ScanKindIndex
-            | Db9ScanKind::Db9ScanKindIndexRange
-            | Db9ScanKind::Db9ScanKindIndexBoundedRange
-            | Db9ScanKind::Db9ScanKindInList
-    ) {
-        return Some("remote DB9 cop does not support index scan requests");
-    }
-    None
-}
-
 fn build_remote_dag_request(
     dag: &DagRequest,
     req_ctx: &ReqContext,
@@ -2544,7 +2455,7 @@ mod tests {
             None,
             TimeStamp::max(),
             None,
-            None,
+            Some("test-pattern".to_owned()),
         );
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2553,7 +2464,7 @@ mod tests {
             remote_coprocessor_addr: "http://cop:1".to_owned(),
             remote_coprocessor_num_ranges: 2,
             remote_coprocessor_num_ranges_enable: false,
-            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_min_blocks_size: 100,
             ..KvEngineConfig::default()
         }));
         let remote_ctx = RemoteContext::new(
@@ -2563,17 +2474,22 @@ mod tests {
             None,
             String::new(),
         );
-        let mut db9 = Db9DagRequest::default();
-        db9.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
-        let can_offload =
-            || try_remote_db9_handler(Some(&snap), &db9, &req, Some(remote_ctx.clone())).is_some();
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1]));
+        for _ in 0..2 {
+            remote_ctx.report_lazy_remote_pattern("test-pattern".to_owned(), 1000, Duration::ZERO);
+        }
+        let can_offload = || {
+            try_remote_dag_handler(Some(&snap), &dag, &req, Some(remote_ctx.clone()), None)
+                .is_some()
+        };
         assert!(!can_offload());
         for (threshold, expected_offload) in [(2, true), (3, false)] {
             config
                 .update(|cfg| {
                     cfg.remote_coprocessor_num_ranges_enable = true;
                     cfg.remote_coprocessor_num_ranges = threshold;
-                    cfg.remote_coprocessor_min_blocks_size = 100;
                     Ok::<_, ()>(())
                 })
                 .unwrap();
