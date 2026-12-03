@@ -87,10 +87,10 @@ use crate::{
         remote_dispatcher::{
             AnalyzeBatchFallback, FallbackAdmission, FallbackAdmissionFuture,
             FallbackLocalAdmission, RemoteAnalyzeHandler, RemoteAnalyzeRequest, RemoteContext,
-            RemoteThenLocalFallbackDagHandler, estimate_remote_dag_dispatch_extra_bytes,
-            estimate_remote_db9_dispatch_extra_bytes, remote_cop_request_tag,
-            run_on_remote_runtime, try_remote_analyze_batch, try_remote_dag_handler,
-            try_remote_db9_handler, unsupported_remote_db9_request_reason,
+            RemoteRequest, RemoteThenLocalFallbackDagHandler,
+            estimate_remote_dag_dispatch_extra_bytes, estimate_remote_db9_dispatch_extra_bytes,
+            remote_cop_request_tag, run_on_remote_runtime, try_remote_analyze_batch,
+            try_remote_dag_handler, try_remote_db9_handler, unsupported_remote_db9_request_reason,
         },
         runtime_budget::CpuTokenRuntimeBudget,
         tracker::Tracker,
@@ -980,11 +980,15 @@ impl<E: Engine> Endpoint<E> {
         // settings when the corresponding read operation starts.
         let storage_runtime_config = self.storage_runtime_config.clone();
         let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
-        let remote = worker_addr.and_then(|url| {
-            self.remote_ctx
-                .clone()
-                .map(|context| (context, url, req.clone()))
-        });
+        let remote =
+            worker_addr.and_then(|url| self.remote_ctx.clone().map(|context| (context, url)));
+        let remote_analyze_request =
+            (remote.is_some() && req.get_tp() == REQ_TYPE_ANALYZE).then(|| req.clone());
+        let cop_req = if remote.is_some() && req.get_tp() == REQ_TYPE_CHECKSUM {
+            req.write_to_bytes().unwrap()
+        } else {
+            Vec::new()
+        };
         let (context, data, ranges, mut start_ts) = (
             req.take_context(),
             req.take_data(),
@@ -1274,16 +1278,18 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
+                let remote = remote_analyze_request.zip(remote);
                 let memory_quota = Arc::clone(&self.memory_quota);
                 let resource_tag_factory = self.resource_tag_factory.clone();
                 builder = Box::new(move |snap, req_ctx| {
-                    if let Some((context, url, request)) = remote {
+                    if let Some((request, (remote_ctx, worker_url))) = remote {
                         with_tls_tracker(|tracker| tracker.req_info.is_remote = true);
                         return RemoteAnalyzeHandler::new(
                             snap,
                             request,
                             req_ctx,
-                            (context, url),
+                            remote_ctx,
+                            worker_url,
                             memory_quota,
                             resource_tag_factory,
                         )
@@ -1330,17 +1336,21 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
+                let (remote_ctx, worker_url) = remote.unzip();
+                let remote_req = RemoteRequest {
+                    cop_req,
+                    worker_url: worker_url.unwrap_or_default(),
+                    ..Default::default()
+                };
                 builder = Box::new(move |snap, req_ctx| {
-                    if remote.is_some() {
-                        with_tls_tracker(|tracker| tracker.req_info.is_remote = true);
-                    }
                     checksum::ChecksumContext::new(
                         checksum,
                         req_ctx.ranges.clone(),
                         start_ts,
                         snap,
                         req_ctx,
-                        remote,
+                        remote_ctx,
+                        remote_req,
                         storage_runtime_config.clone(),
                     )
                     .map(|h| RequestExecution::Handler(h.into_boxed()))
@@ -2231,6 +2241,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
                     snap,
                     &req_ctx,
                     None,
+                    RemoteRequest::default(),
                     StorageRuntimeConfig::default(),
                 )
                 .unwrap(),
