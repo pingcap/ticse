@@ -121,6 +121,24 @@ fn split_at(
     new_region_id: u64,
     new_peer_id: u64,
 ) {
+    split_at_on_store(
+        cluster,
+        region,
+        keyspace_id,
+        new_region_id,
+        new_peer_id,
+        STORE_ID,
+    );
+}
+
+fn split_at_on_store(
+    cluster: &mut Cluster<NodeCluster>,
+    region: &metapb::Region,
+    keyspace_id: u32,
+    new_region_id: u64,
+    new_peer_id: u64,
+    wait_store: u64,
+) {
     let mut split = SplitRequest::default();
     split.set_split_key(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(keyspace_id)).into_encoded());
     split.set_new_region_id(new_region_id);
@@ -147,7 +165,7 @@ fn split_at(
     wait_until(
         || {
             cluster
-                .get_engine(STORE_ID)
+                .get_engine(wait_store)
                 .get_shard(new_region_id)
                 .is_some()
                 && futures::executor::block_on(cluster.pd_client.get_region_by_id(new_region_id))
@@ -399,8 +417,8 @@ fn check_dependency_release_crash_image(
         || {
             let mut expected = false;
             raft.with_dependents(PARENT_ID, |dependents| {
-                expected = dependents.contains(&CHILD_ID)
-                    && dependents.contains(&PARENT_ID) == retain_parent_self
+                expected = dependents.contains_key(&CHILD_ID)
+                    && dependents.contains_key(&PARENT_ID) == retain_parent_self
                     && dependents.len() == if retain_parent_self { 2 } else { 1 };
             });
             expected
@@ -459,7 +477,7 @@ fn check_dependency_release_crash_image(
     captured_rx.recv_timeout(TIMEOUT).unwrap();
     let mut child_still_dependent = false;
     raft.with_dependents(PARENT_ID, |dependents| {
-        child_still_dependent = dependents.contains(&CHILD_ID);
+        child_still_dependent = dependents.contains_key(&CHILD_ID);
     });
     assert!(
         child_still_dependent,
@@ -533,7 +551,7 @@ fn check_dependency_release_crash_image(
     assert_eq!(child_meta.get_parent().get_shard_id(), PARENT_ID);
     let mut recovered_edge = false;
     before.raft.with_dependents(PARENT_ID, |dependents| {
-        recovered_edge = dependents.contains(&CHILD_ID);
+        recovered_edge = dependents.contains_key(&CHILD_ID);
     });
     assert!(recovered_edge, "recovery must restore the child edge");
     before.kv.close();
@@ -569,7 +587,7 @@ fn check_dependency_release_crash_image(
         ),
     }
     reopened.raft.with_dependents(PARENT_ID, |dependents| {
-        assert!(!dependents.contains(&CHILD_ID));
+        assert!(!dependents.contains_key(&CHILD_ID));
     });
     reopened.kv.close();
     reopened.raft.stop_worker(false);
@@ -644,7 +662,11 @@ fn test_raft_io_fairness_destroy_clears_self_dependency_without_parent_metadata(
         // Inject only stale dependency bookkeeping for an already independent
         // peer. This exercises the cleanup contract, not a complete split history;
         // no pending initial flush can remove this edge and mask a destroy bug.
-        raft.add_dependent(region.id, region.id);
+        raft.add_dependent(rfengine::SplitDependency::new(
+            region.id,
+            region.id,
+            region.get_region_epoch().version,
+        ));
         assert!(raft.has_dependents(region.id));
         let router = cluster.sim.rl().get_router(STORE_ID).unwrap();
         destroy_peer(&router, region.id);
@@ -1228,6 +1250,110 @@ fn maintenance_cluster(nodes: usize) -> Cluster<NodeCluster> {
     cluster.cfg.rfengine.target_file_size = ReadableSize::mb(16);
     cluster.cfg.raft_store.right_derive_when_split = true;
     cluster
+}
+
+#[test]
+fn test_resplit_follower_log_catchup_and_crash_reopen() {
+    const LEADER: u64 = 2;
+    let mut cluster = maintenance_cluster(3);
+    cluster.pd_client.disable_default_operator();
+    cluster.run();
+    let mut retained = cluster.get_region(b"");
+    transfer_leader_to_store(&mut cluster, &mut retained, LEADER);
+    let id = retained.id;
+    let peer_on = |store| {
+        retained
+            .peers
+            .iter()
+            .find(|p| p.store_id == store)
+            .unwrap()
+            .id
+    };
+    let follower_peer = peer_on(STORE_ID);
+    let leader_peer = peer_on(LEADER);
+    let leader = cluster.get_raft_engine(LEADER);
+    let follower = cluster.get_raft_engine(STORE_ID);
+    let key = row_key(44);
+    cluster.must_put(&key, b"before-splits");
+    must_get_equal(&cluster.get_engine(STORE_ID), id, &key, b"before-splits");
+
+    // The follower must catch up by replaying the two committed splits and the
+    // intervening initial flush. It cannot replace the retained peer by snapshot.
+    let hold = Arc::new(AtomicBool::new(true));
+    for filter in [
+        RegionPacketFilter::new(id, STORE_ID)
+            .msg_type(MessageType::MsgAppend)
+            .when(hold.clone()),
+        RegionPacketFilter::new(id, STORE_ID).msg_type(MessageType::MsgSnapshot),
+    ] {
+        cluster.add_recv_filter_on_node(STORE_ID, Box::new(filter.direction(Direction::Recv)));
+    }
+    split_at_on_store(&mut cluster, &retained, 42, CHILD_ID, CHILD_PEER_ID, LEADER);
+    let first = keyspace_region(&cluster, 42);
+    assert_eq!(first.id, id);
+    let generation = first.get_region_epoch().version;
+    wait_until(
+        || {
+            load_raft_engine_meta(&leader, leader_peer)
+                .is_some_and(|cs| cs.shard_ver == generation && !cs.has_parent())
+        },
+        "first initial flush on leader",
+    );
+
+    // Keep the second split dependent while the follower replays the first
+    // release, and take a crash image with that second dependency still live.
+    let pauses = Pauses {
+        flush: Arc::default(),
+        io: Arc::default(),
+    };
+    let flush_pause = pauses.flush.clone();
+    let flush_guard = FailpointGuard::new().cfg_callback("kvengine_flush_initial", move || {
+        if tikv_util::get_current_region() == id {
+            tokio::task::block_in_place(|| flush_pause.wait());
+        }
+    });
+    split_at_on_store(&mut cluster, &first, 44, PARENT_ID, PARENT_PEER_ID, LEADER);
+    let second = keyspace_region(&cluster, 44);
+    assert_eq!(second.id, id);
+    assert!(second.get_region_epoch().version > generation);
+    let marker = [ApiV2::get_txn_keyspace_prefix(44).as_slice(), b"marker"].concat();
+    cluster.must_put(&marker, b"after-resplit");
+    hold.store(false, Ordering::Release);
+    must_get_equal(&cluster.get_engine(STORE_ID), id, &marker, b"after-resplit");
+
+    let io_guard = pause_io(&mut cluster, pauses.io.clone());
+    assert_eq!(follower.dependent_version(id, id), Some(generation));
+    let durable = load_raft_engine_meta(&follower, follower_peer).unwrap();
+    assert!(durable.has_parent());
+    assert_eq!(durable.get_parent().shard_ver, generation);
+    let image = TempDir::new().unwrap();
+    copy_raft_image(cluster.engine_dirs[&STORE_ID].path(), image.path());
+    let engine = cluster.get_engine(STORE_ID);
+    let dfs = engine.get_dfs();
+    let master_key = engine.get_master_key();
+    pauses.io.release();
+    drop(io_guard);
+    pauses.flush.release();
+    drop(flush_guard);
+    wait_until(
+        || follower.dependent_version(id, id).is_none(),
+        "second durable initial flush releases the self-edge",
+    );
+
+    let reopened = create_test_engine(
+        &cluster.cfg,
+        image.path(),
+        cluster.pd_client.clone(),
+        dfs,
+        cluster.io_rate_limiter.clone(),
+        master_key,
+        Arc::new(SecurityManager::new(&cluster.cfg.security).unwrap()),
+    );
+    assert_eq!(reopened.raft.dependent_version(id, id), Some(generation));
+    must_get_equal(&reopened.kv, id, &key, b"before-splits");
+    must_get_equal(&reopened.kv, id, &marker, b"after-resplit");
+    reopened.kv.close();
+    reopened.raft.stop_worker(false);
 }
 
 fn start_two_keyspaces(cluster: &mut Cluster<NodeCluster>) {
@@ -2149,7 +2275,11 @@ fn check_follower_maintenance_commit(op: Maintenance, acquire_recovery_edge: boo
     // Model an edge discovered locally after append and before the commit.
     assert!(!raft.has_dependents(offender.id));
     if acquire_recovery_edge {
-        assert!(raft.add_dependent(offender.id, victim.id));
+        assert!(raft.add_dependent(rfengine::SplitDependency::new(
+            offender.id,
+            victim.id,
+            offender.get_region_epoch().version
+        )));
     }
     let pauses = Pauses {
         flush: Arc::default(),

@@ -106,8 +106,8 @@ Invariant:
 
 ### Dependents (split safety)
 
-- `add_dependent(region_id, dependent_id)` registers a dependency edge.
-- `remove_dependent` removes that edge once the dependent is safe.
+- Identify a split edge by its parent ID, dependent ID and historical parent version from `ShardMeta.parent`. Rebuild the same generation on reopen.
+- A deferred release removes only its exact generation under the registry lock. Missing edges are valid. An older release for a retained Region's self-edge quietly leaves the newer generation in place. A release ahead of registration, or either mismatch for a distinct child, keeps the edge, logs both versions at ERROR and triggers a debug assertion.
 - `has_dependents` and `with_dependents` allow callers to gate truncation.
 
 Rationale:
