@@ -232,10 +232,14 @@ impl TxnFile {
         })
     }
 
-    pub fn get_value(&self, key: InnerKey<'_>, outer_val_owner: &mut Vec<u8>) -> (u8, Value) {
+    pub fn get_value(
+        &self,
+        key: InnerKey<'_>,
+        outer_val_owner: &mut Vec<u8>,
+    ) -> Result<(u8, Value)> {
         if self.is_empty() || key < self.txn_ctx.lower_bound() || key >= self.txn_ctx.upper_bound()
         {
-            return (0, Value::new());
+            return Ok((0, Value::new()));
         }
         for (i, chunk) in self.chunks.iter().enumerate() {
             if let Some(chunk_iter) = chunk
@@ -248,33 +252,33 @@ impl TxnFile {
                 file_iter.sync_val();
                 let op = file_iter.get_op().expect("invalid txn operation");
                 let value = file_iter.value();
-                return (op, encode_val_to_outer_val_owner(value, outer_val_owner));
+                return Ok((op, encode_val_to_outer_val_owner(value, outer_val_owner)));
             }
         }
-        (0, Value::new())
+        Ok((0, Value::new()))
     }
 
-    pub fn contains_key(&self, key: InnerKey<'_>) -> bool {
+    pub fn contains_key(&self, key: InnerKey<'_>) -> Result<bool> {
         if self.is_empty() || key < self.txn_ctx.lower_bound() || key >= self.txn_ctx.upper_bound()
         {
-            return false;
+            return Ok(false);
         }
-        self.chunks.iter().any(|chunk| {
+        Ok(self.chunks.iter().any(|chunk| {
             chunk
                 .get_value(key)
                 .expect("failed to read txn chunk entry")
                 .is_some()
-        })
+        }))
     }
 
-    pub fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {
+    pub fn key_hash_exists(&self, key_hashes: &[u64]) -> Result<bool> {
         for chunk in &self.chunks {
             let hash_index = chunk.load_hash_index().unwrap();
             if hash_index.any_exists(key_hashes) {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     pub fn expire_ttl_cache(&self) {
@@ -401,15 +405,15 @@ impl TxnFile {
     /// Test key existence within both bounds without materializing a lock or
     /// write value.
     pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> Result<bool> {
-        Ok(self.find_map_key(bound, |_| Some(()))?.is_some())
+        Ok(self.find_map_key(bound, |_| Ok(Some(())))?.is_some())
     }
 
-    /// Visit raw keys in order, stopping at the first match. The callback does
-    /// not need to materialize a lock value to test membership or conflicts.
+    /// Visit raw keys in order. Stop at the first match or visitor error,
+    /// without materializing a lock value.
     pub(crate) fn find_map_key<T>(
         &self,
         bound: DataBound<'_>,
-        mut visit: impl FnMut(InnerKey<'_>) -> Option<T>,
+        mut visit: impl FnMut(InnerKey<'_>) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         let lower = bound.lower_bound.max(self.lower_bound());
         let upper = self.upper_bound();
@@ -430,7 +434,7 @@ impl TxnFile {
                 if key >= upper || bound.less_than_key(key) {
                     return Ok(None);
                 }
-                if let Some(result) = visit(key) {
+                if let Some(result) = visit(key)? {
                     return Ok(Some(result));
                 }
                 iter.next()?;
@@ -443,7 +447,7 @@ impl TxnFile {
         self.lower_bound() < start || self.upper_bound() > end
     }
 
-    /// `checker.check()`: Return false to stop iteration.
+    /// A checker returning `Ok(false)` stops iteration. Its errors propagate.
     #[maybe_async::both]
     pub async fn iter_check_entries<C: EntryChecker>(
         &self,
@@ -505,9 +509,10 @@ pub trait EntryChecker {
         Ok(true)
     }
 
-    /// Return false to indicate that the check failed and stop iteration.
+    /// Return `Ok(false)` to stop at this entry, or `Err` if the check could
+    /// not complete.
     #[maybe_async]
-    async fn check(&mut self, entry: &TxnChunkIterator) -> bool;
+    async fn check(&mut self, entry: &TxnChunkIterator) -> Result<bool>;
 }
 
 pub struct TxnFileInner {
@@ -638,7 +643,7 @@ impl TxnChunk {
 
     /// Return false to stop outer iteration.
     ///
-    /// `checker.check()`: Return false to stop iteration.
+    /// A checker returning `Ok(false)` stops iteration. Its errors propagate.
     #[maybe_async::both]
     pub async fn iter_check_entries<C: EntryChecker>(
         &self,
@@ -669,7 +674,7 @@ impl TxnChunk {
                     return Ok(false);
                 }
 
-                if checker.should_check(&iter)? && !checker.check(&iter).await {
+                if checker.should_check(&iter)? && !checker.check(&iter).await? {
                     return Ok(false);
                 }
 
@@ -2901,7 +2906,7 @@ mod tests {
         let mut outer_owner = vec![];
         for i in 50..300 {
             let key = kb.i_to_inner_key(i);
-            let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
+            let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner).unwrap();
             if i % 2 == 0 {
                 assert!(got_val.is_valid());
                 let val = get_test_value(i);
@@ -3059,7 +3064,7 @@ mod tests {
         };
         for i in 50..300 {
             let key = kb.i_to_inner_key(i);
-            let (_, val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
+            let (_, val) = txn_file.get_value(key.as_ref(), &mut outer_owner).unwrap();
             if i % 2 == 0 {
                 assert!(val.is_valid());
                 let lock = txn_types::parse_non_shared_lock(val.get_value()).unwrap();
@@ -3312,8 +3317,8 @@ mod tests {
                     let key = kb.i_to_inner_key(key);
 
                     {
-                        let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
-                        prop_assert_eq!(txn_file.contains_key(key.as_ref()), got_val.is_valid());
+                        let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner).unwrap();
+                        prop_assert_eq!(txn_file.contains_key(key.as_ref()).unwrap(), got_val.is_valid());
                         if let Some(r) = chunk_ref.get_value(key.as_ref()) {
                             prop_assert!(got_val.is_valid());
                             prop_assert_eq!(got_val.get_value(), r.val.as_bytes());
@@ -3426,11 +3431,31 @@ mod tests {
         );
         let txn_file = TxnFile::new(id, vec![chunk], txn_ctx).unwrap();
 
-        assert!(txn_file.contains_key(kb.i_to_inner_key(10).as_ref()));
-        assert!(txn_file.contains_key(kb.i_to_inner_key(18).as_ref()));
-        assert!(!txn_file.contains_key(kb.i_to_inner_key(11).as_ref()));
-        assert!(!txn_file.contains_key(kb.i_to_inner_key(8).as_ref()));
-        assert!(!txn_file.contains_key(kb.i_to_inner_key(20).as_ref()));
+        assert!(
+            txn_file
+                .contains_key(kb.i_to_inner_key(10).as_ref())
+                .unwrap()
+        );
+        assert!(
+            txn_file
+                .contains_key(kb.i_to_inner_key(18).as_ref())
+                .unwrap()
+        );
+        assert!(
+            !txn_file
+                .contains_key(kb.i_to_inner_key(11).as_ref())
+                .unwrap()
+        );
+        assert!(
+            !txn_file
+                .contains_key(kb.i_to_inner_key(8).as_ref())
+                .unwrap()
+        );
+        assert!(
+            !txn_file
+                .contains_key(kb.i_to_inner_key(20).as_ref())
+                .unwrap()
+        );
     }
 
     #[derive(Debug, Clone)]
@@ -3562,10 +3587,31 @@ mod tests {
         }
 
         #[maybe_async]
-        async fn check(&mut self, entry: &TxnChunkIterator) -> bool {
+        async fn check(&mut self, entry: &TxnChunkIterator) -> super::Result<bool> {
             self.entries.push(entry.key().to_vec());
-            true
+            Ok(true)
         }
+    }
+
+    #[maybe_async::test]
+    async fn test_txn_chunk_propagates_entry_checker_error() {
+        use super::BoundedDataSet;
+
+        struct FailingChecker;
+
+        #[maybe_async::async_trait]
+        impl EntryChecker for FailingChecker {
+            #[maybe_async]
+            async fn check(&mut self, _: &TxnChunkIterator) -> super::Result<bool> {
+                Err(super::Error::Other("checker failed".into()))
+            }
+        }
+
+        let chunk = build_txn_chunk_ext(0, 10, 1, |_| OP_INSERT, None, BLOCK_SIZE_DEF);
+        let result = chunk
+            .iter_check_entries(None, chunk.data_bound(), &mut FailingChecker)
+            .await;
+        assert!(matches!(result, Err(super::Error::Other(message)) if message == "checker failed"));
     }
 
     #[test]

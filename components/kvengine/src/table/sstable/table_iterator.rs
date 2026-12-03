@@ -69,7 +69,7 @@ impl fmt::Debug for TableIterator {
 impl TableIterator {
     /// Creates a cursor with the requested scan direction and cache policy.
     pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
-        let idx = t.load_index(fill_cache);
+        let idx = t.try_load_index(fill_cache).expect("load index");
         Self {
             t,
             idx,
@@ -343,7 +343,10 @@ impl TableIterator {
 
     fn get_old_idx(&mut self) -> Arc<Index> {
         if self.old_idx.is_none() {
-            let old_idx = self.t.load_old_index(self.fill_cache);
+            let old_idx = self
+                .t
+                .try_load_old_index(self.fill_cache)
+                .expect("load old index");
             self.old_idx = Some(old_idx);
         }
         self.old_idx.as_ref().unwrap().clone()
