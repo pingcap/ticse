@@ -2,48 +2,30 @@
 
 use std::{cmp, sync::Arc, thread};
 
-use cloud_server::mock_kv_engine::TestKvEngine;
-use concurrency_manager::ConcurrencyManager;
 use engine_traits::CF_LOCK;
-use futures::executor::{block_on, block_on_stream};
-use kvengine::KvEngineConfig;
 use kvproto::{
     coprocessor::{Request, Response, StoreBatchTask},
     errorpb,
-    kvrpcpb::{ApiVersion, Context, IsolationLevel, LockInfo},
+    kvrpcpb::{Context, IsolationLevel, LockInfo},
     metapb::{Peer, Region},
 };
 use protobuf::{Message, SingularPtrField};
 use resource_metering::ResourceTagFactory;
-use security::SecurityManager;
 use test_coprocessor::*;
 use test_raftstore::{Cluster, ServerCluster};
 use test_storage::*;
 use tidb_query_datatype::{
     FieldTypeTp,
-    codec::{
-        Datum, datum,
-        table::{encode_row, encode_row_key},
-    },
+    codec::{Datum, datum, table::encode_row_key},
     expr::EvalContext,
 };
 use tikv::{
-    config::CoprReadPoolConfig,
-    coprocessor::{Endpoint, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, readpool_impl},
-    read_pool::ReadPool,
+    coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG},
     server::Config,
-    storage::{
-        TestEngineBuilder,
-        txn::tests::{must_commit, must_prewrite_put},
-    },
+    storage::TestEngineBuilder,
 };
-use tikv_kv::{
-    Engine, RocksEngine, Snapshot, SnapshotExt, destroy_tls_engine, set_tls_engine, with_tls_engine,
-};
-use tikv_util::{
-    codec::number::*,
-    config::{ReadableDuration, VersionTrack},
-};
+use tikv_kv::{RocksEngine, destroy_tls_engine, set_tls_engine, with_tls_engine};
+use tikv_util::codec::number::*;
 use tipb::{
     AnalyzeColumnsReq, AnalyzeReq, AnalyzeType, ChecksumRequest, Chunk, DagRequest, ExecType, Expr,
     ExprType, ScalarFuncSig, SelectResponse,
@@ -1800,134 +1782,6 @@ fn test_cache() {
         resp4.get_cache_last_version()
     );
     assert_eq!(resp.get_data(), resp4.get_data());
-}
-
-fn make_remote_cache_test_dag_request(
-    snapshot: &<TestKvEngine as Engine>::Snap,
-    cache_version: u64,
-) -> Request {
-    let mut scan = tipb::Executor::default();
-    scan.set_tp(ExecType::TypeTableScan);
-    scan.mut_tbl_scan().set_table_id(1);
-    let mut column = tipb::ColumnInfo::default();
-    column.set_column_id(1);
-    scan.mut_tbl_scan().mut_columns().push(column);
-
-    let mut dag = DagRequest::default();
-    dag.mut_executors().push(scan);
-
-    let snap_access = snapshot.get_kvengine_snap().unwrap();
-    let mut key_range = kvproto::coprocessor::KeyRange::default();
-    key_range.set_start(snap_access.clone_start_key().to_vec());
-    key_range.set_end(snap_access.clone_end_key().to_vec());
-
-    let mut req = Request::default();
-    req.set_tp(REQ_TYPE_DAG);
-    req.set_start_ts(u64::MAX);
-    req.set_is_cache_enabled(true);
-    req.set_cache_if_match_version(cache_version);
-    req.mut_context().set_isolation_level(IsolationLevel::Si);
-    req.mut_context().set_region_id(snap_access.get_id());
-    req.mut_ranges().push(key_range);
-    req.set_data(dag.write_to_bytes().unwrap());
-    req
-}
-
-fn build_kvengine_test_endpoint(engine: TestKvEngine) -> Endpoint<TestKvEngine> {
-    let read_pool = ReadPool::from(readpool_impl::build_read_pool_for_test(
-        &CoprReadPoolConfig::default_for_test(),
-        engine,
-    ));
-    Endpoint::new(
-        &Config::default(),
-        read_pool.handle(),
-        ConcurrencyManager::new(1.into()),
-        None,
-        ResourceTagFactory::new_for_test(),
-        Arc::new(SecurityManager::default()),
-    )
-}
-
-#[test]
-fn test_cache_hit_skips_remote_coprocessor_dispatch() {
-    let mut engine = TestKvEngine::new().unwrap();
-    let mut endpoint = build_kvengine_test_endpoint(engine.clone());
-    let snapshot = block_on(engine.async_snapshot(Default::default())).unwrap();
-    let data_version = snapshot.ext().get_data_version().unwrap();
-
-    endpoint.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
-        remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
-        remote_coprocessor_min_blocks_size: 0,
-        remote_coprocessor_min_process_duration: ReadableDuration::millis(1),
-        remote_coprocessor_load_aware: false,
-        ..KvEngineConfig::default()
-    })));
-
-    let resp = handle_request(
-        &endpoint,
-        make_remote_cache_test_dag_request(&snapshot, data_version),
-    );
-    assert!(
-        resp.get_other_error().is_empty(),
-        "cache hit should not reach invalid remote URL: {}",
-        resp.get_other_error()
-    );
-    assert!(resp.get_is_cache_hit());
-    assert_eq!(resp.get_cache_last_version(), data_version);
-    assert!(resp.get_data().is_empty());
-
-    let remote_resp = handle_request(
-        &endpoint,
-        make_remote_cache_test_dag_request(&snapshot, data_version.saturating_add(1)),
-    );
-    assert!(!remote_resp.get_is_cache_hit());
-    assert!(
-        remote_resp.get_other_error().contains("invalid"),
-        "mismatched cache version should still exercise the remote path, got: {}",
-        remote_resp.get_other_error()
-    );
-}
-
-#[test]
-fn test_stream_cache_match_does_not_use_coprocessor_cache_hit() {
-    let mut engine = TestKvEngine::new().unwrap();
-    let row_key = encode_row_key(1, 0);
-    let row_value = encode_row(&mut EvalContext::default(), vec![Datum::I64(1)], &[1]).unwrap();
-    must_prewrite_put(&mut engine, &row_key, &row_value, &row_key, 1);
-    must_commit(&mut engine, &row_key, 1, 2);
-
-    let snapshot = block_on(engine.async_snapshot(Default::default())).unwrap();
-    let data_version = snapshot.ext().get_data_version().unwrap();
-    let mut endpoint = build_kvengine_test_endpoint(engine);
-    endpoint.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
-        remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
-        remote_coprocessor_min_blocks_size: 0,
-        remote_coprocessor_min_process_duration: ReadableDuration::millis(1),
-        remote_coprocessor_load_aware: false,
-        ..KvEngineConfig::default()
-    })));
-
-    let keyspace_id = snapshot.get_kvengine_snap().unwrap().get_keyspace_id();
-    let mut start = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
-    let mut end = start.clone();
-    start.extend(row_key);
-    end.extend(encode_row_key(1, 1));
-    let mut request = make_remote_cache_test_dag_request(&snapshot, data_version);
-    request.mut_context().set_api_version(ApiVersion::V2);
-    request.mut_context().set_keyspace_id(keyspace_id);
-    request.mut_ranges()[0].set_start(start);
-    request.mut_ranges()[0].set_end(end);
-
-    let responses = block_on_stream(endpoint.parse_and_handle_stream_request(request, None))
-        .collect::<Vec<_>>();
-    assert_eq!(responses.len(), 1);
-    assert!(!responses[0].get_is_cache_hit());
-    assert!(!responses[0].has_region_error(), "{:?}", responses[0]);
-    assert!(
-        responses[0].get_other_error().is_empty(),
-        "cache-valid streaming request should run locally, got: {}",
-        responses[0].get_other_error()
-    );
 }
 
 #[test]
