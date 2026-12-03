@@ -158,29 +158,30 @@ fn test_cache_hit_skips_remote_coprocessor_dispatch() {
 
     monitor.set_ratio(0.8);
     let hit = handle_request(&endpoint, request.clone());
-    assert!(hit.get_other_error().is_empty(), "{hit:?}");
-    assert!(hit.get_is_cache_hit(), "{hit:?}");
+    assert!(hit.get_other_error().is_empty(), "{:?}", hit);
+    assert!(hit.get_is_cache_hit(), "{:?}", hit);
     assert_eq!(hit.get_cache_last_version(), data_version);
     assert!(hit.get_data().is_empty());
 
     request.set_cache_if_match_version(data_version.saturating_add(1));
     monitor.set_ratio(0.2);
     let local = handle_request(&endpoint, request.clone());
-    assert!(local.get_other_error().is_empty(), "{local:?}");
-    assert!(!local.has_region_error(), "{local:?}");
-    assert!(!local.get_is_cache_hit(), "{local:?}");
+    assert!(local.get_other_error().is_empty(), "{:?}", local);
+    assert!(!local.has_region_error(), "{:?}", local);
+    assert!(!local.get_is_cache_hit(), "{:?}", local);
     let mut select = SelectResponse::default();
     select.merge_from_bytes(local.get_data()).unwrap();
-    assert!(!select.has_error(), "{select:?}");
+    assert!(!select.has_error(), "{:?}", select);
     let rows: Vec<_> = DagChunkSpliter::new(select.take_chunks().into(), 1).collect();
     assert_eq!(rows, vec![vec![Datum::I64(1)]]);
 
     monitor.set_ratio(0.8);
     let remote = handle_request(&endpoint, request);
-    assert!(!remote.get_is_cache_hit(), "{remote:?}");
+    assert!(!remote.get_is_cache_hit(), "{:?}", remote);
     assert!(
         remote.get_other_error().contains("invalid"),
-        "busy TiKV should reach the configured remote worker URL, got {remote:?}",
+        "busy TiKV should reach the configured remote worker URL, got {:?}",
+        remote,
     );
 }
 
@@ -189,13 +190,13 @@ fn test_stream_cache_match_does_not_use_coprocessor_cache_hit() {
     let (endpoint, monitor, request) = remote_cache_test_endpoint();
     monitor.set_ratio(0.8);
     let responses = handle_streaming_select(&endpoint, request, |response| {
-        assert!(!response.get_is_cache_hit(), "{response:?}");
-        assert!(!response.has_region_error(), "{response:?}");
-        assert!(response.get_other_error().is_empty(), "{response:?}");
+        assert!(!response.get_is_cache_hit(), "{:?}", response);
+        assert!(!response.has_region_error(), "{:?}", response);
+        assert!(response.get_other_error().is_empty(), "{:?}", response);
     });
     assert_eq!(responses.len(), 1);
     let response = &responses[0];
-    assert!(!response.has_error(), "{response:?}");
+    assert!(!response.has_error(), "{:?}", response);
     let mut chunk = Chunk::default();
     chunk.merge_from_bytes(response.get_data()).unwrap();
     let rows: Vec<_> = DagChunkSpliter::new(vec![chunk], 1).collect();
