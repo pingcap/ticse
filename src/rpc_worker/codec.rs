@@ -938,7 +938,7 @@ fn account_codec_bytes(processed_bytes: &mut usize, new_processed_bytes: usize) 
 /// Updates the caller's byte window immediately and returns a checkpoint future
 /// that borrows no state. The scheduling check runs when that future is polled.
 #[inline]
-fn codec_check_reschedule(
+pub fn codec_check_reschedule(
     processed_bytes: &mut usize,
     new_processed_bytes: usize,
 ) -> impl Future<Output = ()> + Send + 'static {
@@ -1005,7 +1005,7 @@ mod tests {
                 "test-codec-guard-{}",
                 NEXT_ID.fetch_add(1, Ordering::Relaxed)
             );
-            let handle = create_keyspace_metrics(&pool_name)
+            let handle = create_keyspace_metrics(&pool_name, |_| None)
                 .get_keyspace_metrics(KeyspaceMetricsKey::Keyspace(42));
             Self { pool_name, handle }
         }
@@ -3044,7 +3044,7 @@ mod tests {
         {
             let name = format!("test-codec-permit-wait-{backlog_wait}-{execution_wait}");
             let (mut backend, control) = backend();
-            backend.metrics = Some(create_keyspace_metrics(&name));
+            backend.metrics = Some(create_keyspace_metrics(&name, |_| None));
             let rpc = RpcWorkerPoolHandle::new(backend, &config(1, 1));
             let handle = rpc.codec_handle();
             let ctx = handle.registry.get(42);
@@ -3138,7 +3138,7 @@ mod tests {
             let label = key.label();
             let name = format!("test-codec-admission-{label}");
             let (mut backend, control) = backend();
-            backend.metrics = Some(create_keyspace_metrics(&name));
+            backend.metrics = Some(create_keyspace_metrics(&name, |_| None));
             backend.resolver = Arc::new(move |_| key);
             let rpc = RpcWorkerPoolHandle::new(backend, &config(1, 1));
             let handle = rpc.codec_handle();
@@ -3425,7 +3425,7 @@ mod tests {
     #[test]
     fn test_codec_metadata_and_resolver_do_not_retain_the_backend() {
         let (mut backend, control) = backend();
-        let metrics = create_keyspace_metrics("test-codec-metadata-lifetime");
+        let metrics = create_keyspace_metrics("test-codec-metadata-lifetime", |_| None);
         backend.metrics = Some(metrics.clone());
         backend.resolver = Arc::new(|_| KeyspaceMetricsKey::Tail);
         let rpc = RpcWorkerPoolHandle::new(backend, &config(1, 1));

@@ -2374,7 +2374,7 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
     builder.set_fts_levels(FtsLevels::default());
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let read_ts = 20;
     let runtime = engine.fs.get_runtime().handle().clone();
 
@@ -2424,7 +2424,7 @@ fn test_fts_reader_fallback_end_to_end_scored_and_unscored() {
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_fts_levels(fts_levels);
     shard.set_data(builder.build());
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
 
     let mut reader = snap
         .new_fts_reader(
@@ -2697,7 +2697,7 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
         .column(payload_column_id, FieldTypeTp::LongLong)
         .fts_index(index_def.clone())
         .schema();
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let runtime = engine.fs.get_runtime().handle().clone();
     // The coordinator validates and retains only the request-level info. It
     // does not resolve a physical query before constructing a table reader.
@@ -2749,7 +2749,7 @@ fn test_fts_reader_fallback_exact_source_omitted_from_projection() {
     builder.set_fts_levels(fts_levels);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let mut reader = snap
         .new_fts_reader(
             &runtime,
@@ -2835,7 +2835,7 @@ fn test_fts_reader_fallback_resolves_tracked_legacy_body_layout() {
         .column(payload_column_id, FieldTypeTp::LongLong)
         .fts_index(index_def)
         .schema();
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let runtime = engine.fs.get_runtime().handle().clone();
     let mut reader = snap
         .new_fts_reader(
@@ -2961,7 +2961,7 @@ fn test_cloud_columnar_reader_fts_scored_and_unscored_multi_range() {
     builder.set_fts_levels(fts_levels);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let read_ts = 20;
 
     // Multi-range scan: range 1 contains matched rows 1 & 2; range 2 contains
@@ -3280,7 +3280,7 @@ fn test_cloud_columnar_readers_isolate_bm25_state_per_table_reader() {
         .build()
         .unwrap();
     let runtime_handle = runtime.handle().clone();
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let score_from_independent_reader = |table_id| {
         let schema = output_schema(table_id);
         let mut reader = snap
@@ -3427,7 +3427,7 @@ fn test_fts_reader_fallback_mvcc_scored_and_noscore_with_text() {
     builder.set_fts_levels(fts_levels);
     shard.set_data(builder.build());
 
-    let snap = SnapAccess::new(&shard);
+    let snap = SnapAccess::new(&shard).unwrap();
     let runtime = engine.fs.get_runtime().handle().clone();
 
     // Keep an older version in an "old" memtable so tombstones are preserved and

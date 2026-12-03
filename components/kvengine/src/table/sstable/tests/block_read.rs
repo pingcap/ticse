@@ -82,11 +82,61 @@ async fn load_test_data_block(
     .unwrap()
 }
 
+#[tokio::test]
+async fn test_remote_segment_planning_returns_index_read_error() {
+    let (table, data) = build_block_read_table(NO_COMPRESSION, None);
+    let mut data = data.to_vec();
+    data[table.index_offset() as usize] ^= 1;
+    let len = data.len() as u64;
+    let bad = SsTable::new_l0_cf(
+        Arc::new(InMemFile::new_async(table.id(), data.into()).await),
+        table.start_off,
+        len,
+        BlockCache::None,
+        EncryptionState::Disabled,
+    )
+    .unwrap();
+    assert!(matches!(
+        bad.get_remote_segments(table.data_bound()),
+        Err(Error::InvalidChecksum(_))
+    ));
+}
+
+#[test]
+fn test_lz4_block_rejects_padded_output_with_valid_checksum() {
+    let (table, bytes) = build_block_read_table(LZ4_COMPRESSION, None);
+    let index = table.try_load_index(false).unwrap();
+    let (addr, len) = table
+        .data_block_addr_len(DataBlockSection::Current, &index, 0)
+        .unwrap();
+    let start = addr.curr_off as usize;
+    let mut bytes = bytes.to_vec();
+    let block = &mut bytes[start..start + len];
+    let size = LittleEndian::read_i32(&block[4..]);
+    LittleEndian::write_i32(&mut block[4..], size + 1);
+    let checksum = ChecksumType::Crc32c.checksum(&block[4..]);
+    LittleEndian::write_u32(block, checksum);
+    let file_len = bytes.len() as u64;
+    let file = Arc::new(InMemFile::new(table.id(), bytes.into()));
+    let table = SsTable::new_l0_cf(
+        file,
+        table.start_off,
+        file_len,
+        BlockCache::None,
+        EncryptionState::Disabled,
+    )
+    .unwrap();
+    assert!(matches!(
+        table.load_block(&index, 0, &mut Vec::new(), &mut Vec::new(), false),
+        Err(Error::InvalidFileSize)
+    ));
+}
+
 #[maybe_async::test]
 async fn test_data_block_cache_reuse_and_ownership_after_eviction() {
     let (table, file_data) = build_block_read_table(NO_COMPRESSION, None).await;
-    let index = table.load_index(false);
-    let old_index = table.load_old_index(false);
+    let index = table.try_load_index(false).unwrap();
+    let old_index = table.try_load_old_index(false).unwrap();
     let cache = table.cache.clone();
     let mut retained = Vec::new();
     for (old, index) in [(false, &index), (true, &old_index)] {
@@ -144,9 +194,9 @@ async fn test_current_and_old_block_sections_with_compression_and_encryption() {
             let (table, _) = build_block_read_table(compression, encryption_key).await;
             for old in [false, true] {
                 let index = if old {
-                    table.load_old_index(false)
+                    table.try_load_old_index(false).unwrap()
                 } else {
-                    table.load_index(false)
+                    table.try_load_index(false).unwrap()
                 };
                 assert_eq!(index.num_blocks(), 3);
                 for (pos, key) in b"abc".iter().enumerate() {
@@ -170,9 +220,9 @@ async fn test_async_block_loads_route_sync_files_to_sync_reads() {
         let (table, _) = build_block_read_table(compression, None);
         for old in [false, true] {
             let index = if old {
-                table.load_old_index(false)
+                table.try_load_old_index(false).unwrap()
             } else {
-                table.load_index(false)
+                table.try_load_index(false).unwrap()
             };
             // InMemFile rejects async reads when constructed as a sync file.
             let block = load_test_data_block_async(&table, old, &index, 0, false)

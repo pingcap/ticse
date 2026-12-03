@@ -1154,7 +1154,7 @@ impl Shard {
                             // ignore small l0 table.
                             continue;
                         }
-                        let idx = tbl.load_index(true);
+                        let idx = tbl.try_load_index(true).expect("load index");
                         if idx.num_blocks() <= step {
                             continue;
                         }
@@ -1647,7 +1647,11 @@ impl Shard {
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
         let mut new_mem_tbls = vec![self.get_writable_mem_table().new_empty_like()];
         for old_mem_tbl in parent_mem_tbls {
-            if old_mem_tbl.is_force_switch() || old_mem_tbl.has_data_in_bound(self.data_bound()) {
+            if old_mem_tbl.is_force_switch()
+                || old_mem_tbl
+                    .has_data_in_bound(self.data_bound())
+                    .expect("select inherited memtable during split or recovery")
+            {
                 new_mem_tbls.push(old_mem_tbl.new_split());
             }
         }
@@ -1736,14 +1740,18 @@ impl Shard {
     pub(crate) fn ready_to_destroy_range(
         del_prefixes: &DeletePrefixes,
         shard_data: &ShardData,
-    ) -> bool {
-        !del_prefixes.is_empty() && del_prefixes.after_scheduled_time()
-        // No memtable contains data covered by deleted prefixes.
-        && !shard_data.mem_tbls.iter().any(|mem_tbl| {
-            del_prefixes
-                .inner_delete_bounds()
-                .any(|bound| mem_tbl.has_data_in_bound(bound))
-        })
+    ) -> table::Result<bool> {
+        if del_prefixes.is_empty() || !del_prefixes.after_scheduled_time() {
+            return Ok(false);
+        }
+        for mem_tbl in &shard_data.mem_tbls {
+            for bound in del_prefixes.inner_delete_bounds() {
+                if mem_tbl.has_data_in_bound(bound)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn ready_to_truncate_ts(truncate_ts: &Option<u64>, shard_data: &ShardData) -> bool {
@@ -1817,7 +1825,9 @@ impl Shard {
                 })
             };
             return;
-        } else if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data) {
+        } else if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+            .expect("check destroy-range readiness")
+        {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
             return;
         } else if Self::ready_to_truncate_ts(&pending_ops.truncate_ts, &data) {
@@ -2233,7 +2243,13 @@ impl Shard {
                 {
                     continue;
                 }
-                let tbl_meta = file.get_table(table_id);
+                let tbl_meta = match file.try_get_table(table_id) {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        warn!("cannot estimate vector index size"; "file" => file.id(), "error" => %err);
+                        return false;
+                    }
+                };
                 let (_, row_count) = tbl_meta.handle_column.pack_offsets.end_offset();
                 total_row_count += row_count as usize;
             }
@@ -3199,22 +3215,15 @@ impl Shard {
     /// callers should prefer [`Self::try_new_snap_access`] so they can
     /// return an error instead; existing callers will be migrated gradually.
     pub fn new_snap_access(&self) -> SnapAccess {
-        self.ensure_encryption_key_ready().unwrap_or_else(|err| {
-            panic!(
-                "[CMEK] {} failed to create snapshot because KMS key is unavailable: {}",
-                self.tag(),
-                err
-            )
-        });
-        SnapAccess::new(self)
+        self.try_new_snap_access()
+            .unwrap_or_else(|err| panic!("{} failed to create snapshot: {}", self.tag(), err))
     }
 
     /// Returns a snapshot, reporting encryption-key readiness failures.
     ///
     /// This is the fallible counterpart of [`Self::new_snap_access`].
     pub fn try_new_snap_access(&self) -> Result<SnapAccess> {
-        self.ensure_encryption_key_ready()?;
-        Ok(SnapAccess::new(self))
+        SnapAccess::new(self)
     }
 
     pub fn get_writable_mem_table_state(
@@ -3439,11 +3448,6 @@ impl Shard {
 
     pub fn set_encryption_state(&self, key_state: EncryptionState) {
         *self.encryption_state.write().unwrap() = key_state;
-    }
-
-    /// Ensures the shard-held encryption key can decrypt data.
-    pub(crate) fn ensure_encryption_key_ready(&self) -> Result<()> {
-        self.try_get_encryption_key().map(|_| ())
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -4819,13 +4823,13 @@ impl LevelHandler {
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         match self.get_table(key) {
             Some(t) => {
                 self.get_in_table(key, version, key_hash, t, out_val_owner)
                     .await
             }
-            None => table::Value::new(),
+            None => Ok(table::Value::new()),
         }
     }
 
@@ -4837,7 +4841,7 @@ impl LevelHandler {
         key_hash: u64,
         tbl: &SsTable,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         tbl.get(key, version, key_hash, out_val_owner, self.level)
             .await
     }
@@ -4895,16 +4899,16 @@ impl LevelHandler {
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         if self.max_ts <= version {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         if let Some(tbl) = self.get_table(key) {
             return tbl
                 .get_newer(key, version, key_hash, out_val_owner, self.level)
                 .await;
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     pub(crate) fn get_data_bound(&self) -> Option<DataBound<'_>> {
@@ -4916,7 +4920,7 @@ impl LevelHandler {
         Some(DataBound::new(first.smallest(), last.biggest(), true))
     }
 
-    pub(crate) fn range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> usize {
+    pub(crate) fn range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> table::Result<usize> {
         let mut blocks_size = 0;
         let mut prev_table_id = 0;
         let mut prev_block_right = 0;
@@ -4930,8 +4934,10 @@ impl LevelHandler {
             }
             let overlap_tables = &self.tables[left..right];
             let first_table = overlap_tables.first().unwrap();
-            let first_idx = first_table.load_index(true);
-            let first_avg_block_size = first_table.kv_size as usize / first_idx.num_blocks();
+            let first_idx = first_table.try_load_index(true)?;
+            let first_avg_block_size = (first_table.kv_size as usize)
+                .checked_div(first_idx.num_blocks())
+                .ok_or(table::Error::InvalidFileSize)?;
             let first_block_left = first_idx.seek_block(start_key).saturating_sub(1);
             let first_block_right = if overlap_tables.len() == 1 {
                 first_idx.seek_block_bigger_or_equal(end_key)
@@ -4955,14 +4961,16 @@ impl LevelHandler {
                 }
             }
             let last_table = overlap_tables.last().unwrap();
-            let last_idx = last_table.load_index(true);
+            let last_idx = last_table.try_load_index(true)?;
             let last_block_right = last_idx.seek_block_bigger_or_equal(end_key);
-            let last_avg_block_size = last_table.kv_size as usize / last_idx.num_blocks();
+            let last_avg_block_size = (last_table.kv_size as usize)
+                .checked_div(last_idx.num_blocks())
+                .ok_or(table::Error::InvalidFileSize)?;
             blocks_size += last_block_right * last_avg_block_size;
             prev_table_id = last_table.id();
             prev_block_right = last_block_right;
         }
-        blocks_size
+        Ok(blocks_size)
     }
 }
 

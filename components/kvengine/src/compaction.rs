@@ -2116,12 +2116,14 @@ impl Engine {
                 delete.set_level(0);
                 delete.set_cf(-1);
                 deletes.push(delete);
-            } else if del_prefixes
-                .inner_delete_bounds()
-                .any(|bound| t.has_data_in_bound(bound))
-            {
-                overlaps.push((t.id(), 0, -1));
-                total_size += t.size();
+            } else {
+                for bound in del_prefixes.inner_delete_bounds() {
+                    if t.has_data_in_bound(bound)? {
+                        overlaps.push((t.id(), 0, -1));
+                        total_size += t.size();
+                        break;
+                    }
+                }
             }
         }
         for cf in 0..NUM_CFS {
@@ -2138,7 +2140,7 @@ impl Engine {
                         deletes.push(delete);
                     } else if t
                         .has_any_overlap_async(del_prefixes.inner_delete_bounds())
-                        .await
+                        .await?
                     {
                         overlaps.push((t.id(), lh.level as u32, cf as i32));
                         total_size += t.size();
@@ -2148,11 +2150,11 @@ impl Engine {
         }
 
         let mut columnar_deletes = vec![];
-        data.for_each_columnar_level(|cl| {
+        for cl in &data.col_levels.levels {
             for t in cl.files.iter() {
                 if del_prefixes.cover_range(t.get_smallest(), t.get_biggest()) {
                     direct_destroy_stats.input_kv_from_columnar += t.get_estimated_kv_size() as u64;
-                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows() as u64;
+                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows()? as u64;
                     let mut delete = pb::ColumnarDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
@@ -2177,8 +2179,7 @@ impl Engine {
                     total_size += t.size();
                 }
             }
-            false
-        });
+        }
 
         let fts_pending = collect_fts_destroy_tasks(&data.fts_levels, &del_prefixes);
         total_size += fts_pending.input_bytes;
@@ -2388,14 +2389,14 @@ impl Engine {
             false
         });
         let mut columnar_deletes = vec![];
-        data.for_each_columnar_level(|cl| {
+        for cl in &data.col_levels.levels {
             for t in cl.files.iter() {
                 let table_bound = t.data_bound();
                 if !shard_bound.overlap_bound(table_bound) {
                     // -----smallest-----biggest-----[start----------end)
                     // [start----------end)-----smallest-----biggest-----
                     direct_destroy_stats.input_kv_from_columnar += t.get_estimated_kv_size() as u64;
-                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows() as u64;
+                    direct_destroy_stats.input_rows_from_columnar += t.estimated_rows()? as u64;
                     let mut delete = pb::ColumnarDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(cl.level as u32);
@@ -2405,8 +2406,7 @@ impl Engine {
                     total_size += t.size();
                 }
             }
-            false
-        });
+        }
 
         let fts_pending = collect_fts_trim_overbound_tasks(&data.fts_levels, shard_bound);
         total_size += fts_pending.input_bytes;
@@ -4961,21 +4961,21 @@ impl Eq for CompactionPriority {}
 /// order, the group `open_inputs` opened them as. Ids it did not open, and
 /// every id when it is `None`, are read whole into an `InMemFile`.
 async fn load_table_files(
+    ctx: &CompactionCtx,
     tbl_ids: &[u64],
-    fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
-    local_dirs: &[PathBuf],
     for_restore: bool,
     streamed_inputs: Option<&StreamedInputs>,
 ) -> Result<Vec<Arc<dyn File>>> {
-    if local_dirs.is_empty() {
-        return load_table_files_from_dfs(tbl_ids, fs, opts, streamed_inputs).await;
+    if ctx.local_dirs.is_empty() {
+        return load_table_files_from_dfs(tbl_ids, ctx.dfs.clone(), opts, streamed_inputs).await;
     }
 
     let (mut files_loaded, files_failed) =
-        load_table_files_from_local(tbl_ids, local_dirs, for_restore, opts);
+        load_table_files_from_local(tbl_ids, &ctx.local_dirs, for_restore, opts);
     if !files_failed.is_empty() {
-        files_loaded.extend(load_table_files_from_dfs(&files_failed, fs, opts, None).await?);
+        files_loaded
+            .extend(load_table_files_from_dfs(&files_failed, ctx.dfs.clone(), opts, None).await?);
     }
     Ok(files_loaded)
 }
@@ -5106,10 +5106,10 @@ fn files_to_tables(
 fn files_to_columnar_tables(
     files: Vec<Arc<dyn File>>,
     columnar_meta_cache: ColumnarMetaCache,
-) -> Vec<ColumnarFile> {
+) -> table::Result<Vec<ColumnarFile>> {
     files
         .into_iter()
-        .map(|f| ColumnarFile::open(f, None, columnar_meta_cache.clone()).unwrap())
+        .map(|f| ColumnarFile::open(f, None, columnar_meta_cache.clone()))
         .collect()
 }
 
@@ -5137,15 +5137,8 @@ async fn load_blob_tables(
     let opts = opts.with_type(FileType::Blob);
     // Streamed inputs come back from `streamed_inputs`; the rest are loaded as
     // before.
-    let files = load_table_files(
-        blob_table_ids,
-        ctx.dfs.clone(),
-        opts,
-        ctx.local_dirs.as_ref(),
-        ctx.for_restore,
-        streamed_inputs,
-    )
-    .await?;
+    let files =
+        load_table_files(ctx, blob_table_ids, opts, ctx.for_restore, streamed_inputs).await?;
     let mut blob_tables = HashMap::with_capacity(files.len());
     let mut corrupted_local_ids = vec![];
     for file in files {
@@ -5579,15 +5572,7 @@ async fn compact_fts_inplace(
         let opts = dfs::Options::default()
             .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
             .with_type(FileType::FtsPackedFile);
-        let files = load_table_files(
-            &packed_ids,
-            ctx.dfs.clone(),
-            opts,
-            &ctx.local_dirs,
-            ctx.for_restore,
-            None,
-        )
-        .await?;
+        let files = load_table_files(ctx, &packed_ids, opts, ctx.for_restore, None).await?;
         for file in files {
             let file_id = file.id();
             let packed = PackedFile::new(file, FtsCache::disabled()).map_err(|e| -> Error {
@@ -5602,15 +5587,7 @@ async fn compact_fts_inplace(
         let opts = dfs::Options::default()
             .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
             .with_type(FileType::FtsDedicatedFile);
-        let files = load_table_files(
-            &dedicated_ids,
-            ctx.dfs.clone(),
-            opts,
-            &ctx.local_dirs,
-            ctx.for_restore,
-            None,
-        )
-        .await?;
+        let files = load_table_files(ctx, &dedicated_ids, opts, ctx.for_restore, None).await?;
         for file in files {
             let file_id = file.id();
             let dedicated =
@@ -5729,10 +5706,9 @@ async fn compact_destroy_range(
 
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let mut table_files: HashMap<u64, Arc<dyn File>> = load_table_files(
+        ctx,
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
-        dfs.clone(),
         opts,
-        &ctx.local_dirs,
         ctx.for_restore,
         None,
     )
@@ -5775,7 +5751,7 @@ async fn compact_destroy_range(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    iter.seek(req.inner_start())?;
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -5785,7 +5761,7 @@ async fn compact_destroy_range(
                             builder.add(cf, key, &iter.value(), None)?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -5811,7 +5787,7 @@ async fn compact_destroy_range(
                 builder.set_min_blob_size(min_blob_size);
             }
             let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            iter.seek(req.inner_start())?;
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -5821,7 +5797,7 @@ async fn compact_destroy_range(
                     builder.add(key, &iter.value(), None)?;
                     output_rows += 1;
                 }
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -5882,7 +5858,6 @@ async fn compact_destroy_range_for_columnar(
     stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
-    let dfs = &ctx.dfs;
     assert!(!del_prefix.is_empty() && !files.is_empty());
 
     if schema_file_id.is_none() || schema_file_id.unwrap() == 0 {
@@ -5893,10 +5868,9 @@ async fn compact_destroy_range_for_columnar(
         .with_shard(req.shard_id, req.shard_ver)
         .with_type(FileType::Columnar);
     let mut columnar_files: HashMap<u64, Arc<dyn File>> = load_table_files(
+        ctx,
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
-        dfs.clone(),
         opts,
-        ctx.local_dirs.as_ref(),
         ctx.for_restore,
         None,
     )
@@ -5907,10 +5881,9 @@ async fn compact_destroy_range_for_columnar(
 
     let schema_file = {
         let file = load_table_files(
+            ctx,
             &[schema_file_id.unwrap()],
-            dfs.clone(),
             dfs::Options::default().with_type(FileType::Schema),
-            ctx.local_dirs.as_ref(),
             false,
             None,
         )
@@ -5931,10 +5904,9 @@ async fn compact_destroy_range_for_columnar(
     columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file =
-            ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows()? as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -6034,10 +6006,9 @@ async fn compact_truncate_ts(
 
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let mut table_files: HashMap<u64, Arc<dyn File>> = load_table_files(
+        ctx,
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
-        dfs.clone(),
         opts,
-        ctx.local_dirs.as_ref(),
         ctx.for_restore,
         None,
     )
@@ -6080,7 +6051,7 @@ async fn compact_truncate_ts(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.rewind();
+                    iter.rewind()?;
                     while iter.valid() {
                         let key = iter.key();
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
@@ -6090,7 +6061,7 @@ async fn compact_truncate_ts(
                             builder.add(cf, key, &value, None)?;
                             output_rows += 1;
                         }
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -6116,7 +6087,7 @@ async fn compact_truncate_ts(
                 builder.set_min_blob_size(min_blob_size);
             }
             let mut iter = t.new_iterator(false, false);
-            iter.rewind();
+            iter.rewind()?;
             while iter.valid() {
                 let key = iter.key();
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
@@ -6126,7 +6097,7 @@ async fn compact_truncate_ts(
                     builder.add(key, &value, None)?;
                     output_rows += 1;
                 }
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -6176,7 +6147,6 @@ async fn compact_truncate_ts_for_columnar(
     stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
-    let dfs = &ctx.dfs;
     assert!(!files.is_empty());
 
     if schema_file_id.is_none() || schema_file_id.unwrap() == 0 {
@@ -6187,10 +6157,9 @@ async fn compact_truncate_ts_for_columnar(
         .with_shard(req.shard_id, req.shard_ver)
         .with_type(FileType::Columnar);
     let mut columnar_files: HashMap<u64, Arc<dyn File>> = load_table_files(
+        ctx,
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
-        dfs.clone(),
         opts,
-        ctx.local_dirs.as_ref(),
         ctx.for_restore,
         None,
     )
@@ -6201,10 +6170,9 @@ async fn compact_truncate_ts_for_columnar(
 
     let schema_file = {
         let file = load_table_files(
+            ctx,
             &[schema_file_id.unwrap()],
-            dfs.clone(),
             dfs::Options::default().with_type(FileType::Schema),
-            ctx.local_dirs.as_ref(),
             false,
             None,
         )
@@ -6223,10 +6191,9 @@ async fn compact_truncate_ts_for_columnar(
     columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file =
-            ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows()? as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -6321,10 +6288,9 @@ async fn compact_trim_over_bound(
 
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let mut table_files: HashMap<u64, Arc<dyn File>> = load_table_files(
+        ctx,
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
-        dfs.clone(),
         opts,
-        ctx.local_dirs.as_ref(),
         ctx.for_restore,
         None,
     )
@@ -6368,7 +6334,7 @@ async fn compact_trim_over_bound(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    iter.seek(req.inner_start());
+                    iter.seek(req.inner_start())?;
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -6376,7 +6342,7 @@ async fn compact_trim_over_bound(
                         }
                         builder.add(cf, key, &iter.value(), None)?;
                         output_rows += 1;
-                        iter.next_all_version();
+                        iter.next_all_version()?;
                     }
                 }
             }
@@ -6402,7 +6368,7 @@ async fn compact_trim_over_bound(
                 builder.set_min_blob_size(min_blob_size);
             }
             let mut iter = t.new_iterator(false, false);
-            iter.seek(req.inner_start());
+            iter.seek(req.inner_start())?;
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -6410,7 +6376,7 @@ async fn compact_trim_over_bound(
                 }
                 builder.add(key, &iter.value(), None)?;
                 output_rows += 1;
-                iter.next_all_version();
+                iter.next_all_version()?;
             }
             if builder.is_empty() {
                 continue;
@@ -6459,7 +6425,6 @@ async fn compact_trim_over_bound_for_columnar(
     stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
-    let dfs = &ctx.dfs;
     assert!(!files.is_empty());
     assert!(files.len() <= req.file_ids.len());
 
@@ -6471,10 +6436,9 @@ async fn compact_trim_over_bound_for_columnar(
         .with_shard(req.shard_id, req.shard_ver)
         .with_type(FileType::Columnar);
     let mut columnar_files: HashMap<u64, Arc<dyn File>> = load_table_files(
+        ctx,
         &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
-        dfs.clone(),
         opts,
-        ctx.local_dirs.as_ref(),
         ctx.for_restore,
         None,
     )
@@ -6485,10 +6449,9 @@ async fn compact_trim_over_bound_for_columnar(
 
     let schema_file = {
         let file = load_table_files(
+            ctx,
             &[schema_file_id.unwrap()],
-            dfs.clone(),
             dfs::Options::default().with_type(FileType::Schema),
-            ctx.local_dirs.as_ref(),
             false,
             None,
         )
@@ -6507,10 +6470,9 @@ async fn compact_trim_over_bound_for_columnar(
     columnar_table_ids.sort();
     for &(id, level) in files.iter() {
         let file = columnar_files.remove(&id).unwrap();
-        let columnar_file =
-            ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone()).unwrap();
+        let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_file.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += columnar_file.estimated_rows() as u64;
+        stats.input_rows_from_columnar += columnar_file.estimated_rows()? as u64;
         let mut delete = pb::ColumnarDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -7085,13 +7047,13 @@ async fn compact_for_cf_internal(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
-    iter.seek_async(start).await;
+    iter.seek_async(start).await?;
     while iter.valid() && iter.key() < end {
         let key = iter.key();
         // See if we need to skip this key.
         if key.deref() == last_key {
             if skip_same_key {
-                next_all_version_async!(iter);
+                next_all_version_async!(iter)?;
                 continue;
             }
         } else {
@@ -7142,7 +7104,7 @@ async fn compact_for_cf_internal(
 
             if val.is_deleted() {
                 if !keep_latest_obsolete_tombstone {
-                    next_all_version_async!(iter);
+                    next_all_version_async!(iter)?;
                     continue;
                 }
             } else {
@@ -7158,11 +7120,11 @@ async fn compact_for_cf_internal(
                             )?;
                             output_rows += 1;
                         }
-                        next_all_version_async!(iter);
+                        next_all_version_async!(iter)?;
                         continue;
                     }
                     if cf == EXTRA_CF && um.start_ts < gc_safe_point {
-                        next_all_version_async!(iter);
+                        next_all_version_async!(iter)?;
                         continue;
                     }
                 }
@@ -7276,7 +7238,7 @@ async fn compact_for_cf_internal(
             sst_builder.add(key, &val, None)?;
             output_rows += 1;
         }
-        next_all_version_async!(iter);
+        next_all_version_async!(iter)?;
     }
     if !sst_builder.is_empty() {
         persist_sst(
@@ -7314,20 +7276,12 @@ async fn l0_compact(
 ) -> Result<pb::Compaction> {
     let mut stats = CompactionFileStats::default();
     let req = &ctx.req;
-    let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let streamed_inputs = ctx.streamed_inputs.as_ref();
     // L0 tables overlap in key range, so the merge does not read them in one
     // forward pass and a prefetch window would thrash. Read them whole.
-    let l0_files = load_table_files(
-        &l0_compaction.l0_tables,
-        fs.clone(),
-        opts,
-        ctx.local_dirs.as_ref(),
-        ctx.for_restore,
-        None,
-    )
-    .await?;
+    let l0_files =
+        load_table_files(ctx, &l0_compaction.l0_tables, opts, ctx.for_restore, None).await?;
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     // Track input kv_size from source L0 tables.
@@ -7354,15 +7308,8 @@ async fn l0_compact(
     let mut all_bt_creates = vec![];
     for cf in 0..NUM_CFS {
         let l1_ids = &l0_compaction.multi_cf_l1_tables[cf];
-        let l1_files = load_table_files(
-            l1_ids,
-            fs.clone(),
-            opts,
-            ctx.local_dirs.as_ref(),
-            ctx.for_restore,
-            streamed_inputs,
-        )
-        .await?;
+        let l1_files =
+            load_table_files(ctx, l1_ids, opts, ctx.for_restore, streamed_inputs).await?;
         let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
         l1_tbls.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         // Track input from L1 tables that participate in the merge.
@@ -7420,14 +7367,12 @@ async fn l1_plus_compact(
 ) -> Result<pb::Compaction> {
     let mut stats = CompactionFileStats::default();
     let req = &ctx.req;
-    let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let streamed_inputs = ctx.streamed_inputs.as_ref();
     let upper_files = load_table_files(
+        ctx,
         &l1_plus_compaction.upper_level,
-        fs.clone(),
         opts,
-        ctx.local_dirs.as_ref(),
         ctx.for_restore,
         streamed_inputs,
     )
@@ -7435,10 +7380,9 @@ async fn l1_plus_compact(
     let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone());
     upper_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     let lower_files = load_table_files(
+        ctx,
         &l1_plus_compaction.lower_level,
-        fs.clone(),
         opts,
-        ctx.local_dirs.as_ref(),
         ctx.for_restore,
         streamed_inputs,
     )
@@ -7496,7 +7440,6 @@ async fn major_compact(
 ) -> Result<pb::MajorCompaction> {
     let mut stats = CompactionFileStats::default();
     let req = &ctx.req;
-    let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let streamed_inputs = ctx.streamed_inputs.as_ref();
     let mut ret = pb::MajorCompaction::new();
@@ -7510,10 +7453,9 @@ async fn major_compact(
         load_blob_tables(ctx, &major_compaction.blob_tables, opts, streamed_inputs).await?;
     // Whole-file for the same reason as in `l0_compact`.
     let l0_files = load_table_files(
+        ctx,
         &major_compaction.l0_tables,
-        fs.clone(),
         opts,
-        ctx.local_dirs.as_ref(),
         ctx.for_restore,
         None,
     )
@@ -7555,15 +7497,9 @@ async fn major_compact(
                         .mut_table_deletes()
                         .push(tbl_delete);
                 });
-                let files = load_table_files(
-                    table_ids,
-                    fs.clone(),
-                    opts,
-                    ctx.local_dirs.as_ref(),
-                    ctx.for_restore,
-                    streamed_inputs,
-                )
-                .await?;
+                let files =
+                    load_table_files(ctx, table_ids, opts, ctx.for_restore, streamed_inputs)
+                        .await?;
                 let mut tables = files_to_tables(files, ctx.encryption_key.clone());
                 // Track input kv_size from source Ln tables.
                 stats.input_kv_from_sst += tables.iter().map(|t| t.kv_size).sum::<u64>();
@@ -7864,15 +7800,13 @@ async fn columnar_major_compact_for_add_tables(
     stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let mut table_changes = pb::TableChange::new();
-    let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(ctx.req.shard_id, ctx.req.shard_ver);
     let blob_tbls = load_blob_tables(ctx, &major_compaction.blob_tables, opts, None).await?;
     let opts = opts.with_type(FileType::Sst);
     let l0_files = load_table_files(
+        ctx,
         &major_compaction.l0_tables,
-        fs.clone(),
         opts,
-        ctx.local_dirs.as_ref(),
         ctx.for_restore,
         None,
     )
@@ -7886,15 +7820,7 @@ async fn columnar_major_compact_for_add_tables(
         }
     }
     for (_, table_ids) in major_compaction.ln_tables.iter() {
-        let files = load_table_files(
-            table_ids,
-            fs.clone(),
-            opts,
-            ctx.local_dirs.as_ref(),
-            ctx.for_restore,
-            None,
-        )
-        .await?;
+        let files = load_table_files(ctx, table_ids, opts, ctx.for_restore, None).await?;
         let mut tables = files_to_tables(files, ctx.encryption_key.clone());
         tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         tables.iter().for_each(|tbl| {
@@ -7943,7 +7869,6 @@ async fn columnar_major_compact_for_clear_tables(
     stats: &mut CompactionFileStats,
 ) -> Result<pb::TableChange> {
     let mut table_changes = pb::TableChange::new();
-    let fs = &ctx.dfs;
     let opts = dfs::Options::default()
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
         .with_type(FileType::Columnar);
@@ -7952,15 +7877,7 @@ async fn columnar_major_compact_for_clear_tables(
         .iter()
         .map(|(_, id)| *id)
         .collect::<Vec<_>>();
-    let columnar_files = load_table_files(
-        &file_ids,
-        fs.clone(),
-        opts,
-        ctx.local_dirs.as_ref(),
-        ctx.for_restore,
-        None,
-    )
-    .await?;
+    let columnar_files = load_table_files(ctx, &file_ids, opts, ctx.for_restore, None).await?;
     let mut columnar_files = columnar_files
         .into_iter()
         .map(|f| (f.id(), f))
@@ -7980,7 +7897,7 @@ async fn columnar_major_compact_for_clear_tables(
         let file = columnar_files.remove(&file_id).unwrap();
         let columnar_table = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
         stats.input_kv_from_columnar += columnar_table.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += columnar_table.estimated_rows() as u64;
+        stats.input_rows_from_columnar += columnar_table.estimated_rows()? as u64;
         let mut overlap_tables = schema_file
             .overlap_columnar_tables(columnar_table.get_smallest(), columnar_table.get_biggest());
         if overlap_tables.is_empty() {
@@ -8083,12 +8000,10 @@ async fn columnar_major_compact(
     ret.set_row_l0s(major_compaction.l0_tables.clone());
     let req = &ctx.req;
     let tag = req.get_tag();
-    let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
+        ctx,
         &[major_compaction.schema_file_id],
-        fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dirs.as_ref(),
         false,
         None,
     )
@@ -8214,15 +8129,7 @@ async fn convert_row_file_to_columnar_file(
         .map(|(_, id)| *id)
         .collect();
     let opts = dfs::Options::default().with_shard(ctx.req.shard_id, ctx.req.shard_ver);
-    let l0_files = load_table_files(
-        &l0_ids,
-        ctx.dfs.clone(),
-        opts,
-        ctx.local_dirs.as_ref(),
-        ctx.for_restore,
-        None,
-    )
-    .await?;
+    let l0_files = load_table_files(ctx, &l0_ids, opts, ctx.for_restore, None).await?;
     let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     for l0_tbl in &l0_tbls {
         if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
@@ -8341,12 +8248,10 @@ async fn compact_columnar_l0_files(
     ret.set_snap_version(columnar_compaction.snap_version.into_inner());
     ret.set_target_level(1);
     let tag = ctx.req.get_tag();
-    let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
+        ctx,
         &[columnar_compaction.schema_file_id],
-        fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dirs.as_ref(),
         false,
         None,
     )
@@ -8375,19 +8280,11 @@ async fn compact_columnar_l0_files(
             tbl_changes.mut_columnar_deletes().push(col_delete);
         }
     }
-    let col_files = load_table_files(
-        &col_file_ids,
-        fs.clone(),
-        opts,
-        ctx.local_dirs.as_ref(),
-        false,
-        None,
-    )
-    .await?;
-    let col_tbls = files_to_columnar_tables(col_files, ctx.columnar_meta_cache.clone());
+    let col_files = load_table_files(ctx, &col_file_ids, opts, false, None).await?;
+    let col_tbls = files_to_columnar_tables(col_files, ctx.columnar_meta_cache.clone())?;
     for col_tbl in &col_tbls {
         stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
+        stats.input_rows_from_columnar += col_tbl.estimated_rows()? as u64;
     }
     let snap_version = col_tbls
         .iter()
@@ -8488,12 +8385,10 @@ async fn compact_columnar_l1_files(
     ret.set_snap_version(columnar_compaction.snap_version.into_inner());
     ret.set_target_level(2);
     let tag = ctx.req.get_tag();
-    let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
+        ctx,
         &[columnar_compaction.schema_file_id],
-        fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dirs.as_ref(),
         false,
         None,
     )
@@ -8517,19 +8412,11 @@ async fn compact_columnar_l1_files(
                 panic!("invalid file level {}", f.0);
             }
         });
-    let l1_tbl_files = load_table_files(
-        &l1_col_file_ids,
-        fs.clone(),
-        opts,
-        ctx.local_dirs.as_ref(),
-        false,
-        None,
-    )
-    .await?;
+    let l1_tbl_files = load_table_files(ctx, &l1_col_file_ids, opts, false, None).await?;
     if l1_tbl_files.is_empty() {
         return Ok(ret);
     }
-    let l1_tbls = files_to_columnar_tables(l1_tbl_files, ctx.columnar_meta_cache.clone());
+    let l1_tbls = files_to_columnar_tables(l1_tbl_files, ctx.columnar_meta_cache.clone())?;
     let mut smallest = l1_tbls.iter().map(|f| f.get_smallest()).min().unwrap();
     let mut biggest = l1_tbls.iter().map(|f| f.get_biggest()).max().unwrap();
     for tbl in &l1_tbls {
@@ -8539,20 +8426,12 @@ async fn compact_columnar_l1_files(
         tbl_changes.mut_columnar_deletes().push(col_delete);
     }
 
-    let l2_tbl_files = load_table_files(
-        &l2_col_file_ids,
-        fs.clone(),
-        opts,
-        ctx.local_dirs.as_ref(),
-        false,
-        None,
-    )
-    .await?;
-    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files, ctx.columnar_meta_cache.clone());
+    let l2_tbl_files = load_table_files(ctx, &l2_col_file_ids, opts, false, None).await?;
+    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files, ctx.columnar_meta_cache.clone())?;
     l2_tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
     for col_tbl in l1_tbls.iter().chain(l2_tbls.iter()) {
         stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
-        stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
+        stats.input_rows_from_columnar += col_tbl.estimated_rows()? as u64;
     }
     for tbl in &l2_tbls {
         smallest = smallest.min(tbl.get_smallest());
@@ -8667,12 +8546,10 @@ async fn compact_all_columnar_files(
     ret.set_target_level(2);
     ret.set_is_manual_major_compaction(true);
     let tag = ctx.req.get_tag();
-    let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
+        ctx,
         &[columnar_compaction.schema_file_id],
-        fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dirs.as_ref(),
         false,
         None,
     )
@@ -8701,16 +8578,8 @@ async fn compact_all_columnar_files(
     let mut cnt = 0;
     let mut all_col_tbls = HashMap::new();
     for (&level, tbl_ids) in &col_file_ids {
-        let tbl_files = load_table_files(
-            tbl_ids,
-            fs.clone(),
-            opts,
-            ctx.local_dirs.as_ref(),
-            false,
-            None,
-        )
-        .await?;
-        let mut tbls = files_to_columnar_tables(tbl_files, ctx.columnar_meta_cache.clone());
+        let tbl_files = load_table_files(ctx, tbl_ids, opts, false, None).await?;
+        let mut tbls = files_to_columnar_tables(tbl_files, ctx.columnar_meta_cache.clone())?;
         if level == 2 {
             tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
         }
@@ -8725,7 +8594,7 @@ async fn compact_all_columnar_files(
     for tbls in all_col_tbls.values() {
         for col_tbl in tbls {
             stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
-            stats.input_rows_from_columnar += col_tbl.estimated_rows() as u64;
+            stats.input_rows_from_columnar += col_tbl.estimated_rows()? as u64;
         }
     }
     // TODO: remove the sort here after tikv-server upgraded.
@@ -8817,12 +8686,10 @@ async fn update_vector_index(
     update_vec_idx: &VectorIndexUpdate,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::UpdateVectorIndex> {
-    let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
+        ctx,
         &[update_vec_idx.schema_file_id],
-        fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dirs.as_ref(),
         false,
         None,
     )
@@ -8855,15 +8722,7 @@ async fn update_vector_index(
         .iter()
         .map(|&(id, _)| id)
         .collect();
-    let files = load_table_files(
-        &col_file_ids,
-        fs.clone(),
-        opts,
-        ctx.local_dirs.as_ref(),
-        false,
-        None,
-    )
-    .await?;
+    let files = load_table_files(ctx, &col_file_ids, opts, false, None).await?;
     let mut columnar_files = vec![];
     for file in files {
         let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
@@ -8946,10 +8805,9 @@ async fn fts_create_l0_update(
 
     // Load schema file
     let schema_file_data = load_table_files(
+        ctx,
         &[req.schema_file_id],
-        fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dirs.as_ref(),
         false,
         None,
     )
@@ -8967,15 +8825,7 @@ async fn fts_create_l0_update(
     let opts = dfs::Options::default()
         .with_type(FileType::Columnar)
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
-    let files = load_table_files(
-        &req.col_l0_file_ids,
-        fs.clone(),
-        opts,
-        ctx.local_dirs.as_ref(),
-        false,
-        None,
-    )
-    .await?;
+    let files = load_table_files(ctx, &req.col_l0_file_ids, opts, false, None).await?;
     let mut columnar_files = Vec::with_capacity(files.len());
     for file in files {
         let columnar_file = ColumnarFile::open(file, None, ctx.columnar_meta_cache.clone())?;
@@ -9041,10 +8891,9 @@ async fn fts_add_index_update(
 
     // Load schema file
     let schema_file_data = load_table_files(
+        ctx,
         &[req.schema_file_id],
-        fs.clone(),
         dfs::Options::default().with_type(FileType::Schema),
-        ctx.local_dirs.as_ref(),
         false,
         None,
     )
@@ -9064,15 +8913,7 @@ async fn fts_add_index_update(
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
 
     let col_file_ids: Vec<u64> = req.col_file_ids.iter().map(|(id, _)| *id).collect();
-    let files = load_table_files(
-        &col_file_ids,
-        fs.clone(),
-        opts,
-        ctx.local_dirs.as_ref(),
-        false,
-        None,
-    )
-    .await?;
+    let files = load_table_files(ctx, &col_file_ids, opts, false, None).await?;
 
     let mut columnar_files = Vec::with_capacity(files.len());
     for file in files {
@@ -9166,8 +9007,6 @@ async fn fts_l0_compact(
     req: &FtsCompactL0Update,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::FtsUpdate> {
-    let fs = &ctx.dfs;
-
     let mut ret = pb::FtsUpdate::default();
 
     if req.l0_file_ids.is_empty() && req.l1_file_ids.is_empty() {
@@ -9187,15 +9026,7 @@ async fn fts_l0_compact(
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
         .with_type(FileType::FtsPackedFile);
 
-    let files = load_table_files(
-        &source_ids,
-        fs.clone(),
-        opts,
-        ctx.local_dirs.as_ref(),
-        false,
-        None,
-    )
-    .await?;
+    let files = load_table_files(ctx, &source_ids, opts, false, None).await?;
 
     let mut packed_files = Vec::with_capacity(files.len());
     for file in files {
@@ -9271,15 +9102,7 @@ async fn fts_l2_compact(
     let dfs_opts = dfs::Options::default()
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
         .with_type(FileType::FtsDedicatedFile);
-    let files = load_table_files(
-        &req.l2_file_ids,
-        ctx.dfs.clone(),
-        dfs_opts,
-        ctx.local_dirs.as_ref(),
-        ctx.for_restore,
-        None,
-    )
-    .await?;
+    let files = load_table_files(ctx, &req.l2_file_ids, dfs_opts, ctx.for_restore, None).await?;
 
     let mut dedicated_files = Vec::with_capacity(files.len());
     for file in files {
@@ -10694,11 +10517,11 @@ mod tests {
         let t = sstable::SsTable::new(file, BlockCache::None, encryption).unwrap();
         let mut it = t.new_iterator(false, false);
         let mut out = vec![];
-        it.rewind();
+        it.rewind().unwrap();
         while it.valid() {
             let v = it.value();
             out.push((it.key().deref().to_vec(), v.version, v.get_value().to_vec()));
-            it.next_all_version();
+            it.next_all_version().unwrap();
         }
         out
     }

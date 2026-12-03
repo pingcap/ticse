@@ -436,6 +436,8 @@ Memtable storage invariants:
 - Split and merge require a forced memtable switch, even if empty.
 - Ensures the new shard owns a clean data boundary.
 - Initial flush uses a dedicated ChangeSet type and sets shard metadata.
+- Restore also forces a switch for pending persistent properties, even with
+  zero KV bytes; txn-file secondary rollback may change only `TXN_FILE_REF`.
 
 ### 7.3 Flush Scheduling
 
@@ -458,6 +460,8 @@ Why:
 
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
+- Row point reads and range probes carry misses, empty ranges and absent
+  conflicts in the successful `Result` value.
 - Sample the published write sequence around `ShardData` acquisition and retry
   if it changes. Otherwise a concurrent switch can pair an old sequence with a
   new empty writable generation, whose zero watermark cannot reveal that write.
@@ -521,7 +525,9 @@ Why:
 ### 8.5 Blob Reference Resolution
 
 - Values may be stored as BlobRef in the main LSM.
-- Resolve BlobRef via (file id, offset).
+- Resolve BlobRef via (file id, offset). Point and batch reads propagate blob
+  errors. Scans report them during positioning or advancing for eager reads,
+  and from `val()` for deferred reads. The caller must stop on either error.
 - Reads may prefetch blob data to reduce tail latency. Prefetching reads
   synchronously, so it is used only when every blob table is local; a snapshot
   with async (IA) blob tables is async and resolves blobs with async reads.
@@ -618,7 +624,8 @@ Why:
   [BlockIterator](src/table/sstable/block_iterator.rs) owns the loaded body,
   parsing and cursor; table navigation uses block operations, not byte offsets.
 - ConcatIterator stitches files in a level that are already non-overlapping.
-- MergeIterator merges multiple sorted iterators into one stream.
+- MergeIterator merges multiple sorted iterators into one stream. Navigation
+  returns a `Result`; discard the cursor on error because a child may have moved.
 
 ### 9.2 Version Iteration
 
@@ -1813,7 +1820,7 @@ Why:
   while reads already holding loading locks and full quota finish; later reads
   do not extend that batch. After a final reclaim, exhaustion aborts at the handler
   boundary, releasing request guards and returning a retryable quota error
-  instead of returning an error into infallible SST iterators. Legacy synchronous
+  before SST block navigation. Legacy synchronous
   reads retain their quota wait. RSS pressure rejects new worker requests and
   bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
 - SST request prefetch reserves the whole missing batch before IO. Prefetch, handles

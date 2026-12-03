@@ -810,12 +810,12 @@ fn test_get_snapshot_from_leader_by_status_api() {
     assert!(schema_files.contains_key(&schema_file_id));
 
     let mut iter = snap_access.new_iterator(WRITE_CF, false, true, Some(start_ts), false);
-    iter.rewind();
+    iter.rewind().unwrap();
     let mut i = 0;
     while iter.valid() {
         assert_eq!(iter.key(), &gen_row_key(keyspace_id, table_id, i));
-        assert_eq!(iter.val(), &gen_row_val(&eval_ctx, i));
-        iter.next();
+        assert_eq!(iter.val().unwrap(), &gen_row_val(&eval_ctx, i));
+        iter.next().unwrap();
         i += 1;
     }
     assert_eq!(i, 200);

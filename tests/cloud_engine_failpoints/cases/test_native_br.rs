@@ -194,7 +194,6 @@ fn test_backup_on_scaling_up() {
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
-                backup::BackupType::Lightweight,
                 backup_name,
                 pd_client.as_ref(),
                 backup_ts,
@@ -235,7 +234,6 @@ fn test_backup_on_scaling_up() {
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
-                backup::BackupType::Lightweight,
                 backup_name,
                 pd_client.as_ref(),
                 backup_ts,
@@ -281,7 +279,7 @@ fn test_backup_on_scaling_up() {
         let res = restore_keyspace::restore_keyspace(
             KEYSPACE_ID,
             KEYSPACE_ID,
-            &bk_name,
+            restore_keyspace::RestoreSource::BackupName(bk_name.to_owned()),
             None,
             s3fs.clone(),
             restore_config.clone(),
@@ -353,7 +351,6 @@ fn test_restore_on_disk_full() {
     let backup_ts = client.get_ts().into_inner();
     backup::backup_cluster_with_ts(
         backup_config,
-        backup::BackupType::Lightweight,
         backup_name.clone(),
         pd_client.as_ref(),
         backup_ts,
@@ -380,7 +377,7 @@ fn test_restore_on_disk_full() {
             restore_keyspace::restore_keyspace(
                 KEYSPACE_ID,
                 KEYSPACE_ID,
-                &backup_name,
+                restore_keyspace::RestoreSource::BackupName(backup_name.to_owned()),
                 None,
                 s3fs.clone(),
                 restore_config,
@@ -719,7 +716,6 @@ fn run_online_snapshot_final_check_failure(failure: OnlineSnapshotFinalCheckFail
             skip_keyspace_meta: true,
             ..Default::default()
         },
-        backup::BackupType::Lightweight,
         backup_name.clone(),
         cluster.get_pd_client().as_ref(),
         client.get_ts().into_inner(),
@@ -827,7 +823,7 @@ fn run_online_snapshot_final_check_failure(failure: OnlineSnapshotFinalCheckFail
                 restore_keyspace::restore_keyspace(
                     SOURCE_KEYSPACE_ID,
                     SOURCE_KEYSPACE_ID,
-                    &backup_name,
+                    restore_keyspace::RestoreSource::BackupName(backup_name.to_owned()),
                     None,
                     dfs.clone(),
                     restore_config.clone(),
@@ -1340,7 +1336,6 @@ fn test_backup_status_api_reports_auto_and_archived_backups() {
     let backup_ts0 = client.get_ts().into_inner();
     let (backup_key0, backup_meta0) = backup::backup_cluster_with_ts(
         backup_config.clone(),
-        backup::BackupType::Lightweight,
         String::default(),
         pd_client.as_ref(),
         backup_ts0,
@@ -1376,7 +1371,6 @@ fn test_backup_status_api_reports_auto_and_archived_backups() {
     let backup_ts1 = client.get_ts().into_inner();
     let (_, backup_meta1) = backup::backup_cluster_with_ts(
         backup_config,
-        backup::BackupType::Lightweight,
         String::default(),
         pd_client.as_ref(),
         backup_ts1,
@@ -1516,7 +1510,6 @@ fn test_backup_pessimistic_lock() {
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
-                backup::BackupType::Lightweight,
                 backup_name,
                 pd_client.as_ref(),
                 backup_ts,
@@ -1563,7 +1556,7 @@ fn test_backup_pessimistic_lock() {
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &backup_name,
+        restore_keyspace::RestoreSource::BackupName(backup_name.to_owned()),
         None,
         s3fs.clone(),
         restore_config.clone(),
@@ -1700,7 +1693,6 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
         let h_backup = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
-                backup::BackupType::Lightweight,
                 backup_name_cp,
                 pd_client.as_ref(),
                 backup_ts,
@@ -1745,7 +1737,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &backup_name,
+        restore_keyspace::RestoreSource::BackupName(backup_name.to_owned()),
         None,
         s3fs,
         restore_config,
@@ -1879,7 +1871,6 @@ fn test_check_backup_ts_with_async_commit() {
         let h_backup = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
-                backup::BackupType::Lightweight,
                 backup_name_cp,
                 pd_client.as_ref(),
                 backup_ts,
@@ -1929,7 +1920,7 @@ fn test_check_backup_ts_with_async_commit() {
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &backup_name,
+        restore_keyspace::RestoreSource::BackupName(backup_name.to_owned()),
         None,
         s3fs,
         RestoreConfig::default(),
@@ -2491,6 +2482,17 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
     // Packing must validate capture epochs without a second source-file dump.
     let no_source_file_refs =
         FailpointGuard::new().cfg("online_snapshot_source_file_refs_request", "return");
+    let materializations = Arc::new(AtomicUsize::new(0));
+    let observed = materializations.clone();
+    let materialization_count = FailpointGuard::new().cfg_callback(
+        "online_pack_before_keyspace_materialization",
+        move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    // Fail the first cache removal once. Both manifests must still publish
+    // without recapturing or materializing either source a second time.
+    let cleanup_failure = FailpointGuard::new().cfg("online_pack_remove_cache", "1*return->off");
     block_on(api.online_pack_backup(100, &["ks1", "ks2"])).unwrap();
     let packed = wait_online_pack_results(&api, 100)
         .into_iter()
@@ -2502,21 +2504,23 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
             } => panic!("{}: {}", keyspace_name, error),
         })
         .collect::<Vec<_>>();
+    drop(cleanup_failure);
+    drop(materialization_count);
+    assert_eq!(materializations.load(Ordering::SeqCst), 2);
     drop(no_source_file_refs);
     assert_eq!(packed.len(), 2);
     assert_eq!(packed[0].backup_ts, packed[1].backup_ts);
     for (backup, keyspace_id) in packed.iter().zip([1, 2]) {
-        assert_eq!(
-            backup.path,
-            format!(
-                "{}/{}",
-                dfs.get_storage_name(),
-                native_br::backup::packed_backup_prefixed(
-                    &dfs.get_prefix(),
-                    &format!("online/{keyspace_id}/{:020}.packed.meta", backup.backup_ts),
-                ),
+        let prefix = format!(
+            "{}/{}",
+            dfs.get_storage_name(),
+            native_br::backup::packed_backup_prefixed(
+                &dfs.get_prefix(),
+                &format!("online/{keyspace_id}/{:020}-", backup.backup_ts),
             ),
         );
+        let suffix = backup.path.strip_prefix(&prefix).unwrap();
+        uuid::Uuid::parse_str(suffix.strip_suffix(".packed.meta").unwrap()).unwrap();
     }
     assert!(block_on(
         all_dfs_workers_match(&cluster, |s| !s.enabled && !s.running)
@@ -2596,16 +2600,15 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
             .block_on(dfs.get_object(object.key.clone(), object.key, Default::default()))
             .unwrap();
         let manifest: kvenginepb::PackedBackup = protobuf::parse_from_bytes(&bytes).unwrap();
-        assert_eq!(
-            path,
-            native_br::backup::packed_backup_prefixed(
-                &dfs.get_prefix(),
-                &format!(
-                    "online/{}/{:020}.packed.meta",
-                    manifest.keyspace_id, manifest.backup_ts,
-                ),
+        let prefix = native_br::backup::packed_backup_prefixed(
+            &dfs.get_prefix(),
+            &format!(
+                "online/{}/{:020}-",
+                manifest.keyspace_id, manifest.backup_ts
             ),
         );
+        let suffix = path.strip_prefix(&prefix).unwrap();
+        uuid::Uuid::parse_str(suffix.strip_suffix(".packed.meta").unwrap()).unwrap();
         for file in &manifest.content_file_refs {
             assert!(
                 runtime
@@ -2635,6 +2638,36 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
             .all(|result| matches!(result, PackKeyspaceResult::Succeeded { .. }))
     );
     drop(after_publication);
+
+    // Let the first source publish, then fail exactly one cleanup budget for
+    // the second. Even though the next removal would succeed, the third
+    // engine must never open.
+    materializations.store(0, Ordering::SeqCst);
+    let observed = materializations.clone();
+    let materialization_count = FailpointGuard::new().cfg_callback(
+        "online_pack_before_keyspace_materialization",
+        move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    let cleanup_failure = FailpointGuard::new().cfg(
+        "online_pack_remove_cache",
+        &format!(
+            "1*off->{}*return->off",
+            native_br::restore::DEFAULT_RESTORE_MAX_RETRY
+        ),
+    );
+    block_on(api.online_pack_backup(106, &["ks1", "ks2", "ks3"])).unwrap();
+    let results = wait_online_pack_results(&api, 106);
+    assert!(matches!(&results[0], PackKeyspaceResult::Succeeded { .. }));
+    for result in &results[1..] {
+        assert!(
+            matches!(result, PackKeyspaceResult::Failed { error, .. } if error.contains("cache"))
+        );
+    }
+    assert_eq!(materializations.load(Ordering::SeqCst), 2);
+    drop(cleanup_failure);
+    drop(materialization_count);
     cluster.stop();
     drop(control);
     drop(dfs);
