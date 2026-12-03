@@ -58,6 +58,8 @@ pub struct Options {
 
     /// Number of compaction workers to run concurrently.
     pub num_compactors: usize,
+    /// Effective local limit after capping it at `num_compactors`.
+    pub num_local_compactors: Option<usize>,
 
     pub table_builder_options: sstable::TableBuilderOptions,
 
@@ -179,6 +181,7 @@ impl Default for Options {
             max_block_cache_size: 0,
             dfs_load_memory_limit: 0, // Set during server startup from memory ratio.
             num_compactors: 3,
+            num_local_compactors: None,
             table_builder_options: Default::default(),
             blob_table_build_options: Default::default(),
             columnar_build_options: Default::default(),

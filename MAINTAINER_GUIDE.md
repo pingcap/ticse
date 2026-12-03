@@ -695,8 +695,9 @@ request bounds preparation, the batch call, the wait, and any fallback. A 404 or
 422, or a request quota that cannot hold the first envelope, sends each prepared
 request alone over V1 without preparing it again; a task that cannot be prepared
 returns its own error. The store keeps no per-worker V2 state, so each batch
-tries V2 again. A network or worker-service failure returns an error and never
-runs locally.
+tries V2 again. A batch retains the dedicated URL through V2 and fallback.
+When the dedicated route is empty at entry, Analyze uses per-task ordinary
+coprocessor placement, which also handles SQL Checksum without a dedicated URL.
 
 ## 9. Background IO, ChangeSets, and determinism
 
@@ -718,6 +719,10 @@ Why this design exists:
 Remote compaction is initiated by stores but executed by cloud_worker.
 The worker uses DFS and local caches to produce compaction outputs.
 The resulting ChangeSet is replicated through Raft for all replicas.
+Opted-in stores admit compactions locally first and queue overflow when the
+configured worker route is empty. Remote backoff does not occupy a slot; the
+runner exports queued demand and observes remote work through final HTTP
+completion. See the [scheduler contract](components/kvengine/MAINTAINER_GUIDE.md#155-remote-compaction).
 
 Why remote compaction exists:
 - It offloads heavy IO and CPU from CSE nodes.

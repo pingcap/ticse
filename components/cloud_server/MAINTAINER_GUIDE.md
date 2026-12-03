@@ -336,6 +336,9 @@ Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
 - Resource control config manager updates resource controller policy.
 - Backup endpoint config manager allows runtime tuning of backup settings.
+- The DFS manager replaces the configured compaction endpoint on the open
+  engine. The dedicated Analyze and SQL Checksum route is updated separately
+  by the kvengine config manager.
 
 Why this matters.
 - Cloud workloads require safe online tuning without restarts.
@@ -1076,6 +1079,10 @@ inline on success and returns the memory quota error when the permit is busy.
 
 TiKV builds the request body on the request's read-pool task and reuses it
 across HTTP retries.
+
+Analyze and SQL Checksum snapshot the dedicated worker route at entry and keep
+the selected destination through preparation and retries. Without a dedicated
+route they use the ordinary coprocessor provider and load/scan-cost policy.
 
 Why remote coprocessor.
 - Cloud deployments may offload heavy scans to remote workers.

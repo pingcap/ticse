@@ -1017,8 +1017,9 @@ Why:
 ### 15.1 Compaction Runner
 
 - Compaction is driven by a background runner consuming CompactMsg.
-- Messages include: Compact, Finish, Applied, Clear, Pause, UnblockKeyspace.
-- Compaction priority is tracked in shard state.
+- The runner uses shard priority for placement and independently tracks
+  execution and the wait for Raft apply. `Clear` obsoletes a result but retains
+  the execution slot until the matching task and attempt finish.
 
 Why:
 
@@ -1078,16 +1079,18 @@ Why:
 - Request carries exported encryption key material when needed.
 - Response is a ChangeSet applied via the normal Raft path.
 
-Fallback behavior:
-
-- If no remote compactor is configured, compaction runs locally.
-- Incompatible remote compactor can trigger a local fallback (if enabled).
-- Temporary failures trigger retries with exponential backoff.
-- Non-permanent remote endpoints can be removed after repeated failures.
-- `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
-  task, regardless of whether that task executes remotely or falls back to local
-  compaction. `Clear` can make a task's result obsolete, but it must not release
-  that task's running slot until the spawned future finishes.
+- The total limit covers local and remote attempts. An unset local limit keeps
+  legacy routing and independent worker registrations. Local-first prefers
+  local slots up to the effective limit and sends overflow only to the current
+  configured URL. An empty URL parks overflow without a slot.
+- Every background send completes at the runner. Pending retries release their
+  slots, retain the deadline and budget for the same operation, and use the
+  route eligible on their next admission. Direct callers retain client retries.
+- Metadata-only work uses the same admission; the store selects eligible files
+  and the executor returns their metadata changes without rewriting SSTs.
+- Scaler demand measures eligible queued remote work, including backoff but
+  excluding local-only fallback. The status scrape ages the queue's oldest
+  entry on the monotonic clock and counts remote HTTP requests in flight.
 
 Why:
 

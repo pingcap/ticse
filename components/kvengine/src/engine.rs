@@ -42,6 +42,7 @@ use txn_types::{ClusterGcStates, TimeStamp};
 
 use crate::{
     apply::ChangeSet,
+    compaction::CompactionDemand,
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
     disk_sync_progress::LocalDiskSyncProgressRegistration,
@@ -187,6 +188,8 @@ impl Engine {
             tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
         let encryption_key_manager = Arc::new(EncryptionKeyManager::new());
         let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
+        let compaction_demand = (opts.num_local_compactors.is_some() && !opts.for_restore)
+            .then(|| Arc::new(CompactionDemand::default()));
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: papaya::HashMap::builder()
@@ -197,6 +200,7 @@ impl Engine {
             per_keyspace_configs,
             flush_tx,
             compact_tx,
+            compaction_demand,
             fs: fs.clone(),
             cache,
             fd_cache,
@@ -589,6 +593,7 @@ pub struct EngineCore {
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
+    pub(crate) compaction_demand: Option<Arc<CompactionDemand>>,
     pub fs: Arc<dyn dfs::Dfs>,
     pub(crate) cache: BlockCache,
     pub(crate) fd_cache: FdCache,
@@ -1586,8 +1591,30 @@ impl EngineCore {
 
     fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
-        if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
+        if shard.is_active() {
             self.trigger_compact(shard.id_ver());
+        }
+    }
+
+    /// Register this store's scaler metrics when local-first routing is
+    /// enabled.
+    pub fn register_compaction_demand_metrics(&self, registry: &prometheus::Registry) {
+        if let Some(demand) = &self.compaction_demand {
+            demand.register(registry);
+        }
+    }
+
+    /// Replace the configured route used for subsequent compaction attempts.
+    pub fn set_remote_compactor_addr(&self, url: String) {
+        if self.comp_client.set_configured_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
+    /// Register an independent endpoint for legacy compaction routing.
+    pub fn register_remote_compactor(&self, url: String) {
+        if self.comp_client.add_remote_compactor(url) && self.opts.num_local_compactors.is_none() {
+            self.send_compact_msg(CompactMsg::RouteChanged);
         }
     }
 
@@ -1602,6 +1629,14 @@ impl EngineCore {
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
         self.send_compact_msg(CompactMsg::Compact(id_ver));
+    }
+
+    /// Retry a failed compaction based on an observation made by the peer.
+    pub fn retry_failed_compaction(&self, id_ver: IdVer, observed_at: std::time::Instant) {
+        self.send_compact_msg(CompactMsg::RetryFailed {
+            id_ver,
+            observed_at,
+        });
     }
 
     #[inline]

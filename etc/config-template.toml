@@ -570,6 +570,10 @@
 # watch-keyspace-config = false
 
 [kvengine]
+
+# Local compaction slots per store. Leave unset for legacy routing, or set
+# to a positive value to prefer local execution before dispatching remotely.
+# num-local-compactors = 1
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true

@@ -38,7 +38,7 @@ use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
     KvEngineConfig,
-    config_manager::KvEngineConfigManager,
+    config_manager::{DfsConfigManager, KvEngineConfigManager},
     dfs::Dfs,
     limiter::{LimiterOptions, StoreLimiter},
     table::tiny_meta::MetaPacker,
@@ -1093,6 +1093,10 @@ impl TikvServer {
             )),
         );
         cfg_controller.register(tikv::config::Module::Kvengine, kvengine_config_manager);
+        cfg_controller.register(
+            tikv::config::Module::Dfs,
+            Box::new(DfsConfigManager::new(self.raw_engines.kv.clone())),
+        );
 
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(
@@ -1532,6 +1536,14 @@ impl TikvServer {
             }
         }
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
+        kv_opts.num_local_compactors = conf.kvengine.num_local_compactors.map(|requested| {
+            let total = kv_opts.num_compactors;
+            if requested > total {
+                warn!("capping kvengine.num-local-compactors at the total compaction limit";
+                    "requested" => requested, "total" => total);
+            }
+            requested.min(total)
+        });
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
         kv_opts.enable_crossbeam_memtable = conf.kvengine.enable_crossbeam_memtable;
         if kv_opts.max_mem_table_size > kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE {

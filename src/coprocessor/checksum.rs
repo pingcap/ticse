@@ -5,7 +5,7 @@ use api_version::ApiV1;
 use async_trait::async_trait;
 use bytes::Bytes;
 use kvproto::{
-    coprocessor::{KeyRange, Response},
+    coprocessor::{KeyRange, Request, Response},
     kvrpcpb::ExecDetailsV2,
 };
 use protobuf::Message;
@@ -13,7 +13,7 @@ use tidb_query_common::storage::{
     Range,
     scanner::{RangesScanner, RangesScannerOptions},
 };
-use tikv_util::time::Instant;
+use tikv_util::{deadline::Deadline, time::Instant};
 use tipb::{ChecksumAlgorithm, ChecksumRequest, ChecksumResponse};
 
 use crate::{
@@ -32,9 +32,15 @@ use crate::{
 pub struct ChecksumContext<S: Snapshot> {
     req: ChecksumRequest,
     scanner: RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>,
-    remote_ctx: Option<RemoteContext>,
-    remote_req: RemoteRequest,
+    remote: Option<RemoteChecksum>,
     remote_exec_details: Option<ExecDetailsV2>,
+}
+
+struct RemoteChecksum {
+    context: RemoteContext,
+    url: Arc<str>,
+    request: RemoteRequest,
+    deadline: Deadline,
 }
 
 impl<S: Snapshot> ChecksumContext<S> {
@@ -44,31 +50,45 @@ impl<S: Snapshot> ChecksumContext<S> {
         start_ts: u64,
         snap: S,
         req_ctx: &ReqContext,
-        remote_ctx: Option<RemoteContext>,
-        mut remote_req: RemoteRequest,
+        remote: Option<(RemoteContext, Arc<str>, Request)>,
         storage_runtime_config: StorageRuntimeConfig,
     ) -> Result<Self> {
-        let remote_ctx = remote_ctx
-            .filter(|ctx| ctx.active_worker_addr().is_some())
-            .inspect(|_ctx| {
-                let mut kv_ranges = Vec::with_capacity(ranges.len());
-                for range in &ranges {
-                    let kv_range = (
+        let remote = if let Some((context, url, mut request)) = remote {
+            let remaining = req_ctx.deadline.check()?;
+            request
+                .mut_context()
+                .set_max_execution_duration_ms((remaining.as_millis() as u64).max(1));
+            let kv_ranges = ranges
+                .iter()
+                .map(|range| {
+                    (
                         Bytes::copy_from_slice(&range.start),
                         Bytes::copy_from_slice(&range.end),
-                    );
-                    kv_ranges.push(kv_range)
-                }
-                let (key, req_body, _) = encode_remote_request_body(
-                    &remote_req.cop_req,
-                    kv_ranges.as_slice(),
-                    start_ts,
-                    snap.get_kvengine_snap().unwrap(),
-                    true,
-                );
-                remote_req.key = format!("checksum:{}", key);
-                remote_req.req_body = Bytes::from(req_body);
-            });
+                    )
+                })
+                .collect::<Vec<_>>();
+            let snapshot = snap
+                .get_kvengine_snap()
+                .ok_or_else(|| Error::Other("remote CHECKSUM requires a cloud snapshot".into()))?;
+            let (key, req_body, _) = encode_remote_request_body(
+                &box_try!(request.write_to_bytes()),
+                &kv_ranges,
+                start_ts,
+                snapshot,
+                true,
+            );
+            Some(RemoteChecksum {
+                context,
+                url,
+                request: RemoteRequest {
+                    key: format!("checksum:{key}"),
+                    req_body: Bytes::from(req_body),
+                },
+                deadline: req_ctx.deadline,
+            })
+        } else {
+            None
+        };
         let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
         let store = CloudStore::new(
             snap,
@@ -94,8 +114,7 @@ impl<S: Snapshot> ChecksumContext<S> {
         Ok(Self {
             req,
             scanner,
-            remote_ctx,
-            remote_req,
+            remote,
             remote_exec_details: None,
         })
     }
@@ -143,18 +162,23 @@ impl<S: Snapshot> ChecksumContext<S> {
 impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let start_time = Instant::now_coarse();
-        let active = self
-            .remote_ctx
+        let is_remote = self.remote.is_some();
+        let remote_tag = self
+            .remote
             .as_ref()
-            .and_then(|ctx| ctx.active_worker_addr().map(|url| (ctx, url)));
-        let is_remote = active.is_some();
-        let remote_tag = active
-            .as_ref()
-            .map(|(_, url)| format!(" url [{}] [{}]", url, self.remote_req.key))
+            .map(|remote| format!(" url [{}] [{}]", remote.url, remote.request.key))
             .unwrap_or_default();
         let tag = format!("is remote {}{}", is_remote, remote_tag);
-        let ret = if let Some((remote_ctx, _)) = active {
-            remote_handle_request_with_retry("checksum", &tag, remote_ctx, &self.remote_req).await
+        let ret = if let Some(remote) = &self.remote {
+            remote_handle_request_with_retry(
+                "checksum",
+                &tag,
+                &remote.context,
+                &remote.url,
+                &remote.request,
+                remote.deadline,
+            )
+            .await
             // Do not fallback to local if remote checksum failed. Or else it
             // may cause server overloaded.
         } else {

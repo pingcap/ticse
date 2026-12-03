@@ -38,6 +38,13 @@ pub enum Error {
     Io { err: io::Error, ctx: String },
     #[error("remote compaction {0}")]
     RemoteCompaction(String),
+    #[error("remote compaction attempt failed ({status:?}): {source}")]
+    RemoteCompactionAttempt {
+        status: Option<http::StatusCode>,
+        source: Box<Error>,
+    },
+    #[error("remote compaction route changed before send")]
+    RemoteCompactionRouteChanged,
     #[error("apply change set {0}")]
     ApplyChangeSet(String),
     #[error("ingest files {0}")]

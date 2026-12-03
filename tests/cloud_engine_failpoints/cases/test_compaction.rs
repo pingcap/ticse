@@ -1,9 +1,22 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2023 PingCAP, Inc.
 
-use std::{thread, time::Duration};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
 
 use futures::executor::block_on;
+use hyper::{
+    Body, Server, StatusCode,
+    service::{make_service_fn, service_fn},
+};
+use kvengine::{CompactionRequest, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE};
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, must_wait};
 use tikv_util::{
@@ -13,6 +26,134 @@ use tikv_util::{
 
 use super::{FailpointGuard, i_to_key, i_to_keyspace_key, i_to_val};
 use crate::cases::alloc_node_id;
+
+#[test]
+fn test_local_first_overflow_queues_and_retries_locally_after_route_clear() {
+    for (status, allow_fallback_local) in [
+        (StatusCode::SERVICE_UNAVAILABLE, false),
+        (StatusCode::INTERNAL_SERVER_ERROR, true),
+    ] {
+        let node = alloc_node_id();
+        let cluster = ServerCluster::new(vec![node], |_, cfg| {
+            cfg.rocksdb.max_background_jobs = 2;
+            cfg.kvengine.num_local_compactors = Some(1);
+            cfg.dfs.remote_compactor_addr.clear();
+            cfg.dfs.allow_fallback_local = allow_fallback_local;
+        });
+        let mut client = cluster.new_client();
+        client.split_keyspace(1);
+        let engine = cluster.get_kvengine(node);
+        let local_id = client.get_region_id(&[]);
+        let overflow_id = client.get_region_id(&i_to_keyspace_key(1)(0));
+        assert_ne!(local_id, overflow_id);
+        must_wait(
+            || {
+                [local_id, overflow_id].iter().copied().all(|id| {
+                    engine
+                        .get_shard(id)
+                        .is_some_and(|shard| shard.ready_to_compact())
+                })
+            },
+            10,
+            || "shards are not ready for compaction".into(),
+        );
+        let local = engine.get_shard(local_id).unwrap();
+        let overflow = engine.get_shard(overflow_id).unwrap();
+        let registry = prometheus::Registry::new();
+        engine.register_compaction_demand_metrics(&registry);
+        let demand = |pending, running| {
+            registry.gather().into_iter().all(|family| {
+                let expected = match family.get_name() {
+                    "tikv_server_pending_tasks" => pending,
+                    "tikv_server_running_tasks" => running,
+                    _ => return true,
+                };
+                family.get_metric()[0].get_gauge().get_value() == expected
+            })
+        };
+
+        // Hold the only local slot while a metadata-only compaction queues.
+        let (local_entered, local_entered_rx) = mpsc::channel();
+        let (local_release, local_release_rx) = mpsc::channel();
+        let local_release_rx = Mutex::new(local_release_rx);
+        let first_compaction = AtomicBool::new(true);
+        let _gate = FailpointGuard::new().cfg_callback("kvengine_compact", move || {
+            if first_compaction.swap(false, Ordering::Relaxed) {
+                local_entered.send(()).unwrap();
+                let _ = local_release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30));
+            }
+        });
+        local.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE);
+        engine.refresh_shard_states(&local);
+        local_entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        overflow.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE);
+        engine.refresh_shard_states(&overflow);
+        must_wait(|| demand(1.0, 0.0), 5, || "overflow did not queue".into());
+
+        // Publishing a route dispatches that compaction before the local one
+        // finishes. Clearing it lets the in-flight request return normally.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (received, received_rx) = mpsc::channel();
+        let remote_reply = Arc::new(tokio::sync::Notify::new());
+        let reply = remote_reply.clone();
+        let worker = {
+            let _runtime = runtime.enter();
+            Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(make_service_fn(move |_| {
+                let (received, reply) = (received.clone(), reply.clone());
+                async move {
+                    Ok::<_, hyper::Error>(service_fn(move |request: hyper::Request<Body>| {
+                        let (received, reply) = (received.clone(), reply.clone());
+                        async move {
+                            assert_eq!(request.uri().path(), "/compact");
+                            let body = hyper::body::to_bytes(request.into_body()).await?;
+                            received
+                                .send(serde_json::from_slice::<CompactionRequest>(&body).unwrap())
+                                .unwrap();
+                            reply.notified().await;
+                            Ok::<_, hyper::Error>(
+                                hyper::Response::builder()
+                                    .status(status)
+                                    .body(Body::from("worker rejected attempt"))
+                                    .unwrap(),
+                            )
+                        }
+                    }))
+                }
+            }))
+        };
+        engine.set_remote_compactor_addr(format!("http://{}/compact", worker.local_addr()));
+        let worker_task = runtime.spawn(worker);
+        let request = received_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(request.shard_id, overflow_id);
+        assert!(request.metadata_change.is_some());
+        assert!(demand(0.0, 1.0));
+        engine.set_remote_compactor_addr(String::new());
+        remote_reply.notify_one();
+        must_wait(
+            || demand(1.0, 0.0),
+            5,
+            || "remote failure did not restore demand".into(),
+        );
+
+        // A local slot opening admits the requeued compaction without a URL.
+        local_release.send(()).unwrap();
+        must_wait(
+            || overflow.get_property(MANUAL_MAJOR_COMPACTION).is_none() && demand(0.0, 0.0),
+            10,
+            || "overflow did not complete on the store".into(),
+        );
+        assert_eq!(
+            received_rx.try_recv().unwrap_err(),
+            mpsc::TryRecvError::Empty
+        );
+        worker_task.abort();
+    }
+}
 
 #[test]
 fn test_retry_failed_flush() {

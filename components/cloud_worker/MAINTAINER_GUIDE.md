@@ -690,7 +690,9 @@ Key steps in `/compact`:
 - Build `CompactionCtx` with DFS, checksum and compression.
 - Run `local_compact` in the same task. Keep permits and memory guards until
   the worker finishes, even if the HTTP waiter disconnects.
-- Serialize `CompactionResponse` or return errors.
+- Return one final HTTP response, with the ChangeSet on success. Version 4
+  metadata-only requests use the same admission and return the store-selected
+  metadata without file reads or rewrites; file-compaction requests can use v3.
 
 Why the memory multiplier is 2x:
 - Compaction simultaneously reads and writes.
@@ -1570,9 +1572,9 @@ in `components/memory_profile/src/lib.rs`.
 --------------------------------------------------------------------------
 ## Error Handling and Retry Semantics
 
-The worker distinguishes between:
-- Retryable errors (return 503) where clients can retry.
-- Permanent errors (return 400/500) for invalid inputs.
+The worker distinguishes transient admission failures (503), invalid inputs
+(400), and internal failures (500). Clients choose retry policy per workload;
+the local-first compaction scheduler retries 503 and 500 responses.
 
 Examples:
 - Permit timeout -> 503 (retryable).

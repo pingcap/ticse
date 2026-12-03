@@ -1026,6 +1026,8 @@ Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - Frees idle raft-rs inflight buffers.
 - Triggers memtable switching when size thresholds are met.
 - Calls `check_gc_compaction` to request compaction if safe.
+- A failed-compaction check records its observation time before notifying
+  kvengine, so a delayed peer message cannot reset a newer retry exhaustion.
 - `check_gc_compaction` uses kvengine `is_critical_low_space()` to skip
   automatic GC compaction when available disk space is below 5% of capacity,
   avoiding temporary local-file growth while local file GC is still catching up.

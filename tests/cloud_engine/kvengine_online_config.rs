@@ -1,11 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use hyper::Method;
 use security::{HttpResult, RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::ServerCluster;
+use tikv::config::TikvConfig;
 use tikv_util::config::AbsoluteOrPercentSize;
 
 use crate::alloc_node_id_vec;
@@ -27,21 +28,115 @@ fn try_update_config(status_addr: String, key: &str, value: &str) -> HttpResult<
     })
 }
 
-fn update_config(status_addr: String, key: &str, value: &str) {
+pub(crate) fn update_config(status_addr: String, key: &str, value: &str) {
     try_update_config(status_addr, key, value).unwrap();
 }
 
-fn get_config(status_addr: String) -> serde_json::Value {
+fn get_status(status_addr: String, path: &str) -> Bytes {
     let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async move {
-        let resp = RestfulClient::new("kvengine-config", vec![status_addr], security_mgr)
+        RestfulClient::new("kvengine-config", vec![status_addr], security_mgr)
             .unwrap()
-            .request("config", Method::GET, None)
+            .request(path, Method::GET, None)
             .await
-            .unwrap();
-        serde_json::from_slice(&resp).unwrap()
+            .unwrap()
     })
+}
+
+fn get_config(status_addr: String) -> serde_json::Value {
+    serde_json::from_slice(&get_status(status_addr, "config")).unwrap()
+}
+
+#[test]
+fn test_online_compaction_route_is_applied_and_persisted() {
+    let nodes = alloc_node_id_vec(1);
+    let node = nodes[0];
+    let config_file = tempfile::NamedTempFile::new().unwrap();
+    let config_path = config_file.path().to_str().unwrap();
+    let mut cluster = ServerCluster::new(nodes, |_, cfg| {
+        cfg.cfg_path = config_path.to_owned();
+        cfg.dfs.remote_compactor_addr.clear();
+        cfg.rocksdb.max_background_jobs = 4;
+        cfg.kvengine.num_local_compactors = Some(5);
+    });
+    let engine = cluster.get_kvengine(node);
+    let status = cluster.status_addr(node);
+    assert_eq!(engine.opts.num_local_compactors, Some(4));
+    assert_eq!(
+        get_config(status.clone())["dfs"]["remote-compactor-addr"],
+        ""
+    );
+    let metrics = get_status(status.clone(), "metrics");
+    let metrics = std::str::from_utf8(&metrics).unwrap();
+    for name in [
+        "tikv_server_pending_tasks",
+        "tikv_server_pending_tasks_oldest_age_seconds",
+        "tikv_server_running_tasks",
+    ] {
+        let series: Vec<_> = metrics
+            .lines()
+            .filter(|line| line.starts_with(&format!("{name}{{")))
+            .collect();
+        assert_eq!(
+            series,
+            [format!(r#"{name}{{workload_type="compaction"}} 0"#)]
+        );
+    }
+
+    for url in [
+        "http://worker-a:19000/compact",
+        "http://worker-b:19000/compact",
+        "",
+        "",
+    ] {
+        update_config(status.clone(), "dfs.remote-compactor-addr", url);
+        assert_eq!(
+            get_config(status.clone())["dfs"]["remote-compactor-addr"],
+            url
+        );
+        let endpoints = engine.comp_client.get_remote_compactors();
+        if url.is_empty() {
+            assert!(endpoints.is_empty());
+        } else {
+            assert_eq!(endpoints, [url]);
+        }
+        let persisted = TikvConfig::from_file(config_file.path(), None).unwrap();
+        assert_eq!(persisted.dfs.remote_compactor_addr, url);
+    }
+    try_update_config(status.clone(), "dfs.allow-fallback-local", "false").unwrap_err();
+    try_update_config(status, "kvengine.num-local-compactors", "1").unwrap_err();
+
+    // Restart with the persisted route and a larger store-level total.
+    let persisted = TikvConfig::from_file(config_file.path(), None).unwrap();
+    drop(engine);
+    cluster.restart_node(node, Duration::ZERO, false, |_, cfg| {
+        cfg.dfs
+            .remote_compactor_addr
+            .clone_from(&persisted.dfs.remote_compactor_addr);
+        cfg.rocksdb.max_background_jobs = 8;
+    });
+    let engine = cluster.get_kvengine(node);
+    assert_eq!(engine.opts.num_local_compactors, Some(5));
+    assert!(engine.comp_client.get_remote_compactors().is_empty());
+}
+
+#[test]
+fn test_local_compaction_limit_requires_a_positive_value() {
+    let mut config = kvengine::KvEngineConfig::default();
+    assert_eq!(config.num_local_compactors, None);
+    config.num_local_compactors = Some(0);
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("num-local-compactors")
+    );
+    for limit in [1, 4, 5] {
+        config.num_local_compactors = Some(limit);
+        config.validate().unwrap();
+    }
 }
 
 #[test]

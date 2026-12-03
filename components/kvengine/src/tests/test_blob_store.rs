@@ -354,7 +354,7 @@ fn run_compaction(
     *shard.compaction_priority.write().unwrap() = Some(priority);
     let runtime = engine.fs.as_ref().get_runtime();
     runtime
-        .block_on(engine.compact(shard.clone()))
+        .block_on(engine.compact_shard(shard.clone()))
         .unwrap()
         .unwrap()
 }
@@ -1430,7 +1430,9 @@ fn test_major_compaction_retries_from_dfs_after_local_blob_checksum_failure() {
     // The first attempt reads the local copy and detects the corruption.
     *shard.compaction_priority.write().unwrap() = Some(major_priority());
     let runtime = engine.fs.as_ref().get_runtime();
-    let first = runtime.block_on(engine.compact(shard.clone())).unwrap();
+    let first = runtime
+        .block_on(engine.compact_shard(shard.clone()))
+        .unwrap();
     assert!(
         matches!(
             first,

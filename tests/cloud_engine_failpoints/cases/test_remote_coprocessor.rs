@@ -1051,9 +1051,17 @@ fn test_worker_close_dispatches_admitted_compaction() {
             OperationGate::wait(&paused);
         });
 
-    // Version validation runs on the worker runtime without needing input files.
+    // A metadata-only compaction follows the same admission and drain path
+    // without input files or output allocation.
+    let mut changes = kvenginepb::ChangeSet::new();
+    changes.set_shard_id(1);
+    changes.set_shard_ver(1);
+    changes.mut_compaction().mut_top_deletes().push(42);
     let body = serde_json::to_vec(&kvengine::CompactionRequest {
-        compactor_version: kvengine::CURRENT_COMPACTOR_VERSION + 1,
+        shard_id: 1,
+        shard_ver: 1,
+        compactor_version: kvengine::CURRENT_COMPACTOR_VERSION,
+        metadata_change: Some(changes.write_to_bytes().unwrap()),
         ..Default::default()
     })
     .unwrap();
@@ -1063,21 +1071,25 @@ fn test_worker_close_dispatches_admitted_compaction() {
     let response = fixture.runtime.spawn(async move {
         let response = hyper::Client::new().request(request).await.unwrap();
         let status = response.status();
-        hyper::body::to_bytes(response.into_body()).await.unwrap();
-        status
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        (status, body)
     });
 
     // Close in the handoff window, not after the worker task starts running.
     admitted_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     worker.close_admission();
     gate.release();
-    let status = fixture.runtime.block_on(async {
+    let (status, body) = fixture.runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(10), response)
             .await
             .unwrap()
             .unwrap()
     });
-    assert_eq!(status, kvengine::INCOMPATIBLE_COMPACTOR_ERROR_CODE);
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(
+        protobuf::parse_from_bytes::<kvenginepb::ChangeSet>(&body).unwrap(),
+        changes
+    );
     worker.shutdown();
 }
 

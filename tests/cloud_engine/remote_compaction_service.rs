@@ -151,7 +151,7 @@ fn test_remote_compaction_service_contract() {
         let (status, _) = post_compact(&url, "not json".to_string()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
 
-        // An old-format request (no input_files) is served whole-file.
+        // An old-format v3 request (no input_files) is served whole-file.
         let old_req = l1_plus_request(
             (9001, &upper_meta),
             (9002, &lower_meta),
@@ -160,8 +160,31 @@ fn test_remote_compaction_service_contract() {
         );
         let mut old_json = serde_json::to_value(&old_req).unwrap();
         old_json.as_object_mut().unwrap().remove("input-files");
+        old_json["compactor-version"] = 3.into();
         let (status, body) = post_compact(&url, old_json.to_string()).await;
         let old_cs = assert_ok_change_set(status, &body);
+
+        // A metadata-only move needs no DFS inputs or allocated output IDs.
+        let mut movement = ChangeSet::new();
+        movement.set_shard_id(1);
+        movement.set_shard_ver(1);
+        let compaction = movement.mut_compaction();
+        compaction.cf = WRITE_CF as i32;
+        compaction.level = 1;
+        compaction.mut_top_deletes().push(9001);
+        let mut table = kvenginepb::TableCreate::new();
+        table.set_id(9001);
+        table.set_level(2);
+        compaction.mut_table_creates().push(table);
+        let move_req = CompactionRequest {
+            shard_id: 1,
+            shard_ver: 1,
+            compactor_version: CURRENT_COMPACTOR_VERSION,
+            metadata_change: Some(movement.write_to_bytes().unwrap()),
+            ..Default::default()
+        };
+        let (status, body) = post_compact(&url, serde_json::to_string(&move_req).unwrap()).await;
+        assert_eq!(assert_ok_change_set(status, &body), movement);
 
         // The same inputs sent with input metadata succeed too, and
         // produce the same shape of result.

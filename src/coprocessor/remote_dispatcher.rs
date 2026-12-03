@@ -163,10 +163,9 @@ pub(crate) fn remote_cop_request_tag(snap: &SnapAccess, req_ctx: &ReqContext) ->
     )
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct RemoteRequest {
     pub key: String,
-    pub cop_req: Vec<u8>,
     pub req_body: Bytes,
 }
 
@@ -248,17 +247,13 @@ pub async fn remote_handle_request(
     req_type: &str,
     tag: &str,
     remote_ctx: &RemoteContext,
+    worker_url: &str,
     remote_req: &RemoteRequest,
     deadline: Deadline,
 ) -> Result<Response> {
     info!("handle {} request, {}", req_type, tag);
     let req_body = remote_req.req_body.clone();
-    let worker_url = remote_ctx
-        .kvengine_config
-        .value()
-        .remote_worker_addr
-        .clone();
-    let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline)
+    let resp_body = remote_request(remote_ctx, worker_url, tag, req_body, deadline)
         .await?
         .body;
     let mut resp = Response::default();
@@ -277,13 +272,22 @@ pub async fn remote_handle_request_with_retry(
     req_type: &str,
     tag: &str,
     remote_ctx: &RemoteContext,
+    worker_url: &str,
     remote_req: &RemoteRequest,
+    deadline: Deadline,
 ) -> Result<Response> {
-    let deadline = Deadline::from_now(REMOTE_REQUEST_TIMEOUT);
+    let capped_deadline = Deadline::from_now(REMOTE_REQUEST_TIMEOUT);
+    let deadline = if capped_deadline.inner() < deadline.inner() {
+        capped_deadline
+    } else {
+        deadline
+    };
     let mut backoff =
         ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, RETRY_MAX_ATTEMPTS);
     loop {
-        match remote_handle_request(req_type, tag, remote_ctx, remote_req, deadline).await {
+        match remote_handle_request(req_type, tag, remote_ctx, worker_url, remote_req, deadline)
+            .await
+        {
             Ok(resp) => return Ok(resp),
             Err(err @ Error::RemoteNetwork(_) | err @ Error::RemoteServiceUnavailable(_)) => {
                 if deadline.check().is_err() {
@@ -292,7 +296,7 @@ pub async fn remote_handle_request_with_retry(
                 }
 
                 if let Ok(delay) = backoff.next_delay() {
-                    sleep_async(delay).await;
+                    timeout_at(deadline, sleep_async(delay)).await?;
                 } else {
                     warn!("{}:{}: retry limit exceeded", tag, req_type; "backoff" => ?backoff);
                     return Err(err);
@@ -666,20 +670,23 @@ fn estimate_blocks_size(
     scaled_size.min(usize::MAX as u128) as usize
 }
 
-pub(crate) fn try_remote_dag_handler(
-    snap: Option<&kvengine::SnapAccess>,
-    dag: &DagRequest,
+struct CopWorkerPlacement {
+    addr: String,
+    ranges: Vec<(Bytes, Bytes)>,
+    blocks_size: usize,
+}
+
+fn select_cop_worker(
+    remote_ctx: &RemoteContext,
+    snap: &SnapAccess,
     req_ctx: &ReqContext,
-    remote_ctx: Option<RemoteContext>,
-    paging_size: Option<u64>,
-) -> Option<Box<dyn RequestHandler>> {
-    let remote_ctx = remote_ctx?;
-    let candidate = evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
-    let start_ts = req_ctx.txn_start_ts.into_inner();
-    let snap = snap.cloned()?;
-    let worker_addr = remote_ctx
+    allow_range_count: bool,
+    lazy_pattern_reason: Option<RemoteDecisionReason>,
+) -> Option<CopWorkerPlacement> {
+    let start_ts = req_ctx.txn_start_ts;
+    let addr = remote_ctx
         .cop_worker_provider
-        .get(snap.get_keyspace_id(), start_ts)?;
+        .get(snap.get_keyspace_id(), start_ts.into_inner())?;
     let load_state = remote_ctx.load_aware_state();
     let kv_cfg = remote_ctx.kvengine_config.value();
     if let Some(reason) = keep_local_reason(
@@ -690,26 +697,66 @@ pub(crate) fn try_remote_dag_handler(
         remote_ctx.record_remote_decision(reason, false);
         return None;
     }
-    // The range threshold can change after the request's pattern was extracted.
-    let blocks_size_from_range_count = (candidate.eligibility_reason.is_some()
+    let blocks_size_from_range_count = (allow_range_count
         && can_skip_blocks_size_estimate(&kv_cfg, req_ctx.ranges.len(), load_state))
     .then_some(kv_cfg.remote_coprocessor_min_blocks_size);
     drop(kv_cfg);
-    let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
-    for ran in &req_ctx.ranges {
-        let start = Bytes::copy_from_slice(&ran.start);
-        let end = Bytes::copy_from_slice(&ran.end);
-        ranges.push((start, end))
-    }
+    let ranges = req_ctx
+        .ranges
+        .iter()
+        .map(|range| {
+            (
+                Bytes::copy_from_slice(&range.start),
+                Bytes::copy_from_slice(&range.end),
+            )
+        })
+        .collect::<Vec<_>>();
     let blocks_size = blocks_size_from_range_count.unwrap_or_else(|| {
         estimate_blocks_size(&ranges, |ranges| {
             snap.estimated_range_blocks_size(ranges).unwrap_or(0)
         })
     });
-    remote_ctx.remote_offload_reason(
-        load_state,
+    remote_ctx.remote_offload_reason(load_state, blocks_size, start_ts, lazy_pattern_reason)?;
+    Some(CopWorkerPlacement {
+        addr,
+        ranges,
         blocks_size,
-        req_ctx.txn_start_ts,
+    })
+}
+
+/// Selects the dedicated worker captured at request entry, or uses ordinary
+/// coprocessor placement over the request's snapshot.
+pub(super) fn statistics_worker_addr(
+    remote_ctx: &RemoteContext,
+    snap: Option<&SnapAccess>,
+    req_ctx: &ReqContext,
+    dedicated: Option<Arc<str>>,
+) -> Option<Arc<str>> {
+    dedicated.or_else(|| {
+        let placement = select_cop_worker(remote_ctx, snap?, req_ctx, true, None)?;
+        Some(placement.addr.into())
+    })
+}
+
+pub(crate) fn try_remote_dag_handler(
+    snap: Option<&kvengine::SnapAccess>,
+    dag: &DagRequest,
+    req_ctx: &ReqContext,
+    remote_ctx: Option<RemoteContext>,
+    paging_size: Option<u64>,
+) -> Option<Box<dyn RequestHandler>> {
+    let remote_ctx = remote_ctx?;
+    let candidate = evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
+    let snap = snap.cloned()?;
+    let CopWorkerPlacement {
+        addr: worker_addr,
+        ranges,
+        blocks_size,
+    } = select_cop_worker(
+        &remote_ctx,
+        &snap,
+        req_ctx,
+        candidate.eligibility_reason.is_some(),
         candidate.eligibility_reason,
     )?;
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
@@ -757,37 +804,12 @@ pub(crate) fn try_remote_db9_handler(
     if !is_remote_db9_static_candidate(db9) {
         return None;
     }
-    let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
-    let worker_addr = remote_ctx
-        .cop_worker_provider
-        .get(snap.get_keyspace_id(), start_ts)?;
-    let load_state = remote_ctx.load_aware_state();
-    let kv_cfg = remote_ctx.kvengine_config.value();
-    if let Some(reason) = keep_local_reason(
-        load_state,
-        req_ctx.ranges.len(),
-        kv_cfg.remote_coprocessor_num_ranges_enable,
-    ) {
-        remote_ctx.record_remote_decision(reason, false);
-        return None;
-    }
-    let blocks_size_from_range_count =
-        can_skip_blocks_size_estimate(&kv_cfg, req_ctx.ranges.len(), load_state)
-            .then_some(kv_cfg.remote_coprocessor_min_blocks_size);
-    drop(kv_cfg);
-    let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
-    for ran in &req_ctx.ranges {
-        let start = Bytes::copy_from_slice(&ran.start);
-        let end = Bytes::copy_from_slice(&ran.end);
-        ranges.push((start, end))
-    }
-    let blocks_size = blocks_size_from_range_count.unwrap_or_else(|| {
-        estimate_blocks_size(&ranges, |ranges| {
-            snap.estimated_range_blocks_size(ranges).unwrap_or(0)
-        })
-    });
-    remote_ctx.remote_offload_reason(load_state, blocks_size, req_ctx.txn_start_ts, None)?;
+    let CopWorkerPlacement {
+        addr: worker_addr,
+        ranges,
+        blocks_size,
+    } = select_cop_worker(&remote_ctx, &snap, req_ctx, true, None)?;
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
     let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
@@ -1749,7 +1771,7 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeHandler<Snap> {
         snapshot: Snap,
         request: Request,
         req_ctx: &ReqContext,
-        remote_ctx: RemoteContext,
+        remote: (RemoteContext, Arc<str>),
         memory_quota: Arc<MemoryQuota>,
         resource_tag_factory: ResourceTagFactory,
     ) -> Result<Self> {
@@ -1779,7 +1801,8 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeHandler<Snap> {
                 snapshot: data,
                 _quota: quota,
                 _snapshot_lease: snapshot,
-                remote_ctx,
+                remote_ctx: remote.0,
+                worker_url: remote.1,
                 memory_quota,
                 deadline: req_ctx.deadline,
                 resource_tag_factory,
@@ -1828,6 +1851,7 @@ pub(super) struct RemoteAnalyzeRequest<Snap> {
     _quota: OwnedAllocated,
     _snapshot_lease: Snap,
     remote_ctx: RemoteContext,
+    worker_url: Arc<str>,
     memory_quota: Arc<MemoryQuota>,
     deadline: Deadline,
     resource_tag_factory: ResourceTagFactory,
@@ -1842,11 +1866,9 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeRequest<Snap> {
             "remote Analyze",
             async move {
                 let remote_ctx = &request.remote_ctx;
-                let worker_url = remote_ctx.active_worker_addr().ok_or_else(|| {
-                    Error::Other("remote Analyze worker is unavailable".to_owned())
-                })?;
+                let worker_url = request.worker_url.as_ref();
                 let tag = format!("is remote true url [{worker_url}] [{}]", request.key);
-                let (request, worker_url, tag) = (&*request, worker_url.as_str(), tag.as_str());
+                let (request, tag) = (&*request, tag.as_str());
                 let memory_quota = &request.memory_quota;
                 let start_time = Instant::now_coarse();
                 let result = retry_remote_analyze(tag, request.deadline, move || async move {
@@ -1925,15 +1947,11 @@ pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
     children: &[(u64, Arc<RemoteAnalyzeRequest<Snap>>)],
 ) -> Result<std::result::Result<TracedResponse, AnalyzeBatchFallback>> {
     let (remote_ctx, memory_quota) = (&top.remote_ctx, &top.memory_quota);
-    // Like the unary route, read the worker address when sending. The batch
-    // route is the sibling of the worker's `/coprocessor` route; for another
-    // address the batch route is unknown, so the batch uses V1.
-    let Some(worker_url) = remote_ctx.active_worker_addr().and_then(|url| {
-        url.strip_suffix("/coprocessor")
-            .map(|base| format!("{base}/coprocessor/batch"))
-    }) else {
+    // V2 and its per-item fallback use the same worker selected at entry.
+    let Some(base) = top.worker_url.strip_suffix("/coprocessor") else {
         return Ok(Err(AnalyzeBatchFallback::Unsupported));
     };
+    let worker_url = format!("{base}/coprocessor/batch");
     let encode = || {
         let top = top.encode()?;
         let children = children

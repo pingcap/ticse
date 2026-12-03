@@ -2,8 +2,9 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    cell::Cell,
     cmp::Ordering as CmpOrdering,
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     hash::Hash,
     ops::{Deref, Sub},
     path::PathBuf,
@@ -11,7 +12,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use api_version::ApiV2;
@@ -21,6 +22,7 @@ use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, MasterKey, ToEncryptionState,
     current_data_key_from_encryption_meta_bytes,
 };
+use crossbeam::channel::RecvTimeoutError;
 use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
@@ -58,7 +60,8 @@ use crate::{
     EXTRA_CF,
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
-        RemoteCompaction, RemoteCompactorIsBusy, TableError,
+        RemoteCompaction, RemoteCompactionAttempt, RemoteCompactionRouteChanged,
+        RemoteCompactorIsBusy, TableError,
     },
     Iterator, LOCK_CF, WRITE_CF,
     compaction::prefetch::StreamedInputs,
@@ -110,6 +113,8 @@ use crate::{
     *,
 };
 
+mod demand;
+pub(crate) use demand::CompactionDemand;
 pub mod prefetch;
 
 const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
@@ -316,7 +321,7 @@ fn tracked_index_layouts_from_request_or_legacy_schema(
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
-#[derive(Default, Eq, PartialEq, Hash, Clone)]
+#[derive(Default, Eq, PartialEq, Hash, Clone, Debug)]
 pub struct RemoteCompactor {
     remote_url: String,
     permanent: bool,
@@ -332,23 +337,50 @@ impl RemoteCompactor {
 }
 
 pub struct RemoteCompactors {
-    remote_urls: Vec<RemoteCompactor>,
+    configured: RemoteCompactor,
+    registered: Vec<RemoteCompactor>,
     index: usize,
     last_failure: Instant,
 }
 
 impl RemoteCompactors {
     pub fn new(remote_url: String) -> Self {
-        let mut remote_urls = Vec::new();
-        if !remote_url.is_empty() {
-            remote_urls.push(RemoteCompactor::new(remote_url, true));
-        }
         Self {
-            remote_urls,
+            configured: RemoteCompactor::new(remote_url, true),
+            registered: Vec::new(),
             index: 0,
             last_failure: Instant::now().sub(RETRY_INTERVAL),
         }
     }
+
+    fn eligible(&self) -> impl std::iter::Iterator<Item = &RemoteCompactor> {
+        let configured = (!self.configured.remote_url.is_empty()).then_some(&self.configured);
+        let registrations_enabled =
+            configured.is_some() || self.last_failure.saturating_elapsed() > RETRY_INTERVAL;
+        configured
+            .into_iter()
+            .chain(self.registered.iter().filter(move |entry| {
+                registrations_enabled && entry.remote_url != self.configured.remote_url
+            }))
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CompactionDestination {
+    Local,
+    Remote(RemoteCompactor),
+}
+
+struct CompactionExecution {
+    destination: CompactionDestination,
+    demand: Option<Arc<CompactionDemand>>,
+    client_called: Cell<bool>,
+}
+
+tokio::task_local! {
+    // Preparation helpers are also called directly by restore and tests. Only
+    // a runner attempt has a fixed destination and reports one HTTP outcome.
+    static BACKGROUND_COMPACTION: CompactionExecution;
 }
 
 #[derive(Clone)]
@@ -403,80 +435,127 @@ impl CompactionClient {
         }
     }
 
-    pub fn add_remote_compactor(&self, remote_url: String) {
-        if !remote_url.is_empty() {
-            let mut remote_compactors = self.remote_compactors.lock().unwrap();
-            remote_compactors.last_failure = Instant::now().sub(RETRY_INTERVAL);
-            if remote_compactors
-                .remote_urls
-                .iter()
-                .any(|x| x.remote_url == remote_url.clone())
-            {
-                return;
-            }
-            remote_compactors
-                .remote_urls
-                .push(RemoteCompactor::new(remote_url.clone(), false));
-            info!(
-                "add remote compactor {}, total {}",
-                remote_url,
-                remote_compactors.remote_urls.len()
-            );
-        };
+    pub fn add_remote_compactor(&self, remote_url: String) -> bool {
+        if remote_url.is_empty() {
+            return false;
+        }
+        let mut routes = self.remote_compactors.lock().unwrap();
+        routes.last_failure = Instant::now().sub(RETRY_INTERVAL);
+        if routes
+            .registered
+            .iter()
+            .any(|entry| entry.remote_url == remote_url)
+        {
+            return false;
+        }
+        info!("register remote compactor {}", remote_url);
+        routes
+            .registered
+            .push(RemoteCompactor::new(remote_url, false));
+        true
+    }
+
+    pub(crate) fn set_configured_compactor(&self, url: String) -> bool {
+        let mut routes = self.remote_compactors.lock().unwrap();
+        if routes.configured.remote_url == url {
+            return false;
+        }
+        routes.configured = RemoteCompactor::new(url, true);
+        routes.index = 0;
+        routes.last_failure = Instant::now().sub(RETRY_INTERVAL);
+        true
+    }
+
+    fn configured_compactor(&self) -> Option<RemoteCompactor> {
+        let routes = self.remote_compactors.lock().unwrap();
+        (!routes.configured.remote_url.is_empty()).then(|| routes.configured.clone())
+    }
+
+    fn is_current_remote_route(&self, url: &str, local_first: bool) -> bool {
+        let routes = self.remote_compactors.lock().unwrap();
+        if local_first {
+            return routes.configured.remote_url == url;
+        }
+        let mut eligible = routes.eligible();
+        eligible.any(|route| route.remote_url == url)
     }
 
     pub fn delete_remote_compactor(&self, remote_compactor: &RemoteCompactor) {
         let mut remote_compactors = self.remote_compactors.lock().unwrap();
         if !remote_compactor.permanent {
             remote_compactors
-                .remote_urls
+                .registered
                 .retain(|x| x.remote_url != remote_compactor.remote_url);
             info!(
                 "delete remote compactor {}, total {}",
                 remote_compactor.remote_url,
-                remote_compactors.remote_urls.len()
+                remote_compactors.registered.len()
             );
-        } else if remote_compactors.remote_urls.len() == 1 {
+        } else if remote_compactors.configured == *remote_compactor
+            && remote_compactors.registered.is_empty()
+        {
             remote_compactors.last_failure = Instant::now();
         }
     }
 
     pub fn get_remote_compactors(&self) -> Vec<String> {
-        self.remote_compactors
-            .lock()
-            .unwrap()
-            .remote_urls
-            .clone()
+        let routes = self.remote_compactors.lock().unwrap();
+        let configured = (!routes.configured.remote_url.is_empty()).then_some(&routes.configured);
+        configured
             .into_iter()
-            .map(|r| r.remote_url)
+            .chain(
+                routes
+                    .registered
+                    .iter()
+                    .filter(|entry| entry.remote_url != routes.configured.remote_url),
+            )
+            .map(|entry| entry.remote_url.clone())
             .collect()
     }
 
     pub fn get_remote_compactor(&self) -> RemoteCompactor {
-        let mut remote_compactors = self.remote_compactors.lock().unwrap();
-        // `last_failure` is updated when there has only 1 compactor. We ignore the
-        // compactor when the compactor is not permanent and the last failure is
-        // less than the retry interval.
-        if remote_compactors.remote_urls.is_empty()
-            || (remote_compactors
-                .last_failure
-                .saturating_elapsed()
-                .le(&RETRY_INTERVAL)
-                && !remote_compactors.remote_urls[0].permanent)
-        {
-            RemoteCompactor::default()
-        } else {
-            remote_compactors.index += 1;
-            if remote_compactors.index >= remote_compactors.remote_urls.len() {
-                remote_compactors.index = 0;
-            }
-            remote_compactors.remote_urls[remote_compactors.index].clone()
+        self.select_legacy_compactor(None).unwrap_or_default()
+    }
+
+    fn select_legacy_compactor(
+        &self,
+        preferred: Option<&RemoteCompactor>,
+    ) -> Option<RemoteCompactor> {
+        let mut routes = self.remote_compactors.lock().unwrap();
+        if let Some(current) = preferred.and_then(|preferred| {
+            routes
+                .eligible()
+                .find(|entry| entry.remote_url == preferred.remote_url)
+        }) {
+            return Some(current.clone());
         }
+        let count = routes.eligible().count();
+        if count == 0 {
+            return None;
+        }
+        let mut index = routes.index + 1;
+        if index >= count {
+            index = 0;
+        }
+        routes.index = index;
+        let selected = routes.eligible().nth(index).cloned();
+        selected
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
         #[cfg(debug_assertions)]
         req.debug_assert_input_files_match_inputs();
+        let background = BACKGROUND_COMPACTION
+            .try_with(|execution| {
+                execution.client_called.set(true);
+                (execution.destination.clone(), execution.demand.clone())
+            })
+            .ok();
+        if let Some((CompactionDestination::Remote(remote), demand)) = &background {
+            return self
+                .send_remote_compaction(&req, &remote.remote_url, true, demand.as_deref())
+                .await;
+        }
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
             Some(
                 current_data_key_from_encryption_meta_bytes(
@@ -513,6 +592,9 @@ impl CompactionClient {
             max_inflight_upload_size: DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE,
         };
         let req = &ctx.req;
+        if background.is_some() {
+            return local_compact(&ctx).await;
+        }
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
             local_compact(&ctx).await
@@ -590,27 +672,65 @@ impl CompactionClient {
         comp_req: &CompactionRequest,
         remote_url: &str,
     ) -> Result<pb::ChangeSet> {
+        self.send_remote_compaction(comp_req, remote_url, false, None)
+            .await
+    }
+
+    async fn send_remote_compaction(
+        &self,
+        comp_req: &CompactionRequest,
+        remote_url: &str,
+        background: bool,
+        demand: Option<&CompactionDemand>,
+    ) -> Result<pb::ChangeSet> {
+        let attempt_error = |status, error| {
+            if background && !matches!(error, TableError(table::Error::SchemaOutOfDate(_))) {
+                RemoteCompactionAttempt {
+                    status,
+                    source: Box::new(error),
+                }
+            } else {
+                error
+            }
+        };
         let body_str = serde_json::to_string(&comp_req).unwrap();
         let req = hyper::Request::builder()
             .method(hyper::Method::POST)
             .uri(remote_url)
             .header("content-type", "application/json")
-            .body(hyper::Body::from(body_str))?;
+            .body(hyper::Body::from(body_str))
+            .map_err(|error| attempt_error(None, error.into()))?;
         let tag = ShardTag::from_comp_req(comp_req);
+        if background && !self.is_current_remote_route(remote_url, demand.is_some()) {
+            return Err(RemoteCompactionRouteChanged);
+        }
         debug!("{} send request to remote compactor", tag);
         let start_time = Instant::now_coarse();
-        let response = self.client.as_ref().unwrap().request(req).await?;
+        let in_flight = demand.map(CompactionDemand::remote_dispatched);
+        let response = self
+            .client
+            .as_ref()
+            .unwrap()
+            .request(req)
+            .await
+            .map_err(|error| attempt_error(None, error.into()))?;
         let status = response.status();
         info!("{} got response from remote compactor", tag;
             "status" => ?status, "takes" => ?start_time.saturating_elapsed(), "url" => ?remote_url);
-        let body = hyper::body::to_bytes(response.into_body()).await?;
+        let body = hyper::body::to_bytes(response.into_body())
+            .await
+            .map_err(|error| {
+                attempt_error((!status.is_success()).then_some(status), error.into())
+            })?;
+        drop(in_flight);
         if !status.is_success() {
             let err_msg = String::from_utf8_lossy(body.chunk()).to_string();
-            return Err(decode_remote_compaction_error(status, err_msg, remote_url));
+            let error = decode_remote_compaction_error(status, err_msg, remote_url);
+            return Err(attempt_error(Some(status), error));
         }
         let mut cs = pb::ChangeSet::new();
         if let Err(err) = cs.merge_from_bytes(&body) {
-            return Err(RemoteCompaction(err.to_string()));
+            return Err(attempt_error(None, RemoteCompaction(err.to_string())));
         }
         Ok(cs)
     }
@@ -619,7 +739,8 @@ impl CompactionClient {
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
 /// remote compactor. Increase it when older compactors must reject new
 /// requests.
-pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
+pub const CURRENT_COMPACTOR_VERSION: u32 = 4;
+pub(crate) const FILE_COMPACTOR_VERSION: u32 = 3;
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 pub const SCHEMA_OUT_OF_DATE_ERROR_CODE: StatusCode = StatusCode::CONFLICT;
@@ -693,8 +814,13 @@ pub struct CompactionRequest {
 
     pub compaction_tp: CompactionType,
     /// Required version of remote compactor.
-    /// Must be set to `CURRENT_COMPACTOR_VERSION`.
     pub compactor_version: u32,
+
+    /// A store-selected metadata mutation that requires no file I/O. The
+    /// compaction type is `Unknown`, so older workers can decode the envelope
+    /// and reject its required version before attempting execution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_change: Option<Vec<u8>>,
 
     #[serde(rename = "safe-ts", alias = "gc-safe-point")]
     pub gc_safe_point: u64,
@@ -729,6 +855,7 @@ impl std::fmt::Debug for CompactionRequest {
             .field("file_ids", &self.file_ids)
             .field("compaction_tp", &self.compaction_tp)
             .field("compactor_version", &self.compactor_version)
+            .field("metadata_change_bytes", &self.metadata_change.as_ref().map(Vec::len))
             .field("gc_safe_point", &self.gc_safe_point)
             .field(
                 "exported_encryption_key",
@@ -1839,7 +1966,65 @@ impl Engine {
         runner.run();
     }
 
-    pub(crate) async fn compact(&self, shard: Arc<Shard>) -> Option<Result<pb::ChangeSet>> {
+    async fn compact(
+        &self,
+        shard: Arc<Shard>,
+        priority: CompactionPriority,
+        destination: CompactionDestination,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let execution = CompactionExecution {
+            destination,
+            demand: self.compaction_demand.clone(),
+            client_called: Cell::new(false),
+        };
+        BACKGROUND_COMPACTION
+            .scope(execution, async {
+                let registered = self.get_shard_with_ver(shard.id, shard.ver).ok()?;
+                if !Arc::ptr_eq(&shard, &registered) || is_compaction_blocked(shard.keyspace_id) {
+                    return None;
+                }
+                let current = shard.get_compaction_priority()?;
+                if !priority.same_operation(&current) {
+                    return None;
+                }
+                let result = self.compact_operation(&shard, current).await;
+                match result {
+                    Some(Ok(cs))
+                        if self.opts.num_local_compactors.is_some()
+                            && !BACKGROUND_COMPACTION
+                                .with(|execution| execution.client_called.get()) =>
+                    {
+                        // Eligibility and metadata selection belong to the shard.
+                        // The executor only materializes the selected ChangeSet.
+                        let req = CompactionRequest {
+                            engine_id: shard.engine_id,
+                            shard_id: shard.id,
+                            shard_ver: shard.ver,
+                            outer_start: shard.outer_start.to_vec(),
+                            outer_end: shard.outer_end.to_vec(),
+                            compactor_version: CURRENT_COMPACTOR_VERSION,
+                            metadata_change: Some(cs.write_to_bytes().unwrap()),
+                            ..Default::default()
+                        };
+                        Some(self.comp_client.compact(req).await)
+                    }
+                    result => result,
+                }
+            })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn compact_shard(&self, shard: Arc<Shard>) -> Option<Result<pb::ChangeSet>> {
+        let priority = shard.get_compaction_priority()?;
+        self.compact_operation(&shard, priority).await
+    }
+
+    async fn compact_operation(
+        &self,
+        shard: &Shard,
+        priority: CompactionPriority,
+    ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         if !shard.ready_to_compact() {
             info!("Shard {} is not ready for compaction", tag;
@@ -1852,22 +2037,22 @@ impl Engine {
         fail_point!("kvengine_compact", |_| Some(Err(
             FallbackLocalCompactorDisabled
         )));
-        match shard.get_compaction_priority() {
-            Some(CompactionPriority::L0 {
+        match priority {
+            CompactionPriority::L0 {
                 file_candidate,
                 size_triggered,
                 ..
-            }) => {
+            } => {
                 let label = l0_compaction_metrics_type(file_candidate);
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
-                self.trigger_l0_compaction(&shard, file_candidate, size_triggered)
+                self.trigger_l0_compaction(shard, file_candidate, size_triggered)
                     .await
             }
-            Some(CompactionPriority::L1Plus {
+            CompactionPriority::L1Plus {
                 cf, level, file_gc, ..
-            }) => {
+            } => {
                 let bottommost_level = shard
                     .get_data()
                     .get_cf(cf as usize)
@@ -1879,138 +2064,135 @@ impl Engine {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
-                self.trigger_l1_plus_compaction(&shard, cf, level, file_gc)
+                self.trigger_l1_plus_compaction(shard, cf, level, file_gc)
                     .await
             }
-            Some(CompactionPriority::Major { is_manual, .. }) => {
+            CompactionPriority::Major { is_manual, .. } => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_MAJOR])
                     .inc();
-                self.trigger_major_compaction(&shard, is_manual).await
+                self.trigger_major_compaction(shard, is_manual).await
             }
-            Some(CompactionPriority::DestroyRange) => {
+            CompactionPriority::DestroyRange => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_DESTROY_RANGE])
                     .inc();
-                self.destroy_range(&shard).await.transpose()
+                self.destroy_range(shard).await.transpose()
             }
-            Some(CompactionPriority::TruncateTs) => {
+            CompactionPriority::TruncateTs => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_TRUNCATE_TS])
                     .inc();
-                self.truncate_ts(&shard).await.transpose()
+                self.truncate_ts(shard).await.transpose()
             }
-            Some(CompactionPriority::TrimOverBound) => {
+            CompactionPriority::TrimOverBound => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_TRIM_OVER_BOUND])
                     .inc();
-                self.trim_over_bound(&shard).await.transpose()
+                self.trim_over_bound(shard).await.transpose()
             }
-            Some(CompactionPriority::GcLockFile) => {
+            CompactionPriority::GcLockFile => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&["gc_lock_file"])
                     .inc();
-                self.trigger_gc_lock_file(&shard).transpose()
+                let consume_ready = self.opts.num_local_compactors.is_none()
+                    || BACKGROUND_COMPACTION.try_with(|_| ()).is_err();
+                self.prepare_gc_lock_file(shard, consume_ready).transpose()
             }
-            Some(CompactionPriority::GcExtraFile) => self.trigger_gc_extra_file(&shard).transpose(),
-            Some(CompactionPriority::L0ToColumnar) => {
+            CompactionPriority::GcExtraFile => self.trigger_gc_extra_file(shard).transpose(),
+            CompactionPriority::L0ToColumnar => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_L0_TO_COLUMNAR])
                     .inc();
-                self.trigger_l0_to_columnar(&shard).await
+                self.trigger_l0_to_columnar(shard).await
             }
-            Some(CompactionPriority::ColumnarL0 { .. }) => {
+            CompactionPriority::ColumnarL0 { .. } => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L0])
                     .inc();
-                self.trigger_columnar_l0_compaction(&shard).await
+                self.trigger_columnar_l0_compaction(shard).await
             }
-            Some(CompactionPriority::ColumnarL1 { .. }) => {
+            CompactionPriority::ColumnarL1 { .. } => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L1])
                     .inc();
-                self.trigger_columnar_l1_compaction(&shard).await
+                self.trigger_columnar_l1_compaction(shard).await
             }
-            Some(CompactionPriority::ColumnarMajor {
+            CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
                 table_ids_to_clear,
                 is_manual,
                 schema_version,
-            }) => {
+            } => {
                 if is_manual {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
                         .with_label_values(&[COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL])
                         .inc();
-                    self.trigger_columnar_major_compaction_from_col(&shard, schema_version)
+                    self.trigger_columnar_major_compaction_from_col(shard, schema_version)
                         .await
                 } else {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
                         .with_label_values(&[COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST])
                         .inc();
                     self.trigger_columnar_major_compaction_from_sst(
-                        &shard,
+                        shard,
                         (table_ids_to_add, table_ids_to_clear),
                         schema_version,
                     )
                     .await
                 }
             }
-            Some(CompactionPriority::ColumnarClear) => {
+            CompactionPriority::ColumnarClear => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_COLUMNAR_CLEAR])
                     .inc();
-                self.trigger_remove_columnar_compaction(&shard).await
+                self.trigger_remove_columnar_compaction(shard).await
             }
-            Some(CompactionPriority::UpdateVectorIndex {
+            CompactionPriority::UpdateVectorIndex {
                 table_id,
                 index_id,
                 col_id,
                 rebuild,
                 ..
-            }) => {
+            } => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&["update_vector_index"])
                     .inc();
-                self.trigger_vector_index_update(&shard, table_id, index_id, col_id, rebuild)
+                self.trigger_vector_index_update(shard, table_id, index_id, col_id, rebuild)
                     .await
             }
-            Some(CompactionPriority::FtsCreateL0 {
+            CompactionPriority::FtsCreateL0 {
                 col_file_ids,
                 active_tracked_indexes,
                 snap_version,
-            }) => {
+            } => {
                 self.trigger_fts_create_l0(
-                    &shard,
+                    shard,
                     col_file_ids,
                     active_tracked_indexes,
                     snap_version,
                 )
                 .await
             }
-            Some(CompactionPriority::FtsCompactL0) => self.trigger_fts_l0_compact(&shard).await,
-            Some(CompactionPriority::FtsCompactL2 { lp_key, file_ids }) => {
-                self.trigger_fts_l2_compact(&shard, lp_key, file_ids).await
+            CompactionPriority::FtsCompactL0 => self.trigger_fts_l0_compact(shard).await,
+            CompactionPriority::FtsCompactL2 { lp_key, file_ids } => {
+                self.trigger_fts_l2_compact(shard, lp_key, file_ids).await
             }
-            Some(CompactionPriority::FtsFullCompactL2 { lp_key, .. }) => {
-                self.trigger_fts_l2_full_compact(&shard, lp_key).await
+            CompactionPriority::FtsFullCompactL2 { lp_key, .. } => {
+                self.trigger_fts_l2_full_compact(shard, lp_key).await
             }
-            Some(CompactionPriority::FtsAddIndex { new_indexes }) => {
-                self.trigger_fts_add_index(&shard, new_indexes).await
+            CompactionPriority::FtsAddIndex { new_indexes } => {
+                self.trigger_fts_add_index(shard, new_indexes).await
             }
-            Some(CompactionPriority::FtsDropIndex { dropped_indexes }) => {
-                self.trigger_fts_drop_index(&shard, dropped_indexes)
+            CompactionPriority::FtsDropIndex { dropped_indexes } => {
+                self.trigger_fts_drop_index(shard, dropped_indexes)
             }
-            Some(CompactionPriority::FtsCleanup {
+            CompactionPriority::FtsCleanup {
                 l1_file_ids,
                 l2_file_ids,
-            }) => {
-                self.trigger_fts_cleanup(&shard, l1_file_ids, l2_file_ids)
+            } => {
+                self.trigger_fts_cleanup(shard, l1_file_ids, l2_file_ids)
                     .await
-            }
-            None => {
-                info!("Shard {} is not urgent for compaction", tag);
-                store_bool(&shard.compacting, false);
-                None
             }
         }
     }
@@ -2080,6 +2262,7 @@ impl Engine {
             file_ids: vec![],
             compaction_tp: CompactionType::Unknown,
             compactor_version: self.opts.compaction_request_version,
+            metadata_change: None,
             gc_safe_point: self.get_gc_safe_point(range.keyspace_id).into_inner(),
             exported_encryption_key,
             exported_encryption_meta,
@@ -2561,7 +2744,11 @@ impl Engine {
         Ok(res_cs)
     }
 
-    pub(crate) fn trigger_gc_lock_file(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+    fn prepare_gc_lock_file(
+        &self,
+        shard: &Shard,
+        consume_ready: bool,
+    ) -> Result<Option<pb::ChangeSet>> {
         if !shard.get_initial_flushed() {
             // For commit merge, the persisted_version may increased by source region and do
             // not ensure that all the commit entry for the lock files has been flushed.
@@ -2608,8 +2795,10 @@ impl Engine {
                             // gc list. It will not be used for recovery, so we can safely remove
                             // it.
                             ready_gc_lock_files.push(gc_lock_cf_file);
-                            info!("{} add new ready {}", tag, gc_lock_cf_file);
-                            old_file.remove();
+                            if consume_ready {
+                                info!("{} add new ready {}", tag, gc_lock_cf_file);
+                                old_file.remove();
+                            }
                         }
                     }
                     Entry::Vacant(e) => {
@@ -4856,6 +5045,148 @@ pub(crate) enum CompactionPriority {
 }
 
 impl CompactionPriority {
+    // Ordering compares only scores; retry state belongs to the underlying
+    // operation, even when its score changes.
+    fn same_operation(&self, other: &Self) -> bool {
+        use CompactionPriority::*;
+        fn same_targets<T: Eq + Hash>(left: &[T], right: &[T]) -> bool {
+            left == right || left.iter().collect::<HashSet<_>>() == right.iter().collect()
+        }
+        match (self, other) {
+            (
+                L0 {
+                    size_triggered,
+                    file_candidate,
+                    ..
+                },
+                L0 {
+                    size_triggered: other_size_triggered,
+                    file_candidate: other_candidate,
+                    ..
+                },
+            ) => (size_triggered, file_candidate) == (other_size_triggered, other_candidate),
+            (
+                L1Plus {
+                    cf, level, file_gc, ..
+                },
+                L1Plus {
+                    cf: other_cf,
+                    level: other_level,
+                    file_gc: other_file_gc,
+                    ..
+                },
+            ) => (cf, level, file_gc) == (other_cf, other_level, other_file_gc),
+            (
+                Major { is_manual, .. },
+                Major {
+                    is_manual: other_manual,
+                    ..
+                },
+            ) => is_manual == other_manual,
+            (
+                ColumnarMajor {
+                    table_ids_to_add,
+                    table_ids_to_clear,
+                    is_manual,
+                    schema_version,
+                },
+                ColumnarMajor {
+                    table_ids_to_add: other_add,
+                    table_ids_to_clear: other_clear,
+                    is_manual: other_manual,
+                    schema_version: other_version,
+                },
+            ) => {
+                (is_manual, schema_version) == (other_manual, other_version)
+                    && same_targets(table_ids_to_add, other_add)
+                    && same_targets(table_ids_to_clear, other_clear)
+            }
+            (
+                UpdateVectorIndex {
+                    table_id,
+                    index_id,
+                    col_id,
+                    rebuild,
+                    ..
+                },
+                UpdateVectorIndex {
+                    table_id: other_table,
+                    index_id: other_index,
+                    col_id: other_col,
+                    rebuild: other_rebuild,
+                    ..
+                },
+            ) => {
+                (table_id, index_id, col_id, rebuild)
+                    == (other_table, other_index, other_col, other_rebuild)
+            }
+            (
+                FtsCreateL0 {
+                    col_file_ids,
+                    active_tracked_indexes,
+                    snap_version,
+                },
+                FtsCreateL0 {
+                    col_file_ids: other_files,
+                    active_tracked_indexes: other_indexes,
+                    snap_version: other_version,
+                },
+            ) => {
+                snap_version == other_version
+                    && same_targets(col_file_ids, other_files)
+                    && same_targets(active_tracked_indexes, other_indexes)
+            }
+            (
+                FtsAddIndex {
+                    new_indexes: indexes,
+                },
+                FtsAddIndex { new_indexes: other },
+            )
+            | (
+                FtsDropIndex {
+                    dropped_indexes: indexes,
+                },
+                FtsDropIndex {
+                    dropped_indexes: other,
+                },
+            ) => same_targets(indexes, other),
+            (
+                FtsCompactL2 { lp_key, file_ids },
+                FtsCompactL2 {
+                    lp_key: other_key,
+                    file_ids: other_files,
+                },
+            ) => lp_key == other_key && same_targets(file_ids, other_files),
+            (
+                FtsFullCompactL2 { lp_key, .. },
+                FtsFullCompactL2 {
+                    lp_key: other_key, ..
+                },
+            ) => lp_key == other_key,
+            (
+                FtsCleanup {
+                    l1_file_ids,
+                    l2_file_ids,
+                },
+                FtsCleanup {
+                    l1_file_ids: other_l1,
+                    l2_file_ids: other_l2,
+                },
+            ) => same_targets(l1_file_ids, other_l1) && same_targets(l2_file_ids, other_l2),
+            (DestroyRange, DestroyRange)
+            | (TruncateTs, TruncateTs)
+            | (TrimOverBound, TrimOverBound)
+            | (GcLockFile, GcLockFile)
+            | (GcExtraFile, GcExtraFile)
+            | (L0ToColumnar, L0ToColumnar)
+            | (ColumnarL0 { .. }, ColumnarL0 { .. })
+            | (ColumnarL1 { .. }, ColumnarL1 { .. })
+            | (ColumnarClear, ColumnarClear)
+            | (FtsCompactL0, FtsCompactL0) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn score(&self) -> f64 {
         match self {
             CompactionPriority::L0 { score, .. } => *score,
@@ -5454,7 +5785,26 @@ async fn inplace_compact(
 
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
-    if req.compactor_version != CURRENT_COMPACTOR_VERSION {
+    if let Some(bytes) = &req.metadata_change {
+        if req.compactor_version != CURRENT_COMPACTOR_VERSION
+            || !matches!(req.compaction_tp, CompactionType::Unknown)
+        {
+            return Err(CompactionNotRetryable(
+                "invalid metadata-only compaction request".into(),
+            ));
+        }
+        let cs: pb::ChangeSet = protobuf::parse_from_bytes(bytes)
+            .map_err(|error| CompactionNotRetryable(error.to_string()))?;
+        if cs.shard_id != req.shard_id || cs.shard_ver != req.shard_ver {
+            return Err(CompactionNotRetryable(
+                "invalid metadata-only compaction shard".into(),
+            ));
+        }
+        return Ok(cs);
+    }
+    if req.compactor_version != FILE_COMPACTOR_VERSION
+        && req.compactor_version != CURRENT_COMPACTOR_VERSION
+    {
         return Err(CompactionNotRetryable(format!(
             "invalid compactor_version {}",
             req.compactor_version
@@ -5513,7 +5863,9 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
         CompactionType::FtsCleanup(fts_cleanup_req) => {
             cs.set_fts_update(fts_cleanup(ctx, fts_cleanup_req).await?);
         }
-        CompactionType::Unknown => unreachable!(),
+        CompactionType::Unknown => {
+            return Err(CompactionNotRetryable("unknown compaction type".into()));
+        }
     }
     Ok(cs)
 }
@@ -9217,9 +9569,17 @@ pub(crate) enum CompactMsg {
     /// The shard is ready to be compacted / destroyed range / truncated ts.
     Compact(IdVer),
 
+    RetryFailed {
+        id_ver: IdVer,
+        observed_at: StdInstant,
+    },
+
+    RouteChanged,
+
     /// Compaction finished.
     Finish {
         task_id: u64,
+        attempt_id: u64,
         id_ver: IdVer,
         // This variant is too large(256 bytes). Box it to reduce size.
         result: Box<Option<Result<pb::ChangeSet>>>,
@@ -9242,7 +9602,10 @@ pub(crate) enum CompactMsg {
     /// compactions.
     ///
     /// `seq` is the maximum log index sequence of scheduled compactions.
-    Pause { id_ver: IdVer, seq: u64 },
+    Pause {
+        id_ver: IdVer,
+        seq: u64,
+    },
 
     /// Resume compaction for previously blocked keyspace shards.
     UnblockKeyspace,
@@ -9252,8 +9615,29 @@ pub(crate) enum CompactMsg {
 }
 
 struct RunningCompaction {
-    task_id: u64,
+    task: PendingCompaction,
+    attempt_id: u64,
+    destination: CompactionDestination,
     obsolete: bool,
+}
+
+enum RemoteRetry {
+    Initial,
+    Backoff {
+        next_send: StdInstant,
+        backoff: ExponentialBackoff,
+        // Legacy routing sticks to an endpoint on ordinary failures, as long
+        // as the endpoint still exists when the next send is admitted.
+        preferred: Option<RemoteCompactor>,
+    },
+    LocalOnly,
+}
+
+struct PendingCompaction {
+    task_id: u64,
+    priority: CompactionPriority,
+    retry: RemoteRetry,
+    pending_since: Option<StdInstant>,
 }
 
 pub(crate) struct CompactRunner {
@@ -9266,6 +9650,7 @@ pub(crate) struct CompactRunner {
     /// may arrive and conflict with the new tasks. So we use task_id to
     /// detect and discard obsolete tasks.
     task_id: u64,
+    attempt_id: u64,
     /// `running` contains spawned compaction tasks that still occupy compaction
     /// concurrency. A task can become obsolete after `Clear`, but it must keep
     /// its slot until `Finish` because the spawned future is still executing.
@@ -9273,9 +9658,11 @@ pub(crate) struct CompactRunner {
     /// `notified` contains shards that have finished a compaction job and been
     /// notified to apply it.
     notified: HashSet<IdVer>,
-    /// `pending` contains shards that want to do compaction but the job queue
-    /// is full now.
-    pending: HashSet<IdVer>,
+    pending: HashMap<IdVer, PendingCompaction>,
+    // Index only entries that contribute to scaler demand.
+    remote_demand: BTreeSet<(StdInstant, u64)>,
+    retry_deadline: Option<StdInstant>,
+    ended_remote: HashMap<IdVer, (CompactionPriority, StdInstant)>,
     /// `paused_seq` is used to indicate that compaction should be paused until
     /// `Shard::meta_seq >= paused_seq`.
     paused_seq: HashMap<IdVer, u64>,
@@ -9302,9 +9689,13 @@ impl CompactRunner {
             engine,
             rx,
             task_id: 0,
+            attempt_id: 0,
             running: Default::default(),
             notified: Default::default(),
             pending: Default::default(),
+            remote_demand: Default::default(),
+            retry_deadline: None,
+            ended_remote: Default::default(),
             paused_seq: Default::default(),
             blocked: Default::default(),
             thread_pool,
@@ -9312,17 +9703,52 @@ impl CompactRunner {
     }
 
     fn run(&mut self) {
-        while let Ok(msg) = self.rx.recv() {
+        loop {
+            let msg = match self.retry_deadline {
+                None => match self.rx.recv() {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                },
+                Some(deadline) => match self
+                    .rx
+                    .recv_timeout(deadline.saturating_duration_since(StdInstant::now()))
+                {
+                    Ok(msg) => msg,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.schedule_pending_compaction();
+                        continue;
+                    }
+                },
+            };
             match msg {
-                CompactMsg::Compact(id_ver) => self.compact(id_ver),
+                CompactMsg::Compact(id_ver) => {
+                    self.enqueue(id_ver, None);
+                    self.schedule_pending_compaction();
+                }
+                CompactMsg::RetryFailed {
+                    id_ver,
+                    observed_at,
+                } => {
+                    self.enqueue(id_ver, Some(observed_at));
+                    self.schedule_pending_compaction();
+                }
+                CompactMsg::RouteChanged => {
+                    self.refresh_pending();
+                    self.schedule_pending_compaction();
+                }
 
                 CompactMsg::Finish {
                     task_id,
+                    attempt_id,
                     id_ver,
                     result,
-                } => self.compaction_finished(id_ver, task_id, *result),
+                } => self.compaction_finished(id_ver, task_id, attempt_id, *result),
 
-                CompactMsg::Applied(id_ver) => self.compaction_applied(id_ver),
+                CompactMsg::Applied(id_ver) => {
+                    self.compaction_applied(id_ver);
+                    self.schedule_pending_compaction();
+                }
 
                 CompactMsg::Clear(id_ver) => self.clear(id_ver),
 
@@ -9338,6 +9764,14 @@ impl CompactRunner {
                         old_seq,
                         seq
                     );
+                    if self
+                        .engine
+                        .get_shard_with_ver(id_ver.id, id_ver.ver)
+                        .is_ok_and(|shard| shard.get_meta_sequence() < seq)
+                    {
+                        self.remove_pending(id_ver);
+                    }
+                    self.schedule_pending_compaction();
                 }
 
                 CompactMsg::UnblockKeyspace => self.schedule_unblocked_compaction(),
@@ -9353,24 +9787,50 @@ impl CompactRunner {
         }
     }
 
-    fn compact(&mut self, id_ver: IdVer) {
+    fn enqueue(&mut self, id_ver: IdVer, observed_at: Option<StdInstant>) {
         // The shard is compacting, and following compaction will be trigger after
         // apply.
         if self.is_compacting(id_ver) {
             return;
         }
-        if self.is_full() {
-            self.pending.insert(id_ver);
+        let Some((_, priority)) = self.eligible_operation(id_ver) else {
+            self.remove_pending(id_ver);
+            self.ended_remote.remove(&id_ver);
             return;
-        }
-
-        let shard = match self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-            Ok(shard) => shard,
-            Err(_) => {
-                self.pending.remove(&id_ver);
+        };
+        if let Some((ended_priority, ended_at)) = self.ended_remote.get(&id_ver) {
+            if ended_priority.same_operation(&priority)
+                && observed_at.is_none_or(|time| time <= *ended_at)
+            {
                 return;
             }
-        };
+            self.ended_remote.remove(&id_ver);
+        }
+        if let Some(pending) = self.pending.get_mut(&id_ver) {
+            if pending.priority.same_operation(&priority) {
+                pending.priority = priority;
+                return;
+            }
+        }
+        self.remove_pending(id_ver);
+        self.task_id += 1;
+        self.insert_pending(
+            id_ver,
+            PendingCompaction {
+                task_id: self.task_id,
+                priority,
+                retry: RemoteRetry::Initial,
+                pending_since: None,
+            },
+        );
+    }
+
+    fn eligible_operation(&mut self, id_ver: IdVer) -> Option<(Arc<Shard>, CompactionPriority)> {
+        let shard = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
+        if !shard.ready_to_compact() {
+            return None;
+        }
+        let priority = shard.get_compaction_priority()?;
         if is_compaction_blocked(shard.keyspace_id) {
             self.blocked
                 .entry(shard.keyspace_id)
@@ -9378,29 +9838,50 @@ impl CompactRunner {
                 .insert(id_ver);
             let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
             info!("{} compaction blocked", tag);
-            return;
+            return None;
         }
         if self.is_paused(id_ver, shard.get_meta_sequence()) {
-            return;
+            return None;
         }
+        if self.engine.opts.num_local_compactors.is_some() {
+            let eligible = match priority {
+                CompactionPriority::GcLockFile => self.engine.prepare_gc_lock_file(&shard, false),
+                CompactionPriority::GcExtraFile => self.engine.trigger_gc_extra_file(&shard),
+                _ => return Some((shard, priority)),
+            };
+            eligible.ok().flatten()?;
+        }
+        Some((shard, priority))
+    }
 
-        self.task_id += 1;
-        let task_id = self.task_id;
+    fn launch(
+        &mut self,
+        shard: Arc<Shard>,
+        task: PendingCompaction,
+        destination: CompactionDestination,
+    ) {
+        let id_ver = shard.id_ver();
+        let task_id = task.task_id;
+        let priority = task.priority.clone();
+        self.attempt_id += 1;
+        let attempt_id = self.attempt_id;
         self.running.insert(
             id_ver,
             RunningCompaction {
-                task_id,
+                task,
+                attempt_id,
+                destination: destination.clone(),
                 obsolete: false,
             },
         );
-        self.pending.remove(&id_ver); // Remove from pending if it's there.
         let engine = self.engine.clone();
         self.thread_pool
             .spawn(tikv_util::init_task_local(async move {
                 tikv_util::set_current_region(id_ver.id);
-                let result = Box::new(engine.compact(shard).await);
+                let result = Box::new(engine.compact(shard, priority, destination).await);
                 engine.send_compact_msg(CompactMsg::Finish {
                     task_id,
+                    attempt_id,
                     id_ver,
                     result,
                 });
@@ -9411,29 +9892,34 @@ impl CompactRunner {
         &mut self,
         id_ver: IdVer,
         task_id: u64,
+        attempt_id: u64,
         result: Option<Result<pb::ChangeSet>>,
     ) {
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
-        let obsolete = match self.running.get(&id_ver) {
-            Some(running) if running.task_id == task_id => running.obsolete,
+        match self.running.get(&id_ver) {
+            Some(running)
+                if running.task.task_id == task_id && running.attempt_id == attempt_id => {}
             _ => {
                 info!(
                     "shard {} discard old term compaction result {:?}",
                     tag, result
                 );
+                self.schedule_pending_compaction();
                 return;
             }
-        };
-        self.running.remove(&id_ver);
-        if obsolete {
+        }
+        let running = self.running.remove(&id_ver).unwrap();
+        let shard = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver).ok();
+        let Some(shard) = shard.filter(|shard| !running.obsolete && shard.is_active()) else {
             info!(
                 "shard {} discard obsolete compaction result {:?}",
                 tag, result
             );
             self.schedule_pending_compaction();
             return;
-        }
+        };
 
+        let mut immediate_local_retry = false;
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
@@ -9449,10 +9935,29 @@ impl CompactRunner {
                             .inc_by(converted_kv_bytes);
                     }
                 }
-                self.engine.handle_compact_response(resp);
+                if self.engine.opts.num_local_compactors.is_some()
+                    && matches!(running.task.priority, CompactionPriority::GcLockFile)
+                {
+                    // Keep the flush eligibility record across remote attempts.
+                    // Once we propose the deletion, use the existing GC lifecycle.
+                    let mut ops = shard.pending_ops.wl();
+                    let gc = resp.get_compaction();
+                    for file in gc.top_deletes.iter().chain(&gc.bottom_deletes) {
+                        ops.gc_lock_files.remove(file);
+                    }
+                }
                 self.notified.insert(id_ver);
-                self.schedule_pending_compaction();
+                self.engine.handle_compact_response(resp);
                 false
+            }
+            Some(Err(RemoteCompactionAttempt { status, source })) => {
+                immediate_local_retry =
+                    self.remote_attempt_failed(id_ver, running, status, &source);
+                true
+            }
+            Some(Err(RemoteCompactionRouteChanged)) => {
+                self.requeue_matching_operation(id_ver, running.task);
+                true
             }
             Some(Err(FallbackLocalCompactorDisabled)) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
@@ -9474,12 +9979,9 @@ impl CompactRunner {
                     .inc();
                 error!("shard {} decode row to columnar failed {}", tag, info);
                 if info.schema_ver > 0 {
-                    if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                        shard.set_outdated_schema_ver(info.schema_ver);
-                        self.engine.refresh_shard_states(&shard);
-                    }
+                    shard.set_outdated_schema_ver(info.schema_ver);
+                    self.engine.refresh_shard_states(&shard);
                 }
-                self.schedule_pending_compaction();
                 true
             }
             Some(Err(e)) => {
@@ -9487,8 +9989,8 @@ impl CompactRunner {
                     .with_label_values(&["failure"])
                     .inc();
                 error!("shard {} compaction failed {}, retrying", tag, e);
-                self.compact(id_ver);
-                false
+                self.requeue_matching_operation(id_ver, running.task);
+                true
             }
             None => {
                 ENGINE_COMPACTION_RESULT_COUNTER
@@ -9497,19 +9999,127 @@ impl CompactRunner {
                 info!("shard {} got empty compaction result", tag);
                 // The compaction result can be none under complex situations. To avoid
                 // compaction not making progress, we trigger it actively.
-                if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    self.engine.refresh_shard_states(&shard);
-                }
-                self.schedule_pending_compaction();
+                self.engine.refresh_shard_states(&shard);
                 true
             }
         };
         if need_reset_compacting {
-            let shard = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver).ok();
-            if let Some(shard) = shard {
-                store_bool(&shard.compacting, false);
+            store_bool(&shard.compacting, false);
+        }
+        self.schedule_pending_compaction();
+        if immediate_local_retry
+            && self
+                .pending
+                .get(&id_ver)
+                .is_some_and(|task| task.task_id == task_id)
+        {
+            let task = self.remove_pending(id_ver).unwrap();
+            self.end_remote_attempt(id_ver, task.priority);
+        }
+    }
+
+    fn requeue_matching_operation(&mut self, id_ver: IdVer, mut task: PendingCompaction) {
+        if let Some((_, priority)) = self.eligible_operation(id_ver) {
+            if task.priority.same_operation(&priority) {
+                task.priority = priority;
+                self.insert_pending(id_ver, task);
+            } else {
+                self.enqueue(id_ver, None);
             }
         }
+    }
+
+    /// Returns whether a local slot must be available in this scheduling pass
+    /// because the remote budget is spent and waiting for fallback is disabled.
+    fn remote_attempt_failed(
+        &mut self,
+        id_ver: IdVer,
+        running: RunningCompaction,
+        status: Option<StatusCode>,
+        error: &Error,
+    ) -> bool {
+        let RunningCompaction {
+            mut task,
+            destination,
+            ..
+        } = running;
+        let CompactionDestination::Remote(remote) = destination else {
+            unreachable!("only remote requests return remote attempt errors");
+        };
+        let Some((_, priority)) = self.eligible_operation(id_ver) else {
+            return false;
+        };
+        if !task.priority.same_operation(&priority) {
+            self.enqueue(id_ver, None);
+            return false;
+        }
+        task.priority = priority;
+        let local_first = self.engine.opts.num_local_compactors.is_some();
+        let allow_fallback = self.engine.comp_client.allow_fallback_local;
+        let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
+        warn!("{} remote compaction attempt failed", tag;
+            "status" => ?status, "url" => &remote.remote_url, "error" => %error);
+        if status == Some(INCOMPATIBLE_COMPACTOR_ERROR_CODE) {
+            if allow_fallback {
+                task.retry = RemoteRetry::LocalOnly;
+                self.insert_pending(id_ver, task);
+            } else {
+                self.end_remote_attempt(id_ver, task.priority);
+            }
+            return false;
+        }
+        if local_first
+            && status.is_some_and(|status| {
+                !matches!(
+                    status,
+                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::INTERNAL_SERVER_ERROR
+                )
+            })
+        {
+            self.end_remote_attempt(id_ver, task.priority);
+            return false;
+        }
+
+        let mut backoff = match task.retry {
+            RemoteRetry::Initial => {
+                ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(10), 5)
+            }
+            RemoteRetry::Backoff { backoff, .. } => backoff,
+            RemoteRetry::LocalOnly => unreachable!(),
+        };
+        match backoff.next_delay() {
+            Ok(delay) => {
+                let mut preferred = None;
+                if !local_first && status != Some(StatusCode::SERVICE_UNAVAILABLE) {
+                    if !remote.permanent && backoff.current_attempts().is_multiple_of(3) {
+                        self.engine.comp_client.delete_remote_compactor(&remote);
+                    } else {
+                        preferred = Some(remote);
+                    }
+                }
+                task.retry = RemoteRetry::Backoff {
+                    next_send: StdInstant::now() + delay,
+                    backoff,
+                    preferred,
+                };
+                self.insert_pending(id_ver, task);
+                false
+            }
+            Err(_) if allow_fallback || local_first && self.has_local_slot() => {
+                task.retry = RemoteRetry::LocalOnly;
+                self.insert_pending(id_ver, task);
+                !allow_fallback
+            }
+            Err(_) => {
+                self.end_remote_attempt(id_ver, task.priority);
+                false
+            }
+        }
+    }
+
+    fn end_remote_attempt(&mut self, id_ver: IdVer, priority: CompactionPriority) {
+        self.ended_remote
+            .insert(id_ver, (priority, StdInstant::now()));
     }
 
     fn columnar_sync_bytes_to_report(
@@ -9542,35 +10152,141 @@ impl CompactRunner {
             running.obsolete = true;
         }
         self.notified.remove(&id_ver);
-        self.pending.remove(&id_ver);
+        self.remove_pending(id_ver);
+        self.ended_remote.remove(&id_ver);
         self.schedule_pending_compaction()
     }
 
     fn schedule_pending_compaction(&mut self) {
-        while let Some(id_ver) = self.pick_highest_pri_pending_shard() {
-            if self.is_full() {
+        self.retry_deadline = None;
+        while !self.is_full() {
+            let local_first = self.engine.opts.num_local_compactors.is_some();
+            let local_free = self.has_local_slot();
+            if local_first
+                && !local_free
+                && self.engine.comp_client.configured_compactor().is_none()
+            {
                 break;
             }
-            self.pending.remove(&id_ver);
-            self.compact(id_ver);
+            let Some(id_ver) = self.highest_runnable(local_first, local_free, StdInstant::now())
+            else {
+                break;
+            };
+            let Some((shard, priority)) = self.eligible_operation(id_ver) else {
+                self.remove_pending(id_ver);
+                continue;
+            };
+            let pending = &self.pending[&id_ver];
+            if !pending.priority.same_operation(&priority) || pending.priority != priority {
+                self.enqueue(id_ver, None);
+                continue;
+            }
+            let destination = if local_first {
+                if local_free {
+                    CompactionDestination::Local
+                } else {
+                    let Some(remote) = self.engine.comp_client.configured_compactor() else {
+                        break;
+                    };
+                    CompactionDestination::Remote(remote)
+                }
+            } else {
+                let remote = match &pending.retry {
+                    RemoteRetry::Initial => self.engine.comp_client.select_legacy_compactor(None),
+                    RemoteRetry::Backoff { preferred, .. } => self
+                        .engine
+                        .comp_client
+                        .select_legacy_compactor(preferred.as_ref()),
+                    RemoteRetry::LocalOnly => None,
+                };
+                match remote {
+                    Some(remote) => CompactionDestination::Remote(remote),
+                    None if matches!(
+                        pending.retry,
+                        RemoteRetry::Initial | RemoteRetry::LocalOnly
+                    ) || self.engine.comp_client.allow_fallback_local =>
+                    {
+                        CompactionDestination::Local
+                    }
+                    None => {
+                        let task = self.remove_pending(id_ver).unwrap();
+                        self.end_remote_attempt(id_ver, task.priority);
+                        continue;
+                    }
+                }
+            };
+            let task = self.remove_pending(id_ver).unwrap();
+            self.publish_demand();
+            self.launch(shard, task, destination);
         }
+        self.publish_demand();
     }
 
-    fn pick_highest_pri_pending_shard(&mut self) -> Option<IdVer> {
-        let engine = self.engine.clone();
-        self.pending
-            .retain(|id_ver| engine.get_shard_with_ver(id_ver.id, id_ver.ver).is_ok());
-
-        // Find the shard with highest compaction priority.
+    fn highest_runnable(
+        &mut self,
+        local_first: bool,
+        local_free: bool,
+        now: StdInstant,
+    ) -> Option<IdVer> {
+        self.retry_deadline = None;
+        let deadline = &mut self.retry_deadline;
         self.pending
             .iter()
-            .max_by_key(|&&id_ver| {
-                self.engine
-                    .get_shard_with_ver(id_ver.id, id_ver.ver)
-                    .ok()
-                    .and_then(|shard| shard.get_compaction_priority())
+            .filter(|(_, task)| match task.retry {
+                _ if local_first && local_free => true,
+                RemoteRetry::Initial => true,
+                RemoteRetry::LocalOnly => !local_first,
+                RemoteRetry::Backoff { next_send, .. } if next_send > now => {
+                    *deadline = Some(deadline.map_or(next_send, |prev| next_send.min(prev)));
+                    false
+                }
+                RemoteRetry::Backoff { .. } => true,
             })
-            .copied()
+            .max_by(|(_, left), (_, right)| left.priority.cmp(&right.priority))
+            .map(|(&id_ver, _)| id_ver)
+    }
+
+    fn has_local_slot(&self) -> bool {
+        self.engine.opts.num_local_compactors.is_some_and(|limit| {
+            self.running
+                .values()
+                .filter(|work| matches!(work.destination, CompactionDestination::Local))
+                .count()
+                < limit
+        })
+    }
+
+    fn insert_pending(&mut self, id_ver: IdVer, mut task: PendingCompaction) {
+        if self
+            .engine
+            .opts
+            .num_local_compactors
+            .is_some_and(|limit| limit < self.engine.opts.num_compactors)
+            && !matches!(task.retry, RemoteRetry::LocalOnly)
+        {
+            let since = StdInstant::now();
+            task.pending_since = Some(since);
+            self.remote_demand.insert((since, task.task_id));
+        }
+        let previous = self.pending.insert(id_ver, task);
+        debug_assert!(previous.is_none());
+    }
+
+    fn remove_pending(&mut self, id_ver: IdVer) -> Option<PendingCompaction> {
+        let mut task = self.pending.remove(&id_ver)?;
+        if let Some(since) = task.pending_since.take() {
+            self.remote_demand.remove(&(since, task.task_id));
+        }
+        Some(task)
+    }
+
+    fn publish_demand(&self) {
+        if let Some(demand) = &self.engine.compaction_demand {
+            demand.publish_pending(
+                self.remote_demand.len(),
+                self.remote_demand.first().map(|entry| entry.0),
+            );
+        }
     }
 
     fn is_full(&self) -> bool {
@@ -9598,19 +10314,26 @@ impl CompactRunner {
         }
     }
 
-    fn schedule_unblocked_compaction(&mut self) {
-        if self.blocked.is_empty() {
-            return;
+    fn refresh_pending(&mut self) {
+        let pending: Vec<_> = self.pending.keys().copied().collect();
+        for id_ver in pending {
+            self.enqueue(id_ver, None);
         }
-        for (_, blocked_ids) in self
+    }
+
+    fn schedule_unblocked_compaction(&mut self) {
+        // A recovery-mode update can also newly block pending shards, even
+        // when no execution slot is available to revalidate them at launch.
+        self.refresh_pending();
+        let unblocked: Vec<_> = self
             .blocked
             .extract_if(|keyspace_id, _| !is_compaction_blocked(*keyspace_id))
-        {
-            for id_ver in blocked_ids {
-                let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
-                info!("{} compaction unblocked", tag);
-                self.pending.insert(id_ver);
-            }
+            .flat_map(|(_, blocked_ids)| blocked_ids)
+            .collect();
+        for id_ver in unblocked {
+            let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
+            info!("{} compaction unblocked", tag);
+            self.enqueue(id_ver, None);
         }
         self.schedule_pending_compaction();
     }
@@ -9912,6 +10635,63 @@ mod tests {
         );
     }
 
+    fn running_compaction(
+        task_id: u64,
+        attempt_id: u64,
+        destination: CompactionDestination,
+        obsolete: bool,
+    ) -> RunningCompaction {
+        RunningCompaction {
+            task: PendingCompaction {
+                task_id,
+                priority: CompactionPriority::Major {
+                    score: 2.0,
+                    is_manual: true,
+                },
+                retry: RemoteRetry::Initial,
+                pending_since: None,
+            },
+            attempt_id,
+            destination,
+            obsolete,
+        }
+    }
+
+    #[test]
+    fn test_legacy_retry_rechecks_endpoints_after_route_updates() {
+        let (engine, _) = crate::test_engine::new_test_engine_api_v2();
+        let client = &engine.comp_client;
+        let first = "http://worker-a/compact".to_owned();
+        let replacement = "http://worker-b/compact".to_owned();
+        assert!(client.set_configured_compactor(first.clone()));
+        let previously_selected = client.select_legacy_compactor(None).unwrap();
+        assert_eq!(previously_selected.remote_url, first);
+        assert!(client.set_configured_compactor(replacement.clone()));
+        assert_eq!(
+            client
+                .select_legacy_compactor(Some(&previously_selected))
+                .unwrap()
+                .remote_url,
+            replacement,
+        );
+        assert!(client.set_configured_compactor(String::new()));
+        assert!(
+            client
+                .select_legacy_compactor(Some(&previously_selected))
+                .is_none()
+        );
+
+        assert!(client.add_remote_compactor(replacement.clone()));
+        assert!(client.configured_compactor().is_none());
+        assert_eq!(
+            client
+                .select_legacy_compactor(Some(&previously_selected))
+                .unwrap()
+                .remote_url,
+            replacement,
+        );
+    }
+
     #[test]
     fn test_clear_keeps_running_slot_until_finish() {
         let (engine, _) =
@@ -9924,10 +10704,7 @@ mod tests {
 
         runner.running.insert(
             id_ver,
-            RunningCompaction {
-                task_id: 1,
-                obsolete: false,
-            },
+            running_compaction(1, 2, CompactionDestination::Local, false),
         );
         assert!(runner.is_full());
 
@@ -9935,10 +10712,120 @@ mod tests {
         assert!(runner.is_full());
         assert!(runner.running.get(&id_ver).unwrap().obsolete);
 
-        runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
+        runner.compaction_finished(id_ver, 1, 1, Some(Ok(pb::ChangeSet::new())));
+        assert!(runner.is_full());
+        runner.compaction_finished(id_ver, 1, 2, Some(Ok(pb::ChangeSet::new())));
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
+    }
+
+    #[test]
+    fn test_remote_backoff_retains_budget_but_does_not_hold_slot() {
+        for allow_fallback in [false, true] {
+            let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
+                false,
+                4096,
+                "",
+                |opts| {
+                    opts.num_compactors = 2;
+                    opts.num_local_compactors = Some(1);
+                    opts.allow_fallback_local = allow_fallback;
+                },
+            );
+            let shard = engine.get_shard(1).unwrap();
+            shard.set_active(true);
+            store_bool(&shard.initial_flushed, true);
+            shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE);
+            shard.refresh_states();
+            let id_ver = shard.id_ver();
+            let (_tx, rx) = tikv_util::mpsc::unbounded();
+            let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+            runner.running.insert(
+                IdVer::new(42, 1),
+                running_compaction(0, 0, CompactionDestination::Local, false),
+            );
+            runner.enqueue(id_ver, None);
+            let task_id = runner.pending[&id_ver].task_id;
+            let remote = RemoteCompactor::new("http://worker/compact".into(), true);
+            for (attempt, status) in [
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ]
+            .iter()
+            .copied()
+            .cycle()
+            .take(6)
+            .enumerate()
+            {
+                let mut work = running_compaction(
+                    task_id,
+                    attempt as u64 + 1,
+                    CompactionDestination::Remote(remote.clone()),
+                    false,
+                );
+                work.task = runner.remove_pending(id_ver).unwrap();
+                runner.running.insert(id_ver, work);
+                runner.compaction_finished(
+                    id_ver,
+                    task_id,
+                    attempt as u64 + 1,
+                    Some(Err(RemoteCompactionAttempt {
+                        status: Some(status),
+                        source: Box::new(RemoteCompaction("worker error".into())),
+                    })),
+                );
+                assert!(!runner.is_full());
+                if attempt == 5 {
+                    break;
+                }
+                let pending = &runner.pending[&id_ver];
+                let RemoteRetry::Backoff {
+                    next_send,
+                    ref backoff,
+                    ..
+                } = pending.retry
+                else {
+                    panic!("retry must retain its deadline");
+                };
+                let since = pending.pending_since;
+                assert!(since.is_some());
+                assert_eq!(backoff.current_attempts(), attempt + 1);
+                runner.enqueue(id_ver, None);
+                assert_eq!(runner.pending[&id_ver].pending_since, since);
+                assert_eq!(
+                    runner.highest_runnable(true, false, next_send - Duration::from_millis(1)),
+                    None
+                );
+                assert_eq!(
+                    runner.highest_runnable(true, true, next_send - Duration::from_millis(1)),
+                    Some(id_ver)
+                );
+                assert_eq!(
+                    runner.highest_runnable(true, false, next_send),
+                    Some(id_ver)
+                );
+            }
+
+            assert!(runner.remote_demand.is_empty());
+            if allow_fallback {
+                assert!(matches!(
+                    runner.pending[&id_ver].retry,
+                    RemoteRetry::LocalOnly
+                ));
+            } else {
+                let (_, ended_at) = runner.ended_remote[&id_ver];
+                runner.enqueue(id_ver, None);
+                runner.enqueue(id_ver, Some(ended_at));
+                assert!(!runner.pending.contains_key(&id_ver));
+                runner.enqueue(id_ver, Some(ended_at + Duration::from_millis(1)));
+                assert!(matches!(
+                    runner.pending[&id_ver].retry,
+                    RemoteRetry::Initial
+                ));
+                assert_ne!(runner.pending[&id_ver].task_id, task_id);
+            }
+        }
     }
 
     #[test]
@@ -9970,10 +10857,11 @@ mod tests {
             assert_eq!(runner.columnar_sync_bytes_to_report(id_ver, &result), None);
             shard.set_active(true);
             for (task_id, obsolete) in [(1, true), (2, false)] {
-                runner
-                    .running
-                    .insert(id_ver, RunningCompaction { task_id, obsolete });
-                runner.compaction_finished(id_ver, task_id, Some(Ok(result.clone())));
+                runner.running.insert(
+                    id_ver,
+                    running_compaction(task_id, task_id, CompactionDestination::Local, obsolete),
+                );
+                runner.compaction_finished(id_ver, task_id, task_id, Some(Ok(result.clone())));
                 let family = prometheus::gather().into_iter().find(|family| {
                     family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"
                 });
@@ -10005,6 +10893,7 @@ mod tests {
             file_ids: (1000..1016).collect(),
             compaction_tp: CompactionType::Unknown,
             compactor_version: CURRENT_COMPACTOR_VERSION,
+            metadata_change: None,
             gc_safe_point: 0,
             exported_encryption_key: vec![],
             exported_encryption_meta: vec![],

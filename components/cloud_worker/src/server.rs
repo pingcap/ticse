@@ -656,7 +656,8 @@ async fn execute_remote_compaction(
             .unwrap());
     }
 
-    if comp_req.input_size == 0 {
+    let metadata_only = comp_req.metadata_change.is_some();
+    if comp_req.input_size == 0 && !metadata_only {
         warn!("input_size not set: {:?}", comp_req);
         // TODO: `debug_assert!(false)`.
     }
@@ -759,6 +760,9 @@ async fn execute_remote_compaction(
                     SCHEMA_OUT_OF_DATE_ERROR_CODE,
                     hyper::Body::from(serde_json::to_string(info).unwrap()),
                 ),
+                kvengine::Error::CompactionNotRetryable(_) if metadata_only => {
+                    (StatusCode::BAD_REQUEST, hyper::Body::from(err_str))
+                }
                 _ => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     hyper::Body::from(err_str),

@@ -61,7 +61,8 @@ use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
 
 use crate::{
-    alloc_node_id, alloc_node_id_vec, rpc_worker::heavy_codec_samples, wait_for_keyspace_stats,
+    alloc_node_id, alloc_node_id_vec, kvengine_online_config::update_config,
+    rpc_worker::heavy_codec_samples, wait_for_keyspace_stats,
 };
 
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
@@ -409,9 +410,13 @@ fn test_analyze(#[case] enable_ia: bool) {
 fn test_remote_analyze_counts_unflushed_rows() {
     let worker_ids = alloc_node_id_vec(1);
     let worker_url = tikv_worker_cop_url(worker_ids[0]);
+    let node = alloc_node_id();
     // With the default write buffer, the rows below stay in the memtable.
-    let mut cluster = ServerClusterBuilder::new(vec![alloc_node_id()], |_, conf| {
+    let mut cluster = ServerClusterBuilder::new(vec![node], |_, conf| {
         conf.kvengine.remote_worker_addr = worker_url.clone();
+        conf.kvengine.remote_coprocessor_addr = worker_url.clone();
+        conf.kvengine.remote_coprocessor_min_blocks_size = 0;
+        conf.kvengine.remote_coprocessor_load_aware = false;
     })
     .pd_server_cnt(1)
     .build_ext();
@@ -436,14 +441,38 @@ fn test_remote_analyze_counts_unflushed_rows() {
     // TiDB analyzes at the maximum timestamp unless
     // `tidb_enable_analyze_snapshot` is on.
     req.set_start_ts(u64::MAX);
-    req.set_ranges(vec![range].into());
+    req.set_ranges(vec![range.clone()].into());
     req.set_data(analyze.write_to_bytes().unwrap());
-    let resp = client.simple_cop_request(req);
-    assert!(!resp.has_region_error(), "{:?}", resp);
-    assert!(resp.get_other_error().is_empty(), "{:?}", resp);
-    let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
-    analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
-    assert_eq!(analyze_resp.get_row_collector().get_count(), 3);
+    let mut checksum = Request::default();
+    checksum.set_tp(REQ_TYPE_CHECKSUM);
+    checksum.set_start_ts(client.get_ts().into_inner());
+    checksum.set_ranges(vec![range].into());
+    checksum.set_data(tipb::ChecksumRequest::default().write_to_bytes().unwrap());
+
+    // Dedicated, ordinary cop-worker, and local placement see the same rows.
+    let status_addr = cluster.status_addr(node);
+    for route_to_clear in [
+        None,
+        Some("kvengine.remote-worker-addr"),
+        Some("kvengine.remote-coprocessor-addr"),
+    ] {
+        if let Some(route) = route_to_clear {
+            update_config(status_addr.clone(), route, "");
+        }
+        let resp = client.simple_cop_request(req.clone());
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+        let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
+        analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(analyze_resp.get_row_collector().get_count(), 3);
+
+        let resp = client.simple_cop_request(checksum.clone());
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+        let mut checksum_resp = tipb::ChecksumResponse::default();
+        checksum_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(checksum_resp.get_total_kvs(), 3);
+    }
 }
 
 #[test]

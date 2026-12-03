@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
-    compaction::CURRENT_COMPACTOR_VERSION,
+    compaction::FILE_COMPACTOR_VERSION,
     ia::{
         manager::{validate_cache_capacity_ratio, validate_cache_capacity_shrink_step},
         util::IaConfig,
@@ -35,7 +35,7 @@ use crate::{
     },
 };
 
-pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = CURRENT_COMPACTOR_VERSION;
+pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = FILE_COMPACTOR_VERSION;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
@@ -115,6 +115,9 @@ pub struct Config {
     pub max_del_range_delay: ReadableDuration,
     #[online_config(skip)]
     pub compaction_request_version: u32,
+    /// Local compaction slots per store. Unset keeps legacy routing.
+    #[online_config(skip)]
+    pub num_local_compactors: Option<usize>,
     /// The ratio threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_ratio: f64,
@@ -324,6 +327,7 @@ impl Default for Config {
         Self {
             max_del_range_delay: ReadableDuration::secs(3600),
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
+            num_local_compactors: None,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             file_gc_compaction_ratio: DEFAULT_FILE_GC_COMPACTION_RATIO,
@@ -412,6 +416,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.num_local_compactors == Some(0) {
+            return Err("kvengine.num-local-compactors must be positive".into());
+        }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
         {

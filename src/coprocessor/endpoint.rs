@@ -87,9 +87,9 @@ use crate::{
         remote_dispatcher::{
             AnalyzeBatchFallback, FallbackAdmission, FallbackAdmissionFuture,
             FallbackLocalAdmission, RemoteAnalyzeHandler, RemoteAnalyzeRequest, RemoteContext,
-            RemoteRequest, RemoteThenLocalFallbackDagHandler,
-            estimate_remote_dag_dispatch_extra_bytes, estimate_remote_db9_dispatch_extra_bytes,
-            remote_cop_request_tag, run_on_remote_runtime, try_remote_analyze_batch,
+            RemoteThenLocalFallbackDagHandler, estimate_remote_dag_dispatch_extra_bytes,
+            estimate_remote_db9_dispatch_extra_bytes, remote_cop_request_tag,
+            run_on_remote_runtime, statistics_worker_addr, try_remote_analyze_batch,
             try_remote_dag_handler, try_remote_db9_handler, unsupported_remote_db9_request_reason,
         },
         runtime_budget::CpuTokenRuntimeBudget,
@@ -928,12 +928,35 @@ impl<E: Engine> Endpoint<E> {
         check_memory_locks_for_ranges(concurrency_manager, req_ctx, &req_ctx.ranges)
     }
 
+    #[cfg(test)]
     fn parse_request_and_check_memory_locks(
         &self,
         req: coppb::Request,
         peer: Option<String>,
         mode: CopRequestMode,
         max_resp_size: u64,
+    ) -> Result<ParseCopRequestResult<E::Snap>> {
+        let worker_addr = self.statistics_dedicated_worker_addr(&req);
+        self.parse_request_with_route(req, peer, mode, max_resp_size, worker_addr)
+    }
+
+    fn statistics_dedicated_worker_addr(&self, req: &coppb::Request) -> Option<Arc<str>> {
+        if !matches!(req.get_tp(), REQ_TYPE_ANALYZE | REQ_TYPE_CHECKSUM) {
+            return None;
+        }
+        self.remote_ctx
+            .as_ref()?
+            .active_worker_addr()
+            .map(Into::into)
+    }
+
+    fn parse_request_with_route(
+        &self,
+        req: coppb::Request,
+        peer: Option<String>,
+        mode: CopRequestMode,
+        max_resp_size: u64,
+        worker_addr: Option<Arc<str>>,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         let api_version = req.get_context().get_api_version();
         dispatch_api_version!(
@@ -944,6 +967,7 @@ impl<E: Engine> Endpoint<E> {
                     peer,
                     mode,
                     max_resp_size,
+                    worker_addr,
                 )
             },
             Err(box_err!(
@@ -962,6 +986,7 @@ impl<E: Engine> Endpoint<E> {
         peer: Option<String>,
         mode: CopRequestMode,
         max_resp_size: u64,
+        worker_addr: Option<Arc<str>>,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
         // Filter before constructing ReqContext, checking memory locks, or
         // serializing the request for remote execution. Keep this request's
@@ -977,18 +1002,9 @@ impl<E: Engine> Endpoint<E> {
         // settings when the corresponding read operation starts.
         let storage_runtime_config = self.storage_runtime_config.clone();
         let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
-        let has_remote_worker = self
-            .remote_ctx
-            .as_ref()
-            .and_then(RemoteContext::active_worker_addr)
-            .is_some();
-        let remote_analyze_request =
-            (has_remote_worker && req.get_tp() == REQ_TYPE_ANALYZE).then(|| req.clone());
-        let cop_req = if has_remote_worker && req.get_tp() == REQ_TYPE_CHECKSUM {
-            req.write_to_bytes().unwrap()
-        } else {
-            Vec::default()
-        };
+        let remote_request = (self.remote_ctx.is_some()
+            && matches!(req.get_tp(), REQ_TYPE_ANALYZE | REQ_TYPE_CHECKSUM))
+        .then(|| req.clone());
         let (context, data, ranges, mut start_ts) = (
             req.take_context(),
             req.take_data(),
@@ -1278,17 +1294,26 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
-                let remote = remote_analyze_request.zip(self.remote_ctx.clone());
+                let remote = remote_request.zip(self.remote_ctx.clone());
                 let memory_quota = Arc::clone(&self.memory_quota);
                 let resource_tag_factory = self.resource_tag_factory.clone();
                 builder = Box::new(move |snap, req_ctx| {
-                    if let Some((request, remote_ctx)) = remote {
+                    let routed = remote.and_then(|(request, remote_ctx)| {
+                        let url = statistics_worker_addr(
+                            &remote_ctx,
+                            snap.get_kvengine_snap(),
+                            req_ctx,
+                            worker_addr,
+                        )?;
+                        Some((request, (remote_ctx, url)))
+                    });
+                    if let Some((request, route)) = routed {
                         with_tls_tracker(|tracker| tracker.req_info.is_remote = true);
                         return RemoteAnalyzeHandler::new(
                             snap,
                             request,
                             req_ctx,
-                            remote_ctx,
+                            route,
                             memory_quota,
                             resource_tag_factory,
                         )
@@ -1335,20 +1360,25 @@ impl<E: Engine> Endpoint<E> {
 
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
-                let remote_req = RemoteRequest {
-                    cop_req,
-                    ..Default::default()
-                };
-                let remote_ctx = self.remote_ctx.clone();
+                let remote = remote_request.zip(self.remote_ctx.clone());
                 builder = Box::new(move |snap, req_ctx| {
+                    let remote = remote.and_then(|(request, remote_ctx)| {
+                        let url = statistics_worker_addr(
+                            &remote_ctx,
+                            snap.get_kvengine_snap(),
+                            req_ctx,
+                            worker_addr,
+                        )?;
+                        with_tls_tracker(|tracker| tracker.req_info.is_remote = true);
+                        Some((remote_ctx, url, request))
+                    });
                     checksum::ChecksumContext::new(
                         checksum,
                         req_ctx.ranges.clone(),
                         start_ts,
                         snap,
                         req_ctx,
-                        remote_ctx,
-                        remote_req,
+                        remote,
                         storage_runtime_config.clone(),
                     )
                     .map(|h| RequestExecution::Handler(h.into_boxed()))
@@ -1517,9 +1547,12 @@ impl<E: Engine> Endpoint<E> {
             );
         }
 
-        match self.remote_analyze_batch_context(&req) {
-            Some(remote_ctx) => self.handle_remote_analyze_batch(req, peer, remote_ctx),
-            None => self.parse_and_handle_unary_request_baseline(req, peer),
+        let worker_addr = self.statistics_dedicated_worker_addr(&req);
+        match self.remote_analyze_batch_context(&req, worker_addr.as_ref()) {
+            Some((remote_ctx, addr)) => {
+                self.handle_remote_analyze_batch(req, peer, remote_ctx, addr)
+            }
+            None => self.parse_and_handle_unary_request_baseline(req, peer, worker_addr),
         }
     }
 
@@ -1527,16 +1560,18 @@ impl<E: Engine> Endpoint<E> {
     /// Analyze that asks for merged batch results while a remote worker is
     /// active. TiDB asks for that only on full-sampling Analyze. Every other
     /// request runs the V1 path unchanged.
-    fn remote_analyze_batch_context(&self, req: &coppb::Request) -> Option<RemoteContext> {
+    fn remote_analyze_batch_context(
+        &self,
+        req: &coppb::Request,
+        worker_addr: Option<&Arc<str>>,
+    ) -> Option<(RemoteContext, Arc<str>)> {
         if req.get_tp() != REQ_TYPE_ANALYZE
             || !req.get_allow_batch_task_data_merge()
             || req.get_tasks().is_empty()
         {
             return None;
         }
-        self.remote_ctx
-            .clone()
-            .filter(|ctx| ctx.active_worker_addr().is_some())
+        self.remote_ctx.clone().zip(worker_addr.cloned())
     }
 
     /// The V1 unary path: parses the top request and its store batch tasks,
@@ -1546,6 +1581,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         mut req: coppb::Request,
         peer: Option<String>,
+        worker_addr: Option<Arc<str>>,
     ) -> future::BoxFuture<'static, MemoryTraceGuard<coppb::Response>> {
         let tracker_guard = RequestTrackerGuard::new(&req);
         let tracker = tracker_guard.token;
@@ -1558,18 +1594,23 @@ impl<E: Engine> Endpoint<E> {
         };
         let execute_batch_tasks_serially =
             req.get_execute_batch_tasks_serially() && mode == CopRequestMode::StoreBatch;
-        let result_of_batch =
-            self.process_batch_tasks(&mut req, &peer, execute_batch_tasks_serially);
+        let result_of_batch = self.process_batch_tasks(
+            &mut req,
+            &peer,
+            execute_batch_tasks_serially,
+            worker_addr.clone(),
+        );
         set_tls_tracker_token(tracker);
         with_tls_tracker(|tracker| {
             tracker.metrics.grpc_req_size = req.compute_size() as u64;
         });
         let result_of_future = self
-            .parse_request_and_check_memory_locks(
+            .parse_request_with_route(
                 req,
                 peer,
                 mode,
                 self.max_resp_size.load(Ordering::Relaxed),
+                worker_addr,
             )
             .map(|parsed| self.handle_unary_request(parsed));
         async move {
@@ -1611,6 +1652,7 @@ impl<E: Engine> Endpoint<E> {
         req: &mut coppb::Request,
         peer: &Option<String>,
         execute_serially: bool,
+        worker_addr: Option<Arc<str>>,
     ) -> impl Stream<Item = BatchTaskOutput> {
         let mut batch_futs = Vec::with_capacity(req.tasks.len());
         let previous_tracker = get_tls_tracker_token();
@@ -1621,7 +1663,8 @@ impl<E: Engine> Endpoint<E> {
             .map(|task| Self::make_store_batch_request(&base_req, task))
             .collect();
         for (cur_req, task_id) in batch_reqs {
-            let (tracker_guard, parsed) = self.parse_store_batch_task(cur_req, peer.clone());
+            let (tracker_guard, parsed) =
+                self.parse_store_batch_task(cur_req, peer.clone(), worker_addr.clone());
             let token = tracker_guard.token;
             match parsed {
                 Ok(parsed) => {
@@ -1661,14 +1704,16 @@ impl<E: Engine> Endpoint<E> {
         &self,
         request: coppb::Request,
         peer: Option<String>,
+        worker_addr: Option<Arc<str>>,
     ) -> (RequestTrackerGuard, Result<ParseCopRequestResult<E::Snap>>) {
         let tracker_guard = RequestTrackerGuard::new(&request);
         set_tls_tracker_token(tracker_guard.token);
-        let parsed = self.parse_request_and_check_memory_locks(
+        let parsed = self.parse_request_with_route(
             request,
             peer,
             CopRequestMode::StoreBatch,
             self.max_resp_size.load(Ordering::Relaxed),
+            worker_addr,
         );
         (tracker_guard, parsed)
     }
@@ -2219,7 +2264,6 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
                     snap,
                     &req_ctx,
                     None,
-                    RemoteRequest::default(),
                     StorageRuntimeConfig::default(),
                 )
                 .unwrap(),
@@ -8546,6 +8590,94 @@ mod tests {
             // Another test also falls back on 404 and may run concurrently.
             assert!(fallbacks.get() > fallbacks_before, "{}", status);
         }
+    }
+
+    #[test]
+    fn test_remote_analyze_batch_keeps_selected_worker_through_fallback() {
+        let mut response = coppb::Response::default();
+        response.set_data(vec![9]);
+        let worker = ScriptedWorker::start(
+            vec![(http::StatusCode::NOT_FOUND, b"unsupported".to_vec())],
+            vec![(http::StatusCode::OK, response.write_to_bytes().unwrap())],
+        );
+        response.set_data(vec![10]);
+        let replacement = ScriptedWorker::start(
+            vec![],
+            vec![(http::StatusCode::OK, response.write_to_bytes().unwrap())],
+        );
+        let engine = TestKvEngine::new().unwrap();
+        let mut endpoint = build_db9_test_endpoint(engine);
+        let config = Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_worker_addr: worker.url.clone(),
+            ..KvEngineConfig::default()
+        }));
+        endpoint.set_remote_url(config.clone());
+
+        let batch =
+            endpoint.parse_and_handle_unary_request(remote_analyze_batch_test_request(), None);
+        config
+            .update(|cfg| {
+                cfg.remote_worker_addr.clone_from(&replacement.url);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        let response = block_on(batch);
+        assert_eq!(response.get_data(), &[9]);
+        assert_eq!(response.get_batch_responses()[0].get_task_id(), 7);
+        assert_eq!(response.get_batch_responses()[0].get_data(), &[9]);
+        assert_eq!(worker.bodies("/coprocessor/batch").len(), 1);
+        assert_eq!(worker.bodies("/coprocessor").len(), 2);
+
+        let mut next = remote_analyze_batch_test_request();
+        next.take_tasks();
+        assert_eq!(
+            block_on(endpoint.parse_and_handle_unary_request(next, None)).get_data(),
+            &[10],
+        );
+    }
+
+    #[test]
+    fn test_remote_checksum_keeps_selected_worker_for_retry() {
+        let mut response = coppb::Response::default();
+        response.set_data(vec![9]);
+        let dedicated = ScriptedWorker::start(
+            vec![],
+            vec![
+                (http::StatusCode::SERVICE_UNAVAILABLE, b"busy".to_vec()),
+                (http::StatusCode::OK, response.write_to_bytes().unwrap()),
+            ],
+        );
+        response.set_data(vec![10]);
+        let ordinary = ScriptedWorker::start(
+            vec![],
+            vec![(http::StatusCode::OK, response.write_to_bytes().unwrap())],
+        );
+        let mut endpoint = build_db9_test_endpoint(TestKvEngine::new().unwrap());
+        let config = Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_worker_addr: dedicated.url.clone(),
+            remote_coprocessor_addr: ordinary.url.clone(),
+            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_load_aware: false,
+            ..KvEngineConfig::default()
+        }));
+        endpoint.set_remote_url(config.clone());
+        let mut request = coppb::Request::default();
+        request.set_tp(REQ_TYPE_CHECKSUM);
+        request.set_data(ChecksumRequest::default().write_to_bytes().unwrap());
+        let in_flight = endpoint.parse_and_handle_unary_request(request.clone(), None);
+        config
+            .update(|cfg| {
+                cfg.remote_worker_addr.clear();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+
+        assert_eq!(block_on(in_flight).get_data(), &[9]);
+        assert_eq!(dedicated.bodies("/coprocessor").len(), 2);
+        assert!(ordinary.bodies("/coprocessor").is_empty());
+        let next = block_on(endpoint.parse_and_handle_unary_request(request, None));
+        assert_eq!(next.get_data(), &[10]);
+        assert_eq!(ordinary.bodies("/coprocessor").len(), 1);
     }
 
     #[test]
