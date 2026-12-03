@@ -2913,8 +2913,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::UnifiedReadPoolConfig,
-        read_pool::build_tokio_pool,
+        config::StorageReadPoolConfig,
+        read_pool::ReadPool,
         storage::{
             BTreeEngine, TestEngineBuilder, TxnStatus,
             kv::{Error as KvError, ErrorInner as KvErrorInner},
@@ -2922,6 +2922,7 @@ mod tests {
                 MockLockManager, WaitTimeout, lock_wait_context::LockWaitContextSharedState,
             },
             mvcc::{self, Mutation, MvccTxn},
+            read_pool::build_read_pool_for_test,
             test_util::latest_feature_gate,
             txn::{commands, commands::TypedCommand, flow_controller::FlowController, latch::*},
             types::PessimisticLockParameters,
@@ -3309,8 +3310,9 @@ mod tests {
     }
 
     fn new_read_pool_handle<E: Engine>(engine: E) -> ReadPoolHandle {
-        let read_pool_cfg = UnifiedReadPoolConfig::default();
-        build_tokio_pool(&read_pool_cfg, DummyReporter, engine.clone()).handle()
+        let read_pool =
+            build_read_pool_for_test(&StorageReadPoolConfig::default_for_test(), engine);
+        ReadPool::from(read_pool).handle()
     }
 
     fn context_with_keyspace_id(keyspace_id: u32) -> Context {
@@ -3670,7 +3672,10 @@ mod tests {
         use kvengine::test_engine::KEYSPACE_ID;
 
         use crate::storage::{
-            mvcc::tests::{must_get_rollback_ts, must_get_rollback_ts_none, must_unlocked},
+            mvcc::{
+                SnapshotReader,
+                tests::{must_get_rollback_ts, must_get_rollback_ts_none},
+            },
             txn::tests::must_acquire_pessimistic_lock,
             types::SecondaryLocksStatus,
         };
@@ -3724,7 +3729,7 @@ mod tests {
         scheduler
             .inner
             .inc_running_write_bytes(KEYSPACE_ID, running);
-        let result = check(locked);
+        let result = check(locked.clone());
         let wait_until = std::time::Instant::now() + Duration::from_secs(5);
         while controller.pending_requests() != 2 {
             if let Ok(result) = result.try_recv() {
@@ -3751,7 +3756,9 @@ mod tests {
         scheduler
             .inner
             .dec_running_write_bytes(KEYSPACE_ID, running);
-        must_unlocked(&mut engine, &raw_locked);
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = SnapshotReader::new(start_ts, snapshot, true);
+        assert!(reader.load_lock(&locked).unwrap().is_none());
         must_get_rollback_ts(&mut engine, &raw_locked, start_ts);
         assert_eq!(controller.pending_requests(), 1);
     }
