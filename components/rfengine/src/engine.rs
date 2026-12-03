@@ -542,14 +542,15 @@ impl RfEngineCore {
         drop(generations);
         let expected_stale_self_release =
             edge.parent_id == edge.dependent_id && edge.parent_version < registered_version;
-        error!("kept split dependency after release version mismatch";
-            "store_id" => self.get_engine_id(),
-            "parent_id" => edge.parent_id,
-            "dependent_id" => edge.dependent_id,
-            "release_version" => edge.parent_version,
-            "registered_version" => registered_version,
-            "expected_stale_self_release" => expected_stale_self_release,
-        );
+        if !expected_stale_self_release {
+            error!("kept split dependency after release version mismatch";
+                "store_id" => self.get_engine_id(),
+                "parent_id" => edge.parent_id,
+                "dependent_id" => edge.dependent_id,
+                "release_version" => edge.parent_version,
+                "registered_version" => registered_version,
+            );
+        }
         debug_assert!(
             expected_stale_self_release,
             "unexpected split dependency release: parent {}, dependent {}, release {}, registered {}",
