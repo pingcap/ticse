@@ -1,6 +1,6 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, sync::Arc, thread};
+use std::{cmp, thread};
 
 use engine_traits::CF_LOCK;
 use kvproto::{
@@ -10,7 +10,6 @@ use kvproto::{
     metapb::{Peer, Region},
 };
 use protobuf::{Message, SingularPtrField};
-use resource_metering::ResourceTagFactory;
 use test_coprocessor::*;
 use test_raftstore::{Cluster, ServerCluster};
 use test_storage::*;
@@ -20,15 +19,15 @@ use tidb_query_datatype::{
     expr::EvalContext,
 };
 use tikv::{
-    coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG},
+    coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM},
     server::Config,
     storage::TestEngineBuilder,
 };
 use tikv_kv::{RocksEngine, destroy_tls_engine, set_tls_engine, with_tls_engine};
 use tikv_util::codec::number::*;
 use tipb::{
-    AnalyzeColumnsReq, AnalyzeReq, AnalyzeType, ChecksumRequest, Chunk, DagRequest, ExecType, Expr,
-    ExprType, ScalarFuncSig, SelectResponse,
+    AnalyzeColumnsReq, AnalyzeReq, AnalyzeType, ChecksumRequest, Chunk, Expr, ExprType,
+    ScalarFuncSig, SelectResponse,
 };
 use tipb_helper::ExprDefBuilder;
 use txn_types::{Key, Lock, LockType, TimeStamp};
