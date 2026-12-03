@@ -29,9 +29,9 @@ use crate::cases::alloc_node_id;
 
 #[test]
 fn test_local_first_overflow_queues_and_retries_locally_after_route_clear() {
-    for (status, allow_fallback_local) in [
-        (StatusCode::SERVICE_UNAVAILABLE, false),
-        (StatusCode::INTERNAL_SERVER_ERROR, true),
+    for (status, allow_fallback_local, register) in [
+        (StatusCode::SERVICE_UNAVAILABLE, false, false),
+        (StatusCode::INTERNAL_SERVER_ERROR, true, true),
     ] {
         let node = alloc_node_id();
         let cluster = ServerCluster::new(vec![node], |_, cfg| {
@@ -130,13 +130,22 @@ fn test_local_first_overflow_queues_and_retries_locally_after_route_clear() {
                 }
             }))
         };
-        engine.set_remote_compactor_addr(format!("http://{}/compact", worker.local_addr()));
+        let url = format!("http://{}/compact", worker.local_addr());
+        if register {
+            engine.register_remote_compactor(url.clone());
+        } else {
+            engine.set_remote_compactor_addr(url.clone());
+        }
         let worker_task = runtime.spawn(worker);
         let request = received_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(request.shard_id, overflow_id);
         assert!(request.metadata_change.is_some());
         assert!(demand(0.0, 1.0, |age| age == 0.0));
-        engine.set_remote_compactor_addr(String::new());
+        if register {
+            engine.deregister_remote_compactor(&url);
+        } else {
+            engine.set_remote_compactor_addr(String::new());
+        }
         remote_reply.notify_one();
         must_wait(
             || demand(1.0, 0.0, |age| age < 1.0),

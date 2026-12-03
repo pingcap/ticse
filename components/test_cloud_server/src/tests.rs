@@ -844,14 +844,18 @@ fn test_tikv_worker_shutdown_without_encryption_requests() {
 }
 
 #[test]
-fn test_tikv_worker_shutdown_with_register_enabled() {
+fn test_tikv_worker_deregisters_compactor_on_shutdown() {
     test_util::init_log_for_test();
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_worker_shutdown_with_register");
     let node_ids = alloc_node_id_vec(1);
+    let node_id = node_ids[0];
+    let configured = "http://configured-worker:19000/compact";
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
+        conf.dfs.remote_compactor_addr = configured.into();
+        conf.kvengine.num_local_compactors = Some(1);
     })
     .pd(pd_wrapper)
     .build();
@@ -860,9 +864,21 @@ fn test_tikv_worker_shutdown_with_register_enabled() {
     let rt = Runtime::new().unwrap();
     rt.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
 
-    // Validate the default lifecycle as well: `register=true` should not leave
-    // the remote-compactor registration thread running after shutdown starts.
+    let worker_url = format!("http://{}/compact", cluster.tikv_worker_endpoints()[0]);
+    let engine = cluster.get_kvengine(node_id);
+    crate::must_wait(
+        || {
+            engine
+                .comp_client
+                .get_remote_compactors()
+                .contains(&worker_url)
+        },
+        10,
+        || format!("{worker_url} did not register"),
+    );
     cluster.stop_tikv_workers();
+    assert_eq!(engine.comp_client.get_remote_compactors(), [configured]);
+    drop(engine);
     cluster.stop();
     oss.shutdown();
 }

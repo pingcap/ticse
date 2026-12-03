@@ -1079,10 +1079,11 @@ Why:
 - Request carries exported encryption key material when needed.
 - Response is a ChangeSet applied via the normal Raft path.
 
-- The total limit covers local and remote attempts. An unset local limit keeps
-  legacy routing and independent worker registrations. Local-first prefers
-  local slots up to the effective limit and sends overflow only to the current
-  configured URL. An empty URL parks overflow without a slot.
+- The total limit covers local and remote attempts. Both placement modes use
+  the [same endpoint registry](src/compactor.rs), which deduplicates the
+  configured URL and worker registrations.
+  Local-first prefers local slots up to the effective limit and parks overflow
+  without a slot when that endpoint list is empty.
 - Every background send completes at the runner. Pending retries release their
   slots, retain the deadline and budget for the same operation, and use the
   route eligible on their next admission. Direct callers retain client retries.

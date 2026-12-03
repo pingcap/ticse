@@ -6,7 +6,7 @@ use std::{
     cmp::Ordering as CmpOrdering,
     collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     hash::Hash,
-    ops::{Deref, Sub},
+    ops::Deref,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -56,6 +56,7 @@ use tikv_util::{
 use tokio::sync::mpsc;
 use txn_types::{ClusterGcStates, TimeStamp};
 
+pub use crate::compactor::{RemoteCompactor, RemoteCompactors};
 use crate::{
     EXTRA_CF,
     Error::{
@@ -319,52 +320,6 @@ fn tracked_index_layouts_from_request_or_legacy_schema(
         .collect()
 }
 
-static RETRY_INTERVAL: Duration = Duration::from_secs(600);
-
-#[derive(Default, Eq, PartialEq, Hash, Clone)]
-pub struct RemoteCompactor {
-    remote_url: String,
-    permanent: bool,
-}
-
-impl RemoteCompactor {
-    pub fn new(remote_url: String, permanent: bool) -> Self {
-        Self {
-            remote_url,
-            permanent,
-        }
-    }
-}
-
-pub struct RemoteCompactors {
-    configured: RemoteCompactor,
-    registered: Vec<RemoteCompactor>,
-    index: usize,
-    last_failure: Instant,
-}
-
-impl RemoteCompactors {
-    pub fn new(remote_url: String) -> Self {
-        Self {
-            configured: RemoteCompactor::new(remote_url, true),
-            registered: Vec::new(),
-            index: 0,
-            last_failure: Instant::now().sub(RETRY_INTERVAL),
-        }
-    }
-
-    fn eligible(&self) -> impl std::iter::Iterator<Item = &RemoteCompactor> {
-        let configured = (!self.configured.remote_url.is_empty()).then_some(&self.configured);
-        let registrations_enabled =
-            configured.is_some() || self.last_failure.saturating_elapsed() > RETRY_INTERVAL;
-        configured
-            .into_iter()
-            .chain(self.registered.iter().filter(move |entry| {
-                registrations_enabled && entry.remote_url != self.configured.remote_url
-            }))
-    }
-}
-
 #[derive(Clone)]
 enum CompactionDestination {
     Local,
@@ -436,113 +391,39 @@ impl CompactionClient {
     }
 
     pub fn add_remote_compactor(&self, remote_url: String) -> bool {
-        if !remote_url.is_empty() {
-            let mut remote_compactors = self.remote_compactors.lock().unwrap();
-            remote_compactors.last_failure = Instant::now().sub(RETRY_INTERVAL);
-            if remote_compactors
-                .registered
-                .iter()
-                .any(|x| x.remote_url == remote_url.clone())
-            {
-                return false;
-            }
-            remote_compactors
-                .registered
-                .push(RemoteCompactor::new(remote_url.clone(), false));
-            info!(
-                "add remote compactor {}, total {}",
-                remote_url,
-                remote_compactors.registered.len()
-            );
-            return true;
-        }
-        false
+        self.remote_compactors.lock().unwrap().register(remote_url)
     }
 
     pub(crate) fn set_configured_compactor(&self, url: String) -> bool {
-        let mut routes = self.remote_compactors.lock().unwrap();
-        if routes.configured.remote_url == url {
-            return false;
-        }
-        routes.configured = RemoteCompactor::new(url, true);
-        routes.index = 0;
-        routes.last_failure = Instant::now().sub(RETRY_INTERVAL);
-        true
+        self.remote_compactors.lock().unwrap().set_configured(url)
     }
 
-    fn configured_compactor(&self) -> Option<RemoteCompactor> {
-        let routes = self.remote_compactors.lock().unwrap();
-        (!routes.configured.remote_url.is_empty()).then(|| routes.configured.clone())
+    fn has_remote_compactor(&self) -> bool {
+        self.remote_compactors.lock().unwrap().has_eligible()
     }
 
-    fn is_current_remote_route(&self, url: &str, local_first: bool) -> bool {
-        let routes = self.remote_compactors.lock().unwrap();
-        if local_first {
-            return routes.configured.remote_url == url;
-        }
-        let mut eligible = routes.eligible();
-        eligible.any(|route| route.remote_url == url)
+    fn is_current_remote_route(&self, url: &str) -> bool {
+        self.remote_compactors.lock().unwrap().contains(url)
     }
 
-    pub fn delete_remote_compactor(&self, remote_compactor: &RemoteCompactor) {
-        let mut remote_compactors = self.remote_compactors.lock().unwrap();
-        if !remote_compactor.permanent {
-            remote_compactors
-                .registered
-                .retain(|x| x.remote_url != remote_compactor.remote_url);
-            info!(
-                "delete remote compactor {}, total {}",
-                remote_compactor.remote_url,
-                remote_compactors.registered.len()
-            );
-        } else if remote_compactors.configured == *remote_compactor
-            && remote_compactors.registered.is_empty()
-        {
-            remote_compactors.last_failure = Instant::now();
-        }
+    /// Removes the worker's registration without changing the configured URL.
+    pub fn remove_registered_compactor(&self, url: &str) -> bool {
+        self.remote_compactors.lock().unwrap().deregister(url)
     }
 
     pub fn get_remote_compactors(&self) -> Vec<String> {
-        let routes = self.remote_compactors.lock().unwrap();
-        let configured = (!routes.configured.remote_url.is_empty()).then_some(&routes.configured);
-        configured
-            .into_iter()
-            .chain(
-                routes
-                    .registered
-                    .iter()
-                    .filter(|entry| entry.remote_url != routes.configured.remote_url),
-            )
-            .map(|entry| entry.remote_url.clone())
-            .collect()
+        self.remote_compactors.lock().unwrap().urls()
     }
 
     pub fn get_remote_compactor(&self) -> RemoteCompactor {
-        self.select_legacy_compactor(None).unwrap_or_default()
+        self.select_remote_compactor(None).unwrap_or_default()
     }
 
-    fn select_legacy_compactor(
+    fn select_remote_compactor(
         &self,
         preferred: Option<&RemoteCompactor>,
     ) -> Option<RemoteCompactor> {
-        let mut routes = self.remote_compactors.lock().unwrap();
-        if let Some(current) = preferred.and_then(|preferred| {
-            routes
-                .eligible()
-                .find(|entry| entry.remote_url == preferred.remote_url)
-        }) {
-            return Some(current.clone());
-        }
-        let count = routes.eligible().count();
-        if count == 0 {
-            return None;
-        }
-        routes.index += 1;
-        if routes.index >= count {
-            routes.index = 0;
-        }
-        let selected = routes.eligible().nth(routes.index).cloned();
-        selected
+        self.remote_compactors.lock().unwrap().select(preferred)
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
@@ -646,27 +527,28 @@ impl CompactionClient {
                             );
                         }
 
-                        let delay = bo.next_delay();
-                        if delay.is_ok() {
-                            if matches!(e, RemoteCompactorIsBusy(_)) {
-                                remote_compactor = self.get_remote_compactor();
+                        if let Ok(delay) = bo.next_delay() {
+                            let preferred = if matches!(e, RemoteCompactorIsBusy(_)) {
+                                None
                             } else if !remote_compactor.permanent
                                 && bo.current_attempts().is_multiple_of(3)
                             {
-                                self.delete_remote_compactor(&remote_compactor);
-                                remote_compactor = self.get_remote_compactor();
-                            }
-                        }
-
-                        if delay.is_err() || remote_compactor.remote_url.is_empty() {
-                            if self.allow_fallback_local {
-                                break local_compact(&ctx).await;
+                                self.remove_registered_compactor(&remote_compactor.remote_url);
+                                None
                             } else {
-                                warn!("{} no remote compactor available", tag);
-                                break Err(FallbackLocalCompactorDisabled);
+                                Some(&remote_compactor)
+                            };
+                            sleep_async(delay).await;
+                            if let Some(next) = self.select_remote_compactor(preferred) {
+                                remote_compactor = next;
+                                continue;
                             }
                         }
-                        sleep_async(delay.unwrap()).await;
+                        if self.allow_fallback_local {
+                            break local_compact(&ctx).await;
+                        }
+                        warn!("{} no remote compactor available", tag);
+                        break Err(FallbackLocalCompactorDisabled);
                     }
                 }
             }
@@ -698,7 +580,7 @@ impl CompactionClient {
             .body(hyper::Body::from(body_str))
             .map_err(|error| attempt_error(None, error.into()))?;
         let tag = ShardTag::from_comp_req(comp_req);
-        if background && !self.is_current_remote_route(remote_url, local_first) {
+        if background && !self.is_current_remote_route(remote_url) {
             return Err(RemoteCompactionRouteChanged);
         }
         debug!("{} send request to remote compactor", tag);
@@ -10115,7 +9997,7 @@ impl CompactRunner {
                 let mut preferred = None;
                 if !local_first && status != Some(StatusCode::SERVICE_UNAVAILABLE) {
                     if !remote.permanent && backoff.current_attempts().is_multiple_of(3) {
-                        self.engine.comp_client.delete_remote_compactor(&remote);
+                        self.engine.deregister_remote_compactor(&remote.remote_url);
                     } else {
                         preferred = Some(remote);
                     }
@@ -10186,10 +10068,7 @@ impl CompactRunner {
         while !self.is_full() {
             let local_first = self.engine.opts.num_local_compactors.is_some();
             let local_free = self.has_local_slot();
-            if local_first
-                && !local_free
-                && self.engine.comp_client.configured_compactor().is_none()
-            {
+            if local_first && !local_free && !self.engine.comp_client.has_remote_compactor() {
                 break;
             }
             let Some(id_ver) = self.highest_runnable(local_first, local_free, StdInstant::now())
@@ -10205,40 +10084,29 @@ impl CompactRunner {
                 self.enqueue(id_ver, None);
                 continue;
             }
-            let destination = if local_first {
-                if local_free {
+            let destination =
+                if local_first && local_free || matches!(pending.retry, RemoteRetry::LocalOnly) {
                     CompactionDestination::Local
                 } else {
-                    let Some(remote) = self.engine.comp_client.configured_compactor() else {
-                        break;
+                    let preferred = match &pending.retry {
+                        RemoteRetry::Backoff { preferred, .. } => preferred.as_ref(),
+                        _ => None,
                     };
-                    CompactionDestination::Remote(remote)
-                }
-            } else {
-                let remote = match &pending.retry {
-                    RemoteRetry::Initial => self.engine.comp_client.select_legacy_compactor(None),
-                    RemoteRetry::Backoff { preferred, .. } => self
-                        .engine
-                        .comp_client
-                        .select_legacy_compactor(preferred.as_ref()),
-                    RemoteRetry::LocalOnly => None,
+                    match self.engine.comp_client.select_remote_compactor(preferred) {
+                        Some(remote) => CompactionDestination::Remote(remote),
+                        None if local_first => break,
+                        None if matches!(pending.retry, RemoteRetry::Initial)
+                            || self.engine.comp_client.allow_fallback_local =>
+                        {
+                            CompactionDestination::Local
+                        }
+                        None => {
+                            let task = self.remove_pending(id_ver).unwrap();
+                            self.end_remote_attempt(id_ver, task.priority);
+                            continue;
+                        }
+                    }
                 };
-                match remote {
-                    Some(remote) => CompactionDestination::Remote(remote),
-                    None if matches!(
-                        pending.retry,
-                        RemoteRetry::Initial | RemoteRetry::LocalOnly
-                    ) || self.engine.comp_client.allow_fallback_local =>
-                    {
-                        CompactionDestination::Local
-                    }
-                    None => {
-                        let task = self.remove_pending(id_ver).unwrap();
-                        self.end_remote_attempt(id_ver, task.priority);
-                        continue;
-                    }
-                }
-            };
             let task = self.remove_pending(id_ver).unwrap();
             self.publish_pending_metrics();
             self.launch(shard, task, destination);
@@ -10681,41 +10549,6 @@ mod tests {
             destination,
             obsolete,
         }
-    }
-
-    #[test]
-    fn test_legacy_retry_rechecks_endpoints_after_route_updates() {
-        let (engine, _) = crate::test_engine::new_test_engine_api_v2();
-        let client = &engine.comp_client;
-        let first = "http://worker-a/compact".to_owned();
-        let replacement = "http://worker-b/compact".to_owned();
-        assert!(client.set_configured_compactor(first.clone()));
-        let previously_selected = client.select_legacy_compactor(None).unwrap();
-        assert_eq!(previously_selected.remote_url, first);
-        assert!(client.set_configured_compactor(replacement.clone()));
-        assert_eq!(
-            client
-                .select_legacy_compactor(Some(&previously_selected))
-                .unwrap()
-                .remote_url,
-            replacement,
-        );
-        assert!(client.set_configured_compactor(String::new()));
-        assert!(
-            client
-                .select_legacy_compactor(Some(&previously_selected))
-                .is_none()
-        );
-
-        assert!(client.add_remote_compactor(replacement.clone()));
-        assert!(client.configured_compactor().is_none());
-        assert_eq!(
-            client
-                .select_legacy_compactor(Some(&previously_selected))
-                .unwrap()
-                .remote_url,
-            replacement,
-        );
     }
 
     #[test]
