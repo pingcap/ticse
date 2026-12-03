@@ -1160,7 +1160,7 @@ fn prepare_and_restore_cluster_with_schedule_guard(
     };
     let scheduling_guard_state = cluster.is_online_snapshot.then(|| scheduling_guard.state());
 
-    if cluster.is_online_snapshot {
+    if let Some(state) = &scheduling_guard_state {
         check_restore_deadline(deadline, "online snapshot placement")?;
         let placement_timeout = match deadline {
             Some(deadline) => deadline.cap_timeout(
@@ -1181,7 +1181,7 @@ fn prepare_and_restore_cluster_with_schedule_guard(
             placement_timeout,
             config.online_snapshot_max_unaligned_voter_peers,
             config.online_snapshot_placement_concurrency,
-            scheduling_guard_state.as_ref().unwrap(),
+            state,
             runtime,
         )?;
     }
@@ -2931,16 +2931,15 @@ impl BackupCluster {
         let config = cluster.generate_store_config(store_id);
         let (sender, receiver) = cluster.open_kv_engine(store_id, &config, SnapshotNoopRecovery)?;
         let engine = cluster.get_kvengine();
-        let snapshots = replay(engine.clone())?
-            .into_iter()
-            .map(|mut meta| {
-                if let Some(shard) = engine.get_shard(meta.id) {
-                    meta.max_ts = meta.max_ts.max(shard.get_max_ts());
-                    cluster.shards_need_flush.insert(meta.id);
-                }
-                meta.to_change_set()
-            })
-            .collect::<Vec<_>>();
+        let metas = replay(engine.clone())?;
+        let mut snapshots = Vec::with_capacity(metas.len());
+        for mut meta in metas {
+            if let Some(shard) = engine.get_shard(meta.id) {
+                meta.max_ts = meta.max_ts.max(shard.get_max_ts());
+                cluster.shards_need_flush.insert(meta.id);
+            }
+            snapshots.push(meta.to_change_set());
+        }
         cluster.initialize_snapshot_shards(&snapshots)?;
         cluster.verify_snapshot_shards()?;
 
@@ -4589,9 +4588,6 @@ impl BackupCluster {
         scheduling_guard: &RestoreScheduleGuardState,
         runtime: &Runtime,
     ) -> Result<()> {
-        if !self.is_online_snapshot {
-            return Ok(());
-        }
         let Some(pd_control) = self.pd_control.clone() else {
             return Err(box_err!(
                 "online snapshot placement requires PD HTTP control"

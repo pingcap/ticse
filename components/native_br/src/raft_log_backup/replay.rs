@@ -105,18 +105,13 @@ impl ReplayRegion {
     }
 
     async fn block(&mut self, read: BlockRead) -> Result<()> {
-        match read.block.entry_type {
-            BlockEntryType::Preprocess => {
-                if self.phase == ReplayPhase::Preprocess {
-                    self.ordered_block(read).await?;
-                }
-            }
-            BlockEntryType::Ordinary => match self.phase {
-                ReplayPhase::Preprocess => self.ordinary.push(read),
-                ReplayPhase::Tail => self.ordered_block(read).await?,
-                ReplayPhase::Complete => {}
-            },
-            BlockEntryType::Invalid => {
+        match (&self.phase, read.block.entry_type) {
+            (ReplayPhase::Preprocess, BlockEntryType::Preprocess)
+            | (ReplayPhase::Tail, BlockEntryType::Ordinary) => self.ordered_block(read).await?,
+            (ReplayPhase::Preprocess, BlockEntryType::Ordinary) => self.ordinary.push(read),
+            (ReplayPhase::Tail, BlockEntryType::Preprocess)
+            | (ReplayPhase::Complete, BlockEntryType::Preprocess | BlockEntryType::Ordinary) => {}
+            (_, BlockEntryType::Invalid) => {
                 return Err(RaftLogBackupError::InvalidArchive(
                     "invalid block entry type".to_owned(),
                 )
@@ -201,17 +196,13 @@ impl ReplayRegion {
         let mut region_meta = self.region_meta.clone();
         let consumed_index = self.replayer.consumed_index();
         let state = region_meta.mut_state();
-        if state.get_initial_snapshot().index >= state.replay_index() {
-            return RegionProgress {
-                consumed_index,
-                region_meta,
-            };
+        if state.get_initial_snapshot().index < state.replay_index() {
+            let snapshot = self.replayer.snapshot();
+            let mut dependencies = state.take_dependency_objects().into_vec();
+            dependencies.retain(|dependency| dependency.index > snapshot.index);
+            state.set_dependency_objects(dependencies.into());
+            state.set_initial_snapshot(snapshot);
         }
-        let snapshot = self.replayer.snapshot();
-        let mut dependencies = state.take_dependency_objects().into_vec();
-        dependencies.retain(|dependency| dependency.index > snapshot.index);
-        state.set_dependency_objects(dependencies.into());
-        state.set_initial_snapshot(snapshot);
         RegionProgress {
             consumed_index,
             region_meta,
@@ -285,27 +276,24 @@ impl ReplaySession {
                 .runtime
                 .spawn(tikv_util::init_task_local(async move {
                     tikv_util::set_current_region(region_id);
-                    let mut region = match ReplayRegion::new(engine, raft, region_meta, permits) {
-                        Ok(region) => region,
-                        Err(err) => {
-                            let _ = errors.unbounded_send(err);
-                            return;
-                        }
-                    };
-                    while let Some(message) = messages.next().await {
-                        match message {
-                            ReplayMessage::Block(read) => {
-                                if let Err(err) = region.block(read).await {
-                                    let _ = errors.unbounded_send(err);
-                                    return;
+                    let mut region = ReplayRegion::new(engine, raft, region_meta, permits);
+                    let result = match region {
+                        Err(err) => Err(err),
+                        Ok(ref mut region) => loop {
+                            match messages.next().await {
+                                Some(ReplayMessage::Block(read)) => {
+                                    if let Err(err) = region.block(read).await {
+                                        break Err(err);
+                                    }
                                 }
+                                Some(ReplayMessage::Current(sender)) => {
+                                    let _ = sender.send(region.current());
+                                }
+                                None => break region.check_complete(),
                             }
-                            ReplayMessage::Current(sender) => {
-                                let _ = sender.send(region.current());
-                            }
-                        }
-                    }
-                    if let Err(err) = region.check_complete() {
+                        },
+                    };
+                    if let Err(err) = result {
                         let _ = errors.unbounded_send(err);
                     }
                 }));

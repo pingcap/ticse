@@ -2795,21 +2795,21 @@ impl PreprocessRef<'_> {
         ctx: &mut PreprocessContext<'_>,
         entry: &mut Entry,
     ) -> Result<()> {
-        if entry.entry_type != eraftpb::EntryType::EntryNormal {
+        let request = get_preprocess_cmd(entry);
+        if entry.entry_type != eraftpb::EntryType::EntryNormal
+            || request.as_ref().is_some_and(|request| {
+                request.has_admin_request()
+                    || check_region_epoch(request, self.get_preprocessed_region(), false).is_err()
+            })
+        {
             clear_raft_group_entry(entry);
-        } else if let Some(request) = get_preprocess_cmd(entry) {
-            if request.has_admin_request()
-                || check_region_epoch(&request, self.get_preprocessed_region(), false).is_err()
-            {
-                clear_raft_group_entry(entry);
-            } else if let Some(custom) = rlog::get_custom_log(&request) {
-                if matches!(
-                    custom.get_type(),
-                    rlog::CustomRaftLogType::TriggerTrimOverBound
-                        | rlog::CustomRaftLogType::UpdateRaftLogBackupRegionState
-                ) {
-                    clear_raft_group_entry(entry);
-                } else if custom.get_type() == rlog::CustomRaftLogType::EngineMeta {
+        } else if let Some(custom) = request.as_ref().and_then(rlog::get_custom_log) {
+            match custom.get_type() {
+                rlog::CustomRaftLogType::TriggerTrimOverBound
+                | rlog::CustomRaftLogType::UpdateRaftLogBackupRegionState => {
+                    clear_raft_group_entry(entry)
+                }
+                rlog::CustomRaftLogType::EngineMeta => {
                     let cs = custom.get_change_set()?;
                     // truncate_ts changes visible history, but its cutoff is
                     // absent from the ChangeSet and cannot be replayed safely.
@@ -2833,6 +2833,7 @@ impl PreprocessRef<'_> {
                         ));
                     }
                 }
+                _ => {}
             }
         }
         let PreprocessResult::Rejected { reason, report_err } =

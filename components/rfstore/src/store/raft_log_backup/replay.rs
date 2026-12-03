@@ -271,14 +271,9 @@ impl Replayer {
             entries.partition_point(|entry| entry.index <= self.region.sequence.exported_index);
         entries.truncate(end);
         for entry in &entries {
-            // Corrupt class payloads can repeat an index across the two classes.
-            if !self
-                .region
+            self.region
                 .sequence
-                .should_apply(self.region_id(), entry.index)?
-            {
-                return Err(kvengine::Error::ErrOpen("duplicate tail entry".into()));
-            }
+                .check_next_index(self.region_id(), entry.index)?;
             self.region.sequence.consumed_index = entry.index;
             self.region.final_term = entry.term;
         }
@@ -461,9 +456,10 @@ impl Progress {
         }
     }
 
-    fn should_apply(&self, region_id: u64, index: u64) -> kvengine::Result<bool> {
+    fn check_next_index(&self, region_id: u64, index: u64) -> kvengine::Result<()> {
+        // Corrupt class payloads can repeat an index across the two classes.
         if index > self.exported_index || index <= self.consumed_index {
-            return Ok(false);
+            return Err(kvengine::Error::ErrOpen("duplicate tail entry".into()));
         }
         if index > self.consumed_index + 1 {
             return Err(kvengine::Error::ErrOpen(format!(
@@ -473,7 +469,7 @@ impl Progress {
                 index
             )));
         }
-        Ok(true)
+        Ok(())
     }
 
     fn is_complete(&self) -> bool {
