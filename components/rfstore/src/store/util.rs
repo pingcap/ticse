@@ -463,11 +463,25 @@ impl kvengine::IdAllocator for PdIdAllocator {
 pub fn remove_dependent(
     rfengine: &rfengine::RfEngine,
     router: &RaftRouter,
+<<<<<<< HEAD
     parent_id: u64,
     dependent_id: u64,
 ) {
     let dependent_len = rfengine.remove_dependent(parent_id, dependent_id);
     if dependent_len == 0 {
+=======
+    edge: rfengine::SplitDependency,
+) -> bool {
+    let parent_id = edge.parent_id;
+    let (dependent_len, removed) = rfengine.release_dependent(edge);
+    let mut empty_or_only_self = dependent_len == 0;
+    if dependent_len == 1 {
+        rfengine.with_dependents(parent_id, |dependents| {
+            empty_or_only_self = dependents.len() == 1 && dependents.contains_key(&parent_id);
+        });
+    }
+    if empty_or_only_self {
+>>>>>>> e2706e9e5a (rfstore: preserve Ready handoff order and split dependency generations (#7289))
         router.send_store(StoreMsg::DependentsEmpty(parent_id));
     }
 }

@@ -939,7 +939,54 @@ impl MergedEngine {
         }
     }
 
+<<<<<<< HEAD
     fn update_progress_and_truncate(&mut self, regions: &[u64], raft_wb: &mut WriteBatch) {
+=======
+    fn remove_dependents(
+        &mut self,
+        ctx: &mut SyncRegionsContext<'_>,
+        updated_regions: &mut HashSet<u64>,
+    ) {
+        for edge in ctx.writes.take_offline_remove_dependents() {
+            let parent_id = edge.parent_id;
+            let (dependent_len, _) = self.raft.release_dependent(edge);
+            if dependent_len == 0 {
+                // Dependents became empty; the parent may now be eligible for raft-log
+                // truncation even if it has no new WAL updates in this sync
+                // round.
+                updated_regions.insert(parent_id);
+                if let Some(keyspace_id) = self.delay_destroy_regions.remove(&parent_id) {
+                    ctx.destroyed_regions.insert(parent_id, keyspace_id);
+                }
+            }
+        }
+    }
+
+    fn update_persist_progress(
+        tag: PeerTag,
+        progress: &mut RegionProgress,
+        preprocessed_ok: bool,
+        entry_is_empty: bool,
+        cmd: Option<&RaftCmdRequest>,
+        log_idx: u64,
+        shard_meta: Option<&ShardMeta>,
+    ) {
+        debug_assert_eq!(progress.synced_index, log_idx);
+        let affect_memtable = if preprocessed_ok && !entry_is_empty {
+            get_affect_memtable(tag, cmd, log_idx, shard_meta)
+        } else {
+            // Conf changes or failed commands.
+            AffectMemtable::None
+        };
+        progress.persist_progress.update(log_idx, affect_memtable);
+    }
+
+    fn update_progress_and_truncate(
+        &mut self,
+        regions: &HashSet<u64>,
+        raft_wb: &mut WriteBatch,
+    ) -> Result<()> {
+>>>>>>> e2706e9e5a (rfstore: preserve Ready handoff order and split dependency generations (#7289))
         for &region_id in regions {
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
             let commit_index = progress.commit_index;

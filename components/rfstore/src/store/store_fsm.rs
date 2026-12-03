@@ -2306,7 +2306,38 @@ impl<'a> StoreMsgHandler<'a> {
             // then it will be gc again. But if some overlap region is created
             // before restarting, the gc action will delete the overlap region's
             // data too.
+<<<<<<< HEAD
             panic!("{} destroy err {:?}", peer_fsm.peer.tag(), e);
+=======
+            panic!("{} destroy err {:?}", peer_tag, e);
+        }
+        if let Some(edge) = recovery_dependency {
+            self.ctx
+                .defer_remove_dependent(DependencyRelease::new(edge, "peer_destroy"));
+        }
+        // The destroy gate permits only a self-dependency to remain. Clear it
+        // after the tombstone persists even if current metadata has no parent.
+        if let Some(version) = self
+            .ctx
+            .global
+            .engines
+            .raft
+            .dependent_version(region_id, region_id)
+            .filter(|&version| {
+                recovery_dependency.map(|edge| edge.split_dependency())
+                    != Some(rfengine::SplitDependency::new(
+                        region_id, region_id, version,
+                    ))
+            })
+        {
+            self.ctx.defer_remove_dependent(DependencyRelease::new(
+                RecoveryDependency {
+                    parent: RegionTrace::with_version(region_id, version),
+                    dependent: RegionTrace::from_region(peer_fsm.peer.region()),
+                },
+                "peer_destroy_self_dependency",
+            ));
+>>>>>>> e2706e9e5a (rfstore: preserve Ready handoff order and split dependency generations (#7289))
         }
         // Some places use `force_send().unwrap()` if the StoreMeta lock is held.
         // So in here, it's necessary to held the StoreMeta lock when closing the
