@@ -1562,6 +1562,7 @@ impl EngineCore {
         if let Some(shard) = self.get_shard(shard_id) {
             info!("shard {} set active {}", shard.tag(), active);
             shard.set_active(active);
+            shard.columnar_rebuild_input.lock().unwrap().take();
 
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
@@ -1607,6 +1608,18 @@ impl EngineCore {
     #[inline]
     pub fn pause_compaction(&self, id_ver: IdVer, seq: u64) {
         self.send_compact_msg(CompactMsg::Pause { id_ver, seq });
+    }
+
+    /// Waits for an ingest proposal without replacing a scheduled-compaction
+    /// apply barrier. The term identifies proposals abandoned on leader change.
+    pub fn pause_compaction_for_ingest(&self, id_ver: IdVer, term: u64, seq: u64) {
+        self.send_compact_msg(CompactMsg::PauseIngest { id_ver, term, seq });
+    }
+
+    /// Releases an ingest proposal fence after Raft apply, even if the ingest
+    /// was rejected or deduplicated and did not mutate engine metadata.
+    pub fn resume_compaction_for_ingest(&self, id_ver: IdVer, term: u64, seq: u64) {
+        self.send_compact_msg(CompactMsg::ResumeIngest { id_ver, term, seq });
     }
 
     pub fn get_cache_size(&self) -> u64 {

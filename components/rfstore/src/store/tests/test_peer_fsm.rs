@@ -65,6 +65,224 @@ struct TestConfig {
 
 const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
 
+fn columnar_rebuild_result(fsm: &PeerFsm) -> kvenginepb::ChangeSet {
+    let mut cs = kvengine::new_change_set(
+        fsm.region_id(),
+        fsm.peer.region().get_region_epoch().version,
+    );
+    cs.mut_columnar_compaction().set_target_level(2);
+    cs.mut_columnar_compaction().set_snap_version(10);
+    cs.mut_columnar_compaction()
+        .set_columnar_table_ids(vec![30]);
+    cs
+}
+
+fn set_columnar_rebuild_proof(ctx: &RaftContext, cs: &kvenginepb::ChangeSet, seq: u64) {
+    ctx.global
+        .engines
+        .kv
+        .get_shard(cs.shard_id)
+        .unwrap()
+        .set_columnar_rebuild_input_for_test(cs.get_columnar_compaction().clone(), vec![(30, seq)]);
+}
+
+fn prepare_columnar_rebuild_leader(fsm: &mut PeerFsm) {
+    fsm.peer.raft_group.raft.become_candidate();
+    fsm.peer.raft_group.raft.become_leader();
+    let mut state = fsm.peer.get_store().apply_state();
+    state.applied_index_term = fsm.peer.term();
+    fsm.peer.mut_store().set_applied_state(state);
+    fsm.peer.preprocessed_index = fsm.peer.next_proposal_index() - 1;
+}
+
+#[rstest]
+#[case::load_data(false)]
+#[case::converted_legacy_sst(true)]
+fn test_columnar_rebuild_rejects_unpreprocessed_ingest(#[case] legacy: bool) {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    prepare_columnar_rebuild_leader(&mut fsm);
+    let cs = columnar_rebuild_result(&fsm);
+    let mut ingest = kvengine::new_change_set(cs.shard_id, cs.shard_ver);
+    let mut table = TableCreate::default();
+    table.set_id(123);
+    table.set_cf(kvengine::WRITE_CF as i32);
+    table.set_level(3);
+    table.set_smallest(tidb_query_datatype::codec::table::encode_row_key(30, 0));
+    table.set_biggest(tidb_query_datatype::codec::table::encode_row_key(30, 10));
+    ingest.mut_ingest_files().mut_table_creates().push(table);
+    if legacy {
+        kvengine::set_shard_property(
+            kvengine::INGEST_ID_KEY,
+            ingest.mut_ingest_files().mut_properties(),
+            b"legacy".to_vec(),
+        );
+    }
+    set_columnar_rebuild_proof(&ctx, &cs, 0);
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
+    if legacy {
+        // convert_sst returns this EngineMeta command to the shared entry point.
+        let mut req = new_valid_read_request(handler.fsm, CmdType::Put);
+        req.clear_requests();
+        req.mut_header().set_region_id(handler.fsm.region_id());
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&ingest);
+        req.set_custom_request(builder.build());
+        handler.propose_raft_command(req, TraceContext::default(), Callback::None, None);
+    } else {
+        handler.on_ingest_files(ingest.clone(), Callback::None);
+    }
+    let index = handler.peer.next_proposal_index() - 1;
+    assert_eq!(handler.fsm.last_ingest_proposed_index, index);
+    assert!(index > handler.peer.preprocessed_index);
+    // The unstable proposal is invisible to PeerStorage's last_index.
+    assert!(index > handler.peer.get_store().last_index());
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
+        cs.clone(),
+        Callback::None,
+    ))]);
+    assert_eq!(handler.peer.next_proposal_index() - 1, index);
+    assert_eq!(
+        handler.fsm.columnar_rebuild_wait.as_deref(),
+        Some(&(
+            kvengine::IdVer::new(cs.shard_id, cs.shard_ver),
+            handler.peer.term(),
+            index
+        ))
+    );
+
+    // Preprocessing alone must invalidate the old proof, even before apply.
+    ingest.set_sequence(index);
+    handler
+        .peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .apply_change_set(&ingest);
+    handler.peer.preprocessed_index = index;
+    set_columnar_rebuild_proof(handler.ctx, &cs, 0);
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
+        cs.clone(),
+        Callback::None,
+    ))]);
+    assert_eq!(handler.peer.next_proposal_index() - 1, index);
+
+    // Apply (including a duplicate/rejected ingest) releases the proposal fence.
+    let mut applied = handler.peer.get_store().apply_state();
+    applied.applied_index = index;
+    handler.peer.raft_group.raft.raft_log.committed = index;
+    let result = MsgApplyResult {
+        peer_id: handler.peer.peer_id(),
+        results: VecDeque::default(),
+        apply_state: applied,
+        metrics: ApplyMetrics::default(),
+        bucket_stat: None,
+        encryption_paused_index: None,
+    };
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::ApplyResult(result))]);
+    assert!(handler.fsm.columnar_rebuild_wait.is_none());
+    set_columnar_rebuild_proof(handler.ctx, &cs, index);
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
+        cs,
+        Callback::None,
+    ))]);
+    assert_eq!(handler.peer.next_proposal_index() - 1, index + 1);
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_columnar_rebuild_waits_for_new_leader_preprocessing() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    prepare_columnar_rebuild_leader(&mut fsm);
+    let cs = columnar_rebuild_result(&fsm);
+    let before = fsm.peer.next_proposal_index();
+    fsm.peer.last_leader_committed_idx = Some(fsm.peer.preprocessed_index + 1);
+    set_columnar_rebuild_proof(&ctx, &cs, 0);
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
+        cs.clone(),
+        Callback::None,
+    ))]);
+    assert_eq!(handler.peer.next_proposal_index(), before);
+    handler.peer.preprocessed_index += 1;
+    // An inherited, uncommitted ingest can precede the new term's no-op.
+    let mut applied = handler.peer.get_store().apply_state();
+    applied.applied_index_term -= 1;
+    handler.peer.mut_store().set_applied_state(applied);
+    set_columnar_rebuild_proof(handler.ctx, &cs, 0);
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
+        cs.clone(),
+        Callback::None,
+    ))]);
+    assert_eq!(handler.peer.next_proposal_index(), before);
+    applied.applied_index_term = handler.peer.term();
+    handler.peer.mut_store().set_applied_state(applied);
+    set_columnar_rebuild_proof(handler.ctx, &cs, 0);
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
+        cs,
+        Callback::None,
+    ))]);
+    assert_eq!(handler.peer.next_proposal_index(), before + 1);
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_columnar_rebuild_proof_is_bound_to_result() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    prepare_columnar_rebuild_leader(&mut fsm);
+    let old = columnar_rebuild_result(&fsm);
+    let mut current = old.clone();
+    current.mut_columnar_compaction().set_snap_version(20);
+    set_columnar_rebuild_proof(&ctx, &current, 0);
+    let before = fsm.peer.next_proposal_index();
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
+        old,
+        Callback::None,
+    ))]);
+    assert_eq!(handler.peer.next_proposal_index(), before);
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
+        current,
+        Callback::None,
+    ))]);
+    assert_eq!(handler.peer.next_proposal_index(), before + 1);
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_columnar_rebuild_dropped_proposal_is_not_requeued() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    prepare_columnar_rebuild_leader(&mut fsm);
+    let cs = columnar_rebuild_result(&fsm);
+    set_columnar_rebuild_proof(&ctx, &cs, 0);
+    let before = fsm.peer.next_proposal_index();
+    fsm.peer.raft_group.raft.lead_transferee = Some(2);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cb = Callback::write(Box::new(move |resp| tx.send(resp.response).unwrap()));
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
+        cs, cb,
+    ))]);
+    let response = rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+    assert!(
+        response
+            .get_header()
+            .get_error()
+            .get_message()
+            .contains("raft: proposal dropped")
+    );
+    assert_eq!(handler.peer.next_proposal_index(), before);
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
 /// Sets up a minimal test environment with a Peer FSM and associated Raft
 /// context.
 fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {

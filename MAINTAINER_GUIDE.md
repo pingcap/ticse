@@ -707,6 +707,10 @@ The key design constraint is determinism across replicas.
 
 kvengine flushes memtables into L0 tables and compacts across levels.
 These operations produce ChangeSets that describe the metadata changes.
+SST-to-columnar rebuilds validate process-local ingest generations before
+Raft proposal, including proposals not yet preprocessed; followers retain the
+same deterministic apply rules. See the component guides for the input fence
+and version-gated clearing of old derived files.
 
 Why this design exists:
 - Different replicas may flush at different times.

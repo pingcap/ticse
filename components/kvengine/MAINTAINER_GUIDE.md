@@ -1017,7 +1017,10 @@ Why:
 ### 15.1 Compaction Runner
 
 - Compaction is driven by a background runner consuming CompactMsg.
-- Messages include: Compact, Finish, Applied, Clear, Pause, UnblockKeyspace.
+- Messages include: Compact, Finish, Applied, Clear, Pause, PauseIngest,
+  ResumeIngest, UnblockKeyspace. Ingest proposal fences track their term
+  separately from scheduled-compaction apply barriers, so cancelling an old
+  term cannot release a newer or independently scheduled barrier.
 - Compaction priority is tracked in shard state.
 
 Why:
@@ -1319,6 +1322,20 @@ Why:
   or when a manual major compaction is requested from row data.
 - Table ids to add or clear are computed from schema changes.
 - Schema file version is validated to avoid rebuilding with stale schema.
+- An SST rebuild captures per-table, process-local ingest generations from the
+  same `ShardData` as its inputs. Only ingest advances them; ordinary flush does
+  not. Discard changed inputs before publishing the result, then let rfstore
+  revalidate against preprocessed metadata before proposal. The result-bound
+  proof is consumed once and is never serialized into Raft or snapshots.
+- Recovered metadata aligns its generations with the recovered live shard.
+  Split and commit-merge start a new generation baseline; prepare/rollback-merge
+  preserve it. Epoch checks invalidate results from the previous incarnation.
+- A table with old columnar L0/L1/L2 files must be cleared before rebuilding.
+  Files containing only cleared tables are deleted locally via a ChangeSet.
+  Shared files are rewritten while excluding the cleared tables, even if they
+  remain in schema. Such requests require compactor v4; ordinary requests retain
+  v3 so mixed worker versions remain usable. Older workers reject v4 with 501
+  and use the existing fallback policy, rather than copying cleared rows back.
 - Row-version pruning by `safe_ts` is applied on the merged MVCC stream
   before row decode in the row-to-columnar reader path, so versions older
   than the first `version <= safe_ts` boundary (for the same handle, across

@@ -408,6 +408,10 @@ pub struct PeerFsm {
     /// transfer fails.
     pub(crate) reactivate_memory_lock_ticks: usize,
     cold_leader_probe_task: Option<ColdLeaderProbeTask>,
+    // Includes unstable entries which PeerStorage::last_index does not yet see.
+    pub(crate) last_ingest_proposed_index: u64,
+    last_ingest_proposed_term: u64,
+    pub(crate) columnar_rebuild_wait: Option<Box<(IdVer, u64, u64)>>,
 }
 
 impl PeerFsm {
@@ -444,6 +448,9 @@ impl PeerFsm {
             ticker: Ticker::new(cfg),
             startup_state: Arc::new(StartupPeerState::default()),
             cold_leader_probe_task: None,
+            last_ingest_proposed_index: 0,
+            last_ingest_proposed_term: 0,
+            columnar_rebuild_wait: None,
         })
     }
 
@@ -479,6 +486,9 @@ impl PeerFsm {
             ticker: Ticker::new(cfg),
             startup_state: Arc::new(StartupPeerState::default()),
             cold_leader_probe_task: None,
+            last_ingest_proposed_index: 0,
+            last_ingest_proposed_term: 0,
+            columnar_rebuild_wait: None,
         })
     }
 
@@ -1313,6 +1323,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_raft_base_tick(&mut self) {
+        self.maybe_resume_columnar_rebuild();
         if self.peer.pending_remove {
             self.peer.mut_store().flush_cache_metrics();
             return;
@@ -1430,6 +1441,7 @@ impl<'a> PeerMsgHandler<'a> {
             .engine_total_keys_written
             .fetch_add(res.metrics.written_keys, Ordering::Relaxed);
         self.fsm.peer.post_apply(self.ctx, &res);
+        self.maybe_resume_columnar_rebuild();
         if self.fsm.stopped {}
     }
 
@@ -2409,9 +2421,21 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm
+        // Both load-data ingest and converted legacy SSTs use EngineMeta logs.
+        let is_ingest = msg.has_custom_request()
+            && !msg.get_custom_request().get_data().is_empty()
+            && super::rlog::is_engine_meta_log(msg.get_custom_request().get_data())
+            && CustomRaftLog::new_from_data(msg.get_custom_request().get_data())
+                .get_change_set()
+                .is_ok_and(|cs| cs.has_ingest_files());
+        let proposed = self
+            .fsm
             .peer
             .propose(self.ctx, trace_ctx, cb, msg, resp, source);
+        if proposed && is_ingest {
+            self.fsm.last_ingest_proposed_index = self.peer.next_proposal_index() - 1;
+            self.fsm.last_ingest_proposed_term = term;
+        }
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
@@ -3547,7 +3571,103 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
         let tag = self.peer.tag();
         info!("generate meta change event {:?}", &cs; "region" => tag);
+        if cs.has_columnar_compaction()
+            && !cs
+                .get_columnar_compaction()
+                .get_columnar_table_ids()
+                .is_empty()
+            && !self.validate_columnar_rebuild(&cs)
+        {
+            let kv = &self.ctx.global.engines.kv;
+            if let Ok(shard) = kv.get_shard_with_ver(cs.shard_id, cs.shard_ver) {
+                let preprocessed_ingest = self
+                    .peer
+                    .get_store()
+                    .shard_meta
+                    .as_ref()
+                    .map(|meta| {
+                        cs.get_columnar_compaction()
+                            .get_columnar_table_ids()
+                            .iter()
+                            .map(|&id| meta.ingest_seqs.get(id))
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                let proposed_ingest = self.current_term_ingest_proposed_index();
+                let wait_index = preprocessed_ingest.max(proposed_ingest);
+                if wait_index > shard.get_meta_sequence() {
+                    kv.pause_compaction_for_ingest(shard.id_ver(), self.peer.term(), wait_index);
+                    self.fsm.columnar_rebuild_wait =
+                        Some(Box::new((shard.id_ver(), self.peer.term(), wait_index)));
+                }
+            }
+            kv.meta_committed(&cs, true);
+            cb.invoke_with_response(message_error(
+                "columnar rebuild input changed before proposal",
+            ));
+            return;
+        }
         self.propose_change_set(cs, cb);
+    }
+
+    fn validate_columnar_rebuild(&mut self, cs: &kvenginepb::ChangeSet) -> bool {
+        let kv = &self.ctx.global.engines.kv;
+        let Ok(shard) = kv.get_shard_with_ver(cs.shard_id, cs.shard_ver) else {
+            return false;
+        };
+        let Some(input) = shard.take_columnar_rebuild_input(cs.get_columnar_compaction()) else {
+            return false;
+        };
+        // A new leader's current-term no-op commits all inherited entries,
+        // including an ingest not known to last_ingest_proposed_index.
+        self.peer.is_leader()
+            && self.peer.has_applied_to_current_term()
+            && self.peer.preprocessed_index >= self.current_term_ingest_proposed_index()
+            && self.peer.preprocessed_index >= self.peer.last_leader_committed_idx.unwrap_or(0)
+            && self
+                .peer
+                .get_store()
+                .shard_meta
+                .as_ref()
+                .is_some_and(|meta| {
+                    meta.ver == cs.shard_ver
+                        && input.len()
+                            == cs.get_columnar_compaction().get_columnar_table_ids().len()
+                        && cs
+                            .get_columnar_compaction()
+                            .get_columnar_table_ids()
+                            .iter()
+                            .all(|id| {
+                                input.iter().any(|&(table_id, seq)| {
+                                    table_id == *id && meta.ingest_seqs.get(*id) == seq
+                                })
+                            })
+                })
+    }
+
+    fn current_term_ingest_proposed_index(&self) -> u64 {
+        if self.fsm.last_ingest_proposed_term == self.peer.term() {
+            self.fsm.last_ingest_proposed_index
+        } else {
+            0
+        }
+    }
+
+    fn maybe_resume_columnar_rebuild(&mut self) {
+        if let Some(&(id_ver, term, index)) = self.fsm.columnar_rebuild_wait.as_deref() {
+            if term != self.peer.term()
+                || id_ver.ver != self.peer.region().get_region_epoch().version
+                || self.peer.get_store().applied_index() >= index
+            {
+                self.fsm.columnar_rebuild_wait = None;
+                self.ctx
+                    .global
+                    .engines
+                    .kv
+                    .resume_compaction_for_ingest(id_ver, term, index);
+            }
+        }
     }
 
     fn propose_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
@@ -3568,7 +3688,12 @@ impl<'a> PeerMsgHandler<'a> {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
                 warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
-                if err_msg.contains("raft: proposal dropped") {
+                if err_msg.contains("raft: proposal dropped")
+                    && cs
+                        .get_columnar_compaction()
+                        .get_columnar_table_ids()
+                        .is_empty()
+                {
                     // Proposal may dropped due to leader transfer in progress.
                     router.send_store_engine_change_set(cs, cb);
                 } else {
@@ -3630,6 +3755,7 @@ impl<'a> PeerMsgHandler<'a> {
                 tag, apply_state.applied_index
             );
             self.fsm.peer.post_apply(self.ctx, &apply_result);
+            self.maybe_resume_columnar_rebuild();
             let on_apply_snapshot_msgs =
                 std::mem::take(&mut self.peer.mut_store().on_apply_snapshot_msgs);
             for msg in on_apply_snapshot_msgs {

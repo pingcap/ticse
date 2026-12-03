@@ -646,6 +646,22 @@ Where change sets originate.
 - The store FSM forwards it to the target peer for proposal.
 - The peer wraps the change set in a custom raft log.
 
+SST-to-columnar rebuild proposal fence.
+- A result adding columnar-ready table IDs carries a process-local input proof
+  on its Shard. Before proposal, consume that exact result's proof and compare
+  per-table ingest generations with preprocessed ShardMeta. This check belongs
+  before Raft, never in follower preprocessing, so mixed binaries apply the same
+  replicated ChangeSet without state-machine divergence.
+- The shared proposal entry tracks successful ingest indexes in the unstable
+  Raft log for both load-data and converted legacy SSTs. Rebuilds wait until
+  preprocessing covers those proposals and any known prior-leader commit, and
+  apply has reached the current term's no-op (which commits inherited entries).
+- Rejected results release compaction state and are recomputed. A pending ingest
+  can pause compaction until its apply boundary; explicit Raft-apply resumption
+  also handles duplicate/rejected ingests which do not advance engine meta_seq.
+  Term changes release obsolete waits. Dropped rebuild proposals are discarded,
+  rather than requeued after consuming their input proof.
+
 Preprocess for change sets.
 - Preprocess validates shard version against `ShardMeta`.
 - Duplicated change sets are detected and skipped.

@@ -711,6 +711,7 @@ impl Engine {
             builder.set_fts_levels(fts_levels);
             builder.set_columnar_table_ids(columnar_table_ids);
             builder.set_persisted_version(new_snap_version);
+            builder.ingest_seqs = IngestSeqs::default();
             builder.build()
         } else {
             info!(
@@ -723,6 +724,7 @@ impl Engine {
             let old_data = old_shard.get_data();
             let mut builder = ShardDataBuilder::new(old_data);
             builder.set_range(new_shard.range.clone());
+            builder.ingest_seqs = IngestSeqs::default();
             builder.build()
         };
         new_shard.set_data(data);

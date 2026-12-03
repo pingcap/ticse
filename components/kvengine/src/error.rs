@@ -52,6 +52,8 @@ pub enum Error {
     FallbackLocalCompactorDisabled,
     #[error("not retryable compaction error {0}")]
     CompactionNotRetryable(String),
+    #[error("compaction input changed during execution")]
+    StaleInput,
     #[error("remote read error {0}")]
     RemoteRead(String),
     #[error("encryption key unavailable {0}")]

@@ -58,7 +58,7 @@ use crate::{
     EXTRA_CF,
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
-        RemoteCompaction, RemoteCompactorIsBusy, TableError,
+        RemoteCompaction, RemoteCompactorIsBusy, StaleInput, TableError,
     },
     Iterator, LOCK_CF, WRITE_CF,
     compaction::prefetch::StreamedInputs,
@@ -353,6 +353,8 @@ impl RemoteCompactors {
 
 #[derive(Clone)]
 pub struct CompactionClient {
+    #[cfg(test)]
+    pub(crate) before_compact: Arc<Mutex<Option<Box<dyn FnOnce(&CompactionRequest) + Send>>>>,
     dfs: Arc<dyn dfs::Dfs>,
     id_allocator: Arc<dyn IdAllocator>,
     remote_compactors: Arc<Mutex<RemoteCompactors>>,
@@ -389,6 +391,8 @@ impl CompactionClient {
             .unwrap();
         Self {
             dfs,
+            #[cfg(test)]
+            before_compact: Arc::default(),
             remote_compactors: Arc::new(Mutex::new(remote_compactors)),
             client: Some(client),
             compression_lvl,
@@ -475,6 +479,13 @@ impl CompactionClient {
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
+        #[cfg(test)]
+        {
+            let before_compact = self.before_compact.lock().unwrap().take();
+            if let Some(before_compact) = before_compact {
+                before_compact(&req);
+            }
+        }
         #[cfg(debug_assertions)]
         req.debug_assert_input_files_match_inputs();
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
@@ -619,7 +630,11 @@ impl CompactionClient {
 /// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
 /// remote compactor. Increase it when older compactors must reject new
 /// requests.
-pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
+pub const CURRENT_COMPACTOR_VERSION: u32 = 4;
+
+// v4 clear requests may remove tables which still exist in the schema. Older
+// compactors would copy those tables back into their replacement files.
+const CLEAR_EXISTING_COLUMNAR_TABLES_VERSION: u32 = 4;
 
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 pub const SCHEMA_OUT_OF_DATE_ERROR_CODE: StatusCode = StatusCode::CONFLICT;
@@ -693,7 +708,8 @@ pub struct CompactionRequest {
 
     pub compaction_tp: CompactionType,
     /// Required version of remote compactor.
-    /// Must be set to `CURRENT_COMPACTOR_VERSION`.
+    /// Minimum worker version required by this request's semantics. Ordinary
+    /// requests retain v3 while rebuilding shared columnar files may need v4.
     pub compactor_version: u32,
 
     #[serde(rename = "safe-ts", alias = "gc-safe-point")]
@@ -4103,7 +4119,7 @@ impl Engine {
         table_ids: (Vec<i64>, Vec<i64>),
         schema_version: i64,
     ) -> Option<Result<pb::ChangeSet>> {
-        let (tables_to_add, tables_to_clear) = table_ids;
+        let (mut tables_to_add, mut tables_to_clear) = table_ids;
         let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
@@ -4125,6 +4141,16 @@ impl Engine {
             );
             return None;
         }
+        // Ingest or a previous compaction may have changed the layout since
+        // priority selection. Never rebuild over old derived data.
+        data.move_existing_columnar_tables_to_clear(&mut tables_to_add, &mut tables_to_clear);
+        if tables_to_add.is_empty() && tables_to_clear.is_empty() {
+            return None;
+        }
+        let captured_ingest_seqs: Vec<_> = tables_to_add
+            .iter()
+            .map(|&id| (id, data.ingest_seqs.get(id)))
+            .collect();
         let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
         info!(
             "{} trigger_columnar_major_compaction, table_ids_to_add: {:?}, table_ids_to_clear: {:?}",
@@ -4168,15 +4194,52 @@ impl Engine {
         // NOTE: add the columnar table to old_columnar_tables if the columnar file
         // contains the table.
         let mut old_columnar_tables = vec![];
+        let mut can_delete_locally = tables_to_add.is_empty();
         data.col_levels.levels.iter().for_each(|col_level| {
             col_level
                 .files
                 .iter()
                 .filter(|col| tables_to_clear.iter().any(|&id| col.has_table(id)))
                 .for_each(|table| {
+                    total_size += table.get_file().size();
+                    can_delete_locally &= table
+                        .get_table_ids()
+                        .iter()
+                        .all(|id| tables_to_clear.contains(id));
                     old_columnar_tables.push((col_level.level, table.get_file().id()));
                 });
         });
+
+        if can_delete_locally {
+            let mut cs = new_change_set(shard.id, shard.ver);
+            let comp = cs.mut_columnar_compaction();
+            // This only removes files: preserve the L2 watermark and avoid the
+            // legacy zero-watermark clear-all semantics on every replica.
+            comp.set_target_level(1);
+            let snap_version = data.col_levels.l2_snap_version.max(data.persisted_version);
+            if snap_version.is_zero() {
+                return Some(Err(Error::StaleInput));
+            }
+            comp.set_snap_version(snap_version.into_inner());
+            comp.set_columnar_table_ids_to_clear(tables_to_clear);
+            for (level, id) in old_columnar_tables {
+                let mut delete = pb::ColumnarDelete::default();
+                delete.set_level(level as u32);
+                delete.set_id(id);
+                comp.mut_columnar_change()
+                    .mut_columnar_deletes()
+                    .push(delete);
+            }
+            return Some(Ok(cs));
+        }
+        if tables_to_clear
+            .iter()
+            .any(|&id| schema_file.get_table(id).is_some())
+        {
+            req.compactor_version = req
+                .compactor_version
+                .max(CLEAR_EXISTING_COLUMNAR_TABLES_VERSION);
+        }
 
         let l0_tbls = data
             .l0_tbls
@@ -4219,6 +4282,12 @@ impl Engine {
             })
             .collect::<Vec<_>>();
 
+        // The worker's zero watermark path means clear-all. Never send a
+        // rebuild or shared-file rewrite through that legacy shortcut.
+        if snap_version.is_zero() {
+            return Some(Err(Error::StaleInput));
+        }
+
         total_size += l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         total_size += blob_tbls.iter().map(|t| t.size()).sum::<u64>();
         let columnar_config = self.opts.columnar_build_options;
@@ -4230,7 +4299,7 @@ impl Engine {
         try_set_alloc_ids_for_request!(
             &mut req,
             self.id_allocator,
-            l0_tbls.len() + num_ln_files + blob_tbls.len(),
+            l0_tbls.len() + num_ln_files + blob_tbls.len() + old_columnar_tables.len(),
             estimated_num_files
         );
         if !data.blob_tbl_map.id_map.is_empty() {
@@ -4266,7 +4335,24 @@ impl Engine {
             total_size,
         );
 
-        Some(self.comp_client.compact(req).await)
+        let result = self.comp_client.compact(req).await;
+        if let Ok(cs) = &result {
+            let current = shard.get_data();
+            if captured_ingest_seqs
+                .iter()
+                .any(|&(id, seq)| current.ingest_seqs.get(id) != seq)
+            {
+                return Some(Err(Error::StaleInput));
+            }
+            if !captured_ingest_seqs.is_empty() {
+                *shard.columnar_rebuild_input.lock().unwrap() =
+                    Some(Box::new(crate::shard::ColumnarRebuildInput {
+                        result: cs.get_columnar_compaction().clone(),
+                        ingest_seqs: captured_ingest_seqs,
+                    }));
+            }
+        }
+        Some(result)
     }
 
     pub(crate) async fn trigger_columnar_major_compaction_from_col(
@@ -5454,7 +5540,7 @@ async fn inplace_compact(
 
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
-    if req.compactor_version != CURRENT_COMPACTOR_VERSION {
+    if req.compactor_version > CURRENT_COMPACTOR_VERSION {
         return Err(CompactionNotRetryable(format!(
             "invalid compactor_version {}",
             req.compactor_version
@@ -7900,6 +7986,7 @@ async fn columnar_major_compact_for_clear_tables(
         stats.input_rows_from_columnar += columnar_table.estimated_rows()? as u64;
         let mut overlap_tables = schema_file
             .overlap_columnar_tables(columnar_table.get_smallest(), columnar_table.get_biggest());
+        overlap_tables.retain(|id| !major_compaction.table_ids.1.contains(id));
         if overlap_tables.is_empty() {
             continue;
         }
@@ -7909,8 +7996,8 @@ async fn columnar_major_compact_for_clear_tables(
             columnar_table.get_snap_version(),
             ctx.encryption_key.clone(),
         );
-        // The table_ids_to_clear not exist in overlap_tables, so after the compaction,
-        // the table_ids_to_clear will be deleted.
+        // Cleared tables may still exist in the schema after ingest. Exclude
+        // them explicitly while preserving other tables sharing this file.
         for table_id in overlap_tables {
             let schema = schema_file.get_table(table_id).unwrap();
             if !columnar_table.has_table(table_id) {
@@ -9242,7 +9329,23 @@ pub(crate) enum CompactMsg {
     /// compactions.
     ///
     /// `seq` is the maximum log index sequence of scheduled compactions.
-    Pause { id_ver: IdVer, seq: u64 },
+    Pause {
+        id_ver: IdVer,
+        seq: u64,
+    },
+
+    /// Proposal fences are separate from scheduled-compaction apply barriers:
+    /// changing terms can cancel an ingest without applying its original index.
+    PauseIngest {
+        id_ver: IdVer,
+        term: u64,
+        seq: u64,
+    },
+    ResumeIngest {
+        id_ver: IdVer,
+        term: u64,
+        seq: u64,
+    },
 
     /// Resume compaction for previously blocked keyspace shards.
     UnblockKeyspace,
@@ -9279,6 +9382,7 @@ pub(crate) struct CompactRunner {
     /// `paused_seq` is used to indicate that compaction should be paused until
     /// `Shard::meta_seq >= paused_seq`.
     paused_seq: HashMap<IdVer, u64>,
+    paused_ingests: HashMap<IdVer, (u64, u64)>,
 
     /// blocked contains the keyspace shards that are blocked for compaction.
     blocked: HashMap<u32, HashSet<IdVer>>,
@@ -9306,6 +9410,7 @@ impl CompactRunner {
             notified: Default::default(),
             pending: Default::default(),
             paused_seq: Default::default(),
+            paused_ingests: Default::default(),
             blocked: Default::default(),
             thread_pool,
         }
@@ -9341,6 +9446,23 @@ impl CompactRunner {
                 }
 
                 CompactMsg::UnblockKeyspace => self.schedule_unblocked_compaction(),
+
+                CompactMsg::PauseIngest { id_ver, term, seq } => {
+                    let fence = self.paused_ingests.entry(id_ver).or_insert((term, seq));
+                    *fence = if fence.0 == term {
+                        (term, fence.1.max(seq))
+                    } else {
+                        (term, seq)
+                    };
+                }
+
+                CompactMsg::ResumeIngest { id_ver, term, seq } => {
+                    if self.resume_ingest(id_ver, term, seq) {
+                        if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                            self.engine.refresh_shard_states(&shard);
+                        }
+                    }
+                }
 
                 CompactMsg::Stop => {
                     info!(
@@ -9454,6 +9576,17 @@ impl CompactRunner {
                 self.schedule_pending_compaction();
                 false
             }
+            Some(Err(StaleInput)) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["stale_input"])
+                    .inc();
+                if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    store_bool(&shard.compacting, false);
+                    self.engine.refresh_shard_states(&shard);
+                }
+                self.schedule_pending_compaction();
+                false
+            }
             Some(Err(FallbackLocalCompactorDisabled)) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["local_compaction_disabled"])
@@ -9538,6 +9671,7 @@ impl CompactRunner {
     }
 
     fn clear(&mut self, id_ver: IdVer) {
+        self.paused_ingests.remove(&id_ver);
         if let Some(running) = self.running.get_mut(&id_ver) {
             running.obsolete = true;
         }
@@ -9582,6 +9716,14 @@ impl CompactRunner {
     }
 
     fn is_paused(&mut self, id_ver: IdVer, meta_seq: u64) -> bool {
+        if self
+            .paused_ingests
+            .get(&id_ver)
+            .is_some_and(|&(_, seq)| meta_seq < seq)
+        {
+            return true;
+        }
+        self.paused_ingests.remove(&id_ver);
         match self.paused_seq.entry(id_ver) {
             Entry::Occupied(entry) => {
                 let paused_seq = *entry.get();
@@ -9595,6 +9737,19 @@ impl CompactRunner {
                 }
             }
             Entry::Vacant(_) => false,
+        }
+    }
+
+    fn resume_ingest(&mut self, id_ver: IdVer, term: u64, seq: u64) -> bool {
+        if self
+            .paused_ingests
+            .get(&id_ver)
+            .is_some_and(|&(paused_term, paused_seq)| paused_term == term && paused_seq <= seq)
+        {
+            self.paused_ingests.remove(&id_ver);
+            true
+        } else {
+            false
         }
     }
 
@@ -10175,6 +10330,60 @@ mod tests {
             streamed_inputs,
             max_inflight_upload_size: DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE,
         }
+    }
+
+    #[test]
+    fn test_local_compactor_accepts_older_request_versions() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        rt.block_on(async {
+            for version in [3, CURRENT_COMPACTOR_VERSION] {
+                let mut req = l1_plus_request_over(&fs, 1, 1, &SstInputFormat::default()).await;
+                req.compactor_version = version;
+                let cs = local_compact(&compaction_ctx(req, fs.clone(), None))
+                    .await
+                    .unwrap();
+                assert!(!cs.get_compaction().get_table_creates().is_empty());
+            }
+            let req = CompactionRequest {
+                compactor_version: CURRENT_COMPACTOR_VERSION + 1,
+                ..Default::default()
+            };
+            let result = local_compact(&compaction_ctx(req, fs.clone(), None)).await;
+            assert!(matches!(result, Err(CompactionNotRetryable(_))));
+        });
+    }
+
+    #[test]
+    fn test_ingest_pause_preserves_scheduled_compaction_barrier() {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.for_restore = true
+            });
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let id_ver = IdVer::new(42, 7);
+        runner.paused_seq.insert(id_ver, 50);
+        runner.paused_ingests.insert(id_ver, (7, 100));
+        assert!(runner.is_paused(id_ver, 40));
+        assert!(runner.resume_ingest(id_ver, 7, 100));
+        assert!(runner.is_paused(id_ver, 40));
+        assert!(!runner.is_paused(id_ver, 50));
+
+        // A delayed cancellation from the former term must not release the
+        // new leader's ingest, nor the existing scheduled-compaction barrier.
+        runner.paused_seq.insert(id_ver, 50);
+        runner.paused_ingests.insert(id_ver, (8, 60));
+        assert!(!runner.resume_ingest(id_ver, 7, 100));
+        assert!(runner.is_paused(id_ver, 50));
+        runner.clear(id_ver);
+        assert!(!runner.paused_ingests.contains_key(&id_ver));
+        assert!(runner.is_paused(id_ver, 40));
+        assert!(!runner.is_paused(id_ver, 50));
     }
 
     /// One streamable lower-level input, so the per-level walk in

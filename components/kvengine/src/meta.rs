@@ -171,6 +171,8 @@ pub struct ShardMeta {
     pub parent: Option<Box<ShardMeta>>,
     pub schema: SchemaFileMeta,
     pub columnar_table_ids: Vec<i64>,
+    /// Process-local ingest generations, excluded from snapshots and diffs.
+    pub ingest_seqs: IngestSeqs,
     pub unconverted_l0s: Vec<u64>,
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
     pub columnar_l2_snap_version: SnapVersion,
@@ -372,6 +374,9 @@ impl ShardMeta {
     pub fn recover_txn_file_locks_from_kv(&mut self, kv: &Engine) {
         match kv.get_shard_with_ver(self.id, self.ver) {
             Ok(shard) => {
+                // Metadata diffs can replay historical ingests while ShardData
+                // starts from a full snapshot. Align their local generations.
+                self.ingest_seqs = shard.get_data().ingest_seqs.clone();
                 self.recover_txn_file_locks_from_shard(&shard);
             }
             Err(err) => {
@@ -568,7 +573,7 @@ impl ShardMeta {
             return;
         }
         if cs.has_ingest_files() {
-            self.apply_ingest_files(cs.get_ingest_files());
+            self.apply_ingest_files(cs.get_ingest_files(), cs.sequence);
             return;
         }
         if cs.has_restore_shard() {
@@ -1041,6 +1046,7 @@ impl ShardMeta {
         new_meta.range = self.range.clone();
         new_meta.properties.complement_merge(old_props);
         new_meta.txn_file_locks = self.txn_file_locks.clone();
+        new_meta.ingest_seqs = self.ingest_seqs.clone();
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
@@ -1236,7 +1242,7 @@ impl ShardMeta {
         self.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
     }
 
-    fn apply_ingest_files(&mut self, ingest_files: &pb::IngestFiles) {
+    fn apply_ingest_files(&mut self, ingest_files: &pb::IngestFiles, sequence: u64) {
         self.max_ts = std::cmp::max(self.max_ts, ingest_files.max_ts);
         self.apply_properties(ingest_files.get_properties());
         for tbl in ingest_files.get_table_creates() {
@@ -1250,6 +1256,7 @@ impl ShardMeta {
         }
         if let Some(table_id) = get_table_id_from_ingest_files(ingest_files) {
             self.columnar_table_ids.retain(|id| *id != table_id);
+            self.ingest_seqs.record(table_id, sequence);
         }
     }
 
@@ -1952,6 +1959,7 @@ impl ShardMeta {
     }
 
     pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
+        self.ingest_seqs = IngestSeqs::default();
         // If the regions are not belong to the same keyspace, reset the encryption_key
         // property.
         let belongs_to_same_keyspace =

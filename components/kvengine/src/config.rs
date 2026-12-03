@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
-    compaction::CURRENT_COMPACTOR_VERSION,
     ia::{
         manager::{validate_cache_capacity_ratio, validate_cache_capacity_shrink_step},
         util::IaConfig,
@@ -35,7 +34,8 @@ use crate::{
     },
 };
 
-pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = CURRENT_COMPACTOR_VERSION;
+// Ordinary requests must remain consumable by v3 workers during an upgrade.
+pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +

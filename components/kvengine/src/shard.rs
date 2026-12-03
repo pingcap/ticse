@@ -135,6 +135,31 @@ pub(crate) struct FileGcCandidate {
     min_safe_point: u64,
 }
 
+/// Ingest generations belong to a process and shard incarnation, never to the
+/// replicated state machine. Ordinary flushes must not advance them.
+#[derive(Clone, Debug, Default)]
+pub struct IngestSeqs(Option<Arc<HashMap<i64, u64>>>);
+
+impl IngestSeqs {
+    /// Returns zero when this table has not been ingested in this incarnation.
+    pub fn get(&self, table_id: i64) -> u64 {
+        self.0
+            .as_ref()
+            .and_then(|seqs| seqs.get(&table_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn record(&mut self, table_id: i64, seq: u64) {
+        Arc::make_mut(self.0.get_or_insert_with(Arc::default)).insert(table_id, seq);
+    }
+}
+
+pub(crate) struct ColumnarRebuildInput {
+    pub(crate) result: pb::ColumnarCompaction,
+    pub(crate) ingest_seqs: Vec<(i64, u64)>,
+}
+
 pub struct Shard {
     pub engine_id: u64,
     pub id: u64,
@@ -150,6 +175,10 @@ pub struct Shard {
     pub(crate) properties: Properties,
     pub(crate) pending_ops: RwLock<ShardPendingOperations>,
     pub(crate) compacting: AtomicBool, // for statistics only
+    // Process-local proof for the one outstanding SST-to-columnar result. Match
+    // the result as well as its inputs so a delayed result cannot use a newer
+    // compaction's proof after a leadership change.
+    pub(crate) columnar_rebuild_input: Mutex<Option<Box<ColumnarRebuildInput>>>,
     pub(crate) initial_flushed: AtomicBool,
 
     pub(crate) base_version: AtomicU64,
@@ -374,6 +403,33 @@ impl Deref for Shard {
 }
 
 impl Shard {
+    /// Consumes the process-local input proof for this exact rebuild result.
+    /// Missing or replaced proofs must fail closed before Raft proposal.
+    pub fn take_columnar_rebuild_input(
+        &self,
+        result: &pb::ColumnarCompaction,
+    ) -> Option<Vec<(i64, u64)>> {
+        let mut input = self.columnar_rebuild_input.lock().unwrap();
+        if input.as_ref().is_some_and(|input| input.result == *result) {
+            input.take().map(|input| input.ingest_seqs)
+        } else {
+            None
+        }
+    }
+
+    /// Supplies a rebuild result's proof in tests of the Raft proposal gate.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn set_columnar_rebuild_input_for_test(
+        &self,
+        result: pb::ColumnarCompaction,
+        ingest_seqs: Vec<(i64, u64)>,
+    ) {
+        *self.columnar_rebuild_input.lock().unwrap() = Some(Box::new(ColumnarRebuildInput {
+            result,
+            ingest_seqs,
+        }));
+    }
+
     pub fn new(
         engine_id: u64,
         props: &pb::Properties,
@@ -416,6 +472,7 @@ impl Shard {
             active: Default::default(),
             properties: Properties::new().apply_pb(props),
             compacting: Default::default(),
+            columnar_rebuild_input: Mutex::new(None),
             initial_flushed: Default::default(),
             base_version: Default::default(),
             estimated_size: Default::default(),
@@ -2063,6 +2120,7 @@ impl Shard {
             .difference(&tables_in_schema)
             .cloned()
             .collect();
+        data.move_existing_columnar_tables_to_clear(&mut tables_to_add, &mut tables_to_clear);
         tables_to_add.sort();
         tables_to_clear.sort();
         (tables_to_add, tables_to_clear)
@@ -3692,6 +3750,7 @@ impl BoundedDataSet for Shard {
 
 pub(crate) struct ShardDataBuilder {
     old: ShardData,
+    pub(crate) ingest_seqs: IngestSeqs,
     range: Option<ShardRange>,
     inner_key_off: Option<usize>,
     mem_tbls: Option<Vec<CfTable>>,
@@ -3716,6 +3775,7 @@ pub(crate) struct ShardDataBuilder {
 impl ShardDataBuilder {
     pub(crate) fn new(old: ShardData) -> Self {
         Self {
+            ingest_seqs: old.ingest_seqs.clone(),
             old,
             range: None,
             inner_key_off: None,
@@ -3895,6 +3955,7 @@ impl ShardDataBuilder {
             self.persisted_version
                 .take()
                 .unwrap_or(self.old.persisted_version),
+            self.ingest_seqs,
         )
     }
 }
@@ -3966,6 +4027,7 @@ impl ShardData {
             vec![],
             FtsLevels::default(),
             SnapVersion::zero(),
+            IngestSeqs::default(),
         )
     }
 
@@ -3988,11 +4050,13 @@ impl ShardData {
         columnar_table_ids: Vec<i64>,
         fts_levels: FtsLevels,
         persisted_version: SnapVersion,
+        ingest_seqs: IngestSeqs,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
         Self {
             core: Arc::new(ShardDataCore {
+                ingest_seqs,
                 range,
                 inner_key_off,
                 mem_tbls,
@@ -4023,6 +4087,7 @@ impl ShardData {
 }
 
 pub(crate) struct ShardDataCore {
+    pub(crate) ingest_seqs: IngestSeqs,
     pub(crate) range: ShardRange,
     pub(crate) inner_key_off: usize,
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
@@ -4060,6 +4125,38 @@ impl Deref for ShardDataCore {
 }
 
 impl ShardDataCore {
+    /// Rebuilding from row SSTs must first remove every old derived file for
+    /// that table, including L0/L1 files which do not overlap columnar L2.
+    pub(crate) fn move_existing_columnar_tables_to_clear(
+        &self,
+        tables_to_add: &mut Vec<i64>,
+        tables_to_clear: &mut Vec<i64>,
+    ) {
+        let mut clearing_existing = false;
+        tables_to_add.retain(|id| {
+            if self
+                .col_levels
+                .levels
+                .iter()
+                .any(|level| level.files.iter().any(|file| file.has_table(*id)))
+            {
+                clearing_existing = true;
+                if !tables_to_clear.contains(id) {
+                    tables_to_clear.push(*id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if clearing_existing {
+            // Finish the clear-only round before adding any tables. This keeps
+            // single-table deletion independent of worker versions even when
+            // an unrelated table starts its first rebuild in the same shard.
+            tables_to_add.clear();
+        }
+    }
+
     pub fn get_writable_mem_table(&self) -> &memtable::CfTable {
         self.mem_tbls.first().unwrap()
     }
