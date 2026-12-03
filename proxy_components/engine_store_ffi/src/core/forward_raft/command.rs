@@ -494,24 +494,24 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }
             rlog::TYPE_ONE_PC => {
                 cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
-                    if is_extra {
-                        return;
+                    if !is_extra {
+                        let write_key = Key::from_raw(k).append_ts(commit_ts.into()).into_encoded();
+                        let write_type = if v.is_empty() {
+                            txn_types::WriteType::Delete
+                        } else {
+                            txn_types::WriteType::Put
+                        };
+                        let write =
+                            txn_types::Write::new(write_type, start_ts.into(), Some(v.to_vec()));
+                        let write_val = write.as_ref().to_bytes();
+                        write_cmds.push(WriteCmd::new(
+                            write_key,
+                            write_val,
+                            WriteCmdType::Put,
+                            ColumnFamilyType::Write,
+                        ));
                     }
-                    let write_key = Key::from_raw(k).append_ts(commit_ts.into()).into_encoded();
-                    let write_type = if v.len() == 0 {
-                        txn_types::WriteType::Delete
-                    } else {
-                        txn_types::WriteType::Put
-                    };
-                    let write =
-                        txn_types::Write::new(write_type, start_ts.into(), Some(v.to_vec()));
-                    let write_val = write.as_ref().to_bytes();
-                    write_cmds.push(WriteCmd::new(
-                        write_key,
-                        write_val,
-                        WriteCmdType::Put,
-                        ColumnFamilyType::Write,
-                    ));
+                    // Extra CF records can also release an existing pessimistic lock.
                     if del_lock {
                         Self::del_lock(&mut write_cmds, Key::from_raw(k));
                     }
