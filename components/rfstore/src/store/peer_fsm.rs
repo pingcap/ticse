@@ -700,6 +700,7 @@ impl PeerFsm {
     fn has_cold_progress_obligation(&self) -> bool {
         let store = self.peer.get_store();
         self.peer.need_campaign
+            || self.columnar_rebuild_wait.is_some()
             || self.peer.is_applying_snapshot()
             || self.peer.has_pending_snapshot()
             || self.peer.has_cold_tick_obligation()
@@ -1000,6 +1001,7 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_cold_region_tick(&mut self, sweep_id: u64) {
         self.fsm.peer.adjust_cfg_if_changed(self.ctx);
+        self.maybe_resume_columnar_rebuild();
         self.fsm.refresh_cold_state(self.ctx);
         if !self.fsm.peer.is_cold() {
             // Heal a stale cold registration after a wake outside PeerInbox.
@@ -3596,7 +3598,9 @@ impl<'a> PeerMsgHandler<'a> {
                     .unwrap_or(0);
                 let proposed_ingest = self.current_term_ingest_proposed_index();
                 let wait_index = preprocessed_ingest.max(proposed_ingest);
-                if wait_index > shard.get_meta_sequence() {
+                // Duplicate/rejected ingests can advance Raft apply without
+                // advancing engine meta_seq. Only wait for unapplied entries.
+                if wait_index > self.peer.get_store().applied_index() {
                     kv.pause_compaction_for_ingest(shard.id_ver(), self.peer.term(), wait_index);
                     self.fsm.columnar_rebuild_wait =
                         Some(Box::new((shard.id_ver(), self.peer.term(), wait_index)));
@@ -3621,6 +3625,8 @@ impl<'a> PeerMsgHandler<'a> {
         };
         // A new leader's current-term no-op commits all inherited entries,
         // including an ingest not known to last_ingest_proposed_index.
+        // Until preprocessing identifies its tables, any pending ingest in
+        // this shard conservatively invalidates even an unrelated rebuild.
         self.peer.is_leader()
             && self.peer.has_applied_to_current_term()
             && self.peer.preprocessed_index >= self.current_term_ingest_proposed_index()
@@ -3654,7 +3660,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn maybe_resume_columnar_rebuild(&mut self) {
+    pub(crate) fn maybe_resume_columnar_rebuild(&mut self) {
         if let Some(&(id_ver, term, index)) = self.fsm.columnar_rebuild_wait.as_deref() {
             if term != self.peer.term()
                 || id_ver.ver != self.peer.region().get_region_epoch().version

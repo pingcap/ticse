@@ -96,9 +96,14 @@ fn prepare_columnar_rebuild_leader(fsm: &mut PeerFsm) {
 }
 
 #[rstest]
-#[case::load_data(false)]
-#[case::converted_legacy_sst(true)]
-fn test_columnar_rebuild_rejects_unpreprocessed_ingest(#[case] legacy: bool) {
+#[case::load_data_same_table(false, 30)]
+#[case::converted_legacy_sst_same_table(true, 30)]
+#[case::load_data_unrelated_table(false, 31)]
+#[case::converted_legacy_sst_unrelated_table(true, 31)]
+fn test_columnar_rebuild_rejects_unpreprocessed_ingest(
+    #[case] legacy: bool,
+    #[case] table_id: i64,
+) {
     ::test_util::init_log_for_test();
     let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
     prepare_columnar_rebuild_leader(&mut fsm);
@@ -108,8 +113,12 @@ fn test_columnar_rebuild_rejects_unpreprocessed_ingest(#[case] legacy: bool) {
     table.set_id(123);
     table.set_cf(kvengine::WRITE_CF as i32);
     table.set_level(3);
-    table.set_smallest(tidb_query_datatype::codec::table::encode_row_key(30, 0));
-    table.set_biggest(tidb_query_datatype::codec::table::encode_row_key(30, 10));
+    table.set_smallest(tidb_query_datatype::codec::table::encode_row_key(
+        table_id, 0,
+    ));
+    table.set_biggest(tidb_query_datatype::codec::table::encode_row_key(
+        table_id, 10,
+    ));
     ingest.mut_ingest_files().mut_table_creates().push(table);
     if legacy {
         kvengine::set_shard_property(
@@ -151,7 +160,8 @@ fn test_columnar_rebuild_rejects_unpreprocessed_ingest(#[case] legacy: bool) {
         ))
     );
 
-    // Preprocessing alone must invalidate the old proof, even before apply.
+    // The shard-wide fence conservatively rejects even an unrelated ingest
+    // before preprocessing identifies its tables.
     ingest.set_sequence(index);
     handler
         .peer
@@ -166,7 +176,13 @@ fn test_columnar_rebuild_rejects_unpreprocessed_ingest(#[case] legacy: bool) {
         cs.clone(),
         Callback::None,
     ))]);
-    assert_eq!(handler.peer.next_proposal_index() - 1, index);
+    // Once preprocessed, only an ingest into the rebuilt table invalidates
+    // its proof; an unrelated table's result can be proposed before apply.
+    let unrelated_table = table_id != 30;
+    assert_eq!(
+        handler.peer.next_proposal_index() - 1,
+        index + u64::from(unrelated_table)
+    );
 
     // Apply (including a duplicate/rejected ingest) releases the proposal fence.
     let mut applied = handler.peer.get_store().apply_state();
@@ -182,12 +198,15 @@ fn test_columnar_rebuild_rejects_unpreprocessed_ingest(#[case] legacy: bool) {
     };
     handler.handle_msgs(&mut vec![Box::new(PeerMsg::ApplyResult(result))]);
     assert!(handler.fsm.columnar_rebuild_wait.is_none());
-    set_columnar_rebuild_proof(handler.ctx, &cs, index);
+    set_columnar_rebuild_proof(handler.ctx, &cs, if unrelated_table { 0 } else { index });
     handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
         cs,
         Callback::None,
     ))]);
-    assert_eq!(handler.peer.next_proposal_index() - 1, index + 1);
+    assert_eq!(
+        handler.peer.next_proposal_index() - 1,
+        index + u64::from(unrelated_table) + 1
+    );
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
@@ -280,6 +299,178 @@ fn test_columnar_rebuild_dropped_proposal_is_not_requeued() {
     );
     assert_eq!(handler.peer.next_proposal_index(), before);
     set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_columnar_rebuild_does_not_wait_for_applied_ingest_on_cold_peer() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_cold_test_env(TestConfig::default());
+    ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+    start_peer(&mut fsm, &mut ctx);
+    prepare_columnar_rebuild_leader(&mut fsm);
+    let cs = columnar_rebuild_result(&fsm);
+
+    // A duplicate/rejected ingest advances Raft apply without advancing meta_seq.
+    let mut ingest = kvengine::new_change_set(cs.shard_id, cs.shard_ver);
+    ingest.set_ingest_files(kvenginepb::IngestFiles::default());
+    PeerMsgHandler::new(&mut fsm, &mut ctx).on_ingest_files(ingest, Callback::None);
+    let index = fsm.peer.next_proposal_index() - 1;
+    assert_eq!(fsm.last_ingest_proposed_index, index);
+    fsm.peer.preprocessed_index = index;
+    fsm.peer.raft_group.raft.raft_log.committed = index;
+    let mut applied = fsm.peer.get_store().apply_state();
+    applied.applied_index = index;
+    applied.applied_index_term = fsm.peer.term();
+    fsm.peer.mut_store().set_applied_state(applied);
+    fsm.peer.mut_store().raft_state.last_index = index;
+    fsm.peer.mut_store().raft_state.commit = index;
+    for peer_id in [2, 3] {
+        let progress = fsm.peer.raft_group.raft.mut_prs().get_mut(peer_id).unwrap();
+        progress.matched = index;
+        progress.committed_index = index;
+        progress.recent_active = false;
+    }
+    fsm.peer.saturate_election_elapsed();
+    fsm.refresh_cold_state(&ctx);
+    assert!(fsm.peer.is_cold());
+    assert!(
+        ctx.global
+            .engines
+            .kv
+            .get_shard(cs.shard_id)
+            .unwrap()
+            .get_meta_sequence()
+            < index
+    );
+
+    // A delayed result has lost its proof during a leadership transition.
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(cs, Callback::None)],
+    );
+    assert_eq!(fsm.peer.next_proposal_index() - 1, index);
+    assert!(
+        fsm.columnar_rebuild_wait.is_none(),
+        "an already-applied ingest must not register a compaction fence"
+    );
+    handle_peer_msgs(&mut fsm, &mut ctx, vec![PeerMsg::ColdRegionTick(0)]);
+    tick_peer(&mut fsm, &mut ctx);
+    assert!(fsm.columnar_rebuild_wait.is_none());
+    assert!(fsm.peer.is_cold());
+    mark_shutdown();
+}
+
+#[rstest]
+#[case::term_change(true)]
+#[case::shard_version_change(false)]
+fn test_columnar_rebuild_wait_retains_ticks_until_cold_sweep_clears_it(#[case] term_change: bool) {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_cold_test_env(TestConfig::default());
+    ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+    start_peer(&mut fsm, &mut ctx);
+    assert!(fsm.peer.is_cold());
+
+    let id_ver = kvengine::IdVer::new(
+        fsm.region_id(),
+        fsm.peer.region().get_region_epoch().version,
+    );
+    let term = fsm.peer.term();
+    let index = fsm.peer.get_store().applied_index() + 1;
+    ctx.global
+        .engines
+        .kv
+        .pause_compaction_for_ingest(id_ver, term, index);
+    fsm.columnar_rebuild_wait = Some(Box::new((id_ver, term, index)));
+    fsm.refresh_cold_state(&ctx);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
+
+    if term_change {
+        fsm.peer.raft_group.raft.become_follower(term + 1, 2);
+        fsm.peer.saturate_election_elapsed();
+    } else {
+        let mut region = fsm.peer.region().clone();
+        region.mut_region_epoch().version += 1;
+        fsm.peer.mut_store().set_region(region);
+    }
+    // A stale cold registration must also be able to cancel obsolete waits.
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+    handle_peer_msgs(&mut fsm, &mut ctx, vec![PeerMsg::ColdRegionTick(0)]);
+    assert!(fsm.columnar_rebuild_wait.is_none());
+    assert!(fsm.peer.is_cold());
+    mark_shutdown();
+}
+
+#[test]
+fn test_columnar_rebuild_wait_resumes_after_store_apply_result() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    prepare_columnar_rebuild_leader(&mut fsm);
+    let cs = columnar_rebuild_result(&fsm);
+    let mut ingest = kvengine::new_change_set(cs.shard_id, cs.shard_ver);
+    ingest.set_ingest_files(kvenginepb::IngestFiles::default());
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
+    handler.on_ingest_files(ingest, Callback::None);
+    let index = handler.peer.next_proposal_index() - 1;
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::GenerateEngineChangeSet(
+        cs.clone(),
+        Callback::None,
+    ))]);
+    assert!(handler.fsm.columnar_rebuild_wait.is_some());
+
+    let mut applied = handler.peer.get_store().apply_state();
+    applied.applied_index = index;
+    handler.peer.raft_group.raft.raft_log.committed = index;
+    // Metadata results are deferred to Store FSM instead of Peer FSM post-apply.
+    let result = MsgApplyResult {
+        peer_id: handler.peer.peer_id(),
+        results: VecDeque::from([ExecResult::DeleteRange { ranges: vec![] }]),
+        apply_state: applied,
+        metrics: ApplyMetrics::default(),
+        bucket_stat: None,
+        encryption_paused_index: None,
+    };
+    handler.handle_msgs(&mut vec![Box::new(PeerMsg::ApplyResult(result))]);
+    assert_eq!(handler.peer.pending_apply_results.len(), 1);
+    assert!(handler.fsm.columnar_rebuild_wait.is_some());
+
+    ctx.global.store.set_id(1);
+    ctx.global
+        .readers
+        .pin()
+        .insert(fsm.region_id(), ReadDelegate::from_peer(&fsm.peer));
+    let mut meta = StoreMeta::new(PENDING_MSG_CAP);
+    meta.region_map.put(fsm.peer.region().clone());
+    let startup = StartupBatchState::new(&ctx.cfg, [cs.shard_id]);
+    let mut store_ctx = StoreContext::new(ctx, Arc::new(Mutex::new(meta)), startup);
+    let peer_id = fsm.peer_id();
+    let applier = Applier::new_from_peer(&fsm);
+    store_ctx.insert_peer(cs.shard_id, PeerStates::new(applier, fsm));
+    let (_, rx) = tikv_util::mpsc::unbounded();
+    let mut store = StoreFsm::new(rx, &store_ctx.cfg);
+    StoreMsgHandler::new(&mut store, &mut store_ctx).handle_msg(StoreMsg::ApplyResult {
+        region_id: cs.shard_id,
+        peer_id,
+    });
+    let peer = store_ctx.try_get_peer(cs.shard_id).unwrap();
+    let fsm = peer.peer_fsm.lock().unwrap();
+    assert!(fsm.peer.pending_apply_results.is_empty());
+    assert_eq!(fsm.peer.get_store().applied_index(), index);
+    assert!(
+        store_ctx
+            .global
+            .engines
+            .kv
+            .get_shard(cs.shard_id)
+            .unwrap()
+            .get_meta_sequence()
+            < index
+    );
+    assert!(fsm.columnar_rebuild_wait.is_none());
     mark_shutdown();
 }
 

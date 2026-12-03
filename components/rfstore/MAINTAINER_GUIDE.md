@@ -656,11 +656,16 @@ SST-to-columnar rebuild proposal fence.
   Raft log for both load-data and converted legacy SSTs. Rebuilds wait until
   preprocessing covers those proposals and any known prior-leader commit, and
   apply has reached the current term's no-op (which commits inherited entries).
+  Before preprocessing, the shard-wide proposal fence can conservatively discard
+  a rebuild for an unrelated table. Once preprocessing identifies the affected
+  tables, per-table generations allow unrelated rebuilds to pass.
 - Rejected results release compaction state and are recomputed. A pending ingest
-  can pause compaction until its apply boundary; explicit Raft-apply resumption
-  also handles duplicate/rejected ingests which do not advance engine meta_seq.
-  Term changes release obsolete waits. Dropped rebuild proposals are discarded,
-  rather than requeued after consuming their input proof.
+  pauses compaction only while its index exceeds Raft applied_index; engine
+  meta_seq may lag behind an already-applied duplicate/rejected ingest. Every
+  post-apply path explicitly resumes satisfied waits. Outstanding waits retain
+  regular ticks, and cold sweeps also release satisfied waits or cancel them on
+  term/shard-version changes. Dropped rebuild proposals are discarded, rather
+  than requeued after consuming their input proof.
 
 Preprocess for change sets.
 - Preprocess validates shard version against `ShardMeta`.
