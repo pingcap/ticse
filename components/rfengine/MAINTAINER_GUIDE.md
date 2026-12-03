@@ -107,7 +107,7 @@ Invariant:
 ### Dependents (split safety)
 
 - Identify a split edge by its parent ID, dependent ID and historical parent version from `ShardMeta.parent`. Rebuild the same generation on reopen.
-- Under the registry lock, a deferred release removes only its exact generation. Missing edges and stale releases are expected. A release newer than an installed generation violates registration order and triggers a debug assertion. With debug assertions disabled, the installed edge keeps protecting the parent's logs.
+- A deferred release removes only its exact generation under the registry lock. Missing edges are valid. Only a retained Region's self-edge can receive a stale release after a re-split. Every version mismatch keeps the edge and logs both versions at ERROR with `expected_stale_self_release` identifying this allowed case. Other mismatches trigger a debug assertion.
 - `has_dependents` and `with_dependents` allow callers to gate truncation.
 
 Rationale:

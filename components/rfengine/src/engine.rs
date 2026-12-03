@@ -520,10 +520,10 @@ impl RfEngineCore {
         generations.get(&dependent_id).copied()
     }
 
-    /// Releases only the matching historical parent generation. A delayed
-    /// callback can find a newer generation after a re-split, or no edge
-    /// after cleanup. A release ahead of an installed generation violates
-    /// registration order.
+    /// Releases only the matching historical parent generation. A re-split can
+    /// install a newer self-edge before the previous release runs. Each other
+    /// child gets a fresh Region ID and can have only one split generation for
+    /// this parent.
     pub fn release_dependent(&self, edge: SplitDependency) -> (usize, bool) {
         let dependants = self.dependants.pin();
         let Some(bucket) = dependants.get(&edge.parent_id) else {
@@ -533,19 +533,29 @@ impl RfEngineCore {
         let Some(&registered_version) = generations.get(&edge.dependent_id) else {
             return (generations.len(), false);
         };
-        debug_assert!(
-            edge.parent_version <= registered_version,
-            "split dependency release ahead of registration: parent {}, dependent {}, release {}, registered {}",
-            edge.parent_id,
-            edge.dependent_id,
-            edge.parent_version,
-            registered_version
-        );
-        let removed = edge.parent_version == registered_version;
-        if removed {
+        if edge.parent_version == registered_version {
             generations.remove(&edge.dependent_id);
+            return (generations.len(), true);
         }
-        (generations.len(), removed)
+
+        let remaining = generations.len();
+        drop(generations);
+        let expected_stale_self_release =
+            edge.parent_id == edge.dependent_id && edge.parent_version < registered_version;
+        error!("kept split dependency after release version mismatch";
+            "store_id" => self.get_engine_id(),
+            "parent_id" => edge.parent_id,
+            "dependent_id" => edge.dependent_id,
+            "release_version" => edge.parent_version,
+            "registered_version" => registered_version,
+            "expected_stale_self_release" => expected_stale_self_release,
+        );
+        debug_assert!(
+            expected_stale_self_release,
+            "unexpected split dependency release: parent {}, dependent {}, release {}, registered {}",
+            edge.parent_id, edge.dependent_id, edge.parent_version, registered_version
+        );
+        (remaining, false)
     }
 
     /// For synchronous administrative removal that supersedes every generation.
@@ -1825,6 +1835,7 @@ mod tests {
 
     #[test]
     fn test_late_release_preserves_resplit_self_edge() {
+        init_logger();
         let dir = tempfile::tempdir().unwrap();
         let engine = RfEngine::open(dir.path(), &Config::new(64 * 1024_usize), None, None).unwrap();
         let first = SplitDependency {
@@ -1844,6 +1855,8 @@ mod tests {
             ..next
         };
         assert_eq!(engine.release_dependent(skipped_child), (1, false));
+        assert!(engine.add_dependent(skipped_child));
+        assert_eq!(engine.release_dependent(skipped_child), (1, true));
         assert!(engine.add_dependent(next));
         assert!(!engine.add_dependent(first));
         assert_eq!(engine.release_dependent(first), (1, false));
@@ -1852,19 +1865,38 @@ mod tests {
         assert_eq!(engine.release_dependent(next), (0, false));
     }
 
-    #[test]
+    #[rstest::rstest]
     #[cfg_attr(
         debug_assertions,
         should_panic(expected = "parent 1, dependent 1, release 8, registered 7")
     )]
-    fn test_release_ahead_of_registered_split_generation() {
+    #[case::newer_self_release(1, 8, 7)]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "parent 1, dependent 2, release 7, registered 8")
+    )]
+    #[case::older_child_release(2, 7, 8)]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "parent 1, dependent 2, release 8, registered 7")
+    )]
+    #[case::newer_child_release(2, 8, 7)]
+    fn test_invalid_split_dependency_release(
+        #[case] dependent_id: u64,
+        #[case] release_version: u64,
+        #[case] registered_version: u64,
+    ) {
+        init_logger();
         let dir = tempfile::tempdir().unwrap();
         let engine = RfEngine::open(dir.path(), &Config::new(64 * 1024_usize), None, None).unwrap();
-        let registered = SplitDependency::new(1, 1, 7);
-        let ahead = SplitDependency::new(1, 1, 8);
+        let registered = SplitDependency::new(1, dependent_id, registered_version);
+        let release = SplitDependency::new(1, dependent_id, release_version);
         assert!(engine.add_dependent(registered));
-        assert_eq!(engine.release_dependent(ahead), (1, false));
-        assert_eq!(engine.dependent_version(1, 1), Some(7));
+        assert_eq!(engine.release_dependent(release), (1, false));
+        assert_eq!(
+            engine.dependent_version(1, dependent_id),
+            Some(registered_version)
+        );
         assert_eq!(engine.release_dependent(registered), (0, true));
     }
 
