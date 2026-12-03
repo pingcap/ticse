@@ -257,9 +257,10 @@ Key design choices:
     `.meta` (`ClusterBackupMeta.safe_ts` keeps its existing `get_gc_safe_point`
     semantics).
   - Explicit advancement follows the metadata write. An unsafe rejection fails
-    the backup, triggers best-effort `.meta` deletion, and prompts the owner to
-    re-pin. Uncertain renewal errors keep `.meta` durable in case PD already
-    advanced the barrier.
+    the backup, logs the `.meta` path, preserves the previous successful backup
+    state, and prompts the owner to re-pin. The `.meta` remains in DFS. Uncertain
+    renewal errors also keep `.meta` durable in case PD already advanced the
+    barrier.
   - With `periodic_backup_interval == 0`, instant worker requests skip shared
     GC barrier management.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up

@@ -14,6 +14,7 @@ use pd_client::PdClient;
 use rfenginepb::ClusterBackupMeta;
 use tikv_util::{
     config::ReadableDuration,
+    deadline::Deadline,
     error,
     future::paired_future_callback,
     info,
@@ -186,13 +187,6 @@ impl BackupWorker {
     }
 }
 
-enum SafePointUpdateOutcome {
-    Updated,
-    ToleratedUncertain,
-    RejectedUnsafe(Error),
-    FailedUncertain(Error),
-}
-
 struct BackupRunner {
     config: BackupConfig,
     pd_client: Arc<dyn PdClient>,
@@ -296,7 +290,7 @@ impl BackupRunner {
         }
         let reqs = mem::take(&mut self.pending_reqs);
         if let Err(err) = self.pin_barrier_if_needed() {
-            self.fail_reqs_for_barrier(reqs, err);
+            Self::fail_reqs(reqs, err);
             return;
         }
 
@@ -305,21 +299,21 @@ impl BackupRunner {
             Err(err) => {
                 error!("backup worker: prepare backup failed"; "err" => ?err);
                 NATIVE_BR_BACKUP_ERROR.inc();
-                let err = SharedError::from(err);
-                for req in reqs {
-                    req.cb(Err(err.clone()));
-                }
+                Self::fail_reqs(reqs, err);
                 return;
             }
         };
         if let Some(min_ts) = self.pinned_barrier_ts {
             if backup_ts < min_ts {
                 info!(
-                    "backup worker: backup_ts is behind pinned global gc barrier, deferring batch";
+                    "backup worker: backup_ts is behind pinned global gc barrier, skipping batch";
                     "backup_ts" => backup_ts,
                     "barrier_ts" => min_ts,
                 );
-                self.defer_reqs_for_barrier(reqs, backup_ts, min_ts);
+                let err = Error::BackupError(format!(
+                    "backup_ts {backup_ts} is behind pinned global gc barrier {min_ts}"
+                ));
+                Self::fail_reqs(reqs, err);
                 return;
             }
         }
@@ -357,41 +351,31 @@ impl BackupRunner {
         backup::get_backup_ts(self.pd_client.as_ref())
     }
 
-    fn defer_reqs_for_barrier(&mut self, reqs: Vec<BackupRequest>, backup_ts: u64, min_ts: u64) {
-        let err = Error::BackupError(format!(
-            "backup_ts {backup_ts} is behind pinned global gc barrier {min_ts}"
-        ));
-        self.fail_reqs_for_barrier(reqs, err);
-    }
-
-    fn fail_reqs_for_barrier(&mut self, reqs: Vec<BackupRequest>, err: Error) {
+    fn fail_reqs(reqs: Vec<BackupRequest>, err: Error) {
         let err = SharedError::from(err);
-        let mut has_periodic = self.pending_reqs.iter().any(|req| req.cb.is_none());
         for req in reqs {
-            if req.cb.is_some() {
-                req.cb(Err(err.clone()));
-            } else if !has_periodic {
-                self.pending_reqs.push(req);
-                has_periodic = true;
-            }
+            req.cb(Err(err.clone()));
         }
     }
 
     fn do_lightweight_backup(&mut self, batch: BackupBatch) {
         // A queued batch may outlive the barrier that protected its timestamp.
         if let Err(err) = self.pin_barrier_if_needed() {
-            self.fail_reqs_for_barrier(batch.reqs, err);
+            Self::fail_reqs(batch.reqs, err);
             return;
         }
         let backup_ts = batch.backup_ts;
         if let Some(min_ts) = self.pinned_barrier_ts {
             if backup_ts < min_ts {
-                info!(
-                    "backup worker: queued batch backup_ts is behind pinned global gc barrier, deferring batch";
+                warn!(
+                    "backup worker: queued batch backup_ts is behind pinned global gc barrier, failing batch";
                     "backup_ts" => backup_ts,
                     "barrier_ts" => min_ts,
                 );
-                self.defer_reqs_for_barrier(batch.reqs, backup_ts, min_ts);
+                let err = Error::BackupError(format!(
+                    "backup_ts {backup_ts} is behind pinned global gc barrier {min_ts}"
+                ));
+                Self::fail_reqs(batch.reqs, err);
                 return;
             }
         }
@@ -415,11 +399,9 @@ impl BackupRunner {
             self.last_backup_meta.clone(),
             self.pd_meta_provider.as_deref(),
             self.barrier_renewed_at
-                .map(|at| at + backup::BACKUP_GC_BARRIER_TTL),
+                .map(|at| Deadline::new(at + backup::BACKUP_GC_BARRIER_TTL)),
         );
-        if let Some(backup_path) = self.handle_backup_result(backup_ts, res, batch) {
-            backup::remove_unprotected_backup_meta(self.config.dfs.clone(), backup_path);
-        }
+        self.handle_backup_result(backup_ts, res, batch);
     }
 
     fn handle_backup_result(
@@ -427,23 +409,14 @@ impl BackupRunner {
         backup_ts: u64,
         res: Result<(String, ClusterBackupMeta)>,
         batch: BackupBatch,
-    ) -> Option<String> {
+    ) {
         match res {
             Ok((backup_path, backup_meta)) => {
                 let periodic_backup_enabled = self.periodic_backup_enabled();
                 if periodic_backup_enabled {
-                    match self.try_update_gc_barrier(backup_ts) {
-                        SafePointUpdateOutcome::Updated
-                        | SafePointUpdateOutcome::ToleratedUncertain => {}
-                        SafePointUpdateOutcome::RejectedUnsafe(err) => {
-                            self.fail_reqs_for_barrier(batch.reqs, err);
-                            return Some(backup_path);
-                        }
-                        SafePointUpdateOutcome::FailedUncertain(err) => {
-                            // PD may already depend on the durable metadata.
-                            self.fail_reqs_for_barrier(batch.reqs, err);
-                            return None;
-                        }
+                    if let Err(err) = self.try_update_gc_barrier(backup_ts, &backup_path) {
+                        Self::fail_reqs(batch.reqs, err);
+                        return;
                     }
                 }
                 info!("backup succeeded"; "path" => ?backup_path, "meta" => %backup_meta);
@@ -467,28 +440,26 @@ impl BackupRunner {
             Err(err) => {
                 // An expired lease triggers a fresh pin before the next batch.
                 NATIVE_BR_BACKUP_ERROR.inc();
-                let err = SharedError::from(err);
-                for req in batch.reqs {
-                    req.cb(Err(err.clone()));
-                }
+                Self::fail_reqs(batch.reqs, err);
             }
         }
-        None
     }
 
-    fn try_update_gc_barrier(&mut self, backup_ts: u64) -> SafePointUpdateOutcome {
+    fn try_update_gc_barrier(&mut self, backup_ts: u64, backup_path: &str) -> Result<()> {
         let pd_client = self.pd_client.as_ref();
         let started_at = Instant::now_coarse();
         match update_gc_barrier(pd_client, backup_ts) {
             Ok(()) => {
                 self.pinned_barrier_ts = None;
                 self.barrier_renewed_at = Some(started_at);
-                SafePointUpdateOutcome::Updated
+                Ok(())
             }
             Err(err) if backup::is_unsafe_backup_ts(&err) => {
                 error!("backup worker: backup_ts is behind global gc barrier floor, re-pinning";
-                    "backup_ts" => backup_ts, "err" => %err);
+                    "path" => backup_path, "backup_ts" => backup_ts, "err" => %err);
                 NATIVE_BR_BACKUP_ERROR.inc();
+                // TODO: Use logical deletion with is_removed filtering in backup readers.
+                // Physical delete_object is forbidden because tibr lacks delete privileges.
                 let repin_started_at = Instant::now_coarse();
                 match backup::init_gc_barrier(pd_client) {
                     Ok(new_ts) => {
@@ -500,20 +471,21 @@ impl BackupRunner {
                         self.barrier_renewed_at = None;
                     }
                 }
-                SafePointUpdateOutcome::RejectedUnsafe(err)
+                Err(err)
             }
             Err(err) => {
-                error!("backup worker: update safepoint failed"; "err" => ?err);
+                error!("backup worker: update safepoint failed";
+                    "path" => backup_path, "backup_ts" => backup_ts, "err" => %err);
                 NATIVE_BR_BACKUP_ERROR.inc();
                 // Tolerate an uncertain update while the previous pin is still valid.
                 if self
                     .barrier_renewed_at
                     .is_some_and(|at| at.saturating_elapsed() < backup::BACKUP_GC_BARRIER_TTL)
                 {
-                    SafePointUpdateOutcome::ToleratedUncertain
+                    Ok(())
                 } else {
                     self.barrier_renewed_at = None;
-                    SafePointUpdateOutcome::FailedUncertain(err)
+                    Err(err)
                 }
             }
         }
@@ -648,6 +620,37 @@ mod tests {
     use super::*;
     use crate::pd_meta::PdMetaSnapshot;
 
+    // Keep gathered batches queued so scheduler tests can control when capture
+    // runs.
+    fn delayed_periodic_runner(pd: Arc<dyn PdClient>) -> BackupRunner {
+        let config = BackupConfig {
+            backup_delay: ReadableDuration::secs(60),
+            ..Default::default()
+        };
+        let mut runner =
+            BackupRunner::new(config, pd, Duration::from_secs(3600), MIN_BATCH_INTERVAL);
+        runner.init();
+        runner
+    }
+
+    fn assert_periodic_retry_waits_for_next_interval(runner: &mut BackupRunner, backup_ts: u64) {
+        // Let the minimum batching interval elapse while the periodic tick is not due.
+        runner.last_backup_time = Instant::now_coarse() - MIN_BACKUP_INTERVAL;
+        let last_backup_time = runner.last_backup_time;
+        runner.on_timeout();
+        assert!(runner.pending_reqs.is_empty());
+        assert!(runner.pending_batches.is_empty());
+        assert_eq!(runner.last_backup_time, last_backup_time);
+
+        runner.last_backup_time = Instant::now_coarse() - runner.periodic_backup_interval;
+        runner.on_timeout();
+        assert!(runner.pending_reqs.is_empty());
+        assert_eq!(runner.pending_batches.len(), 1);
+        assert_eq!(runner.pending_batches[0].backup_ts, backup_ts);
+        assert_eq!(runner.pending_batches[0].reqs.len(), 1);
+        assert!(runner.pending_batches[0].reqs[0].cb.is_none());
+    }
+
     #[test]
     fn test_periodic_backup_advances_barrier_and_preserves_gc_safe_point_in_manifest() {
         struct EmptyPdMeta;
@@ -723,8 +726,10 @@ mod tests {
         pd.set_tso_window_floor(Some(ts(6)));
         let errors = NATIVE_BR_BACKUP_ERROR.get();
         assert!(matches!(
-            runner.try_update_gc_barrier(ts(1)),
-            SafePointUpdateOutcome::RejectedUnsafe(_)
+            runner.try_update_gc_barrier(ts(1), "rejected.meta"),
+            Err(Error::PdError(
+                pd_client::Error::UnsafeGlobalGcBarrier { .. }
+            ))
         ));
         let renewed = pd.global_gc_barrier("native_br").unwrap();
         assert_eq!(renewed.0, ts(2));
@@ -732,27 +737,23 @@ mod tests {
         assert_eq!(runner.pinned_barrier_ts, Some(ts(2)));
         assert!(NATIVE_BR_BACKUP_ERROR.get() > errors);
 
-        assert!(matches!(
-            runner.try_update_gc_barrier(ts(3)),
-            SafePointUpdateOutcome::Updated
-        ));
+        runner.try_update_gc_barrier(ts(3), "current.meta").unwrap();
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, ts(3));
         assert_eq!(runner.pinned_barrier_ts, None);
 
         pd.advance_global_gc_barrier_clock(Duration::from_secs(12 * 60 * 60 + 1));
         let errors = NATIVE_BR_BACKUP_ERROR.get();
         assert!(matches!(
-            runner.try_update_gc_barrier(ts(5)),
-            SafePointUpdateOutcome::RejectedUnsafe(_)
+            runner.try_update_gc_barrier(ts(5), "rejected.meta"),
+            Err(Error::PdError(
+                pd_client::Error::UnsafeGlobalGcBarrier { .. }
+            ))
         ));
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, ts(6));
         assert_eq!(runner.pinned_barrier_ts, Some(ts(6)));
         assert!(NATIVE_BR_BACKUP_ERROR.get() > errors);
 
-        assert!(matches!(
-            runner.try_update_gc_barrier(ts(7)),
-            SafePointUpdateOutcome::Updated
-        ));
+        runner.try_update_gc_barrier(ts(7), "current.meta").unwrap();
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, ts(7));
         assert_eq!(runner.pinned_barrier_ts, None);
 
@@ -772,44 +773,41 @@ mod tests {
         let low_ts = TimeStamp::compose(2_000, 0).into_inner();
         let floor = TimeStamp::compose(5_000, 0).into_inner();
         pd.set_group_tso(0, low_ts);
-        let mut runner = BackupRunner::new(
-            BackupConfig::default(),
-            pd.clone(),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
-        runner.init();
+        let mut runner = delayed_periodic_runner(pd.clone());
         assert!(runner.barrier_renewed_at.is_none());
         assert!(runner.pinned_barrier_ts.is_none());
 
-        // Another pin failure fails instant requests and deduplicates periodic work.
-        runner.pending_reqs.extend([
-            BackupRequest::new_periodic_backup(),
-            BackupRequest::new_periodic_backup(),
-        ]);
+        // A due tick tries the pin again and fails both gathered requests.
+        runner.last_backup_time = Instant::now_coarse() - runner.periodic_backup_interval;
+        let last_backup_time = runner.last_backup_time;
         let (cb, rx) = paired_callback();
         runner.handle_instant_backup(cb);
-        runner.gather_batch();
-        let err = rx.recv().unwrap().unwrap_err();
+        runner.on_timeout();
+        let err = rx.try_recv().unwrap().unwrap_err();
         assert!(err.to_string().contains("missing persisted TSO window"));
         assert!(BackupWorker::is_err_retryable(err.inner()));
         assert!(runner.pending_batches.is_empty());
+        assert!(runner.pending_reqs.is_empty());
         assert!(runner.barrier_renewed_at.is_none());
-        assert_eq!(runner.pending_reqs.len(), 1);
-        assert!(runner.pending_reqs[0].cb.is_none());
+        assert_eq!(runner.last_backup_time, last_backup_time);
 
         pd.set_tso_window_floor(Some(floor));
-        runner.gather_batch();
+        runner.on_timeout();
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, floor);
         assert_eq!(runner.pinned_barrier_ts, Some(floor));
         assert!(runner.barrier_renewed_at.is_some());
         assert!(runner.pending_batches.is_empty());
-        assert_eq!(runner.pending_reqs.len(), 1);
+        assert!(runner.pending_reqs.is_empty());
+        assert_eq!(runner.last_backup_time, last_backup_time);
 
         pd.set_group_tso(0, floor);
-        runner.gather_batch();
-        assert_eq!(runner.pending_batches[0].backup_ts, floor);
+        runner.on_timeout();
         assert!(runner.pending_reqs.is_empty());
+        assert_eq!(runner.pending_batches.len(), 1);
+        assert_eq!(runner.pending_batches[0].backup_ts, floor);
+        assert_eq!(runner.pending_batches[0].reqs.len(), 1);
+        assert!(runner.pending_batches[0].reqs[0].cb.is_none());
+        assert!(runner.last_backup_time > last_backup_time);
     }
 
     #[test]
@@ -820,93 +818,92 @@ mod tests {
         let new_floor = TimeStamp::compose(5_000, 0).into_inner();
         pd.set_tso_window_floor(Some(old_ts));
         pd.set_group_tso(0, old_ts);
-        let mut runner = BackupRunner::new(
-            BackupConfig::default(),
-            pd.clone(),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
-        runner.init();
-        assert!(matches!(
-            runner.try_update_gc_barrier(old_ts),
-            SafePointUpdateOutcome::Updated
-        ));
+        let mut runner = delayed_periodic_runner(pd.clone());
+        runner
+            .try_update_gc_barrier(old_ts, "previous.meta")
+            .unwrap();
         assert!(runner.pinned_barrier_ts.is_none());
 
         let aged = Instant::now_coarse() - (backup::BACKUP_GC_BARRIER_TTL / 2);
         runner.barrier_renewed_at = Some(aged);
         pd.advance_global_gc_barrier_clock(backup::BACKUP_GC_BARRIER_TTL + Duration::from_secs(1));
         pd.set_tso_window_floor(Some(new_floor));
-        runner
-            .pending_reqs
-            .push(BackupRequest::new_periodic_backup());
-        runner.gather_batch();
+        runner.last_backup_time = Instant::now_coarse() - runner.periodic_backup_interval;
+        let last_backup_time = runner.last_backup_time;
+        runner.on_timeout();
 
         assert!(runner.barrier_renewed_at.unwrap() > aged);
         assert_eq!(runner.pinned_barrier_ts, Some(new_floor));
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, new_floor);
         assert!(runner.pending_batches.is_empty());
-        assert_eq!(runner.pending_reqs.len(), 1);
+        assert!(runner.pending_reqs.is_empty());
+        assert_eq!(runner.last_backup_time, last_backup_time);
+
+        pd.set_group_tso(0, new_floor);
+        runner.on_timeout();
+        assert!(runner.pending_reqs.is_empty());
+        assert_eq!(runner.pending_batches.len(), 1);
+        assert_eq!(runner.pending_batches[0].backup_ts, new_floor);
+        assert!(runner.last_backup_time > last_backup_time);
     }
 
     #[test]
-    fn test_unsafe_backup_result_preserves_previous_backup_and_retries_periodic_request() {
+    fn test_unsafe_backup_result_preserves_previous_backup_and_repins() {
         let pd = Arc::new(TestPdClient::new(1, false));
         pd.set_bootstrap(true);
         let previous_ts = TimeStamp::compose(2_000, 0).into_inner();
         let backup_ts = TimeStamp::compose(3_000, 0).into_inner();
         let new_floor = TimeStamp::compose(5_000, 0).into_inner();
         pd.set_tso_window_floor(Some(previous_ts));
-        let mut runner = BackupRunner::new(
-            BackupConfig::default(),
-            pd.clone(),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
-        runner.init();
-        assert!(matches!(
-            runner.try_update_gc_barrier(previous_ts),
-            SafePointUpdateOutcome::Updated
-        ));
+        pd.set_group_tso(0, backup_ts);
+        let mut runner = delayed_periodic_runner(pd.clone());
+        let previous_path =
+            backup::backup_file_full_path("test".to_owned(), String::new(), Some(previous_ts));
+        runner
+            .try_update_gc_barrier(previous_ts, &previous_path)
+            .unwrap();
         runner.last_backup_ts = previous_ts;
         let previous_meta = ClusterBackupMeta {
             backup_ts: previous_ts,
             ..Default::default()
         };
         runner.last_backup_meta = Some(previous_meta.clone());
+
+        runner.last_backup_time = Instant::now_coarse() - runner.periodic_backup_interval;
+        let (cb, rx) = paired_callback();
+        runner.handle_instant_backup(cb);
+        runner.on_timeout();
+        let batch = runner.pending_batches.pop().unwrap();
+        assert_eq!(batch.backup_ts, backup_ts);
+        assert_eq!(batch.reqs.len(), 2);
+        let last_backup_time = runner.last_backup_time;
+
         pd.advance_global_gc_barrier_clock(backup::BACKUP_GC_BARRIER_TTL + Duration::from_secs(1));
         pd.set_tso_window_floor(Some(new_floor));
-
-        let (cb, rx) = paired_callback();
         let path = backup::backup_file_full_path("test".to_owned(), String::new(), Some(backup_ts));
         let meta = ClusterBackupMeta {
             backup_ts,
             ..Default::default()
         };
-        let batch = BackupBatch {
-            reqs: vec![BackupRequest::new_periodic_backup(), BackupRequest::new(cb)],
-            backup_ts,
-            backup_time: Instant::now(),
-        };
-        assert_eq!(
-            runner.handle_backup_result(backup_ts, Ok((path.clone(), meta)), batch),
-            Some(path)
-        );
+        runner.handle_backup_result(backup_ts, Ok((path, meta)), batch);
 
+        assert_eq!(runner.last_backup_time, last_backup_time);
         assert_eq!(runner.last_backup_ts, previous_ts);
         assert_eq!(runner.last_backup_meta.as_ref(), Some(&previous_meta));
         assert!(runner.barrier_renewed_at.is_some());
         assert_eq!(runner.pinned_barrier_ts, Some(new_floor));
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, new_floor);
-        let err = rx.recv().unwrap().unwrap_err();
+        let err = rx.try_recv().unwrap().unwrap_err();
         assert!(matches!(
             err.inner(),
             Error::PdError(pd_client::Error::UnsafeGlobalGcBarrier { requested, .. })
                 if requested.into_inner() == backup_ts
         ));
         assert!(BackupWorker::is_err_retryable(err.inner()));
-        assert_eq!(runner.pending_reqs.len(), 1);
-        assert!(runner.pending_reqs[0].cb.is_none());
+        assert!(runner.pending_reqs.is_empty());
+
+        pd.set_group_tso(0, new_floor);
+        assert_periodic_retry_waits_for_next_interval(&mut runner, new_floor);
     }
 
     #[test]
@@ -965,11 +962,8 @@ mod tests {
                 backup_ts,
                 backup_time: Instant::now(),
             };
-            assert_eq!(
-                runner.handle_backup_result(backup_ts, Ok((path, meta)), batch),
-                None
-            );
-            rx.recv().unwrap()
+            runner.handle_backup_result(backup_ts, Ok((path, meta)), batch);
+            rx.try_recv().unwrap()
         };
         let first_ts = ts(200);
         assert_eq!(handle(&mut runner, first_ts).unwrap().backup_ts, first_ts);
@@ -999,102 +993,207 @@ mod tests {
     }
 
     #[test]
-    fn test_periodic_backup_defers_batch_until_backup_ts_reaches_pinned_barrier() {
+    fn test_periodic_backup_waits_for_backup_ts_to_reach_pinned_barrier() {
         let pd = Arc::new(TestPdClient::new(1, false));
         pd.set_bootstrap(true);
         let ts = |seconds: u64| TimeStamp::compose(seconds * 1000, 0).into_inner();
         pd.set_tso_window_floor(Some(ts(5)));
         pd.set_group_tso(0, ts(2));
-        let mut runner = BackupRunner::new(
-            BackupConfig::default(),
-            pd.clone(),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
-        runner.init();
+        let mut runner = delayed_periodic_runner(pd.clone());
         assert_eq!(runner.pinned_barrier_ts, Some(ts(5)));
 
-        // Repeated ticks while backup_ts < B keep a single deferred periodic request
-        // without creating a batch.
-        runner.on_timeout();
-        runner.on_timeout();
-        assert_eq!(runner.pending_reqs.len(), 1);
-        assert!(runner.pending_batches.is_empty());
+        // Each due tick tries gathering again while backup_ts trails the pin.
+        runner.last_backup_time = Instant::now_coarse() - runner.periodic_backup_interval;
+        let last_backup_time = runner.last_backup_time;
+        for _ in 0..2 {
+            runner.on_timeout();
+            assert!(runner.pending_reqs.is_empty());
+            assert!(runner.pending_batches.is_empty());
+            assert_eq!(runner.last_backup_time, last_backup_time);
+        }
 
-        // Once backup_ts catches up to B, gather_batch creates a batch immediately.
+        // Once TSO catches up, a long interval that is not due still gates capture.
         pd.set_group_tso(0, ts(5));
-        runner.gather_batch();
-        assert!(runner.pending_reqs.is_empty());
-        assert_eq!(runner.pending_batches.len(), 1);
-        assert_eq!(runner.pending_batches[0].backup_ts, ts(5));
+        assert_periodic_retry_waits_for_next_interval(&mut runner, ts(5));
 
-        assert!(matches!(
-            runner.try_update_gc_barrier(ts(5)),
-            SafePointUpdateOutcome::Updated
-        ));
+        runner.try_update_gc_barrier(ts(5), "current.meta").unwrap();
         assert_eq!(runner.pinned_barrier_ts, None);
         assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, ts(5));
     }
 
     #[test]
-    fn test_delayed_batch_behind_repinned_barrier_is_requeued_before_capture() {
+    fn test_periodic_backup_recovers_after_same_second_conflict_then_gather_failure() {
         let pd = Arc::new(TestPdClient::new(1, false));
         pd.set_bootstrap(true);
+        let previous_ts = TimeStamp::compose(2_000, 0).into_inner();
+        let conflicting_ts = TimeStamp::compose(2_500, 0).into_inner();
+        let new_floor = TimeStamp::compose(5_000, 0).into_inner();
+        pd.set_tso_window_floor(Some(previous_ts));
+        pd.set_group_tso(0, conflicting_ts);
+        let mut runner = delayed_periodic_runner(pd.clone());
+        runner.last_backup_ts = previous_ts;
+
+        // A periodic request survives each same-second filename conflict. A due tick
+        // must not add a second periodic request while one is already queued.
+        for _ in 0..2 {
+            runner.last_backup_time = Instant::now_coarse() - runner.periodic_backup_interval;
+            runner.on_timeout();
+            let batch = runner.pending_batches.pop().unwrap();
+            assert_eq!(batch.backup_ts, conflicting_ts);
+            assert_eq!(batch.reqs.len(), 1);
+            runner.do_lightweight_backup(batch);
+            assert_eq!(runner.pending_reqs.len(), 1);
+            assert!(runner.pending_reqs[0].cb.is_none());
+        }
+
+        // A pin failure consumes the requeued request at gather time, even on a
+        // tick when a new periodic request is not due yet.
+        runner.last_backup_time = Instant::now_coarse() - MIN_BACKUP_INTERVAL;
+        let last_backup_time = runner.last_backup_time;
+        runner.barrier_renewed_at = None;
+        pd.advance_global_gc_barrier_clock(backup::BACKUP_GC_BARRIER_TTL + Duration::from_secs(1));
+        pd.set_tso_window_floor(None);
+        let (cb, rx) = paired_callback();
+        runner.handle_instant_backup(cb);
+        runner.on_timeout();
+        let err = rx.try_recv().unwrap().unwrap_err();
+        assert!(err.to_string().contains("missing persisted TSO window"));
+        assert!(runner.pending_reqs.is_empty());
+        assert!(runner.pending_batches.is_empty());
+        assert_eq!(runner.last_backup_time, last_backup_time);
+        assert_eq!(runner.last_backup_ts, previous_ts);
+
+        pd.set_tso_window_floor(Some(new_floor));
+        pd.set_group_tso(0, new_floor);
+        assert_periodic_retry_waits_for_next_interval(&mut runner, new_floor);
+    }
+
+    #[test]
+    fn test_delayed_batch_behind_repinned_barrier_fails_before_capture() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Record store-listing calls instead of panicking so a regression cannot
+        // double-panic while unwinding an unconsumed BackupRequest callback.
+        struct BarrierOnlyPd {
+            inner: TestPdClient,
+            store_capture_calls: AtomicUsize,
+        }
+
+        impl security::GetSecurityManager for BarrierOnlyPd {}
+
+        impl PdClient for BarrierOnlyPd {
+            fn get_min_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+                self.inner.get_min_tso()
+            }
+
+            fn set_global_gc_barrier(
+                &self,
+                id: String,
+                ts: TimeStamp,
+                ttl: Duration,
+            ) -> pd_client::PdFuture<TimeStamp> {
+                self.inner.set_global_gc_barrier(id, ts, ttl)
+            }
+
+            fn get_all_stores_async(
+                &self,
+                _exclude_tombstone: bool,
+            ) -> pd_client::PdFuture<Vec<kvproto::metapb::Store>> {
+                self.store_capture_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Err(pd_client::Error::Other(
+                        "unexpected store capture for stale batch".into(),
+                    ))
+                })
+            }
+        }
+
+        let pd = Arc::new(BarrierOnlyPd {
+            inner: TestPdClient::new(1, false),
+            store_capture_calls: AtomicUsize::new(0),
+        });
+        pd.inner.set_bootstrap(true);
         let ts = |seconds: u64| TimeStamp::compose(seconds * 1000, 0).into_inner();
-        pd.set_tso_window_floor(Some(ts(2)));
-        pd.set_group_tso(0, ts(2));
-        let config = BackupConfig {
-            backup_delay: ReadableDuration::secs(5),
-            ..Default::default()
-        };
-        let mut runner = BackupRunner::new(
-            config,
-            pd.clone(),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        );
-        runner.init();
+        pd.inner.set_tso_window_floor(Some(ts(2)));
+        pd.inner.set_group_tso(0, ts(2));
+        let mut runner = delayed_periodic_runner(pd.clone());
         assert_eq!(runner.pinned_barrier_ts, Some(ts(2)));
 
-        // Gather a delayed batch at ts(2) containing both periodic and instant
-        // requests.
+        runner.last_backup_time = Instant::now_coarse() - runner.periodic_backup_interval;
         let (cb, rx) = paired_callback();
-        runner
-            .pending_reqs
-            .push(BackupRequest::new_periodic_backup());
         runner.handle_instant_backup(cb);
-        runner.gather_batch();
+        runner.on_timeout();
         assert_eq!(runner.pending_batches.len(), 1);
-        let queued = runner.pending_batches.pop().unwrap();
-        assert_eq!(queued.backup_ts, ts(2));
+        assert_eq!(runner.pending_batches[0].backup_ts, ts(2));
+        assert_eq!(runner.pending_batches[0].reqs.len(), 2);
 
         // Let the barrier expire while the batch waits to be dispatched.
+        let dispatch_time = Instant::now_coarse() - runner.config.backup_delay.0;
+        runner.pending_batches[0].backup_time = dispatch_time;
+        runner.last_backup_time = dispatch_time;
         runner.barrier_renewed_at = Some(Instant::now_coarse() - backup::BACKUP_GC_BARRIER_TTL);
-        pd.advance_global_gc_barrier_clock(backup::BACKUP_GC_BARRIER_TTL + Duration::from_secs(1));
-        pd.set_tso_window_floor(Some(ts(5)));
+        pd.inner.advance_global_gc_barrier_clock(
+            backup::BACKUP_GC_BARRIER_TTL + Duration::from_secs(1),
+        );
+        pd.inner.set_tso_window_floor(Some(ts(5)));
 
-        // Dispatching the stale delayed batch must not run store capture; it fails the
-        // instant callback with a retriable error and requeues one periodic request.
-        runner.do_lightweight_backup(queued);
+        runner.on_timeout();
+        assert_eq!(pd.store_capture_calls.load(Ordering::SeqCst), 0);
         assert_eq!(runner.pinned_barrier_ts, Some(ts(5)));
+        assert_eq!(runner.last_backup_time, dispatch_time);
         assert_eq!(runner.last_backup_ts, 0);
-        let err = rx.recv().unwrap().unwrap_err();
+        let err = rx.try_recv().unwrap().unwrap_err();
         assert!(BackupWorker::is_err_retryable(err.inner()));
         assert!(
             err.to_string().contains("behind pinned global gc barrier"),
             "unexpected error: {}",
             err
         );
-        assert_eq!(runner.pending_reqs.len(), 1);
-        assert!(runner.pending_reqs[0].cb.is_none());
-
-        // Once backup_ts catches up to ts(5), gather_batch creates a fresh protected
-        // batch.
-        pd.set_group_tso(0, ts(5));
-        runner.gather_batch();
         assert!(runner.pending_reqs.is_empty());
+        assert!(runner.pending_batches.is_empty());
+
+        pd.inner.set_group_tso(0, ts(5));
+        assert_periodic_retry_waits_for_next_interval(&mut runner, ts(5));
+    }
+
+    #[test]
+    fn test_delayed_batch_pin_failure_waits_for_next_periodic_interval() {
+        let pd = Arc::new(TestPdClient::new(1, false));
+        pd.set_bootstrap(true);
+        let backup_ts = TimeStamp::compose(2_000, 0).into_inner();
+        pd.set_tso_window_floor(Some(backup_ts));
+        pd.set_group_tso(0, backup_ts);
+        let mut runner = delayed_periodic_runner(pd.clone());
+
+        runner.last_backup_time = Instant::now_coarse() - runner.periodic_backup_interval;
+        let (cb, rx) = paired_callback();
+        runner.handle_instant_backup(cb);
+        runner.on_timeout();
         assert_eq!(runner.pending_batches.len(), 1);
-        assert_eq!(runner.pending_batches[0].backup_ts, ts(5));
+        assert_eq!(runner.pending_batches[0].reqs.len(), 2);
+
+        // Dispatch the delayed batch after both the local lease and PD pin expire,
+        // while the next periodic backup is still not due.
+        let dispatch_time = Instant::now_coarse() - runner.config.backup_delay.0;
+        runner.pending_batches[0].backup_time = dispatch_time;
+        runner.last_backup_time = dispatch_time;
+        runner.barrier_renewed_at = Some(Instant::now_coarse() - backup::BACKUP_GC_BARRIER_TTL);
+        pd.advance_global_gc_barrier_clock(backup::BACKUP_GC_BARRIER_TTL + Duration::from_secs(1));
+        pd.set_tso_window_floor(None);
+        runner.on_timeout();
+        let err = rx.try_recv().unwrap().unwrap_err();
+        assert!(err.to_string().contains("missing persisted TSO window"));
+        assert!(BackupWorker::is_err_retryable(err.inner()));
+        assert!(runner.pending_reqs.is_empty());
+        assert!(runner.pending_batches.is_empty());
+        assert_eq!(runner.last_backup_time, dispatch_time);
+        assert_eq!(runner.last_backup_ts, 0);
+        assert!(runner.last_backup_meta.is_none());
+
+        let new_floor = TimeStamp::compose(5_000, 0).into_inner();
+        pd.set_tso_window_floor(Some(new_floor));
+        pd.set_group_tso(0, new_floor);
+        assert_periodic_retry_waits_for_next_interval(&mut runner, new_floor);
     }
 
     #[test]
@@ -1118,10 +1217,9 @@ mod tests {
             .push(BackupRequest::new_periodic_backup());
         runner.handle_instant_backup(cb);
         runner.gather_batch();
-        let err = rx.recv().unwrap().unwrap_err();
+        let err = rx.try_recv().unwrap().unwrap_err();
         assert!(BackupWorker::is_err_retryable(err.inner()));
-        assert_eq!(runner.pending_reqs.len(), 1);
-        assert!(runner.pending_reqs[0].cb.is_none());
+        assert!(runner.pending_reqs.is_empty());
 
         // Verify instant_backup_with_retry observes the timeout rather than blocking
         // indefinitely while backup_ts remains behind the pinned barrier.
@@ -1136,7 +1234,7 @@ mod tests {
             .build()
             .unwrap();
         let start = Instant::now();
-        let res = rt.block_on(worker.instant_backup_with_retry(Duration::from_millis(1200)));
+        let res = rt.block_on(worker.instant_backup_with_retry(Duration::from_millis(1600)));
         let elapsed = start.saturating_elapsed();
         worker.stop();
         let err = res.unwrap_err();
@@ -1147,7 +1245,7 @@ mod tests {
             err
         );
         assert!(
-            elapsed < Duration::from_millis(1450),
+            elapsed < Duration::from_millis(2500),
             "instant_backup_with_retry exceeded bounded timeout: {:?}",
             elapsed
         );
@@ -1212,12 +1310,8 @@ mod tests {
         assert_eq!(batch.backup_ts, backup_ts);
         assert!(pd.global_gc_barrier("native_br").is_none());
         let path = backup::backup_file_full_path("test".to_owned(), String::new(), Some(backup_ts));
-        assert!(
-            runner
-                .handle_backup_result(backup_ts, Ok((path, ClusterBackupMeta::default())), batch)
-                .is_none()
-        );
-        assert_eq!(rx.recv().unwrap().unwrap().backup_ts, backup_ts);
+        runner.handle_backup_result(backup_ts, Ok((path, ClusterBackupMeta::default())), batch);
+        assert_eq!(rx.try_recv().unwrap().unwrap().backup_ts, backup_ts);
         assert_eq!(runner.last_backup_ts, backup_ts);
         assert!(runner.barrier_renewed_at.is_none());
         assert!(pd.global_gc_barrier("native_br").is_none());

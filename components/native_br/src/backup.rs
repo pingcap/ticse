@@ -20,7 +20,10 @@ use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, info, warn};
 use tikv::storage::mvcc::TimeStamp;
-use tikv_util::{backoff, config::ReadableDuration, time::Instant, timer::GLOBAL_TIMER_HANDLE};
+use tikv_util::{
+    backoff, config::ReadableDuration, deadline::Deadline, time::Instant,
+    timer::GLOBAL_TIMER_HANDLE,
+};
 
 use crate::{
     common::{
@@ -36,6 +39,9 @@ const BACKUP_GC_BARRIER_ID: &str = "native_br";
 // `BACKUP_GC_BARRIER_TTL` should not be too long, as failure of backup
 // will block GC.
 pub(crate) const BACKUP_GC_BARRIER_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+
+const MIN_BARRIER_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const MAX_BARRIER_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 pub const BACKUP_TS_WAIT_TIMEOUT_DEFAULT: ReadableDuration = ReadableDuration::secs(30);
 pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
@@ -307,6 +313,18 @@ pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
     Ok(ts)
 }
 
+fn barrier_wait_duration(backup_ts: u64, pinned_barrier_ts: u64, remaining: Duration) -> Duration {
+    let gap_ms = TimeStamp::from(pinned_barrier_ts)
+        .physical()
+        .saturating_sub(TimeStamp::from(backup_ts).physical());
+    Duration::from_millis(gap_ms)
+        .clamp(
+            MIN_BARRIER_WAIT_POLL_INTERVAL,
+            MAX_BARRIER_WAIT_POLL_INTERVAL,
+        )
+        .min(remaining)
+}
+
 fn wait_for_protected_backup_ts(
     pd_client: &dyn PdClient,
     pinned_barrier_ts: u64,
@@ -324,7 +342,11 @@ fn wait_for_protected_backup_ts(
                 "backup_ts {backup_ts} is behind pinned global gc barrier {pinned_barrier_ts}"
             )));
         }
-        std::thread::sleep(Duration::from_millis(200).min(remaining));
+        std::thread::sleep(barrier_wait_duration(
+            backup_ts,
+            pinned_barrier_ts,
+            remaining,
+        ));
     }
 }
 
@@ -336,45 +358,37 @@ pub fn backup_cluster(
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    let pin_started_at = Instant::now_coarse();
+    let barrier_deadline = Deadline::from_now(BACKUP_GC_BARRIER_TTL);
     let pinned_barrier_ts = init_gc_barrier(pd_client)?;
     let backup_ts = wait_for_protected_backup_ts(pd_client, pinned_barrier_ts, config.timeout.0)?;
     let ret = backup_cluster_with_ts_and_deadline(
-        config.clone(),
+        config,
         backup_type,
         name,
         pd_client,
         backup_ts,
         last_backup_meta,
         None,
-        Some(pin_started_at + BACKUP_GC_BARRIER_TTL),
+        Some(barrier_deadline),
     )?;
     // Advance the barrier only after the backup metadata is durable.
     match update_gc_barrier(pd_client, backup_ts) {
         Ok(()) => Ok(ret),
         Err(err) if is_unsafe_backup_ts(&err) => {
             error!(
-                "backup_ts is behind global gc barrier floor, discarding backup metadata";
+                "backup_ts is behind global gc barrier floor, failing backup";
+                "path" => &ret.0,
                 "backup_ts" => backup_ts,
                 "err" => %err,
             );
-            remove_unprotected_backup_meta(config.dfs, ret.0);
+            // TODO: Use logical deletion with is_removed filtering in backup readers.
+            // Physical delete_object is forbidden because tibr lacks delete privileges.
             if let Err(repin_err) = init_gc_barrier(pd_client) {
                 warn!("failed to re-pin global gc barrier"; "err" => ?repin_err);
             }
             Err(err)
         }
         Err(err) => Err(err),
-    }
-}
-
-pub(crate) fn remove_unprotected_backup_meta(config: DFSConfig, backup_path: String) {
-    let dfs = new_dfs_from_config(config);
-    if let Err(err) = dfs
-        .get_runtime()
-        .block_on(dfs.delete_object(backup_path.clone(), backup_path.clone()))
-    {
-        warn!("failed to delete unprotected backup metadata"; "path" => backup_path, "err" => ?err);
     }
 }
 
@@ -386,26 +400,6 @@ pub fn backup_cluster_with_ts(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    backup_cluster_with_ts_and_pd_meta_provider(
-        config,
-        backup_type,
-        name,
-        pd_client,
-        backup_ts,
-        last_backup_meta,
-        None,
-    )
-}
-
-pub fn backup_cluster_with_ts_and_pd_meta_provider(
-    config: BackupConfig,
-    backup_type: BackupType,
-    name: String,
-    pd_client: &dyn PdClient,
-    backup_ts: u64,
-    last_backup_meta: Option<ClusterBackupMeta>,
-    pd_meta_provider: Option<&dyn PdMetaProvider>,
-) -> Result<(String, ClusterBackupMeta)> {
     backup_cluster_with_ts_and_deadline(
         config,
         backup_type,
@@ -413,7 +407,7 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
         pd_client,
         backup_ts,
         last_backup_meta,
-        pd_meta_provider,
+        None,
         None,
     )
 }
@@ -426,7 +420,7 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
     pd_meta_provider: Option<&dyn PdMetaProvider>,
-    barrier_deadline: Option<Instant>,
+    barrier_deadline: Option<Deadline>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let begin = Instant::now();
     let mut stores = get_all_stores_except_tiflash(pd_client)?;
@@ -520,12 +514,10 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
 
     let backup_key = backup_file_full_path(dfs.get_prefix(), name, Some(backup_ts));
     let backup_data = Bytes::from(cluster_backup_meta.write_to_bytes().unwrap());
-    if let Some(deadline) = barrier_deadline {
-        if Instant::now_coarse() >= deadline {
-            return Err(Error::BackupError(format!(
-                "global gc barrier lease expired before publishing backup at ts {backup_ts}"
-            )));
-        }
+    if barrier_deadline.is_some_and(|d| d.check().is_err()) {
+        return Err(Error::BackupError(format!(
+            "global gc barrier lease expired before publishing backup at ts {backup_ts}"
+        )));
     }
     runtime
         .block_on(dfs.put_object(backup_key.clone(), backup_data, backup_key.clone()))
@@ -1166,6 +1158,71 @@ mod tests {
     }
 
     #[test]
+    fn test_barrier_wait_duration() {
+        let backup_ts = TimeStamp::compose(1_000, 0).into_inner();
+        for (gap_ms, remaining_ms, expected_ms) in [
+            (500, 5_000, 500),
+            (3_000, 5_000, 3_000),
+            (0, 5_000, 10),
+            (20_000, 5_000, 3_000),
+            (500, 100, 100),
+            (500, 5, 5),
+            (500, 0, 0),
+        ] {
+            let pinned_barrier_ts = TimeStamp::compose(1_000 + gap_ms, 1).into_inner();
+            assert_eq!(
+                barrier_wait_duration(
+                    backup_ts,
+                    pinned_barrier_ts,
+                    Duration::from_millis(remaining_ms),
+                ),
+                Duration::from_millis(expected_ms),
+                "gap: {gap_ms}ms, remaining: {remaining_ms}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wait_for_protected_backup_ts_polls_before_timeout_with_large_gap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CatchingUpPd {
+            calls: AtomicUsize,
+            initial_ts: TimeStamp,
+            caught_up_ts: TimeStamp,
+        }
+
+        impl GetSecurityManager for CatchingUpPd {}
+
+        impl PdClient for CatchingUpPd {
+            fn get_min_tso(&self) -> PdFuture<TimeStamp> {
+                let ts = match self.calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => self.initial_ts,
+                    1 => self.caught_up_ts,
+                    _ => panic!("backup timestamp should have caught up on the second poll"),
+                };
+                Box::pin(async move { Ok(ts) })
+            }
+        }
+
+        let pd = CatchingUpPd {
+            calls: AtomicUsize::new(0),
+            initial_ts: TimeStamp::compose(1_000, 0),
+            caught_up_ts: TimeStamp::compose(21_000, 0),
+        };
+        let floor = pd.caught_up_ts.into_inner();
+        let timeout = Duration::from_secs(8);
+        let start = Instant::now();
+        assert_eq!(
+            wait_for_protected_backup_ts(&pd, floor, timeout).unwrap(),
+            floor
+        );
+        let elapsed = start.saturating_elapsed();
+        assert!(elapsed >= MAX_BARRIER_WAIT_POLL_INTERVAL, "{elapsed:?}");
+        assert_eq!(pd.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn test_backup_cluster_waits_for_tso_to_reach_the_pinned_barrier() {
         struct CatchingUpPd {
             inner: TestPdClient,
@@ -1220,7 +1277,7 @@ mod tests {
             floor: TimeStamp::compose(2_000, 0).into_inner(),
             caught_up_ts: TimeStamp::compose(2_100, 0).into_inner(),
         };
-        let initial_ts = TimeStamp::compose(1_000, 0).into_inner();
+        let initial_ts = TimeStamp::compose(1_950, 0).into_inner();
         let safe_ts = TimeStamp::compose(500, 0).into_inner();
         pd.inner.set_group_tso(0, initial_ts);
         pd.inner.set_gc_safe_point(safe_ts).unwrap();
@@ -1307,27 +1364,33 @@ mod tests {
         };
         config.pd.endpoints = vec![format!("{host}:{port}")];
 
-        let err = backup_cluster_with_ts_and_deadline(
-            config,
-            BackupType::Full,
-            String::new(),
-            &pd,
-            backup_ts,
-            None,
-            None,
-            Some(Instant::now_coarse() - Duration::from_secs(1)),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, Error::BackupError(message) if message == format!(
-                "global gc barrier lease expired before publishing backup at ts {backup_ts}"
-            ))
-        );
-        assert!(
-            !dfs.get_runtime()
-                .block_on(dfs.exist(path.clone(), path))
-                .unwrap()
-        );
+        for offset in [Some(Duration::from_secs(1)), None] {
+            let deadline = match offset {
+                Some(past) => Deadline::new(Instant::now_coarse() - past),
+                None => Deadline::from_now(Duration::ZERO),
+            };
+            let err = backup_cluster_with_ts_and_deadline(
+                config.clone(),
+                BackupType::Full,
+                String::new(),
+                &pd,
+                backup_ts,
+                None,
+                None,
+                Some(deadline),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::BackupError(message) if message == format!(
+                    "global gc barrier lease expired before publishing backup at ts {backup_ts}"
+                ))
+            );
+            assert!(
+                !dfs.get_runtime()
+                    .block_on(dfs.exist(path.clone(), path.clone()))
+                    .unwrap()
+            );
+        }
         // The surviving barrier would have allowed the explicit update.
         update_gc_barrier(&pd, backup_ts).unwrap();
         block_on(etcd.shutdown()).unwrap();
@@ -1335,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn test_backup_cluster_deletes_metadata_if_barrier_is_lost_during_backup() {
+    fn test_backup_cluster_fails_and_repins_if_barrier_is_lost_during_backup() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use kvengine::dfs::Dfs;
@@ -1439,7 +1502,7 @@ mod tests {
             new_floor
         );
         assert!(
-            !dfs.get_runtime()
+            dfs.get_runtime()
                 .block_on(dfs.exist(path.clone(), path))
                 .unwrap()
         );
