@@ -28,9 +28,9 @@ const UTC_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct DfsGcConfig {
-    /// Minutes between passes, anchored at 00:15 UTC on the startup date.
+    /// Time between passes, anchored at 00:15 UTC on the startup date.
     /// Zero disables the worker.
-    pub interval_minutes: u32,
+    pub interval: ReadableDuration,
     /// Protect files modified within this window before each pass.
     pub start_time_safe_interval: ReadableDuration,
 }
@@ -38,7 +38,7 @@ pub struct DfsGcConfig {
 impl Default for DfsGcConfig {
     fn default() -> Self {
         Self {
-            interval_minutes: 0,
+            interval: ReadableDuration::ZERO,
             start_time_safe_interval: ReadableDuration::days(1),
         }
     }
@@ -46,6 +46,10 @@ impl Default for DfsGcConfig {
 
 impl DfsGcConfig {
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        TimeDelta::from_std(self.interval.0)
+            .ok()
+            .and_then(|interval| Utc::now().checked_add_signed(interval))
+            .ok_or("dfsgc.interval is out of range")?;
         if self.start_time_safe_interval.0 < DFS_GC_MIN_START_TIME_SAFE_INTERVAL {
             return Err("dfsgc.start-time-safe-interval must be at least 30m");
         }
@@ -57,13 +61,14 @@ impl DfsGcConfig {
     }
 }
 
-/// First cadence slot strictly after an execution, skipping missed slots.
-fn next_slot(slot: DateTime<Utc>, interval: TimeDelta, now: DateTime<Utc>) -> DateTime<Utc> {
-    let elapsed = (now - slot).num_seconds().max(0);
-    slot + TimeDelta::seconds((elapsed / interval.num_seconds() + 1) * interval.num_seconds())
+/// Latest aligned slot at or before `now`, or the anchor after a clock
+/// rollback.
+fn last_slot(anchor: DateTime<Utc>, interval: Duration, now: DateTime<Utc>) -> DateTime<Utc> {
+    let elapsed = (now - anchor).to_std().unwrap_or_default().as_nanos();
+    anchor + Duration::from_nanos_u128(elapsed - elapsed % interval.as_nanos())
 }
 
-fn first_slot(startup: DateTime<Utc>, interval: TimeDelta) -> DateTime<Utc> {
+fn first_slot(startup: DateTime<Utc>, interval: Duration) -> DateTime<Utc> {
     let anchor = startup
         .date_naive()
         .and_hms_opt(0, 15, 0)
@@ -72,9 +77,7 @@ fn first_slot(startup: DateTime<Utc>, interval: TimeDelta) -> DateTime<Utc> {
     if startup <= anchor {
         return anchor;
     }
-    let elapsed = (startup - anchor).num_seconds();
-    let remainder = elapsed % interval.num_seconds();
-    let slot = anchor + TimeDelta::seconds(elapsed - remainder);
+    let slot = last_slot(anchor, interval, startup);
     if slot == startup {
         slot
     } else {
@@ -87,10 +90,10 @@ pub(crate) fn start_dfs_gc_worker(
     config: DfsGcConfig,
     lifecycle: WorkerLifecycle,
 ) {
-    if config.interval_minutes == 0 {
+    let interval = config.interval.0;
+    if interval.is_zero() {
         return;
     }
-    let interval = TimeDelta::minutes(i64::from(config.interval_minutes));
     let due = first_slot(Utc::now(), interval);
     thread::Builder::new()
         .name("dfs-gc-worker".into())
@@ -118,7 +121,7 @@ fn run(
     context: &BrContext,
     lifecycle: &WorkerLifecycle,
     mut due: DateTime<Utc>,
-    interval: TimeDelta,
+    interval: Duration,
     safe_interval: ReadableDuration,
 ) {
     loop {
@@ -154,7 +157,7 @@ fn run(
                 warn!("scheduled DFS GC failed"; "scheduled_at" => %due, "err" => ?err)
             }
         }
-        due = next_slot(due, interval, Utc::now());
+        due = last_slot(due, interval, Utc::now()) + interval;
     }
 }
 
@@ -182,7 +185,7 @@ mod tests {
 
     #[test]
     fn test_gc_slots_follow_startup_day_anchor_across_midnight() {
-        let interval = TimeDelta::minutes(100);
+        let interval = ReadableDuration::minutes(100).0;
         let time = |text: &str| text.parse::<DateTime<Utc>>().unwrap();
         for (startup, expected) in [
             ("2026-12-02T00:10:00Z", "2026-12-02T00:15:00Z"),
@@ -194,13 +197,24 @@ mod tests {
             assert_eq!(first_slot(time(startup), interval), time(expected));
         }
         assert_eq!(
-            next_slot(
+            last_slot(
                 time("2026-12-02T00:15:00Z"),
                 interval,
                 time("2026-12-03T01:15:30Z")
-            ),
+            ) + interval,
             time("2026-12-03T02:55:00Z"),
         );
+    }
+
+    #[test]
+    fn test_subsecond_interval_preserves_cadence() {
+        let anchor = "2026-12-03T00:15:00Z".parse::<DateTime<Utc>>().unwrap();
+        let interval = Duration::from_millis(250);
+        let slot = anchor + interval * 3;
+        assert_eq!(first_slot(slot, interval), slot);
+        let just_after = slot + Duration::from_nanos(1);
+        assert_eq!(first_slot(just_after, interval), slot + interval);
+        assert_eq!(last_slot(anchor, interval, just_after), slot);
     }
 
     #[test]
@@ -245,7 +259,7 @@ mod tests {
                     &br.context,
                     &lifecycle,
                     Utc::now(),
-                    TimeDelta::days(1),
+                    ReadableDuration::days(1).0,
                     ReadableDuration::days(1),
                 )
             });
@@ -268,13 +282,18 @@ mod tests {
 
     #[test]
     fn test_gc_config_defaults_and_validates_protection_window() {
-        let config: crate::Config = toml::from_str("[dfsgc]\ninterval-minutes = 7").unwrap();
-        assert_eq!(config.dfsgc.interval_minutes, 7);
+        let config: crate::Config = toml::from_str("[dfsgc]\ninterval = \"7m\"").unwrap();
+        assert_eq!(config.dfsgc.interval, ReadableDuration::minutes(7));
         assert_eq!(
             config.dfsgc.start_time_safe_interval,
             ReadableDuration::days(1)
         );
-        assert_eq!(DfsGcConfig::default().interval_minutes, 0);
+        assert_eq!(DfsGcConfig::default().interval, ReadableDuration::ZERO);
+        for (interval, valid) in [("0s", true), ("250ms", true), ("1000000000d", false)] {
+            let mut config = config.clone();
+            config.dfsgc.interval = interval.parse().unwrap();
+            assert_eq!(config.validate().is_ok(), valid);
+        }
         for (window, valid) in [
             ("29m", false),
             ("30m", true),

@@ -10,7 +10,7 @@ packed-backup-schedule-enabled = true
 backup-interval = "10m"
 
 [dfsgc]
-interval-minutes = 1440
+interval = "1d"
 start-time-safe-interval = "1d"
 ```
 
@@ -19,8 +19,10 @@ scheduling. In this example the same worker takes a lightweight backup for PITR
 every 10 minutes and runs DFS GC daily. Set `backup-interval = "0s"` to
 disable periodic lightweight backups.
 
-`dfsgc.interval-minutes` defaults to `0`, which disables DFS GC. Only `tibr`
-sets a positive interval. Load-data scale-out uses a separate worker template
+`dfsgc.interval` accepts duration strings such as `"12h"` or `"1d"` and
+defaults to `"0s"`, which disables DFS GC. When upgrading a worker configured
+with `interval-minutes = 1440`, use `interval = "1d"` before restarting it.
+Only `tibr` sets a positive interval. Load-data scale-out uses a separate worker template
 with the default interval. Route online packs to `tibr` so they share its
 worker-local lock with GC.
 
@@ -335,7 +337,7 @@ defaulting to one day. `dfsgc.start-time-safe-interval` accepts duration strings
 such as `"1d"`, `"12h"`, or `"2d"`, with a minimum of `"30m"`. Objects whose
 `last_modified` is at or after the actual GC start time minus this window are
 skipped, including the exact boundary. This duration is independent of the
-schedule's interval in minutes and backup retention.
+GC interval and backup retention.
 
 The data-file whitelist is SST, transaction chunks, schema, columnar, blob,
 vector index, and both packed and dedicated FTS files. Encryption dictionaries
@@ -458,7 +460,7 @@ old progress and may immediately attempt an overdue changed schedule.
 | --- | --- |
 | A scheduled keyspace fails | Inspect the worker logs. It remains due and retries on the next tick; successful keyspaces keep their advanced cadence. |
 | Store inventory times out | Check Store status endpoints, TLS, and connectivity from the owner. The pass aborts before deletion; fix the cause and wait for the next occurrence. |
-| GC rejects a boundary slash in the DFS prefix | Set `dfsgc.interval-minutes = 0` and restart the worker while planning object migration. Do not trim the live prefix or substitute the CLI's Store-only GC. |
+| GC rejects a boundary slash in the DFS prefix | Set `dfsgc.interval = "0s"` and restart the worker while planning object migration. Do not trim the live prefix or substitute the CLI's Store-only GC. |
 | A manifest cannot be read or parsed | Repair access or restore trusted metadata before retrying. Removing metadata also removes its reference protection. |
 | The owner is replaced | Stop the old owner and prevent its restart, retain the same DFS state object and cluster settings, start the replacement, and route schedule and manual pack traffic to it. GET verifies recovered progress; inspect uncertain attempts before retrying. |
 

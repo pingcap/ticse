@@ -1021,8 +1021,8 @@ the caller retries the same HTTP request to confirm durability. A failed
 PUT or PATCH preserves any pending progress flush.
 A dedicated DFS GC thread uses the startup date’s 00:15 UTC as its cadence
 anchor. Only the dedicated `tibr` node enables GC with a positive
-`dfsgc.interval-minutes`. Load-data scale-out uses a separate worker template
-with the default interval of `0` (GC disabled).
+`dfsgc.interval`. Load-data scale-out uses a separate worker template
+with the default interval of `"0s"` (GC disabled).
 Manual and scheduled online packs take shared read guards. DFS GC takes the write guard. Blocking work owns its guard through completion.
 Lightweight backups and offline packs rely on the existing lifecycle retention
 window. See the [GC review decisions](../../doc/features/packed-backup-schedule.md#gc-review-decisions).
