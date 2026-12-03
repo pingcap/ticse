@@ -42,12 +42,6 @@ pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum BackupType {
-    Full,
-    Incremental,
-    Lightweight,
-}
 
 /// Generate full path `/<prefix>/backup/<name>`.
 /// When `name` is empty, `backup_ts` must be some.
@@ -76,76 +70,6 @@ pub fn packed_backup_prefixed(prefix: &str, name: &str) -> String {
     format!("{rel_prefix}/packed_backup/{rel_name}")
 }
 
-pub fn execute_incremental_backup(
-    config: BackupConfig,
-    name: String,
-    interval: Duration,
-) -> Result<()> {
-    if !name.is_empty() {
-        return Err(Error::BackupError(
-            "Don't support non-empty name for incremental backup.".to_string(),
-        ));
-    }
-
-    if interval.is_zero() {
-        return Err(Error::BackupError(
-            "Interval must be positive for incremental backup. Use full or lightweight instead to backup once.".to_string(),
-        ));
-    }
-
-    let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
-    let start_time = StdInstant::now()
-        .checked_add(Duration::from_secs(gap))
-        .unwrap();
-    let mut interval = GLOBAL_TIMER_HANDLE.interval(start_time, interval).compat();
-    let pd_client = create_pd_client(&config.security, &config.pd);
-    let mut cluster_backup_meta = None;
-    while let Some(Ok(_)) = block_on(interval.next()) {
-        match backup_cluster(
-            config.clone(),
-            BackupType::Incremental,
-            name.clone(),
-            &pd_client,
-            cluster_backup_meta.clone(),
-        ) {
-            Ok((_, meta)) => {
-                cluster_backup_meta = Some(meta);
-            }
-            Err(e) => {
-                // For other errors, retry incremental backup later.
-                if need_full_backup(&e) {
-                    warn!("Incremental backup fails {:?}, fallback to full backup", e);
-                    // If incremental backup fails, restart full backup automatically.
-                    match backup_cluster(
-                        config.clone(),
-                        BackupType::Full,
-                        name.clone(),
-                        &pd_client,
-                        None,
-                    ) {
-                        Ok((_, meta)) => cluster_backup_meta = Some(meta),
-                        Err(e) => {
-                            return Err(Error::BackupError(format!(
-                                "Full backup still fail {:?}",
-                                e
-                            )));
-                        }
-                    }
-                } else {
-                    warn!("Incremental backup fails {:?}, retry later", e);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn execute_full_backup(config: BackupConfig, name: String) -> Result<()> {
-    // TODO: Set safepoint before backup and delete it after backup.
-    let pd_client = create_pd_client(&config.security, &config.pd);
-    backup_cluster(config, BackupType::Full, name, &pd_client, None).map(|_| ())
-}
 // Backup once if interval is 0.
 pub fn execute_lightweight_backup(
     config: BackupConfig,
@@ -156,7 +80,7 @@ pub fn execute_lightweight_backup(
 
     // Once lightweight backup.
     if interval.is_zero() {
-        return backup_cluster(config, BackupType::Lightweight, name, &pd_client, None).map(|_| ());
+        return backup_cluster(config, name, &pd_client, None).map(|_| ());
     }
 
     // Cron lightweight backup.
@@ -170,7 +94,6 @@ pub fn execute_lightweight_backup(
     while let Some(Ok(_)) = block_on(interval.next()) {
         match backup_cluster(
             config.clone(),
-            BackupType::Lightweight,
             name.clone(),
             &pd_client,
             cluster_backup_meta.clone(),
@@ -217,23 +140,16 @@ pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
     }
 }
 
-// return backup file key(full path) and ClusterBackupMeta
+/// Creates a lightweight backup and advances the GC service safepoint after
+/// success. Returns the full object key and cluster backup metadata.
 pub fn backup_cluster(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let backup_ts = get_backup_ts(pd_client)?;
-    let ret = backup_cluster_with_ts(
-        config,
-        backup_type,
-        name,
-        pd_client,
-        backup_ts,
-        last_backup_meta,
-    )?;
+    let ret = backup_cluster_with_ts(config, name, pd_client, backup_ts, last_backup_meta)?;
     // Incremental backup keeps running in production env, so we only update service
     // safepoint when backup succeed. Therefore the first backup cannot be used as
     // we don't set safepoint before backup for logical simplicity.
@@ -241,9 +157,10 @@ pub fn backup_cluster(
     Ok(ret)
 }
 
+/// Creates a lightweight backup at the supplied timestamp without advancing
+/// the GC service safepoint.
 pub fn backup_cluster_with_ts(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
@@ -251,7 +168,6 @@ pub fn backup_cluster_with_ts(
 ) -> Result<(String, ClusterBackupMeta)> {
     backup_cluster_with_ts_and_pd_meta_provider(
         config,
-        backup_type,
         name,
         pd_client,
         backup_ts,
@@ -260,9 +176,10 @@ pub fn backup_cluster_with_ts(
     )
 }
 
+/// Creates a lightweight backup at the supplied timestamp, optionally using
+/// a PD metadata provider. The caller manages the GC service safepoint.
 pub fn backup_cluster_with_ts_and_pd_meta_provider(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
@@ -283,22 +200,15 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
     let dfs_conf = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_conf);
     let mut cluster_backup_meta = ClusterBackupMeta::new();
-    let last_backup_meta = if matches!(
-        backup_type,
-        BackupType::Incremental | BackupType::Lightweight
-    ) {
-        last_backup_meta.or_else(|| {
-            match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
-                Ok(latest) => Some(latest),
-                Err(err) => {
-                    warn!("get latest backup meta failed"; "err" => ?err);
-                    None
-                }
+    let last_backup_meta = last_backup_meta.or_else(|| {
+        match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
+            Ok(latest) => Some(latest),
+            Err(err) => {
+                warn!("get latest backup meta failed"; "err" => ?err);
+                None
             }
-        })
-    } else {
-        None
-    };
+        }
+    });
     if let Some(mut last_backup_meta) = last_backup_meta {
         // Incremental backup of keyspace meta.
         cluster_backup_meta.set_meta_revision(last_backup_meta.meta_revision);
@@ -386,7 +296,7 @@ pub fn backup_cluster_with_ts_and_pd_meta_provider(
         cluster_backup_meta.get_tolerated_err(),
         backup_key,
     );
-    info!("backup done"; "takes" => ?begin.saturating_elapsed(), "backup_type" => ?backup_type);
+    info!("backup done"; "takes" => ?begin.saturating_elapsed());
     Ok((backup_key, cluster_backup_meta))
 }
 
@@ -539,10 +449,6 @@ fn check_backup_meta_intact(
     } else {
         Err(missing_stores)
     }
-}
-
-pub fn need_full_backup(err: &Error) -> bool {
-    matches!(err, Error::TopoChanged(_) | Error::MetaNotFound(_))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
