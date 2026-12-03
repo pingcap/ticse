@@ -1,34 +1,13 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::HashSet,
-    fmt,
-    fmt::{Debug, Formatter},
-    fs,
-    path::PathBuf,
-    result::Result as StdResult,
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, result::Result as StdResult, sync::Arc, thread, time::Duration};
 
-use bytes::Buf;
-use chrono::DateTime;
 use clap::Args;
-use engine_traits::ListObjectContent;
-use kvengine::{
-    dfs,
-    dfs::{DFSConfig, Dfs, FileType, new_dfs_from_config, try_parse_all_file_id},
-};
-use kvproto::metapb::Store;
-use native_br::{
-    common::{DFS_GC_MIN_START_TIME_SAFE_INTERVAL, create_pd_client},
-    error::{Error, Result},
-};
-use pd_client::{RpcClient, util::get_all_stores_except_tiflash};
-use security::{GetSecurityManager, SecurityConfig, SecurityManager};
-use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
-use tokio::sync::{Mutex, Semaphore, mpsc::Sender};
+use dfs_gc::{DFS_GC_MIN_START_TIME_SAFE_INTERVAL, GcOptions, run_gc};
+use kvengine::dfs::{DFSConfig, FileType, new_dfs_from_config};
+use native_br::common::create_pd_client;
+use security::SecurityConfig;
+use tikv_util::{config::ReadableDuration, error};
 
 /// DFS GC Rules:
 ///
@@ -132,45 +111,33 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     if let Some(s3fs) = (dfs.as_ref() as &dyn std::any::Any).downcast_ref::<kvengine::dfs::S3Fs>() {
         s3fs.set_removed_files_to_ia(arg.removed_files_to_ia);
     }
-    let start_time_safe_interval = chrono::Duration::from_std(start_time_safe_interval).unwrap();
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
 
     let file_types_whitelist =
         convert_file_types(&arg.file_types_whitelist).expect("invalid file types whitelist");
 
-    let mut gc_worker = GcWorker::new(
-        pd_client,
-        dfs,
-        progress_file_path,
-        config.gc_lifetime,
-        arg.concurrency,
-        file_types_whitelist,
-    );
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     loop {
-        let mut gc = || -> Result<()> {
-            // `start_time` should be acquired before `collect_valid_files`, and skip GC on
-            // SST files modified after `start_time`.
-            // Subtract by `start_time_safe_interval` to tolerate clock drift, and deal with
-            // situations such as SST files are created long before applied to kvengine.
-            let start_time = chrono::Utc::now() - start_time_safe_interval;
-
-            gc_worker.collect_valid_files()?;
-            runtime.block_on(gc_worker.remove_garbage_files(start_after.clone(), start_time))?;
-            Ok(())
-        };
+        let result = run_gc(
+            pd_client.clone(),
+            dfs.clone(),
+            progress_file_path.clone(),
+            GcOptions {
+                gc_lifetime: config.gc_lifetime,
+                concurrency: arg.concurrency,
+                file_types_whitelist: file_types_whitelist.clone(),
+                start_after: start_after.clone(),
+                start_time_safe_interval,
+                protect_packed_backups: false,
+            },
+        );
 
         if let Some(interval) = &arg.interval {
-            if let Err(err) = gc() {
+            if let Err(err) = result {
                 error!("execute gc error, try again: {:?}", err);
             }
             thread::sleep(Duration::from_secs(*interval));
         } else {
-            if let Err(err) = gc() {
+            if let Err(err) = result {
                 error!("execute gc error: {:?}", err);
                 std::process::exit(1);
             }
@@ -246,6 +213,7 @@ impl DfsGcConfig {
     }
 }
 
+<<<<<<< HEAD
 #[derive(Clone)]
 struct GcWorker {
     pd: Arc<RpcClient>,
@@ -563,6 +531,8 @@ impl GcWorker {
     }
 }
 
+=======
+>>>>>>> 6b035b1982 (native_br: support schedule online pack backup and dfsgc (#7288))
 #[cfg(test)]
 mod tests {
     use super::*;

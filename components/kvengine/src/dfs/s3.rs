@@ -1317,6 +1317,16 @@ impl S3FsCore {
                 return Ok(());
             }
             let err = result.unwrap_err();
+            // Rusoto leaves DELETE errors untyped. GCS reports both a missing
+            // key and a missing bucket as 404, with distinct XML error codes.
+            if let RusotoError::Unknown(response) = &err {
+                if response.status == StatusCode::NOT_FOUND
+                    && quick_xml::de::from_reader::<_, DeleteErrorBody>(response.body.as_ref())
+                        .is_ok_and(|body| body.code == "NoSuchKey")
+                {
+                    return Err(Error::NoSuchKey(key));
+                }
+            }
             if self.is_err_retryable(&err) {
                 if retry_cnt < self.opts.max_retry_count {
                     KVENGINE_DFS_RETRY_COUNTER
@@ -2113,10 +2123,22 @@ impl Dfs for S3Fs {
         .await
     }
 
+<<<<<<< HEAD
     /// Logically remove the file on S3 by tagging with "deleted=true".
     /// And the file would be permanently removed after `gc_lifetime`. See
     /// `DfsGc`.
     async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
+=======
+    /// Marks the file unused so the store can reclaim it later: a
+    /// `deleted=true` tag everywhere except GCS, which has no tags and takes
+    /// the custom-time stamp instead. See `DfsGc`.
+    async fn mark_removed(
+        &self,
+        file_id: u64,
+        file_len: Option<u64>,
+        opts: Options,
+    ) -> crate::dfs::Result<()> {
+>>>>>>> 6b035b1982 (native_br: support schedule online pack backup and dfsgc (#7288))
         // Only AWS / OSS / COS / TOS supports storage class.
         let target_storage_class = if self.is_on_aws()
             || self.is_on_aliyun()
@@ -2131,6 +2153,7 @@ impl Dfs for S3Fs {
         };
         let target_tagging = Tagging::new_single_deleted();
         let file_key = self.file_key(file_id, opts.file_type);
+<<<<<<< HEAD
         let _ = self
             .copy_object(
                 &file_key,
@@ -2139,6 +2162,24 @@ impl Dfs for S3Fs {
                 target_storage_class,
             )
             .await;
+=======
+        // On GCS this stamp is the whole marker: it is what the lifecycle rule
+        // matches, and what is read back to tell a deleted object from a live
+        // one.
+        let custom_time = self.is_on_gcs().then(gcs_custom_time_now);
+        let gcs = GcsCopyOpts {
+            custom_time: custom_time.as_deref(),
+            ..GcsCopyOpts::default()
+        };
+        self.copy_object(
+            &file_key,
+            &file_key,
+            Some(&target_tagging),
+            target_storage_class,
+            gcs,
+        )
+        .await
+>>>>>>> 6b035b1982 (native_br: support schedule online pack backup and dfsgc (#7288))
     }
 
     /// Permanently remove the file on S3.
@@ -2426,6 +2467,12 @@ impl Dfs for S3Fs {
             }
         }
     }
+}
+
+#[derive(Deserialize)]
+struct DeleteErrorBody {
+    #[serde(rename = "Code")]
+    code: String,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -3453,6 +3500,668 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
+=======
+    fn test_gcs_s3_uses_path_style_and_auto_region() {
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            String::new(),
+            "domain.example".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+
+        assert_eq!(core.provider, CloudProvider::Gcs);
+        assert!(!core.virtual_host);
+        assert_eq!(core.hostname, "storage.googleapis.com");
+        assert_eq!(
+            core.new_request("GET", "prefix/key").path,
+            "/domain.example/prefix/key"
+        );
+        assert!(matches!(
+            core.region,
+            Region::Custom { ref name, .. } if name == "auto"
+        ));
+    }
+
+    fn core_for(endpoint: &str, region: &str) -> S3FsCore {
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        S3FsCore::new_with_s3_client(
+            s3c,
+            endpoint.to_string(),
+            region.to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        )
+    }
+
+    const GCS_ENDPOINT: &str = "https://storage.googleapis.com";
+    const AWS_ENDPOINT: &str = "https://s3.us-west-2.amazonaws.com";
+
+    #[test]
+    fn test_copy_object_headers_differ_by_provider() {
+        let tagging = Tagging::new_single_deleted();
+
+        let gcs = core_for(GCS_ENDPOINT, "auto");
+        let mut req = gcs.new_request("PUT", "target");
+        gcs.add_copy_object_headers(
+            &mut req,
+            "source",
+            "target",
+            Some(&tagging),
+            Some("STANDARD"),
+            GcsCopyOpts {
+                custom_time: Some("2026-01-01T00:00:00Z"),
+                source_generation: Some("17"),
+            },
+        );
+        let headers = req.headers();
+        assert_eq!(headers.get("x-goog-copy-source").unwrap()[0], b"source");
+        assert_eq!(
+            headers.get("x-goog-metadata-directive").unwrap()[0],
+            b"REPLACE"
+        );
+        assert_eq!(
+            headers.get(GCS_CUSTOM_TIME_HEADER).unwrap()[0],
+            b"2026-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            headers.get(GCS_COPY_SOURCE_GENERATION_HEADER).unwrap()[0],
+            b"17"
+        );
+        // GCS carries no tags and no storage class.
+        for absent in [
+            "x-amz-copy-source",
+            "x-amz-metadata-directive",
+            "x-amz-tagging",
+            "x-amz-tagging-directive",
+            "x-amz-storage-class",
+        ] {
+            assert!(!headers.contains_key(absent), "{} should be absent", absent);
+        }
+
+        let aws = core_for(AWS_ENDPOINT, "us-west-2");
+        let mut req = aws.new_request("PUT", "target");
+        aws.add_copy_object_headers(
+            &mut req,
+            "source",
+            "target",
+            Some(&tagging),
+            Some("STANDARD"),
+            // The GCS-only knobs are ignored off GCS.
+            GcsCopyOpts {
+                custom_time: Some("2026-01-01T00:00:00Z"),
+                source_generation: Some("17"),
+            },
+        );
+        let headers = req.headers();
+        assert_eq!(headers.get("x-amz-copy-source").unwrap()[0], b"source");
+        assert_eq!(
+            headers.get("x-amz-metadata-directive").unwrap()[0],
+            b"REPLACE"
+        );
+        assert_eq!(
+            headers.get("x-amz-tagging-directive").unwrap()[0],
+            b"REPLACE"
+        );
+        assert!(headers.contains_key("x-amz-tagging"));
+        assert!(headers.contains_key("x-amz-storage-class"));
+        for absent in [
+            "x-goog-copy-source",
+            "x-goog-metadata-directive",
+            GCS_CUSTOM_TIME_HEADER,
+            GCS_COPY_SOURCE_GENERATION_HEADER,
+        ] {
+            assert!(!headers.contains_key(absent), "{} should be absent", absent);
+        }
+    }
+
+    #[test]
+    fn test_put_checksum_uses_the_polynomial_each_store_verifies() {
+        // CRC-32 and CRC-32C over the same bytes are different numbers, so the
+        // standard vector pins which one each provider gets.
+        let data = b"123456789";
+
+        let aws = core_for(AWS_ENDPOINT, "us-west-2");
+        let checksum = aws.put_checksum(data).unwrap();
+        assert_eq!(checksum, PutChecksum::Crc32(0xCBF4_3926));
+        let mut req = aws.new_request("PUT", "key");
+        aws.add_checksum_header(&mut req, checksum);
+        assert_eq!(
+            req.headers().get(S3_CHECKSUM_CRC32_HEADER).unwrap()[0],
+            b"y/Q5Jg=="
+        );
+        assert!(!req.headers().contains_key(GCS_HASH_HEADER));
+
+        let gcs = core_for(GCS_ENDPOINT, "auto");
+        let checksum = gcs.put_checksum(data).unwrap();
+        assert_eq!(checksum, PutChecksum::Crc32c(0xE306_9283));
+        let mut req = gcs.new_request("PUT", "key");
+        gcs.add_checksum_header(&mut req, checksum);
+        assert_eq!(
+            req.headers().get(GCS_HASH_HEADER).unwrap()[0],
+            b"crc32c=4waSgw=="
+        );
+        assert!(!req.headers().contains_key(S3_CHECKSUM_CRC32_HEADER));
+
+        // A store that verifies neither gets no checksum at all.
+        assert!(
+            core_for("https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou")
+                .put_checksum(data)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_gcs_s3_sends_no_tags_while_aws_still_does() {
+        // Deletion on GCS is the Custom-Time stamp, so the tags carry nothing
+        // there. Every other provider keeps them.
+        let tagging = Tagging::new_single_deleted();
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let gcs = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+        let mut gcs_req = gcs.new_request("PUT", "key");
+        gcs.add_tagging_headers(&mut gcs_req, &tagging);
+        assert!(!gcs_req.headers().contains_key("x-goog-meta-deleted"));
+        assert!(!gcs_req.headers().contains_key("x-amz-tagging"));
+
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let aws = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://s3.us-west-2.amazonaws.com".to_string(),
+            "us-west-2".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+        let mut aws_req = aws.new_request("PUT", "key");
+        aws.add_tagging_headers(&mut aws_req, &tagging);
+        assert_eq!(
+            aws_req.headers().get("x-amz-tagging").unwrap()[0],
+            b"deleted=true"
+        );
+        assert!(!aws_req.headers().contains_key("x-goog-meta-deleted"));
+    }
+
+    #[test]
+    fn test_gcs_custom_time_format() {
+        // GCS rejects anything that is not RFC 3339 in UTC.
+        assert_eq!(
+            gcs_custom_time(std::time::UNIX_EPOCH),
+            "1970-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            gcs_custom_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
+            "2023-11-14T22:13:20Z"
+        );
+    }
+
+    /// Retry-free options for the mocked retain tests: a mock that does not
+    /// answer the way the code expects should fail the test immediately rather
+    /// than spin in the retry loop until the harness times it out.
+    fn no_retry_conn_options() -> ConnOptions {
+        ConnOptions {
+            max_retry_count: 0,
+            retry_sleep_interval: ReadableDuration::millis(1),
+            ..ConnOptions::default()
+        }
+    }
+
+    #[test]
+    fn test_gcs_reads_both_the_stamp_and_the_metadata_of_an_older_writer() {
+        // Custom-Time is the marker. The `deleted` metadata is still recognised
+        // so that objects an earlier version marked are not skipped: nothing
+        // rewrites them until they are retained or reclaimed.
+        for marker in [GCS_CUSTOM_TIME_HEADER, GCS_DELETED_METADATA_HEADER] {
+            let value = if marker == GCS_CUSTOM_TIME_HEADER {
+                "2026-09-14T03:50:18Z"
+            } else {
+                "true"
+            };
+            let s3c = rusoto_core::Client::new_with(
+                MockCredentialsProvider,
+                MockRequestDispatcher::with_status(200).with_header(marker, value),
+            );
+            let core = S3FsCore::new_with_s3_client(
+                s3c,
+                "https://storage.googleapis.com".to_string(),
+                "auto".to_string(),
+                "bucket".to_string(),
+                "prefix".to_string(),
+                no_retry_conn_options(),
+                false,
+            );
+            assert!(
+                core.runtime
+                    .as_ref()
+                    .unwrap()
+                    .block_on(core.is_removed("prefix/key"))
+                    .unwrap(),
+                "{} should mark the object deleted",
+                marker
+            );
+        }
+
+        // Neither marker means the object is live.
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            no_retry_conn_options(),
+            false,
+        );
+        assert!(
+            !core
+                .runtime
+                .as_ref()
+                .unwrap()
+                .block_on(core.is_removed("prefix/key"))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_gcs_retain_rewrites_with_source_generation_and_no_custom_time() {
+        // Undoing a delete marker on GCS has to clear Custom-Time, and only a
+        // rewrite does that. The request must therefore pin the source
+        // generation, and must not carry a Custom-Time of its own: sending one
+        // would re-arm the very lifecycle rule being undone.
+        //
+        // One dispatcher answers every request so the test does not depend on
+        // how many HEADs the retain path happens to make, and the counter makes
+        // it fail rather than pass vacuously if the copy never goes out.
+        let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = copies.clone();
+        // Content-Length has to match the body exactly: the reader truncates the
+        // body to it, so a short value hides the CopyObjectResult the copy path
+        // looks for, and the size check that runs after a copy reads the same
+        // header and treats a missing or zero length as a failed copy.
+        let body = "<CopyObjectResult></CopyObjectResult>";
+        let dispatcher = MockRequestDispatcher::with_status(200)
+            .with_body(body)
+            .with_header("Content-Length", &body.len().to_string())
+            .with_header(GCS_CUSTOM_TIME_HEADER, "2026-09-14T03:50:18Z")
+            .with_header(GCS_GENERATION_HEADER, "1789353629659704")
+            .with_request_checker(move |request| {
+                if request.method != "PUT" {
+                    return;
+                }
+                seen.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(
+                    request
+                        .headers()
+                        .get(GCS_COPY_SOURCE_GENERATION_HEADER)
+                        .expect("retain must pin the source generation")[0],
+                    b"1789353629659704"
+                );
+                assert!(
+                    !request.headers().contains_key(GCS_CUSTOM_TIME_HEADER),
+                    "retain must not stamp custom-time"
+                );
+            });
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            no_retry_conn_options(),
+            false,
+        );
+
+        core.runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.retain_file("prefix/key"))
+            .unwrap();
+        assert_eq!(
+            copies.load(Ordering::Relaxed),
+            1,
+            "retain should have issued exactly one copy"
+        );
+    }
+
+    #[test]
+    fn test_delete_object_maps_only_missing_key_to_no_such_key() {
+        let key = "prefix/packed-backup-schedule/state.json";
+        for (status, code) in [
+            (404, "NoSuchKey"),
+            (404, "NoSuchBucket"),
+            (403, "AccessDenied"),
+        ] {
+            let body =
+                format!("<Error><Code>{code}</Code><Message>Delete failed</Message></Error>");
+            let dispatcher = MockRequestDispatcher::with_status(status).with_body(&body);
+            let client = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+            let dfs = S3Fs::new_for_test(client, "bucket".into(), "prefix".into());
+            let err = dfs
+                .get_runtime()
+                .block_on(dfs.delete_object(key.into(), key.into()))
+                .unwrap_err();
+            if code == "NoSuchKey" {
+                assert!(
+                    matches!(err, Error::NoSuchKey(ref missing) if missing == key),
+                    "{:?}",
+                    err
+                );
+            } else {
+                assert!(matches!(err, Error::S3(_)), "{:?}", err);
+            }
+        }
+    }
+
+    #[test]
+    fn test_gcs_retain_accepts_a_rewrite_whose_response_was_lost() {
+        // A rewrite that commits but loses its response has already retired the
+        // generation it pinned, so repeating it can only 404. Reading the object
+        // is what tells the two apart, and here the marker is gone: the retain
+        // happened.
+        let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = copies.clone();
+        let body = "<CopyObjectResult></CopyObjectResult>";
+        let marked = MockRequestDispatcher::with_status(200)
+            .with_header(GCS_CUSTOM_TIME_HEADER, "2026-09-14T03:50:18Z")
+            .with_header(GCS_GENERATION_HEADER, "100");
+        let lost = MockRequestDispatcher::with_status(404)
+            .with_body(body)
+            .with_header("Content-Length", &body.len().to_string())
+            .with_request_checker(move |request| {
+                if request.method == "PUT" {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        // The rewrite landed, so the object now has neither marker and carries
+        // the generation the lost response would have reported.
+        let cleared =
+            MockRequestDispatcher::with_status(200).with_header(GCS_GENERATION_HEADER, "101");
+        let dispatcher =
+            rusoto_mock::MultipleMockRequestDispatcher::new(vec![marked, lost, cleared]);
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            no_retry_conn_options(),
+            false,
+        );
+
+        core.runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.retain_file("prefix/key"))
+            .expect("a committed rewrite must not be reported as a failure");
+        assert_eq!(
+            copies.load(Ordering::Relaxed),
+            1,
+            "the second head settles it, so there is nothing to send again"
+        );
+    }
+
+    #[test]
+    fn test_gcs_retain_gives_up_after_a_second_failure() {
+        // When the object is still marked after a failed attempt the rewrite did
+        // not land. One more pass with a fresh generation, and then the error is
+        // the caller's: the next GC round starts over.
+        let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = copies.clone();
+        let failing =
+            MockRequestDispatcher::with_status(404).with_request_checker(move |request| {
+                if request.method == "PUT" {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        let marked = || {
+            MockRequestDispatcher::with_status(200)
+                .with_header(GCS_CUSTOM_TIME_HEADER, "2026-09-14T03:50:18Z")
+                .with_header(GCS_GENERATION_HEADER, "100")
+        };
+        let dispatcher = rusoto_mock::MultipleMockRequestDispatcher::new(vec![
+            marked(),
+            failing,
+            marked(),
+            MockRequestDispatcher::with_status(404),
+        ]);
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            no_retry_conn_options(),
+            false,
+        );
+
+        core.runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.retain_file("prefix/key"))
+            .unwrap_err();
+        assert_eq!(copies.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_gcs_retain_fails_when_head_has_no_generation() {
+        // Without a generation the copy would silently degrade into an in-place
+        // metadata update that leaves Custom-Time behind, so refuse rather than
+        // report a retain that did not happen.
+        // No body and no generation header: the retain path must give up at the
+        // HEAD, so nothing here should ever reach a copy.
+        let dispatcher = MockRequestDispatcher::with_status(200)
+            .with_header(GCS_CUSTOM_TIME_HEADER, "2026-09-14T03:50:18Z")
+            .with_request_checker(|request| {
+                assert_ne!(
+                    request.method, "PUT",
+                    "retain must not copy without a generation"
+                );
+            });
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            no_retry_conn_options(),
+            false,
+        );
+
+        let err = core
+            .runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.retain_file("prefix/key"))
+            .unwrap_err();
+        assert!(
+            format!("{:?}", err).contains(GCS_GENERATION_HEADER),
+            "unexpected error: {:?}",
+            err
+        );
+    }
+
+    /// Multipart upload against a real GCS bucket, over the OAuth dispatcher.
+    ///
+    /// Ignored by default: it needs network and a Google credential, so it is a
+    /// thing you run deliberately, not something CI can do. Point it at a
+    /// bucket the caller may write to and run:
+    ///
+    ///   GCS_OAUTH_LIVE_BUCKET=<bucket> cargo test -p kvengine \
+    ///       test_gcs_oauth_multipart_upload_live -- --ignored --nocapture
+    ///
+    /// The credential comes from `TokenProviderWrapper`, so application-default
+    /// credentials work here exactly as the GKE metadata server does in a pod.
+    ///
+    /// This covers the one path the cluster cannot exercise on its own:
+    /// multipart upload is reached only by rfengine's snapshot rlog writer,
+    /// and only for objects at or above a 128MiB threshold, which a small
+    /// region never reaches. Every other verb - GET, PUT, HEAD, LIST, COPY
+    /// - is driven by ordinary traffic; this one has to be asked for.
+    #[test]
+    #[ignore]
+    fn test_gcs_oauth_multipart_upload_live() {
+        let Ok(bucket) = std::env::var("GCS_OAUTH_LIVE_BUCKET") else {
+            panic!("set GCS_OAUTH_LIVE_BUCKET to the bucket to write to");
+        };
+        ::test_util::init_log_for_test();
+
+        let mut conf = Config::default();
+        conf.s3_endpoint = "https://storage.googleapis.com".to_string();
+        conf.s3_bucket = bucket;
+        conf.s3_key_id = String::new();
+        conf.s3_secret_key = String::new();
+        conf.gcs_auth_mode = "oauth".to_string();
+        conf.prefix = "tmp-oauth-multipart-test".to_string();
+
+        let s3fs = S3Fs::new_from_config(conf);
+        let dfs: Arc<dyn Dfs> = Arc::new(s3fs.clone());
+
+        // 5MiB parts: the XML API rejects a non-final part below that, so a
+        // smaller part size would pass here and fail on anything real.
+        const PART_SIZE: usize = 5 << 20;
+        const TOTAL: usize = 12 << 20;
+        let key = "multipart-probe.bin".to_string();
+
+        let mut uploader =
+            crate::dfs::MultiPartUploader::new(dfs.clone(), key.clone(), PART_SIZE, 2)
+                .expect("begin multipart upload");
+        let chunk = vec![b'x'; 1 << 20];
+        let mut written = 0;
+        while written < TOTAL {
+            uploader.upload_part(&chunk).expect("upload part");
+            written += chunk.len();
+        }
+        assert_eq!(uploader.len(), TOTAL, "uploader length");
+        uploader.complete().expect("complete multipart upload");
+
+        // Read it back through the same client, so a completed-but-empty object
+        // cannot pass. head_object takes the full key, prefix included.
+        let full_key = format!("tmp-oauth-multipart-test/{}", key);
+        let headers = s3fs
+            .get_runtime()
+            .block_on(s3fs.head_object(full_key.clone(), full_key.clone()))
+            .expect("head uploaded object");
+        let len: usize = headers
+            .get("content-length")
+            .expect("content-length")
+            .parse()
+            .expect("numeric content-length");
+        assert_eq!(len, TOTAL, "uploaded object size");
+
+        s3fs.get_runtime()
+            .block_on(s3fs.delete_object(full_key.clone(), full_key))
+            .expect("clean up probe object");
+    }
+
+    #[test]
+    fn test_gcs_s3_copy_uses_gcs_headers() {
+        let copy = MockRequestDispatcher::with_status(200)
+            .with_body("<CopyObjectResult></CopyObjectResult>")
+            .with_request_checker(|request| {
+                if request.method != "PUT" {
+                    return;
+                }
+                assert_eq!(
+                    request.headers().get("x-goog-copy-source").unwrap()[0],
+                    b"/bucket/prefix/key"
+                );
+                assert_eq!(
+                    request.headers().get("x-goog-metadata-directive").unwrap()[0],
+                    b"REPLACE"
+                );
+                // Deletion on GCS is the Custom-Time stamp, so a copy carries no
+                // tags of its own, under either prefix.
+                assert!(!request.headers().contains_key("x-goog-meta-deleted"));
+                assert!(!request.headers().contains_key("x-amz-copy-source"));
+                assert!(!request.headers().contains_key("x-amz-metadata-directive"));
+                assert!(!request.headers().contains_key("x-amz-meta-deleted"));
+            });
+        let head = MockRequestDispatcher::with_status(200).with_header("Content-Length", "1");
+        let dispatcher = rusoto_mock::MultipleMockRequestDispatcher::new(vec![copy, head]);
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+
+        core.runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.copy_object(
+                "prefix/key",
+                "prefix/key",
+                Some(&Tagging::new_single_deleted()),
+                None,
+                GcsCopyOpts::default(),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_gcs_s3_forbids_unconditional_permanent_remove() {
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let fs = S3Fs {
+            core: Arc::new(S3FsCore::new_with_s3_client(
+                s3c,
+                "https://storage.googleapis.com".to_string(),
+                "auto".to_string(),
+                "bucket".to_string(),
+                "prefix".to_string(),
+                ConnOptions::default(),
+                false,
+            )),
+        };
+
+        let err = fs
+            .get_runtime()
+            .block_on(fs.permanently_remove(42, Options::default()))
+            .unwrap_err();
+        assert!(err.to_string().contains("GCS"));
+    }
+
+    #[test]
+>>>>>>> 6b035b1982 (native_br: support schedule online pack backup and dfsgc (#7288))
     fn test_volcengine_storage_class_is_always_standard() {
         let provider = CloudProvider::Volcengine;
         for storage_class in [
