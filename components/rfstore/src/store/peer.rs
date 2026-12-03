@@ -1371,7 +1371,7 @@ impl Peer {
             .raft
             .with_dependents(self.region_id, |dependents| {
                 empty_or_only_self = dependents.is_empty()
-                    || (dependents.len() == 1 && dependents.contains(&self.region_id))
+                    || (dependents.len() == 1 && dependents.contains_key(&self.region_id))
             });
         empty_or_only_self
     }
@@ -3328,13 +3328,10 @@ impl PreprocessRef<'_> {
                     keyspace_id,
                 );
             }
-            if ctx
-                .raft
-                .add_dependent(self.region_id(), new_region.get_id())
-            {
-                if let Some(edge) = RecoveryDependency::from_meta(new_meta, new_region.get_id()) {
-                    edge.log(ctx.store_id, "established", "split");
-                }
+            let edge = RecoveryDependency::from_meta(new_meta, new_region.id)
+                .expect("split metadata carries its parent");
+            if ctx.raft.add_dependent(edge.split_dependency()) {
+                edge.log(ctx.store_id, "established", "split");
             }
         }
         Ok(())
@@ -5939,7 +5936,7 @@ enum PreprocessWriteTarget<'a> {
     Online(&'a mut PersistBatch),
     Offline {
         batch: &'a mut rfengine::WriteBatch,
-        remove_dependents: &'a mut Vec<(u64, u64)>,
+        remove_dependents: &'a mut Vec<rfengine::SplitDependency>,
     },
 }
 
@@ -5953,7 +5950,7 @@ impl<'a> PreprocessWrites<'a> {
     /// Borrows an offline replay batch; it cannot authorize live reordering.
     pub fn offline(
         batch: &'a mut rfengine::WriteBatch,
-        remove_dependents: &'a mut Vec<(u64, u64)>,
+        remove_dependents: &'a mut Vec<rfengine::SplitDependency>,
     ) -> Self {
         Self {
             target: PreprocessWriteTarget::Offline {
@@ -5974,7 +5971,7 @@ impl<'a> PreprocessWrites<'a> {
             PreprocessWriteTarget::Online(batch) => batch.defer_remove_dependent(release),
             PreprocessWriteTarget::Offline {
                 remove_dependents, ..
-            } => remove_dependents.push((release.edge.parent.id, release.edge.dependent.id)),
+            } => remove_dependents.push(release.edge.split_dependency()),
         }
     }
 
@@ -5990,7 +5987,7 @@ impl<'a> PreprocessWrites<'a> {
     /// Takes dependency cleanup produced by offline replay.
     ///
     /// Live cleanup is owned by the IO worker and cannot be removed here.
-    pub fn take_offline_remove_dependents(&mut self) -> Vec<(u64, u64)> {
+    pub fn take_offline_remove_dependents(&mut self) -> Vec<rfengine::SplitDependency> {
         match &mut self.target {
             PreprocessWriteTarget::Offline {
                 remove_dependents, ..
@@ -6141,6 +6138,166 @@ mod tests {
     use super::*;
 
     #[test]
+<<<<<<< HEAD
+=======
+    fn test_independent_maintenance_requires_local_epoch_and_no_recovery_edges() {
+        let (engines, _dir) = crate::store::tests::new_test_engines();
+        let region = initial_region(1, 12, 18);
+        let mut meta = ShardMeta::default();
+        meta.id = region.id;
+        meta.ver = region.get_region_epoch().version;
+        let cfg = Config {
+            io_worker_keyspace_fairness: true,
+            ..Default::default()
+        };
+        let check = |cs: &kvenginepb::ChangeSet, m: &ShardMeta| {
+            let mut req = RaftCmdRequest::default();
+            req.mut_header().set_region_id(region.id);
+            req.mut_header()
+                .set_region_epoch(region.get_region_epoch().clone());
+            req.mut_header().set_peer(region.peers[0].clone());
+            let mut builder = CustomBuilder::new();
+            builder.set_change_set(cs);
+            req.set_custom_request(builder.build());
+            let mut entry = Entry {
+                context: ProposalContext::PRE_PROCESS.to_vec().into(),
+                data: req.write_to_bytes().unwrap().into(),
+                ..Default::default()
+            };
+            assert!(!independent_maintenance_entry(
+                &entry,
+                &cfg,
+                &engines.raft,
+                Some(m),
+                &region,
+                || unreachable!("unmarked entries must skip append checks"),
+            ));
+            entry.context = (ProposalContext::PRE_PROCESS | ProposalContext::MAINTENANCE_CANDIDATE)
+                .to_vec()
+                .into();
+            independent_maintenance_entry(&entry, &cfg, &engines.raft, Some(m), &region, || true)
+        };
+        let mut flush = kvengine::new_change_set(meta.id, meta.ver);
+        flush.mut_flush().mut_l0_create().id = 60;
+        flush.mut_flush().version = 8;
+        let mut compaction = kvengine::new_change_set(meta.id, meta.ver);
+        let c = compaction.mut_compaction();
+        c.size_driven_rewrite = true;
+        c.mut_top_deletes().push(60);
+        let mut table = kvenginepb::TableCreate::default();
+        table.id = 61;
+        table.level = 1;
+        c.mut_table_creates().push(table);
+        for cs in [&flush, &compaction] {
+            assert!(check(cs, &meta));
+            meta.parent = Some(Box::default());
+            assert!(!check(cs, &meta));
+            meta.parent = None;
+            engines
+                .raft
+                .add_dependent(rfengine::SplitDependency::new(meta.id, 21, meta.ver));
+            assert!(!check(cs, &meta));
+            engines.raft.force_remove_dependent(meta.id, 21);
+            let mut mixed = cs.clone();
+            mixed.mut_initial_flush();
+            assert!(!check(&mixed, &meta));
+            let mut stale = cs.clone();
+            stale.shard_ver += 1;
+            assert!(!check(&stale, &meta));
+            let mut split = cs.clone();
+            split.mut_split();
+            assert!(!check(&split, &meta));
+        }
+        flush
+            .mut_flush()
+            .mut_properties()
+            .mut_keys()
+            .push(kvengine::TXN_FILE_REF.to_owned());
+        flush.mut_flush().mut_properties().mut_values().push(vec![]);
+        assert!(!check(&flush, &meta));
+        compaction.mut_compaction().size_driven_rewrite = false;
+        assert!(!check(&compaction, &meta));
+    }
+
+    #[test]
+    fn test_ordinary_maintenance_requires_a_routing_only_header() {
+        let region = initial_region(1, 12, 18);
+        let mut req = RaftCmdRequest::default();
+        let mut builder = CustomBuilder::new();
+        builder.set_change_set(&kvengine::new_change_set(region.id, 1));
+        req.set_custom_request(builder.build());
+        let header = req.mut_header();
+        header.set_region_id(region.id);
+        header.set_region_epoch(region.get_region_epoch().clone());
+        header.set_peer(region.peers[0].clone());
+        header.set_term(17);
+        assert!(ordinary_maintenance_envelope(&req, &region));
+
+        let non_routing_headers: [fn(&mut raft_cmdpb::RaftRequestHeader); 4] = [
+            raft_cmdpb::RaftRequestHeader::clear_peer,
+            raft_cmdpb::RaftRequestHeader::clear_region_epoch,
+            |h: &mut raft_cmdpb::RaftRequestHeader| h.set_flags(1),
+            |h: &mut raft_cmdpb::RaftRequestHeader| h.mut_unknown_fields().add_varint(100, 1),
+        ];
+        for alter_header in non_routing_headers {
+            let mut invalid = req.clone();
+            alter_header(invalid.mut_header());
+            assert!(!ordinary_maintenance_envelope(&invalid, &region));
+        }
+    }
+
+    #[test]
+    fn test_plain_memtable_switch_rejects_mixed_or_extended_requests() {
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().mut_peer().set_id(8);
+        req.mut_header().mut_region_epoch().set_version(1);
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(1024);
+        req.set_custom_request(builder.build());
+        assert!(is_plain_memtable_switch(&req));
+        let mut mixed = req.clone();
+        mixed.mut_admin_request().set_cmd_type(AdminCmdType::Split);
+        assert!(!is_plain_memtable_switch(&mixed));
+        let mut extended = req.clone();
+        extended
+            .mut_custom_request()
+            .mut_unknown_fields()
+            .add_varint(10, 1);
+        assert!(!is_plain_memtable_switch(&extended));
+        let mut flagged = req.clone();
+        flagged.mut_header().set_sync_log(true);
+        assert!(!is_plain_memtable_switch(&flagged));
+        let mut bytes = req.get_custom_request().get_data().to_vec();
+        bytes.push(0);
+        req.mut_custom_request().set_data(bytes);
+        assert!(!is_plain_memtable_switch(&req));
+    }
+
+    #[test]
+    fn test_independent_peer_persist_context_rejects_missing_and_control_flags() {
+        // Check all flag combinations, including future/unknown bits. Encryption
+        // is the only additional flag allowed alongside the explicit marker.
+        for flags in 0..=u8::MAX {
+            let expected = matches!(flags, 0x20 | 0x30 | 0x40 | 0x50);
+            assert_eq!(
+                ProposalContext::is_independent_mvcc(&[flags]),
+                matches!(flags, 0x20 | 0x30)
+            );
+            assert_eq!(
+                ProposalContext::allows_independent_peer_persist(&[flags]),
+                expected,
+                "flags={flags:#04x}"
+            );
+        }
+        for malformed in [vec![], vec![0x20, 0], vec![0x30, 0, 0], vec![0x40, 0]] {
+            assert!(!ProposalContext::allows_independent_peer_persist(
+                &malformed
+            ));
+        }
+    }
+
+    #[test]
+>>>>>>> e2706e9e5a (rfstore: preserve Ready handoff order and split dependency generations (#7289))
     fn test_cold_trim_releases_empty_peer_queues() {
         use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
 
