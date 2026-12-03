@@ -786,7 +786,7 @@ pub(crate) struct BrContext {
     pub data_dir: PathBuf,
     pub dfs: Arc<dyn Dfs>,
     pub runtime: Arc<AsyncSafeRuntime>,
-    master_key: MasterKey,
+    pub master_key: MasterKey,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
@@ -4494,6 +4494,7 @@ mod tests {
 
         assert_eq!(manager.context.master_key.export(), master_key.export());
     }
+
     fn new_test_br_manager(restore_task_ttl: &str) -> (NativeBrManager, tempfile::TempDir) {
         let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()

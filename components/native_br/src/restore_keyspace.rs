@@ -2260,7 +2260,9 @@ pub struct BackupClusterOptions {
     pub load_all_tables: bool, // `true` for "check_table" ONLY.
     pub override_dfs: Option<Arc<dyn Dfs>>,
     pub offline_packing: bool,
-    /// A resolved master key to use instead of decrypting
+    /// A runtime-resolved master key to reuse for restore setup.
+    ///
+    /// When present, use it directly instead of decrypting the master key in
     /// `restore_conf.security`.
     pub master_key: Option<MasterKey>,
 }
@@ -4078,6 +4080,11 @@ impl BackupCluster {
         self.raft_engines.get(&store_id).cloned()
     }
 
+    /// Returns the master key resolved during cluster construction.
+    pub fn get_master_key(&self) -> MasterKey {
+        self.master_key.clone()
+    }
+
     pub fn get_shard_meta_getter(&self) -> RegionMetaGetter {
         RegionMetaGetter {
             shard_store_map: self.shards_store_map.as_ref().unwrap().clone(),
@@ -5385,6 +5392,7 @@ impl BackupCluster {
     fn collect_txn_chunks_in_wal(&mut self) -> Result<()> {
         let mut total_chunk_ids = Vec::new();
 
+        let master_key = self.get_master_key();
         let encryption_manager = Arc::new(EncryptionKeyManager::new());
         let mut decryption_buf = Vec::new();
 
@@ -5398,7 +5406,7 @@ impl BackupCluster {
                 let encryption_key = encryption_key_from_shard_properties(
                     snap.get_properties(),
                     encryption_manager.clone(),
-                    &self.master_key,
+                    &master_key,
                     Some(shard.meta.range.keyspace_id),
                 )
                 .map_err(|err| -> Error {
@@ -7456,7 +7464,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(cluster.master_key.export(), injected.export());
+        assert_eq!(cluster.get_master_key().export(), injected.export());
     }
 
     #[test]

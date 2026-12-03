@@ -146,6 +146,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         None,
     )
     .unwrap();
+    let master_key = cluster.get_master_key();
     let check_table_ts = if config.timestamp > 0 {
         config.timestamp
     } else {
@@ -180,14 +181,13 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         );
 
         let kv = cluster.get_kvengine();
-        let master_key = kv.get_master_key();
         let shards = cluster.get_shard_metas_before_flush();
         let backup_reader = Arc::new(BackupReader::new(
             check_table_ts,
             kv,
             shards,
             dfs.clone(),
-            master_key,
+            master_key.clone(),
             txn_chunk_manager.clone(),
         ));
         let keyspace_prefix = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
