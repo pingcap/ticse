@@ -714,6 +714,33 @@ lazy_static! {
         .unwrap();
 }
 
+lazy_static! {
+    pub(crate) static ref REMOTE_COMPACTION_PENDING_TASKS: IntGauge = register_int_gauge!(
+        Opts::new(
+            "tikv_server_pending_tasks",
+            "Compactions queued for remote capacity",
+        )
+        .const_label("workload_type", "compaction")
+    )
+    .unwrap();
+    pub(crate) static ref REMOTE_COMPACTION_OLDEST_PENDING_AGE: Gauge = register_gauge!(
+        Opts::new(
+            "tikv_server_pending_tasks_oldest_age_seconds",
+            "Age of the oldest compaction queued for remote capacity",
+        )
+        .const_label("workload_type", "compaction")
+    )
+    .unwrap();
+    pub(crate) static ref REMOTE_COMPACTION_RUNNING_TASKS: IntGauge = register_int_gauge!(
+        Opts::new(
+            "tikv_server_running_tasks",
+            "Remote compaction requests in flight from this store",
+        )
+        .const_label("workload_type", "compaction")
+    )
+    .unwrap();
+}
+
 // Keep file-GC metrics in their own `lazy_static!` block. The macro is a
 // TT-muncher whose recursion depth grows with the item count, so folding these
 // back into the big block above pushes `opts!` past the default recursion

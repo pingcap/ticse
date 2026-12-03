@@ -171,7 +171,6 @@ impl EngineCore {
             per_keyspace_configs: Arc::new(HashMap::new()),
             flush_tx,
             compact_tx,
-            compaction_demand: None,
             fs,
             cache,
             comp_client,

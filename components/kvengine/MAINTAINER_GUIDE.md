@@ -1089,8 +1089,9 @@ Why:
 - Metadata-only work uses the same admission; the store selects eligible files
   and the executor returns their metadata changes without rewriting SSTs.
 - Scaler demand measures eligible queued remote work, including backoff but
-  excluding local-only fallback. The status scrape ages the queue's oldest
-  entry on the monotonic clock and counts remote HTTP requests in flight.
+  excluding local-only fallback. Process-wide gauges assume one store per
+  process. The runner refreshes the oldest age once per second while waiting
+  with queued work; the running gauge counts in-flight remote HTTP requests.
 
 Why:
 

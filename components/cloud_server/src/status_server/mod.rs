@@ -65,7 +65,7 @@ pub use online_snapshot_batch::{
     OnlineSnapshotBatchRegion, OnlineSnapshotBatchRequest,
 };
 use pd_client::PdClient;
-use prometheus::{Encoder, Registry, TEXT_FORMAT, TextEncoder};
+use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use raftstore::{RegionInfo, RegionInfoAccessor, coprocessor::RegionInfoProvider};
 use rfengine::{
@@ -99,7 +99,7 @@ use tikv_util::{
     init_task_local_sync,
     logger::set_log_level,
     memory::MemoryLimiterGuard,
-    metrics::dump_to,
+    metrics::{dump, dump_to},
     shutdown_runtimes,
     store::find_peer,
     sys::{
@@ -4380,25 +4380,16 @@ impl StatusServer {
     fn handle_get_metrics(
         req: Request<Body>,
         mgr: &ConfigController,
-        store_metrics: &Registry,
     ) -> hyper::Result<Response<Body>> {
         let should_simplify = mgr.get_current().server.simplify_metrics;
         let gz_encoding = client_accept_gzip(&req);
-        let dump_metrics = |mut w: &mut dyn std::io::Write| {
-            dump_to(&mut w, should_simplify);
-            if let Err(err) = TextEncoder::new().encode(&store_metrics.gather(), &mut w) {
-                warn!("prometheus encoding error"; "err" => ?err);
-            }
-        };
         let metrics = if gz_encoding {
             // gzip can reduce the body size to less than 1/10.
             let mut encoder = GzEncoder::new(vec![], Compression::default());
-            dump_metrics(&mut encoder);
+            dump_to(&mut encoder, should_simplify);
             encoder.finish().unwrap()
         } else {
-            let mut buffer = Vec::new();
-            dump_metrics(&mut buffer);
-            buffer
+            dump(should_simplify).into_bytes()
         };
         let mut resp = Response::new(metrics.into());
         resp.headers_mut()
@@ -4454,9 +4445,6 @@ impl StatusServer {
         let encryption_conf_change_mgr =
             EncryptionConfChangeManager::new(self.pd_client.clone(), owner_check);
 
-        let store_metrics = Registry::new();
-        self.kvengine
-            .register_compaction_demand_metrics(&store_metrics);
         let ctx_inner = StatusContextInner {
             security_config: self.security_config.clone(),
             cfg_controller: self.cfg_controller.clone(),
@@ -4477,7 +4465,6 @@ impl StatusServer {
             region_info_accessor: self.region_info_accessor.clone(),
             pd_client: self.pd_client.clone(),
             encryption_conf_change_mgr,
-            store_metrics,
         };
         let ctx = StatusContext {
             inner: Arc::new(ctx_inner),
@@ -4519,7 +4506,7 @@ impl StatusServer {
                         let start = Instant::now();
                         let resp = match (method.clone(), path.as_ref()) {
                             (Method::GET, "/metrics") => {
-                                Self::handle_get_metrics(req, &ctx.cfg_controller, &ctx.store_metrics)
+                                Self::handle_get_metrics(req, &ctx.cfg_controller)
                             }
                             (Method::GET, "/status") => Ok(Response::default()),
                             (Method::GET, "/ready") => {
@@ -4786,7 +4773,6 @@ struct StatusContextInner {
     region_info_accessor: RegionInfoAccessor,
     pd_client: Arc<dyn PdClient>,
     encryption_conf_change_mgr: EncryptionConfChangeManager,
-    store_metrics: Registry,
 }
 
 #[derive(Clone)]

@@ -59,6 +59,7 @@ fn test_online_compaction_route_is_applied_and_persisted() {
         cfg.dfs.remote_compactor_addr.clear();
         cfg.rocksdb.max_background_jobs = 4;
         cfg.kvengine.num_local_compactors = Some(5);
+        cfg.server.simplify_metrics = true;
     });
     let engine = cluster.get_kvengine(node);
     let status = cluster.status_addr(node);
@@ -119,6 +120,20 @@ fn test_online_compaction_route_is_applied_and_persisted() {
     let engine = cluster.get_kvengine(node);
     assert_eq!(engine.opts.num_local_compactors, Some(5));
     assert!(engine.comp_client.get_remote_compactors().is_empty());
+    let metrics = get_status(cluster.status_addr(node), "metrics");
+    let metrics = std::str::from_utf8(&metrics).unwrap();
+    for name in [
+        "tikv_server_pending_tasks",
+        "tikv_server_pending_tasks_oldest_age_seconds",
+        "tikv_server_running_tasks",
+    ] {
+        let sample = format!(r#"{name}{{workload_type="compaction"}} 0"#);
+        assert!(
+            metrics.lines().any(|line| line == sample),
+            "missing {}",
+            sample
+        );
+    }
 }
 
 #[test]

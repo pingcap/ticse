@@ -50,7 +50,7 @@ use tidb_query_datatype::{
     },
 };
 use tikv_util::{
-    HandyRwLock, backoff::ExponentialBackoff, box_err, retry::sleep_async,
+    DeferContext, HandyRwLock, backoff::ExponentialBackoff, box_err, retry::sleep_async,
     sys::thread::ThreadBuildWrapper, time::Instant,
 };
 use tokio::sync::mpsc;
@@ -73,6 +73,8 @@ use crate::{
         ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
         ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
+        REMOTE_COMPACTION_OLDEST_PENDING_AGE, REMOTE_COMPACTION_PENDING_TASKS,
+        REMOTE_COMPACTION_RUNNING_TASKS,
     },
     next_all_version_async,
     shard::DeletePrefixes,
@@ -113,8 +115,6 @@ use crate::{
     *,
 };
 
-mod demand;
-pub(crate) use demand::CompactionDemand;
 pub mod prefetch;
 
 const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
@@ -373,7 +373,7 @@ enum CompactionDestination {
 
 struct CompactionExecution {
     destination: CompactionDestination,
-    demand: Option<Arc<CompactionDemand>>,
+    local_first: bool,
     client_called: Cell<bool>,
 }
 
@@ -548,12 +548,12 @@ impl CompactionClient {
         let background = BACKGROUND_COMPACTION
             .try_with(|execution| {
                 execution.client_called.set(true);
-                (execution.destination.clone(), execution.demand.clone())
+                (execution.destination.clone(), execution.local_first)
             })
             .ok();
-        if let Some((CompactionDestination::Remote(remote), demand)) = &background {
+        if let Some((CompactionDestination::Remote(remote), local_first)) = &background {
             return self
-                .send_remote_compaction(&req, &remote.remote_url, true, demand.as_deref())
+                .send_remote_compaction(&req, &remote.remote_url, true, *local_first)
                 .await;
         }
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
@@ -672,7 +672,7 @@ impl CompactionClient {
         comp_req: &CompactionRequest,
         remote_url: &str,
     ) -> Result<pb::ChangeSet> {
-        self.send_remote_compaction(comp_req, remote_url, false, None)
+        self.send_remote_compaction(comp_req, remote_url, false, false)
             .await
     }
 
@@ -681,7 +681,7 @@ impl CompactionClient {
         comp_req: &CompactionRequest,
         remote_url: &str,
         background: bool,
-        demand: Option<&CompactionDemand>,
+        local_first: bool,
     ) -> Result<pb::ChangeSet> {
         let attempt_error = |status, error| {
             if background && !matches!(error, TableError(table::Error::SchemaOutOfDate(_))) {
@@ -701,12 +701,15 @@ impl CompactionClient {
             .body(hyper::Body::from(body_str))
             .map_err(|error| attempt_error(None, error.into()))?;
         let tag = ShardTag::from_comp_req(comp_req);
-        if background && !self.is_current_remote_route(remote_url, demand.is_some()) {
+        if background && !self.is_current_remote_route(remote_url, local_first) {
             return Err(RemoteCompactionRouteChanged);
         }
         debug!("{} send request to remote compactor", tag);
         let start_time = Instant::now_coarse();
-        let in_flight = demand.map(CompactionDemand::remote_dispatched);
+        let in_flight = local_first.then(|| {
+            REMOTE_COMPACTION_RUNNING_TASKS.inc();
+            DeferContext::new(|| REMOTE_COMPACTION_RUNNING_TASKS.dec())
+        });
         let response = self
             .client
             .as_ref()
@@ -1974,7 +1977,7 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let execution = CompactionExecution {
             destination,
-            demand: self.compaction_demand.clone(),
+            local_first: self.opts.num_local_compactors.is_some(),
             client_called: Cell::new(false),
         };
         BACKGROUND_COMPACTION
@@ -9703,8 +9706,19 @@ impl CompactRunner {
     }
 
     fn run(&mut self) {
+        let local_first = self.engine.opts.num_local_compactors.is_some();
+        if local_first {
+            self.publish_pending_metrics();
+            lazy_static::initialize(&REMOTE_COMPACTION_RUNNING_TASKS);
+        }
         loop {
-            let msg = match self.retry_deadline {
+            let mut deadline = self.retry_deadline;
+            if !self.remote_demand.is_empty() {
+                // Keep the age gauge fresh even when no scheduler event can make progress.
+                let refresh_at = StdInstant::now() + Duration::from_secs(1);
+                deadline = Some(deadline.map_or(refresh_at, |retry_at| retry_at.min(refresh_at)));
+            }
+            let msg = match deadline {
                 None => match self.rx.recv() {
                     Ok(msg) => msg,
                     Err(_) => break,
@@ -9716,7 +9730,11 @@ impl CompactRunner {
                     Ok(msg) => msg,
                     Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        self.schedule_pending_compaction();
+                        if Some(deadline) == self.retry_deadline {
+                            self.schedule_pending_compaction();
+                        } else {
+                            self.publish_pending_metrics();
+                        }
                         continue;
                     }
                 },
@@ -9784,6 +9802,10 @@ impl CompactRunner {
                     break;
                 }
             }
+        }
+        if local_first {
+            REMOTE_COMPACTION_PENDING_TASKS.set(0);
+            REMOTE_COMPACTION_OLDEST_PENDING_AGE.set(0.0);
         }
     }
 
@@ -10015,6 +10037,7 @@ impl CompactRunner {
         {
             let task = self.remove_pending(id_ver).unwrap();
             self.end_remote_attempt(id_ver, task.priority);
+            self.publish_pending_metrics();
         }
     }
 
@@ -10216,10 +10239,10 @@ impl CompactRunner {
                 }
             };
             let task = self.remove_pending(id_ver).unwrap();
-            self.publish_demand();
+            self.publish_pending_metrics();
             self.launch(shard, task, destination);
         }
-        self.publish_demand();
+        self.publish_pending_metrics();
     }
 
     fn highest_runnable(
@@ -10280,12 +10303,14 @@ impl CompactRunner {
         Some(task)
     }
 
-    fn publish_demand(&self) {
-        if let Some(demand) = &self.engine.compaction_demand {
-            demand.publish_pending(
-                self.remote_demand.len(),
-                self.remote_demand.first().map(|entry| entry.0),
-            );
+    fn publish_pending_metrics(&self) {
+        if self.engine.opts.num_local_compactors.is_some() {
+            REMOTE_COMPACTION_PENDING_TASKS.set(self.remote_demand.len() as i64);
+            let age = self
+                .remote_demand
+                .first()
+                .map_or(0.0, |(since, _)| since.elapsed().as_secs_f64());
+            REMOTE_COMPACTION_OLDEST_PENDING_AGE.set(age);
         }
     }
 

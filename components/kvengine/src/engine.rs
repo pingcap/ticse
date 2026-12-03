@@ -42,7 +42,6 @@ use txn_types::{ClusterGcStates, TimeStamp};
 
 use crate::{
     apply::ChangeSet,
-    compaction::CompactionDemand,
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
     disk_sync_progress::LocalDiskSyncProgressRegistration,
@@ -188,8 +187,6 @@ impl Engine {
             tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
         let encryption_key_manager = Arc::new(EncryptionKeyManager::new());
         let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
-        let compaction_demand = (opts.num_local_compactors.is_some() && !opts.for_restore)
-            .then(|| Arc::new(CompactionDemand::default()));
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: papaya::HashMap::builder()
@@ -200,7 +197,6 @@ impl Engine {
             per_keyspace_configs,
             flush_tx,
             compact_tx,
-            compaction_demand,
             fs: fs.clone(),
             cache,
             fd_cache,
@@ -593,7 +589,6 @@ pub struct EngineCore {
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
-    pub(crate) compaction_demand: Option<Arc<CompactionDemand>>,
     pub fs: Arc<dyn dfs::Dfs>,
     pub(crate) cache: BlockCache,
     pub(crate) fd_cache: FdCache,
@@ -1593,14 +1588,6 @@ impl EngineCore {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
         if shard.is_active() {
             self.trigger_compact(shard.id_ver());
-        }
-    }
-
-    /// Register this store's scaler metrics when local-first routing is
-    /// enabled.
-    pub fn register_compaction_demand_metrics(&self, registry: &prometheus::Registry) {
-        if let Some(demand) = &self.compaction_demand {
-            demand.register(registry);
         }
     }
 

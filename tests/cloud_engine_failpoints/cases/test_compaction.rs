@@ -59,17 +59,17 @@ fn test_local_first_overflow_queues_and_retries_locally_after_route_clear() {
         );
         let local = engine.get_shard(local_id).unwrap();
         let overflow = engine.get_shard(overflow_id).unwrap();
-        let registry = prometheus::Registry::new();
-        engine.register_compaction_demand_metrics(&registry);
-        let demand = |pending, running| {
-            registry.gather().into_iter().all(|family| {
-                let expected = match family.get_name() {
-                    "tikv_server_pending_tasks" => pending,
-                    "tikv_server_running_tasks" => running,
-                    _ => return true,
-                };
-                family.get_metric()[0].get_gauge().get_value() == expected
-            })
+        let demand = |pending, running, oldest_age: fn(f64) -> bool| {
+            let metrics = prometheus::gather();
+            let gauge = |name| {
+                metrics
+                    .iter()
+                    .find(|family| family.get_name() == name)
+                    .map(|family| family.get_metric()[0].get_gauge().get_value())
+            };
+            gauge("tikv_server_pending_tasks") == Some(pending)
+                && gauge("tikv_server_running_tasks") == Some(running)
+                && gauge("tikv_server_pending_tasks_oldest_age_seconds").is_some_and(oldest_age)
         };
 
         // Hold the only local slot while a metadata-only compaction queues.
@@ -93,7 +93,11 @@ fn test_local_first_overflow_queues_and_retries_locally_after_route_clear() {
             .unwrap();
         overflow.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE);
         engine.refresh_shard_states(&overflow);
-        must_wait(|| demand(1.0, 0.0), 5, || "overflow did not queue".into());
+        must_wait(
+            || demand(1.0, 0.0, |age| age >= 1.0),
+            5,
+            || "overflow did not queue or its age did not advance".into(),
+        );
 
         // Publishing a route dispatches that compaction before the local one
         // finishes. Clearing it lets the in-flight request return normally.
@@ -131,11 +135,11 @@ fn test_local_first_overflow_queues_and_retries_locally_after_route_clear() {
         let request = received_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(request.shard_id, overflow_id);
         assert!(request.metadata_change.is_some());
-        assert!(demand(0.0, 1.0));
+        assert!(demand(0.0, 1.0, |age| age == 0.0));
         engine.set_remote_compactor_addr(String::new());
         remote_reply.notify_one();
         must_wait(
-            || demand(1.0, 0.0),
+            || demand(1.0, 0.0, |age| age < 1.0),
             5,
             || "remote failure did not restore demand".into(),
         );
@@ -143,7 +147,10 @@ fn test_local_first_overflow_queues_and_retries_locally_after_route_clear() {
         // A local slot opening admits the requeued compaction without a URL.
         local_release.send(()).unwrap();
         must_wait(
-            || overflow.get_property(MANUAL_MAJOR_COMPACTION).is_none() && demand(0.0, 0.0),
+            || {
+                overflow.get_property(MANUAL_MAJOR_COMPACTION).is_none()
+                    && demand(0.0, 0.0, |age| age == 0.0)
+            },
             10,
             || "overflow did not complete on the store".into(),
         );
