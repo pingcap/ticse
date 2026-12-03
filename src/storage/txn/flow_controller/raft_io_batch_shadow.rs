@@ -752,6 +752,7 @@ pub(super) struct Shadow {
     context: WindowContext,
     baseline_samples: [Duration; BASELINE_WINDOWS],
     learned_windows: usize,
+    recalibration_windows: usize,
     baseline: Option<Baseline>,
     sparse: Sparse,
     learning_sparse: LearningSparse,
@@ -791,6 +792,7 @@ impl Shadow {
             context: WindowContext::default(),
             baseline_samples: [Duration::ZERO; BASELINE_WINDOWS],
             learned_windows: 0,
+            recalibration_windows: 0,
             baseline: None,
             sparse: Sparse::default(),
             learning_sparse: LearningSparse::default(),
@@ -854,6 +856,7 @@ impl Shadow {
     /// Starts a fresh control episode while retaining the learned baseline.
     pub fn reset_decisions(&mut self) {
         self.decisions.reset();
+        self.recalibration_windows = 0;
         self.recovery_windows.fill(RaftIoBatchWindow::default());
         self.sparse = Sparse::default();
         self.learning_sparse = LearningSparse::default();
@@ -894,6 +897,7 @@ impl Shadow {
                 ..WindowContext::default()
             };
             self.learned_windows = 0;
+            self.recalibration_windows = 0;
             self.baseline = None;
             self.sparse = Sparse::default();
             self.learning_sparse = LearningSparse::default();
@@ -906,6 +910,9 @@ impl Shadow {
             .decisions
             .recovery
             .observe_wal(snapshot.second, safety.and_then(|s| s.wal_snapshot));
+        if self.baseline.is_some() && wal_risk {
+            self.context.learning_blocked = true;
+        }
         let stalled_probe = self.baseline.as_ref().is_some_and(|baseline| {
             snapshot
                 .inflight
@@ -1009,12 +1016,48 @@ impl Shadow {
     }
 
     fn skip(&mut self, reason: &'static str) -> &'static str {
+        self.recalibration_windows = 0;
         self.sparse = Sparse::default();
         self.learning_sparse = LearningSparse::default();
         self.recovery_windows.fill(RaftIoBatchWindow::default());
         self.decisions.clear_streaks();
         self.decisions.idle_seconds = 0;
         reason
+    }
+
+    /// Replace the ready baseline only after a complete run of healthy,
+    /// unthrottled seconds. Until then every pressure decision uses the
+    /// previous thresholds.
+    fn recalibrate(&mut self, window: &RaftIoBatchWindow, context: &WindowContext, load: &Load) {
+        let high = self.baseline.as_ref().expect("ready baseline").high();
+        if self.decisions.cap.is_finite()
+            || self.decisions.recovery.probe_from().is_some()
+            || context.learning_blocked
+            || context.wal
+            || !load.recovery_allowed
+            || load.recovery.upstream_limited
+            || load.queued
+            || window.batches() < MIN_BATCHES
+            || window.busy_seconds() >= BUSY_FRACTION
+            || !selection_queue_quiet(window)
+            || window.selected_queue_age > high * 2
+            || context.oldest.is_some_and(|(_, age)| age > high * 4)
+        {
+            self.recalibration_windows = 0;
+            return;
+        }
+        let p95 = window.p95().expect("ordinary batch quorum");
+        // A slow persist with queued work is already a pressure signal.
+        if window.backlogged_batches != 0 && p95 > high {
+            self.recalibration_windows = 0;
+            return;
+        }
+        self.baseline_samples[self.recalibration_windows] = p95;
+        self.recalibration_windows += 1;
+        if self.recalibration_windows == BASELINE_WINDOWS {
+            self.baseline = Some(Baseline::learn(&mut self.baseline_samples));
+            self.recalibration_windows = 0;
+        }
     }
 
     fn evaluate(
@@ -1080,6 +1123,7 @@ impl Shadow {
         if context.memory {
             return self.skip("memory_protection");
         }
+        self.recalibrate(&window, &context, &load);
         let baseline = self.baseline.as_ref().expect("baseline ready above");
 
         let high = baseline.high();
@@ -2704,26 +2748,128 @@ mod tests {
     }
 
     #[test]
-    fn test_ready_baseline_is_frozen() {
-        let mut shadow = Shadow::new(Arc::default());
-        for second in 5..35 {
-            learn(
-                &mut shadow,
-                second,
-                learning_window(128, Duration::from_millis(2)),
+    fn test_ready_baseline_recalibrates_in_both_directions_after_continuous_healthy_io() {
+        let mut shadow = baseline_ready_shadow();
+        shadow.reset_decisions();
+        let mut second = 10;
+        for ms in [8, 1] {
+            let window = learning_window(64, Duration::from_millis(ms));
+            let old = shadow.baseline.as_ref().unwrap().learned;
+            for _ in 1..BASELINE_WINDOWS {
+                learn(&mut shadow, second, window);
+                second += 1;
+                assert_eq!(shadow.baseline.as_ref().unwrap().learned, old);
+            }
+            learn(&mut shadow, second, window);
+            second += 1;
+            assert_eq!(
+                shadow.baseline.as_ref().unwrap().learned,
+                window.p95().unwrap()
             );
         }
-        let learned = shadow.baseline.as_ref().expect("baseline ready").learned;
-        learn(
-            &mut shadow,
-            40,
-            learning_window(128, Duration::from_millis(50)),
-        );
-        assert_eq!(shadow.learned_windows, BASELINE_WINDOWS);
-        assert_eq!(
-            shadow.baseline.as_ref().expect("baseline ready").learned,
-            learned
-        );
+    }
+
+    #[test]
+    fn test_ready_baseline_discards_partial_recalibration_on_pressure_or_missing_data() {
+        let mut shadow = baseline_ready_shadow();
+        shadow.reset_decisions();
+        let old = shadow.baseline.as_ref().unwrap().learned;
+        let healthy = learning_window(64, Duration::from_millis(8));
+        // Each interruption lands one second before the replacement would qualify.
+        let mut backlogged = healthy;
+        backlogged.selection_backlogged_batches = backlogged.batches();
+        let mut aged = healthy;
+        aged.selected_queue_age = Duration::from_secs(1);
+        let mut slow_persist = healthy;
+        slow_persist.backlogged_batches = 1;
+        let ok_context = WindowContext::default;
+        let ok_load = mixed_load();
+        let cases = [
+            (
+                WindowContext {
+                    memory: true,
+                    ..ok_context()
+                },
+                ok_load,
+                healthy,
+            ),
+            (
+                WindowContext {
+                    wal: true,
+                    ..ok_context()
+                },
+                ok_load,
+                healthy,
+            ),
+            (
+                WindowContext {
+                    learning_blocked: true,
+                    ..ok_context()
+                },
+                ok_load,
+                healthy,
+            ),
+            (
+                WindowContext {
+                    oldest: Some((1, Duration::from_secs(1))),
+                    ..ok_context()
+                },
+                ok_load,
+                healthy,
+            ),
+            (
+                ok_context(),
+                Load {
+                    queued: true,
+                    ..ok_load
+                },
+                healthy,
+            ),
+            (
+                ok_context(),
+                Load {
+                    recovery: RecoveryLoad {
+                        upstream_limited: true,
+                        ..ok_load.recovery
+                    },
+                    ..ok_load
+                },
+                healthy,
+            ),
+            (
+                ok_context(),
+                Load {
+                    recovery_allowed: false,
+                    ..ok_load
+                },
+                healthy,
+            ),
+            (
+                ok_context(),
+                ok_load,
+                learning_window(63, Duration::from_millis(8)),
+            ),
+            (ok_context(), ok_load, backlogged),
+            (ok_context(), ok_load, aged),
+            (ok_context(), ok_load, slow_persist),
+            (ok_context(), ok_load, busy_fast_window()),
+        ];
+        for (index, (context, load, window)) in IntoIterator::into_iter(cases).enumerate() {
+            let second = 10 + (index * BASELINE_WINDOWS) as u64;
+            for i in 0..BASELINE_WINDOWS - 1 {
+                learn(&mut shadow, second + i as u64, healthy);
+            }
+            assert_eq!(shadow.recalibration_windows, BASELINE_WINDOWS - 1);
+            shadow.evaluate(second + BASELINE_WINDOWS as u64 - 1, window, context, load);
+            assert_eq!(shadow.recalibration_windows, 0);
+            assert_eq!(shadow.baseline.as_ref().unwrap().learned, old);
+        }
+        learn(&mut shadow, 500, healthy);
+        shadow.skip("missing_window");
+        assert_eq!(shadow.recalibration_windows, 0);
+        shadow.decisions.cap = 90.0;
+        learn(&mut shadow, 501, healthy);
+        assert_eq!(shadow.recalibration_windows, 0);
     }
 
     #[test]

@@ -71,7 +71,9 @@ Each Store learns its local latency baseline and normal jitter from the P95 of a
 
 When samples are sparse, merge histograms of adjacent windows that each pass the health checks, then take one P95. An unhealthy or missing window breaks the merge. The current learning threshold is 64 ordinary batches within at most 5 seconds. The experimental 8-batch/30-second rule was retired. Qualified source windows and accepted learning samples are counted separately.
 
-Learning requires fresh observations, no memory throttling, eligible WAL conditions, and a worker without sustained saturation or significant backlog. After enough samples, the controller sets the high pressure threshold (high) and recovery threshold (low), then freezes the baseline. It keeps waiting for healthy evidence when samples remain insufficient. A restart or observation generation change triggers relearning.
+Learning requires fresh observations, no memory throttling, eligible WAL conditions, and a worker without sustained saturation or significant backlog. After enough samples, the controller sets the high pressure threshold (high) and recovery threshold (low) and uses them immediately. It keeps waiting for healthy evidence when samples remain insufficient. A restart or observation generation change triggers relearning.
+
+Once ready, the Store replaces both thresholds after 30 consecutive healthy one-second windows with at least 64 ordinary completions each. Each window must have no active IO cap or probe, no Store or recent Region admission wait, healthy memory and WAL, a quiet queue, and worker utilization below 90%. A missing, sparse, throttled, or pressured window discards the partial run. Until a complete run qualifies, the existing thresholds remain in effect. The new median and jitter can move in either direction as healthy batch sizes or storage speeds change.
 
 The high threshold is the larger of twice the healthy baseline and the healthy baseline plus 1.5 times the learned jitter. The coefficient is fixed in code.
 
