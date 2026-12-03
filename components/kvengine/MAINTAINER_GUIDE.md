@@ -1086,7 +1086,9 @@ Why:
   without a slot when that endpoint list is empty.
 - Every background send completes at the runner. Pending retries release their
   slots, retain the deadline and budget for the same operation, and use the
-  route eligible on their next admission. Direct callers retain client retries.
+  route eligible on their next admission. Both modes retry transport failures
+  and worker 500/503 responses, wait for a new schema on 409, and require
+  fallback to run locally on 501. Direct callers retain client retries.
 - Metadata-only work uses the same admission; the store selects eligible files
   and the executor returns their metadata changes without rewriting SSTs.
 - Scaler demand measures eligible queued remote work, including backoff but

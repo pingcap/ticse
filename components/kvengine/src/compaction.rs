@@ -328,13 +328,13 @@ enum CompactionDestination {
 
 struct CompactionExecution {
     destination: CompactionDestination,
-    local_first: bool,
+    report_remote_demand: bool,
     client_called: Cell<bool>,
 }
 
 tokio::task_local! {
-    // Preparation helpers are also called directly by restore and tests. Only
-    // a runner attempt has a fixed destination and reports one HTTP outcome.
+    // Carry background admission through preparation helpers also used by
+    // restore. Each admitted remote attempt returns one HTTP outcome.
     static BACKGROUND_COMPACTION: CompactionExecution;
 }
 
@@ -432,12 +432,15 @@ impl CompactionClient {
         let background = BACKGROUND_COMPACTION
             .try_with(|execution| {
                 execution.client_called.set(true);
-                (execution.destination.clone(), execution.local_first)
+                (
+                    execution.destination.clone(),
+                    execution.report_remote_demand,
+                )
             })
             .ok();
-        if let Some((CompactionDestination::Remote(remote), local_first)) = &background {
+        if let Some((CompactionDestination::Remote(remote), report_remote_demand)) = &background {
             return self
-                .remote_compact(&req, &remote.remote_url, true, *local_first)
+                .remote_compact(&req, &remote.remote_url, true, *report_remote_demand)
                 .await;
         }
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
@@ -560,7 +563,7 @@ impl CompactionClient {
         comp_req: &CompactionRequest,
         remote_url: &str,
         background: bool,
-        local_first: bool,
+        report_remote_demand: bool,
     ) -> Result<pb::ChangeSet> {
         let attempt_error = |status, error| {
             if background && !matches!(error, TableError(table::Error::SchemaOutOfDate(_))) {
@@ -585,7 +588,7 @@ impl CompactionClient {
         }
         debug!("{} send request to remote compactor", tag);
         let start_time = Instant::now_coarse();
-        let in_flight = local_first.then(|| {
+        let in_flight = report_remote_demand.then(|| {
             REMOTE_COMPACTION_RUNNING_TASKS.inc();
             DeferContext::new(|| REMOTE_COMPACTION_RUNNING_TASKS.dec())
         });
@@ -1856,7 +1859,7 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let execution = CompactionExecution {
             destination,
-            local_first: self.opts.num_local_compactors.is_some(),
+            report_remote_demand: self.opts.num_local_compactors.is_some(),
             client_called: Cell::new(false),
         };
         BACKGROUND_COMPACTION
@@ -1873,7 +1876,8 @@ impl Engine {
                                 .with(|execution| execution.client_called.get()) =>
                     {
                         // Eligibility and metadata selection belong to the shard.
-                        // The executor only materializes the selected ChangeSet.
+                        // Only local-first placement can send metadata-only work
+                        // to a worker; legacy placement builds it on the store.
                         let req = CompactionRequest {
                             engine_id: shard.engine_id,
                             shard_id: shard.id,
@@ -1979,8 +1983,7 @@ impl Engine {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&["gc_lock_file"])
                     .inc();
-                let consume_ready = self.opts.num_local_compactors.is_none()
-                    || BACKGROUND_COMPACTION.try_with(|_| ()).is_err();
+                let consume_ready = BACKGROUND_COMPACTION.try_with(|_| ()).is_err();
                 self.prepare_gc_lock_file(shard, consume_ready).transpose()
             }
             Some(CompactionPriority::GcExtraFile) => self.trigger_gc_extra_file(shard).transpose(),
@@ -9748,14 +9751,13 @@ impl CompactRunner {
         if self.is_paused(id_ver, shard.get_meta_sequence()) {
             return None;
         }
-        if self.engine.opts.num_local_compactors.is_some() {
-            let eligible = match priority {
-                CompactionPriority::GcLockFile => self.engine.prepare_gc_lock_file(&shard, false),
-                CompactionPriority::GcExtraFile => self.engine.trigger_gc_extra_file(&shard),
-                _ => return Some((shard, priority)),
-            };
-            eligible.ok().flatten()?;
+        match priority {
+            CompactionPriority::GcLockFile => self.engine.prepare_gc_lock_file(&shard, false),
+            CompactionPriority::GcExtraFile => self.engine.trigger_gc_extra_file(&shard),
+            _ => return Some((shard, priority)),
         }
+        .ok()
+        .flatten()?;
         Some((shard, priority))
     }
 
@@ -9839,9 +9841,7 @@ impl CompactRunner {
                             .inc_by(converted_kv_bytes);
                     }
                 }
-                if self.engine.opts.num_local_compactors.is_some()
-                    && matches!(running.task.priority, CompactionPriority::GcLockFile)
-                {
+                if matches!(running.task.priority, CompactionPriority::GcLockFile) {
                     // Keep the flush eligibility record across remote attempts.
                     // Once we propose the deletion, use the existing GC lifecycle.
                     let mut ops = shard.pending_ops.wl();
@@ -9959,7 +9959,6 @@ impl CompactRunner {
             return false;
         }
         task.priority = priority;
-        let local_first = self.engine.opts.num_local_compactors.is_some();
         let allow_fallback = self.engine.comp_client.allow_fallback_local;
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
         warn!("{} remote compaction attempt failed", tag;
@@ -9973,14 +9972,12 @@ impl CompactRunner {
             }
             return false;
         }
-        if local_first
-            && status.is_some_and(|status| {
-                !matches!(
-                    status,
-                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::INTERNAL_SERVER_ERROR
-                )
-            })
-        {
+        if status.is_some_and(|status| {
+            !matches!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::INTERNAL_SERVER_ERROR
+            )
+        }) {
             self.end_remote_attempt(id_ver, task.priority);
             return false;
         }
@@ -9994,14 +9991,14 @@ impl CompactRunner {
         };
         match backoff.next_delay() {
             Ok(delay) => {
-                let mut preferred = None;
-                if !local_first && status != Some(StatusCode::SERVICE_UNAVAILABLE) {
-                    if !remote.permanent && backoff.current_attempts().is_multiple_of(3) {
-                        self.engine.deregister_remote_compactor(&remote.remote_url);
-                    } else {
-                        preferred = Some(remote);
-                    }
-                }
+                let preferred = if status == Some(StatusCode::SERVICE_UNAVAILABLE) {
+                    None
+                } else if !remote.permanent && backoff.current_attempts().is_multiple_of(3) {
+                    self.engine.deregister_remote_compactor(&remote.remote_url);
+                    None
+                } else {
+                    Some(remote)
+                };
                 task.retry = RemoteRetry::Backoff {
                     next_send: StdInstant::now() + delay,
                     backoff,
@@ -10010,7 +10007,7 @@ impl CompactRunner {
                 self.insert_pending(id_ver, task);
                 false
             }
-            Err(_) if allow_fallback || local_first && self.has_local_slot() => {
+            Err(_) if allow_fallback || self.has_local_slot() => {
                 task.retry = RemoteRetry::LocalOnly;
                 self.insert_pending(id_ver, task);
                 !allow_fallback
@@ -10071,7 +10068,8 @@ impl CompactRunner {
             if local_first && !local_free && !self.engine.comp_client.has_remote_compactor() {
                 break;
             }
-            let Some(id_ver) = self.highest_runnable(local_first, local_free, StdInstant::now())
+            let can_fallback = local_free || !local_first;
+            let Some(id_ver) = self.highest_runnable(local_free, can_fallback, StdInstant::now())
             else {
                 break;
             };
@@ -10084,29 +10082,28 @@ impl CompactRunner {
                 self.enqueue(id_ver, None);
                 continue;
             }
-            let destination =
-                if local_first && local_free || matches!(pending.retry, RemoteRetry::LocalOnly) {
-                    CompactionDestination::Local
-                } else {
-                    let preferred = match &pending.retry {
-                        RemoteRetry::Backoff { preferred, .. } => preferred.as_ref(),
-                        _ => None,
-                    };
-                    match self.engine.comp_client.select_remote_compactor(preferred) {
-                        Some(remote) => CompactionDestination::Remote(remote),
-                        None if local_first => break,
-                        None if matches!(pending.retry, RemoteRetry::Initial)
-                            || self.engine.comp_client.allow_fallback_local =>
-                        {
-                            CompactionDestination::Local
-                        }
-                        None => {
-                            let task = self.remove_pending(id_ver).unwrap();
-                            self.end_remote_attempt(id_ver, task.priority);
-                            continue;
-                        }
-                    }
+            let destination = if local_free || matches!(pending.retry, RemoteRetry::LocalOnly) {
+                CompactionDestination::Local
+            } else {
+                let preferred = match &pending.retry {
+                    RemoteRetry::Backoff { preferred, .. } => preferred.as_ref(),
+                    _ => None,
                 };
+                match self.engine.comp_client.select_remote_compactor(preferred) {
+                    Some(remote) => CompactionDestination::Remote(remote),
+                    None if local_first => break,
+                    None if matches!(pending.retry, RemoteRetry::Initial)
+                        || self.engine.comp_client.allow_fallback_local =>
+                    {
+                        CompactionDestination::Local
+                    }
+                    None => {
+                        let task = self.remove_pending(id_ver).unwrap();
+                        self.end_remote_attempt(id_ver, task.priority);
+                        continue;
+                    }
+                }
+            };
             let task = self.remove_pending(id_ver).unwrap();
             self.publish_pending_metrics();
             self.launch(shard, task, destination);
@@ -10116,8 +10113,8 @@ impl CompactRunner {
 
     fn highest_runnable(
         &mut self,
-        local_first: bool,
         local_free: bool,
+        can_fallback: bool,
         now: StdInstant,
     ) -> Option<IdVer> {
         self.retry_deadline = None;
@@ -10125,9 +10122,9 @@ impl CompactRunner {
         self.pending
             .iter()
             .filter(|(_, task)| match task.retry {
-                _ if local_first && local_free => true,
+                _ if local_free => true,
                 RemoteRetry::Initial => true,
-                RemoteRetry::LocalOnly => !local_first,
+                RemoteRetry::LocalOnly => can_fallback,
                 RemoteRetry::Backoff { next_send, .. } if next_send > now => {
                     *deadline = Some(deadline.map_or(next_send, |prev| next_send.min(prev)));
                     false
@@ -10581,14 +10578,16 @@ mod tests {
 
     #[test]
     fn test_remote_backoff_retains_budget_but_does_not_hold_slot() {
-        for allow_fallback in [false, true] {
+        for (local_first, allow_fallback) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
                 false,
                 4096,
                 "",
                 |opts| {
-                    opts.num_compactors = 2;
-                    opts.num_local_compactors = Some(1);
+                    opts.num_compactors = if local_first { 2 } else { 1 };
+                    opts.num_local_compactors = local_first.then_some(1);
                     opts.allow_fallback_local = allow_fallback;
                 },
             );
@@ -10600,10 +10599,12 @@ mod tests {
             let id_ver = shard.id_ver();
             let (_tx, rx) = tikv_util::mpsc::unbounded();
             let mut runner = CompactRunner::new(engine.engine.clone(), rx);
-            runner.running.insert(
-                IdVer::new(42, 1),
-                running_compaction(0, 0, CompactionDestination::Local, false),
-            );
+            if local_first {
+                runner.running.insert(
+                    IdVer::new(42, 1),
+                    running_compaction(0, 0, CompactionDestination::Local, false),
+                );
+            }
             runner.enqueue(id_ver, None);
             let task_id = runner.pending[&id_ver].task_id;
             let remote = RemoteCompactor::new("http://worker/compact".into(), true);
@@ -10625,6 +10626,7 @@ mod tests {
                 );
                 work.task = runner.remove_pending(id_ver).unwrap();
                 runner.running.insert(id_ver, work);
+                assert!(runner.is_full());
                 runner.compaction_finished(
                     id_ver,
                     task_id,
@@ -10634,10 +10636,10 @@ mod tests {
                         source: Box::new(RemoteCompaction("worker error".into())),
                     })),
                 );
-                assert!(!runner.is_full());
                 if attempt == 5 {
                     break;
                 }
+                assert!(!runner.is_full());
                 let pending = &runner.pending[&id_ver];
                 let RemoteRetry::Backoff {
                     next_send,
@@ -10648,29 +10650,54 @@ mod tests {
                     panic!("retry must retain its deadline");
                 };
                 let since = pending.pending_since;
-                assert!(since.is_some());
+                assert_eq!(since.is_some(), local_first);
                 assert_eq!(backoff.current_attempts(), attempt + 1);
                 runner.enqueue(id_ver, None);
                 assert_eq!(runner.pending[&id_ver].pending_since, since);
                 assert_eq!(
-                    runner.highest_runnable(true, false, next_send - Duration::from_millis(1)),
+                    runner.highest_runnable(
+                        false,
+                        !local_first,
+                        next_send - Duration::from_millis(1)
+                    ),
                     None
                 );
+                // A different task can use the released slot before this
+                // operation's remote retry is due.
+                let other = IdVer::new(43, 1);
+                let other_task = running_compaction(2, 0, CompactionDestination::Local, false).task;
+                runner.insert_pending(other, other_task);
                 assert_eq!(
-                    runner.highest_runnable(true, true, next_send - Duration::from_millis(1)),
-                    Some(id_ver)
+                    runner.highest_runnable(
+                        false,
+                        !local_first,
+                        next_send - Duration::from_millis(1)
+                    ),
+                    Some(other)
                 );
+                runner.remove_pending(other).unwrap();
+                if local_first {
+                    assert_eq!(
+                        runner.highest_runnable(true, true, next_send - Duration::from_millis(1)),
+                        Some(id_ver)
+                    );
+                }
                 assert_eq!(
-                    runner.highest_runnable(true, false, next_send),
+                    runner.highest_runnable(false, !local_first, next_send),
                     Some(id_ver)
                 );
             }
 
             assert!(runner.remote_demand.is_empty());
-            if allow_fallback {
+            if allow_fallback && local_first {
                 assert!(matches!(
                     runner.pending[&id_ver].retry,
                     RemoteRetry::LocalOnly
+                ));
+            } else if allow_fallback {
+                assert!(matches!(
+                    runner.running[&id_ver].destination,
+                    CompactionDestination::Local
                 ));
             } else {
                 let (_, ended_at) = runner.ended_remote[&id_ver];
