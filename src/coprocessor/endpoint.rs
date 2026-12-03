@@ -852,6 +852,12 @@ impl<E: Engine> Endpoint<E> {
         ))
     }
 
+    /// Builds the remote coprocessor context from the provided configuration.
+    ///
+    /// The context captures the current resource controller's total CPU
+    /// monitor. Installing a resource controller after this call does not
+    /// update the context. Use [`Self::configure_remote_coprocessor`] when
+    /// configuring both.
     pub fn set_remote_url(&mut self, kvengine_config: Arc<VersionTrack<KvEngineConfig>>) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
         let pool = Arc::new(
@@ -878,6 +884,21 @@ impl<E: Engine> Endpoint<E> {
         self.remote_pool = Some(pool);
     }
 
+    /// Configures the resource controller before building the remote
+    /// coprocessor context.
+    ///
+    /// `RemoteContext` captures the controller's total CPU monitor when it is
+    /// built, so the controller must be installed first for load-aware
+    /// dispatch to receive CPU signals.
+    pub fn configure_remote_coprocessor(
+        &mut self,
+        kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
+        controller: ResourceController,
+    ) {
+        self.set_resource_controller(controller);
+        self.set_remote_url(kvengine_config);
+    }
+
     /// Shares the server's RPC codec dispatcher with the configured remote
     /// coprocessor endpoint. Response bodies that wait for the dispatcher are
     /// charged to this endpoint's memory quota.
@@ -897,6 +918,11 @@ impl<E: Engine> Endpoint<E> {
         self.read_reschedule_config = config;
     }
 
+    /// Installs the resource controller used by the coprocessor endpoint.
+    ///
+    /// This does not update an existing remote coprocessor context. Use
+    /// [`Self::configure_remote_coprocessor`] when configuring both so the
+    /// context captures the controller's total CPU monitor.
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
         self.resource_publisher = Some(controller.publisher());
         self.read_limiter = controller.get_read_limiter();
@@ -3472,6 +3498,56 @@ mod tests {
         req.mut_tasks().push(batch_task);
 
         req
+    }
+
+    #[test]
+    fn test_remote_coprocessor_uses_configured_cpu_monitor() {
+        let mut endpoint = build_endpoint_with_unified_yatp(false, 1);
+        let controller = ResourceController::new(resource_control::Config::default());
+        let total_cpu_monitor = controller.total_cpu_monitor();
+        let config = Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_addr: "http://cop:1".to_owned(),
+            remote_coprocessor_min_blocks_size: 0,
+            remote_coprocessor_load_aware: true,
+            ..KvEngineConfig::default()
+        }));
+        endpoint.configure_remote_coprocessor(config, controller);
+
+        let (engine, _apply_tx) = kvengine::test_engine::new_test_engine_api_v2();
+        let snapshot = engine.get_shard(1).unwrap().new_snap_access();
+        let mut range = coppb::KeyRange::default();
+        range.set_start(snapshot.clone_start_key().to_vec());
+        range.set_end(snapshot.clone_end_key().to_vec());
+        let req_ctx = ReqContext::new(
+            Default::default(),
+            vec![range],
+            Duration::from_secs(1),
+            None,
+            None,
+            txn_types::TimeStamp::max(),
+            None,
+            None,
+        );
+        let mut scan = Executor::default();
+        scan.set_tp(ExecType::TypeTableScan);
+        scan.mut_tbl_scan().set_table_id(1);
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(scan);
+        let can_offload = || {
+            try_remote_dag_handler(
+                Some(&snapshot),
+                &dag,
+                &req_ctx,
+                endpoint.remote_ctx.clone(),
+                None,
+            )
+            .is_some()
+        };
+
+        total_cpu_monitor.set_ratio(0.2);
+        assert!(!can_offload());
+        total_cpu_monitor.set_ratio(0.8);
+        assert!(can_offload());
     }
 
     #[test]
