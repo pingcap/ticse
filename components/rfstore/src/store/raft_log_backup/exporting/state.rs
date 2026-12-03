@@ -39,7 +39,12 @@ pub fn is_export_enabled(
     let prefix = (u32::from(api_version::api_v2::TXN_KEY_PREFIX) << 24) | range.keyspace_id;
     // The default keyspace ends at the first API V2 prefix. Increment the encoded
     // prefix so the maximum 24-bit keyspace also has a representable upper bound.
-    let end = (prefix + u32::from(!ApiV2::is_default_keyspace(range.keyspace_id))).to_be_bytes();
+    let end = if ApiV2::is_default_keyspace(range.keyspace_id) {
+        prefix
+    } else {
+        prefix + 1
+    }
+    .to_be_bytes();
     range.outer_end.as_ref() <= end.as_slice()
 }
 
@@ -54,15 +59,17 @@ impl Peer {
     }
 
     pub(crate) fn export_fence(&self, config: &raft_log_backup::policy::BackupPolicy) -> u64 {
-        if !self.export_enabled(config) {
+        let store = self.get_store();
+        let Some(meta) = &store.shard_meta else {
+            return u64::MAX;
+        };
+        if !is_export_enabled(&meta.range, config) {
             return u64::MAX;
         }
-        let truncated_index = self.get_store().truncated_index();
-        let meta = self.get_store().shard_meta.as_ref().unwrap();
         meta.raft_log_backup_region_state
             .as_deref()
             .filter(|state| state.epoch_version == meta.ver)
-            .map_or(truncated_index, |state| state.replay_index())
+            .map_or(store.truncated_index(), |state| state.replay_index())
     }
 }
 

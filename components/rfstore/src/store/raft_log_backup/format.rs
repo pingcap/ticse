@@ -147,11 +147,7 @@ impl SegmentWriter {
             match self.compression_type {
                 rfengine::CompressionType::NoCompression => data.extend_from_slice(&encoded),
                 rfengine::CompressionType::Lz4Compression => {
-                    if let Err(error) = rfengine::compress_lz4(&encoded, data) {
-                        // Compression can grow the buffer before returning an error.
-                        data.truncate(start);
-                        return Err(error.into());
-                    }
+                    rfengine::compress_lz4(&encoded, data)?;
                 }
             }
         }

@@ -108,7 +108,7 @@ pub async fn collect_raft_log_backup_region_states(
         })
         .collect::<Vec<_>>();
     let publication = if regions.is_empty() {
-        None
+        Ok(FlushResults::new())
     } else {
         let (completion, published) = oneshot::channel();
         router.send_store_msg(StoreMsg::FlushRaftLogBackup {
@@ -116,7 +116,7 @@ pub async fn collect_raft_log_backup_region_states(
             force_generate_initial_snapshot,
             completion,
         });
-        Some(published.await)
+        published.await
     };
     reads
         .into_iter()
@@ -129,31 +129,22 @@ pub async fn collect_raft_log_backup_region_states(
                 message,
             };
             let result = result.and_then(|()| {
-                let results = publication
-                    .as_ref()
-                    .expect("successful reads require a flush")
-                    .as_ref()
-                    .map_err(|error| {
-                        not_ready(format!("failed to wait for publication: {error}"))
-                    })?;
-                let region_meta = results
-                    .get(&region_id)
-                    .ok_or_else(|| {
-                        not_ready(format!(
-                            "publication returned no result for Region {region_id}"
-                        ))
-                    })?
-                    .as_ref()
-                    .map_err(|error| {
-                        not_ready(format!("failed to publish Region {region_id}: {error}"))
-                    })?;
-                if region_meta.epoch_version != epoch_version {
-                    return Err(Error::EpochNotMatch(
+                let results = publication.as_ref().map_err(|error| {
+                    not_ready(format!("failed to wait for publication: {error}"))
+                })?;
+                match results.get(&region_id) {
+                    Some(Ok(meta)) if meta.epoch_version == epoch_version => Ok(meta.clone()),
+                    Some(Ok(_)) => Err(Error::EpochNotMatch(
                         "region changed during publication".into(),
                         Vec::new(),
-                    ));
+                    )),
+                    Some(Err(error)) => Err(not_ready(format!(
+                        "failed to publish Region {region_id}: {error}"
+                    ))),
+                    None => Err(not_ready(format!(
+                        "publication returned no result for Region {region_id}"
+                    ))),
                 }
-                Ok(region_meta.clone())
             });
             (region_id, result)
         })
@@ -226,13 +217,12 @@ mod tests {
         let env = coordinator();
         let mut request = env.request(&[11, 13], force);
         request.expect_pending();
-        for index in 0..2 {
-            env.snapshot_read().complete(Ok(()));
-            request.expect_pending();
-            if index == 0 {
-                env.store.try_recv().unwrap_err();
-            }
-        }
+        env.snapshot_read().complete(Ok(()));
+        request.expect_pending();
+        env.store.try_recv().unwrap_err();
+
+        env.snapshot_read().complete(Ok(()));
+        request.expect_pending();
         let publication = env.flush();
         assert_eq!(
             publication.regions,

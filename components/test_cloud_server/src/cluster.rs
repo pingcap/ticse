@@ -850,8 +850,9 @@ impl ServerCluster {
                             meta.raft_log_backup_region_state
                                 .filter(|state| state.epoch_version == version)
                         })
-                        .filter(|state| state.exported_index >= truncated_idx)
-                        .map_or(truncated_idx, |state| state.exported_index);
+                        .map_or(truncated_idx, |state| {
+                            state.exported_index.max(truncated_idx)
+                        });
                     stats
                         .regions
                         .get_mut(&shard_id)

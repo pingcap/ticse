@@ -248,13 +248,14 @@ impl Publication {
 
     /// Returns each new archive state once its progress command is applied.
     async fn apply_updates(mut self, router: &RaftRouter) -> FlushResults {
-        let applied = self.updates.into_iter().map(|update| {
-            let RegionUpdate {
-                region,
-                peer_id,
-                state,
-                previous_revision,
-            } = update;
+        let mut pending = Vec::with_capacity(self.updates.len());
+        for RegionUpdate {
+            region,
+            peer_id,
+            state,
+            previous_revision,
+        } in self.updates
+        {
             let (callback, applied) = oneshot::channel();
             router.send_casual_msg(
                 region.id,
@@ -270,7 +271,7 @@ impl Publication {
                     })),
                 },
             );
-            async move {
+            pending.push(async move {
                 let region_id = region.id;
                 // A lost quorum can leave a proposal pending indefinitely.
                 let result = match tokio::time::timeout(Duration::from_secs(30), applied).await {
@@ -282,9 +283,9 @@ impl Publication {
                     Err(_) => Err("timed out waiting for raft log publication to apply".to_owned()),
                 };
                 (region_id, result)
-            }
-        });
-        self.results.extend(join_all(applied).await);
+            });
+        }
+        self.results.extend(join_all(pending).await);
         self.results
     }
 }
@@ -435,42 +436,48 @@ impl Runner {
         let mut results = FlushResults::new();
         let mut writers = BTreeMap::new();
         for &(requested, peer_id) in regions {
-            let result = self
-                .prepare_region(requested, peer_id, force_generate_initial_snapshot)
-                .and_then(|prepared| {
-                    let PreparedRegion {
-                        previous_revision,
-                        region,
-                        keyspace_id,
-                        entries,
-                        state,
-                        write_initial_snapshot,
-                    } = prepared;
-                    if entries.is_empty() && !write_initial_snapshot {
-                        results.insert(region.id, Ok(into_region_meta(state, region)));
-                        return Ok(());
-                    }
-                    if !entries.is_empty() {
-                        writers
-                            .entry(keyspace_id)
-                            .or_insert_with(|| SegmentWriter::new(self.compression_type))
-                            .append(region.id, entries)?;
-                    }
-                    updates.push((
-                        RegionUpdate {
-                            previous_revision,
-                            region,
-                            peer_id,
-                            state,
-                        },
-                        write_initial_snapshot,
-                    ));
-                    Ok(())
-                });
-            if let Err(error) = result {
-                error!("failed to prepare raft log publication"; "region_id" => requested.id(), "err" => ?error);
-                results.insert(requested.id(), Err(error.to_string()));
+            let prepared = match self.prepare_region(
+                requested,
+                peer_id,
+                force_generate_initial_snapshot,
+            ) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    error!("failed to prepare raft log publication"; "region_id" => requested.id(), "err" => ?error);
+                    results.insert(requested.id(), Err(error.to_string()));
+                    continue;
+                }
+            };
+            let PreparedRegion {
+                previous_revision,
+                region,
+                keyspace_id,
+                entries,
+                state,
+                write_initial_snapshot,
+            } = prepared;
+            if !entries.is_empty() {
+                let writer = writers
+                    .entry(keyspace_id)
+                    .or_insert_with(|| SegmentWriter::new(self.compression_type));
+                if let Err(error) = writer.append(region.id, entries) {
+                    error!("failed to prepare raft log publication"; "region_id" => requested.id(), "err" => ?error);
+                    results.insert(requested.id(), Err(error.to_string()));
+                    continue;
+                }
+            } else if !write_initial_snapshot {
+                results.insert(region.id, Ok(into_region_meta(state, region)));
+                continue;
             }
+            updates.push((
+                RegionUpdate {
+                    previous_revision,
+                    region,
+                    peer_id,
+                    state,
+                },
+                write_initial_snapshot,
+            ));
         }
         // Allocate after all captures so this meta ID follows every reused snapshot's
         // meta ID.
@@ -574,21 +581,19 @@ impl Runner {
             None if meta.raft_log_backup_revision == 0 => Some("initial"),
             None => Some("state_reset"),
             Some(state) if state.epoch_version != meta.ver => Some("state_reset"),
-            Some(state) => {
-                // A Raft snapshot can carry publication progress ahead of this peer's
-                // preprocessed index. Reuse that coverage until the peer catches up.
+            // A Raft snapshot can carry publication progress ahead of this peer's
+            // preprocessed index. Reuse that coverage until the peer catches up.
+            Some(state)
                 if state.exported_index > preprocessed_index
-                    || state.get_initial_snapshot().index >= meta.data_sequence
-                {
-                    None
-                } else if state.replay_index() < truncated_index {
-                    Some("log_gc")
-                } else {
-                    force_generate_initial_snapshot.then_some("forced_refresh")
-                }
+                    || state.get_initial_snapshot().index >= meta.data_sequence =>
+            {
+                None
             }
+            Some(state) if state.replay_index() < truncated_index => Some("log_gc"),
+            Some(_) => force_generate_initial_snapshot.then_some("forced_refresh"),
         };
-        if snapshot_reason.is_some()
+        let write_initial_snapshot = snapshot_reason.is_some();
+        if write_initial_snapshot
             && (!meta.initial_flushed() || meta.seq.max(meta.data_sequence) > preprocessed_index)
         {
             return Err(crate::Error::ExportNotReady {
@@ -622,7 +627,6 @@ impl Runner {
                 None,
             )?;
         }
-        let write_initial_snapshot = snapshot_reason.is_some();
         if write_initial_snapshot || !entries.is_empty() {
             let dependency_objects =
                 FileDependencies::from_entries(state.take_dependency_objects(), &entries)?
