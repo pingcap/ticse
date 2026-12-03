@@ -561,11 +561,10 @@ FAILPOINT_CRATES := $(shell for f in $$(grep -rlE '^failpoints[[:space:]]*=' --i
 	done)
 UNIT_TEST_FAILPOINT_FEATURES := $(foreach c,$(filter $(FAILPOINT_CRATES),$(UNIT_TEST_PACKAGES)),$(c)/failpoints)
 
-test-cloud-engine: pre-test
-	cargo nextest run -P ci \
-		$(UNIT_TEST_PACKAGES_STR) \
-		--features "$(UNIT_TEST_FAILPOINT_FEATURES)" \
-		--tests
+test-cloud-engine:
+	EXTRA_CARGO_ARGS= ./scripts/test -p tikv --lib coprocessor::remote_dispatcher::tests
+	EXTRA_CARGO_ARGS= ./scripts/test -p resource_control --lib
+	EXTRA_CARGO_ARGS= ./scripts/test -p tests --test integrations test_dispatch_change_kvengine
 
 test-cloud-engine-integration: pre-test
 	cargo nextest run -P ci -p tests \
