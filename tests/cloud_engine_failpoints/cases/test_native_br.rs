@@ -1367,11 +1367,10 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         .unwrap();
 
     // Publish an earlier candidate with no retained history at the cutoff.
-    // Empty Region coverage makes an accidental selection fail during restore.
+    // Keep Region coverage valid so restore reaches the cutoff check.
     let too_new_safe_ts = truncate_ts.into_inner() + 1;
     assert!(too_new_safe_ts < manifest.backup_ts);
-    let mut uncovered = rfenginepb::RaftLogBackupMeta::new();
-    uncovered.cluster_id = manifest.cluster_id;
+    let mut uncovered = manifest.clone();
     uncovered.backup_ts = too_new_safe_ts;
     uncovered.safe_ts = too_new_safe_ts;
     let uncovered_name = format!("k{:016X}/{too_new_safe_ts:016X}.meta", 1);
@@ -1403,15 +1402,13 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     let restored = TryWaiter::timeout(100).must_wait_result(
         || {
             let task = runtime.block_on(br_client.get_task_status(1)).unwrap();
-            assert!(
-                !matches!(task.state(), TaskState::Error { .. }),
-                "{:?}",
-                task
-            );
-            let TaskState::Done { info } = task.state() else {
-                return Err(task.state().state_string());
-            };
-            Ok(serde_json::from_value::<RestoredRaftLogBackupView>(info.clone()).unwrap())
+            match task.state() {
+                TaskState::Done { info } => {
+                    Ok(serde_json::from_value::<RestoredRaftLogBackupView>(info.clone()).unwrap())
+                }
+                TaskState::Error { .. } => panic!("{:?}", task),
+                state => Err(state.state_string()),
+            }
         },
         || "worker restore did not finish".into(),
     );
@@ -1471,9 +1468,9 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     );
 
     // Keep the source allocator behind group 0 and check the scheduled cutoff.
-    let min_tso = client.get_ts().into_inner();
-    pd_client.set_group_tso(1, min_tso);
-    pd_client.set_group_tso(0, min_tso + 1);
+    let slow_ts = client.get_ts().into_inner();
+    pd_client.set_group_tso(1, slow_ts);
+    pd_client.set_group_tso(0, slow_ts + 1);
     pd_client.set_keyspace_tso_group(3, 1);
     runtime
         .block_on(backup_client.set_backup_interval(3, Some(Duration::from_secs(2))))
@@ -1484,7 +1481,8 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     );
     let manifest =
         native_br::raft_log_backup::load_backup_meta(dfs.as_ref(), &backups(3)[0]).unwrap();
-    assert_eq!(manifest.backup_ts, min_tso);
+    // GetMinTS allocates one timestamp from each group before taking the minimum.
+    assert_eq!(manifest.backup_ts, slow_ts + 1);
     worker.shutdown();
 }
 

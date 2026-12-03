@@ -2241,7 +2241,9 @@ pub mod v1x {
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
                 TaskRequest::RestoreRaftLogBackup(req) => {
-                    Self::run_restore_raft_log_backup(br_mgr, req).await
+                    let task_id = req.restore.id;
+                    let result = Self::run_restore_raft_log_backup(&br_mgr, req).await;
+                    br_mgr.context.finish_task(task_id, result);
                 }
             }
         }
@@ -2415,9 +2417,9 @@ pub mod v1x {
         }
 
         async fn run_restore_raft_log_backup(
-            br: Arc<NativeBrManager>,
+            br: &NativeBrManager,
             req: CreateRestoreRaftLogBackupRequest,
-        ) {
+        ) -> Result<RestoredRaftLogBackupView> {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
             let CreateRestoreRaftLogBackupRequest {
@@ -2425,63 +2427,60 @@ pub mod v1x {
                 source_keyspace_id,
                 backup_name,
             } = req;
-            let exec = async {
-                let truncate_ts = restore.point_in_time_ts()?.map(TimeStamp::into_inner);
-                let reporter = Arc::new(ApiV1xReporter {
-                    cx: br_cx.clone(),
-                    id: restore.id,
-                });
-                let restore_cfg = cfg.to_restore_config();
-                let mut pd_control =
-                    PdControl::new(restore_cfg.pd.clone(), br_cx.pd_client.get_security_mgr())?;
-                pd_control.set_timeout(restore_cfg.timeout_pd_control.0);
-                let target = pd_control.get_keyspace_by_name(&restore.keyspace).await?;
-                let limiter = br_cx.make_throughput_limiter(
-                    &cfg.native_br.restore_rate_limit,
-                    restore.max_throughput,
-                    restore.id,
-                );
-                Self::instant_backup_before_restore(
-                    br_cx,
-                    cfg.native_br.instant_backup_timeout.0,
-                    reporter.as_ref(),
-                )
-                .await?;
+            let truncate_ts = restore.point_in_time_ts()?.map(TimeStamp::into_inner);
+            let reporter = Arc::new(ApiV1xReporter {
+                cx: br_cx.clone(),
+                id: restore.id,
+            });
+            let restore_cfg = cfg.to_restore_config();
+            let mut pd_control =
+                PdControl::new(restore_cfg.pd.clone(), br_cx.pd_client.get_security_mgr())?;
+            pd_control.set_timeout(restore_cfg.timeout_pd_control.0);
+            let target = pd_control.get_keyspace_by_name(&restore.keyspace).await?;
+            let limiter = br_cx.make_throughput_limiter(
+                &cfg.native_br.restore_rate_limit,
+                restore.max_throughput,
+                restore.id,
+            );
+            Self::instant_backup_before_restore(
+                br_cx,
+                cfg.native_br.instant_backup_timeout.0,
+                reporter.as_ref(),
+            )
+            .await?;
 
-                let working_path = br_cx.working_path(restore.id);
-                let context = br_cx.clone();
-                let restored = spawn_blocking(move || {
-                    raft_log_backup::restore_keyspace(
-                        source_keyspace_id,
-                        target.id,
-                        &backup_name,
-                        truncate_ts,
-                        Some(working_path),
-                        raft_log_backup::RestoreContext {
-                            dfs: context.dfs.clone(),
-                            config: restore_cfg,
-                            pd_client: context.pd_client.clone(),
-                            pd_control: Some(pd_control),
-                            master_key: Some(context.master_key.clone()),
-                            limiter,
-                        },
-                        &context.runtime,
-                        reporter,
-                    )
-                })
-                .await
-                .unwrap()?;
-                Result::Ok(RestoredRaftLogBackupView {
-                    source_keyspace_id: restored.keyspace_id,
-                    target_keyspace_id: restored.target_keyspace_id,
-                    target_cluster_id: restore.cluster_id,
-                    target_keyspace_name: restore.keyspace.clone(),
-                    point_in_time: ts_to_datetime(restored.ts),
-                    restore_bytes: restored.restore_bytes,
-                    tolerated_err: restored.tolerated_err,
-                })
-            };
-            br_cx.finish_task(restore.id, exec.await);
+            let working_path = br_cx.working_path(restore.id);
+            let context = br_cx.clone();
+            let restored = spawn_blocking(move || {
+                raft_log_backup::restore_keyspace(
+                    source_keyspace_id,
+                    target.id,
+                    &backup_name,
+                    truncate_ts,
+                    Some(working_path),
+                    raft_log_backup::RestoreContext {
+                        dfs: context.dfs.clone(),
+                        config: restore_cfg,
+                        pd_client: context.pd_client.clone(),
+                        pd_control: Some(pd_control),
+                        master_key: Some(context.master_key.clone()),
+                        limiter,
+                    },
+                    &context.runtime,
+                    reporter,
+                )
+            })
+            .await
+            .unwrap()?;
+            Ok(RestoredRaftLogBackupView {
+                source_keyspace_id: restored.keyspace_id,
+                target_keyspace_id: restored.target_keyspace_id,
+                target_cluster_id: restore.cluster_id,
+                target_keyspace_name: restore.keyspace.clone(),
+                point_in_time: ts_to_datetime(restored.ts),
+                restore_bytes: restored.restore_bytes,
+                tolerated_err: restored.tolerated_err,
+            })
         }
 
         async fn run_create_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
@@ -3594,79 +3593,76 @@ pub mod v1x {
 
     async fn handle_get_backup(ctx: HttpRequestContext) -> HttpResult<Backup> {
         let req: GetBackupRequest = ctx.query_params()?;
-        let point_in_time = match req.query {
-            GetBackupQuery::ForPointInTimeRestore { point_in_time } => point_in_time,
+        match req.query {
             GetBackupQuery::ForRaftLogPointInTimeRestore {
                 source_keyspace_id,
                 point_in_time,
-            } => {
-                return ctx
-                    .br
-                    .get_raft_log_backup_for_pitr(
-                        source_keyspace_id,
-                        point_in_time,
-                        &req.s3_override,
+            } => ctx
+                .br
+                .get_raft_log_backup_for_pitr(source_keyspace_id, point_in_time, &req.s3_override)
+                .await
+                .map_err(Into::into),
+            GetBackupQuery::ForPointInTimeRestore { point_in_time } => {
+                // When querying a backup contains "15:01:02:600", we need a backup newer than
+                // "150103.meta".
+                let next_second = point_in_time
+                    .checked_add_signed(chrono::Duration::milliseconds(500))
+                    .ok_or_else(|| Error::CheckError("point_in_time is out of range".to_owned()))?
+                    .duration_round(chrono::Duration::seconds(1))
+                    .map_err(|err| {
+                        Error::CheckError(format!("point_in_time is out of range: {err}"))
+                    })?;
+                let s3 = ctx.br.overridden_storage_local(&req.s3_override);
+                let (backups, _) = get_all_incremental_backups(
+                    s3.as_ref(),
+                    &next_second.date_naive(),
+                    Some(&next_second.time()),
+                    1,
+                )
+                .await?;
+
+                let Some(backup) = backups.into_iter().next() else {
+                    return Err(Error::noted_not_found(
+                        "backup",
+                        format_args!(
+                            "a suitable backup for point in time restore to {}",
+                            point_in_time
+                        ),
                     )
-                    .await
-                    .map_err(Into::into);
+                    .into());
+                };
+                let backup_name =
+                    backup_file_full_path(s3.get_prefix(), backup.name().to_owned(), None);
+                let details = fetch_backup_details(s3.as_ref(), &backup_name).await?;
+                let target_ts =
+                    TimeStamp::compose(point_in_time.naive_utc().timestamp_millis() as _, 0);
+                if details.safe_ts > target_ts.into_inner() {
+                    return Err(Error::noted_not_found("backup", format_args!(
+                        "you are querying a backup with timestamp you want({target_ts}); there is one but that timestamp was GCed(to {})",
+                        details.safe_ts
+                    )).into());
+                }
+                if details.backup_ts < target_ts.into_inner() {
+                    // In case PD local time drifts...
+                    // What can we do later in this scenario? Suggest the user use a former
+                    // timestamp and try again?
+                    return Err(Error::noted_not_found("backup", format_args!(
+                        "you are querying a backup with timestamp you want({target_ts}); there is one but that timestamp is beyond the backup time({})",
+                        details.backup_ts
+                    )).into());
+                }
+
+                Ok(Backup {
+                    name: backup.name().to_owned(),
+                    last_modify_time: backup.created_at().to_rfc3339(),
+                    details: Some(details),
+                    v1_compat_id: Some(backup.id()),
+                    v1_compat_name: Some(
+                        backup.created_at().format(BACKUP_NAME_FORMAT).to_string(),
+                    ),
+                })
             }
-        };
-
-        // When querying a backup contains "15:01:02:600", we need a backup newer than
-        // "150103.meta".
-        let next_second = point_in_time
-            .checked_add_signed(chrono::Duration::milliseconds(500))
-            .ok_or_else(|| Error::CheckError("point_in_time is out of range".to_owned()))?
-            .duration_round(chrono::Duration::seconds(1))
-            .map_err(|err| Error::CheckError(format!("point_in_time is out of range: {err}")))?;
-        let s3 = ctx.br.overridden_storage_local(&req.s3_override);
-        let (backups, _) = get_all_incremental_backups(
-            s3.as_ref(),
-            &next_second.date_naive(),
-            Some(&next_second.time()),
-            1,
-        )
-        .await?;
-
-        if backups.is_empty() {
-            return Err(Error::noted_not_found(
-                "backup",
-                format_args!(
-                    "a suitable backup for point in time restore to {}",
-                    point_in_time
-                ),
-            )
-            .into());
         }
-
-        let backup = backups.into_iter().next().unwrap();
-        let backup_name = backup_file_full_path(s3.get_prefix(), backup.name().to_owned(), None);
-        let details = fetch_backup_details(s3.as_ref(), &backup_name).await?;
-        let target_ts = TimeStamp::compose(point_in_time.naive_utc().timestamp_millis() as _, 0);
-        if details.safe_ts > target_ts.into_inner() {
-            return Err(Error::noted_not_found("backup", format_args!(
-                "you are querying a backup with timestamp you want({target_ts}); there is one but that timestamp was GCed(to {})",
-                details.safe_ts
-            )).into());
-        }
-        if details.backup_ts < target_ts.into_inner() {
-            // In case PD local time drifts...
-            // What can we do later in this scenario? Suggest the user use a former
-            // timestamp and try again?
-            return Err(Error::noted_not_found("backup", format_args!(
-                "you are querying a backup with timestamp you want({target_ts}); there is one but that timestamp is beyond the backup time({})",
-                details.backup_ts
-            )).into());
-        }
-
-        let actual_backup = Backup {
-            name: backup.name().to_owned(),
-            last_modify_time: backup.created_at().to_rfc3339(),
-            details: Some(details),
-            v1_compat_id: Some(backup.id()),
-            v1_compat_name: Some(backup.created_at().format(BACKUP_NAME_FORMAT).to_string()),
-        };
-        Ok(actual_backup)
     }
 
     fn earliest_backup_date() -> NaiveDate {

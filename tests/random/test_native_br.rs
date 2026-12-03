@@ -293,8 +293,8 @@ pub(crate) fn spawn_raft_log_backup_restore(
             if remaining_timeout(start_time, timeout).is_none() {
                 break;
             }
-            if restore_task.as_ref().is_some_and(JoinHandle::is_finished) {
-                restore_client = Some(restore_task.take().unwrap().join().unwrap());
+            if let Some(task) = restore_task.take_if(|task| task.is_finished()) {
+                restore_client = Some(task.join().unwrap());
             }
             let can_restore = !backups.is_empty()
                 && restore_client.is_some()

@@ -230,13 +230,14 @@ pub async fn collect_backup_references(
         for region in &backup.regions {
             ranges.add_region(region)?;
             let snapshot = region.get_state().get_initial_snapshot();
-            if let Some(meta) = snapshots.insert(snapshot)? {
-                references.extend(snapshot_files(&meta));
-            } else {
+            if snapshot.has_in_segment() {
                 references.insert((
                     FileType::RaftLogSegmentMeta,
                     snapshot.get_in_segment().segment_meta_id,
                 ));
+            }
+            if let Some(meta) = snapshots.insert(snapshot)? {
+                references.extend(snapshot_files(&meta));
             }
             for dependency in &region.get_state().dependency_objects {
                 let file_type = u8::try_from(dependency.file_type)
@@ -254,11 +255,11 @@ pub async fn collect_backup_references(
             }
         }
     }
-    if ranges.is_empty() && snapshots.0.is_empty() {
-        return Ok(references);
-    }
     futures::pin_mut!(segments);
-    while let Some(segment) = segments.try_next().await? {
+    while !ranges.is_empty() || !snapshots.0.is_empty() {
+        let Some(segment) = segments.try_next().await? else {
+            break;
+        };
         for meta in snapshots.resolve(&segment)? {
             references.extend(snapshot_files(&meta));
         }
@@ -266,9 +267,6 @@ pub async fn collect_backup_references(
         if files.peek().is_some() {
             references.insert((FileType::RaftLogSegmentMeta, segment.segment_meta_id));
             references.extend(files.map(|id| (FileType::RaftLogSegment, id)));
-        }
-        if ranges.is_empty() && snapshots.0.is_empty() {
-            return Ok(references);
         }
     }
     snapshots.finish()?;

@@ -992,16 +992,22 @@ fn spawn_br_background_worker(
 }
 
 fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {
-    match std::fs::read(path) {
-        Ok(data) => match toml::from_slice::<Config>(&data) {
-            Ok(config) => {
-                if let Err(err) = br_manager.update_native_br_config(config.native_br) {
-                    error!("invalid raft-log backup config"; "err" => err);
-                }
-            }
-            Err(e) => error!("failed to parse config file {:?}", e),
-        },
-        Err(e) => error!("failed to read config file {:?}", e),
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(e) => {
+            error!("failed to read config file {:?}", e);
+            return;
+        }
+    };
+    let config = match toml::from_slice::<Config>(&data) {
+        Ok(config) => config,
+        Err(e) => {
+            error!("failed to parse config file {:?}", e);
+            return;
+        }
+    };
+    if let Err(err) = br_manager.update_native_br_config(config.native_br) {
+        error!("invalid raft-log backup config"; "err" => err);
     }
 }
 

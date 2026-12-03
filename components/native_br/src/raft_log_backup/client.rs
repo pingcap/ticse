@@ -14,7 +14,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use futures::{StreamExt, stream::FuturesUnordered};
 use kvengine::dfs::Dfs;
 use kvproto::{errorpb, metapb::Store};
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
@@ -149,8 +149,11 @@ impl RaftLogBackupClient {
             .keyspace_gc_states;
         let state = match states.get(&keyspace_id) {
             Some(state) if state.is_keyspace_level_gc => Some(state),
-            None if keyspace_id != txn_types::DEFAULT_KEYSPACE_ID => None,
-            local_state => states.get(&txn_types::NULL_KEYSPACE_ID).or(local_state),
+            Some(state) => Some(states.get(&txn_types::NULL_KEYSPACE_ID).unwrap_or(state)),
+            None if keyspace_id == txn_types::DEFAULT_KEYSPACE_ID => {
+                states.get(&txn_types::NULL_KEYSPACE_ID)
+            }
+            None => None,
         };
         state
             .map(|state| state.gc_safe_point.into_inner())
@@ -309,13 +312,12 @@ impl RaftLogBackupClient {
                         let request = self
                             .http_client
                             .request(opts.build_request(self, store, &missing));
-                        tokio::time::timeout(config.request_timeout, request).map(|response| {
-                            response
-                                .map_err(|error| {
-                                    security::HttpClientError::Timeout(error.to_string())
-                                })
-                                .flatten()
-                        })
+                        let request = tokio::time::timeout(config.request_timeout, request);
+                        async move {
+                            request.await.map_err(|error| {
+                                security::HttpClientError::Timeout(error.to_string())
+                            })?
+                        }
                     })
                     .collect::<FuturesUnordered<_>>();
                 while let Some(response) = requests.next().await {
@@ -345,8 +347,7 @@ impl RaftLogBackupClient {
             .await
             .map_err(|_| {
                 Error::RangeRequestFailed(format!("keyspace {keyspace} range request timed out"))
-            })
-            .flatten()
+            })?
     }
 }
 

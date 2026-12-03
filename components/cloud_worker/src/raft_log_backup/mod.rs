@@ -136,16 +136,18 @@ impl KeyspaceBackupRunner {
                 let delay = self
                     .reconcile_backup(&mut schedule, &last_safe_backup_ts)
                     .await;
-                tokio::select! {
-                    changed = config_changes.changed() => {
-                        if let Err(err) = changed {
-                            warn!("raft-log backup runner lost its keyspace config watch";
-                                "keyspace_id" => self.keyspace_id, "checkpoint_id" => &self.checkpoint_id,
-                                "err" => ?err);
-                            break;
-                        }
-                    }
-                    _ = sleep(delay.unwrap_or_default()), if delay.is_some() => {}
+                let changed = match delay {
+                    Some(delay) => tokio::select! {
+                        changed = config_changes.changed() => changed,
+                        _ = sleep(delay) => continue,
+                    },
+                    None => config_changes.changed().await,
+                };
+                if let Err(err) = changed {
+                    warn!("raft-log backup runner lost its keyspace config watch";
+                        "keyspace_id" => self.keyspace_id, "checkpoint_id" => &self.checkpoint_id,
+                        "err" => ?err);
+                    break;
                 }
             }
         };
@@ -289,7 +291,7 @@ impl Drop for KeyspaceBackupRunner {
         let keyspace_id = self.keyspace_id;
         let checkpoint_id = mem::take(&mut self.checkpoint_id);
         let pd_client = self.pd_client.clone();
-        drop(runtime.spawn(async move {
+        let cleanup_task = runtime.spawn(async move {
             let mut backoff = retry_backoff();
             while let Err(err) = pd_client
                 .remove_keyspace_service_safe_point(keyspace_id, checkpoint_id.clone())
@@ -300,7 +302,8 @@ impl Drop for KeyspaceBackupRunner {
                     "err" => ?err);
                 sleep(backoff.next_delay().unwrap()).await;
             }
-        }));
+        });
+        drop(cleanup_task);
     }
 }
 

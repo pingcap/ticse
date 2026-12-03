@@ -396,6 +396,7 @@ pub struct StatusServer {
     cfg_controller: ConfigController,
     reload_context: Arc<config_reload::ReloadContext>,
     router: RaftRouter,
+    raft_log_backup: exporting::Handler,
     security_config: Arc<SecurityConfig>,
     kvengine: kvengine::Engine,
     rfengine: rfengine::RfEngine,
@@ -455,6 +456,7 @@ impl StatusServer {
         reload_context: Arc<config_reload::ReloadContext>,
         security_config: Arc<SecurityConfig>,
         router: RaftRouter,
+        raft_log_backup: exporting::Handler,
         kvengine: kvengine::Engine,
         rfengine: rfengine::RfEngine,
         concurrency_manager: ConcurrencyManager,
@@ -480,6 +482,7 @@ impl StatusServer {
             cfg_controller,
             reload_context,
             router,
+            raft_log_backup,
             security_config,
             kvengine,
             rfengine,
@@ -3587,10 +3590,8 @@ impl StatusServer {
         backup_ts: Option<u64>,
         wait_secs: Option<u64>,
         ttl_secs: Option<u64>,
-    ) -> (bool, Option<Duration>) {
-        let Some(backup_ts) = backup_ts else {
-            return (true, None);
-        };
+    ) -> Option<(bool, Duration)> {
+        let backup_ts = backup_ts?;
         if let Err(e) = concurrency_manager.update_max_ts(backup_ts.into(), "status_server_backup")
         {
             warn!("failed to update max_ts in concurrency manager"; "err" => ?e);
@@ -3610,7 +3611,7 @@ impl StatusServer {
                 BACKUP_TS_WAIT_RETRY_INTERVAL,
             )
             .await;
-        (ok, Some(start_time.saturating_elapsed()))
+        Some((ok, start_time.saturating_elapsed()))
     }
 
     async fn backup_rfengine(
@@ -3639,7 +3640,7 @@ impl StatusServer {
                 Err(response) => return Ok(response),
             };
 
-        let (wait_backup_ts_ok, wait_backup_ts_dur) = Self::prepare_backup_ts(
+        let marker_wait = Self::prepare_backup_ts(
             &ctx.concurrency_manager,
             backup_config.backup_ts,
             backup_config.backup_ts_wait_secs,
@@ -3652,9 +3653,11 @@ impl StatusServer {
         Ok(match future.await {
             Ok(result) => match result {
                 Ok(mut meta) => {
-                    info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
+                    info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?marker_wait.map(|(_, elapsed)| elapsed));
                     estimate_backup_size_by(&ctx.kvengine, meta.mut_keyspace_size());
-                    meta.set_has_missing_commit_record(!wait_backup_ts_ok);
+                    meta.set_has_missing_commit_record(
+                        marker_wait.is_some_and(|(drained, _)| !drained),
+                    );
                     Response::builder()
                         .body(Body::from(meta.write_to_bytes().unwrap()))
                         .unwrap()
@@ -3720,27 +3723,25 @@ impl StatusServer {
             Ok(selected) => selected,
             Err(response) => return Ok(response),
         };
-        let (wait_backup_ts_ok, wait_backup_ts_dur) = Self::prepare_backup_ts(
+        let marker_wait = Self::prepare_backup_ts(
             &ctx.concurrency_manager,
             backup_range.backup_ts,
             backup_range.backup_ts_wait_secs,
             backup_range.backup_ts_ttl_secs,
         )
         .await;
-        let results = exporting::collect_raft_log_backup_region_states(
-            ctx.router.clone(),
-            store_id,
-            regions,
-            backup_range.force_generate_initial_snapshot,
-        )
-        .await;
+        let results = ctx
+            .raft_log_backup
+            .collect_region_states(regions, backup_range.force_generate_initial_snapshot)
+            .await;
         let mut response = RaftLogBackupResponse::new();
         for (region_id, result) in results {
             let mut region_result = RegionMetaResult::new();
             region_result.region_id = region_id;
             region_result.result = Some(match result {
                 Ok(mut region_meta) => {
-                    region_meta.has_missing_commit_record = !wait_backup_ts_ok;
+                    region_meta.has_missing_commit_record =
+                        marker_wait.is_some_and(|(drained, _)| !drained);
                     RegionResult::RegionMeta(region_meta)
                 }
                 Err(error) => RegionResult::Error(
@@ -3754,7 +3755,7 @@ impl StatusServer {
         }
         info!("{}: raft-log backup finished", store_id;
             "region_count" => response.results.len(),
-            "wait_backup_ts" => ?wait_backup_ts_dur);
+            "wait_backup_ts" => ?marker_wait.map(|(_, elapsed)| elapsed));
         Ok(Response::builder()
             .body(Body::from(response.write_to_bytes().unwrap()))
             .unwrap())
@@ -4822,6 +4823,7 @@ impl StatusServer {
         let ctx = StatusContext {
             inner: Arc::new(ctx_inner),
             router: self.router.clone(),
+            raft_log_backup: self.raft_log_backup.clone(),
         };
         // Start to serve.
         let builder = builder.http1_only(true);
@@ -5143,6 +5145,7 @@ struct StatusContextInner {
 struct StatusContext {
     inner: Arc<StatusContextInner>,
     router: RaftRouter,
+    raft_log_backup: exporting::Handler,
 }
 
 impl ops::Deref for StatusContext {

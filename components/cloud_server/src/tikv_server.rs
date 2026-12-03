@@ -1385,6 +1385,14 @@ impl TikvServer {
         // Create a status server.
         let status_enabled = !self.config.server.status_addr.is_empty();
         if status_enabled {
+            let raft_log_backup = self
+                .servers
+                .as_mut()
+                .unwrap()
+                .node
+                .mut_raft_batch_system()
+                .raft_log_backup_handler()
+                .expect("rfstore workers start before the status server");
             let mut status_server = match StatusServer::new(
                 self.config.server.status_thread_pool_size,
                 server_config,
@@ -1392,6 +1400,7 @@ impl TikvServer {
                 self.reload_context.clone(),
                 Arc::new(self.config.security.clone()),
                 self.router.clone(),
+                raft_log_backup,
                 self.raw_engines.kv.clone(),
                 self.raw_engines.raft.clone(),
                 self.concurrency_manager.clone(),
