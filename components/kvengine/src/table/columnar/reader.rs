@@ -1411,7 +1411,7 @@ impl ColumnarPointLookupReader {
         let mut count = 0;
         for columnar_file in &self.files {
             let file = columnar_file.get_file();
-            let meta = columnar_file.get_table(self.schema.table_id);
+            let meta = columnar_file.try_get_table(self.schema.table_id)?;
             let mut ranges = vec![];
             for column in [&meta.handle_column, &meta.version_column]
                 .iter()
