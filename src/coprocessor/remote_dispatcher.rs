@@ -1515,7 +1515,6 @@ mod tests {
         thread::sleep,
     };
 
-    use cloud_server::mock_kv_engine::TestKvEngine;
     use codec::number::NumberEncoder;
     use resource_control::{
         Config, Metric, ReadLimiter, Resource, ResourceController, ResourceEvent, ResourceType,
@@ -2386,8 +2385,8 @@ mod tests {
 
     #[test]
     fn test_large_range_dag_requires_expensive_history() {
-        let engine = TestKvEngine::new().unwrap();
-        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        let (engine, _apply_tx) = kvengine::test_engine::new_test_engine_api_v2();
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
         let mut range = KeyRange::default();
         range.set_start(snap.clone_start_key().to_vec());
         range.set_end(snap.clone_end_key().to_vec());
@@ -2442,8 +2441,8 @@ mod tests {
 
     #[test]
     fn test_remote_num_ranges_switch_applies_online() {
-        let engine = TestKvEngine::new().unwrap();
-        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        let (engine, _apply_tx) = kvengine::test_engine::new_test_engine_api_v2();
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
         let mut range = KeyRange::default();
         range.set_start(snap.clone_start_key().to_vec());
         range.set_end(snap.clone_end_key().to_vec());
