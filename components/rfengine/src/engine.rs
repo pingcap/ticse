@@ -520,17 +520,28 @@ impl RfEngineCore {
         generations.get(&dependent_id).copied()
     }
 
-    /// Releases only the matching historical parent generation. An older
-    /// callback can arrive after a re-split, and a newer callback certifies
-    /// only its own generation. On either mismatch, keep the registered edge
-    /// for its own release or a later split to replace.
+    /// Releases only the matching historical parent generation. A delayed
+    /// callback can find a newer generation after a re-split, or no edge
+    /// after cleanup. A release ahead of an installed generation violates
+    /// registration order.
     pub fn release_dependent(&self, edge: SplitDependency) -> (usize, bool) {
         let dependants = self.dependants.pin();
         let Some(bucket) = dependants.get(&edge.parent_id) else {
             return (0, false);
         };
         let mut generations = bucket.write().unwrap();
-        let removed = generations.get(&edge.dependent_id) == Some(&edge.parent_version);
+        let Some(&registered_version) = generations.get(&edge.dependent_id) else {
+            return (generations.len(), false);
+        };
+        debug_assert!(
+            edge.parent_version <= registered_version,
+            "split dependency release ahead of registration: parent {}, dependent {}, release {}, registered {}",
+            edge.parent_id,
+            edge.dependent_id,
+            edge.parent_version,
+            registered_version
+        );
+        let removed = edge.parent_version == registered_version;
         if removed {
             generations.remove(&edge.dependent_id);
         }
@@ -1825,16 +1836,36 @@ mod tests {
             parent_version: 8,
             ..first
         };
+        assert_eq!(engine.release_dependent(first), (0, false));
         assert!(engine.add_dependent(first));
         assert!(!engine.add_dependent(first));
-        assert_eq!(engine.release_dependent(next), (1, false));
-        assert_eq!(engine.dependent_version(1, 1), Some(first.parent_version));
+        let skipped_child = SplitDependency {
+            dependent_id: 2,
+            ..next
+        };
+        assert_eq!(engine.release_dependent(skipped_child), (1, false));
         assert!(engine.add_dependent(next));
         assert!(!engine.add_dependent(first));
         assert_eq!(engine.release_dependent(first), (1, false));
         assert_eq!(engine.dependent_version(1, 1), Some(next.parent_version));
         assert_eq!(engine.release_dependent(next), (0, true));
         assert_eq!(engine.release_dependent(next), (0, false));
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "parent 1, dependent 1, release 8, registered 7")
+    )]
+    fn test_release_ahead_of_registered_split_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = RfEngine::open(dir.path(), &Config::new(64 * 1024_usize), None, None).unwrap();
+        let registered = SplitDependency::new(1, 1, 7);
+        let ahead = SplitDependency::new(1, 1, 8);
+        assert!(engine.add_dependent(registered));
+        assert_eq!(engine.release_dependent(ahead), (1, false));
+        assert_eq!(engine.dependent_version(1, 1), Some(7));
+        assert_eq!(engine.release_dependent(registered), (0, true));
     }
 
     #[test]
