@@ -1,19 +1,33 @@
 # Scheduled online packed backups and DFS GC
 
-One designated `tikv-worker` owns scheduling for a physical cluster. Enable it
-only on that worker, then restart it:
+Each physical cluster has one dedicated `tikv-worker` node, `tibr`, that runs
+scheduled online packs and DFS GC. Apply the following example to `tibr` and
+restart it:
 
 ```toml
 [native-br]
 packed-backup-schedule-enabled = true
 backup-interval = "10m"
+
+[dfsgc]
+interval-minutes = 1440
+start-time-safe-interval = "1d"
 ```
 
-The switch defaults to false and requires a restart to change. It enables
-online-pack and DFS-GC scheduling. In this example the same worker also takes
-a lightweight backup for PITR every 10 minutes. Set `backup-interval = "0s"`
-to disable periodic lightweight backups. Update online-pack and DFS-GC
-schedules through HTTP.
+The restart-only `packed-backup-schedule-enabled` switch enables online-pack
+scheduling. In this example the same worker takes a lightweight backup for PITR
+every 10 minutes and runs DFS GC daily. Set `backup-interval = "0s"` to
+disable periodic lightweight backups.
+
+`dfsgc.interval-minutes` defaults to `0`, which disables DFS GC. Only `tibr`
+sets a positive interval. Load-data scale-out uses a separate worker template
+with the default interval. Route online packs to `tibr` so they share its
+worker-local lock with GC.
+
+The first GC pass runs at the first slot at or after startup, counting from
+00:15 UTC on the startup date. After a pass finishes or fails, the thread waits
+for the next aligned slot. It skips slots missed during execution. Restart
+`tibr` to apply GC configuration.
 
 ## Configure
 
@@ -36,30 +50,23 @@ curl -X PUT 'http://worker:19000/api/v1/x/packed_backup_schedule' \
       "interval_minutes": 4320,
       "start_time": "2026-11-07T21:00:00+08:00"
     }
-  },
-  "dfsgc": {
-    "interval_minutes": 1440,
-    "start_time": "2026-11-07T03:45:00+08:00",
-    "start_time_safe_interval": "1d"
   }
 }
 ```
 
-Each keyspace and DFS GC have an independent `start_time` and a positive
-integer `interval_minutes`. The minimum interval is one minute. In the
-configured local timezone, the initial start minute must be `00` or `30`
-for online pack and `15` or `45` for DFS GC. Seconds and fractional seconds
-must be zero. Subsequent runs advance by the configured number of minutes.
+Each keyspace has an independent `start_time` and a positive
+integer `interval_minutes`. A schedule may start at any whole minute.
+Seconds and fractional seconds must be zero. Subsequent runs advance by the
+configured number of minutes.
 For example, a seven-minute pack starting at `18:30` runs next at `18:37`
 and `18:44`. RFC 3339 fixed offsets keep the cadence constant across daylight-saving
 transitions. If a pack is still running when GC is due, GC waits for the shared lock.
 
 `PUT` replaces the whole configuration. Entries with unchanged cadence retain
-their next execution time, including GC protection-window updates. New entries
+their next execution time. New entries
 or entries with changed cadence start from their supplied `start_time`;
 a past start can cause an immediate attempt. Omitted keyspaces are removed.
-Omit `dfsgc` or set it to null to disable scheduled GC. An empty `keyspaces`
-object permits a GC-only configuration. Requests are limited to 64 MiB, and
+Requests are limited to 64 MiB, and
 keyspace names are preserved literally.
 
 Use `PATCH` on the same endpoint to update only selected schedules:
@@ -67,14 +74,13 @@ Use `PATCH` on the same endpoint to update only selected schedules:
 ```sh
 curl -X PATCH 'http://worker:19000/api/v1/x/packed_backup_schedule' \
   -H 'Content-Type: application/json' \
-  --data-binary '{"keyspaces":{"tenant-a":{"interval_minutes":2880,"start_time":"2026-11-09T18:00:00+08:00"},"tenant-b":null},"dfsgc":null}'
+  --data-binary '{"keyspaces":{"tenant-a":{"interval_minutes":2880,"start_time":"2026-11-09T18:00:00+08:00"},"tenant-b":null}}'
 ```
 
-Omitted keyspaces and an omitted `dfsgc` retain their configuration and progress.
+Omitted keyspaces retain their configuration and progress.
 A supplied configuration must include both `interval_minutes` and `start_time`;
 unchanged cadence retains progress, while cadence changes reset it to the
-start time. A null keyspace value removes that schedule, and `dfsgc: null`
-removes the GC schedule. Removing an absent entry is idempotent. `keyspaces`
+start time. A null keyspace value removes that schedule. Removing an absent entry is idempotent. `keyspaces`
 itself must be an object, not null. All entries are validated before the update,
 and the whole patch is persisted under the same mutex as scheduling claims, so
 disjoint concurrent patches preserve each other's changes. PATCH returns the
@@ -88,9 +94,9 @@ curl 'http://worker:19000/api/v1/x/packed_backup_schedule'
 curl -X DELETE 'http://worker:19000/api/v1/x/packed_backup_schedule'
 ```
 
-`GET` returns `keyspaces` and `dfsgc`, each entry containing `config` and
+`GET` returns `keyspaces`, each entry containing `config` and
 `next_run` in UTC. Optional `?keyspace=tenant-a` filters keyspaces by name;
-DFS GC remains included, and an unknown name returns an empty keyspace map.
+an unknown name returns an empty keyspace map.
 No configuration returns 404. `DELETE` is idempotent and returns 204. No cluster
 ID query parameter is required. Changes and deletion do not cancel executing
 work. Completion advances only schedules whose configuration still matches the
@@ -254,7 +260,7 @@ frontier; it cannot track work still executing on another process.
 
 Scheduling progress contains only the next execution time. It is stored with
 configuration in the fixed DFS object
-`<dfs-prefix>/packed-backup-schedule/state.json`. Each keyspace and optional DFS GC
+`<dfs-prefix>/packed-backup-schedule/state.json`. Each keyspace
 entry has `config` and `next_run`; there are no success or error records.
 Updates overwrite this object; there is no etcd pointer, cluster ID path
 component, or allocated snapshot ID. The DFS prefix identifies the scheduler's
@@ -294,7 +300,7 @@ errors are isolated to the affected keyspace. Other keyspaces continue, sharing
 Store capture requests and the batch timestamp. Published manifests remain
 successful even if a later keyspace fails. Common setup failures, such as an
 unavailable timestamp service, can fail the current group. Later groups still run.
-Each tick waits for its online-pack groups and any due GC pass before the next
+Each tick waits for its online-pack groups before the next
 tick can run. Scheduling uses only the current `next_run` values; there are no
 in-flight claim IDs or completion queues.
 
@@ -305,8 +311,7 @@ completion time does not shift the cadence or skip later periods. If the next
 slot is already overdue at completion, the next tick starts another backup.
 Failed keyspaces retain their due time, so the next tick retries them
 with a fresh timestamp. A state-write failure does not change these in-memory
-times. GC advances its next execution time before running; a failed pass waits
-for its next scheduled occurrence. Both updates are saved at the end of the tick.
+times.
 
 Manual online-pack task completion returns one tagged result per input name:
 `{"status":"succeeded","keyspace_name":"tenant-a","backup":{...}}` or
@@ -324,9 +329,9 @@ GC commands while it runs;
 there is no cross-process coordination.
 
 Scheduled GC invokes the same `dfs_gc::run_gc` implementation as
-`cse-ctl dfsgc`, with a separate daily-cleanup policy: 50 concurrent requests,
+`cse-ctl dfsgc`, with a separate cleanup policy: 50 concurrent requests,
 no permanent deletion, and a configurable last-modified protection window
-defaulting to one day. `dfsgc.start_time_safe_interval` accepts duration strings
+defaulting to one day. `dfsgc.start-time-safe-interval` accepts duration strings
 such as `"1d"`, `"12h"`, or `"2d"`, with a minimum of `"30m"`. Objects whose
 `last_modified` is at or after the actual GC start time minus this window are
 skipped, including the exact boundary. This duration is independent of the
@@ -338,11 +343,6 @@ are excluded because Store inventories do not enumerate their references.
 Manifests and scheduler metadata are not swept. CLI defaults remain SST-only
 with a one-hour window.
 
-Omitting the window in a supplied GC configuration selects `"1d"`.
-PUT and PATCH require the GC cadence fields;
-changing only the protection window preserves `next_run`. A claimed pass uses
-the window captured at claim time, even if its configuration changes while
-waiting for the lock.
 Only scheduled GC enables packed-manifest reference protection; `cse-ctl dfsgc`
 keeps its original Store-only reference collection and does not read manifests.
 It saves resumable listing progress under the worker's native-BR data directory.
@@ -445,7 +445,7 @@ their data. Source Store writes remain enabled during the scan.
 ## Operations
 
 Use PATCH for routine maintenance. Omit entries to retain their progress, set a
-named keyspace to null to stop its backups, or set `dfsgc` to null to stop GC.
+named keyspace to null to stop its backups.
 Use PUT only when replacing the entire configuration. Neither update nor DELETE
 cancels claimed work, including tasks waiting for the pack/GC lock.
 
@@ -457,8 +457,8 @@ old progress and may immediately attempt an overdue changed schedule.
 | Situation | Operator action |
 | --- | --- |
 | A scheduled keyspace fails | Inspect the worker logs. It remains due and retries on the next tick; successful keyspaces keep their advanced cadence. |
-| Store inventory times out | Check Store status endpoints, TLS, and connectivity from the owner. The pass aborts before deletion; fix the cause and wait for the next occurrence or explicitly reschedule GC. |
-| GC rejects a boundary slash in the DFS prefix | Remove the GC schedule with PATCH while planning object migration. Do not trim the live prefix or substitute the CLI's Store-only GC. |
+| Store inventory times out | Check Store status endpoints, TLS, and connectivity from the owner. The pass aborts before deletion; fix the cause and wait for the next occurrence. |
+| GC rejects a boundary slash in the DFS prefix | Set `dfsgc.interval-minutes = 0` and restart the worker while planning object migration. Do not trim the live prefix or substitute the CLI's Store-only GC. |
 | A manifest cannot be read or parsed | Repair access or restore trusted metadata before retrying. Removing metadata also removes its reference protection. |
 | The owner is replaced | Stop the old owner and prevent its restart, retain the same DFS state object and cluster settings, start the replacement, and route schedule and manual pack traffic to it. GET verifies recovered progress; inspect uncertain attempts before retrying. |
 

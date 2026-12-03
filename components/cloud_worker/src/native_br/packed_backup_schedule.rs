@@ -15,13 +15,12 @@
 use std::{collections::BTreeMap, ops::Bound, sync::Arc, time::Duration};
 
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
-use dfs_gc::{DFS_GC_MIN_START_TIME_SAFE_INTERVAL, GcOptions, run_gc};
 use hyper::{Body, Method, Request, Response, StatusCode, body::HttpBody};
 use kvengine::dfs::{self, Dfs};
 use serde::{Deserialize, Serialize};
-use tikv_util::{HandyRwLock, box_err, config::ReadableDuration, info, warn};
+use tikv_util::{HandyRwLock, box_err, info, warn};
 
-use super::{NativeBrManager, TimeStamp, packed_backups, v1x};
+use super::{NativeBrManager, TimeStamp, v1x};
 use crate::{
     common::{make_json_response, make_response},
     error::{Error, Result},
@@ -33,8 +32,6 @@ const SCHEDULED_PACK_BATCH_SIZE: usize = 1000;
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_CONFIG_BYTES: usize = 64 * 1024 * 1024;
 const SCHEDULE_STATE_PATH: &str = "packed-backup-schedule/state.json";
-const PACK_START_MINUTES: [u32; 2] = [0, 30];
-const GC_START_MINUTES: [u32; 2] = [15, 45];
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -44,15 +41,11 @@ struct ScheduleConfig {
 }
 
 impl ScheduleConfig {
-    /// Validate allowed start minutes in the configured fixed-offset timezone.
-    fn validate(&self, start_minutes: &[u32]) -> Result<()> {
-        if !start_minutes.contains(&self.start_time.minute())
-            || self.start_time.second() != 0
-            || self.start_time.nanosecond() != 0
-        {
-            return Err(Error::CheckError(format!(
-                "start_time minute must be one of {start_minutes:?}, with zero seconds and fractional seconds"
-            )));
+    fn validate(&self) -> Result<()> {
+        if self.start_time.second() != 0 || self.start_time.nanosecond() != 0 {
+            return Err(Error::CheckError(
+                "start_time must have zero seconds and fractional seconds".into(),
+            ));
         }
         self.start_time
             .checked_add_signed(self.interval()?)
@@ -71,73 +64,16 @@ impl ScheduleConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-struct GcScheduleConfig {
-    interval_minutes: i64,
-    start_time: DateTime<FixedOffset>,
-    #[serde(default = "default_gc_safe_interval")]
-    start_time_safe_interval: ReadableDuration,
-}
-
-fn default_gc_safe_interval() -> ReadableDuration {
-    ReadableDuration::days(1)
-}
-
-impl GcScheduleConfig {
-    fn validate(&self) -> Result<()> {
-        self.timing().validate(&GC_START_MINUTES)?;
-        if self.start_time_safe_interval.0 < DFS_GC_MIN_START_TIME_SAFE_INTERVAL {
-            return Err(Error::CheckError(
-                "dfsgc.start_time_safe_interval must be at least 30m".into(),
-            ));
-        }
-        let interval =
-            chrono::Duration::from_std(self.start_time_safe_interval.0).map_err(|_| {
-                Error::CheckError("dfsgc.start_time_safe_interval is out of range".into())
-            })?;
-        Utc::now().checked_sub_signed(interval).ok_or_else(|| {
-            Error::CheckError("dfsgc.start_time_safe_interval is out of range".into())
-        })?;
-        Ok(())
-    }
-}
-
-/// Separate cadence from execution options so changing GC's protection window
-/// preserves its next run, while changing cadence resets it.
-trait JobSchedule {
-    fn timing(&self) -> ScheduleConfig;
-}
-
-impl JobSchedule for ScheduleConfig {
-    fn timing(&self) -> ScheduleConfig {
-        self.clone()
-    }
-}
-
-impl JobSchedule for GcScheduleConfig {
-    fn timing(&self) -> ScheduleConfig {
-        ScheduleConfig {
-            interval_minutes: self.interval_minutes,
-            start_time: self.start_time,
-        }
-    }
-}
-
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SchedulerConfig {
     keyspaces: BTreeMap<String, ScheduleConfig>,
-    dfsgc: Option<GcScheduleConfig>,
 }
 
 impl SchedulerConfig {
     fn validate(&self) -> Result<()> {
         for (name, config) in &self.keyspaces {
             validate_keyspace(name, Some(config))?;
-        }
-        if let Some(gc) = &self.dfsgc {
-            gc.validate()?;
         }
         Ok(())
     }
@@ -149,21 +85,12 @@ struct SchedulerPatch {
     // Omitted names are unchanged; null removes that keyspace's schedule.
     #[serde(default)]
     keyspaces: BTreeMap<String, Option<ScheduleConfig>>,
-    // Distinguish an omitted field (unchanged) from explicit null (remove).
-    #[serde(
-        default,
-        deserialize_with = "serde_with::rust::double_option::deserialize"
-    )]
-    dfsgc: Option<Option<GcScheduleConfig>>,
 }
 
 impl SchedulerPatch {
     fn validate(&self) -> Result<()> {
         for (name, config) in &self.keyspaces {
             validate_keyspace(name, config.as_ref())?;
-        }
-        if let Some(Some(gc)) = &self.dfsgc {
-            gc.validate()?;
         }
         Ok(())
     }
@@ -174,23 +101,22 @@ fn validate_keyspace(name: &str, config: Option<&ScheduleConfig>) -> Result<()> 
         return Err(Error::CheckError("keyspace name must be nonempty".into()));
     }
     if let Some(config) = config {
-        config.validate(&PACK_START_MINUTES)?;
+        config.validate()?;
     }
     Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct ScheduledJob<C = ScheduleConfig> {
-    config: C,
+struct ScheduledJob {
+    config: ScheduleConfig,
     next_run: DateTime<Utc>,
 }
 
-impl<C: JobSchedule> ScheduledJob<C> {
-    fn reconcile(previous: Option<Self>, config: C) -> Self {
-        let timing = config.timing();
+impl ScheduledJob {
+    fn reconcile(previous: Option<Self>, config: ScheduleConfig) -> Self {
         let next_run = previous
-            .filter(|previous| previous.config.timing() == timing)
-            .map_or(timing.start_time.with_timezone(&Utc), |previous| {
+            .filter(|previous| previous.config == config)
+            .map_or(config.start_time.with_timezone(&Utc), |previous| {
                 previous.next_run
             });
         Self { config, next_run }
@@ -202,7 +128,7 @@ impl<C: JobSchedule> ScheduledJob<C> {
         if self.next_run > reference_time {
             return Ok(None);
         }
-        let interval = self.config.timing().interval()?;
+        let interval = self.config.interval()?;
         let missed = (reference_time - self.next_run).num_seconds() / interval.num_seconds();
         let scheduled_at = self
             .next_run
@@ -218,7 +144,6 @@ impl<C: JobSchedule> ScheduledJob<C> {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ScheduleState {
     keyspaces: BTreeMap<String, ScheduledJob>,
-    dfsgc: Option<ScheduledJob<GcScheduleConfig>>,
     // Tracks unsaved next_run updates; configuration changes are saved directly.
     #[serde(skip)]
     changed: bool,
@@ -303,20 +228,6 @@ impl ScheduleState {
         Ok(())
     }
 
-    fn claim_gc(
-        &mut self,
-        now: DateTime<Utc>,
-    ) -> Result<Option<(DateTime<Utc>, GcScheduleConfig)>> {
-        let Some(job) = &mut self.dfsgc else {
-            return Ok(None);
-        };
-        let due = job.claim(now)?;
-        if due.is_some() {
-            self.changed = true;
-        }
-        Ok(due.map(|scheduled_at| (scheduled_at, job.config.clone())))
-    }
-
     fn replace_config(&mut self, config: SchedulerConfig) {
         let mut previous = std::mem::take(&mut self.keyspaces);
         self.keyspaces = config
@@ -327,9 +238,6 @@ impl ScheduleState {
                 (name, job)
             })
             .collect();
-        self.dfsgc = config
-            .dfsgc
-            .map(|config| ScheduledJob::reconcile(self.dfsgc.take(), config));
     }
 
     /// Apply explicit changes while retaining progress for omitted or unchanged
@@ -341,9 +249,6 @@ impl ScheduleState {
                 self.keyspaces
                     .insert(name, ScheduledJob::reconcile(previous, config));
             }
-        }
-        if let Some(config) = patch.dfsgc {
-            self.dfsgc = config.map(|config| ScheduledJob::reconcile(self.dfsgc.take(), config));
         }
     }
 }
@@ -407,6 +312,7 @@ impl ScheduleStore {
 
 async fn schedule_store(br: &NativeBrManager) -> Result<&tokio::sync::Mutex<ScheduleStore>> {
     br.context
+        .packed_backup
         .schedule_store
         .get_or_try_init(|| async {
             let store = ScheduleStore::load(br.context.dfs.clone()).await?;
@@ -475,7 +381,6 @@ async fn handle(br: Arc<NativeBrManager>, req: Request<Body>) -> Result<Response
                         .map(|job| (name, job.clone()))
                         .into_iter()
                         .collect(),
-                    dfsgc: state.dfsgc.clone(),
                     ..Default::default()
                 };
                 Ok(make_json_response(StatusCode::OK, &view))
@@ -510,12 +415,16 @@ pub(crate) fn start_packed_backup_scheduler(br: Arc<NativeBrManager>, lifecycle:
     if !br.config.rl().native_br.packed_backup_schedule_enabled {
         return;
     }
-    let catalog_br = br.clone();
+    let context = br.context.clone();
     let catalog_lifecycle = lifecycle.clone();
     br.context.runtime.clone().spawn(async move {
         while catalog_lifecycle.is_accepting() {
-            match packed_backups::catalog(&catalog_br).await {
-                Ok(_) => return,
+            match context
+                .packed_backup
+                .ensure_catalog_loaded(context.dfs.as_ref())
+                .await
+            {
+                Ok(()) => return,
                 Err(err) => warn!("packed backup catalog initialization failed"; "err" => ?err),
             }
             tokio::select! {
@@ -592,43 +501,6 @@ async fn tick(br: &Arc<NativeBrManager>, lifecycle: &WorkerLifecycle) -> Result<
             break;
         }
     }
-    let gc_due = if lifecycle.is_accepting() {
-        let mut store = store.lock().await;
-        match store.state.as_mut() {
-            Some(state) => state.claim_gc(Utc::now())?,
-            None => None,
-        }
-    } else {
-        None
-    };
-    if let Some((scheduled_at, config)) = gc_due {
-        // Blocking work owns exclusion until all GC requests have drained.
-        let guard = br.context.online_pack_gc_lock.clone().write_owned().await;
-        let runtime = br.context.runtime.clone();
-        let br = br.clone();
-        info!("scheduled DFS GC started"; "scheduled_at" => %scheduled_at,
-            "start_time_safe_interval" => %config.start_time_safe_interval);
-        let result = runtime
-            .spawn_blocking(move || {
-                let _guard = guard;
-                run_gc(
-                    br.context.pd_client.clone(),
-                    br.context.dfs.clone(),
-                    br.context.data_dir.join("dfsgc.progress"),
-                    GcOptions::scheduled(config.start_time_safe_interval.0),
-                )
-                .map_err(Error::from)
-            })
-            .await
-            .map_err(|err| Error::Other(box_err!("DFS GC task failed: {}", err)))
-            .and_then(|result| result);
-        match result {
-            Ok(()) => info!("scheduled DFS GC completed"; "scheduled_at" => %scheduled_at),
-            Err(err) => {
-                warn!("scheduled DFS GC failed"; "scheduled_at" => %scheduled_at, "err" => ?err)
-            }
-        }
-    }
     // Keep progress in memory even when DFS is unavailable. The next tick
     // claims from this state and tries to persist its latest times again.
     if let Err(err) = store.lock().await.flush().await {
@@ -648,6 +520,7 @@ mod tests {
     use bytes::Bytes;
     use engine_traits::ListObjectContent;
     use kvengine::dfs::{InMemFs, Options};
+    use tikv_util::config::ReadableDuration;
 
     use super::*;
 
@@ -764,7 +637,6 @@ mod tests {
     fn scheduler_config() -> SchedulerConfig {
         SchedulerConfig {
             keyspaces: BTreeMap::from([("tenant".into(), config("2026-11-05T18:00:00Z", 1))]),
-            dfsgc: Some(gc_config("2026-11-05T20:45:00Z", 20)),
         }
     }
 
@@ -793,7 +665,6 @@ mod tests {
                 .iter()
                 .map(|name| ((*name).to_owned(), config("2020-01-01T00:00:00Z", 1)))
                 .collect(),
-            dfsgc: None,
         };
         store
             .update(|state| state.replace_config(config))
@@ -827,7 +698,6 @@ mod tests {
                 keyspaces: (0..2001)
                     .map(|i| (format!("ks-{i:04}"), config("2020-01-01T00:00:00Z", 1)))
                     .collect(),
-                dfsgc: None,
             };
             let store = schedule_store(&br).await.unwrap();
             {
@@ -913,7 +783,6 @@ mod tests {
         let mut state = ScheduleState::default();
         state.replace_config(SchedulerConfig {
             keyspaces: BTreeMap::from([("tenant".into(), config("2026-11-13T18:30:00+08:00", 2))]),
-            dfsgc: None,
         });
         let backup_time = "2026-11-13T18:35:12.345+08:00".parse().unwrap();
         let completed_at = "2026-11-13T23:45:00+08:00".parse().unwrap();
@@ -980,7 +849,6 @@ mod tests {
                     ("a".into(), Some(config("2099-01-01T00:00:00Z", 2))),
                     ("b".into(), None),
                 ]),
-                dfsgc: None,
             });
             let changed_next = state.keyspaces["a"].next_run;
             state
@@ -1010,10 +878,6 @@ mod tests {
             state
                 .finish_backups(&due, Ok(vec![successful_pack("tenant", now)]))
                 .unwrap();
-            assert_eq!(
-                state.claim_gc(now).unwrap().map(|(time, _)| time),
-                Some("2026-11-05T20:45:00Z".parse().unwrap())
-            );
             let next_run = state.keyspaces["tenant"].next_run;
             store.flush().await.unwrap();
             assert_eq!(dfs.reads.load(Ordering::Relaxed), 1);
@@ -1026,7 +890,6 @@ mod tests {
             let state = restored.state.as_mut().unwrap();
             assert_eq!(state.keyspaces["tenant"].next_run, next_run);
             assert!(state.due_backups(now, None).is_empty());
-            assert!(state.claim_gc(now).unwrap().is_none());
             restored.delete().await.unwrap();
             assert!(restored.state.is_none());
             restored.delete().await.unwrap();
@@ -1056,7 +919,6 @@ mod tests {
             state
                 .finish_backups(&due, Err(Error::CheckError("unavailable".into())))
                 .unwrap();
-            assert!(state.claim_gc(now).unwrap().is_none());
             restored.flush().await.unwrap();
             assert_eq!(dfs.writes.load(Ordering::Relaxed), 1);
 
@@ -1139,7 +1001,6 @@ mod tests {
             let store = schedule_store(&br).await.unwrap();
             let config = SchedulerConfig {
                 keyspaces: BTreeMap::from([("tenant".into(), config("2099-01-01T00:00:00Z", 1))]),
-                dfsgc: Some(gc_config("2099-01-01T00:15:00Z", 1)),
             };
             store
                 .lock()
@@ -1165,7 +1026,9 @@ mod tests {
             store
                 .lock()
                 .await
-                .update(|state| state.dfsgc = None)
+                .update(|state| {
+                    state.keyspaces.remove("absent");
+                })
                 .await
                 .unwrap_err();
             tick(&br, &lifecycle).await.unwrap();
@@ -1178,103 +1041,9 @@ mod tests {
             tick(&br, &lifecycle).await.unwrap();
             assert_eq!(dfs.writes.load(Ordering::Relaxed), 4);
             let restored = ScheduleStore::load(dfs.clone()).await.unwrap();
-            assert!(restored.state.as_ref().unwrap().dfsgc.is_none());
             assert_eq!(
                 restored.state.as_ref().unwrap().keyspaces["tenant"].next_run,
                 next_run
-            );
-        });
-    }
-
-    #[test]
-    fn test_schedule_tick_waits_for_gc_before_saving_progress() {
-        struct EmptyPd;
-        impl pd_client::PdClient for EmptyPd {
-            fn get_all_stores_async(
-                &self,
-                _exclude_tombstone: bool,
-            ) -> pd_client::PdFuture<Vec<kvproto::metapb::Store>> {
-                Box::pin(async { Ok(Vec::new()) })
-            }
-        }
-        impl security::GetSecurityManager for EmptyPd {}
-
-        let dfs = Arc::new(TestDfs::default());
-        let (mut br, _dir) = super::super::tests::new_test_br_manager("1h");
-        let context = Arc::get_mut(&mut br.context).unwrap();
-        context.dfs = dfs.clone();
-        context.pd_client = Arc::new(EmptyPd);
-        let br = Arc::new(br);
-        br.context.runtime.block_on(async {
-            let store = schedule_store(&br).await.unwrap();
-            let gc = gc_config("2020-01-01T00:15:00Z", 1);
-            let previous_due = gc.start_time.with_timezone(&Utc);
-            let config = SchedulerConfig {
-                keyspaces: BTreeMap::new(),
-                dfsgc: Some(gc),
-            };
-            store
-                .lock()
-                .await
-                .update(|state| state.replace_config(config))
-                .await
-                .unwrap();
-
-            // A concurrent pack holds GC off while its cadence advances in memory.
-            let guard = br.context.online_pack_gc_lock.clone().read_owned().await;
-            let task_br = br.clone();
-            let task_lifecycle = crate::worker_limiter::WorkerLifecycle::default();
-            let task = br
-                .context
-                .runtime
-                .spawn(async move { tick(&task_br, &task_lifecycle).await });
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while store
-                    .lock()
-                    .await
-                    .state
-                    .as_ref()
-                    .unwrap()
-                    .dfsgc
-                    .as_ref()
-                    .unwrap()
-                    .next_run
-                    <= Utc::now()
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert!(!task.is_finished());
-            let restored = ScheduleStore::load(dfs.clone()).await.unwrap();
-            assert_eq!(
-                restored
-                    .state
-                    .as_ref()
-                    .unwrap()
-                    .dfsgc
-                    .as_ref()
-                    .unwrap()
-                    .next_run,
-                previous_due
-            );
-
-            drop(guard);
-            task.await.unwrap().unwrap();
-            store.lock().await.flush().await.unwrap();
-            assert_eq!(dfs.writes.load(Ordering::Relaxed), 2);
-            let restored = ScheduleStore::load(dfs.clone()).await.unwrap();
-            assert!(
-                restored
-                    .state
-                    .as_ref()
-                    .unwrap()
-                    .dfsgc
-                    .as_ref()
-                    .unwrap()
-                    .next_run
-                    > Utc::now()
             );
         });
     }
@@ -1304,7 +1073,7 @@ mod tests {
         // PUT can replace a decodable stored schedule with an invalid cadence.
         dfs.objects.lock().unwrap().insert(
             "schedule-test/packed-backup-schedule/state.json".into(),
-            Bytes::from_static(br#"{"keyspaces":{"tenant":{"config":{"start_time":"2026-11-05T18:00:00Z","interval_minutes":0},"next_run":"2026-11-05T18:00:00Z"}}}"#),
+            Bytes::from_static(br#"{"keyspaces":{"tenant":{"config":{"start_time":"2026-11-05T18:00:00Z","interval_minutes":0},"next_run":"2026-11-05T18:00:00Z"}},"dfsgc":{"config":{"interval_minutes":1,"start_time":"2026-11-05T00:15:00Z"},"next_run":"2026-11-06T00:15:00Z"}}"#),
         );
         let (mut br, _dir) = super::super::tests::new_test_br_manager("1h");
         Arc::get_mut(&mut br.context).unwrap().dfs = dfs.clone();
@@ -1312,8 +1081,8 @@ mod tests {
         br.context.runtime.block_on(async {
             let lifecycle = crate::worker_limiter::WorkerLifecycle::default();
             for (method, body, status) in [
-                (Method::PUT, r#"{"keyspaces":{"tenant":{"start_time":"2099-11-05T18:00:00Z","interval_minutes":1}},"dfsgc":{"start_time":"2099-11-05T20:45:00Z","interval_minutes":1}}"#, StatusCode::OK),
-                (Method::PUT, r#"{"keyspaces":{"tenant":{"start_time":"2099-11-05T18:30:00Z","interval_minutes":1}},"dfsgc":{"start_time":"2099-11-05T20:15:00Z","interval_minutes":1}}"#, StatusCode::OK),
+                (Method::PUT, r#"{"keyspaces":{"tenant":{"start_time":"2099-11-05T18:00:00Z","interval_minutes":1}}}"#, StatusCode::OK),
+                (Method::PUT, r#"{"keyspaces":{"tenant":{"start_time":"2099-11-05T18:07:00Z","interval_minutes":1}}}"#, StatusCode::OK),
                 (Method::GET, "", StatusCode::OK),
                 (Method::DELETE, "", StatusCode::NO_CONTENT),
                 (Method::GET, "", StatusCode::NOT_FOUND),
@@ -1403,28 +1172,18 @@ mod tests {
                 "keyspaces": {
                     "tenant": {"interval_minutes":1,"start_time":"2099-11-05T18:00:00Z"},
                     "other": {"interval_minutes":2,"start_time":"2099-11-05T19:00:00Z"}
-                },
-                "dfsgc": {"interval_minutes":1,"start_time":"2099-11-05T20:45:00Z"}
+                }
             }"#)).await;
             assert_eq!(response.status(), StatusCode::OK);
             let original = hyper::body::to_bytes(response.into_body()).await.unwrap();
 
             // Reject the entire patch even when an earlier entry is valid.
             for body in [
-                r#"{"keyspaces":{"tenant":null},"dfsgc":{"interval_minutes":0,"start_time":"2099-11-05T20:45:00Z"}}"#,
+                r#"{"keyspaces":{"tenant":null,"zzz":{"interval_minutes":0,"start_time":"2099-11-05T18:00:00Z"}}}"#,
                 r#"{"keyspaces":{"":null}}"#,
                 r#"{"keyspaces":null}"#,
+                r#"{"dfsgc":null}"#,
                 r#"{"keyspaces":{"tenant":{"interval_minutes":2}}}"#,
-                r#"{"dfsgc":{"interval_minutes":1,"start_time":"2099-11-05T20:00:00Z"}}"#,
-                r#"{"dfsgc":{"interval_minutes":1,"start_time":"2099-11-05T20:30:00Z"}}"#,
-                r#"{"dfsgc":{"interval_minutes":1,"start_time":"2099-11-05T20:45:01Z"}}"#,
-                r#"{"dfsgc":{"interval_minutes":1,"start_time":"2099-11-05T20:45:00.001Z"}}"#,
-                r#"{"keyspaces":{"tenant":null},"dfsgc":{"interval_minutes":1,"start_time":"2099-11-05T20:45:00Z","start_time_safe_interval":"29m"}}"#,
-                r#"{"dfsgc":{"interval_minutes":1,"start_time":"2099-11-05T20:45:00Z","start_time_safe_interval":"invalid"}}"#,
-                r#"{"dfsgc":{"interval_minutes":1,"start_time":"2099-11-05T20:45:00Z","start_time_safe_interval":"1000000000d"}}"#,
-                r#"{"keyspaces":{"tenant":{"interval_minutes":1,"start_time":"2099-11-05T18:45:00Z"}}}"#,
-                r#"{"keyspaces":{"tenant":{"interval_minutes":1,"start_time":"2099-11-05T18:15:00Z"}}}"#,
-                r#"{"dfsgc":{"interval_minutes":1,"start_time":"2099-11-05T20:45:00Z","typo":1}}"#,
                 r#"{"typo":null}"#,
             ] {
                 let response = serve(br.clone(), request(Method::PATCH, body)).await;
@@ -1435,7 +1194,7 @@ mod tests {
 
             // GET sees the applied patch even when its DFS write fails.
             dfs.fail_writes.store(true, Ordering::Relaxed);
-            let deletion = r#"{"keyspaces":{"tenant":null},"dfsgc":null}"#;
+            let deletion = r#"{"keyspaces":{"tenant":null}}"#;
             let response = serve(br.clone(), request(Method::PATCH, deletion)).await;
             assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
             let response = serve(br.clone(), request(Method::GET, "")).await;
@@ -1443,7 +1202,6 @@ mod tests {
             let state: ScheduleState = serde_json::from_slice(&applied).unwrap();
             assert_eq!(state.keyspaces.len(), 1);
             assert!(state.keyspaces.contains_key("other"));
-            assert!(state.dfsgc.is_none());
             let restored = ScheduleStore::load(dfs.clone()).await.unwrap();
             assert!(restored.state.unwrap().keyspaces.contains_key("tenant"));
             dfs.fail_writes.store(false, Ordering::Relaxed);
@@ -1457,7 +1215,6 @@ mod tests {
                 ).unwrap();
                 assert_eq!(state.keyspaces.len(), 1);
                 assert!(state.keyspaces.contains_key("other"));
-                assert!(state.dfsgc.is_none());
             }
 
             let restored = ScheduleStore::load(dfs.clone()).await.unwrap();
@@ -1465,9 +1222,9 @@ mod tests {
 
             // Serialized read-modify-write preserves concurrent disjoint patches.
             let first = serve(br.clone(), request(Method::PATCH,
-                r#"{"keyspaces":{"first":{"interval_minutes":1,"start_time":"2099-11-05T18:30:00Z"}}}"#));
+                r#"{"keyspaces":{"first":{"interval_minutes":1,"start_time":"2099-11-05T18:07:00Z"}}}"#));
             let second = serve(br.clone(), request(Method::PATCH,
-                r#"{"dfsgc":{"interval_minutes":3,"start_time":"2099-11-05T20:15:00Z","start_time_safe_interval":"2d"}}"#));
+                r#"{"keyspaces":{"second":{"interval_minutes":3,"start_time":"2099-11-05T20:23:00Z"}}}"#));
             let (first, second) = tokio::join!(first, second);
             assert_eq!(first.status(), StatusCode::OK);
             assert_eq!(second.status(), StatusCode::OK);
@@ -1476,14 +1233,10 @@ mod tests {
             let state: ScheduleState = serde_json::from_slice(
                 &hyper::body::to_bytes(response.into_body()).await.unwrap(),
             ).unwrap();
-            assert_eq!(state.keyspaces.len(), 2);
+            assert_eq!(state.keyspaces.len(), 3);
+            assert_eq!(state.keyspaces["second"].config.interval_minutes, 3);
             assert!(state.keyspaces.contains_key("other"));
             assert!(state.keyspaces.contains_key("first"));
-            assert_eq!(state.dfsgc.as_ref().unwrap().config.interval_minutes, 3);
-            assert_eq!(
-                state.dfsgc.as_ref().unwrap().config.start_time_safe_interval,
-                ReadableDuration::days(2)
-            );
             let restored = ScheduleStore::load(dfs.clone()).await.unwrap();
             assert_eq!(serde_json::to_value(restored.state.unwrap()).unwrap(),
                 serde_json::to_value(state).unwrap());
@@ -1499,7 +1252,6 @@ mod tests {
                 &hyper::body::to_bytes(response.into_body()).await.unwrap(),
             ).unwrap();
             assert!(state.keyspaces.is_empty());
-            assert!(state.dfsgc.is_none());
         });
     }
 
@@ -1511,7 +1263,7 @@ mod tests {
         Arc::get_mut(&mut br.context).unwrap().dfs = dfs;
         let br = Arc::new(br);
         br.context.runtime.block_on(async {
-            assert!(packed_backups::catalog(&br).await.is_err());
+            br.context.packed_backup.ensure_catalog_loaded(br.context.dfs.as_ref()).await.unwrap_err();
             let lifecycle = WorkerLifecycle::default();
             for (method, body, status) in [
                 (Method::PUT, r#"{"keyspaces":{"tenant":{"start_time":"2099-11-05T18:00:00Z","interval_minutes":1}}}"#, StatusCode::OK),
@@ -1527,7 +1279,7 @@ mod tests {
                 assert_eq!(serve(br.clone(), req).await.status(), status);
                 tick(&br, &lifecycle).await.unwrap();
             }
-            assert!(br.context.packed_backups_loaded.get().is_none());
+            assert!(!br.context.packed_backup.is_catalog_loaded());
         });
     }
 
@@ -1541,7 +1293,7 @@ mod tests {
             let Err(_) = schedule_store(&br).await else {
                 panic!("initialization must fail");
             };
-            assert!(br.context.schedule_store.get().is_none());
+            assert!(br.context.packed_backup.schedule_store.get().is_none());
             dfs.fail_reads.store(false, Ordering::Relaxed);
             let store = schedule_store(&br).await.unwrap();
             assert!(store.lock().await.state.is_none());
@@ -1557,104 +1309,22 @@ mod tests {
         }
     }
 
-    fn gc_config(time: &str, interval_minutes: i64) -> GcScheduleConfig {
-        GcScheduleConfig {
-            interval_minutes,
-            start_time: time.parse().unwrap(),
-            start_time_safe_interval: default_gc_safe_interval(),
-        }
-    }
-
     #[test]
-    fn test_gc_protection_window_defaults_and_updates_preserve_progress() {
-        // An omitted protection window defaults to one day.
-        let mut state: ScheduleState = serde_json::from_str(
-            r#"{
-                "keyspaces": {},
-                "dfsgc": {
-                    "config": {"interval_minutes":1,"start_time":"2026-10-30T18:45:00Z"},
-                    "next_run": "2026-11-07T18:45:00Z"
-                }
-            }"#,
-        )
-        .unwrap();
-        let next_run = state.dfsgc.as_ref().unwrap().next_run;
-        assert_eq!(
-            state
-                .dfsgc
-                .as_ref()
-                .unwrap()
-                .config
-                .start_time_safe_interval,
-            ReadableDuration::days(1)
-        );
-        let patch: SchedulerPatch = serde_json::from_str(
-            r#"{"dfsgc":{"interval_minutes":1,"start_time":"2026-10-30T18:45:00Z","start_time_safe_interval":"2d"}}"#,
-        )
-        .unwrap();
-        patch.validate().unwrap();
-        state.patch_config(patch);
-        let gc = state.dfsgc.as_ref().unwrap();
-        assert_eq!(gc.next_run, next_run);
-        assert_eq!(
-            gc.config.start_time_safe_interval,
-            ReadableDuration::days(2)
-        );
-        let mut restored: ScheduleState =
-            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        let gc = restored.dfsgc.as_mut().unwrap();
-        assert_eq!(gc.claim(next_run).unwrap(), Some(next_run));
-        assert_eq!(gc.next_run, next_run + chrono::Duration::minutes(1));
-        assert_eq!(
-            gc.config.start_time_safe_interval,
-            ReadableDuration::days(2)
-        );
-
-        for interval in ["30m", "12h", "1d", "2d"] {
-            let mut config = gc_config("2026-10-30T18:45:00Z", 1);
-            config.start_time_safe_interval = interval.parse().unwrap();
-            config.validate().unwrap();
+    fn test_schedule_accepts_any_whole_minute() {
+        for minute in 0..60 {
+            let start_time = format!("2026-10-30T18:{minute:02}:00+05:30");
+            config(&start_time, 1).validate().unwrap();
         }
-        for interval in ["0s", "29m", "1000000000d"] {
-            let mut config = gc_config("2026-10-30T18:45:00Z", 1);
-            config.start_time_safe_interval = interval.parse().unwrap();
-            config.validate().unwrap_err();
+        for start_time in [
+            "2026-10-30T18:07:01Z",
+            "2026-10-30T18:07:00.001Z",
+            "2016-12-31T23:59:60Z",
+        ] {
+            config(start_time, 1).validate().unwrap_err();
         }
-    }
-
-    #[test]
-    fn test_schedule_accepts_only_expected_local_minutes() {
-        for start_minutes in [PACK_START_MINUTES, GC_START_MINUTES] {
-            for start_minute in start_minutes {
-                for hour in 0..24 {
-                    config(
-                        &format!("2026-10-30T{hour:02}:{start_minute:02}:00+05:30"),
-                        1,
-                    )
-                    .validate(&start_minutes)
-                    .unwrap();
-                }
-                for suffix in ["01Z", "00.001Z"] {
-                    config(&format!("2026-10-30T18:{start_minute:02}:{suffix}"), 1)
-                        .validate(&start_minutes)
-                        .unwrap_err();
-                }
-                for minutes in [-1, 0, i64::MAX] {
-                    config(&format!("2026-10-30T18:{start_minute:02}:00Z"), minutes)
-                        .validate(&start_minutes)
-                        .unwrap_err();
-                }
-            }
-            for minute in 0..60 {
-                assert_eq!(
-                    config(&format!("2026-10-30T18:{minute:02}:00Z"), 1)
-                        .validate(&start_minutes)
-                        .is_ok(),
-                    start_minutes.contains(&minute)
-                );
-            }
-            config("2016-12-31T23:59:60Z", 1)
-                .validate(&start_minutes)
+        for minutes in [-1, 0, i64::MAX] {
+            config("2026-10-30T18:07:00Z", minutes)
+                .validate()
                 .unwrap_err();
         }
     }
@@ -1685,39 +1355,32 @@ mod tests {
     }
 
     #[test]
-    fn test_schedule_update_preserves_other_keyspace_and_gc_progress() {
+    fn test_schedule_update_preserves_other_keyspace_progress() {
         let first = config("2026-10-30T18:00:00Z", 1);
         let second = config("2026-10-30T21:00:00+08:00", 3);
-        let gc = gc_config("2026-10-30T18:45:00Z", 1);
         let mut state = ScheduleState::default();
         state.replace_config(SchedulerConfig {
             keyspaces: BTreeMap::from([("first".into(), first), ("second".into(), second.clone())]),
-            dfsgc: Some(gc.clone()),
         });
         let now = "2026-11-05T22:00:00Z".parse().unwrap();
         for job in state.keyspaces.values_mut() {
             job.claim(now).unwrap();
         }
-        state.dfsgc.as_mut().unwrap().claim(now).unwrap();
         let second_next = state.keyspaces["second"].next_run;
-        let gc_next = state.dfsgc.as_ref().unwrap().next_run;
         let changed = config("2026-11-06T19:00:00Z", 2);
         state.replace_config(SchedulerConfig {
             keyspaces: BTreeMap::from([
                 ("first".into(), changed.clone()),
                 ("second".into(), second),
             ]),
-            dfsgc: Some(gc),
         });
         assert_eq!(
             state.keyspaces["first"].next_run,
             changed.start_time.with_timezone(&Utc)
         );
         assert_eq!(state.keyspaces["second"].next_run, second_next);
-        assert_eq!(state.dfsgc.as_ref().unwrap().next_run, gc_next);
         state.replace_config(SchedulerConfig::default());
         assert!(state.keyspaces.is_empty());
-        assert!(state.dfsgc.is_none());
     }
 
     #[test]
@@ -1729,15 +1392,12 @@ mod tests {
                 .iter()
                 .map(|name| (name.to_string(), initial.clone()))
                 .collect(),
-            dfsgc: Some(gc_config("2026-10-30T18:45:00Z", 1)),
         });
         let now = "2026-11-05T22:00:00Z".parse().unwrap();
         for job in state.keyspaces.values_mut() {
             job.claim(now).unwrap();
         }
-        state.dfsgc.as_mut().unwrap().claim(now).unwrap();
         let next_run = state.keyspaces["omitted"].next_run;
-        let gc_next_run = state.dfsgc.as_ref().unwrap().next_run;
         let patch: SchedulerPatch = serde_json::from_str(
             r#"{
             "keyspaces": {
@@ -1755,7 +1415,6 @@ mod tests {
         assert_eq!(state.keyspaces.len(), 4);
         assert_eq!(state.keyspaces["unchanged"].next_run, next_run);
         assert_eq!(state.keyspaces["omitted"].next_run, next_run);
-        assert_eq!(state.dfsgc.as_ref().unwrap().next_run, gc_next_run);
         assert!(!state.keyspaces.contains_key("removed"));
         assert!(!state.keyspaces.contains_key("missing"));
         for name in ["changed", "added"] {
@@ -1764,32 +1423,6 @@ mod tests {
                 state.keyspaces[name].config.start_time.with_timezone(&Utc)
             );
         }
-
-        // Explicitly resubmitting the GC config also preserves claimed progress.
-        state.patch_config(
-            serde_json::from_str(
-                r#"{
-            "dfsgc": {"interval_minutes":1,"start_time":"2026-10-30T18:45:00Z"}
-        }"#,
-            )
-            .unwrap(),
-        );
-        assert_eq!(state.dfsgc.as_ref().unwrap().next_run, gc_next_run);
-        state.patch_config(
-            serde_json::from_str(
-                r#"{
-            "dfsgc": {"interval_minutes":2,"start_time":"2026-11-07T19:45:00Z"}
-        }"#,
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            state.dfsgc.as_ref().unwrap().next_run,
-            "2026-11-07T19:45:00Z".parse::<DateTime<Utc>>().unwrap()
-        );
-        state.patch_config(serde_json::from_str(r#"{"dfsgc":null}"#).unwrap());
-        assert!(state.dfsgc.is_none());
-        assert_eq!(state.keyspaces["omitted"].next_run, next_run);
     }
 
     #[test]
@@ -1811,13 +1444,11 @@ mod tests {
                     )
                 })
                 .collect(),
-            dfsgc: Some(gc_config("2026-10-31T03:45:00+08:00", 2)),
         };
         let bytes = serde_json::to_vec(&config).unwrap();
         assert!(bytes.len() > 2 * 1024 * 1024);
         let decoded = read_config(Body::from(bytes)).await.unwrap();
         assert_eq!(decoded.keyspaces, config.keyspaces);
-        assert_eq!(decoded.dfsgc, config.dfsgc);
         for body in [
             r#"{"keyspaces":{"ks":{"interval_minutes":0,"start_time":"2026-10-30T18:00:00Z"}}}"#,
             r#"{"keyspaces":{"":{"interval_minutes":1,"start_time":"2026-10-30T18:00:00Z"}}}"#,

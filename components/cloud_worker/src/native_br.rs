@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod dfs_gc_worker;
 mod packed_backup_schedule;
 mod packed_backups;
 
@@ -32,6 +33,8 @@ use std::{
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use cloud_encryption::MasterKey;
+pub use dfs_gc_worker::DfsGcConfig;
+pub(crate) use dfs_gc_worker::start_dfs_gc_worker;
 use http::{Method, StatusCode, request::Parts};
 use hyper::{Body, Response};
 use kvengine::dfs::Dfs;
@@ -49,6 +52,7 @@ use native_br::{
     },
 };
 pub(crate) use packed_backup_schedule::start_packed_backup_scheduler;
+use packed_backups::PackedBackupContext;
 use pd_client::{PdClient, pd_control::PdControl};
 use serde::Deserialize;
 use tikv::storage::mvcc::TimeStamp;
@@ -818,13 +822,7 @@ pub(crate) struct BrContext {
     /// Speed is set to `f64::INFINITY` when disabled (zero overhead).
     global_limiter: Limiter,
     pub v1x_tasks: RwLock<HashMap<u64, v1x::Task>>,
-    // Loads DFS state once; the mutex serializes configuration and next-run updates.
-    schedule_store:
-        tokio::sync::OnceCell<tokio::sync::Mutex<packed_backup_schedule::ScheduleStore>>,
-    // Historical IO never holds the catalog lock or gates backup execution.
-    packed_backups: tokio::sync::Mutex<packed_backups::Catalog>,
-    packed_backups_loaded: tokio::sync::OnceCell<()>,
-    online_pack_progress: Arc<packed_backups::OnlinePackProgress>,
+    packed_backup: PackedBackupContext,
     // Packs share read guards; GC holds the exclusive write guard. Blocking
     // work owns each guard until it drains, even if its async caller stops.
     online_pack_gc_lock: Arc<tokio::sync::RwLock<()>>,
@@ -1337,7 +1335,7 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
-    /// Enable online-pack and DFS-GC schedules on the designated worker.
+    /// Enable online-pack schedules on the designated worker.
     /// Takes effect at startup. Periodic lightweight backups use
     /// `backup_interval`.
     pub packed_backup_schedule_enabled: bool,
@@ -1503,10 +1501,7 @@ impl NativeBrManager {
             object_cache,
             global_limiter,
             v1x_tasks: Default::default(),
-            schedule_store: Default::default(),
-            packed_backups: Default::default(),
-            packed_backups_loaded: Default::default(),
-            online_pack_progress: Default::default(),
+            packed_backup: PackedBackupContext::default(),
             online_pack_gc_lock: Default::default(),
         };
         if let Err(err) = context.init() {
@@ -1659,10 +1654,7 @@ impl NativeBrManager {
     /// Evict expired online backups on the BR maintenance thread, including on
     /// workers that only serve manual packs and catalog queries.
     pub(crate) fn prune_packed_backup_catalog(&self) {
-        self.context
-            .packed_backups
-            .blocking_lock()
-            .prune(Utc::now());
+        self.context.packed_backup.prune_catalog(Utc::now());
     }
 
     pub fn cleanup_expired_restores(&self) {
@@ -3572,7 +3564,8 @@ pub mod v1x {
             .spawn(async move {
                 let ts = br
                     .context
-                    .online_pack_progress
+                    .packed_backup
+                    .progress
                     .resolved_ts(br.context.pd_client.as_ref())
                     .await?;
                 Result::Ok(OnlinePackResolvedTsResponse { resolved_ts: ts })
@@ -3798,7 +3791,11 @@ pub mod v1x {
         };
         let pd_client = br_cx.pd_client.clone();
         let master_key = br_cx.master_key.clone();
-        let progress = br_cx.online_pack_progress.begin(pd_client.as_ref()).await?;
+        let progress = br_cx
+            .packed_backup
+            .progress
+            .begin(pd_client.as_ref())
+            .await?;
         let context = br_cx.clone();
         spawn_blocking(move || {
             let _progress = progress;
@@ -3830,10 +3827,7 @@ pub mod v1x {
                 .collect::<Vec<_>>();
             // Publish before releasing the frontier, even if the async caller
             // has been cancelled while this blocking operation was running.
-            context
-                .packed_backups
-                .blocking_lock()
-                .record_results(&results);
+            context.packed_backup.record_results(&results);
             Ok(results)
         })
         .await

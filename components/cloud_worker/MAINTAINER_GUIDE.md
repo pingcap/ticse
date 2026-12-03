@@ -994,24 +994,24 @@ Ordinary cluster backup requests are routed to one designated cloud worker. Its
 `BackupWorker` owns periodic and instant backups, including instant requests
 made while a client temporarily enables DFS workers. Online-pack scheduling has
 one designated owner, selected by a default-off, restart-only switch. The same
-worker can also run periodic lightweight backups. Per-keyspace and DFS-GC timing
+worker can also run periodic lightweight backups. Per-keyspace timing
 and progress are loaded once from a fixed DFS state object and shared in memory.
 A separate background scan collects the last three days of published online
 packs in a memory-only catalog; older queries read DFS without expanding it.
 Historical scan failures never block backup execution or schedule control.
 One mutex serializes configuration updates and scheduling progress. PUT replaces
 all schedules; PATCH changes only supplied entries and uses null to delete a
-named keyspace or DFS-GC schedule. Disjoint patches merge under that mutex, and
+named keyspace schedule. Disjoint patches merge under that mutex, and
 every supplied entry is validated before persistence. Failed initialization
 retries. Unchanged schedules retain progress. Runtime progress contains only
 `next_run`; execution results are logged and published manifests supply backup
 queries. Each tick attempts due keyspaces in name order in sequential groups
 of at most 1,000, with one snapshot timestamp and attempt budget per group.
-Failed groups remain due while the tick continues to later names and due GC.
+Failed groups remain due while the tick continues to later names.
 Successful keyspaces advance to the first aligned slot after `backup_ts`'s
 physical time, independent of task completion; failed ones remain due for the
 next tick.
-GC advances cadence before execution. A memory-only `changed` flag tracks unsaved
+A memory-only `changed` flag tracks unsaved
 time updates. Tick-end persistence skips unchanged state, clears the flag after
 success, and retains it after failure so a later tick retries the latest times.
 A failed write retains memory progress; after a restart the last saved times
@@ -1019,8 +1019,11 @@ may repeat an execution. There are no in-flight claim records or completion queu
 PUT, PATCH and DELETE update the cache before persisting. After a DFS error,
 the caller retries the same HTTP request to confirm durability. A failed
 PUT or PATCH preserves any pending progress flush.
-Manual and scheduled online packs take shared read guards. Scheduled DFS GC
-takes the write guard. Blocking work owns its guard through completion.
+A dedicated DFS GC thread uses the startup date’s 00:15 UTC as its cadence
+anchor. Only the dedicated `tibr` node enables GC with a positive
+`dfsgc.interval-minutes`. Load-data scale-out uses a separate worker template
+with the default interval of `0` (GC disabled).
+Manual and scheduled online packs take shared read guards. DFS GC takes the write guard. Blocking work owns its guard through completion.
 Lightweight backups and offline packs rely on the existing lifecycle retention
 window. See the [GC review decisions](../../doc/features/packed-backup-schedule.md#gc-review-decisions).
 Online packs register a PD TSO bound before selecting `backup_ts`.
@@ -1039,8 +1042,7 @@ collection, checks existing referenced objects for deletion markers without an
 age cutoff, and reports violations without repairing them. Blocking work owns
 the lock through completion, including HTTP cancellation. Collection or tag-read
 errors fail the request; missing objects and payload integrity are outside its scope.
-Its GC-only protection window defaults to one day; changes to that window
-preserve cadence progress, and each claim captures its execution options. See
+The GC thread reads its protection window at startup (default one day). See
 [schedule semantics](../../doc/features/packed-backup-schedule.md).
 
 ### API surface (conceptual)
@@ -1050,7 +1052,7 @@ preserve cadence progress, and each claim captures its execution options. See
   for DFS deletion markers. HTTP 200 contains `passed` and offending paths;
   incomplete scans fail with HTTP 500.
 - `GET /api/v1/x/packed_backup_schedule`: read configuration and next due time
-  for scheduled keyspaces and DFS GC. Optional `keyspace` filters by name.
+  for scheduled keyspaces. Optional `keyspace` filters by name.
 - `GET /api/v1/x/packed_backups` and `/api/v1/x/packed_backups/latest`:
   list published online packs with an inclusive `backup_ts >= ts` filter.
   Omitted `ts` defaults to the worker time minus 24 hours, with zero logical bits.
@@ -1078,10 +1080,9 @@ preserve cadence progress, and each claim captures its execution options. See
   backup and flush every store's WAL before returning its backup name.
 - `POST /api/v1/x/cluster/flush_wal`: flush every store's WAL explicitly.
 - `PUT/PATCH/GET/DELETE /api/v1/x/packed_backup_schedule`: replace,
-  partially update, inspect, or remove per-keyspace online-pack schedules and an independent DFS-GC
-  schedule. Each uses a positive integer `interval_minutes` and an RFC 3339
-  start time. The initial local minute is 00/30 for online pack and 15/45 for
-  DFS GC, with zero seconds. Later slots follow the interval in minutes. Changes preserve progress for unchanged cadence.
+  partially update, inspect, or remove per-keyspace online-pack schedules. Each uses a positive integer `interval_minutes` and an RFC 3339
+  start time aligned to any whole minute. Later slots follow the interval in
+  minutes. Changes preserve progress for unchanged cadence.
 
 There is no cluster DFS-worker proxy or dedicated on-demand-backup task API. A
 caller that needs temporary remote durability updates each TiKV through

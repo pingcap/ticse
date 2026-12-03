@@ -29,11 +29,64 @@ use tikv_util::box_err;
 
 use super::{
     NativeBrManager, TimeStamp,
+    packed_backup_schedule::ScheduleStore,
     v1x::{PackKeyspaceResult, PackedBackupView},
 };
 use crate::error::{Error, Result};
 
 const LOAD_PAGE_SIZE: u32 = 1000;
+
+/// Worker-local state for packed backup scheduling, publication, and queries.
+#[derive(Default)]
+pub(super) struct PackedBackupContext {
+    // Loads DFS state once; the mutex serializes configuration and next-run updates.
+    pub(super) schedule_store: tokio::sync::OnceCell<tokio::sync::Mutex<ScheduleStore>>,
+    // Historical IO never holds the catalog lock or gates backup execution.
+    catalog: tokio::sync::Mutex<Catalog>,
+    catalog_loaded: tokio::sync::OnceCell<()>,
+    pub(super) progress: Arc<OnlinePackProgress>,
+}
+
+impl PackedBackupContext {
+    /// Load history once, retrying failed scans without blocking live
+    /// publications. Queries wait for a complete scan rather than returning
+    /// a partial catalog.
+    pub(super) async fn ensure_catalog_loaded(&self, dfs: &dyn Dfs) -> Result<()> {
+        self.catalog_loaded
+            .get_or_try_init(|| async {
+                let now = Utc::now();
+                let loaded = Catalog::load(dfs, now).await?;
+                let mut catalog = self.catalog.lock().await;
+                catalog.complete_from = catalog.complete_from.max(cutoff_ts(now));
+                // Retain successful packs recorded before or during the scan.
+                for (id, backups) in loaded.keyspaces {
+                    let entries = catalog.keyspaces.entry(id).or_default();
+                    for (ts, backup) in backups {
+                        entries.entry(ts).or_insert(backup);
+                    }
+                }
+                Result::Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Record live publications on the blocking pack thread, including during
+    /// initialization.
+    pub(super) fn record_results(&self, results: &[PackKeyspaceResult]) {
+        self.catalog.blocking_lock().record_results(results);
+    }
+
+    /// Evict expired entries on the maintenance thread without loading history.
+    pub(super) fn prune_catalog(&self, now: DateTime<Utc>) {
+        self.catalog.blocking_lock().prune(now);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_catalog_loaded(&self) -> bool {
+        self.catalog_loaded.initialized()
+    }
+}
 
 /// Matching published online backups, ordered by keyspace ID and timestamp.
 #[derive(Debug, Serialize, Deserialize)]
@@ -52,34 +105,11 @@ pub struct OnlinePackResolvedTsResponse {
 /// Published online packs from the last 72 hours. This catalog is not
 /// persisted.
 #[derive(Default)]
-pub(super) struct Catalog {
+struct Catalog {
     keyspaces: BTreeMap<u32, BTreeMap<u64, PackedBackupView>>,
     // Inclusive lower bound of complete coverage after initialization. A clock
     // rollback cannot restore history excluded by initialization or pruning.
     complete_from: u64,
-}
-
-/// Load history once, retrying failed scans without blocking live publications.
-/// Queries wait for a complete scan rather than returning a partial catalog.
-pub(super) async fn catalog(br: &NativeBrManager) -> Result<&tokio::sync::Mutex<Catalog>> {
-    br.context
-        .packed_backups_loaded
-        .get_or_try_init(|| async {
-            let now = Utc::now();
-            let loaded = Catalog::load(br.context.dfs.as_ref(), now).await?;
-            let mut catalog = br.context.packed_backups.lock().await;
-            catalog.complete_from = catalog.complete_from.max(cutoff_ts(now));
-            // Retain successful packs recorded before or during the scan.
-            for (id, backups) in loaded.keyspaces {
-                let entries = catalog.keyspaces.entry(id).or_default();
-                for (ts, backup) in backups {
-                    entries.entry(ts).or_insert(backup);
-                }
-            }
-            Result::Ok(())
-        })
-        .await?;
-    Ok(&br.context.packed_backups)
 }
 
 fn cutoff_ts(now: DateTime<Utc>) -> u64 {
@@ -164,9 +194,11 @@ pub(super) async fn list(
     ids: &[u32],
     ts: u64,
 ) -> Result<ListPackedBackupResponse> {
+    let dfs = br.context.dfs.as_ref();
+    let packed_backup = &br.context.packed_backup;
     if ts >= cutoff_ts(Utc::now()) {
-        let catalog = catalog(br).await?;
-        let catalog = catalog.lock().await;
+        packed_backup.ensure_catalog_loaded(dfs).await?;
+        let catalog = packed_backup.catalog.lock().await;
         let now = Utc::now();
         // Initialization or lock contention may have aged the cursor out of
         // the cache. Fall back to DFS rather than silently skipping history.
@@ -174,14 +206,8 @@ pub(super) async fn list(
             return Ok(catalog.list(ids, ts, now));
         }
     }
-    let dfs = br.context.dfs.as_ref();
     let mut history = Catalog::load_range(dfs, ids, ts).await?;
-    let recent = br
-        .context
-        .packed_backups
-        .lock()
-        .await
-        .list(ids, ts, Utc::now());
+    let recent = packed_backup.catalog.lock().await.list(ids, ts, Utc::now());
     let bucket_prefix = format!("{}/", dfs.get_storage_name());
     for backup in recent.data {
         let entries = history.keyspaces.entry(backup.keyspace_id).or_default();
@@ -207,7 +233,11 @@ pub(super) async fn list(
 
 /// Use DFS if a clock rollback exposes history missing from the recent catalog.
 pub(super) async fn latest(br: &NativeBrManager, id: u32) -> Result<PackedBackupView> {
-    let catalog = catalog(br).await?.lock().await;
+    let packed_backup = &br.context.packed_backup;
+    packed_backup
+        .ensure_catalog_loaded(br.context.dfs.as_ref())
+        .await?;
+    let catalog = packed_backup.catalog.lock().await;
     let now = Utc::now();
     let cached = catalog.latest(id, now);
     let cutoff = cutoff_ts(now);
@@ -251,7 +281,7 @@ async fn load(dfs: &dyn Dfs, key: String, identity: (u32, u64)) -> Result<Packed
 }
 
 impl Catalog {
-    pub(super) async fn load(dfs: &dyn Dfs, now: DateTime<Utc>) -> Result<Self> {
+    async fn load(dfs: &dyn Dfs, now: DateTime<Utc>) -> Result<Self> {
         Self::load_range(dfs, &[], cutoff_ts(now)).await
     }
 
@@ -316,7 +346,7 @@ impl Catalog {
             .insert(backup.backup_ts, backup);
     }
 
-    pub(super) fn prune(&mut self, now: DateTime<Utc>) {
+    fn prune(&mut self, now: DateTime<Utc>) {
         let cutoff = cutoff_ts(now);
         self.complete_from = self.complete_from.max(cutoff);
         self.keyspaces.retain(|_, backups| {
@@ -330,7 +360,7 @@ impl Catalog {
         });
     }
 
-    pub(super) fn record_results(&mut self, results: &[PackKeyspaceResult]) {
+    fn record_results(&mut self, results: &[PackKeyspaceResult]) {
         for result in results {
             if let PackKeyspaceResult::Succeeded { backup, .. } = result {
                 if backup.backup_ts >= self.complete_from {
@@ -340,12 +370,7 @@ impl Catalog {
         }
     }
 
-    pub(super) fn list(
-        &self,
-        keyspace_ids: &[u32],
-        ts: u64,
-        now: DateTime<Utc>,
-    ) -> ListPackedBackupResponse {
+    fn list(&self, keyspace_ids: &[u32], ts: u64, now: DateTime<Utc>) -> ListPackedBackupResponse {
         let ts = ts.max(cutoff_ts(now));
         let mut data = Vec::new();
         let mut append = |backups: &BTreeMap<u64, PackedBackupView>| {
@@ -368,7 +393,7 @@ impl Catalog {
         ListPackedBackupResponse { data }
     }
 
-    pub(super) fn latest(&self, keyspace_id: u32, now: DateTime<Utc>) -> Result<PackedBackupView> {
+    fn latest(&self, keyspace_id: u32, now: DateTime<Utc>) -> Result<PackedBackupView> {
         let cutoff = cutoff_ts(now).max(self.complete_from);
         self.keyspaces
             .get(&keyspace_id)
@@ -540,7 +565,7 @@ mod tests {
         context.dfs = dfs.clone();
         context.pd_client = pd.clone();
         br.context.runtime.block_on(async {
-            let progress = &br.context.online_pack_progress;
+            let progress = &br.context.packed_backup.progress;
             let mut cursor = 0;
             let mut consumed = Vec::new();
 
@@ -607,7 +632,8 @@ mod tests {
         let key = dfs.publish(id, ts);
         let backup = load(dfs, key, (id, ts)).await.unwrap();
         br.context
-            .packed_backups
+            .packed_backup
+            .catalog
             .lock()
             .await
             .record_results(&[PackKeyspaceResult::Succeeded {
@@ -632,7 +658,8 @@ mod tests {
             };
             let mut guard = Some(
                 br.context
-                    .online_pack_progress
+                    .packed_backup
+                    .progress
                     .begin(pd.as_ref())
                     .await
                     .unwrap(),
@@ -664,8 +691,8 @@ mod tests {
                     .status(),
                 StatusCode::METHOD_NOT_ALLOWED
             );
-            assert!(br.context.schedule_store.get().is_none());
-            assert!(br.context.packed_backups_loaded.get().is_none());
+            assert!(br.context.packed_backup.schedule_store.get().is_none());
+            assert!(!br.context.packed_backup.is_catalog_loaded());
         });
     }
 
@@ -935,16 +962,16 @@ mod tests {
                 list(&br, &[1], cursor).await.unwrap().data[0].backup_ts,
                 cursor
             );
-            let cache = catalog(&br).await.unwrap();
             {
-                let mut cache = cache.lock().await;
+                let mut cache = br.context.packed_backup.catalog.lock().await;
                 cache.prune(ahead);
                 cache.prune(now);
                 assert!(!cache.keyspaces.contains_key(&1));
             }
             let resolved = br
                 .context
-                .online_pack_progress
+                .packed_backup
+                .progress
                 .resolved_ts(&pd)
                 .await
                 .unwrap();
@@ -982,7 +1009,11 @@ mod tests {
         br.context.runtime.block_on(async {
             // Recent initialization skips old manifests. Historical queries
             // must still find them without adding them to the shared cache.
-            catalog(&br).await.unwrap();
+            br.context
+                .packed_backup
+                .ensure_catalog_loaded(dfs.as_ref())
+                .await
+                .unwrap();
             let entries = list(&br, &[1, 1, 99], old).await.unwrap().data;
             assert_eq!(
                 entries.iter().map(|b| b.backup_ts).collect::<Vec<_>>(),
@@ -999,7 +1030,8 @@ mod tests {
             );
             assert_eq!(
                 br.context
-                    .packed_backups
+                    .packed_backup
+                    .catalog
                     .lock()
                     .await
                     .list(&[], 0, now)
@@ -1103,12 +1135,15 @@ mod tests {
             let backup = load(dfs.as_ref(), live_key.clone(), (1, live_ts))
                 .await
                 .unwrap();
-            br.context.packed_backups.lock().await.record_results(&[
-                PackKeyspaceResult::Succeeded {
+            br.context
+                .packed_backup
+                .catalog
+                .lock()
+                .await
+                .record_results(&[PackKeyspaceResult::Succeeded {
                     keyspace_name: backup.keyspace_name.clone(),
                     backup,
-                },
-            ]);
+                }]);
             dfs.resume_reads.notify_one();
             let response = scan.await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
@@ -1123,7 +1158,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![old, live_ts]
             );
-            assert!(br.context.packed_backups_loaded.get().is_none());
+            assert!(!br.context.packed_backup.is_catalog_loaded());
             // A later historical scan must omit a cached manifest removed by retention.
             dfs.objects.lock().unwrap().remove(&live_key).unwrap();
             let response = super::super::v1x::serve(br.clone(), request("?ts=0"))
@@ -1153,13 +1188,17 @@ mod tests {
         Arc::get_mut(&mut br.context).unwrap().dfs = dfs.clone();
         br.context.runtime.block_on(async {
             dfs.fail_lists.store(true, Ordering::Relaxed);
-            assert!(catalog(&br).await.is_err());
-            assert!(br.context.packed_backups_loaded.get().is_none());
+            br.context
+                .packed_backup
+                .ensure_catalog_loaded(dfs.as_ref())
+                .await
+                .unwrap_err();
+            assert!(!br.context.packed_backup.is_catalog_loaded());
 
             // A slow retry must allow live results to be recorded immediately.
             dfs.fail_lists.store(false, Ordering::Relaxed);
             dfs.pause_reads.store(true, Ordering::Relaxed);
-            let retry = catalog(&br);
+            let retry = br.context.packed_backup.ensure_catalog_loaded(dfs.as_ref());
             tokio::pin!(retry);
             tokio::select! {
                 result = &mut retry => panic!("history scan must pause: {}", result.is_ok()),
@@ -1169,7 +1208,7 @@ mod tests {
             // cached immediately, while older ones remain available in DFS.
             let ahead = now + chrono::Duration::days(3);
             let boundary = cutoff_ts(ahead);
-            br.context.packed_backups.lock().await.prune(ahead);
+            br.context.packed_backup.catalog.lock().await.prune(ahead);
             tokio::time::timeout(
                 std::time::Duration::from_secs(1),
                 record_publication(&br, &dfs, 2, boundary),
@@ -1179,8 +1218,8 @@ mod tests {
             let skipped_ts = old_ts + 1;
             record_publication(&br, &dfs, 1, skipped_ts).await;
             dfs.resume_reads.notify_one();
-            let catalog = retry.await.unwrap();
-            let catalog = catalog.lock().await;
+            retry.await.unwrap();
+            let catalog = br.context.packed_backup.catalog.lock().await;
             assert_eq!(catalog.complete_from, boundary);
             let listed = catalog.list(&[], 0, now);
             assert_eq!(listed.data.len(), 2);
@@ -1190,8 +1229,8 @@ mod tests {
             // After the clock rolls back, the older cached hit must not hide the newer
             // backup.
             assert_eq!(latest(&br, 1).await.unwrap().backup_ts, skipped_ts);
-            assert!(br.context.packed_backups_loaded.get().is_some());
-            assert!(br.context.schedule_store.get().is_none());
+            assert!(br.context.packed_backup.is_catalog_loaded());
+            assert!(br.context.packed_backup.schedule_store.get().is_none());
         });
     }
 
