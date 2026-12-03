@@ -1370,6 +1370,24 @@ Why:
 
 - Vector index includes versions and nulls bitmap to represent deletions.
 - SnapVersion tracks the visibility horizon for the index.
+- Vector hit projection selects the newest version of each handle at or before `read_ts`,
+  retaining delete markers for outer MVCC filtering. L0/L1 files beyond the
+  index SnapVersion are excluded; L2 files remain snapshot-pinned.
+- ANN selection retains its existing top-k policy; filter its selected hits
+  against the owning snapshot's half-open inner row-key range before projection.
+  A split can retain a shared index while dropping the other child's base files.
+  Columnar GC can also remove the last physical row for an indexed handle.
+  Projection skips exact misses and keeps ANN values aligned with matched rows.
+- Sorted hits prune files by inclusive key bounds, then append selected physical
+  rows directly from per-file column packs, coalescing contiguous runs. Only
+  files with selected rows acquire accessors. Accessors retain their pack across
+  batches while the file can supply later hits.
+  Exhausted files release buffers immediately after their final selected run,
+  including when winners from overlapping files interleave. A single synchronous
+  source reuses its full table reader with exact handle checks. Column IO runs on
+  the caller's executor with bounded concurrency.
+- Pack segment-cache refills invalidate the old cache range before awaiting IO,
+  so partial writes cannot publish modified bytes under the previous identity.
 
 Why:
 

@@ -549,10 +549,7 @@ impl PeerStorage {
         if apply_state.applied_index > 0 {
             let mut meta = load_engine_meta(&engines.raft, store_id, peer_id).unwrap();
             if let Some(edge) = RecoveryDependency::from_meta(&meta, meta.id) {
-                if engines
-                    .raft
-                    .add_dependent(edge.parent.id, edge.dependent.id)
-                {
+                if engines.raft.add_dependent(edge.split_dependency()) {
                     edge.log(store_id, "recovered", "peer_open");
                 }
             }

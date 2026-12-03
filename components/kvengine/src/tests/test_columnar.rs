@@ -2145,6 +2145,128 @@ fn build_test_vector_index_file(file_id: u64, table_id: i64) -> (VectorIndexFile
 }
 
 #[test]
+fn test_split_shared_vector_index_filters_hits_before_projection_lookup() {
+    use crate::table::columnar::{
+        ColumnarFileBuilder, ColumnarTableBuildOptions, ColumnarTableBuilder,
+    };
+
+    ::test_util::init_log_for_test();
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let table_id = 42;
+    let shard_id = prepare_table_region(&engine, &apply_tx, KEYSPACE_ID, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let vector_id = allocate_id();
+    let (index, index_data) = build_test_vector_index_file(vector_id, table_id);
+    let stored_schema = Schema::new(
+        new_schema(table_id, false)
+            .to_schema_buf()
+            .retain_columns(|column| column.get_column_id() == 2),
+    );
+
+    // Install two disjoint columnar files and an index spanning both.
+    let mut levels = ColumnarLevels::new();
+    for start in [0_i64, 2] {
+        let file_id = allocate_id();
+        let mut block = Block::new(&stored_schema);
+        for handle in start..start + 2 {
+            block.handles.push_value(&handle.to_le_bytes());
+            block.versions.push_version(1, false);
+            block.columns[0].push_value(handle.to_string().as_bytes());
+        }
+        let mut table = ColumnarTableBuilder::new(
+            stored_schema.clone(),
+            ColumnarTableBuildOptions::default(),
+            None,
+            file_id,
+            2,
+        );
+        assert_eq!(table.append_block(&block, 0), 2);
+        let mut builder = ColumnarFileBuilder::new(file_id, Some(1.into()), None);
+        builder.add_table(table);
+        let data = Bytes::from(builder.build().0);
+        let opts = dfs::Options::default().with_type(FileType::Columnar);
+        block_on(engine.fs.create(file_id, data.clone(), opts)).unwrap();
+        let file = Arc::new(InMemFile::new(file_id, data));
+        levels.add_file(
+            2,
+            ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap(),
+        );
+    }
+    let opts = dfs::Options::default().with_type(FileType::VectorIndex);
+    block_on(engine.fs.create(vector_id, index_data, opts)).unwrap();
+    levels.l2_snap_version = 1.into();
+    let mut indexes = VectorIndexes::default();
+    indexes.add_index_file(index);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_columnar_levels(levels);
+    builder.set_vector_indexes(indexes);
+    builder.set_columnar_table_ids(vec![table_id]);
+    shard.set_data(builder.build());
+
+    // Split between the base files and read both children without an MVCC range
+    // bound.
+    let split_key = [keyspace_prefix(KEYSPACE_ID), encode_row_key(table_id, 2)].concat();
+    let left_id = 20;
+    Splitter::new(vec![], shard.id_ver(), left_id, apply_tx)
+        .split(split_key, vec![left_id, shard_id]);
+    let mut vector = tipb::ColumnInfo::new();
+    vector.set_column_id(1);
+    vector.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+    let mut ann = tipb::AnnQueryInfo::new();
+    ann.set_distance_metric(tipb::VectorDistanceMetric::Cosine);
+    ann.set_column(vector.clone());
+    let ann = Arc::new(ann);
+    for (child_id, start) in [(left_id, 0_i64), (shard_id, 2)] {
+        let child = engine.get_shard(child_id).unwrap();
+        let data = child.get_data();
+        assert_eq!(data.col_levels.levels[2].files.len(), 1);
+        assert_eq!(
+            data.vector_indexes.get(table_id, 1, 1).unwrap().files[0].file_id(),
+            vector_id
+        );
+        let snap = child.new_snap_access();
+        for with_payload in [false, true] {
+            let mut schema = stored_schema
+                .to_schema_buf()
+                .retain_columns(|_| with_payload);
+            Arc::make_mut(&mut schema.inner)
+                .columns
+                .insert(0, vector.clone());
+            let schema = Schema::new(schema);
+            let mut reader = snap
+                .new_vector_index_reader(
+                    table_id,
+                    1,
+                    1,
+                    &[0.0, 1.0, 2.0],
+                    4,
+                    schema,
+                    u64::MAX,
+                    None,
+                    None,
+                    ann.clone(),
+                )
+                .unwrap()
+                .unwrap();
+            block_on(reader.set_unbounded_handle_range()).unwrap();
+            let output = block_on(reader.read_all());
+            assert_eq!(output.length(), 2);
+            for row in 0..2 {
+                let handle = start + row as i64;
+                assert_eq!(output.handles.get_int_handle_value(row), handle);
+                if with_payload {
+                    assert_eq!(
+                        output.get_column(2).get_not_null_value(row),
+                        handle.to_string().as_bytes()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_store_usage_stats_excludes_vector_from_row_size() {
     ::test_util::init_log_for_test();
     let keyspace_id = 1;

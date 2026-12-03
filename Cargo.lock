@@ -2342,7 +2342,9 @@ dependencies = [
  "crc32c",
  "crc32fast",
  "dashmap 5.5.3",
+ "dfs_gc",
  "encryption_conf_change",
+ "engine_traits",
  "fail 0.5.0",
  "file_system",
  "flate2",
@@ -2396,6 +2398,7 @@ dependencies = [
  "toml",
  "tracker",
  "url",
+ "uuid 0.8.2",
  "workspace-hack",
  "yatp",
 ]
@@ -2858,6 +2861,7 @@ dependencies = [
  "cloud_encryption",
  "cloud_worker",
  "colored",
+ "dfs_gc",
  "encryption_conf_change",
  "engine_traits",
  "futures 0.3.28",
@@ -3174,6 +3178,33 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.107",
+]
+
+[[package]]
+name = "dfs_gc"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "engine_traits",
+ "futures 0.3.28",
+ "hyper 0.14.26",
+ "kvengine",
+ "kvenginepb",
+ "kvproto",
+ "native_br",
+ "pd_client",
+ "protobuf 2.8.0",
+ "security",
+ "serde",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "tempfile",
+ "tikv_util",
+ "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
