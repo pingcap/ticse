@@ -2162,6 +2162,7 @@ impl<E: Engine> Endpoint<E> {
                 remote_dispatch_precharge_bytes,
             );
 
+            tracker.on_slow_down();
             tracker.on_begin_all_items();
 
             loop {
