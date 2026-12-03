@@ -422,7 +422,7 @@ mod tests {
         // test iterator.
         let mut iter = skl_ext.new_iterator(false);
         let mut count = 0;
-        iter.rewind();
+        iter.rewind().unwrap();
         let mut prev_key = vec![];
         let mut prev_version = 0;
         while iter.valid() {
@@ -435,13 +435,13 @@ mod tests {
             }
             prev_key = key.to_vec();
             prev_version = iter.value().version;
-            iter.next_all_version();
+            iter.next_all_version().unwrap();
         }
         assert_eq!(count, 9);
 
         fn collect_entries(iterator: &mut dyn Iterator) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
             let mut entries = Vec::new();
-            iterator.rewind();
+            iterator.rewind().unwrap();
             while iterator.valid() {
                 let value = iterator.value();
                 entries.push((
@@ -449,7 +449,7 @@ mod tests {
                     value.version,
                     value.get_value().to_vec(),
                 ));
-                iterator.next_all_version();
+                iterator.next_all_version().unwrap();
             }
             entries
         }

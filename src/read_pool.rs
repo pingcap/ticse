@@ -48,7 +48,10 @@ use yatp::{
 use self::metrics::*;
 use crate::{
     config::{UNIFIED_READPOOL_MIN_CONCURRENCY, UnifiedReadPoolConfig},
-    storage::kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
+    storage::{
+        kv::{Engine, FlowStatsReporter, destroy_tls_engine, set_tls_engine},
+        metrics::set_tls_has_read_stats_ticker,
+    },
 };
 
 // the duration to check auto-scale unified-thread-pool's thread
@@ -1700,6 +1703,7 @@ pub fn build_yatp_read_pool<E: Engine, R: FlowStatsReporter>(
             let engine = raftkv.lock().unwrap().clone();
             set_tls_engine(engine);
             set_io_type(IoType::ForegroundRead);
+            set_tls_has_read_stats_ticker(true);
         })
         .before_stop(|| unsafe {
             destroy_tls_engine::<E>();
@@ -5090,5 +5094,25 @@ mod tests {
         }
 
         assert_eq!(runner.cur_thread_count, core_thread_count);
+    }
+
+    #[test]
+    fn test_yatp_read_pool_disables_inline_sync_read_stats_take() {
+        use crate::storage::metrics;
+
+        let config = UnifiedReadPoolConfig {
+            min_thread_count: 1,
+            max_thread_count: 1,
+            ..Default::default()
+        };
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(&config, DummyReporter, engine, None);
+        block_on(pool.handle().spawn_handle(
+            async { assert!(metrics::tls_has_read_stats_ticker()) },
+            CommandPri::Normal,
+            DEFAULT_KEYSPACE_ID,
+            1,
+        ))
+        .unwrap();
     }
 }

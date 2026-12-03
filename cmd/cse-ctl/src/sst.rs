@@ -337,13 +337,13 @@ fn print_raw_cf_dump_body(tbl: &SsTable, indent: usize) {
 fn collect_write_cf_dump(tbl: &SsTable) -> WriteCfDumpResult {
     let mut iter = tbl.new_iterator(false, true);
     let mut result = WriteCfDumpResult::default();
-    iter.rewind();
+    iter.rewind().expect("read SST dump");
     while iter.valid() {
         collect_current_write_cf_entry(&mut result, iter.key(), iter.value());
-        while iter.next_version() {
+        while iter.next_version().expect("read SST dump") {
             collect_current_write_cf_entry(&mut result, iter.key(), iter.value());
         }
-        iter.next();
+        iter.next().expect("read SST dump");
     }
     result
 }
@@ -351,13 +351,13 @@ fn collect_write_cf_dump(tbl: &SsTable) -> WriteCfDumpResult {
 fn collect_raw_cf_dump(tbl: &SsTable) -> Vec<RawCfDumpEntry> {
     let mut iter = tbl.new_iterator(false, true);
     let mut entries = Vec::new();
-    iter.rewind();
+    iter.rewind().expect("read SST dump");
     while iter.valid() {
         entries.push(raw_cf_dump_entry(iter.key(), iter.value()));
-        while iter.next_version() {
+        while iter.next_version().expect("read SST dump") {
             entries.push(raw_cf_dump_entry(iter.key(), iter.value()));
         }
-        iter.next();
+        iter.next().expect("read SST dump");
     }
     entries
 }

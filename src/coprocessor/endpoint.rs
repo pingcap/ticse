@@ -51,7 +51,7 @@ use resource_control::{
     ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{
-    FutureExt, ResourceTagFactory, record_logical_read_bytes, record_network_in_bytes,
+    FutureExt, ResourceTagFactory, TagInfos, record_logical_read_bytes, record_network_in_bytes,
     record_network_out_bytes,
 };
 use security::SecurityManager;
@@ -63,7 +63,6 @@ use tidb_query_common::{
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
-    codec::bytes::encode_bytes,
     config::VersionTrack,
     cpu_observe::CpuObserveFuture,
     deadline::{Deadline, set_deadline_exceeded_busy_error, timeout_at},
@@ -117,6 +116,24 @@ mod analyze_batch;
 mod unary;
 
 use unary::ReadPoolSubmission;
+
+/// Retains key ranges only for user reads with load-based split enabled.
+fn new_cop_resource_tag(
+    req_ctx: &ReqContext,
+    req_tag: ReqTag,
+    load_based_split_enabled: bool,
+) -> TagInfos {
+    let ranges = if load_based_split_enabled && is_user_read_req(req_tag) {
+        req_ctx
+            .ranges
+            .iter()
+            .map(|range| (range.get_start().to_vec(), range.get_end().to_vec()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    TagInfos::from_rpc_context_with_key_ranges(&req_ctx.context, ranges)
+}
 
 // Minimum interval between warning logs about additional CPU token checks.
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
@@ -1875,6 +1892,9 @@ pub struct RemoteCopScanStats {
     pub total_keys: u64,
     pub processed_bytes: u64,
     pub total_bytes: u64,
+    /// Read flow from the write and default CFs, as reported by local reads.
+    pub read_keys: u64,
+    pub read_bytes: u64,
 }
 
 /// Successful remote coprocessor response and its undiscounted scan work.
@@ -2281,12 +2301,16 @@ fn remote_cop_exec_details(
 
     let mut storage_stats = Statistics::default();
     handler.collect_scan_statistics(&mut storage_stats);
+    let mut read_flow = storage_stats.write.flow_stats.clone();
+    read_flow.add(&storage_stats.data.flow_stats);
     let scan_stats = RemoteCopScanStats {
         request_kind,
         processed_keys: storage_stats.write.processed_keys as u64,
         total_keys: storage_stats.write.total_op_count() as u64,
         processed_bytes: storage_stats.processed_size as u64,
         total_bytes: storage_stats.total_size as u64,
+        read_keys: read_flow.read_keys as u64,
+        read_bytes: read_flow.read_bytes as u64,
     };
 
     let mut detail_v2 = ScanDetailV2::default();
@@ -4054,6 +4078,46 @@ mod tests {
 
             assert_eq!(result.scan_stats.request_kind, expected_kind);
         }
+    }
+
+    #[test]
+    fn test_remote_cop_read_flow_excludes_skipped_versions_and_lock_reads() {
+        struct ScanFixture(Statistics);
+
+        #[async_trait]
+        impl RequestHandler for ScanFixture {
+            async fn handle_request(&mut self) -> Result<HandlerOutput> {
+                Ok(HandlerOutput::ready(coppb::Response::default()))
+            }
+
+            fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
+                dest.add(&self.0);
+            }
+        }
+
+        let mut stats = Statistics {
+            processed_size: 481,
+            total_size: 2049,
+            ..Default::default()
+        };
+        stats.write.processed_keys = 4;
+        stats.write.next = 25;
+        stats.write.flow_stats.read_keys = 4;
+        stats.write.flow_stats.read_bytes = 192;
+        stats.data.flow_stats.read_keys = 2;
+        stats.data.flow_stats.read_bytes = 31;
+        stats.lock.next = 10;
+        stats.lock.flow_stats.read_keys = 3;
+        stats.lock.flow_stats.read_bytes = 800;
+
+        let (details, scan) =
+            remote_cop_exec_details(&mut ScanFixture(stats), RemoteCopRequestKind::Select, 0);
+        assert_eq!((scan.read_keys, scan.read_bytes), (6, 223));
+        let ru = details.get_scan_detail_v2();
+        assert_eq!(ru.get_processed_versions(), 4);
+        assert_eq!(ru.get_processed_versions_size(), 240);
+        assert_eq!(ru.get_total_versions(), 25);
+        assert_eq!(ru.get_total_versions_size(), 1024);
     }
 
     #[test]
@@ -8541,5 +8605,19 @@ mod tests {
         let response = block_on(endpoint.parse_and_handle_unary_request(request, None));
         assert!(!response.get_other_error().is_empty());
         assert_eq!(worker.bodies("/coprocessor").len(), 1);
+    }
+
+    #[test]
+    fn test_cop_resource_tag_gates_key_ranges_on_load_based_split() {
+        let mut context = kvrpcpb::Context::default();
+        context.set_region_id(11);
+        context.set_resource_group_tag(b"rg-cop".to_vec());
+        let req_ctx = crate::coprocessor::tests::req_ctx(context, &[(b"a", b"z")], false);
+        let baseline = TagInfos::from_rpc_context(&req_ctx.context);
+        for (req_tag, enabled) in [(ReqTag::select, false), (ReqTag::analyze_table, true)] {
+            assert_eq!(new_cop_resource_tag(&req_ctx, req_tag, enabled), baseline);
+        }
+        let enabled = new_cop_resource_tag(&req_ctx, ReqTag::select, true);
+        assert_eq!(enabled.raw_key_ranges(), [(b"a".to_vec(), b"z".to_vec())]);
     }
 }

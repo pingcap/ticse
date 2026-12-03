@@ -622,7 +622,8 @@ Why:
   [BlockIterator](src/table/sstable/block_iterator.rs) owns the loaded body,
   parsing and cursor; table navigation uses block operations, not byte offsets.
 - ConcatIterator stitches files in a level that are already non-overlapping.
-- MergeIterator merges multiple sorted iterators into one stream.
+- MergeIterator merges multiple sorted iterators into one stream. Navigation
+  returns a `Result`; discard the cursor on error because a child may have moved.
 
 ### 9.2 Version Iteration
 
@@ -1799,7 +1800,7 @@ Why:
   while reads already holding loading locks and full quota finish; later reads
   do not extend that batch. After a final reclaim, exhaustion aborts at the handler
   boundary, releasing request guards and returning a retryable quota error
-  instead of returning an error into infallible SST iterators. Legacy synchronous
+  before SST block navigation. Legacy synchronous
   reads retain their quota wait. RSS pressure rejects new worker requests and
   bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
 - SST request prefetch reserves the whole missing batch before IO. Prefetch, handles

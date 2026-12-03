@@ -110,10 +110,7 @@ impl TableIterator {
     #[maybe_async::both]
     async fn set_block(&mut self, b_pos: i32) -> bool {
         self.b_pos = b_pos;
-        // Panic on a block-load I/O error instead of swallowing it: the iterator
-        // stack above has no error channel, so returning would read as EOF and
-        // silently truncate the scan into a partial result set. A panic fails the
-        // request so it retries on another replica.
+        // A failed block load must stop the replica before it can serve a partial scan.
         self.t
             .load_current_data_block(
                 &self.idx,
@@ -382,12 +379,13 @@ impl TableIterator {
 #[maybe_async::async_trait]
 impl table::Iterator for TableIterator {
     #[maybe_async]
-    async fn next(&mut self) {
+    async fn next(&mut self) -> table::Result<()> {
         if !self.reversed {
             self.next_inner().await;
         } else {
             self.prev_inner().await;
         }
+        Ok(())
     }
 
     // Note: when `is_next_sync` is true, the next `next()` must be valid (i.e.,
@@ -405,12 +403,12 @@ impl table::Iterator for TableIterator {
     }
 
     #[maybe_async]
-    async fn next_version(&mut self) -> bool {
+    async fn next_version(&mut self) -> table::Result<bool> {
         if self.bi.old_version() == 0 {
-            return false;
+            return Ok(false);
         }
         if self.iter_state == IterState::OldVersioDone {
-            return false;
+            return Ok(false);
         }
         let mut same_old_key = self.same_old_key();
         if !same_old_key && self.can_reuse_next_old_key() {
@@ -433,19 +431,15 @@ impl table::Iterator for TableIterator {
                 // the last value without decoding and restoring another entry.
                 if !self.old_bi.next_key_equals(self.key()) {
                     self.iter_state = IterState::OldVersioDone;
-                    return false;
+                    return Ok(false);
                 }
                 self.old_bi.next();
             }
             self.iter_state = IterState::OldVersion;
-            return true;
+            return Ok(true);
         }
         self.err = self.seek_old_block().await;
-        // Same fail-stop rule as set_block, for the old-version block. A
-        // load_old_block error reaches here as self.err, and this assert
-        // panics on it instead of continuing. The old-version path has no
-        // error channel either, so continuing would silently drop the older
-        // version and return a wrong result.
+        // Historical block reads follow the same fail-stop policy as current blocks.
         assert!(
             self.err.is_none(),
             "failed to seek old-version block: err={:?}, table_id={}, key={:?}, b_pos={}, old_b_pos={}, bi.old_ver={}, old_bi.ver={}, old_bi.err={:?}",
@@ -458,7 +452,7 @@ impl table::Iterator for TableIterator {
             self.old_bi.version(),
             self.old_bi.error(),
         );
-        true
+        Ok(true)
     }
 
     fn is_next_version_sync(&self) -> bool {
@@ -472,21 +466,23 @@ impl table::Iterator for TableIterator {
     }
 
     #[maybe_async]
-    async fn rewind(&mut self) {
+    async fn rewind(&mut self) -> table::Result<()> {
         if !self.reversed {
             self.seek_to_first().await;
         } else {
             self.seek_to_last().await;
         }
+        Ok(())
     }
 
     #[maybe_async]
-    async fn seek(&mut self, key: InnerKey<'_>) {
+    async fn seek(&mut self, key: InnerKey<'_>) -> table::Result<()> {
         if !self.reversed {
             self.seek_inner(key).await;
         } else {
             self.seek_for_prev(key).await;
         }
+        Ok(())
     }
 
     fn is_cf_sync(&self, cf: usize) -> bool {
