@@ -180,6 +180,7 @@ impl EngineCore {
             free_tx,
             loaded: std::sync::atomic::AtomicBool::new(false),
             file_locks,
+            retired_files: Mutex::default(),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             ks_safepoint_v2: None,
             cluster_gc_states,

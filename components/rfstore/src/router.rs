@@ -246,6 +246,7 @@ impl RaftRouter {
     pub fn ask_load_split(
         &self,
         region_id: u64,
+        peer_id: u64,
         region_epoch: RegionEpoch,
         split_key: Key,
     ) -> bool {
@@ -255,7 +256,7 @@ impl RaftRouter {
                 region_epoch,
                 split_keys: vec![split_key.into_encoded()],
                 callback: Callback::None,
-                source: SplitSource::Load,
+                source: SplitSource::Load { peer_id },
             }),
         )
     }
@@ -470,7 +471,7 @@ mod tests {
         let mut epoch = RegionEpoch::default();
         epoch.set_version(7);
 
-        assert!(router.ask_load_split(42, epoch.clone(), Key::from_encoded(b"k".to_vec())));
+        assert!(router.ask_load_split(42, 12, epoch.clone(), Key::from_encoded(b"k".to_vec())));
         let (region_id, msg) = peer_receiver.try_recv().unwrap();
         assert_eq!(region_id, 42);
         match *msg {
@@ -483,12 +484,12 @@ mod tests {
                 assert_eq!(region_epoch, epoch);
                 assert_eq!(split_keys, vec![b"k".to_vec()]);
                 assert!(matches!(callback, Callback::None));
-                assert_eq!(source, SplitSource::Load);
+                assert_eq!(source, SplitSource::Load { peer_id: 12 });
             }
             _ => panic!("unexpected peer message"),
         }
 
         drop(peer_receiver);
-        assert!(!router.ask_load_split(42, epoch, Key::from_encoded(b"k".to_vec())));
+        assert!(!router.ask_load_split(42, 12, epoch, Key::from_encoded(b"k".to_vec())));
     }
 }

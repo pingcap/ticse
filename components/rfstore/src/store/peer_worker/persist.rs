@@ -92,6 +92,7 @@ pub struct PersistBatch {
     readies: Vec<PersistReady>,
     raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     remove_dependents: Vec<DependencyRelease>,
+    maintenance_entries: Vec<(u64, u64)>,
     barrier: Option<BarrierReason>,
 }
 
@@ -101,6 +102,7 @@ pub(super) struct PersistBatchParts {
     pub(super) readies: Vec<PersistReady>,
     pub(super) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(super) remove_dependents: Vec<DependencyRelease>,
+    pub(super) maintenance_entries: Vec<(u64, u64)>,
     pub(super) barrier: Option<BarrierReason>,
 }
 
@@ -135,10 +137,13 @@ impl PersistBatch {
     /// Includes notification-only and dependency-only work, and explicit
     /// fences.
     pub fn has_work(&self) -> bool {
-        !self.raft_wb.is_empty()
-            || !self.readies.is_empty()
-            || !self.remove_dependents.is_empty()
-            || self.barrier.is_some()
+        !self.readies.is_empty() || self.has_non_ready_work()
+    }
+
+    /// Writes, deferred releases, and fences stay batched on the main worker
+    /// when it considers handing off an inbox.
+    pub(super) fn has_non_ready_work(&self) -> bool {
+        !self.raft_wb.is_empty() || !self.remove_dependents.is_empty() || self.barrier.is_some()
     }
 
     /// Appends one peer's log, accepting only the understood entry permission.
@@ -154,9 +159,50 @@ impl PersistBatch {
     ) -> i64 {
         if let Some(reason) = BarrierReason::for_entry(entry) {
             self.require_barrier(reason);
+        } else if ProposalContext::is_independent_switch(&entry.context) {
+            crate::store::metrics::PERMITTED_SWITCH_APPENDS.inc();
         }
         self.raft_wb
             .append_raft_log(peer_id, region_id, keyspace_id, entry)
+    }
+
+    /// Appends a maintenance log eligible for cross-peer reordering. The caller
+    /// checks the full payload, region epoch and recovery edges on this
+    /// replica.
+    pub(in crate::store) fn append_reorder_eligible_maintenance(
+        &mut self,
+        peer_id: u64,
+        region_id: u64,
+        keyspace: u32,
+        entry: &Entry,
+    ) {
+        self.maintenance_entries.push((peer_id, entry.index));
+        self.raft_wb
+            .append_raft_log(peer_id, region_id, keyspace, entry);
+    }
+
+    /// Persist only this peer's manifest, keeping full and diff records in the
+    /// same scheduling unit as its Raft progress.
+    pub(in crate::store) fn write_peer_maintenance_meta(
+        &mut self,
+        raft: &rfengine::RfEngine,
+        peer: u64,
+        meta: &ShardMeta,
+        cs: &kvenginepb::ChangeSet,
+        cfg: &crate::store::Config,
+    ) {
+        if cfg.enable_kv_engine_meta_diff {
+            crate::store::write_engine_meta_diff(
+                raft,
+                &mut self.raft_wb,
+                peer,
+                meta,
+                Some(cs),
+                cfg.kv_engine_meta_diff_rewrite_percent,
+            );
+        } else {
+            crate::store::write_engine_meta(&mut self.raft_wb, peer, meta);
+        }
     }
 
     /// Writes the ordinary Raft progress record for this peer only.
@@ -187,9 +233,13 @@ impl PersistBatch {
             peer_id,
             keyspace_id: _,
             ready_number: _,
+            check_merge_after_persist,
             _commit_idx: _,
             raft_messages,
         } = &ready;
+        if *check_merge_after_persist {
+            self.require_barrier(BarrierReason::Merge);
+        }
         if raft_messages.iter().any(|message| {
             message.region_id != *region_id || message.get_from_peer().id != *peer_id
         }) {
@@ -205,12 +255,24 @@ impl PersistBatch {
         self.remove_dependents.push(release);
     }
 
+    /// Writes a single peer's batch and returns its persistence
+    /// acknowledgement.
+    #[cfg(test)]
+    pub(crate) fn persist_single_ready(self, engine: &rfengine::RfEngine) -> PersistReady {
+        use std::convert::TryInto;
+
+        let [ready]: [PersistReady; 1] = self.readies.try_into().expect("expected one Ready");
+        engine.write(self.raft_wb).unwrap();
+        ready
+    }
+
     pub(super) fn into_parts(self) -> PersistBatchParts {
         let Self {
             raft_wb,
             readies,
             raft_wb_entry_trackers,
             remove_dependents,
+            maintenance_entries,
             barrier,
         } = self;
         PersistBatchParts {
@@ -218,6 +280,7 @@ impl PersistBatch {
             readies,
             raft_wb_entry_trackers,
             remove_dependents,
+            maintenance_entries,
             barrier,
         }
     }
@@ -382,6 +445,7 @@ mod tests {
                     peer_id: 10,
                     keyspace_id: 42,
                     ready_number: 1,
+                    check_merge_after_persist: false,
                     _commit_idx: 0,
                     raft_messages: vec![message],
                 },

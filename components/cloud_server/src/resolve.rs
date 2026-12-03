@@ -117,7 +117,9 @@ where
     type Task = Task;
     fn run(&mut self, task: Task) {
         let store_id = task.store_id;
+        let timer = ADDRESS_RESOLVE_HISTOGRAM.start_timer();
         let resp = self.resolve(store_id);
+        timer.observe_duration();
         (task.cb)(resp)
     }
 }

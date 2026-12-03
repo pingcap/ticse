@@ -216,6 +216,7 @@ impl ConfigManager for KvEngineConfigManager {
         let update_compaction_old_data_opts = change.contains_key("compaction_old_data_ratio")
             || change.contains_key("compaction_old_data_size");
         let update_file_gc_ratio_opts = change.contains_key("file_gc_compaction_ratio")
+            || change.contains_key("file_gc_l1_input_reclaim_ratio")
             || change.contains_key("file_gc_compaction_max_overlap_ratio");
         let update_file_gc_trigger_interval =
             change.contains_key("file_gc_compaction_min_interval");
@@ -238,6 +239,8 @@ impl ConfigManager for KvEngineConfigManager {
             let cfg = self.config.value();
             self.opts
                 .set_file_gc_compaction_ratio(cfg.file_gc_compaction_ratio);
+            self.opts
+                .set_file_gc_l1_input_reclaim_ratio(cfg.file_gc_l1_input_reclaim_ratio);
             self.opts
                 .set_file_gc_compaction_max_overlap_ratio(cfg.file_gc_compaction_max_overlap_ratio);
         }
@@ -887,6 +890,13 @@ mod tests {
         assert_eq!(track.value().file_gc_compaction_max_overlap_ratio, 10.0);
         assert_eq!(opts.file_gc_compaction_ratio(), 0.5);
         assert_eq!(opts.file_gc_compaction_max_overlap_ratio(), 10.0);
+        // Changing only the input threshold must also refresh the candidate hint.
+        let mut entry_cfg = new_cfg.clone();
+        entry_cfg.file_gc_l1_input_reclaim_ratio = 0.25;
+        opts.set_file_gc_compaction_config_changed_at(0);
+        manager.dispatch(new_cfg.diff(&entry_cfg)).unwrap();
+        assert_eq!(opts.file_gc_l1_input_reclaim_ratio(), 0.25);
+        assert_ne!(opts.file_gc_compaction_config_changed_at(), 0);
     }
 
     #[test]

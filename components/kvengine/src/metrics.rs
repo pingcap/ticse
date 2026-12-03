@@ -65,6 +65,20 @@ pub(crate) fn flush_engine_metrics(stats: &StoreUsageStats) {
     ENGINE_IA_SST_TABLES.set(stats.ia.num_tables as i64);
 }
 
+lazy_static! {
+    pub static ref FTS_PREPARED_DOC_CACHE_LIVE_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_fts_prepared_doc_cache_live_bytes",
+        "Accounted retained FTS documents, including evicted documents pinned by readers"
+    )
+    .unwrap();
+    pub static ref FTS_PREPARED_DOC_CACHE_EVENTS: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_fts_prepared_doc_cache_events_total",
+        "Prepared FTS document cache events, buffered per reader",
+        &["event"]
+    )
+    .unwrap();
+}
+
 make_static_metric! {
     pub label_enum WriteFlowType {
         keys,
@@ -607,17 +621,6 @@ lazy_static! {
         linear_buckets(50.0, 2.0, 25).unwrap()
     )
     .unwrap();
-    pub static ref COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM: Histogram = register_histogram!(
-        "kv_engine_columnar_fetch_snapshot_duration_seconds",
-        "Bucketed histogram of columnar fetch snapshot duration",
-        exponential_buckets(0.1, 2.0, 20).unwrap()
-    )
-    .unwrap();
-    pub static ref COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER: Counter = register_counter!(
-        "kv_engine_columnar_fetch_snapshot_retry_count",
-        "Count of columnar fetch snapshot retry",
-    )
-    .unwrap();
 
     pub static ref ENGINE_INGEST_LEVEL_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_ingest_level",
@@ -625,15 +628,7 @@ lazy_static! {
         vec![0.0, 1.0, 2.0, 3.0]
     ).unwrap();
 
-    pub static ref ENGINE_PREPARE_LOAD_REMOTE_FILE: IntCounter = register_int_counter!(
-        "kv_engine_prepare_load_remote_file",
-        "Total number of remote files loaded during preparing changeset"
-    ).unwrap();
 
-    pub static ref ENGINE_PREPARE_USE_LOCAL_FILE: IntCounter = register_int_counter!(
-        "kv_engine_prepare_use_local_file",
-        "Total number local file hit during preparing changeset"
-    ).unwrap();
 
     pub static ref ENGINE_SST_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(
         "kv_engine_sst_crypt_duration_seconds",
@@ -680,6 +675,16 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction result",
         &["result"]
     ).unwrap();
+    pub static ref ENGINE_COLUMNAR_SYNC_BYTES_TOTAL: IntCounter = register_int_counter!(
+        "kv_engine_columnar_sync_bytes_total",
+        "Uncompressed SST KV bytes converted to columnar in successful compaction results accepted by TiKV",
+    ).unwrap();
+    pub static ref ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_columnar_sync_bytes_by_keyspace_total",
+            "Uncompressed SST KV bytes converted to columnar in successful compaction results accepted by TiKV, by keyspace",
+            &["keyspace_id"]
+        ).unwrap();
     pub static ref ENGINE_COMPACTION_PROCESS_BYTES_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "kv_engine_compaction_process_bytes_total",
@@ -744,7 +749,7 @@ lazy_static! {
     ).unwrap();
     pub static ref ENGINE_FILE_GC_OBSOLETE_OVERLAP: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_file_gc_obsolete_overlap",
-        "Number of WRITE_CF ratio-passing obsolete files bucketed by overlap ratio; read file_gc_compaction_max_overlap_ratio as a line, files right of it are stuck on the overlap gate",
+        "WRITE_CF obsolete files meeting the reclaim threshold, bucketed by overlapping lower-level bytes per candidate byte. Above file_gc_compaction_max_overlap_ratio, L1 candidates can still qualify by entry count.",
         &["overlap_bucket"]
     ).unwrap();
 }

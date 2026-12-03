@@ -129,14 +129,14 @@ pub trait OrderedPkIterator {
 ///
 /// Returns true, if the `target_pk` is found and it has a version that is newer
 /// than `target_version` and not newer than `target_max_version`.
-pub fn has_newer_version(
+pub fn has_newer_version<K: AsRef<[u8]>>(
     target_pk_encoded: &[u8],
     target_version: u64,
     target_max_version: u64,
 
     n: usize,
     version_at: impl Fn(usize) -> Result<u64>,
-    pk_encoded_at: impl Fn(usize) -> Result<Bytes>,
+    pk_encoded_at: impl Fn(usize) -> Result<K>,
 ) -> Result<bool> {
     use std::cmp::Ordering;
     // Find the first position `pos` such that:

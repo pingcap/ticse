@@ -15,8 +15,7 @@
 //! - Retrieve a snapshot from the underlying engine according to the given
 //!   timestamp.
 //! - Build corresponding request handlers from the snapshot and request detail.
-//! - Run request handlers once (for unary requests) or multiple times (for
-//!   streaming requests) on a future thread pool.
+//! - Run the request handler on the read pool.
 //! - Return handling result as a response.
 //!
 //! Please refer to `Endpoint` for more details.
@@ -62,7 +61,9 @@ use resource_control::CpuTokenHandle;
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
-use tikv_util::{deadline::Deadline, memory::HeapSize, time::Duration};
+use tikv_util::{
+    codec::bytes::encode_bytes_maybe_empty, deadline::Deadline, memory::HeapSize, time::Duration,
+};
 use tipb::ResourceGroupTag;
 use txn_types::TsSet;
 
@@ -70,7 +71,10 @@ pub use self::{
     endpoint::Endpoint,
     error::{Error, Result},
 };
-use crate::storage::{Statistics, mvcc::TimeStamp};
+use crate::{
+    rpc_worker::CodecTaskMetering,
+    storage::{Statistics, mvcc::TimeStamp},
+};
 
 pub const REQ_TYPE_DAG: i64 = 103;
 pub const REQ_TYPE_ANALYZE: i64 = 104;
@@ -93,8 +97,6 @@ pub fn decode_query_digest(resource_group_tag: &[u8]) -> String {
     }
     hex::encode(tag.get_sql_digest())
 }
-
-type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;
 
 /// An in-memory result that can be combined before serialization.
 pub(crate) trait MergeableResult: Any + Send {
@@ -204,14 +206,7 @@ impl HandlerOutput {
 pub trait RequestHandler: Send {
     /// Processes current request and produces either a ready response or a
     /// result kept unserialized for merging.
-    async fn handle_request(&mut self) -> Result<HandlerOutput> {
-        panic!("unary request is not supported for this handler");
-    }
-
-    /// Processes current request and produces streaming responses.
-    async fn handle_streaming_request(&mut self) -> HandlerStreamStepResult {
-        panic!("streaming request is not supported for this handler");
-    }
+    async fn handle_request(&mut self) -> Result<HandlerOutput>;
 
     /// Collects scan statistics generated in this request handler so far.
     fn collect_scan_statistics(&mut self, _dest: &mut Statistics) {
@@ -237,6 +232,9 @@ pub trait RequestHandler: Send {
         _observer: Box<dyn FnOnce(Arc<CpuTokenHandle>) + Send>,
     ) {
     }
+
+    /// Installs the request's resource attribution for offloaded codec work.
+    fn set_codec_metering(&mut self, _metering: CodecTaskMetering) {}
 
     /// Collects executor inputs for RUV2 billing.
     fn collect_executor_inputs(&self, _dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
@@ -364,14 +362,9 @@ impl ReqContextInner {
         let deadline = Deadline::from_now(max_execution_duration(&context, max_handle_duration));
         let bypass_locks = TsSet::from_u64s(context.get_resolved_locks().to_vec());
         let access_locks = TsSet::from_u64s(context.get_committed_locks().to_vec());
-        let lower_bound = match ranges.first().as_ref() {
-            Some(range) => range.start.clone(),
-            None => vec![],
-        };
-        let upper_bound = match ranges.last().as_ref() {
-            Some(range) => range.end.clone(),
-            None => vec![],
-        };
+        let (lower_bound, upper_bound) = raw_key_span(&ranges)
+            .map(|(start, end)| (start.to_vec(), end.to_vec()))
+            .unwrap_or_default();
         Self::check_ranges(&context, txn_start_ts, &ranges);
         Self {
             context,
@@ -416,6 +409,23 @@ impl ReqContextInner {
             }
         }
     }
+}
+
+/// Returns the ascending raw outer-key span `(min_start, max_end)` across
+/// `ranges`, where an empty `end` denotes an unbounded upper endpoint.
+fn raw_key_span(ranges: &[coppb::KeyRange]) -> Option<(&[u8], &[u8])> {
+    let (first, remaining) = ranges.split_first()?;
+    let mut start = first.get_start();
+    let mut end = first.get_end();
+    for range in remaining {
+        start = start.min(range.get_start());
+        let next_end = range.get_end();
+        // An empty end is unbounded and therefore greater than every finite end.
+        if !end.is_empty() && (next_end.is_empty() || next_end > end) {
+            end = next_end;
+        }
+    }
+    Some((start, end))
 }
 
 /// The time a request may run: `max_execution_duration_ms` if the client set
@@ -479,6 +489,26 @@ impl ReqContext {
 
     pub fn build_task_id(&self) -> u64 {
         build_task_id(self.txn_start_ts.into_inner(), self.context.get_task_id())
+    }
+
+    /// Returns the ascending raw outer-key span across the request's ranges.
+    #[inline]
+    pub(crate) fn raw_key_span(&self) -> Option<(&[u8], &[u8])> {
+        (!self.ranges.is_empty())
+            .then_some((self.lower_bound.as_slice(), self.upper_bound.as_slice()))
+    }
+
+    /// Returns the non-empty ascending data-encoded outer-key span across the
+    /// request's ranges, preserving an empty upper bound as unbounded.
+    #[inline]
+    pub(crate) fn encoded_key_span(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (start, end) = self.raw_key_span()?;
+        (end.is_empty() || start < end).then(|| {
+            (
+                encode_bytes_maybe_empty(start),
+                encode_bytes_maybe_empty(end),
+            )
+        })
     }
 }
 
@@ -620,5 +650,52 @@ mod tests {
         inner.deadline = ctx.deadline;
         // test ReqContextInner::new and ReqContext::new should match
         assert_eq!(ctx.0.as_ref().clone(), inner);
+    }
+
+    pub(super) fn req_ctx(
+        context: kvrpcpb::Context,
+        ranges: &[(&[u8], &[u8])],
+        descending: bool,
+    ) -> ReqContext {
+        let ranges = ranges
+            .iter()
+            .map(|&(start, end)| coppb::KeyRange {
+                start: start.to_vec(),
+                end: end.to_vec(),
+                ..Default::default()
+            })
+            .collect();
+        ReqContext::new(
+            context,
+            ranges,
+            Duration::from_secs(1),
+            None,
+            Some(descending),
+            TimeStamp::max(),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn test_req_ctx_raw_key_span_handles_empty_unordered_and_unbounded() {
+        type Span<'a> = (&'a [u8], &'a [u8]);
+        let cases: &[(&[Span<'_>], Option<Span<'_>>)] = &[
+            (&[], None),
+            (&[(b"m", b"z"), (b"a", b"d")], Some((b"a", b"z"))),
+            (&[(b"a", b""), (b"m", b"z")], Some((b"a", b""))),
+        ];
+        for &(ranges, expected) in cases {
+            let ctx = req_ctx(Default::default(), ranges, false);
+            assert_eq!(ctx.raw_key_span(), expected);
+            assert_eq!(
+                ctx.encoded_key_span(),
+                expected.map(|(s, e)| (encode_bytes_maybe_empty(s), encode_bytes_maybe_empty(e)))
+            );
+        }
+        assert_eq!(
+            req_ctx(Default::default(), &[(b"k", b"k")], false).encoded_key_span(),
+            None
+        );
     }
 }

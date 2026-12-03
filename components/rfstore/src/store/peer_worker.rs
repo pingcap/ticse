@@ -59,6 +59,7 @@ use crate::{
         STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
         STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
         STORE_SEND_AUX_TASK_DURATION_HISTOGRAM, STORE_STORE_MSG_DURATION_HISTOGRAM,
+        STORE_SYNC_AUX_WORKER_DURATION_HISTOGRAM,
     },
 };
 
@@ -165,6 +166,7 @@ impl PeerInbox {
             return;
         }
         let msg_len = self.msgs.len();
+        ctx.raft_metrics.peer_msg_len.observe(msg_len as f64);
         let region_id = peer_fsm.region_id();
         let start = Instant::now_coarse();
         tikv_util::set_current_region_thread_local(region_id);
@@ -483,11 +485,6 @@ impl RaftWorker {
     }
 
     fn try_send_aux_task(&mut self, inboxes: &mut Vec<PeerInbox>) {
-        if !self.ctx.raft_ctx.persist.is_empty() {
-            // The raft_wb is written by handling store messages, do not use aux worker to
-            // avoid race.
-            return;
-        }
         if self.active_aux_count == 0 {
             return;
         }
@@ -496,6 +493,14 @@ impl RaftWorker {
             // When there only one inbox, redirect the task to aux worker doesn't
             // have any benefit but increase the latency.
             return;
+        }
+        if self.ctx.persist.has_work() {
+            if self.ctx.persist.has_non_ready_work() {
+                return;
+            }
+            // Queue the main worker's Ready before an auxiliary worker can
+            // submit the next Ready for the same peer.
+            persist_states(&mut self.ctx, &self.io_sender);
         }
         let mut aux_inboxes = vec![];
         let mut aux_msg_count = 0;
@@ -525,12 +530,17 @@ impl RaftWorker {
     }
 
     fn sync_aux_worker(&mut self) {
+        let mut start = None;
         for i in 0..self.sent_aux_task.len() {
             if self.sent_aux_task[i] {
+                start.get_or_insert_with(Instant::now_coarse);
                 let updates = self.aux_res_receivers[i].recv().unwrap();
                 self.ctx.peer_tick_schedule_updates.extend(updates);
                 self.sent_aux_task[i] = false;
             }
+        }
+        if let Some(start) = start {
+            STORE_SYNC_AUX_WORKER_DURATION_HISTOGRAM.observe(start.saturating_elapsed_secs());
         }
     }
 
@@ -773,7 +783,7 @@ impl RaftWorker {
             PeerMsg::Start => {}
             PeerMsg::ApplyResult(_) => {}
             PeerMsg::CasualMessage(CasualMessage::SplitRegion {
-                source: SplitSource::Load,
+                source: SplitSource::Load { .. },
                 ..
             }) => {
                 LOAD_BASE_SPLIT_EVENT.split_failed.inc();
@@ -950,6 +960,8 @@ struct PersistUnit {
     barrier_reason: Option<BarrierReason>,
     keyspace_id: Option<u32>,
     peer_id: Option<u64>,
+    // Populated by the final log-header check for independently scheduled peers.
+    mvcc_entries: u64,
     readies: Vec<PersistReady>,
     raft_wb: WriteBatch,
     remove_dependents: Vec<DependencyRelease>,
@@ -977,6 +989,7 @@ fn build_persist_units(batch: PersistBatch, fairness_enabled: bool) -> PersistUn
         barrier_reason: None,
         keyspace_id: None,
         peer_id: None,
+        mvcc_entries: 0,
         readies: parts.readies,
         raft_wb: parts.raft_wb,
         remove_dependents: parts.remove_dependents,
@@ -987,6 +1000,7 @@ fn build_persist_units(batch: PersistBatch, fairness_enabled: bool) -> PersistUn
         original,
         fairness_enabled,
         parts.barrier,
+        &parts.maintenance_entries,
     ))
 }
 
@@ -1006,6 +1020,7 @@ fn build_envelope_units(
     mut original: PersistUnit,
     fairness_enabled: bool,
     persist_barrier: Option<BarrierReason>,
+    maintenance_entries: &[(u64, u64)],
 ) -> Vec<PersistUnit> {
     if !fairness_enabled {
         return vec![original];
@@ -1021,12 +1036,14 @@ fn build_envelope_units(
         original.barrier_reason = Some(reason);
         return vec![original];
     }
-    try_split_peer_persist_units(original).unwrap_or_else(|original| vec![original])
+    try_split_peer_persist_units(original, maintenance_entries)
+        .unwrap_or_else(|original| vec![original])
 }
 
 /// Return the original envelope unless ownership and log permissions are known.
 fn try_split_peer_persist_units(
     mut original: PersistUnit,
+    maintenance_entries: &[(u64, u64)],
 ) -> Result<Vec<PersistUnit>, PersistUnit> {
     let mut unit_positions: HashMap<u64, usize> = HashMap::new();
     let mut units: Vec<PersistUnit> = Vec::new();
@@ -1046,6 +1063,7 @@ fn try_split_peer_persist_units(
                     barrier_reason: None,
                     keyspace_id: Some(ready.keyspace_id),
                     peer_id: Some(ready.peer_id),
+                    mvcc_entries: 0,
                     readies: Vec::with_capacity(1),
                     raft_wb: WriteBatch::new(),
                     remove_dependents: vec![],
@@ -1060,9 +1078,11 @@ fn try_split_peer_persist_units(
     let barrier_reason = peer_batches
         .iter()
         .find_map(|(peer_id, keyspace_id, batch)| {
-            let ready_keyspace = unit_positions
-                .get(peer_id)
-                .and_then(|&position| units[position].keyspace_id);
+            let position = unit_positions.entry(*peer_id);
+            let ready_keyspace = match &position {
+                Entry::Occupied(position) => units[*position.get()].keyspace_id,
+                Entry::Vacant(_) => None,
+            };
             let ownership_matches = match (*keyspace_id, ready_keyspace) {
                 (Some(batch), Some(ready)) => batch == ready,
                 (Some(_), None) | (None, Some(_)) => true,
@@ -1074,50 +1094,61 @@ fn try_split_peer_persist_units(
             // Retain a final header check in addition to the live mutation policy.
             // Raw batches already carry a veto, including when they have no logs.
             // Raw context shape was checked before conversion to RaftLogOp.
-            batch
-                .raft_logs()
-                .any(|log| {
-                    log.e_type != raft_proto::eraftpb::EntryType::EntryNormal as u8
-                        || !ProposalContext::allows_independent_peer_persist(&[log.context])
-                })
-                .then_some(BarrierReason::UnpermittedEntry)
-        });
-    if barrier_reason.is_none() {
-        for (ready, trackers) in original
-            .readies
-            .into_iter()
-            .zip(original.raft_wb_entry_trackers)
-        {
-            let unit = &mut units[unit_positions[&ready.peer_id]];
-            unit.readies.push(ready);
-            unit.raft_wb_entry_trackers.push(trackers);
-        }
-        // split_by_peer sorts by peer ID. Filtering out peers with Readies retains
-        // that order for the write-only units appended after the Ready units.
-        for (peer_id, keyspace_id, raft_wb) in peer_batches {
-            if let Some(&position) = unit_positions.get(&peer_id) {
-                units[position].raft_wb = raft_wb;
-            } else {
+            let mut mvcc_entries = 0;
+            for log in batch.raft_logs() {
+                if log.e_type != raft_proto::eraftpb::EntryType::EntryNormal as u8 {
+                    return Some(BarrierReason::UnpermittedEntry);
+                }
+                let context = [log.context];
+                if ProposalContext::is_independent_mvcc(&context) {
+                    mvcc_entries += 1;
+                } else if !(ProposalContext::is_independent_switch(&context)
+                    || (ProposalContext::is_maintenance_candidate(&context)
+                        && maintenance_entries.contains(&(*peer_id, log.index))))
+                {
+                    return Some(BarrierReason::UnpermittedEntry);
+                }
+            }
+            // split_by_peer yields sorted peer IDs, so write-only units are
+            // appended in that order after the Ready units.
+            let position = *position.or_insert_with(|| {
+                let position = units.len();
                 units.push(PersistUnit {
                     barrier_reason: None,
-                    keyspace_id,
-                    peer_id: Some(peer_id),
+                    keyspace_id: *keyspace_id,
+                    peer_id: Some(*peer_id),
+                    mvcc_entries: 0,
                     readies: vec![],
-                    raft_wb,
+                    raft_wb: WriteBatch::new(),
                     remove_dependents: vec![],
                     raft_wb_entry_trackers: vec![],
                     send_time: original.send_time,
                 });
-            }
-        }
-        Ok(units)
-    } else {
-        original.barrier_reason = barrier_reason;
+                position
+            });
+            units[position].mvcc_entries = mvcc_entries;
+            None
+        });
+    if let Some(reason) = barrier_reason {
+        original.barrier_reason = Some(reason);
         for (_, _, peer_batch) in peer_batches {
             original.raft_wb.merge_write_batch(peer_batch);
         }
-        Err(original)
+        return Err(original);
     }
+    for (ready, trackers) in original
+        .readies
+        .into_iter()
+        .zip(original.raft_wb_entry_trackers)
+    {
+        let unit = &mut units[unit_positions[&ready.peer_id]];
+        unit.readies.push(ready);
+        unit.raft_wb_entry_trackers.push(trackers);
+    }
+    for (peer_id, _, raft_wb) in peer_batches {
+        units[unit_positions[&peer_id]].raft_wb = raft_wb;
+    }
+    Ok(units)
 }
 
 fn for_each_raft_wb_entry_tracker(
@@ -1402,6 +1433,18 @@ impl<T> ThroughputFairQueue<T> {
             .filter(|queue| !queue.tasks.is_empty())
             .count()
     }
+
+    #[cfg(test)]
+    fn reset_for_test(&mut self) {
+        self.keyspaces.clear();
+        self.pending_peers.clear();
+        self.barriers.clear();
+        self.blocked_heads.clear();
+        self.next_sequence = 0;
+        self.max_throughput = 0;
+        self.len = 0;
+        self.pushes_since_cleanup = 0;
+    }
 }
 
 enum PersistQueue {
@@ -1630,6 +1673,10 @@ impl IoWorker {
                 }
             }
 
+            #[cfg(feature = "failpoints")]
+            if self.engine.get_engine_id() == 1 {
+                fail_point!("rfstore_before_io_fair_lookahead_on_store_1");
+            }
             let available = self
                 .receiver
                 .len()
@@ -1680,6 +1727,17 @@ impl IoWorker {
                     if let Some(keyspace_id) = unit.keyspace_id {
                         self.keyspace_write_metrics
                             .observe_charge(keyspace_id, charged_cost);
+                        #[cfg(feature = "failpoints")]
+                        if charged_cost > IO_FAIR_MAX_REJOIN_LAG as u64 {
+                            let store = self.engine.get_engine_id();
+                            let peer = unit.peer_id.unwrap();
+                            for log in unit.raft_wb.raft_logs() {
+                                fail_point!(&format!(
+                                    "rfstore_fair_charge_over_rejoin_lag_{store}_{keyspace_id}_{peer}_{}",
+                                    log.index
+                                ));
+                            }
+                        }
                     }
                     self.keyspace_write_metrics.observe(&unit, barrier_wait);
                     PersistKind::Fair
@@ -1839,12 +1897,7 @@ impl IoWorker {
 
             for release in task.remove_dependents {
                 let edge = release.edge;
-                if remove_dependent(
-                    &self.engine,
-                    &self.router,
-                    edge.parent.id,
-                    edge.dependent.id,
-                ) {
+                if remove_dependent(&self.engine, &self.router, edge.split_dependency()) {
                     edge.log(
                         self.engine.get_engine_id(),
                         "released_after_persist",
@@ -2045,6 +2098,122 @@ mod tests {
             apply_pool,
         );
         (worker, peer, tmp_dir)
+    }
+
+    fn test_inbox(peer: PeerStates) -> PeerInbox {
+        PeerInbox {
+            peer,
+            msgs: vec![Box::new(PeerMsg::ColdReadIndexTimeout)],
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::fifo(false)]
+    #[case::fair(true)]
+    fn test_aux_handoff_submits_ready_notifications_in_peer_order(#[case] fairness: bool) {
+        let mut region = initial_region(1, 1, 1);
+        region.mut_peers().push(tikv_util::store::new_peer(2, 2));
+        let (mut worker, peer, _dir) = new_test_worker_with_region(&region);
+        let (_other_worker, other_peer, _other_dir) =
+            new_test_worker_with_region(&initial_region(1, 2, 2));
+        let (mut io, io_sender) = IoWorker::new(
+            worker.ctx.global.engines.raft.clone(),
+            worker.router.clone(),
+            worker.ctx.global.trans.clone(),
+            usize::MAX,
+            Duration::ZERO,
+            0,
+            false,
+            worker.ctx.global.last_raft_append_success_at_millis.clone(),
+            fairness,
+        );
+        worker.io_sender = io_sender.clone();
+        worker.ctx.cfg.io_worker_keyspace_fairness = fairness;
+        let (mut aux, aux_done) = RaftAuxWorker::new(
+            worker.ctx.global.clone(),
+            io_sender.clone(),
+            worker.apply_pool.clone(),
+        );
+        aux.ctx.cfg.io_worker_keyspace_fairness = fairness;
+        worker.aux_task_senders.push(aux.task_tx.clone());
+        worker.aux_res_receivers.push(aux_done);
+        worker.sent_aux_task.push(false);
+        worker.batch_msg_count = 2;
+
+        // Two ACKs from the same follower produce consecutive notification-only
+        // Readies.
+        {
+            let mut fsm = peer.peer_fsm.lock().unwrap();
+            fsm.peer.raft_group.raft.leader_id = 2;
+            fsm.peer.ack_transfer_leader_msg();
+            fsm.peer.handle_raft_ready(&mut worker.ctx, None);
+            assert!(worker.ctx.persist.has_work());
+            assert!(worker.ctx.persist.is_empty());
+            fsm.peer.ack_transfer_leader_msg();
+        }
+        let mut inboxes = vec![test_inbox(other_peer)];
+        worker.active_aux_count = 1;
+        worker.try_send_aux_task(&mut inboxes);
+        assert_eq!(inboxes.len(), 1);
+        assert!(worker.ctx.persist.has_work());
+        inboxes.push(test_inbox(peer));
+        worker.active_aux_count = 0;
+        worker.try_send_aux_task(&mut inboxes);
+        assert_eq!(inboxes.len(), 2);
+        assert!(worker.ctx.persist.has_work());
+
+        // Run the delegated peer to completion before the main worker ends its round.
+        worker.active_aux_count = 1;
+        worker.try_send_aux_task(&mut inboxes);
+        assert_eq!(inboxes.len(), 1);
+        assert_eq!(inboxes[0].peer.peer_fsm.lock().unwrap().region_id(), 2);
+        let props = tikv_util::thread_group::current_properties();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                tikv_util::thread_group::set_properties(props);
+                aux.run();
+            });
+            worker.sync_aux_worker();
+            worker.aux_task_senders[0].send(vec![]).unwrap();
+        });
+        persist_states(&mut worker.ctx, &io_sender);
+        io_sender.send(None).unwrap();
+        io.run();
+
+        let mut notifications = Vec::new();
+        while let Ok((region_id, msg)) = worker.receiver.try_recv() {
+            if let PeerMsg::Persisted(ready) = *msg {
+                notifications.push((region_id, ready.peer_id, ready.ready_number));
+            }
+        }
+        assert_eq!(notifications, [(1, 1, 1), (1, 1, 2)]);
+    }
+
+    #[test]
+    fn test_aux_handoff_keeps_pending_writes_releases_and_barriers_on_main() {
+        let (mut worker, peer, _dir) = new_test_worker();
+        let (_other_worker, other_peer, _other_dir) =
+            new_test_worker_with_region(&initial_region(1, 2, 2));
+        let mut inboxes = vec![test_inbox(peer), test_inbox(other_peer)];
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        worker.aux_task_senders.push(tx);
+        worker.sent_aux_task.push(false);
+        worker.active_aux_count = 1;
+        worker.batch_msg_count = 2;
+
+        let mut writes = PersistBatch::new();
+        writes.append_raft_log(1, 1, 0, &peer_migration_entry(1, false));
+        let mut release = PersistBatch::new();
+        release.defer_remove_dependent(DependencyRelease::test_release(1, 2));
+        let mut barrier = PersistBatch::new();
+        barrier.require_barrier(BarrierReason::Split);
+        for batch in [writes, release, barrier] {
+            worker.ctx.persist = batch;
+            worker.try_send_aux_task(&mut inboxes);
+            assert!(worker.ctx.persist.has_work());
+            assert_eq!(inboxes.len(), 2);
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -2481,6 +2650,24 @@ mod tests {
             }
         }
 
+        fn is_canonical_owners(owners: &[Option<(u64, u32)>; UNITS]) -> bool {
+            let mut max_peer = 0_u64;
+            let mut next_keyspace = 0_u32;
+            for &(peer, keyspace) in owners.iter().flatten() {
+                if peer > max_peer + 1 {
+                    return false;
+                }
+                max_peer = max_peer.max(peer);
+                if keyspace > next_keyspace {
+                    return false;
+                }
+                if keyspace == next_keyspace {
+                    next_keyspace += 1;
+                }
+            }
+            true
+        }
+
         let mut plans = Vec::new();
         interleavings(0, 0, &mut [false; UNITS * 2], &mut plans);
         assert_eq!(plans.len(), 42);
@@ -2490,6 +2677,12 @@ mod tests {
         let mut observed_refused_unit = false;
         let mut observed_oversized_unit = false;
         let mut observed_exact_fit = false;
+        // Peer IDs and keyspace IDs are symmetric under relabeling (task sequence
+        // numbers are strictly unique, so keyspace ID tie-breaking is never
+        // reached). Testing only canonical owner sequences covers every
+        // distinct interleaving equivalence class.
+        let mut queue = ThroughputFairQueue::new(4, 8);
+        let barrier_now = StdInstant::now();
         for mut encoded in 0..ALPHABET.pow(UNITS as u32) {
             let mut owners = [None; UNITS];
             for owner in &mut owners {
@@ -2499,13 +2692,16 @@ mod tests {
                     *owner = Some((1 + symbol as u64 / 3, symbol as u32 % 3));
                 }
             }
+            if !is_canonical_owners(&owners) {
+                continue;
+            }
             for costs in cost_patterns {
                 for plan in &plans {
                     for limit in [0_u64, 4, 64, 128, u64::MAX] {
                         // Costs straddle both precharge and rejoin-credit thresholds.
                         // The oracle below uses only semantic predecessor relations;
                         // it does not reproduce ledger selection or migration fencing.
-                        let mut queue = ThroughputFairQueue::new(4, 8);
+                        queue.reset_for_test();
                         let mut pushed = 0;
                         let mut batch_bytes = 0_u64;
                         let mut batch_units = 0;
@@ -2562,7 +2758,7 @@ mod tests {
                                 persisted[..selected].contains(&false);
                             persisted[selected] = true;
                             if barrier {
-                                queue.finish_barrier(StdInstant::now());
+                                queue.finish_barrier(barrier_now);
                             }
                             if barrier || batch_bytes >= limit {
                                 batch_bytes = 0;
@@ -2577,11 +2773,42 @@ mod tests {
                 }
             }
         }
-        assert_eq!(traces, 10_588_410);
+        assert_eq!(traces, 921_060);
         assert!(observed_refused_unit);
         assert!(observed_oversized_unit);
         assert!(observed_exact_fit);
         assert!(observed_independent_reordering);
+    }
+
+    #[test]
+    fn test_memtable_switch_permission_respects_barriers_and_mvcc_accounting() {
+        let mut entry = peer_migration_entry(2, false);
+        entry.context = ProposalContext::INDEPENDENT_MEMTABLE_SWITCH.to_vec().into();
+        for reason in [None, Some(BarrierReason::Flush)] {
+            let mut batch = PersistBatch::new();
+            batch.append_raft_log(10, 100, 1, &entry);
+            if let Some(reason) = reason {
+                batch.require_barrier(reason);
+            }
+            batch.record_ready(
+                PersistReady {
+                    region_id: 100,
+                    peer_id: 10,
+                    keyspace_id: 1,
+                    ready_number: 2,
+                    check_merge_after_persist: false,
+                    _commit_idx: 2,
+                    raft_messages: vec![],
+                },
+                vec![],
+            );
+            let units = build_persist_units(batch, true).0;
+            assert_eq!(units.len(), 1);
+            let switch = &units[0];
+            assert_eq!(switch.barrier_reason, reason);
+            assert_eq!(switch.keyspace_id, reason.is_none().then_some(1));
+            assert_eq!(fair_metrics::marked_ready_keyspaces(switch).count(), 0);
+        }
     }
 
     #[test]
@@ -2613,6 +2840,7 @@ mod tests {
                         peer_id: 10,
                         keyspace_id: 1,
                         ready_number: 1,
+                        check_merge_after_persist: false,
                         _commit_idx: 1,
                         raft_messages: vec![],
                     },
@@ -2955,6 +3183,7 @@ mod tests {
                     peer_id: 10,
                     keyspace_id: 42,
                     ready_number: 1,
+                    check_merge_after_persist: false,
                     _commit_idx: 0,
                     raft_messages: vec![],
                 });
@@ -2977,6 +3206,7 @@ mod tests {
                     barrier_reason: None,
                     keyspace_id: None,
                     peer_id: None,
+                    mvcc_entries: 0,
                     readies,
                     raft_wb: batch,
                     remove_dependents: vec![],
@@ -2985,6 +3215,7 @@ mod tests {
                 },
                 true,
                 None,
+                &[],
             );
             assert_eq!(units.len(), 1);
             assert_eq!(units[0].peer_id, Some(10));
@@ -3020,6 +3251,7 @@ mod tests {
                     peer_id,
                     keyspace_id,
                     ready_number,
+                    check_merge_after_persist: false,
                     _commit_idx: commit_index,
                     raft_messages: vec![],
                 },
@@ -3409,6 +3641,7 @@ mod tests {
                         peer_id: 10,
                         keyspace_id,
                         ready_number: number,
+                        check_merge_after_persist: false,
                         _commit_idx: 0,
                         raft_messages: vec![],
                     },
@@ -3534,6 +3767,7 @@ mod tests {
                         peer_id,
                         keyspace_id,
                         ready_number: index,
+                        check_merge_after_persist: false,
                         _commit_idx: index,
                         raft_messages: vec![],
                     },
@@ -3650,6 +3884,62 @@ mod tests {
     }
 
     #[test]
+    fn test_io_worker_stale_flush_release_preserves_resplit_self_dependency() {
+        use crate::store::recovery_dependency::RecoveryDependency;
+
+        const REGION: u64 = 100;
+        let flush_release = |parent_version| {
+            let mut meta = kvenginepb::ChangeSet::default();
+            meta.set_shard_id(REGION);
+            meta.set_shard_ver(parent_version + 1);
+            meta.mut_parent().set_shard_id(REGION);
+            meta.mut_parent().set_shard_ver(parent_version);
+            DependencyRelease::new(
+                RecoveryDependency::from_change_set(&meta).unwrap(),
+                "initial_flush",
+            )
+        };
+        let first = flush_release(7);
+        let second = flush_release(8);
+        for fairness in [false, true] {
+            let (mut worker, _peer, _dir) = new_test_worker();
+            let ctx = &mut worker.ctx.raft_ctx;
+            ctx.cfg.io_worker_keyspace_fairness = fairness;
+            let raft = ctx.global.engines.raft.clone();
+            let (mut io, sender) = IoWorker::new(
+                raft.clone(),
+                ctx.global.router.clone(),
+                ctx.global.trans.clone(),
+                usize::MAX,
+                Duration::ZERO,
+                0,
+                false,
+                ctx.global.last_raft_append_success_at_millis.clone(),
+                fairness,
+            );
+            // A stop marker lets the real worker finish exactly the submitted work.
+            let mut drain = || {
+                sender.send(None).unwrap();
+                io.run();
+            };
+
+            // Leave the first flush in the IO channel until the resplit replaces its edge.
+            assert!(raft.add_dependent(first.edge.split_dependency()));
+            ctx.defer_remove_dependent(first);
+            persist_states(ctx, &sender);
+            assert!(raft.add_dependent(second.edge.split_dependency()));
+            drain();
+            assert_eq!(raft.dependent_version(REGION, REGION), Some(8));
+
+            // The matching flush must release that same edge through the same IO path.
+            ctx.defer_remove_dependent(second);
+            persist_states(ctx, &sender);
+            drain();
+            assert_eq!(raft.dependent_version(REGION, REGION), None);
+        }
+    }
+
+    #[test]
     fn test_io_worker_refreshes_fair_metrics_once_per_drained_batch() {
         use crate::store::tests::{MockTransport, new_test_engines};
 
@@ -3680,6 +3970,7 @@ mod tests {
                     peer_id: 10,
                     keyspace_id: 42,
                     ready_number,
+                    check_merge_after_persist: false,
                     _commit_idx: 0,
                     raft_messages: vec![],
                 },
@@ -3741,6 +4032,7 @@ mod tests {
                 peer_id,
                 keyspace_id,
                 ready_number,
+                check_merge_after_persist: false,
                 _commit_idx: 2,
                 raft_messages: vec![kvproto::raft_serverpb::RaftMessage {
                     region_id: peer_id + ready_number,
@@ -3752,6 +4044,7 @@ mod tests {
             barrier_reason: None,
             keyspace_id: None,
             peer_id: None,
+            mvcc_entries: 0,
             readies,
             raft_wb,
             remove_dependents: vec![],
@@ -3775,25 +4068,20 @@ mod tests {
 
     #[test]
     fn test_build_persist_units_requires_permission_for_every_log() {
+        use raft_proto::eraftpb::EntryType::{EntryConfChange, EntryNormal};
+
         let permitted = ProposalContext::INDEPENDENT_PEER_PERSIST.to_vec();
-        for (context, entry_type, permitted_log) in [
-            (
-                permitted.clone(),
-                raft_proto::eraftpb::EntryType::EntryNormal,
-                true,
-            ),
-            (vec![], raft_proto::eraftpb::EntryType::EntryNormal, false),
-            (vec![0], raft_proto::eraftpb::EntryType::EntryNormal, false),
-            (
-                vec![permitted[0] | 0x80],
-                raft_proto::eraftpb::EntryType::EntryNormal,
-                false,
-            ),
-            (
-                permitted,
-                raft_proto::eraftpb::EntryType::EntryConfChange,
-                false,
-            ),
+        let maintenance =
+            (ProposalContext::PRE_PROCESS | ProposalContext::MAINTENANCE_CANDIDATE).to_vec();
+        for (context, entry_type, approval, permitted_log) in [
+            (permitted.clone(), EntryNormal, None, true),
+            (vec![], EntryNormal, None, false),
+            (vec![0], EntryNormal, None, false),
+            (vec![permitted[0] | 0x80], EntryNormal, None, false),
+            (permitted, EntryConfChange, None, false),
+            (maintenance.clone(), EntryNormal, Some((30, 3)), false),
+            (maintenance.clone(), EntryNormal, Some((70, 4)), false),
+            (maintenance, EntryNormal, Some((70, 3)), true),
         ] {
             let mut original = persist_envelope_with_interleaved_readies();
             // A write-only peer, absent from the Readies, must not bypass the
@@ -3812,11 +4100,15 @@ mod tests {
                 },
             );
             let send_time = original.send_time;
-            let units = build_envelope_units(original, true, None);
+            let units = build_envelope_units(original, true, None, approval.as_slice());
             if permitted_log {
                 assert_eq!(units.len(), 5);
             } else {
                 assert_eq!(units.len(), 1);
+                assert_eq!(
+                    units[0].barrier_reason,
+                    Some(BarrierReason::UnpermittedEntry)
+                );
                 assert_eq!(units[0].peer_id, None);
                 assert_eq!(units[0].keyspace_id, None);
                 assert_eq!(units[0].raft_wb.len(), 4);
@@ -3834,10 +4126,17 @@ mod tests {
     fn test_build_persist_units_preserves_ready_trackers_and_write_only_order() {
         let original = persist_envelope_with_interleaved_readies();
         let send_time = original.send_time;
-        let units = build_envelope_units(original, true, None);
+        let units = build_envelope_units(original, true, None, &[]);
         assert_eq!(
             units.iter().map(|unit| unit.peer_id).collect::<Vec<_>>(),
             vec![Some(50), Some(30), Some(90), Some(10), Some(70)]
+        );
+        assert_eq!(
+            units
+                .iter()
+                .map(|unit| unit.mvcc_entries)
+                .collect::<Vec<_>>(),
+            [1, 1, 0, 1, 1]
         );
         assert_eq!(
             units
@@ -3954,6 +4253,7 @@ mod tests {
                 original,
                 fairness_enabled,
                 persist_barrier.then_some(BarrierReason::UnclassifiedWrite),
+                &[],
             );
             assert_eq!(units.len(), 1, "{reason:?}");
             let unit = &units[0];
@@ -4006,6 +4306,7 @@ mod tests {
                 barrier_reason: None,
                 keyspace_id: None,
                 peer_id: None,
+                mvcc_entries: 0,
                 readies: vec![],
                 raft_wb: WriteBatch::new(),
                 remove_dependents: vec![],
@@ -4045,6 +4346,7 @@ mod tests {
                     peer_id: 10,
                     keyspace_id,
                     ready_number: 1,
+                    check_merge_after_persist: false,
                     _commit_idx: 0,
                     raft_messages: vec![],
                 });
@@ -4054,7 +4356,7 @@ mod tests {
             }
             let expected_size = original.raft_wb.estimated_size();
             let send_time = original.send_time;
-            let units = build_envelope_units(original, true, None);
+            let units = build_envelope_units(original, true, None, &[]);
             assert_eq!(units.len(), 1);
             assert_eq!(
                 units[0].keyspace_id, expected_keyspace,
@@ -4110,6 +4412,7 @@ mod tests {
                 peer_id: 20,
                 keyspace_id: 2,
                 ready_number: 1,
+                check_merge_after_persist: false,
                 _commit_idx: 1,
                 raft_messages: vec![],
             },
@@ -4118,6 +4421,7 @@ mod tests {
                 peer_id: 10,
                 keyspace_id: 1,
                 ready_number: 1,
+                check_merge_after_persist: false,
                 _commit_idx: 1,
                 raft_messages: vec![],
             },
@@ -4127,6 +4431,7 @@ mod tests {
                 barrier_reason: None,
                 keyspace_id: None,
                 peer_id: None,
+                mvcc_entries: 0,
                 readies,
                 raft_wb,
                 remove_dependents: vec![],
@@ -4135,6 +4440,7 @@ mod tests {
             },
             true,
             None,
+            &[],
         );
 
         assert_eq!(units.len(), 2);
@@ -4181,6 +4487,7 @@ mod tests {
                     barrier_reason: None,
                     keyspace_id: None,
                     peer_id: None,
+                    mvcc_entries: 0,
                     readies: vec![],
                     raft_wb,
                     remove_dependents: remove_dependents.clone(),
@@ -4189,6 +4496,7 @@ mod tests {
                 },
                 true,
                 explicit_barrier.then_some(BarrierReason::UnclassifiedWrite),
+                &[],
             );
 
             assert_eq!(units.len(), 1);
@@ -4281,8 +4589,16 @@ impl std::future::Future for ApplyFuture {
                     timer.saturating_duration_since(batch.send_time),
                 ));
                 tikv_util::set_current_region(applier.region_id());
+                let mut trim_for_cold = false;
                 for msg in batch.msgs.drain(..) {
+                    trim_for_cold |= matches!(msg, ApplyMsg::TrimForCold);
                     applier.handle_msg(apply_ctx, msg);
+                }
+                if trim_for_cold {
+                    let mut pending_state = this.apply_task_state.lock().unwrap();
+                    if pending_state.pending_msgs.is_empty() {
+                        pending_state.pending_msgs.shrink_to_fit();
+                    }
                 }
 
                 applier.update_memory_trace(&mut Default::default());

@@ -1464,7 +1464,7 @@ mod tests {
                 farmhash::fingerprint64(b"x"),
                 &mut value_buf,
             );
-            assert_eq!(value.get_value(), b"value");
+            assert_eq!(value.unwrap().get_value(), b"value");
             assert!(reader.is_empty());
             assert_eq!(
                 fs::read(&path).unwrap(),

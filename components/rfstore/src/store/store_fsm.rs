@@ -233,6 +233,7 @@ impl RaftBatchSystem {
             self.conf.value().local_file_gc_timeout.0,
             self.conf.clone().tracker("gc-runner".into()),
         );
+        gc_runner.attach_worker(&gc_worker);
         gc_worker.start(gc_runner);
         let gc_scheduler = gc_worker.scheduler();
 
@@ -289,6 +290,7 @@ impl RaftBatchSystem {
             cold_store_liveness,
             trans,
             pd_scheduler,
+            split_validator: SplitValidator::new(),
             gc_scheduler,
             schema_scheduler,
             split_check_scheduler,
@@ -348,7 +350,9 @@ impl RaftBatchSystem {
             store_id,
             pd_client,
             self.router.clone(),
+            ctx.readers.clone(),
             ctx.cold_store_liveness.clone(),
+            ctx.split_validator.clone(),
             workers.pd_worker.scheduler(),
             auto_split_controller,
             collector_reg_handle,
@@ -696,6 +700,7 @@ impl RaftBatchSystem {
         last_capacity: &mut u64,
         last_available: &mut u64,
     ) {
+        let memtables_observed_at = tikv_util::time::Instant::now();
         let kv_store_usage_stats = engines.kv.collect_store_usage_stats();
         let kv_size = kv_store_usage_stats.row_size;
         let raft_size = engines.raft.get_engine_stats().disk_size;
@@ -742,9 +747,10 @@ impl RaftBatchSystem {
         disk::set_disk_used_size(used_size);
         disk::set_disk_available_size(*last_available);
         engines.kv.set_available_space(*last_available);
-        engines
-            .kv
-            .update_memtables_usage(kv_store_usage_stats.mem_tables_memory_usage);
+        engines.kv.update_memtables_usage(
+            kv_store_usage_stats.mem_tables_memory_usage,
+            memtables_observed_at,
+        );
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
             // Online config only publishes desired IA cache settings. This
             // periodic stats task is the sole runtime reconciler of live caps.
@@ -1215,6 +1221,7 @@ pub(crate) struct GlobalContext {
     pub(crate) cold_store_liveness: Arc<ColdStoreLiveness>,
     pub(crate) trans: Box<dyn Transport>,
     pub(crate) pd_scheduler: Scheduler<PdTask>,
+    pub(crate) split_validator: SplitValidator,
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
     pub(crate) split_check_scheduler: SplitCheckScheduler,
@@ -1923,6 +1930,34 @@ impl<'a> StoreMsgHandler<'a> {
                 }
                 callback(snapshot);
             }
+            #[cfg(feature = "testexport")]
+            StoreMsg::QueryPeerMemory {
+                region_id,
+                callback,
+            } => {
+                let snapshot = self.ctx.try_get_peer(region_id).map(|states| {
+                    let fsm = states.peer_fsm.lock().unwrap();
+                    let applier = states.applier.lock().unwrap();
+                    let tasks = states.apply_task_state.lock().unwrap();
+                    let (decryption_capacity, apply_bytes) = applier.cold_memory_sample();
+                    PeerMemorySnapshot {
+                        peer_id: fsm.peer_id(),
+                        cold: fsm.peer.is_cold(),
+                        apply_idle: !tasks.is_running && tasks.pending_msgs.is_empty(),
+                        vec_allocated_bytes: fsm
+                            .peer
+                            .vec_allocated_bytes()
+                            .zip(apply_bytes)
+                            .map(|(peer, apply)| peer + apply),
+                        encryption_capacity: fsm.peer.encryption_buf.capacity(),
+                        decryption_capacity,
+                        queues_released: fsm.peer.raft_group.raft.inflight_buffers_size() == 0
+                            && tasks.pending_msgs.capacity() == 0
+                            && applier.lock_cache.capacity() == 0,
+                    }
+                });
+                callback(snapshot);
+            }
             #[cfg(any(test, feature = "testexport"))]
             StoreMsg::PdStoreHeartbeatTick => {
                 self.on_pd_heartbeat_tick();
@@ -2382,7 +2417,7 @@ impl<'a> StoreMsgHandler<'a> {
 
     fn on_local_file_gc(&mut self) {
         fail_point!("on_local_file_gc");
-        if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask {}) {
+        if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask::Gc) {
             error!("local file gc failed";
                 "store_id" => self.ctx.store_id(),
                 "err" => ?e
@@ -3336,18 +3371,8 @@ impl<'a> StoreMsgHandler<'a> {
             let peer_id = peer_fsm.peer_id();
             meta.on_peer_destroyed(peer_id, peer_fsm.peer.busy_on_apply.is_some());
         }
+        let peer_tag = peer_fsm.peer.tag();
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(peer_fsm.peer.region().get_start_key());
-        let task = PdTask::DestroyPeer {
-            region_id,
-            keyspace_id,
-        };
-        if let Err(e) = self.ctx.global.pd_scheduler.schedule_force(task) {
-            error!(
-                "{}: failed to schedule destroy peer task {:?}",
-                peer_fsm.peer.tag(),
-                e
-            );
-        }
         if let Err(e) = peer_fsm
             .peer
             .destroy(self.ctx.persist.unclassified_writes(), merged_target)
@@ -3356,7 +3381,7 @@ impl<'a> StoreMsgHandler<'a> {
             // then it will be gc again. But if some overlap region is created
             // before restarting, the gc action will delete the overlap region's
             // data too.
-            panic!("{} destroy err {:?}", peer_fsm.peer.tag(), e);
+            panic!("{} destroy err {:?}", peer_tag, e);
         }
         if let Some(edge) = recovery_dependency {
             self.ctx
@@ -3364,12 +3389,22 @@ impl<'a> StoreMsgHandler<'a> {
         }
         // The destroy gate permits only a self-dependency to remain. Clear it
         // after the tombstone persists even if current metadata has no parent.
-        if recovery_dependency.map(|edge| edge.parent.id) != Some(region_id)
-            && self.ctx.global.engines.raft.has_dependents(region_id)
+        if let Some(version) = self
+            .ctx
+            .global
+            .engines
+            .raft
+            .dependent_version(region_id, region_id)
+            .filter(|&version| {
+                recovery_dependency.map(|edge| edge.split_dependency())
+                    != Some(rfengine::SplitDependency::new(
+                        region_id, region_id, version,
+                    ))
+            })
         {
             self.ctx.defer_remove_dependent(DependencyRelease::new(
                 RecoveryDependency {
-                    parent: RegionTrace::unknown(region_id),
+                    parent: RegionTrace::with_version(region_id, version),
                     dependent: RegionTrace::from_region(peer_fsm.peer.region()),
                 },
                 "peer_destroy_self_dependency",
@@ -3383,6 +3418,14 @@ impl<'a> StoreMsgHandler<'a> {
         self.ctx.remove_peer(region_id);
         self.ctx.global.engines.kv.remove_shard(region_id);
         self.ctx.global.destroying.insert(region_id);
+        // Clear PD counters after the local peer and shard have been detached.
+        let task = PdTask::DestroyPeer {
+            region_id,
+            keyspace_id,
+        };
+        if let Err(e) = self.ctx.global.pd_scheduler.schedule_force(task) {
+            error!("{}: failed to schedule destroy peer task {:?}", peer_tag, e);
+        }
         self.update_startup_batch_metrics();
         if startup_batch_updated && !self.ctx.startup_batch_state.activation_completed {
             self.maybe_progress_startup_batch(Instant::now());

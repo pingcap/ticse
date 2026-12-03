@@ -1,52 +1,93 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-//! Keyspace-fair RPC task submission backed by the storage read pool.
+//! RPC submission backends, poll accounting, and strong submission handles.
 
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use kvproto::kvrpcpb::CommandPri;
 use rand::prelude::*;
-pub use tikv_util::yatp_pool::RpcTaskMetricType;
+use thiserror::Error;
 use tikv_util::yatp_pool::{
-    KeyspaceMetrics, KeyspaceMetricsKeyResolver, WeakKeyspaceMetricsHandle,
+    KeyspaceMetrics, KeyspaceMetricsKeyResolver, RpcTaskMetricType, WeakKeyspaceMetricsHandle,
 };
 
-use crate::read_pool::{
-    FairCpuTaskType, ReadPoolError, ReadPoolHandle, ReadPoolTaskOptions, TaskDispatchProfile,
-    TaskPollProfile, YatpPollEventTracker,
+use super::codec::{CodecHandle, KeyspaceContextRegistry};
+use crate::{
+    read_pool::{
+        FairCpuTaskType, ReadPoolError, ReadPoolHandle, ReadPoolTaskOptions, TaskDispatchProfile,
+        TaskPollProfile, YatpPollEventTracker,
+    },
+    server::config::RpcWorkerRuntimeConfig,
 };
 
-/// The kind of work performed by an RPC worker task.
+/// Classifies RPC work for CPU admission and per-task metrics.
+///
+/// Transport tasks and codec tasks have separate fairness classes. Codec
+/// strategies decide which messages need worker execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RpcTaskType {
-    /// Receives and decodes requests from a long-lived RPC stream.
+    /// Receives an RPC stream and performs its inline decoding.
     StreamRecv,
-    /// Encodes and sends responses to a long-lived RPC stream.
+    /// Sends an RPC stream and performs its inline encoding.
     StreamSend,
+    /// Classifies server-side decoding submitted as a separate task.
+    ServerDecode,
+    /// Classifies server-side encoding submitted as a separate task.
+    ServerEncode,
+    /// Decodes a response from a remote coprocessor worker.
+    RemoteCopDecode,
 }
 
 impl RpcTaskType {
-    fn metric_type(self) -> RpcTaskMetricType {
+    #[inline]
+    pub(super) fn metric_type(self) -> RpcTaskMetricType {
         match self {
             Self::StreamRecv => RpcTaskMetricType::StreamRecv,
             Self::StreamSend => RpcTaskMetricType::StreamSend,
+            Self::ServerDecode => RpcTaskMetricType::ServerDecode,
+            Self::ServerEncode => RpcTaskMetricType::ServerEncode,
+            Self::RemoteCopDecode => RpcTaskMetricType::RemoteCopDecode,
         }
     }
 
+    #[inline]
     fn fair_cpu_task_type(self) -> FairCpuTaskType {
         match self {
             Self::StreamRecv | Self::StreamSend => FairCpuTaskType::RpcBatchCommandsStream,
+            Self::ServerDecode | Self::ServerEncode | Self::RemoteCopDecode => {
+                FairCpuTaskType::Codec
+            }
         }
+    }
+
+    #[inline]
+    pub(super) fn is_codec_task_type(self) -> bool {
+        self.metric_type().is_codec()
     }
 }
 
-/// Observes the CPU time consumed by each poll of an RPC worker task.
-struct RpcPollCpuObserver {
+/// Attributes each worker poll's CPU time to its RPC task class and keyspace.
+struct RpcWorkerPollCpuObserver {
     metrics: Option<WeakKeyspaceMetricsHandle>,
     task_type: RpcTaskMetricType,
 }
 
-impl YatpPollEventTracker for RpcPollCpuObserver {
+impl YatpPollEventTracker for RpcWorkerPollCpuObserver {
     fn on_poll_start(&mut self, _profile: &TaskDispatchProfile) {}
 
     fn on_poll_end(&mut self, _task_finished: bool, profile: &TaskPollProfile) {
@@ -54,100 +95,221 @@ impl YatpPollEventTracker for RpcPollCpuObserver {
             return;
         };
 
-        // The weak handle resolves the routing target on demand, so it follows
-        // active-set demotion without pinning the keyspace's metrics.
+        // Resolve the current metrics target without pinning an inactive
+        // keyspace's metrics across active-set changes.
         metrics
             .get()
-            .observe_rpc_poll_cpu_duration(self.task_type, profile.cpu_time);
+            .observe_rpc_worker_poll_cpu_duration(self.task_type, profile.cpu_time);
     }
 }
 
-/// Submits RPC processing tasks to the storage read pool.
+/// Strong ownership of RPC submission state, independent of worker ownership.
 ///
-/// The handle is cheap to clone and can be shared by every code path that
-/// offloads RPC work (for example, the `BatchCommands` service and remote
-/// coprocessor dispatch). It does not own any worker threads; the read pool
-/// owner controls their lifecycle and admission limits.
-#[derive(Clone)]
-pub struct RpcWorkerPoolHandle {
-    read_pool: ReadPoolHandle,
-    keyspace_metrics: Option<(Arc<KeyspaceMetrics>, KeyspaceMetricsKeyResolver)>,
+/// Clone shares one inner allocation. Tasks needing codec dispatch should keep
+/// a [`CodecHandle`] instead of this handle to avoid retaining their own queue.
+pub struct RpcWorkerPoolHandle<P: RpcWorkerPool = ReadPoolHandle>(Arc<RpcWorkerPoolInner<P>>);
+
+impl<P: RpcWorkerPool> Clone for RpcWorkerPoolHandle<P> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
 }
 
-impl RpcWorkerPoolHandle {
-    /// Creates a handle that submits tasks to the given read pool.
-    pub fn new(read_pool: ReadPoolHandle) -> Self {
-        let keyspace_metrics = read_pool.keyspace_metrics().map(|metrics| {
-            let read_pool = read_pool.clone();
-            (
-                metrics.clone(),
-                Arc::new(move |keyspace_id| read_pool.keyspace_metrics_key(keyspace_id))
-                    as KeyspaceMetricsKeyResolver,
-            )
-        });
-        Self {
+impl<P: RpcWorkerPool> RpcWorkerPoolHandle<P> {
+    /// Shares the backend and initializes codec admission from online config.
+    /// This handle does not own worker threads or shut down the read pool.
+    pub fn new(read_pool: P, config: &RpcWorkerRuntimeConfig) -> Self {
+        Self(Arc::new(RpcWorkerPoolInner {
             read_pool,
-            keyspace_metrics,
-        }
+            keyspace_context_registry: KeyspaceContextRegistry::new(config.clone()),
+            close_detected: Arc::new(AtomicBool::new(false)),
+        }))
     }
 
-    /// Spawns an RPC task on the read pool at the given priority.
-    ///
-    /// The read pool maps the priority to a queue level; `Normal` uses an
-    /// automatically adjusted level. When the read pool has keyspace fairness
-    /// enabled, the task is admitted through the fair global CPU gate so its
-    /// codec CPU is charged against the global read CPU budget and yielded
-    /// cooperatively at checkpoints.
+    /// Submits work immediately using the task's RPC fairness class and fixed
+    /// priority level. Ordinary read-task limits and tracker inheritance are
+    /// bypassed. Missing task IDs are generated; submission errors are
+    /// returned.
+    #[inline]
     pub fn spawn<F>(
         &self,
         keyspace_id: u32,
         task_type: RpcTaskType,
         priority: CommandPri,
+        task_id: Option<u64>,
         future: F,
-    ) -> Result<(), ReadPoolError>
+    ) -> Result<(), RpcWorkerError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let task_id = thread_rng().next_u64();
-        // No request deadline applies to these long-lived stream tasks; the
-        // gate charges their CPU but never bypasses them on a deadline.
-        // RPC stream tasks are not tied to a single request, so the request
-        // tracker must not observe them.
-        // Pin long-lived stream tasks to the normal level (1) instead of
-        // letting the multilevel queue demote them as their running time
-        // accumulates over the stream's lifetime.
-        let observer = RpcPollCpuObserver {
-            metrics: self
-                .keyspace_metrics
-                .as_ref()
-                .map(|(metrics, resolve_key)| {
-                    WeakKeyspaceMetricsHandle::new(
-                        metrics.clone(),
-                        keyspace_id,
-                        resolve_key.clone(),
-                    )
-                }),
+        self.0
+            .spawn(keyspace_id, task_type, priority, task_id, future)
+    }
+
+    /// Creates weak dispatch access while sharing admission and metric state.
+    /// The metrics resolver retains only routing state, not the task queue.
+    pub fn codec_handle(&self) -> CodecHandle<P> {
+        CodecHandle::new(
+            Arc::downgrade(&self.0),
+            self.0.keyspace_context_registry.clone(),
+            self.0.read_pool.keyspace_metrics().cloned(),
+            self.0.read_pool.get_metrics_key_resolver(),
+            self.0.close_detected.clone(),
+        )
+    }
+}
+
+/// Task submission and metrics access required by the RPC worker dispatcher.
+///
+/// Worker lifetime and shutdown remain the backend owner's responsibility.
+/// The dispatcher uses static dispatch to avoid boxing each submitted future.
+pub trait RpcWorkerPool: Send + Sync + 'static {
+    /// Submits a task, choosing backend-specific scheduling and tracking
+    /// options and resolving a missing task ID internally.
+    fn spawn<F>(
+        &self,
+        keyspace_id: u32,
+        task_type: RpcTaskType,
+        priority: CommandPri,
+        task_id: Option<u64>,
+        future: F,
+    ) -> Result<(), RpcWorkerError>
+    where
+        F: Future<Output = ()> + Send + 'static;
+
+    /// Returns the backend's optional per-keyspace metrics registry.
+    fn keyspace_metrics(&self) -> Option<&Arc<KeyspaceMetrics>>;
+
+    /// Returns metric routing state without retaining the backend or its queue.
+    /// Codec handles keep this resolver across asynchronous waits.
+    fn get_metrics_key_resolver(&self) -> KeyspaceMetricsKeyResolver;
+}
+
+impl RpcWorkerPool for ReadPoolHandle {
+    fn spawn<F>(
+        &self,
+        keyspace_id: u32,
+        task_type: RpcTaskType,
+        priority: CommandPri,
+        task_id: Option<u64>,
+        future: F,
+    ) -> Result<(), RpcWorkerError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let task_id = task_id.unwrap_or_else(|| thread_rng().next_u64());
+        // Transport and codec tasks can cover multiple requests. Attribute poll
+        // CPU by task class and keyspace without selecting one request tracker.
+        let observer = RpcWorkerPollCpuObserver {
+            metrics: get_keyspace_metrics(
+                keyspace_id,
+                self.keyspace_metrics(),
+                self.get_metrics_key_resolver(),
+            ),
             task_type: task_type.metric_type(),
         };
         let options = ReadPoolTaskOptions::default()
             .with_fair_cpu_admission(task_type.fair_cpu_task_type(), None)
-            // A stream multiplexes many requests, so it must not inherit or
-            // update a single request's tracker.
+            // Avoid inheriting a tracker from the submitting thread.
             .without_tracker()
-            // The stream is RPC transport work rather than a read task. It
-            // therefore must not consume the read pool's task admission slots
-            // or inflate the read-task running count. This keeps admission
-            // behavior consistent with streams staying on the gRPC CQ when
-            // read-pool RPC processing is disabled.
+            // RPC transport and codec admission are separate from read-task slots.
             .without_task_limit()
-            // Keep the stream at the normal level for its full lifetime.
-            // Multilevel demotion is intended for accumulating read CPU, not
-            // for long-lived stream tasks that are usually suspended on I/O.
+            // Preserve the priority level across I/O and codec-admission waits.
             .with_fixed_level()
             .with_poll_tracker_observer(Box::new(observer));
-        self.read_pool
-            .spawn_with_options(future, priority, keyspace_id, task_id, options)
+        ReadPoolHandle::spawn_with_options(self, future, priority, keyspace_id, task_id, options)
+            .map_err(RpcWorkerError::from)
     }
+
+    fn keyspace_metrics(&self) -> Option<&Arc<KeyspaceMetrics>> {
+        ReadPoolHandle::keyspace_metrics(self)
+    }
+
+    fn get_metrics_key_resolver(&self) -> KeyspaceMetricsKeyResolver {
+        ReadPoolHandle::get_metrics_key_resolver(self)
+    }
+}
+
+/// Submission state shared by strong handles and upgraded codec handles.
+/// Never retain this state across codec admission or worker-result waits.
+pub(super) struct RpcWorkerPoolInner<P: RpcWorkerPool = ReadPoolHandle> {
+    read_pool: P,
+    keyspace_context_registry: KeyspaceContextRegistry,
+    close_detected: Arc<AtomicBool>,
+}
+
+// Clone Arc<RpcWorkerPoolInner> instead of the inner value so strong and weak
+// handles share one allocation and lifetime. Cloning the inner into a new Arc
+// could make existing Weak handles expire while the cloned state is still in
+// use.
+static_assertions::assert_not_impl_any!(RpcWorkerPoolInner: Clone);
+
+impl<P: RpcWorkerPool> RpcWorkerPoolInner<P> {
+    /// Submits an RPC task and returns the submission result synchronously.
+    #[inline]
+    pub(super) fn spawn<F>(
+        &self,
+        keyspace_id: u32,
+        task_type: RpcTaskType,
+        priority: CommandPri,
+        task_id: Option<u64>,
+        future: F,
+    ) -> Result<(), RpcWorkerError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.read_pool
+            .spawn(keyspace_id, task_type, priority, task_id, future)
+    }
+}
+
+/// RPC task submission, cancellation, and codec dispatch errors.
+#[derive(Debug, Error)]
+pub enum RpcWorkerError {
+    /// A worker did not produce its result, with the cause or a fallback
+    /// reason.
+    #[error("RPC worker task cancelled: {0}")]
+    Cancelled(String),
+
+    /// Invalid dispatch arguments or an underlying read-pool submission
+    /// failure.
+    #[error("Internal RPC worker error: {0}")]
+    Internal(String),
+}
+
+impl From<ReadPoolError> for RpcWorkerError {
+    fn from(err: ReadPoolError) -> Self {
+        match err {
+            ReadPoolError::Canceled(err) => Self::Cancelled(err.to_string()),
+            err => Self::Internal(err.to_string()),
+        }
+    }
+}
+
+impl From<RpcWorkerError> for grpcio::Error {
+    fn from(err: RpcWorkerError) -> Self {
+        // Worker cancellation represents unavailable server-side work; the RPC
+        // caller need not have requested cancellation.
+        let code = match &err {
+            RpcWorkerError::Cancelled(_) => grpcio::RpcStatusCode::UNAVAILABLE,
+            RpcWorkerError::Internal(_) => grpcio::RpcStatusCode::INTERNAL,
+        };
+        Self::RpcFailure(grpcio::RpcStatus::with_message(code, err.to_string()))
+    }
+}
+
+/// Creates a lazily resolved metrics handle without retaining submission state.
+pub(super) fn get_keyspace_metrics(
+    keyspace_id: u32,
+    metrics: Option<&Arc<KeyspaceMetrics>>,
+    metrics_key_resolver: KeyspaceMetricsKeyResolver,
+) -> Option<WeakKeyspaceMetricsHandle> {
+    let metrics = metrics?;
+    Some(WeakKeyspaceMetricsHandle::new(
+        metrics.clone(),
+        keyspace_id,
+        metrics_key_resolver,
+    ))
 }
 
 #[cfg(test)]
@@ -168,14 +330,14 @@ mod tests {
         get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token,
     };
 
-    use super::{RpcTaskType, RpcWorkerPoolHandle};
+    use super::{RpcTaskType, RpcWorkerPool, RpcWorkerPoolHandle};
     use crate::{
         config::{FairnessConfig, UnifiedReadPoolConfig},
         read_pool::{FairCpuTaskType, build_keyspace_fair_read_pool, build_yatp_read_pool},
         storage::{TestEngineBuilder, kv::FlowStatsReporter},
     };
 
-    const RPC_POLL_CPU_METRIC: &str = "tikv_yatp_pool_keyspace_rpc_poll_cpu_duration_seconds";
+    const RPC_WORKER_POLL_CPU_METRIC: &str = "tikv_rpc_worker_poll_cpu_duration_seconds";
     const TEST_KEYSPACE_ID: u32 = 0;
 
     #[derive(Clone)]
@@ -224,6 +386,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_read_pool_backend_executes_codec_tasks_with_rpc_poll_context() {
+        let owner = build_keyspace_fair_read_pool(
+            "test-rpc-worker-backend-codec",
+            &test_read_pool_config(1),
+            KeyspaceQueuePolicy::Multilevel,
+        );
+        let backend = owner.handle();
+        assert!(Arc::ptr_eq(
+            RpcWorkerPool::keyspace_metrics(&backend).unwrap(),
+            backend.keyspace_metrics().unwrap()
+        ));
+        assert_eq!(
+            RpcWorkerPool::get_metrics_key_resolver(&backend)(42),
+            backend.get_metrics_key_resolver()(42)
+        );
+        let caller = std::thread::current().id();
+        for (kind, priority, id) in [
+            (RpcTaskType::ServerDecode, CommandPri::Low, Some(99)),
+            (RpcTaskType::ServerEncode, CommandPri::High, None),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            RpcWorkerPool::spawn(&backend, 42, kind, priority, id, async move {
+                tx.send((
+                    std::thread::current().id(),
+                    tikv_util::task_reschedule::is_reschedule_context_active(),
+                    tracker::get_tls_tracker_token(),
+                ))
+                .unwrap();
+            })
+            .unwrap();
+            let (worker, context, token) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_ne!(worker, caller);
+            assert!(context);
+            assert_eq!(token, tracker::INVALID_TRACKER_TOKEN);
+        }
+    }
+
     /// Returns how many polls were recorded for one RPC task metric series.
     fn rpc_poll_sample_count(
         pool_name: &str,
@@ -240,7 +440,7 @@ mod tests {
     ) -> u64 {
         prometheus::gather()
             .into_iter()
-            .find(|family| family.get_name() == RPC_POLL_CPU_METRIC)
+            .find(|family| family.get_name() == RPC_WORKER_POLL_CPU_METRIC)
             .and_then(|family| {
                 family.get_metric().iter().find_map(|metric| {
                     let labels = metric.get_label();
@@ -260,19 +460,35 @@ mod tests {
 
     #[test]
     fn test_rpc_task_type_mappings() {
-        assert_eq!(
-            RpcTaskType::StreamRecv.metric_type(),
-            RpcTaskMetricType::StreamRecv
-        );
-        assert_eq!(
-            RpcTaskType::StreamSend.metric_type(),
-            RpcTaskMetricType::StreamSend
-        );
-        for task_type in [RpcTaskType::StreamRecv, RpcTaskType::StreamSend] {
-            assert_eq!(
-                task_type.fair_cpu_task_type(),
-                FairCpuTaskType::RpcBatchCommandsStream
-            );
+        for (task_type, metric_type, fair_cpu_type, is_codec) in [
+            (
+                RpcTaskType::StreamRecv,
+                RpcTaskMetricType::StreamRecv,
+                FairCpuTaskType::RpcBatchCommandsStream,
+                false,
+            ),
+            (
+                RpcTaskType::StreamSend,
+                RpcTaskMetricType::StreamSend,
+                FairCpuTaskType::RpcBatchCommandsStream,
+                false,
+            ),
+            (
+                RpcTaskType::ServerDecode,
+                RpcTaskMetricType::ServerDecode,
+                FairCpuTaskType::Codec,
+                true,
+            ),
+            (
+                RpcTaskType::ServerEncode,
+                RpcTaskMetricType::ServerEncode,
+                FairCpuTaskType::Codec,
+                true,
+            ),
+        ] {
+            assert_eq!(task_type.metric_type(), metric_type);
+            assert_eq!(task_type.fair_cpu_task_type(), fair_cpu_type);
+            assert_eq!(task_type.is_codec_task_type(), is_codec);
         }
         assert_eq!(FairCpuTaskType::RpcBatchCommandsStream as u8, 8);
     }
@@ -285,7 +501,7 @@ mod tests {
             &test_read_pool_config(10),
             KeyspaceQueuePolicy::Multilevel,
         );
-        let handle = RpcWorkerPoolHandle::new(pool.handle());
+        let handle = RpcWorkerPoolHandle::new(pool.handle(), &Default::default());
 
         for task_type in [RpcTaskType::StreamRecv, RpcTaskType::StreamSend] {
             let (done_tx, done_rx) = mpsc::channel();
@@ -294,6 +510,7 @@ mod tests {
                     TEST_KEYSPACE_ID,
                     task_type,
                     CommandPri::Normal,
+                    None,
                     async move {
                         done_tx.send(()).unwrap();
                     },
@@ -324,7 +541,7 @@ mod tests {
         config.keyspace_fairness.max_active_keyspaces = 2;
         let pool =
             build_keyspace_fair_read_pool(pool_name, &config, KeyspaceQueuePolicy::Multilevel);
-        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle());
+        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle(), &Default::default());
 
         let (done_tx, done_rx) = mpsc::channel();
         rpc_pool
@@ -332,6 +549,7 @@ mod tests {
                 61,
                 RpcTaskType::StreamRecv,
                 CommandPri::Normal,
+                None,
                 async move {
                     done_tx.send(()).unwrap();
                 },
@@ -359,7 +577,7 @@ mod tests {
             &test_read_pool_config(10),
             KeyspaceQueuePolicy::Multilevel,
         );
-        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle());
+        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle(), &Default::default());
 
         for task_type in [RpcTaskType::StreamRecv, RpcTaskType::StreamSend] {
             let (observed_tx, observed_rx) = mpsc::channel();
@@ -368,6 +586,7 @@ mod tests {
                     TEST_KEYSPACE_ID,
                     task_type,
                     CommandPri::Normal,
+                    None,
                     async move {
                         observed_tx
                             .send(tikv_util::task_reschedule::is_reschedule_context_active())
@@ -394,7 +613,7 @@ mod tests {
             KeyspaceQueuePolicy::Multilevel,
         );
         let read_pool = pool.handle();
-        let rpc_pool = RpcWorkerPoolHandle::new(read_pool.clone());
+        let rpc_pool = RpcWorkerPoolHandle::new(read_pool.clone(), &Default::default());
 
         // Keep one long-lived RPC task pending in the keyspace. It must not
         // consume the single read-task permit or running-task slot.
@@ -405,6 +624,7 @@ mod tests {
                 TEST_KEYSPACE_ID,
                 RpcTaskType::StreamRecv,
                 CommandPri::Normal,
+                None,
                 async move {
                     started_tx.send(()).unwrap();
                     let _ = release_rx.await;
@@ -432,7 +652,7 @@ mod tests {
             KeyspaceQueuePolicy::Multilevel,
         );
         let read_pool = pool.handle();
-        let rpc_pool = RpcWorkerPoolHandle::new(read_pool.clone());
+        let rpc_pool = RpcWorkerPoolHandle::new(read_pool.clone(), &Default::default());
 
         let (read_started_tx, read_started_rx) = mpsc::channel();
         let (release_read_tx, release_read_rx) = oneshot::channel();
@@ -456,6 +676,7 @@ mod tests {
             TEST_KEYSPACE_ID,
             RpcTaskType::StreamRecv,
             CommandPri::Normal,
+            None,
             async move {
                 rpc_started_tx.send(()).unwrap();
             },
@@ -488,7 +709,7 @@ mod tests {
         );
         let read_pool = pool.handle();
         assert!(read_pool.uses_fair_global_cpu_gate());
-        let rpc_pool = RpcWorkerPoolHandle::new(read_pool);
+        let rpc_pool = RpcWorkerPoolHandle::new(read_pool, &Default::default());
         assert_eq!(manager.global_available(), GLOBAL_CPU_US);
 
         let (finished_tx, finished_rx) = mpsc::channel();
@@ -497,6 +718,7 @@ mod tests {
                 KEYSPACE_ID,
                 RpcTaskType::StreamRecv,
                 CommandPri::Normal,
+                None,
                 async move {
                     let timer = Instant::now();
                     while timer.elapsed() < Duration::from_millis(2) {
@@ -530,7 +752,7 @@ mod tests {
             &test_read_pool_config(10),
             KeyspaceQueuePolicy::Multilevel,
         );
-        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle());
+        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle(), &Default::default());
         let tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo {
             task_id: 7,
             ..Default::default()
@@ -542,6 +764,7 @@ mod tests {
             TEST_KEYSPACE_ID,
             RpcTaskType::StreamRecv,
             CommandPri::Normal,
+            None,
             async move {
                 observed_tx.send(get_tls_tracker_token()).unwrap();
             },
@@ -570,7 +793,7 @@ mod tests {
             &test_read_pool_config(10),
             KeyspaceQueuePolicy::Multilevel,
         );
-        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle());
+        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle(), &Default::default());
         let request_tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo {
             task_id: 8,
             ..Default::default()
@@ -584,6 +807,7 @@ mod tests {
                 TEST_KEYSPACE_ID,
                 RpcTaskType::StreamRecv,
                 CommandPri::Normal,
+                None,
                 async move {
                     set_tls_tracker_token(request_tracker);
                     set_tls_trace_ctx(request_trace_ctx);
@@ -601,6 +825,7 @@ mod tests {
                 TEST_KEYSPACE_ID,
                 RpcTaskType::StreamRecv,
                 CommandPri::Normal,
+                None,
                 async move {
                     observed_tx
                         .send((get_tls_tracker_token(), get_tls_trace_ctx()))
@@ -630,7 +855,7 @@ mod tests {
             &test_read_pool_config(10),
             KeyspaceQueuePolicy::Multilevel,
         );
-        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle());
+        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle(), &Default::default());
 
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -640,6 +865,7 @@ mod tests {
                 NOISY_KEYSPACE_ID,
                 RpcTaskType::StreamRecv,
                 CommandPri::Normal,
+                None,
                 async move {
                     started_tx.send(()).unwrap();
                     let timer = Instant::now();
@@ -666,6 +892,7 @@ mod tests {
                 NOISY_KEYSPACE_ID,
                 RpcTaskType::StreamRecv,
                 CommandPri::Normal,
+                None,
                 async move {
                     noisy_order_tx.send("noisy").unwrap();
                 },
@@ -676,6 +903,7 @@ mod tests {
                 VICTIM_KEYSPACE_ID,
                 RpcTaskType::StreamSend,
                 CommandPri::Normal,
+                None,
                 async move {
                     order_tx.send("victim").unwrap();
                 },
@@ -709,7 +937,7 @@ mod tests {
             &test_read_pool_config(10),
             KeyspaceQueuePolicy::Multilevel,
         );
-        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle());
+        let rpc_pool = RpcWorkerPoolHandle::new(pool.handle(), &Default::default());
 
         let (first_started_tx, first_started_rx) = mpsc::channel();
         let (resume_first_tx, resume_first_rx) = oneshot::channel();
@@ -720,6 +948,7 @@ mod tests {
                 TEST_KEYSPACE_ID,
                 RpcTaskType::StreamRecv,
                 CommandPri::Normal,
+                None,
                 async move {
                     assert_eq!(tikv_util::get_current_region(), 0);
                     tikv_util::set_current_region(FIRST_REGION_ID);
@@ -740,6 +969,7 @@ mod tests {
                 TEST_KEYSPACE_ID,
                 RpcTaskType::StreamSend,
                 CommandPri::Normal,
+                None,
                 async move {
                     observed_tx
                         .send(("second_initial", tikv_util::get_current_region()))

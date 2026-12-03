@@ -24,6 +24,7 @@ use tipb::ColumnInfo;
 use crate::table::{
     Error, Result,
     columnar::{Block, ColumnarFilterReader},
+    fts::FtsPreparedDocScope,
     schema_file::{Schema, SchemaBuf},
 };
 
@@ -53,6 +54,7 @@ pub struct FtsBruteForceCondReader<R> {
     top_k: Option<u32>,
     document_builder: super::BruteDocumentBuilder,
     brute_searcher: BruteScoredSearcher,
+    prepared_doc_cache: Option<FtsPreparedDocScope>,
     /// Fallback matches retained for block-local TopK selection and
     /// score-column updates.
     score_results: Vec<clara_fts::ScoredResult>,
@@ -181,6 +183,7 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
             top_k,
             document_builder,
             brute_searcher,
+            prepared_doc_cache: None,
             score_results: Vec::new(),
             keep_rows: Vec::new(),
 
@@ -189,6 +192,11 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
             topk_emit_pos: 0,
             topk_ready: false,
         })
+    }
+
+    pub(crate) fn with_prepared_doc_cache(mut self, cache: Option<FtsPreparedDocScope>) -> Self {
+        self.prepared_doc_cache = cache;
+        self
     }
 
     #[inline]
@@ -201,6 +209,8 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
     /// do not match.
     fn transform_block(&mut self) -> Result<usize> {
         let score_column_idx = self.score_column_idx();
+        let document_builder = &self.document_builder;
+        let brute_searcher = &mut self.brute_searcher;
         let block = &mut self.inner_block;
         let rows = block.length();
         if rows == 0 {
@@ -217,14 +227,19 @@ impl<R: ColumnarFilterReader> FtsBruteForceCondReader<R> {
                     continue;
                 }
                 has_unindexed = true;
-                let document = self
-                    .document_builder
-                    .build(block, row)
-                    .map_err(|error| Error::Other(error.to_string()))?;
-                let evaluation = self
-                    .brute_searcher
-                    .evaluate_document(&document)
-                    .map_err(|error| Error::Other(error.to_string()))?;
+                let evaluation = if let Some(cache) = &mut self.prepared_doc_cache {
+                    cache.evaluate(
+                        block.handles.get_not_null_value(row),
+                        block.versions.get_version(row),
+                        brute_searcher,
+                        || document_builder.build(block, row),
+                    )
+                } else {
+                    document_builder
+                        .build(block, row)
+                        .and_then(|document| brute_searcher.evaluate_document(&document))
+                }
+                .map_err(|error| Error::Other(error.to_string()))?;
                 if let DocumentEvaluation::Match(score) = evaluation {
                     self.score_results.push(clara_fts::ScoredResult {
                         doc_id: row as u32,

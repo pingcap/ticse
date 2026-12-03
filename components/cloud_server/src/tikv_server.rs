@@ -1102,7 +1102,7 @@ impl TikvServer {
                 server_config.clone(),
                 server.get_grpc_mem_quota().clone(),
                 server.txn_protocol_admission_config(),
-                server.rpc_worker_switches(),
+                server.rpc_worker_runtime_config(),
                 copr_config_manager,
             )),
         );
@@ -1601,6 +1601,7 @@ impl TikvServer {
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
         kv_opts.set_file_gc_compaction_ratio(conf.kvengine.file_gc_compaction_ratio);
+        kv_opts.set_file_gc_l1_input_reclaim_ratio(conf.kvengine.file_gc_l1_input_reclaim_ratio);
         kv_opts.set_file_gc_compaction_max_overlap_ratio(
             conf.kvengine.file_gc_compaction_max_overlap_ratio,
         );
@@ -1641,6 +1642,8 @@ impl TikvServer {
 
         kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
         kv_opts.set_build_columnar(conf.kvengine.build_columnar);
+        kv_opts.enable_columnar_sync_keyspace_metrics =
+            conf.kvengine.enable_columnar_sync_keyspace_metrics;
         kv_opts.set_build_fts_index(conf.kvengine.build_fts_index);
         kv_opts.read_columnar = conf.kvengine.read_columnar;
         kv_opts.gc_lock_extra_cf = conf.kvengine.gc_lock_extra_cf;
@@ -1931,7 +1934,7 @@ impl TikvServer {
             // sized from `max_read_cpu_ratio`; the keyspace-fair read-pool
             // override changes the fair-gate charge scale instead of resizing.
             let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
-            let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
+            let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio();
             let refill_interval_ms = cpu_throttle_config.refill_interval_ms;
             let global_cpu_us = config
                 .resource_control

@@ -8,7 +8,7 @@ use grpcio::{self, *};
 use kvproto::brpb::*;
 use tikv_util::{error, info, worker::*};
 
-use super::Task;
+use super::{Task, metrics::BACKUP_REQUEST_HISTOGRAM};
 
 /// Service handles the RPC messages for the `Backup` service.
 
@@ -60,6 +60,7 @@ impl Backup for Service {
         req: BackupRequest,
         mut sink: ServerStreamingSink<BackupResponse>,
     ) {
+        let timer = BACKUP_REQUEST_HISTOGRAM.start_timer();
         let mut cancel = None;
         // TODO: make it a bounded channel.
         let (tx, rx) = mpsc::unbounded();
@@ -84,6 +85,7 @@ impl Backup for Service {
         };
 
         let send_task = async move {
+            let _timer = timer;
             let mut s = rx.map(|resp| Ok((resp, WriteFlags::default())));
             sink.send_all(&mut s).await?;
             sink.close().await?;

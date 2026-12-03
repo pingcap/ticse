@@ -16,8 +16,8 @@ use anyhow::{Result, anyhow};
 use tantivy::{
     TantivyError,
     query::{
-        DocumentEvaluation, SingleDocumentEvaluationContext, SingleDocumentEvaluator,
-        SingleDocumentPreparer,
+        DocumentEvaluation, PreparedSingleDocument, SingleDocument,
+        SingleDocumentEvaluationContext, SingleDocumentEvaluator, SingleDocumentPreparer,
     },
     schema::Document,
 };
@@ -31,11 +31,11 @@ use tantivy::{
 /// otherwise.
 pub struct BruteScoredSearcher {
     query: crate::Query,
-    // `None` until the first fallback document is prepared. The indexed plus
+    // `None` until the first fallback document is evaluated. The indexed plus
     // fallback reader pipeline runs in this order:
     // 1. `new` clones the shared query while `prepared_bm25` may still be empty.
     // 2. Indexed search installs global statistics with `prepare_bm25_once`.
-    // 3. The first fallback document initializes the evaluator with the global statistics. If
+    // 3. The first fallback evaluation initializes the evaluator with the global statistics. If
     //    unavailable, the query provides empty statistics.
     // Initializing in `new` would cache empty-statistics BM25 weights before
     // indexed search has a chance to install the global statistics.
@@ -51,7 +51,7 @@ struct EvaluatorState {
 impl BruteScoredSearcher {
     /// Creates a lazy brute-force evaluator.
     ///
-    /// Query compilation is deferred until a real document is prepared. This
+    /// Query compilation is deferred until a real document is evaluated. This
     /// lets indexed-only reads use query types that Tantivy cannot evaluate
     /// without an index, while still returning an explicit error if fallback is
     /// actually required.
@@ -116,14 +116,32 @@ impl BruteScoredSearcher {
     /// Scoring uses prepared shard statistics when available and empty
     /// statistics otherwise.
     pub fn evaluate_document<D: Document>(&mut self, document: &D) -> Result<DocumentEvaluation> {
-        let evaluator_state = self.get_or_init_evaluator_state()?;
-        let prepared_document = evaluator_state
+        let prepared = self.prepare_document(document)?;
+        self.evaluate_prepared_document(&prepared)
+    }
+
+    /// Prepares one document with the query's physical fields and analyzers.
+    pub fn prepare_document<D: Document>(
+        &mut self,
+        document: &D,
+    ) -> Result<PreparedSingleDocument> {
+        self.get_or_init_evaluator_state()?
             .preparer
             .prepare(document)
-            .map_err(map_evaluator_error)?;
-        evaluator_state
+            .map_err(map_evaluator_error)
+    }
+
+    /// Evaluates reusable document data using this reader's lazy BM25 state.
+    ///
+    /// The caller must ensure physical schema/analyzer compatibility. This
+    /// method still validates prepared-field coverage through Tantivy.
+    pub fn evaluate_prepared_document<D: SingleDocument>(
+        &mut self,
+        document: &D,
+    ) -> Result<DocumentEvaluation> {
+        self.get_or_init_evaluator_state()?
             .evaluator
-            .evaluate(&prepared_document)
+            .evaluate(document)
             .map_err(map_evaluator_error)
     }
 }

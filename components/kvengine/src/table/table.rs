@@ -103,8 +103,10 @@ macro_rules! next_version_async {
 #[macro_export]
 macro_rules! next_all_version_async {
     ($expr:expr) => {{
-        if !$crate::next_version_async!($expr) {
-            $crate::next_async!($expr);
+        match $crate::next_version_async!($expr) {
+            Ok(true) => Ok(()),
+            Ok(false) => $crate::next_async!($expr),
+            Err(err) => Err(err),
         }
     }};
 }
@@ -119,6 +121,8 @@ pub struct SourceCursor {
     pub version: u64,
 }
 
+/// A navigation error terminates the scan. Discard the cursor after an error,
+/// as a composite iterator may already have advanced some of its children.
 #[maybe_async::async_trait]
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
@@ -126,15 +130,16 @@ pub trait Iterator: Send {
     // TODO: add `async`. The method without `async` is a special case that generate
     // stub default implementation as `unimplemented!()`.
     #[maybe_async]
-    fn next(&mut self);
+    fn next(&mut self) -> Result<()>;
 
     // The same as `next`, but also record read statistics data automatically.
     #[maybe_async]
-    fn next_with_stats(&mut self, stats: &mut IterStats) {
-        self.next().await;
+    fn next_with_stats(&mut self, stats: &mut IterStats) -> Result<()> {
+        self.next().await?;
         if self.valid() {
-            stats.record_kv(self.key().len(), self.value().value_len());
+            stats.record_kv(self.key().len(), self.value_len());
         }
+        Ok(())
     }
 
     /// `is_next_sync` indicates that sync version of `next` can be used.
@@ -148,17 +153,17 @@ pub trait Iterator: Send {
     // It returns true if there is an older version, returns false if there is no
     // older version. The iterator is still valid and on the same key.
     #[maybe_async]
-    fn next_version(&mut self) -> bool;
+    fn next_version(&mut self) -> Result<bool>;
 
     // The same as `next_version`, but also record read statistics data
     // automatically.
     #[maybe_async]
-    fn next_version_with_stats(&mut self, stats: &mut IterStats) -> bool {
-        let res = self.next_version().await;
+    fn next_version_with_stats(&mut self, stats: &mut IterStats) -> Result<bool> {
+        let res = self.next_version().await?;
         if res && self.valid() {
-            stats.record_kv(self.key().len(), self.value().value_len());
+            stats.record_kv(self.key().len(), self.value_len());
         }
-        res
+        Ok(res)
     }
 
     /// `is_next_version_sync` indicates that sync version of `next_version` can
@@ -168,14 +173,14 @@ pub trait Iterator: Send {
         true
     }
 
-    fn rewind(&mut self);
-    async fn rewind_async(&mut self) {
-        self.rewind();
+    fn rewind(&mut self) -> Result<()>;
+    async fn rewind_async(&mut self) -> Result<()> {
+        self.rewind()
     }
 
-    fn seek(&mut self, key: InnerKey<'_>);
-    async fn seek_async(&mut self, key: InnerKey<'_>) {
-        self.seek(key);
+    fn seek(&mut self, key: InnerKey<'_>) -> Result<()>;
+    async fn seek_async(&mut self, key: InnerKey<'_>) -> Result<()> {
+        self.seek(key)
     }
 
     fn is_cf_sync(&self, _cf: usize) -> bool {
@@ -186,6 +191,28 @@ pub trait Iterator: Send {
 
     fn value(&self) -> Value;
 
+    /// Returns the current entry's version. The iterator must be valid.
+    ///
+    /// Encoded-row iterators and forwarding adapters override this so version
+    /// filtering does not materialize the value payload.
+    fn version(&self) -> u64 {
+        self.value().version
+    }
+
+    /// Returns the current entry's metadata flags without requiring its
+    /// payload. The iterator must be valid.
+    fn meta(&self) -> u8 {
+        self.value().meta
+    }
+
+    /// Returns the exact logical payload length, excluding user metadata and
+    /// the encoded Value header. The iterator must be valid.
+    ///
+    /// Encoded-row iterators can return this without encoding the payload.
+    fn value_len(&self) -> usize {
+        self.value().value_len()
+    }
+
     fn valid(&self) -> bool;
 
     /// Collects leaf cursor states, including EOF, for scanner assertions.
@@ -193,28 +220,29 @@ pub trait Iterator: Send {
     fn collect_source_cursors(&self, cursors: &mut Vec<Option<SourceCursor>>) {
         cursors.push(self.valid().then(|| SourceCursor {
             key: self.key().to_vec(),
-            version: self.value().version,
+            version: self.version(),
         }));
     }
 
     #[maybe_async]
-    async fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> bool {
-        if version >= self.value().version {
-            return true;
+    async fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> Result<bool> {
+        if version >= self.version() {
+            return Ok(true);
         }
-        while next_version!(self, stats).await {
-            if version >= self.value().version {
-                return true;
+        while next_version!(self, stats).await? {
+            if version >= self.version() {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     #[maybe_async]
-    async fn next_all_version(&mut self) {
-        if !next_version!(self).await {
-            next!(self).await
+    async fn next_all_version(&mut self) -> Result<()> {
+        if !next_version!(self).await? {
+            next!(self).await?;
         }
+        Ok(())
     }
 
     // NOTE: `rewind_and_dump` has side effect. Use with Caution.
@@ -222,7 +250,7 @@ pub trait Iterator: Send {
     fn rewind_and_dump(&mut self) -> Vec<(String, Vec<DumpKv>)> {
         use bytes::Bytes;
         let mut kvs = vec![];
-        self.rewind();
+        self.rewind().expect("dump table iterator");
         while self.valid() {
             let key = OwnedInnerKey::from(self.key());
             let v = self.value();
@@ -236,7 +264,7 @@ pub trait Iterator: Send {
                 ver: v.version,
                 value,
             });
-            self.next_all_version();
+            self.next_all_version().expect("dump table iterator");
         }
         vec![(self.tag(), kvs)]
     }
@@ -634,15 +662,21 @@ impl Value {
 pub struct EmptyIterator;
 
 impl Iterator for EmptyIterator {
-    fn next(&mut self) {}
-
-    fn next_version(&mut self) -> bool {
-        false
+    fn next(&mut self) -> crate::table::Result<()> {
+        Ok(())
     }
 
-    fn rewind(&mut self) {}
+    fn next_version(&mut self) -> crate::table::Result<bool> {
+        Ok(false)
+    }
 
-    fn seek(&mut self, _: InnerKey<'_>) {}
+    fn rewind(&mut self) -> crate::table::Result<()> {
+        Ok(())
+    }
+
+    fn seek(&mut self, _: InnerKey<'_>) -> crate::table::Result<()> {
+        Ok(())
+    }
 
     fn key(&self) -> InnerKey<'_> {
         InnerKey { key: &[] }
@@ -758,18 +792,6 @@ pub fn try_search<E>(
         }
     }
     Ok(i)
-}
-
-pub(crate) fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
-    let key_len = LittleEndian::read_u16(prop_data) as usize;
-    prop_data = &prop_data[2..];
-    let key = &prop_data[..key_len];
-    prop_data = &prop_data[key_len..];
-    let val_len = LittleEndian::read_u32(prop_data) as usize;
-    prop_data = &prop_data[4..];
-    let val = &prop_data[..val_len];
-    let remained = &prop_data[val_len..];
-    (key, val, remained)
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -1328,20 +1350,26 @@ mod tests {
         }
 
         impl Iterator for DummyIter {
-            fn next(&mut self) {}
+            fn next(&mut self) -> crate::table::Result<()> {
+                Ok(())
+            }
 
-            fn next_version(&mut self) -> bool {
-                if self.idx + 1 < self.versions.len() {
+            fn next_version(&mut self) -> crate::table::Result<bool> {
+                Ok(if self.idx + 1 < self.versions.len() {
                     self.idx += 1;
                     true
                 } else {
                     false
-                }
+                })
             }
 
-            fn rewind(&mut self) {}
+            fn rewind(&mut self) -> crate::table::Result<()> {
+                Ok(())
+            }
 
-            fn seek(&mut self, _: InnerKey<'_>) {}
+            fn seek(&mut self, _: InnerKey<'_>) -> crate::table::Result<()> {
+                Ok(())
+            }
 
             fn key(&self) -> InnerKey<'_> {
                 InnerKey::from_inner_buf(&self.key)
@@ -1363,10 +1391,10 @@ mod tests {
         };
         let mut stats = IterStats::default();
 
-        assert!(iter.next_version_with_stats(&mut stats));
+        assert!(iter.next_version_with_stats(&mut stats).unwrap());
         let stats_after_advance = stats;
 
-        assert!(!iter.next_version_with_stats(&mut stats));
+        assert!(!iter.next_version_with_stats(&mut stats).unwrap());
         assert_eq!(stats, stats_after_advance);
     }
 

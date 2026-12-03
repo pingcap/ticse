@@ -350,12 +350,16 @@ fn run_case(engine: &TestEngine, applier_tx: &mpsc::Sender<ApplyTask>, case: Cas
     if case.positioned_before_scan {
         let (old_lower, old_upper) = if case.desc { (909, 911) } else { (900, 902) };
         let bounds = lock_range(engine, old_lower, old_upper);
-        scanner.iter.set_range(bounds.0.clone(), bounds.1.clone());
+        scanner
+            .iter
+            .set_range(bounds.0.clone(), bounds.1.clone())
+            .unwrap();
         scanner
             .lock_scanner
             .read_through_iter
             .iter
-            .set_range(bounds.0, bounds.1);
+            .set_range(bounds.0, bounds.1)
+            .unwrap();
     }
     let before_range = [case.immutable_write, case.writable_write]
         .iter()
@@ -455,14 +459,16 @@ fn run_case(engine: &TestEngine, applier_tx: &mpsc::Sender<ApplyTask>, case: Cas
                 // Fresh reads of the same SnapAccess observe the applied commit,
                 // while these already-positioned sources must not move by themselves.
                 for (&rank, key) in case.resolve_keys.ranks().iter().zip(&resolved_keys) {
-                    let value = read_snap.get(WRITE_CF, key, 20);
+                    let value = read_snap.get(WRITE_CF, key, 20).unwrap();
                     assert_eq!(value.version, 15, "{case:?}");
                     assert_eq!(value.get_value(), case.new_value(rank), "{case:?}");
-                    let lock = read_snap.get(
-                        LOCK_CF,
-                        key,
-                        read_snap.get_mem_table_snap_version().into_inner(),
-                    );
+                    let lock = read_snap
+                        .get(
+                            LOCK_CF,
+                            key,
+                            read_snap.get_mem_table_snap_version().into_inner(),
+                        )
+                        .unwrap();
                     let retained_old_lock = case.locks.ranks().0.contains(&rank);
                     assert_eq!(
                         lock.value_len() > 0,

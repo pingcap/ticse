@@ -790,11 +790,12 @@ pub mod tests {
             .unwrap();
 
             let snapshot = engine.snapshot(Default::default()).unwrap();
-            let item = snapshot.get_kvengine_snap().unwrap().core.get(
-                kvengine::WRITE_CF,
-                raw_key,
-                commit_ts.into_inner(),
-            );
+            let item = snapshot
+                .get_kvengine_snap()
+                .unwrap()
+                .core
+                .get(kvengine::WRITE_CF, raw_key, commit_ts.into_inner())
+                .unwrap();
             assert_eq!(item.get_value(), value);
         }
 
@@ -954,23 +955,26 @@ pub mod tests {
             assert!(!old_iter.next().unwrap());
 
             // Build both lazy projections only after the engine has changed.
-            let old_item =
-                old.get_kvengine_snap()
-                    .unwrap()
-                    .core
-                    .get(kvengine::WRITE_CF, raw_key, 40);
+            let old_item = old
+                .get_kvengine_snap()
+                .unwrap()
+                .core
+                .get(kvengine::WRITE_CF, raw_key, 40)
+                .unwrap();
             assert_eq!(old_item.get_value(), b"new");
-            let old_item =
-                old.get_kvengine_snap()
-                    .unwrap()
-                    .core
-                    .get(kvengine::WRITE_CF, raw_key, 20);
+            let old_item = old
+                .get_kvengine_snap()
+                .unwrap()
+                .core
+                .get(kvengine::WRITE_CF, raw_key, 20)
+                .unwrap();
             assert_eq!(old_item.get_value(), b"old");
-            let new_item =
-                new.get_kvengine_snap()
-                    .unwrap()
-                    .core
-                    .get(kvengine::WRITE_CF, raw_key, 40);
+            let new_item = new
+                .get_kvengine_snap()
+                .unwrap()
+                .core
+                .get(kvengine::WRITE_CF, raw_key, 40)
+                .unwrap();
             assert_eq!(new_item.get_value(), b"updated");
         }
     }
