@@ -266,19 +266,20 @@ impl CfTableCore {
         self.force_switch.load(Ordering::Acquire)
     }
 
-    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
+    /// Checks the range, including entries backed by transaction files.
+    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> crate::table::Result<bool> {
         if self.is_empty() {
-            return false;
+            return Ok(false);
         }
         for cf in 0..NUM_CFS {
             let tbl = &self.tbls[cf];
             let mut iter = tbl.new_iterator(false);
             iter.seek(bound.lower_bound).expect("seek memtable range");
             if iter.valid() && !bound.less_than_key(iter.key()) {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     pub fn data_max_ts(&self) -> u64 {
@@ -337,7 +338,8 @@ mod tests {
         let mut owner = Vec::new();
         let value = table
             .get_cf(WRITE_CF)
-            .get(InnerKey::from_inner_buf(b"key"), 10, &mut owner);
+            .get(InnerKey::from_inner_buf(b"key"), 10, &mut owner)
+            .unwrap();
         assert_eq!(value.get_value(), b"value");
         // Switching generations starts fresh progress, independent of old aliases.
         let next = table.new_empty_like();
@@ -534,14 +536,14 @@ mod tests {
             upper_bound: InnerKey::from_inner_buf(b"key_99"),
             upper_inclusive: true,
         };
-        assert!(table.has_data_in_bound(bound));
+        assert!(table.has_data_in_bound(bound).unwrap());
 
         let bound = DataBound {
             lower_bound: InnerKey::from_inner_buf(b"key_60"),
             upper_bound: InnerKey::from_inner_buf(b"key_99"),
             upper_inclusive: true,
         };
-        assert!(!table.has_data_in_bound(bound));
+        assert!(!table.has_data_in_bound(bound).unwrap());
     }
 
     /// Test properties management

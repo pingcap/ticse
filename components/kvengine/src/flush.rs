@@ -266,7 +266,7 @@ impl Engine {
         let mut l0_ids = HashSet::new();
         for l0 in &flush.shard_data.l0_tbls {
             if task.table_double_overbound(l0.smallest(), l0.biggest())
-                && !l0.has_data_in_bound(task.range.data_bound())
+                && !l0.has_data_in_bound(task.range.data_bound())?
             {
                 // only double overbound tables may not have any data in the shard range.
                 continue;
@@ -279,7 +279,7 @@ impl Engine {
             for lvl in &scf.levels {
                 for tbl in lvl.tables.iter() {
                     if task.table_double_overbound(tbl.smallest(), tbl.biggest())
-                        && !tbl.has_overlap_async(task.range.data_bound()).await
+                        && !tbl.has_overlap_async(task.range.data_bound()).await?
                     {
                         // only double overbound tables may not have any data in the shard range.
                         continue;

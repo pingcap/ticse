@@ -1137,7 +1137,7 @@ impl EngineCore {
                         "data_seq" => data_sequence,
                         "base_ver" => base_version);
                 }
-                if mem_tbl.has_data_in_bound(shard.data_bound()) {
+                if mem_tbl.has_data_in_bound(shard.data_bound())? {
                     max_ts = std::cmp::max(max_ts, mem_tbl.data_max_ts());
                     mem_tbls.push(mem_tbl.clone());
                 }

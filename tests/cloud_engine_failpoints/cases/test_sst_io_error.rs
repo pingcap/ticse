@@ -123,7 +123,7 @@ fn test_next_version_panics_on_old_block_io_failure() {
     let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
     let table = SsTable::new(Arc::new(file), cache, EncryptionState::Disabled).unwrap();
     // Cache only the old index so the injected failure reaches the data block.
-    table.load_old_index(true);
+    table.try_load_old_index(true).unwrap();
     let mut iter = table.new_iterator(false, false);
 
     // Load the latest value before injecting the old-section read failure.

@@ -157,36 +157,36 @@ impl SsTable {
         mut key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
-    ) -> table::Value {
+    ) -> Result<table::Value> {
         // For small value on level 3, load the filter is not cost-effective.
         // TODO: avoid build filter on level 3 small value table.
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
         self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
-            let filter = self.get_filter();
+            let filter = self.get_filter().expect("load filter");
             if !filter.contains(&key_hash) {
-                return table::Value::new();
+                return Ok(table::Value::new());
             }
         }
         let mut it = self.new_iterator(false, true);
         it.seek(key).await.expect("seek SST");
         if !it.valid() || key != it.key() {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         while it.value().version > version {
             if !next_version!(it)
                 .await
                 .expect("SST version navigation failed")
             {
-                return table::Value::new();
+                return Ok(table::Value::new());
             }
         }
         // Reconstruct the value to avoid the lifetime issue.
         let val = it.value();
         out_val_owner.resize(val.encoded_size(), 0);
         val.encode(out_val_owner.as_mut_slice());
-        Value::decode(out_val_owner.as_slice())
+        Ok(Value::decode(out_val_owner.as_slice()))
     }
 
     fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
@@ -198,43 +198,43 @@ impl SsTable {
     }
 
     #[maybe_async::both]
-    async fn check_overlap_by_seek(&self, data_bound: DataBound<'_>) -> bool {
+    async fn check_overlap_by_seek(&self, data_bound: DataBound<'_>) -> Result<bool> {
         let mut it = self.new_iterator(false, true);
         it.seek(data_bound.lower_bound).await.expect("seek SST");
         if !it.valid() {
-            return it.error().is_some();
+            return Ok(it.error().is_some());
         }
-        !data_bound.less_than_key(it.key())
+        Ok(!data_bound.less_than_key(it.key()))
     }
 
     #[maybe_async::both]
-    pub async fn has_overlap(&self, data_bound: DataBound<'_>) -> bool {
+    pub async fn has_overlap(&self, data_bound: DataBound<'_>) -> Result<bool> {
         if !self.data_bound().overlap_bound(data_bound) {
-            return false;
+            return Ok(false);
         }
         self.check_overlap_by_seek(data_bound).await
     }
 
     /// Used when seek on async tables is expensive and strictly overlapped is
     /// not necessary.
-    pub fn has_overlap_loose(&self, data_bound: DataBound<'_>) -> bool {
+    pub fn has_overlap_loose(&self, data_bound: DataBound<'_>) -> Result<bool> {
         if !self.data_bound().overlap_bound(data_bound) {
-            return false;
+            return Ok(false);
         }
-        !self.is_sync() || self.check_overlap_by_seek(data_bound)
+        Ok(!self.is_sync() || self.check_overlap_by_seek(data_bound)?)
     }
 
     #[maybe_async::both]
     pub async fn has_any_overlap<'a>(
         &self,
         bounds: impl std::iter::Iterator<Item = DataBound<'a>>,
-    ) -> bool {
+    ) -> Result<bool> {
         for bound in bounds {
-            if self.has_overlap(bound).await {
-                return true;
+            if self.has_overlap(bound).await? {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     #[maybe_async::both]
@@ -245,17 +245,17 @@ impl SsTable {
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
-    ) -> table::Value {
+    ) -> Result<table::Value> {
         if self.max_ts <= version {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         let val = self
             .get(key, u64::MAX, key_hash, out_val_owner, level)
-            .await;
+            .await?;
         if val.version > version {
-            return val;
+            return Ok(val);
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     pub(crate) fn clone_smallest(&self) -> Bytes {
@@ -638,22 +638,19 @@ impl SsTableCore {
         }
     }
 
-    pub fn load_index(&self, fill_cache: bool) -> Arc<Index> {
-        self.try_load_index(fill_cache).expect("load index")
-    }
-
-    pub fn load_old_index(&self, fill_cache: bool) -> Arc<Index> {
+    /// Loads the historical-version index using the same cache policy as the
+    /// current index.
+    pub fn try_load_old_index(&self, fill_cache: bool) -> Result<Arc<Index>> {
         let key = self.old_index_cache_key();
         let (offset, length) = (self.footer.old_index_offset, self.footer.old_index_len());
         if fill_cache {
             self.cache
                 .try_get_index_with(key, || self.init_index(offset, length))
-                .expect("load old index")
         } else if let Some(index) = self.cache.get_cached_index(&key) {
-            index
+            Ok(index)
         } else {
             self.cache.report_cache_miss();
-            Arc::new(self.init_index(offset, length).expect("load old index"))
+            self.init_index(offset, length).map(Arc::new)
         }
     }
 
@@ -941,23 +938,21 @@ impl SsTableCore {
             .into_block_v1()
     }
 
-    fn get_filter(&self) -> Arc<BinaryFuse8> {
-        self.cache
-            .try_get_filter_with(self.filter_cache_key(), || {
-                let filter_data = self.read_filter_data_from_file()?;
-                // decode_filter (try_from_bytes) shares filter_data zero-copy,
-                // so copy first when it slices into a larger shared buffer (an
-                // InMemFile whole-file load) to keep the cached filter from
-                // pinning that file. A standalone allocation (a LocalFile pread)
-                // is already unique and pins nothing, so keep it as-is.
-                let filter_data = if filter_data.is_unique() {
-                    filter_data
-                } else {
-                    Bytes::copy_from_slice(filter_data.chunk())
-                };
-                self.decode_filter(&filter_data)
-            })
-            .expect("load filter")
+    fn get_filter(&self) -> Result<Arc<BinaryFuse8>> {
+        self.cache.try_get_filter_with(self.filter_cache_key(), || {
+            let filter_data = self.read_filter_data_from_file()?;
+            // decode_filter (try_from_bytes) shares filter_data zero-copy,
+            // so copy first when it slices into a larger shared buffer (an
+            // InMemFile whole-file load) to keep the cached filter from
+            // pinning that file. A standalone allocation (a LocalFile pread)
+            // is already unique and pins nothing, so keep it as-is.
+            let filter_data = if filter_data.is_unique() {
+                filter_data
+            } else {
+                Bytes::copy_from_slice(filter_data.chunk())
+            };
+            self.decode_filter(&filter_data)
+        })
     }
 
     fn filter_cache_key(&self) -> BlockCacheKey {
@@ -2561,10 +2556,10 @@ mod tests {
         let table =
             SsTable::new(sst_file.clone(), cache.clone(), EncryptionState::Disabled).unwrap();
 
-        let filter = table.get_filter();
+        let filter = table.get_filter().unwrap();
 
         let reopened = SsTable::new(sst_file, cache, EncryptionState::Disabled).unwrap();
-        let reopened_filter = reopened.get_filter();
+        let reopened_filter = reopened.get_filter().unwrap();
         assert!(Arc::ptr_eq(&filter, &reopened_filter));
     }
 
@@ -2576,8 +2571,8 @@ mod tests {
         )
         .await;
 
-        let first_filter = table.get_filter();
-        let second_filter = table.get_filter();
+        let first_filter = table.get_filter().unwrap();
+        let second_filter = table.get_filter().unwrap();
 
         assert!(!Arc::ptr_eq(&first_filter, &second_filter));
         assert!(first_filter.contains(&farmhash::fingerprint64(b"key0000")));
@@ -2595,7 +2590,7 @@ mod tests {
         let table = SsTable::new(sst_file, cache.clone(), EncryptionState::Disabled).unwrap();
 
         // Load one data block through the block cache.
-        let idx = table.load_index(true);
+        let idx = table.try_load_index(true).unwrap();
         let addr = idx.get_block_addr(0);
         let block = table
             .load_block(&idx, 0, &mut vec![], &mut vec![], true)
@@ -2617,13 +2612,13 @@ mod tests {
         let table =
             SsTable::new(sst_file.clone(), cache.clone(), EncryptionState::Disabled).unwrap();
 
-        let index = table.load_index(true);
-        let old_index = table.load_old_index(true);
+        let index = table.try_load_index(true).unwrap();
+        let old_index = table.try_load_old_index(true).unwrap();
         assert!(old_index.num_blocks() > 0);
 
         let reopened = SsTable::new(sst_file, cache, EncryptionState::Disabled).unwrap();
-        let reopened_index = reopened.load_index(true);
-        let reopened_old_index = reopened.load_old_index(true);
+        let reopened_index = reopened.try_load_index(true).unwrap();
+        let reopened_old_index = reopened.try_load_old_index(true).unwrap();
         assert!(Arc::ptr_eq(&index, &reopened_index));
         assert!(Arc::ptr_eq(&old_index, &reopened_old_index));
     }
@@ -2637,12 +2632,12 @@ mod tests {
         )
         .unwrap();
 
-        let first_index = table.load_index(true);
-        let second_index = table.load_index(true);
+        let first_index = table.try_load_index(true).unwrap();
+        let second_index = table.try_load_index(true).unwrap();
         assert!(!Arc::ptr_eq(&first_index, &second_index));
 
-        let first_old_index = table.load_old_index(true);
-        let second_old_index = table.load_old_index(true);
+        let first_old_index = table.try_load_old_index(true).unwrap();
+        let second_old_index = table.try_load_old_index(true).unwrap();
         assert!(!Arc::ptr_eq(&first_old_index, &second_old_index));
     }
 
@@ -2664,40 +2659,38 @@ mod tests {
 
         // fill_cache=true caches it; a later fill_cache=false reuses the cached
         // entry instead of inserting a new one.
-        let cached = table.load_index(true);
+        let cached = table.try_load_index(true).unwrap();
         let reused = table.try_load_index(false).unwrap();
         assert!(Arc::ptr_eq(&cached, &reused));
     }
 
     #[maybe_async::test]
-    async fn test_try_load_index_returns_checksum_error() {
-        let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let mut builder = new_table_builder_for_test(file_id);
-        for (key, value) in generate_key_values("key", 200) {
-            let value_buf = Value::encode_buf(0, &[0], 0, value.as_bytes());
-            builder
-                .add(
-                    InnerKey::from_inner_buf(key.as_bytes()),
-                    &Value::decode(&value_buf),
-                    None,
-                )
-                .unwrap();
+    async fn test_sst_metadata_loaders_return_checksum_errors() {
+        let file = build_test_multi_version_table_file("key", 200).await;
+        let table =
+            SsTable::new(file.clone(), BlockCache::None, EncryptionState::Disabled).unwrap();
+        let mut bytes = file.mmap2().unwrap().to_vec();
+        for offset in [
+            table.index_offset(),
+            table.old_index_offset(),
+            table.filter_offset(),
+        ] {
+            bytes[offset as usize] ^= 1;
         }
-        let mut file_data = Vec::with_capacity(builder.estimated_size());
-        builder.finish(0, &mut file_data).unwrap();
 
-        let clean_file = Arc::new(file::InMemFile::new(file_id, file_data.clone().into()).await);
-        let clean_table =
-            SsTable::new(clean_file, BlockCache::None, EncryptionState::Disabled).unwrap();
-        file_data[clean_table.index_offset() as usize] ^= 1;
-
-        let corrupted_file = Arc::new(file::InMemFile::new(file_id, file_data.into()).await);
-        let corrupted_table =
-            SsTable::new(corrupted_file, BlockCache::None, EncryptionState::Disabled).unwrap();
-        assert!(matches!(
-            corrupted_table.try_load_index(false),
-            Err(crate::table::Error::InvalidChecksum(_))
-        ));
+        let corrupt = Arc::new(file::InMemFile::new(file.id(), bytes.into()).await);
+        let table = SsTable::new(corrupt, new_test_cache(), EncryptionState::Disabled).unwrap();
+        for fill_cache in [false, true] {
+            assert!(matches!(
+                table.try_load_index(fill_cache),
+                Err(Error::InvalidChecksum(_))
+            ));
+            assert!(matches!(
+                table.try_load_old_index(fill_cache),
+                Err(Error::InvalidChecksum(_))
+            ));
+        }
+        assert!(matches!(table.get_filter(), Err(Error::InvalidChecksum(_))));
     }
 
     #[maybe_async::test]
@@ -2834,7 +2827,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .unwrap();
             assert!(!v.is_empty())
         }
         for i in 8000..10000 {
@@ -2849,7 +2843,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .unwrap();
             assert!(v.is_empty())
         }
     }
@@ -2879,7 +2874,8 @@ mod tests {
                     &mut owned_value,
                     1,
                 )
-                .await;
+                .await
+                .unwrap();
             assert_eq!(got.get_value(), value.as_bytes());
         }
     }
@@ -3138,7 +3134,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .unwrap();
             if !val.is_empty() {
                 assert!(val.version <= ver);
             }
@@ -3230,7 +3227,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                table.load_old_index(false).num_blocks(),
+                table.try_load_old_index(false).unwrap().num_blocks(),
                 if block_size == 1 { 2 } else { 1 }
             );
 
@@ -3412,7 +3409,7 @@ mod tests {
                 upper_bound,
                 upper_inclusive,
             };
-            let has_overlap = t.has_overlap(data_bound).await;
+            let has_overlap = t.has_overlap(data_bound).await.unwrap();
             assert_eq!(
                 has_overlap, expected,
                 "case: {} {} {} {}",
@@ -3450,14 +3447,14 @@ mod tests {
                 upper_inclusive,
             };
 
-            let has_overlap = t_sync.has_overlap_loose(data_bound);
+            let has_overlap = t_sync.has_overlap_loose(data_bound).unwrap();
             assert_eq!(
                 has_overlap, sync_expected,
                 "sync case: {} {} {} {}",
                 lower, upper, upper_inclusive, sync_expected
             );
 
-            let has_overlap = t_async.has_overlap_loose(data_bound);
+            let has_overlap = t_async.has_overlap_loose(data_bound).unwrap();
             assert_eq!(
                 has_overlap, async_expected,
                 "async case: {} {} {} {}",
