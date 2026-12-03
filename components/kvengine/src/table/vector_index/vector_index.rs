@@ -1107,7 +1107,7 @@ impl VectorItemsReader {
                     .map(|item| item.handle.as_slice())
                     .collect_vec();
                 let matched = inner
-                    .read_selected(&handles, &mut output)
+                    .read_selected(&handles, self.read_ts, &mut output)
                     .await
                     .map_err(|err| match err {
                         Error::Other(message) => Error::Other(format!(
@@ -2054,26 +2054,28 @@ mod tests {
         let mut output = Block::new(&schema);
         assert_eq!(block_on(reader.read(&mut output, 0)).unwrap(), 0);
         assert_eq!(block_on(reader.read(&mut output, 1)).unwrap(), 1);
-        assert_eq!(block_on(reader.read(&mut output, 4)).unwrap(), 3);
-        for (row, item) in reader.items.as_ref().unwrap().iter().enumerate() {
+        assert_eq!(block_on(reader.read(&mut output, 4)).unwrap(), 2);
+        let items = reader.items.as_ref().unwrap();
+        for (row, &idx) in [0, 2, 3].iter().enumerate() {
+            let item = &items[idx];
             assert_eq!(output.handles.get_not_null_value(row), item.handle);
-            assert!(output.get_column(3).is_null(row));
             assert_eq!(
                 output
                     .get_column(VIRTUAL_DISTANCE_COLUMN_ID)
                     .get_not_null_value(row),
                 (item.distance.sqrt() as f64).to_le_bytes(),
             );
+            assert!(output.get_column(3).is_null(row));
+            assert_eq!(output.versions.get_version(row), 10);
         }
-        assert_eq!(output.versions.get_version(0), 20);
-        assert!(output.versions.is_null(1));
-        assert_eq!(output.versions.get_version(2), 10);
+        assert_eq!(output.length(), 3);
 
         let mut mvcc = ColumnarMvccReader::new(Box::new(reader), &schema, 15);
         block_on(mvcc.set_unbounded_handle_range()).unwrap();
         let visible = block_on(mvcc.read_all());
-        assert_eq!(visible.length(), 2);
-        assert_eq!(visible.get_column(2).get_not_null_value(0), b"102");
-        assert_eq!(visible.get_column(2).get_not_null_value(1), b"103");
+        assert_eq!(visible.length(), 3);
+        assert_eq!(visible.get_column(2).get_not_null_value(0), b"100");
+        assert_eq!(visible.get_column(2).get_not_null_value(1), b"102");
+        assert_eq!(visible.get_column(2).get_not_null_value(2), b"103");
     }
 }

@@ -288,6 +288,58 @@ impl ColumnarTableReader {
         self.handle_reader.pack_loader.file.id()
     }
 
+    async fn seek_handle(&mut self, handle: &[u8]) -> crate::table::Result<usize> {
+        let mut pack_idx = self.table_meta.handle_index.search_pack_idx(handle);
+        while self.handle_reader.load_pack(pack_idx).await? {
+            if pack_idx >= self.handle_reader.num_packs() {
+                break;
+            }
+            // If the pack is skipped, try load next pack. Keep the row position align with
+            // other column readers.
+            pack_idx += 1;
+        }
+        let handle_buffer = &self.handle_reader.pack_buffer;
+        let row_idx_in_pack = if handle.is_empty() {
+            0
+        } else if self.handle_reader.col_meta.fixed_size > 0 {
+            let int_handle = (&handle[..]).get_i64_le();
+            search(handle_buffer.length(), |i| {
+                handle_buffer.get_int_handle_value(i) >= int_handle
+            })
+        } else {
+            search(handle_buffer.length(), |i| {
+                handle_buffer.get_not_null_value(i) >= handle
+            })
+        };
+        self.handle_reader.row_idx_in_pack = row_idx_in_pack;
+        Ok(self.handle_reader.pack_row_start + row_idx_in_pack)
+    }
+
+    /// Positions the handle and version readers on the newest row at or before
+    /// `read_ts`. All versions of a handle share a handle pack and are
+    /// ordered newest first.
+    async fn seek_visible_row(
+        &mut self,
+        handle: &[u8],
+        read_ts: u64,
+    ) -> table::Result<Option<usize>> {
+        self.seek_handle(handle).await?;
+        let handles = &mut self.handle_reader;
+        for idx in handles.row_idx_in_pack..handles.pack_buffer.length() {
+            if handles.pack_buffer.get_not_null_value(idx) != handle {
+                break;
+            }
+            let row_idx = handles.pack_row_start + idx;
+            let versions = &mut self.version_reader;
+            versions.set_row_idx(row_idx).await?;
+            if versions.pack_buffer.get_version(versions.row_idx_in_pack) <= read_ts {
+                handles.row_idx_in_pack = idx;
+                return Ok(Some(row_idx));
+            }
+        }
+        Ok(None)
+    }
+
     fn remaining_rows_in_current_pack(&self) -> usize {
         self.version_reader
             .pack_buffer
@@ -439,30 +491,7 @@ impl ColumnarReader for ColumnarTableReader {
     }
 
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
-        let mut pack_idx = self.table_meta.handle_index.search_pack_idx(handle);
-        while self.handle_reader.load_pack(pack_idx).await? {
-            if pack_idx >= self.handle_reader.num_packs() {
-                break;
-            }
-            // If the pack is skipped, try load next pack. Keep the row position align with
-            // other column readers.
-            pack_idx += 1;
-        }
-        let handle_buffer = &self.handle_reader.pack_buffer;
-        let row_idx_in_pack = if handle.is_empty() {
-            0
-        } else if self.handle_reader.col_meta.fixed_size > 0 {
-            let int_handle = (&handle[..]).get_i64_le();
-            search(handle_buffer.length(), |i| {
-                handle_buffer.get_int_handle_value(i) >= int_handle
-            })
-        } else {
-            search(handle_buffer.length(), |i| {
-                handle_buffer.get_not_null_value(i) >= handle
-            })
-        };
-        self.handle_reader.row_idx_in_pack = row_idx_in_pack;
-        let row_idx = self.handle_reader.pack_row_start + row_idx_in_pack;
+        let row_idx = self.seek_handle(handle).await?;
         self.version_reader.set_row_idx(row_idx).await?;
         for col_reader in &mut self.columns_readers {
             col_reader.set_row_idx(row_idx).await?;
@@ -1151,8 +1180,8 @@ impl LateColumnAccessor {
 }
 
 /// Batch point lookups for handle-sorted vector hits. Resolve the newest
-/// physical row before reading projected columns, keeping tombstones for the
-/// outer MVCC reader just like a merge reader followed by `read(1)`.
+/// row at or before the query timestamp before reading projected columns.
+/// Retain visible tombstones so outer MVCC can suppress other sources.
 pub(crate) struct ColumnarPointLookupReader {
     schema: Schema,
     files: Vec<ColumnarFile>,
@@ -1198,6 +1227,7 @@ impl ColumnarPointLookupReader {
     pub async fn read_selected(
         &mut self,
         handles: &[&[u8]],
+        read_ts: u64,
         output: &mut Block,
     ) -> table::Result<Vec<usize>> {
         debug_assert_eq!(output.length(), 0);
@@ -1205,8 +1235,7 @@ impl ColumnarPointLookupReader {
             return Ok(vec![]);
         }
         let mut matched = Vec::with_capacity(handles.len());
-        // A single synchronous source has no losing versions or IO to overlap.
-        // Reuse its full reader instead of resolving and gathering a second time.
+        // A single synchronous file can read the selected row directly.
         if self.files.len() == 1 && self.files[0].get_file().is_sync() {
             if self.local_reader.is_none() {
                 self.local_reader = Some(ColumnarTableReader::new(
@@ -1218,15 +1247,11 @@ impl ColumnarPointLookupReader {
             }
             let reader = self.local_reader.as_mut().unwrap();
             for (hit_index, handle) in handles.iter().enumerate() {
-                reader.seek(handle).await?;
-                let column = &reader.handle_reader;
-                if column.row_idx_in_pack >= column.pack_buffer.length()
-                    || column
-                        .pack_buffer
-                        .get_not_null_value(column.row_idx_in_pack)
-                        != *handle
-                {
+                let Some(row_idx) = reader.seek_visible_row(handle, read_ts).await? else {
                     continue;
+                };
+                for column in &mut reader.columns_readers {
+                    column.set_row_idx(row_idx).await?;
                 }
                 if reader.read(output, 1).await? != 1 {
                     return Err(table::Error::Other(
@@ -1274,14 +1299,9 @@ impl ColumnarPointLookupReader {
             }
             let row_reader = reader.as_mut().unwrap();
             for i in start..end {
-                row_reader.seek(handles[i]).await?;
-                let handle_reader = &row_reader.handle_reader;
-                let row_idx = handle_reader.row_idx_in_pack;
-                if row_idx >= handle_reader.pack_buffer.length()
-                    || handle_reader.pack_buffer.get_not_null_value(row_idx) != handles[i]
-                {
+                let Some(row_idx) = row_reader.seek_visible_row(handles[i], read_ts).await? else {
                     continue;
-                }
+                };
                 let version_reader = &row_reader.version_reader;
                 let version = version_reader
                     .pack_buffer
@@ -1289,10 +1309,9 @@ impl ColumnarPointLookupReader {
                 if rows[i].is_some_and(|row| row.version >= version) {
                     continue;
                 }
-                let physical_row_idx = u32::try_from(handle_reader.pack_row_start + row_idx)
-                    .map_err(|_| {
-                        table::Error::Other("point lookup physical row overflow".to_string())
-                    })?;
+                let physical_row_idx = u32::try_from(row_idx).map_err(|_| {
+                    table::Error::Other("point lookup physical row overflow".to_string())
+                })?;
                 rows[i] = Some(PointLookupRow {
                     file_index,
                     physical_row_idx,
@@ -6515,7 +6534,8 @@ pub mod tests {
         let mut output = Block::new(&schema);
         assert!(reader.columns.iter().all(BTreeMap::is_empty));
         assert_eq!(
-            block_on(reader.read_selected(&[&20_i64.to_le_bytes()], &mut output)).unwrap(),
+            block_on(reader.read_selected(&[&20_i64.to_le_bytes()], u64::MAX, &mut output))
+                .unwrap(),
             [0]
         );
         for (accessors, column) in reader.columns.iter().zip(&output.columns) {
@@ -6528,11 +6548,48 @@ pub mod tests {
         }
         output.reset();
         assert!(
-            block_on(reader.read_selected(&[&21_i64.to_le_bytes()], &mut output))
+            block_on(reader.read_selected(&[&21_i64.to_le_bytes()], u64::MAX, &mut output))
                 .unwrap()
                 .is_empty()
         );
         assert!(reader.columns.iter().all(BTreeMap::is_empty));
+    }
+
+    #[test]
+    fn test_point_lookup_selects_latest_version_visible_at_read_ts() {
+        let schema = new_schema(1, false);
+        let mut block = Block::new(&schema);
+        for &(handle, version, deleted) in &[
+            (20_i64, 20_u64, false),
+            (20, 10, false),
+            (21, 20, true),
+            (21, 10, false),
+        ] {
+            block.handles.push_value(&handle.to_le_bytes());
+            block.versions.push_version(version, deleted);
+            block.columns[0].push_value(&handle.to_le_bytes());
+            if deleted {
+                block.columns[1].push_null();
+            } else {
+                block.columns[1].push_value(format!("v{handle}_{version}").as_bytes());
+            }
+        }
+        let file = open_lookup_file(build_columnar_file_from_block(40, &schema, &block, 8, 2));
+        let handles = [20_i64, 21].map(i64::to_le_bytes);
+        let hits = handles.each_ref().map(|h| h.as_slice());
+        let mut reader = ColumnarPointLookupReader::new(vec![file], schema.clone(), None);
+        for (read_ts, expected_rows) in [(15, [1, 3]), (20, [0, 2])] {
+            let mut output = Block::new(&schema);
+            assert_eq!(
+                block_on(reader.read_selected(&hits, read_ts, &mut output)).unwrap(),
+                [0, 1]
+            );
+            let mut expected = Block::new(&schema);
+            for row in expected_rows {
+                expected.append(&block, row, row + 1);
+            }
+            assert!(output.eq(&expected));
+        }
     }
 
     #[test]
@@ -6578,7 +6635,7 @@ pub mod tests {
             let mut reader = ColumnarPointLookupReader::new(files.clone(), schema.clone(), None);
             let mut output = Block::new(&schema);
             assert_eq!(
-                block_on(reader.read_selected(&[&first], &mut output)).unwrap(),
+                block_on(reader.read_selected(&[&first], u64::MAX, &mut output)).unwrap(),
                 [0]
             );
             assert!(reader.readers[1..].iter().all(Option::is_none));
@@ -6587,7 +6644,7 @@ pub mod tests {
             if pause_at_tail {
                 assert!(
                     reader
-                        .read_selected(&hits, &mut output)
+                        .read_selected(&hits, u64::MAX, &mut output)
                         .now_or_never()
                         .is_none()
                 );
@@ -6601,7 +6658,7 @@ pub mod tests {
                 );
             } else {
                 assert_eq!(
-                    block_on(reader.read_selected(&hits, &mut output)).unwrap(),
+                    block_on(reader.read_selected(&hits, u64::MAX, &mut output)).unwrap(),
                     [0, 1, 2, 3, 5],
                 );
                 let mut expected = Block::new(&schema);
@@ -6615,7 +6672,8 @@ pub mod tests {
         }
         control.fail.store(true, AtomicOrdering::SeqCst);
         let mut reader = ColumnarPointLookupReader::new(files, schema.clone(), None);
-        let error = block_on(reader.read_selected(&hits, &mut Block::new(&schema))).unwrap_err();
+        let error =
+            block_on(reader.read_selected(&hits, u64::MAX, &mut Block::new(&schema))).unwrap_err();
         assert!(error.to_string().contains("injected point lookup IO error"));
     }
 

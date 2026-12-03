@@ -1360,7 +1360,7 @@ Why:
 
 - Vector index includes versions and nulls bitmap to represent deletions.
 - SnapVersion tracks the visibility horizon for the index.
-- Vector hit projection resolves the newest columnar handle/version first,
+- Vector hit projection selects the newest version of each handle at or before `read_ts`,
   retaining delete markers for outer MVCC filtering. L0/L1 files beyond the
   index SnapVersion are excluded; L2 files remain snapshot-pinned.
 - ANN selection retains its existing top-k policy; filter its selected hits
@@ -1376,9 +1376,6 @@ Why:
   including when winners from overlapping files interleave. A single synchronous
   source reuses its full table reader with exact handle checks. Column IO runs on
   the caller's executor with bounded concurrency.
-- Projection preserves the existing newest-physical-row selection before outer
-  MVCC. At historical timestamps it does not recover an older version if that
-  newest row is too new; do not infer historical-version recovery from batching.
 - Pack segment-cache refills invalidate the old cache range before awaiting IO,
   so partial writes cannot publish modified bytes under the previous identity.
 
