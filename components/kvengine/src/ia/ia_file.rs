@@ -1381,8 +1381,8 @@ mod tests {
         let meta = file
             .read(data_end, (file.size() - data_end) as usize)
             .unwrap();
-        let ia =
-            IaFile::open_for_columnar(10, Arc::new(InMemFile::new(10, meta)), mgr, true).unwrap();
+        let ia = IaFile::open_for_columnar(10, Arc::new(InMemFile::new(10, meta)), mgr, true, 0)
+            .unwrap();
         assert!(ia.segment_offsets.contains(&u64::from(second_start)));
         assert_eq!(ia.segment_offsets.last(), Some(&data_end));
     }
