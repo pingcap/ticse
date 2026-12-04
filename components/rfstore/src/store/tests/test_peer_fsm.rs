@@ -1346,6 +1346,64 @@ fn test_temp_regular_follower_tick_does_not_campaign() {
     mark_shutdown();
 }
 
+#[rstest::rstest]
+#[case::both_roles(ColdRegionPolicy::Enabled)]
+#[case::followers_only(ColdRegionPolicy::EnableFollower)]
+fn test_pending_merge_follower_elects_leader_with_surviving_voter(
+    #[case] policy: ColdRegionPolicy,
+) {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_cold_test_env(TestConfig::default());
+    ctx.cfg.cold_region.policy = policy;
+    fsm.peer.pending_merge_state = Some(Default::default());
+    let term = fsm.peer.term();
+    fsm.peer.raft_group.raft.become_follower(term, 3);
+    start_peer(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
+
+    // Voter 3 was the leader. Only voters 1 and 2 participate in this election.
+    let storage = raft::storage::MemStorage::new_with_conf_state((vec![1, 2, 3], vec![]));
+    let timeout = fsm.peer.raft_group.raft.election_timeout();
+    let config = raft::Config {
+        id: 2,
+        election_tick: timeout,
+        check_quorum: true,
+        pre_vote: true,
+        ..Default::default()
+    };
+    let mut voter = raft::Raft::new(&config, storage, &slog_global::get_global()).unwrap();
+    voter.become_follower(term, 3);
+
+    // Stagger timeouts so voter 1 campaigns first, after both vote leases expire.
+    fsm.peer
+        .raft_group
+        .raft
+        .set_randomized_election_timeout(timeout);
+    voter.set_randomized_election_timeout(timeout + 1);
+    for _ in 0..timeout {
+        voter.tick();
+        fsm.ticker.schedule(PEER_TICK_RAFT);
+        tick_peer(&mut fsm, &mut ctx);
+    }
+    assert_eq!(fsm.peer.get_role(), PreCandidate);
+
+    // Deliver the pre-vote and vote exchanges with the other surviving voter.
+    for _ in 0..2 {
+        for msg in std::mem::take(&mut fsm.peer.raft_group.raft.msgs) {
+            if msg.to == voter.id {
+                voter.step(msg).unwrap();
+            }
+        }
+        for reply in std::mem::take(&mut voter.msgs) {
+            fsm.peer.raft_group.step(reply).unwrap();
+        }
+    }
+    assert_eq!(fsm.peer.get_role(), Leader);
+    assert!(fsm.peer.term() > term);
+    mark_shutdown();
+}
+
 #[test]
 fn test_temp_regular_quiescing_leader_skips_raft_tick() {
     ::test_util::init_log_for_test();

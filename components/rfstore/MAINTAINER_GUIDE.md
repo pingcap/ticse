@@ -244,8 +244,10 @@ Peer ownership and cold criteria.
   `max_ts` and no outstanding progress. Partial single-keyspace shards stay
   active even when empty so restore and ingest can use pre-split ranges. The
   unsplit bootstrap full-range shard also stays active until it is split.
-- `TempRegular` suppresses timeout-driven campaigns. A leader continues normal
-  Raft ticks only while active replication or other progress requires them.
+- A promotable, non-witness `TempRegular` follower runs normal Raft ticks
+  during a pending merge so a new source leader can commit a rollback.
+  Other `TempRegular` followers suppress timeout-driven elections. Leaders
+  continue normal Raft ticks while active replication or other progress requires them.
 - `PreCandidate` and `Candidate` peers are always `Regular`, so an explicit
   cold recovery campaign uses normal Raft election retries until it resolves.
 - Cold peers use a 4096-segment low-frequency ticker. Cold leaders report to PD

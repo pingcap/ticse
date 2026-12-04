@@ -26,8 +26,9 @@ introduced.
 - `Cold` is removed from regular peer ticks and receives only the segmented
   cold tick.
 
-Followers in `TempRegular` do not call `RawNode::tick()`. Leaders call it only
-while active progress needs heartbeat, replication, or check-quorum work.
+A promotable, non-witness follower in `TempRegular` calls `RawNode::tick()`
+while a merge is pending so the source can elect a leader to roll back.
+Leaders call it while active progress needs heartbeat, replication, or check-quorum work.
 Otherwise `election_elapsed` advances only to the base election timeout,
 without generating an automatic campaign. `PreCandidate` and `Candidate`
 peers are always `Regular` and use normal Raft ticks until the election

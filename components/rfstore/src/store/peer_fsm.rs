@@ -1327,9 +1327,12 @@ impl<'a> PeerMsgHandler<'a> {
         self.try_to_fetch_committed_index();
 
         self.ticker.schedule(PEER_TICK_RAFT);
-        let temp_regular_leader_needs_raft_tick = self.fsm.peer.is_temp_regular()
-            && self.fsm.peer.is_leader()
-            && self.fsm.has_cold_progress_obligation();
+        // A pending merge may need the source leader to propose RollbackMerge.
+        // Its voters must keep their election timers running until it resolves.
+        let run_raft_tick = !self.fsm.peer.is_temp_regular()
+            || (self.fsm.peer.is_leader() && self.fsm.has_cold_progress_obligation())
+            || (self.fsm.peer.pending_merge_state.is_some()
+                && self.fsm.peer.cold_campaign_allowed());
         let peer = &mut self.fsm.peer;
         // When having pending snapshot, if election timeout is met, it can't pass
         // the pending conf change check because first index has been updated to
@@ -1361,12 +1364,10 @@ impl<'a> PeerMsgHandler<'a> {
         }
         let raft_election_timeout_ticks = self.ctx.cfg.raft_election_timeout_ticks;
         peer.retry_pending_reads(raft_election_timeout_ticks);
-        if peer.is_temp_regular() && (!peer.is_leader() || !temp_regular_leader_needs_raft_tick) {
-            // Keep outer progress work running while quiescing Raft. The
-            // saturated state remains TempRegular until the next split check.
-            peer.advance_election_elapsed_without_raft_tick();
-        } else {
+        if run_raft_tick {
             peer.raft_group.tick();
+        } else {
+            peer.advance_election_elapsed_without_raft_tick();
         }
         peer.mut_store().flush_cache_metrics();
         if peer.need_campaign {
