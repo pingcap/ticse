@@ -9957,7 +9957,7 @@ mod tests {
                                     cs.set_shard_id(42);
                                     *response.body_mut() = Body::from(cs.write_to_bytes().unwrap());
                                 }
-                                other => panic!("unexpected compaction path: {other}"),
+                                other => panic!("unexpected compaction path: {}", other),
                             }
                             Ok::<_, hyper::Error>(response)
                         }

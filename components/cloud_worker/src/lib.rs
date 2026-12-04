@@ -1657,7 +1657,8 @@ mod tests {
         for addr in ["127.0.0.1:19000", "[::1]:20180"] {
             assert!(
                 is_compactor_registration_address(addr.parse().unwrap()),
-                "{addr}"
+                "{}",
+                addr
             );
         }
         for addr in [
@@ -1669,7 +1670,8 @@ mod tests {
         ] {
             assert!(
                 !is_compactor_registration_address(addr.parse().unwrap()),
-                "{addr}"
+                "{}",
+                addr
             );
         }
     }
