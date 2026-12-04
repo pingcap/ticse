@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     panic::AssertUnwindSafe,
     sync::{
         Arc, Condvar, Mutex,
@@ -12,7 +12,8 @@ use std::{
 };
 
 use etcd_client::{
-    Client as EtcdClient, EventType, GetOptions, WatchOptions, WatchResponse, WatchStream, Watcher,
+    Client as EtcdClient, EventType, GetOptions, WatchFilterType, WatchOptions, WatchResponse,
+    WatchStream, Watcher,
 };
 use futures::FutureExt;
 use kvengine::dfs::new_dfs_from_config;
@@ -309,7 +310,6 @@ enum BootstrapPlan {
     LatestBackup,
     FullSnapshot,
     LocalSeed(PdMetaSnapshot),
-    IncrementalScan(PdMetaSnapshot),
 }
 
 struct BootstrapSnapshot {
@@ -319,7 +319,7 @@ struct BootstrapSnapshot {
 
 enum WatchLoopExit {
     Reconnect(&'static str),
-    IncrementalScan(&'static str),
+    FullResync(&'static str),
     Stopped,
 }
 
@@ -415,7 +415,9 @@ async fn run_cache_worker_async(
 
         let snapshot = bootstrap.snapshot;
         let start_revision = snapshot.revision + 1;
-        let (watcher, stream) = match start_watch(&mut etcd_client, start_revision).await {
+        let (watcher, stream) = match start_watch(&mut etcd_client, watch_options(start_revision))
+            .await
+        {
             Ok(watch) => watch,
             Err(WatchStartError::FullResync(reason)) => {
                 warn!("pd meta watch cache: watch start needs full resync"; "reason" => reason);
@@ -459,16 +461,15 @@ async fn run_cache_worker_async(
                     .map(BootstrapPlan::LocalSeed)
                     .unwrap_or(BootstrapPlan::FullSnapshot);
             }
-            WatchLoopExit::IncrementalScan(reason) => {
-                warn!("pd meta watch cache: incremental scan resync"; "reason" => reason);
+            WatchLoopExit::FullResync(reason) => {
+                warn!("pd meta watch cache: full snapshot resync"; "reason" => reason);
                 NATIVE_BR_PD_META_WATCH_RESYNC_TOTAL
                     .with_label_values(&[reason])
                     .inc();
                 inner.set_status(CacheStatus::Stale);
-                plan = inner
-                    .local_seed()
-                    .map(BootstrapPlan::IncrementalScan)
-                    .unwrap_or(BootstrapPlan::FullSnapshot);
+                // Compaction has removed deletion events. A range scan of
+                // modified keys cannot repair the old image.
+                plan = BootstrapPlan::FullSnapshot;
             }
         }
     }
@@ -512,9 +513,6 @@ async fn bootstrap_snapshot(
             source: "local_seed",
             snapshot,
         }),
-        BootstrapPlan::IncrementalScan(snapshot) => {
-            incremental_snapshot(etcd_client, prefixes, snapshot).await
-        }
     }
 }
 
@@ -558,37 +556,14 @@ async fn full_snapshot(
     })
 }
 
-async fn incremental_snapshot(
-    etcd_client: &mut EtcdClient,
-    prefixes: &[Vec<u8>],
-    seed: PdMetaSnapshot,
-) -> Result<BootstrapSnapshot> {
-    let old_revision = seed.revision;
-    let revision = latest_etcd_revision(etcd_client, prefixes).await?;
-    let mut kvs = seed.kvs;
-    for prefix in prefixes {
-        read_prefix_changes_at_revision(etcd_client, prefix, old_revision, revision, &mut kvs)
-            .await?;
-    }
-    Ok(BootstrapSnapshot {
-        source: "incremental_scan",
-        snapshot: PdMetaSnapshot { revision, kvs },
-    })
-}
-
 async fn latest_etcd_revision(etcd_client: &mut EtcdClient, prefixes: &[Vec<u8>]) -> Result<i64> {
     let prefix = prefixes
         .first()
         .ok_or_else(|| Error::BackupError("pd meta prefixes are empty".to_owned()))?;
+    // An exact-key read supplies the cluster revision without counting a large
+    // prefix range or transferring its values. The key need not exist.
     let resp = etcd_client
-        .get(
-            prefix.clone(),
-            Some(
-                GetOptions::new()
-                    .with_range(get_prefix_range_end(prefix))
-                    .with_limit(1),
-            ),
-        )
+        .get(prefix.clone(), Some(GetOptions::new().with_keys_only()))
         .await?;
     response_revision(resp.header())
 }
@@ -667,12 +642,11 @@ async fn read_prefix_changes_at_revision(
 
 async fn start_watch(
     etcd_client: &mut EtcdClient,
-    start_revision: i64,
+    options: WatchOptions,
 ) -> std::result::Result<(Watcher, WatchStream), WatchStartError> {
-    let first_watch =
-        AssertUnwindSafe(etcd_client.watch(Vec::new(), Some(watch_options(start_revision))))
-            .catch_unwind()
-            .await;
+    let first_watch = AssertUnwindSafe(etcd_client.watch(Vec::new(), Some(options)))
+        .catch_unwind()
+        .await;
     match first_watch {
         Ok(Ok(watch)) => Ok(watch),
         Ok(Err(err)) => Err(WatchStartError::Retry("watch_create_error", err.into())),
@@ -723,7 +697,7 @@ async fn watch_loop(
                         "compact_revision" => resp.compact_revision(),
                         "reason" => resp.cancel_reason());
                     return if resp.compact_revision() > 0 {
-                        WatchLoopExit::IncrementalScan("compacted")
+                        WatchLoopExit::FullResync("compacted")
                     } else {
                         WatchLoopExit::Reconnect("canceled")
                     };
@@ -810,7 +784,9 @@ async fn connect_etcd_with_retry(config: &BackupConfig) -> Result<EtcdClient> {
     .await
 }
 
-// Get keyspace meta from etcd and populate them to ClusterBackupMeta.
+/// Updates the backup's PD metadata from the watch cache or an incremental
+/// scan. The scan also reads deletion events since the previous backup so
+/// reclaimed keyspace records disappear from subsequent backups.
 pub async fn backup_pd_keyspace_meta(
     config: &BackupConfig,
     cluster_backup_meta: &mut ClusterBackupMeta,
@@ -869,47 +845,125 @@ async fn scan_pd_keyspace_meta(
 
     let mut etcd_client = connect_etcd_with_retry(config).await?;
 
+    let prefixes = pd_keyspace_meta_prefixes(cluster_id);
     let old_revision = cluster_backup_meta.meta_revision;
-    let mut min_revision = i64::MAX;
-    let mut new_meta_cnt = 0;
-    for prefix in pd_keyspace_meta_prefixes(cluster_id) {
-        let get_option = GetOptions::new()
-            .with_range(get_prefix_range_end(&prefix))
-            .with_min_mod_revision(old_revision)
-            .with_limit(MAX_BATCH_GET_CNT);
-        let mut seek_key = prefix.clone();
-        loop {
-            let resp = etcd_client.get(seek_key, Some(get_option.clone())).await?;
-            let mut more = resp.more();
-            for kv in resp.kvs() {
-                if !kv.key().starts_with(&prefix) {
-                    more = false;
-                    break;
+    if old_revision > 0 {
+        let revision = latest_etcd_revision(&mut etcd_client, &prefixes).await?;
+        if revision < old_revision {
+            return Err(Error::BackupError(format!(
+                "PD metadata revision {revision} is behind backup revision {old_revision}"
+            )));
+        }
+        if revision == old_revision {
+            return Ok(());
+        }
+        // Range scans return live keys only. Read just the missing deletions
+        // from history, bounded by the same revision as the value scan.
+        let deleted = tokio::time::timeout(
+            config.timeout.0,
+            read_deleted_keys(&mut etcd_client, &prefixes, old_revision, revision),
+        )
+        .await
+        .map_err(|_| Error::BackupError("timed out reading PD metadata deletions".to_owned()))??;
+        if let Some(deleted) = deleted {
+            let mut updates = HashMap::new();
+            for prefix in &prefixes {
+                read_prefix_changes_at_revision(
+                    &mut etcd_client,
+                    prefix,
+                    old_revision + 1,
+                    revision,
+                    &mut updates,
+                )
+                .await?;
+            }
+            let updated_count = updates.len();
+            let deleted_count = deleted.len();
+            // Publish only after all reads succeed. Apply final live values
+            // last: a key may have been deleted and recreated in this interval.
+            let kvs = cluster_backup_meta.mut_keyspace_meta();
+            for key in deleted {
+                kvs.remove(&key);
+            }
+            kvs.extend(updates);
+            cluster_backup_meta.set_meta_revision(revision);
+            info!("Backed up incremental PD metadata";
+                "updated_kvs" => updated_count, "deleted_keys" => deleted_count,
+                "old_revision" => old_revision, "revision" => revision);
+            return Ok(());
+        }
+        info!("PD metadata deletion history compacted; rebuilding snapshot";
+            "old_revision" => old_revision);
+    }
+
+    // The first backup, or an unrecoverable history gap, needs a complete image.
+    // Ordinary errors propagate instead of triggering another full scan.
+    let snapshot = full_snapshot(&mut etcd_client, &prefixes).await?.snapshot;
+    cluster_backup_meta.set_keyspace_meta(snapshot.kvs);
+    cluster_backup_meta.set_meta_revision(snapshot.revision);
+    info!("Backed up PD metadata from etcd snapshot";
+        "kvs" => cluster_backup_meta.keyspace_meta.len(),
+        "revision" => snapshot.revision);
+    Ok(())
+}
+
+/// Read deletes in (old_revision, revision]. None means compaction removed
+/// part of the history; callers must rebuild the image before advancing it.
+async fn read_deleted_keys(
+    etcd_client: &mut EtcdClient,
+    prefixes: &[Vec<u8>],
+    old_revision: i64,
+    revision: i64,
+) -> Result<Option<HashSet<Vec<u8>>>> {
+    let options = watch_options(old_revision + 1).with_filters([WatchFilterType::NoPut]);
+    let (mut watcher, mut stream) = match start_watch(etcd_client, options).await {
+        Ok(watch) => watch,
+        Err(WatchStartError::Retry(_, err)) => return Err(err),
+        Err(WatchStartError::FullResync(reason)) => {
+            return Err(Error::BackupError(format!(
+                "failed to start deletion watch: {reason}"
+            )));
+        }
+    };
+    let mut deleted = HashSet::new();
+    // etcd can defer progress while replaying history. Repeat the request until
+    // progress covers our target revision; the caller bounds the total wait.
+    let mut progress = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            _ = progress.tick() => watcher.request_progress().await?,
+            response = stream.message() => {
+                let response = response?.ok_or_else(|| {
+                    Error::BackupError("PD metadata deletion watch ended before progress".to_owned())
+                })?;
+                if response.canceled() {
+                    if response.compact_revision() > 0 {
+                        return Ok(None);
+                    }
+                    return Err(Error::BackupError(format!(
+                        "PD metadata deletion watch canceled: {}", response.cancel_reason()
+                    )));
                 }
-                new_meta_cnt += 1;
-                cluster_backup_meta
-                    .mut_keyspace_meta()
-                    .insert(kv.key().to_vec(), kv.value().to_vec());
+                if response.created() {
+                    continue;
+                }
+                for event in response.events() {
+                    if let Some(kv) = event.kv() {
+                        if kv.mod_revision() <= revision
+                            && prefixes.iter().any(|prefix| kv.key().starts_with(prefix)) {
+                            deleted.insert(kv.key().to_vec());
+                        }
+                    }
+                }
+                // Event headers can be ahead of the delivered history. Only a
+                // progress response proves that all deletes through R arrived.
+                if response.events().is_empty()
+                    && response_revision(response.header())? >= revision {
+                    return Ok(Some(deleted));
+                }
             }
-            min_revision = std::cmp::min(min_revision, response_revision(resp.header())?);
-            if !more {
-                break;
-            }
-            seek_key = resp.kvs().last().unwrap().key().to_owned();
-            seek_key.push(0);
         }
     }
-    if min_revision != i64::MAX {
-        cluster_backup_meta.set_meta_revision(min_revision);
-    }
-    info!(
-        "Backed up {} pd meta kvs, including {} new meta, revision: {} -> {}",
-        cluster_backup_meta.keyspace_meta.len(),
-        new_meta_cnt,
-        old_revision,
-        cluster_backup_meta.meta_revision
-    );
-    Ok(())
 }
 
 fn response_revision(header: Option<&etcd_client::ResponseHeader>) -> Result<i64> {
@@ -1184,13 +1238,16 @@ mod tests {
     }
 
     #[test]
-    fn test_backup_pd_keyspace_meta_uses_provider_snapshot() {
+    fn test_backup_pd_keyspace_meta_replaces_previous_snapshot() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let provider = StaticProvider {
             calls: AtomicUsize::new(0),
         };
         let mut meta = ClusterBackupMeta::new();
         meta.set_cluster_id(42);
+        meta.set_meta_revision(10);
+        meta.mut_keyspace_meta()
+            .insert(b"deleted".to_vec(), b"old".to_vec());
 
         runtime
             .block_on(backup_pd_keyspace_meta(
@@ -1202,6 +1259,7 @@ mod tests {
 
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         assert_eq!(meta.meta_revision, 12);
+        assert_eq!(meta.keyspace_meta.len(), 1);
         assert_eq!(
             meta.keyspace_meta.get(b"k".as_slice()),
             Some(&b"v".to_vec())

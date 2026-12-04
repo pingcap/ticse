@@ -18,16 +18,18 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use etcd_client::{Client as EtcdClient, GetOptions};
+use etcd_client::{Client as EtcdClient, GetOptions, Txn, TxnOp};
+use futures::StreamExt;
 use native_br::{
     backup::BackupConfig,
     pd_meta::{
-        PdMetaProvider, PdMetaSnapshot, PdMetaWatchCache, get_prefix_range_end_for_test,
-        pd_keyspace_meta_prefixes_for_test,
+        PdMetaProvider, PdMetaSnapshot, PdMetaWatchCache, backup_pd_keyspace_meta,
+        get_prefix_range_end_for_test, pd_keyspace_meta_prefixes_for_test,
     },
 };
 use pd_client::{PdClient, pd_control::PdScheduleConfig};
 use rand::{Rng, prelude::SliceRandom};
+use rfenginepb::ClusterBackupMeta;
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_cloud_server::{
@@ -49,6 +51,322 @@ const CACHE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
 const ETCD_OP_TIMEOUT: Duration = Duration::from_secs(10);
 const SCAN_BATCH_LIMIT: i64 = 128;
+
+/// Exercise raw metadata deletion and ID reuse through both backup collection
+/// modes, including records that disappear entirely between two backups.
+#[test]
+fn test_pd_meta_backup_removes_deleted_records() {
+    struct UnavailableProvider;
+    impl PdMetaProvider for UnavailableProvider {
+        fn snapshot(&self, _: Duration) -> native_br::backup::Result<PdMetaSnapshot> {
+            Err(native_br::error::PdMetaWatchCacheError::ProgressTimeout.into())
+        }
+    }
+
+    init_logger();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let security = new_security_config();
+    let pd = PdServerGuard::new(&security).unwrap();
+    let (_dfs_dir, mut oss, dfs) = prepare_dfs("pd_meta_deletions_");
+    runtime.block_on(async {
+        pd.start().await;
+        let config = BackupConfig {
+            security,
+            dfs,
+            pd: pd_client::Config::new(pd.servers.endpoints()),
+            ..Default::default()
+        };
+        let pd_client = Arc::new(pd.servers.get_client()) as Arc<dyn PdClient>;
+        let cluster_id = pd_client.get_cluster_id().unwrap();
+        let prefixes = pd_keyspace_meta_prefixes_for_test(cluster_id);
+        let mut etcd = connect_etcd(&config.pd.endpoints).await.unwrap();
+        // Use a test subdirectory: these are opaque backup records, not PD API
+        // requests that create tenants or start Region scheduling.
+        let prefix = format!("/pd/{cluster_id}/keyspaces/backup-test/");
+        let meta_key = format!("{prefix}meta/42").into_bytes();
+        let old_name = format!("{prefix}names/old-tenant").into_bytes();
+        let new_name = format!("{prefix}names/new-tenant").into_bytes();
+        let free_bucket = format!("{prefix}free/0").into_bytes();
+        etcd.txn(Txn::new().and_then(vec![
+            TxnOp::put(meta_key.clone(), "old-meta", None),
+            TxnOp::put(old_name.clone(), "42", None),
+        ]))
+        .await
+        .unwrap();
+        // Default size crosses a scan page. The optional scale run uses two
+        // records per keyspace and larger values to check incremental reads.
+        let keyspaces: usize = env::var("PD_META_BACKUP_SCALE_KEYSPACES")
+            .map(|value| value.parse().unwrap())
+            .unwrap_or(528);
+        let value = vec![b'm'; 512];
+        futures::stream::iter((0..keyspaces).step_by(64))
+            .for_each_concurrent(8, |start| {
+                let mut etcd = etcd.clone();
+                let prefix = &prefix;
+                let value = &value;
+                async move {
+                    let mut ops = Vec::new();
+                    for id in start..(start + 64).min(keyspaces) {
+                        ops.push(TxnOp::put(
+                            format!("{prefix}unchanged/meta/{id:08}"),
+                            value.clone(),
+                            None,
+                        ));
+                        ops.push(TxnOp::put(
+                            format!("{prefix}unchanged/names/tenant-{id:08}"),
+                            "tenant-id",
+                            None,
+                        ));
+                    }
+                    etcd.txn(Txn::new().and_then(ops)).await.unwrap();
+                }
+            })
+            .await;
+        info!("PD metadata test fixture ready"; "keyspaces" => keyspaces);
+        let mut backup = ClusterBackupMeta::new();
+        backup.set_cluster_id(cluster_id);
+        backup_pd_keyspace_meta(&config, &mut backup, None)
+            .await
+            .unwrap();
+        let historical_backup = backup.clone();
+        let unchanged_key = format!("{prefix}unchanged/meta/00000000").into_bytes();
+        let unchanged_value = backup.keyspace_meta[&unchanged_key].as_ptr();
+
+        // Reclamation deletes the old owner; the free bit is persisted instead.
+        etcd.txn(Txn::new().and_then(vec![
+            TxnOp::delete(meta_key.clone(), None),
+            TxnOp::delete(old_name.clone(), None),
+            TxnOp::put(free_bucket.clone(), "free-bit", None),
+        ]))
+        .await
+        .unwrap();
+        backup_pd_keyspace_meta(&config, &mut backup, Some(&UnavailableProvider))
+            .await
+            .unwrap();
+        assert!(!backup.keyspace_meta.contains_key(&old_name));
+        assert!(!backup.keyspace_meta.contains_key(&meta_key));
+        assert!(backup.keyspace_meta.contains_key(&free_bucket));
+        // Unchanged values retain their original allocation across backups.
+        assert_eq!(
+            backup.keyspace_meta[&unchanged_key].as_ptr(),
+            unchanged_value
+        );
+        if env::var("PD_META_BACKUP_SCALE_KEYSPACES").is_ok() {
+            // The scale run focuses on incremental transfer. The default-size
+            // run below covers full resync and the long-lived cache separately.
+            async fn scan_baseline(config: &BackupConfig, prefixes: &[Vec<u8>], old_revision: i64) {
+                let start = std::time::Instant::now();
+                let options =
+                    native_br::common::generate_etcd_connect_opt(&config.security).unwrap();
+                let mut etcd = EtcdClient::connect(&config.pd.endpoints, Some(options))
+                    .await
+                    .unwrap();
+                let revision = etcd
+                    .get(prefixes[0].clone(), None)
+                    .await
+                    .unwrap()
+                    .header()
+                    .unwrap()
+                    .revision();
+                let mut records = 0;
+                for prefix in prefixes {
+                    let response = etcd
+                        .get(
+                            prefix.clone(),
+                            Some(
+                                GetOptions::new()
+                                    .with_range(get_prefix_range_end_for_test(prefix))
+                                    .with_revision(revision)
+                                    .with_min_mod_revision(old_revision + 1)
+                                    .with_limit(1024),
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(!response.more(), "scale fixture changes must fit one page");
+                    records += response.kvs().len();
+                }
+                info!("PD metadata scale scan-only baseline";
+                    "returned_kvs" => records, "elapsed_ms" => start.elapsed().as_millis());
+            }
+            for round in 0..5 {
+                etcd.delete(meta_key.clone(), None).await.unwrap();
+                etcd.put(meta_key.clone(), format!("new-{round}"), None)
+                    .await
+                    .unwrap();
+                scan_baseline(&config, &prefixes, backup.meta_revision).await;
+                let start = std::time::Instant::now();
+                backup_pd_keyspace_meta(&config, &mut backup, None)
+                    .await
+                    .unwrap();
+                info!("PD metadata scale incremental round";
+                    "round" => round, "keyspaces" => keyspaces,
+                    "elapsed_ms" => start.elapsed().as_millis());
+                assert_eq!(
+                    backup.keyspace_meta[&meta_key],
+                    format!("new-{round}").as_bytes()
+                );
+                assert_eq!(
+                    backup.keyspace_meta[&unchanged_key].as_ptr(),
+                    unchanged_value
+                );
+                assert!(!backup.keyspace_meta.contains_key(&old_name));
+            }
+            for round in 0..3 {
+                // Advance etcd without changing any backed-up metadata.
+                etcd.put("/unwatched/backup-scale", format!("{round}"), None)
+                    .await
+                    .unwrap();
+                scan_baseline(&config, &prefixes, backup.meta_revision).await;
+                let start = std::time::Instant::now();
+                backup_pd_keyspace_meta(&config, &mut backup, None)
+                    .await
+                    .unwrap();
+                info!("PD metadata scale unchanged round";
+                    "round" => round, "elapsed_ms" => start.elapsed().as_millis());
+                assert_eq!(
+                    backup.keyspace_meta[&unchanged_key].as_ptr(),
+                    unchanged_value
+                );
+            }
+            return;
+        }
+        let cache = start_watch_cache(&config, pd_client.clone()).unwrap();
+        wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT)
+            .await
+            .unwrap();
+
+        // Reuse installs a new owner for the same numeric ID and removes an
+        // exhausted free bucket. Neither deleted key may survive in the backup.
+        etcd.txn(Txn::new().and_then(vec![
+            TxnOp::put(meta_key.clone(), "new-meta", None),
+            TxnOp::put(new_name.clone(), "42", None),
+            TxnOp::delete(free_bucket.clone(), None),
+        ]))
+        .await
+        .unwrap();
+        backup_pd_keyspace_meta(&config, &mut backup, None)
+            .await
+            .unwrap();
+        assert!(!backup.keyspace_meta.contains_key(&old_name));
+        assert!(!backup.keyspace_meta.contains_key(&free_bucket));
+        assert_eq!(backup.keyspace_meta.get(&meta_key).unwrap(), b"new-meta");
+        assert!(backup.keyspace_meta.contains_key(&new_name));
+        let scanned = scan_pd_meta_at_revision(&config, &prefixes, backup.meta_revision)
+            .await
+            .unwrap();
+        assert_eq!(backup.keyspace_meta, scanned.kvs);
+
+        let watched = wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(!watched.kvs.contains_key(&free_bucket));
+        assert_eq!(watched.kvs.get(&meta_key).unwrap(), b"new-meta");
+
+        // A delete followed by recreation within one interval keeps the final
+        // value. Deletions after the previous scan are included as well.
+        etcd.delete(meta_key.clone(), None).await.unwrap();
+        etcd.put(meta_key.clone(), "recreated", None).await.unwrap();
+        backup_pd_keyspace_meta(&config, &mut backup, None)
+            .await
+            .unwrap();
+        assert_eq!(backup.keyspace_meta[&meta_key], b"recreated");
+        assert_eq!(
+            backup.keyspace_meta[&unchanged_key].as_ptr(),
+            unchanged_value
+        );
+
+        // A failed history read must preserve both the map and its revision.
+        etcd.delete(new_name.clone(), None).await.unwrap();
+        let failed_revision = backup.meta_revision;
+        let no_wait = BackupConfig {
+            timeout: ReadableDuration::ZERO,
+            ..config.clone()
+        };
+        assert!(
+            backup_pd_keyspace_meta(&no_wait, &mut backup, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(backup.meta_revision, failed_revision);
+        assert!(backup.keyspace_meta.contains_key(&new_name));
+        backup_pd_keyspace_meta(&config, &mut backup, None)
+            .await
+            .unwrap();
+        assert!(!backup.keyspace_meta.contains_key(&new_name));
+        assert_eq!(
+            backup.keyspace_meta[&unchanged_key].as_ptr(),
+            unchanged_value
+        );
+
+        // Repeated backups with no metadata changes retain the existing values.
+        for _ in 0..3 {
+            backup_pd_keyspace_meta(&config, &mut backup, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                backup.keyspace_meta[&unchanged_key].as_ptr(),
+                unchanged_value
+            );
+        }
+        let scanned = scan_pd_meta_at_revision(&config, &prefixes, backup.meta_revision)
+            .await
+            .unwrap();
+        assert_eq!(backup.keyspace_meta, scanned.kvs);
+        drop(scanned);
+
+        // History older than compaction cannot supply deletes. The scan path
+        // rebuilds that old backup, then resumes incremental collection.
+        drop(cache);
+        etcd.compact(backup.meta_revision, None).await.unwrap();
+        let mut compacted_backup = historical_backup.clone();
+        backup_pd_keyspace_meta(&config, &mut compacted_backup, None)
+            .await
+            .unwrap();
+        assert!(!compacted_backup.keyspace_meta.contains_key(&old_name));
+        assert!(!compacted_backup.keyspace_meta.contains_key(&free_bucket));
+        assert!(!compacted_backup.keyspace_meta.contains_key(&new_name));
+        assert_eq!(compacted_backup.keyspace_meta[&meta_key], b"recreated");
+        let retained = compacted_backup.keyspace_meta[&unchanged_key].as_ptr();
+        etcd.put(meta_key.clone(), "after-compaction", None)
+            .await
+            .unwrap();
+        backup_pd_keyspace_meta(&config, &mut compacted_backup, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            compacted_backup.keyspace_meta[&unchanged_key].as_ptr(),
+            retained
+        );
+        assert_eq!(
+            compacted_backup.keyspace_meta[&meta_key],
+            b"after-compaction"
+        );
+        drop(compacted_backup);
+
+        let cache = start_watch_cache(&config, pd_client).unwrap();
+        wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT)
+            .await
+            .unwrap();
+        let mut cached_backup = historical_backup.clone();
+        backup_pd_keyspace_meta(&config, &mut cached_backup, Some(cache.as_ref()))
+            .await
+            .unwrap();
+        let scanned = scan_pd_meta_at_revision(&config, &prefixes, cached_backup.meta_revision)
+            .await
+            .unwrap();
+        assert_eq!(cached_backup.keyspace_meta, scanned.kvs);
+        assert!(!cached_backup.keyspace_meta.contains_key(&old_name));
+        assert_eq!(cached_backup.keyspace_meta[&meta_key], b"after-compaction");
+        assert!(historical_backup.keyspace_meta.contains_key(&old_name));
+        assert!(!historical_backup.keyspace_meta.contains_key(&new_name));
+    });
+    oss.shutdown();
+}
 
 #[test]
 fn test_random_pd_meta_watch_cache() {

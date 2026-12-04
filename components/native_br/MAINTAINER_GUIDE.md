@@ -252,8 +252,9 @@ Key design choices:
     initialization and advances it after successful batches. When periodic
     backup is disabled, instant requests do not manage the shared service
     safepoint.
-- **Incremental keyspace meta**: PD keyspace metadata is backed up
-  incrementally by revision to avoid full scans and preserve history.
+- **Incremental PD metadata collection**: Backups read changed values and
+  deletion events, or consume the watch cache. Full scans are needed only for
+  an initial image or compacted history.
 
 ### backup_cluster and store fan-out
 
@@ -294,9 +295,8 @@ When `backup_pd_meta_watch_cache_enabled` is enabled for the worker,
 `BackupRunner` owns a long-lived PD metadata watch cache and asks it for a
 complete snapshot before falling back to the scan path.
 The cache:
-- Bootstraps from the latest backup meta when it has `keyspace_meta` and a
-  non-zero `meta_revision`; otherwise it takes a full etcd snapshot at one
-  fixed revision.
+- Bootstraps from the latest backup image and resumes its revision; a missing
+  seed or compacted history requires a full fixed-revision etcd snapshot.
 - Watches all etcd keys on one stream, but applies only put/delete events
   whose keys are under the same raw prefixes as the scan path.
 - Tracks the resume-safe revision, not merely the response header revision:
@@ -306,14 +306,17 @@ The cache:
   be proven before the configured timeout, the backup falls back to scanning.
 - Marks itself stale and resyncs on compacted/canceled watch, stream EOF, or
   stream errors. Stream EOF/errors restart from the local snapshot revision.
-  A compacted watch cannot restart from that old revision, so it first performs
-  an incremental scan with `min_mod_revision` from the local snapshot revision
-  and then watches from the scan revision.
+  A compacted watch rebuilds a full snapshot before restarting the stream;
+  its missing deletion events cannot be recovered by scanning modified keys.
 
-Scan-mode incremental behavior is driven by `meta_revision`:
-- Only keys with modification revision >= last revision are included.
-- Deleted keys are not special-cased because keyspace meta is append-only
-  in practice for this deployment model.
+Scan mode keeps revision-filtered reads for changed values. A temporary watch
+with server-side Put filtering collects deletes since the previous backup,
+waiting for progress through the scan's fixed revision. It applies deletes
+before final live values so delete-and-recreate preserves the new value.
+The map and revision advance only after both reads succeed. Timeout/transport
+errors fail the backup; compaction alone requires a full replacement image.
+This assumes the seed describes its recorded revision: deploy deletion-aware
+backup collection before enabling ID reclamation. Historical files stay unchanged.
 
 Why use several explicit PD paths?
 - Keyspace metadata spans several logical features (rules, labels, groups).
