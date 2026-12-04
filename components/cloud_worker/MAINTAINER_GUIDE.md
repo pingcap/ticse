@@ -112,7 +112,7 @@ Main steps (rough order):
    - block cache, columnar meta cache, meta file cache.
    - transaction chunk manager.
 5. Initialize security manager and decrypt the startup master key shared by
-   load data, native BR restore, and the server context.
+   load data, native BR restore and offline packing, and the server context.
 6. Optionally start worker scaler.
 7. Create data directories (if configured).
 8. Create `LoadDataManager` and possibly recover checkpointed tasks.

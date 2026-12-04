@@ -19,7 +19,7 @@ use cloud_worker::native_br::{
 };
 use collections::HashMap;
 use futures::executor::block_on;
-use kvengine::dfs::new_dfs_from_config;
+use kvengine::{ENCRYPTION_KEY, dfs::new_dfs_from_config};
 use kvproto::{
     kvrpcpb::Op,
     metapb,
@@ -860,16 +860,30 @@ fn run_online_snapshot_final_check_failure(failure: OnlineSnapshotFinalCheckFail
     oss.shutdown();
 }
 
+#[derive(Clone, Copy)]
+enum PackTestEncryption {
+    Plaintext,
+    Legacy,
+    Cmek,
+}
+
 #[rstest::rstest]
-#[case::with_override_pack(true, false, false, false, false)]
-#[case::with_moved_point_in_time(false, true, true, false, false)]
-#[case::trivial_lightweight_with_cmek(false, false, false, true, true)]
+#[case::with_override_pack(true, false, false, false, PackTestEncryption::Plaintext)]
+#[case::with_moved_point_in_time(false, true, true, false, PackTestEncryption::Plaintext)]
+#[case::trivial_lightweight_with_cmek(false, false, false, true, PackTestEncryption::Cmek)]
+#[case::legacy_encryption_with_startup_master_key(
+    false,
+    false,
+    false,
+    true,
+    PackTestEncryption::Legacy
+)]
 fn test_native_br_service_x(
     #[case] override_pack: bool,
     #[case] copy_to_another_pfx: bool,
     #[case] with_point_in_time: bool,
     #[case] use_lightweight_backup_api: bool,
-    #[case] enable_cmek: bool,
+    #[case] encryption: PackTestEncryption,
 ) {
     native_br::common::step_to_stdout();
 
@@ -886,10 +900,10 @@ fn test_native_br_service_x(
     let _enter = runtime.enter();
 
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("t_");
-    let security_conf = if enable_cmek {
-        new_security_config()
-    } else {
+    let security_conf = if matches!(encryption, PackTestEncryption::Plaintext) {
         SecurityConfig::default()
+    } else {
+        new_security_config()
     };
     let pd_wrapper = PdWrapper::new_test(1, &security_conf, None);
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
@@ -926,8 +940,20 @@ fn test_native_br_service_x(
         &Default::default(),
         false,
     ));
-    if enable_cmek {
-        enable_test_cmek(pd_client.clone(), KEYSPACE_ID);
+    match encryption {
+        PackTestEncryption::Plaintext => {}
+        PackTestEncryption::Legacy => {
+            pd_client
+                .set_keyspace_encryption(
+                    KEYSPACE_ID,
+                    KeyspaceEncryptionConfig {
+                        enabled: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        PackTestEncryption::Cmek => enable_test_cmek(pd_client.clone(), KEYSPACE_ID),
     }
     client.split_keyspace(KEYSPACE_ID);
     client.split_keyspace(2);
@@ -935,6 +961,16 @@ fn test_native_br_service_x(
     let i_to_key = i_to_keyspace_key(KEYSPACE_ID);
     let baseline_commit_ts = client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
     client.verify_data_with_ref_store();
+    if matches!(encryption, PackTestEncryption::Legacy) {
+        // Verify that packing will have to unwrap a legacy shard key.
+        let shard_id = client.get_region_id(&i_to_key(0));
+        assert!(cluster.get_nodes().into_iter().any(|node_id| {
+            cluster
+                .get_kvengine(node_id)
+                .get_shard(shard_id)
+                .is_some_and(|shard| shard.get_property(ENCRYPTION_KEY).is_some())
+        }));
+    }
 
     // IMPORTANT: `point_in_time` is converted to a TSO by taking its physical
     // milliseconds and composing `TimeStamp::compose(physical_ms, 0)`.
@@ -1101,7 +1137,7 @@ fn test_native_br_service_x(
     client
         .verify_data_with_given_ref_store(&ref_store0, None, &Default::default())
         .unwrap();
-    if enable_cmek {
+    if matches!(encryption, PackTestEncryption::Cmek) {
         assert_test_cmek(pd_client.as_ref(), 2);
     }
 

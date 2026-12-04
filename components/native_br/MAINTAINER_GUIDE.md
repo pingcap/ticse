@@ -285,6 +285,9 @@ In the worker:
 
 ## Offline packed backup
 
+The worker supplies its startup-resolved legacy master key. Standalone CLI
+packing resolves the key from its security configuration.
+
 Unpacking allocates new physical IDs for blob files as well as SSTs. Snapshot
 `blob_id_map` preserves the IDs embedded in SST references and composes directly
 to the latest physical files on subsequent migrations. Restore range alignment
@@ -396,9 +399,9 @@ Important invariants:
   parent data they need. See `BackupCluster::setup_kv_engine_with`.
 - `shards_need_flush` and `shards_need_truncate` are computed only
   after shards are loaded and raft state is known.
-- `BackupCluster` uses the caller's resolved master key when available,
-  otherwise it decrypts the configured master key once. WAL scanning and
-  kvengine setup reuse that key.
+- For restore or packing, `BackupCluster` uses the caller's resolved master
+  key when available, otherwise it decrypts the configured master key once.
+  WAL scanning and kvengine setup reuse that key.
 
 ### Shard selection and leader choice
 
