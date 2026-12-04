@@ -2230,7 +2230,7 @@ mod tests {
         worker.apply_peer_tick_schedule_updates();
         assert_eq!(
             peer.peer_fsm.lock().unwrap().peer.cold_state(),
-            ColdPeerState::TempRegular
+            ColdPeerState::Regular
         );
         assert!(worker.cold_region_ticker.is_empty());
         assert_eq!(
