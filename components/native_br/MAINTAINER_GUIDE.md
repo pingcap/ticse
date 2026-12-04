@@ -285,6 +285,26 @@ In the worker:
 
 ## Offline packed backup
 
+<<<<<<< HEAD
+=======
+`PackContext::create_from_config`, used by the CLI and worker, resolves the
+requested keyspace from `ClusterBackupMeta` without contacting live PD and
+accepts only keyspaces whose backed-up state is `ENABLED`. The lower-level
+`create_from_env` constructor relies on its caller to provide an offline client
+and a validated keyspace. The worker supplies its startup-resolved legacy
+master key; the CLI resolves it from the packing security config. New manifests
+retain the raw backed-up PD keyspace metadata while continuing to populate the
+legacy ID and name fields.
+Bulk metadata lookup for descriptive listing skips records that cannot be
+parsed and returns their count; exact-target lookup remains fail-closed.
+
+Offline file IDs come from a local TSO. New KVEngine files are written to the
+`new_tables` overlay, leaving source backup objects unchanged. For normal
+backups, packing disables online WAL fallback and aborts before publishing the
+manifest when DFS does not cover the backup offset. Archive-backed packing
+relies on the archive index's completeness invariant.
+
+>>>>>>> c8067133fa (native_br: reuse the startup master key for offline packing (#7353))
 Unpacking allocates new physical IDs for blob files as well as SSTs. Snapshot
 `blob_id_map` preserves the IDs embedded in SST references and composes directly
 to the latest physical files on subsequent migrations. Restore range alignment
@@ -396,6 +416,14 @@ Important invariants:
   parent data they need. See `BackupCluster::setup_kv_engine_with`.
 - `shards_need_flush` and `shards_need_truncate` are computed only
   after shards are loaded and raft state is known.
+<<<<<<< HEAD
+=======
+- `BackupCluster` reuses a caller's resolved master key for restore or packing;
+  otherwise it decrypts from `restore_conf.security` once at construction.
+- After `BackupCluster` is built, the cached key is reused for WAL scanning
+  and kvengine setup. Do not issue a second KMS decrypt from later helper
+  paths.
+>>>>>>> c8067133fa (native_br: reuse the startup master key for offline packing (#7353))
 
 ### Shard selection and leader choice
 
