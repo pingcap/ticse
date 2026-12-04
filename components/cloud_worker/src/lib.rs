@@ -19,7 +19,6 @@ mod worker_scaler;
 mod write_sst;
 
 use std::{
-    collections::HashSet,
     fmt, fs,
     future::Future,
     path::{Path, PathBuf},
@@ -578,28 +577,28 @@ fn start_server_impl(
     // try recover task from checkpoint
     load_manager.try_recover_or_clean_tasks_by_checkpoint();
 
-    let compactor_registration = if config.register {
+    let compactor_registration = if !config.register {
+        None
+    } else if !is_compactor_registration_address(&config.addr) {
+        warn!("skipping compactor registration: worker address is not a unicast destination";
+            "addr" => %config.addr);
+        None
+    } else {
         let remote_compact_url = security_mgr
             .build_uri(format!("{}/compact", config.addr))
             .unwrap()
             .to_string();
         let duration = config.update_interval.0;
-        Some(
-            std::thread::Builder::new()
-                .name("upd-remote-compact-worker".into())
-                .spawn_wrapper(move || {
-                    dfs.get_runtime().block_on(run_compactor_registration(
-                        pd.as_ref(),
-                        &remote_compact_url,
-                        &security_mgr,
-                        &lifecycle,
-                        duration,
-                    ));
-                })
-                .unwrap(),
-        )
-    } else {
-        None
+        Some(thread_pool.spawn(async move {
+            run_compactor_registration(
+                pd.as_ref(),
+                &remote_compact_url,
+                &security_mgr,
+                &lifecycle,
+                duration,
+            )
+            .await;
+        }))
     };
 
     let mut cop_server_opt = None;
@@ -649,7 +648,7 @@ fn start_server_impl(
 fn stop_services(ctx: &server::Context, svc_handles: ServiceHandles, force: bool) {
     ctx.lifecycle.close();
     if let Some(registration) = svc_handles.compactor_registration {
-        registration.join().expect("compactor registration panic");
+        futures::executor::block_on(registration).expect("compactor registration panic");
     }
     if !force {
         // Includes detached work and batch finalizers, not just limiter slots.
@@ -1075,6 +1074,23 @@ pub(crate) fn get_all_stores_except_tiflash(
         .collect())
 }
 
+/// Registration advertises the worker to stores and sends to their status
+/// addresses. Both must name a unicast destination with an explicit port.
+fn is_compactor_registration_address(addr: &str) -> bool {
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    if !port.parse::<u16>().is_ok_and(|port| port > 0) {
+        return false;
+    }
+    match url::Host::parse(host) {
+        Ok(url::Host::Ipv4(ip)) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+        Ok(url::Host::Ipv6(ip)) => !ip.is_unspecified() && !ip.is_multicast(),
+        Ok(url::Host::Domain(_)) => true,
+        Err(_) => false,
+    }
+}
+
 async fn run_compactor_registration(
     pd: &dyn PdClient,
     remote_url: &str,
@@ -1082,7 +1098,7 @@ async fn run_compactor_registration(
     lifecycle: &WorkerLifecycle,
     interval: Duration,
 ) {
-    let mut contacted = HashSet::new();
+    let mut targets = Vec::new();
     loop {
         let stores = tokio::select! {
             biased;
@@ -1091,20 +1107,14 @@ async fn run_compactor_registration(
         };
         match stores {
             Ok(stores) => {
-                let addresses: Vec<_> = stores
+                targets = stores
                     .into_iter()
-                    .map(|store| store.status_address)
-                    .filter(|addr| !addr.is_empty())
+                    .filter(|store| is_compactor_registration_address(&store.status_address))
+                    .map(|store| (store.id, store.status_address))
                     .collect();
-                contacted.extend(addresses.iter().cloned());
                 // Wait for this bounded round before sending any deletions.
-                update_compactor_registrations(
-                    addresses.iter().map(String::as_str),
-                    remote_url,
-                    security_mgr,
-                    Method::POST,
-                )
-                .await;
+                update_compactor_registrations(&targets, remote_url, security_mgr, Method::POST)
+                    .await;
             }
             Err(err) => error!("failed to get all stores"; "err" => ?err),
         }
@@ -1113,19 +1123,12 @@ async fn run_compactor_registration(
             _ = tokio::time::sleep(interval) => {}
         }
     }
-    // Include stores whose POST might have succeeded without an acknowledgement.
-    // Keep cleanup independent of PD availability during shutdown.
-    update_compactor_registrations(
-        contacted.iter().map(String::as_str),
-        remote_url,
-        security_mgr,
-        Method::DELETE,
-    )
-    .await;
+    // Use the last successful PD listing, even if a POST wasn't acknowledged.
+    update_compactor_registrations(&targets, remote_url, security_mgr, Method::DELETE).await;
 }
 
-async fn update_compactor_registrations<'a>(
-    addresses: impl Iterator<Item = &'a str>,
+async fn update_compactor_registrations(
+    targets: &[(u64, String)],
     remote_url: &str,
     security_mgr: &SecurityManager,
     method: Method,
@@ -1133,12 +1136,12 @@ async fn update_compactor_registrations<'a>(
     let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
     let method = &method;
     let client = &client;
-    join_all(addresses.map(|addr| async move {
+    join_all(targets.iter().map(|(store_id, addr)| async move {
         let uri = match security_mgr.build_uri(format!("{addr}/kvengine/compactor")) {
             Ok(uri) => uri,
             Err(err) => {
                 warn!("invalid store status address for compactor registration";
-                    "store" => addr, "err" => ?err);
+                    "store_id" => store_id, "store" => addr, "err" => ?err);
                 return;
             }
         };
@@ -1150,11 +1153,11 @@ async fn update_compactor_registrations<'a>(
         match tokio::time::timeout(COMPACTOR_REGISTRATION_TIMEOUT, client.request(req)).await {
             Ok(Ok(resp)) if resp.status() == hyper::StatusCode::OK => {}
             Ok(Ok(resp)) => warn!("store rejected compactor registration update";
-                "store" => addr, "method" => %method, "status" => %resp.status()),
+                "store_id" => store_id, "store" => addr, "method" => %method, "status" => %resp.status()),
             Ok(Err(err)) => warn!("compactor registration update failed";
-                "store" => addr, "method" => %method, "err" => ?err),
+                "store_id" => store_id, "store" => addr, "method" => %method, "err" => ?err),
             Err(_) => warn!("compactor registration update timed out";
-                "store" => addr, "method" => %method),
+                "store_id" => store_id, "store" => addr, "method" => %method),
         }
     }))
     .await;
@@ -1548,7 +1551,7 @@ impl Config {
 }
 
 struct ServiceHandles {
-    compactor_registration: Option<thread::JoinHandle<()>>,
+    compactor_registration: Option<tokio::task::JoinHandle<()>>,
     memory_pressure_observer: Option<tokio::task::JoinHandle<()>>,
     io_capacity_observer: Option<tokio::task::JoinHandle<()>>,
     coprocessor_pool: Option<coprocessor_pool::CoprocessorPool>,
@@ -1571,6 +1574,112 @@ mod tests {
     use tikv_util::sys::SysQuota;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_compactor_shutdown_uses_last_successful_store_listing() {
+        use std::{collections::VecDeque, sync::Mutex};
+
+        use hyper::service::{make_service_fn, service_fn};
+
+        struct RegistrationPd {
+            listings: Mutex<VecDeque<Vec<Store>>>,
+            lifecycle: WorkerLifecycle,
+        }
+        impl security::GetSecurityManager for RegistrationPd {}
+        impl PdClient for RegistrationPd {
+            fn get_all_stores_async(
+                &self,
+                exclude_tombstone: bool,
+            ) -> pd_client::PdFuture<Vec<Store>> {
+                assert!(exclude_tombstone);
+                let listing = self.listings.lock().unwrap().pop_front();
+                let lifecycle = self.lifecycle.clone();
+                Box::pin(async move {
+                    if let Some(stores) = listing {
+                        Ok(stores)
+                    } else {
+                        lifecycle.close();
+                        Err(pd_client::Error::Incompatible)
+                    }
+                })
+            }
+        }
+
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let store = |id, name: &'static str| {
+            let tx = tx.clone();
+            let server = hyper::Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(
+                make_service_fn(move |_| {
+                    let tx = tx.clone();
+                    async move {
+                        Ok::<_, hyper::Error>(service_fn(
+                            move |req: hyper::Request<hyper::Body>| {
+                                assert_eq!(req.uri().path(), "/kvengine/compactor");
+                                tx.send(format!("{} {name}", req.method())).unwrap();
+                                async {
+                                    Ok::<_, hyper::Error>(
+                                        hyper::Response::new(hyper::Body::empty()),
+                                    )
+                                }
+                            },
+                        ))
+                    }
+                }),
+            );
+            let status_address = server.local_addr().to_string();
+            tokio::spawn(server);
+            Store {
+                id,
+                status_address,
+                ..Default::default()
+            }
+        };
+        let pd = RegistrationPd {
+            listings: Mutex::new(VecDeque::from([
+                vec![store(1, "retired"), store(2, "old")],
+                vec![store(2, "new")],
+            ])),
+            lifecycle: WorkerLifecycle::default(),
+        };
+        run_compactor_registration(
+            &pd,
+            "http://worker/compact",
+            &SecurityManager::default(),
+            &pd.lifecycle,
+            Duration::ZERO,
+        )
+        .await;
+        let mut observed = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            observed.push(request);
+        }
+        observed.sort();
+        assert_eq!(
+            observed,
+            ["DELETE new", "POST new", "POST old", "POST retired",]
+        );
+    }
+
+    #[test]
+    fn test_compactor_registration_addresses() {
+        for addr in ["store-1:20180", "127.0.0.1:19000", "[::1]:20180"] {
+            assert!(is_compactor_registration_address(addr), "{addr}");
+        }
+        for addr in [
+            "",
+            "host",
+            "host:0",
+            ":80",
+            "host:65536",
+            "host/path:80",
+            "0.0.0.0:19000",
+            "[::]:19000",
+            "255.255.255.255:80",
+            "[ff02::1]:80",
+        ] {
+            assert!(!is_compactor_registration_address(addr), "{addr}");
+        }
+    }
 
     #[test]
     fn test_memory_segment_store_config_and_startup() {

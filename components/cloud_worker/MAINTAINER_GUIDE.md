@@ -670,9 +670,13 @@ CSE nodes ask the worker to compact SST data and return a new file.
 
 When `config.register` is enabled:
 - The worker builds a remote compaction URL.
-- A background loop periodically registers the URL with each non-TiFlash store
-  discovered through PD. On admission closure, the thread finishes its bounded
-  registration round and deregisters its URL from the stores it contacted.
+- Registration requires a unicast worker address and store status address with
+  nonzero ports. A wildcard worker bind address is never advertised.
+- A worker-pool task periodically registers the URL with each non-TiFlash store
+  discovered through PD. On admission closure, it finishes its bounded
+  registration round and deregisters its URL only from stores in the last
+  successful PD listing. A failed lookup retains that list; a successful empty
+  lookup clears it.
 - Deregistration is best effort and independent of the configured compaction
   URL. To scale to zero, clear the configured URL and verify that
   `GET /kvengine/compactor` returns an empty list on each store after workers
