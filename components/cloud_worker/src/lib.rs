@@ -19,6 +19,7 @@ mod worker_scaler;
 mod write_sst;
 
 use std::{
+    collections::HashSet,
     fmt, fs,
     future::Future,
     path::{Path, PathBuf},
@@ -39,6 +40,8 @@ use ::memory_profile::{
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use cloud_server::fatal;
 use dashmap::DashMap;
+use futures::future::join_all;
+use hyper::Method;
 use kvengine::{
     compaction::prefetch::SegmentFetcher,
     context::{IaCtx, new_meta_file_cache},
@@ -55,7 +58,9 @@ use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
 use metrics::WORKER_MEMORY_LIMITER_CURRENT_USED;
-use pd_client::{PdClient, keyspace::init_keyspace_manager};
+use pd_client::{
+    PdClient, keyspace::init_keyspace_manager, util::get_all_stores_except_tiflash_async,
+};
 use prometheus::labels;
 use replication_worker::{CdcMsg, ReplicationWorker, ReplicationWorkerConfig};
 #[cfg(feature = "testexport")]
@@ -76,7 +81,6 @@ use tikv_util::{
         SysQuota, get_global_memory_usage, record_global_memory_usage,
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     },
-    time::Instant,
     worker::LazyWorker,
 };
 use tokio::sync::oneshot;
@@ -107,6 +111,7 @@ const RG_CONFIG_PATH: &str = "resource_group/controller";
 
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
+const COMPACTOR_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
 const COP_TOPN_MAX_PUSHDOWN_ROWS_DEFAULT: u64 = 0;
 
 struct ServerFuture {
@@ -579,24 +584,17 @@ fn start_server_impl(
             .unwrap()
             .to_string();
         let duration = config.update_interval.0;
-        // Closure interrupts both registration requests and the interval wait.
-        // Join before releasing the synchronous owner's captured DFS state.
         Some(
             std::thread::Builder::new()
                 .name("upd-remote-compact-worker".into())
                 .spawn_wrapper(move || {
-                    while lifecycle.is_accepting() {
-                        register_compactor_to_all_stores(
-                            pd.clone(),
-                            dfs.clone(),
-                            remote_compact_url.clone(),
-                            security_mgr.clone(),
-                            lifecycle.clone(),
-                        );
-                        if lifecycle.wait_closed_timeout(duration) {
-                            break;
-                        }
-                    }
+                    dfs.get_runtime().block_on(run_compactor_registration(
+                        pd.as_ref(),
+                        &remote_compact_url,
+                        &security_mgr,
+                        &lifecycle,
+                        duration,
+                    ));
                 })
                 .unwrap(),
         )
@@ -1077,83 +1075,89 @@ pub(crate) fn get_all_stores_except_tiflash(
         .collect())
 }
 
-fn register_compactor_to_all_stores(
-    pd: Arc<dyn PdClient>,
-    dfs: Arc<dyn Dfs>,
-    remote_url: String,
-    security_mgr: Arc<SecurityManager>,
-    lifecycle: WorkerLifecycle,
+async fn run_compactor_registration(
+    pd: &dyn PdClient,
+    remote_url: &str,
+    security_mgr: &SecurityManager,
+    lifecycle: &WorkerLifecycle,
+    interval: Duration,
 ) {
-    let all_stores = match get_all_stores_except_tiflash(&pd) {
-        Ok(stores) => stores,
-        Err(e) => {
-            error!("failed to get all stores {:?}", e);
-            return;
+    let mut contacted = HashSet::new();
+    loop {
+        let stores = tokio::select! {
+            biased;
+            _ = lifecycle.closed() => break,
+            stores = get_all_stores_except_tiflash_async(pd, true) => stores,
+        };
+        match stores {
+            Ok(stores) => {
+                let addresses: Vec<_> = stores
+                    .into_iter()
+                    .map(|store| store.status_address)
+                    .filter(|addr| !addr.is_empty())
+                    .collect();
+                contacted.extend(addresses.iter().cloned());
+                // Wait for this bounded round before sending any deletions.
+                update_compactor_registrations(
+                    addresses.iter().map(String::as_str),
+                    remote_url,
+                    security_mgr,
+                    Method::POST,
+                )
+                .await;
+            }
+            Err(err) => error!("failed to get all stores"; "err" => ?err),
         }
-    };
-    let start_time = Instant::now();
-    let stores_len = all_stores.len();
-    let (tx, rx) = std::sync::mpsc::sync_channel(stores_len);
-    for store in all_stores {
-        let tx = tx.clone();
-        let remote_url = remote_url.clone();
-        let security_mgr = security_mgr.clone();
-        let lifecycle = lifecycle.clone();
-        dfs.get_runtime().spawn(async move {
-            let registered = tokio::select! {
-                biased;
-                _ = lifecycle.closed() => false,
-                registered = register_compactor_to_store(store, remote_url, security_mgr) => registered,
-            };
-            tx.send(registered)
-                .unwrap();
-        });
-    }
-    let mut finish_cnt = 0;
-    for _ in 0..stores_len {
-        let ok = rx.recv().unwrap();
-        if ok {
-            finish_cnt += 1;
+        tokio::select! {
+            _ = lifecycle.closed() => break,
+            _ = tokio::time::sleep(interval) => {}
         }
     }
-    let elapsed = start_time.saturating_elapsed();
-    let remain = stores_len - finish_cnt;
-    info!(
-        "register compactor to {} stores in {:?}, remain {} stores",
-        stores_len, elapsed, remain
-    );
+    // Include stores whose POST might have succeeded without an acknowledgement.
+    // Keep cleanup independent of PD availability during shutdown.
+    update_compactor_registrations(
+        contacted.iter().map(String::as_str),
+        remote_url,
+        security_mgr,
+        Method::DELETE,
+    )
+    .await;
 }
 
-async fn register_compactor_to_store(
-    store: Store,
-    remote_url: String,
-    security_mgr: Arc<SecurityManager>,
-) -> bool {
-    let uri = security_mgr
-        .build_uri(format!("{}/kvengine/compactor", store.status_address))
-        .unwrap();
+async fn update_compactor_registrations<'a>(
+    addresses: impl Iterator<Item = &'a str>,
+    remote_url: &str,
+    security_mgr: &SecurityManager,
+    method: Method,
+) {
     let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
-    let req = hyper::Request::builder()
-        .method(hyper::Method::POST)
-        .uri(uri)
-        .body(hyper::Body::from(remote_url))
-        .expect("request builder");
-    match client.request(req).await {
-        Ok(resp) => {
-            let ok = resp.status() == hyper::StatusCode::OK;
-            if !ok {
-                error!(
-                    "failed to register compactor to store";
-                    "store" => ?store, "status" => ?resp.status()
-                );
+    let method = &method;
+    let client = &client;
+    join_all(addresses.map(|addr| async move {
+        let uri = match security_mgr.build_uri(format!("{addr}/kvengine/compactor")) {
+            Ok(uri) => uri,
+            Err(err) => {
+                warn!("invalid store status address for compactor registration";
+                    "store" => addr, "err" => ?err);
+                return;
             }
-            ok
+        };
+        let req = hyper::Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .body(hyper::Body::from(remote_url.to_owned()))
+            .expect("request builder");
+        match tokio::time::timeout(COMPACTOR_REGISTRATION_TIMEOUT, client.request(req)).await {
+            Ok(Ok(resp)) if resp.status() == hyper::StatusCode::OK => {}
+            Ok(Ok(resp)) => warn!("store rejected compactor registration update";
+                "store" => addr, "method" => %method, "status" => %resp.status()),
+            Ok(Err(err)) => warn!("compactor registration update failed";
+                "store" => addr, "method" => %method, "err" => ?err),
+            Err(_) => warn!("compactor registration update timed out";
+                "store" => addr, "method" => %method),
         }
-        Err(err) => {
-            error!("failed to register compactor to store"; "store" => ?store, "err" => ?err);
-            false
-        }
-    }
+    }))
+    .await;
 }
 
 #[macro_use]

@@ -2676,7 +2676,7 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub resource_metering: ResourceMeteringConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub dfs: DFSConfig,
 
     #[online_config(submodule)]
@@ -3875,6 +3875,7 @@ pub enum Module {
     ResourceControl,
     BackupStream,
     Kvengine,
+    Dfs,
     Log,
     Memory,
     Unknown(String),
@@ -3906,6 +3907,7 @@ impl From<&str> for Module {
             "resource_metering" => Module::ResourceMetering,
             "resource_control" => Module::ResourceControl,
             "kvengine" => Module::Kvengine,
+            "dfs" => Module::Dfs,
             "log" => Module::Log,
             "memory" => Module::Memory,
             n => Module::Unknown(n.to_owned()),
@@ -6281,6 +6283,7 @@ mod tests {
             ("resolved_ts", Module::ResolvedTs),
             ("resource_metering", Module::ResourceMetering),
             ("kvengine", Module::Kvengine),
+            ("dfs", Module::Dfs),
             ("unknown", Module::Unknown("unknown".to_string())),
         ];
         for (name, module) in cases {

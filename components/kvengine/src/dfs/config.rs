@@ -3,39 +3,51 @@
 
 use std::{env, error::Error, fmt, time::Duration};
 
+use online_config::OnlineConfig;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
+    #[online_config(skip)]
     pub backend: String,
 
+    #[online_config(skip)]
     pub prefix: String,
 
+    #[online_config(skip)]
     pub s3_endpoint: String,
 
+    #[online_config(skip)]
     pub s3_key_id: String,
 
+    #[online_config(skip)]
     pub s3_secret_key: String,
 
+    #[online_config(skip)]
     pub s3_bucket: String,
 
+    #[online_config(skip)]
     pub s3_region: String,
 
     /// How to authenticate to GCS: "oauth" sends the caller's own Google access
     /// token as a bearer token and signs nothing. Anything else falls back to
     /// the default credential chain, and a static DFS_S3_KEY_ID still wins over
     /// both.
+    #[online_config(skip)]
     pub gcs_auth_mode: String,
 
     pub remote_compactor_addr: String,
 
+    #[online_config(skip)]
     pub zstd_compression_level: String,
 
+    #[online_config(skip)]
     pub allow_fallback_local: bool,
 
     /// Set to true during recovery for safety.
+    #[online_config(skip)]
     pub read_only: bool,
 
     /// Read throughput limit (bytes/sec) for DFS reads.
@@ -43,10 +55,13 @@ pub struct Config {
     /// Set to 0 to disable (unlimited).
     ///
     /// NOTE: Azure backend is not supported.
+    #[online_config(skip)]
     pub max_read_throughput: ReadableSize,
 
+    #[online_config(skip)]
     pub conn_options: ConnOptions,
 
+    #[online_config(skip)]
     pub azure: AzureConfig,
 }
 

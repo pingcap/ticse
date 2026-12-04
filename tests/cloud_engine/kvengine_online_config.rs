@@ -1,11 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use hyper::Method;
 use security::{HttpResult, RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::ServerCluster;
+use tikv::config::TikvConfig;
 use tikv_util::config::AbsoluteOrPercentSize;
 
 use crate::alloc_node_id_vec;
@@ -42,6 +43,60 @@ fn get_config(status_addr: String) -> serde_json::Value {
             .unwrap();
         serde_json::from_slice(&resp).unwrap()
     })
+}
+
+#[test]
+fn test_online_compaction_route_is_applied_and_persisted() {
+    let nodes = alloc_node_id_vec(1);
+    let node = nodes[0];
+    let config_file = tempfile::NamedTempFile::new().unwrap();
+    let mut cluster = ServerCluster::new(nodes, |_, cfg| {
+        cfg.cfg_path = config_file.path().to_str().unwrap().to_owned();
+        cfg.dfs.remote_compactor_addr.clear();
+    });
+    let status = cluster.status_addr(node);
+    let engine = cluster.get_kvengine(node);
+    let key = "dfs.remote-compactor-addr";
+    assert!(engine.comp_client.get_remote_compactors().is_empty());
+
+    let first = "http://worker-a:19000/compact";
+    // Set, replace and clear the URL; an invalid write must preserve the last good
+    // route.
+    for expected in [first, "http://worker-b:19000/compact", "", ""] {
+        update_config(status.clone(), key, expected);
+        if expected == first {
+            try_update_config(status.clone(), key, "/relative").unwrap_err();
+            try_update_config(status.clone(), "dfs.allow-fallback-local", "false").unwrap_err();
+        }
+        assert_eq!(
+            get_config(status.clone())["dfs"]["remote-compactor-addr"],
+            expected
+        );
+        let routes = engine.comp_client.get_remote_compactors();
+        if expected.is_empty() {
+            assert!(routes.is_empty());
+        } else {
+            assert_eq!(routes, [expected]);
+        }
+        let persisted = TikvConfig::from_file(config_file.path(), None).unwrap();
+        assert_eq!(persisted.dfs.remote_compactor_addr, expected);
+    }
+
+    // The test cluster rebuilds startup config; load the persisted DFS route.
+    drop(engine);
+    cluster.restart_node(node, Duration::ZERO, false, |_, cfg| {
+        cfg.dfs.remote_compactor_addr = TikvConfig::from_file(config_file.path(), None)
+            .unwrap()
+            .dfs
+            .remote_compactor_addr;
+    });
+    assert!(
+        cluster
+            .get_kvengine(node)
+            .comp_client
+            .get_remote_compactors()
+            .is_empty()
+    );
 }
 
 #[test]
