@@ -2297,14 +2297,16 @@ pub mod v1x {
             br_cx.with_task(req.id, |task| task.with_mut_state(|s| s.init()));
 
             let pcfg2 = pcfg.clone();
+            let master_key = br_cx.master_key.clone();
             let res = async {
                 // NOTE: `create_from_config` cannot be asyncrhonous because it create a runtime
                 // internally... (Somehow it is terrifying to bind a tokio runtime to every S3
                 // client...)
-                let mut ctx =
-                    tokio::task::spawn_blocking(move || PackContext::create_from_config(&pcfg2))
-                        .await
-                        .unwrap()?;
+                let mut ctx = spawn_blocking(move || {
+                    PackContext::create_from_config(&pcfg2, Some(master_key))
+                })
+                .await
+                .unwrap()?;
                 ctx.set_reporter(Arc::new(reporter));
                 let (path, meta) = ctx
                     .execute(
