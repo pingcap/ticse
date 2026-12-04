@@ -670,8 +670,7 @@ CSE nodes ask the worker to compact SST data and return a new file.
 
 When `config.register` is enabled:
 - The worker builds a remote compaction URL.
-- Registration requires a unicast worker address and store status address with
-  nonzero ports. A wildcard worker bind address is never advertised.
+- Only a unicast worker address with a nonzero port can be advertised.
 - A worker-pool task periodically registers the URL with each non-TiFlash store
   discovered through PD. On admission closure, it finishes its bounded
   registration round and deregisters its URL only from stores in the last

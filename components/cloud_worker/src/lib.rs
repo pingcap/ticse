@@ -1075,30 +1075,13 @@ pub(crate) fn get_all_stores_except_tiflash(
         .collect())
 }
 
-/// Registration advertises the worker to stores and sends to their status
-/// addresses. Both must name a unicast destination with an explicit port.
+/// Only advertise a worker listener with a unicast address and nonzero port.
 fn is_compactor_registration_address(addr: SocketAddr) -> bool {
     let ip = addr.ip();
     addr.port() != 0
         && !ip.is_unspecified()
         && !ip.is_multicast()
         && !matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
-}
-
-/// PD can also advertise store status addresses by hostname.
-fn is_store_registration_address(addr: &str) -> bool {
-    let Some((host, port)) = addr.rsplit_once(':') else {
-        return false;
-    };
-    let Ok(port) = port.parse::<u16>() else {
-        return false;
-    };
-    match url::Host::parse(host) {
-        Ok(url::Host::Ipv4(ip)) => is_compactor_registration_address((ip, port).into()),
-        Ok(url::Host::Ipv6(ip)) => is_compactor_registration_address((ip, port).into()),
-        Ok(url::Host::Domain(_)) => port != 0,
-        Err(_) => false,
-    }
 }
 
 async fn run_compactor_registration(
@@ -1119,7 +1102,6 @@ async fn run_compactor_registration(
             Ok(stores) => {
                 targets = stores
                     .into_iter()
-                    .filter(|store| is_store_registration_address(&store.status_address))
                     .map(|store| (store.id, store.status_address))
                     .collect();
                 // Wait for this bounded round before sending any deletions.
@@ -1672,23 +1654,23 @@ mod tests {
 
     #[test]
     fn test_compactor_registration_addresses() {
-        for addr in ["store-1:20180", "127.0.0.1:19000", "[::1]:20180"] {
-            assert!(is_store_registration_address(addr), "{addr}");
+        for addr in ["127.0.0.1:19000", "[::1]:20180"] {
+            assert!(
+                is_compactor_registration_address(addr.parse().unwrap()),
+                "{addr}"
+            );
         }
         for addr in [
-            "",
-            "host",
-            "host:0",
             "127.0.0.1:0",
-            ":80",
-            "host:65536",
-            "host/path:80",
             "0.0.0.0:19000",
             "[::]:19000",
             "255.255.255.255:80",
             "[ff02::1]:80",
         ] {
-            assert!(!is_store_registration_address(addr), "{addr}");
+            assert!(
+                !is_compactor_registration_address(addr.parse().unwrap()),
+                "{addr}"
+            );
         }
     }
 
