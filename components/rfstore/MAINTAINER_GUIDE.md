@@ -238,8 +238,9 @@ Peer ownership and cold criteria.
   unsplit bootstrap full-range shard also stays active until it is split.
 - `TempRegular` suppresses timeout-driven campaigns. A leader continues normal
   Raft ticks only while active replication or other progress requires them.
-- `PreCandidate` and `Candidate` peers are always `Regular`, so an explicit
-  cold recovery campaign uses normal Raft election retries until it resolves.
+- Peers with a pending merge, `PreCandidate`, and `Candidate` peers are always
+  `Regular`. Merge recovery retains timeout-driven elections after leader loss;
+  explicit cold recovery campaigns retain normal election retries.
 - Cold peers use a 4096-segment low-frequency ticker. Cold leaders report to PD
   on the nominal five-minute sweep and send standard Raft heartbeats on a
   distributed nominal thirty-minute cadence driven by completed sweep count.
