@@ -2221,6 +2221,7 @@ fn run_test_restore_packed_backup(
             tmpfs: tmpfs.clone(),
             work_path: work_dir.path().to_owned(),
             restore_conf: Default::default(),
+            master_key: None,
             _temp_dir: None,
             reporter: Arc::new(DummyStepReporter {}),
         },
