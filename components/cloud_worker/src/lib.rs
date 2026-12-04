@@ -21,6 +21,7 @@ mod write_sst;
 use std::{
     fmt, fs,
     future::Future,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -579,13 +580,13 @@ fn start_server_impl(
 
     let compactor_registration = if !config.register {
         None
-    } else if !is_compactor_registration_address(&config.addr) {
+    } else if !is_compactor_registration_address(addr) {
         warn!("skipping compactor registration: worker address is not a unicast destination";
-            "addr" => %config.addr);
+            "addr" => %addr);
         None
     } else {
         let remote_compact_url = security_mgr
-            .build_uri(format!("{}/compact", config.addr))
+            .build_uri(format!("{addr}/compact"))
             .unwrap()
             .to_string();
         let duration = config.update_interval.0;
@@ -1076,17 +1077,26 @@ pub(crate) fn get_all_stores_except_tiflash(
 
 /// Registration advertises the worker to stores and sends to their status
 /// addresses. Both must name a unicast destination with an explicit port.
-fn is_compactor_registration_address(addr: &str) -> bool {
+fn is_compactor_registration_address(addr: SocketAddr) -> bool {
+    let ip = addr.ip();
+    addr.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
+}
+
+/// PD can also advertise store status addresses by hostname.
+fn is_store_registration_address(addr: &str) -> bool {
     let Some((host, port)) = addr.rsplit_once(':') else {
         return false;
     };
-    if !port.parse::<u16>().is_ok_and(|port| port > 0) {
+    let Ok(port) = port.parse::<u16>() else {
         return false;
-    }
+    };
     match url::Host::parse(host) {
-        Ok(url::Host::Ipv4(ip)) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
-        Ok(url::Host::Ipv6(ip)) => !ip.is_unspecified() && !ip.is_multicast(),
-        Ok(url::Host::Domain(_)) => true,
+        Ok(url::Host::Ipv4(ip)) => is_compactor_registration_address((ip, port).into()),
+        Ok(url::Host::Ipv6(ip)) => is_compactor_registration_address((ip, port).into()),
+        Ok(url::Host::Domain(_)) => port != 0,
         Err(_) => false,
     }
 }
@@ -1109,7 +1119,7 @@ async fn run_compactor_registration(
             Ok(stores) => {
                 targets = stores
                     .into_iter()
-                    .filter(|store| is_compactor_registration_address(&store.status_address))
+                    .filter(|store| is_store_registration_address(&store.status_address))
                     .map(|store| (store.id, store.status_address))
                     .collect();
                 // Wait for this bounded round before sending any deletions.
@@ -1663,12 +1673,13 @@ mod tests {
     #[test]
     fn test_compactor_registration_addresses() {
         for addr in ["store-1:20180", "127.0.0.1:19000", "[::1]:20180"] {
-            assert!(is_compactor_registration_address(addr), "{addr}");
+            assert!(is_store_registration_address(addr), "{addr}");
         }
         for addr in [
             "",
             "host",
             "host:0",
+            "127.0.0.1:0",
             ":80",
             "host:65536",
             "host/path:80",
@@ -1677,7 +1688,7 @@ mod tests {
             "255.255.255.255:80",
             "[ff02::1]:80",
         ] {
-            assert!(!is_compactor_registration_address(addr), "{addr}");
+            assert!(!is_store_registration_address(addr), "{addr}");
         }
     }
 
