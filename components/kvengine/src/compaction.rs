@@ -4,7 +4,6 @@
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::{HashMap, HashSet, hash_map::Entry},
-    hash::Hash,
     ops::Deref,
     path::PathBuf,
     sync::{
@@ -9930,8 +9929,10 @@ mod tests {
         let (engine, _apply_tx) = crate::test_engine::new_test_engine();
         let runtime = engine.fs.get_runtime();
         runtime.block_on(async {
-            let server = Server::bind(&"127.0.0.1:0".parse().unwrap());
-            let addr = server.local_addr();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = Server::from_tcp(listener).unwrap();
             let routes = engine.comp_client.clone();
             let worker = server.serve(make_service_fn(move |_| {
                 let routes = routes.clone();
