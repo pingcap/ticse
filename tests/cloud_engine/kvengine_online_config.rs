@@ -100,6 +100,34 @@ fn test_online_compaction_route_is_applied_and_persisted() {
 }
 
 #[test]
+fn test_online_compaction_route_requires_https_with_ca() {
+    let nodes = alloc_node_id_vec(1);
+    let node = nodes[0];
+    let config_file = tempfile::NamedTempFile::new().unwrap();
+    let cluster = ServerCluster::new(nodes, |_, cfg| {
+        cfg.cfg_path = config_file.path().to_str().unwrap().to_owned();
+        cfg.security = test_util::new_security_cfg(None);
+    });
+    let status = cluster.status_addr(node);
+    let engine = cluster.get_kvengine(node);
+    let key = "dfs.remote-compactor-addr";
+    let https = "https://worker:19000/compact";
+    update_config(status.clone(), key, https);
+
+    // A rejected downgrade preserves both the active route and the config on disk.
+    let err = try_update_config(status.clone(), key, "http://worker:19000/compact").unwrap_err();
+    assert!(err.to_string().contains("must use HTTPS"), "{}", err);
+    assert_eq!(engine.comp_client.get_remote_compactors(), [https]);
+    let persisted = TikvConfig::from_file(config_file.path(), None).unwrap();
+    assert_eq!(persisted.dfs.remote_compactor_addr, https);
+
+    update_config(status, key, "");
+    assert!(engine.comp_client.get_remote_compactors().is_empty());
+    let persisted = TikvConfig::from_file(config_file.path(), None).unwrap();
+    assert!(persisted.dfs.remote_compactor_addr.is_empty());
+}
+
+#[test]
 fn test_kvengine_online_config_via_http() {
     test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(1);

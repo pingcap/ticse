@@ -1095,7 +1095,10 @@ impl TikvServer {
         cfg_controller.register(tikv::config::Module::Kvengine, kvengine_config_manager);
         cfg_controller.register(
             tikv::config::Module::Dfs,
-            Box::new(DfsConfigManager::new(self.raw_engines.kv.clone())),
+            Box::new(DfsConfigManager::new(
+                self.raw_engines.kv.clone(),
+                !self.config.security.ca_path.is_empty(),
+            )),
         );
 
         let import_path = self.store_path.join("import");

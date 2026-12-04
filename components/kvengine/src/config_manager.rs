@@ -23,12 +23,19 @@ use crate::{
 };
 
 /// Applies the DFS compaction route to the already-open engine.
-pub struct DfsConfigManager(Engine);
+pub struct DfsConfigManager {
+    engine: Engine,
+    require_https: bool,
+}
 
 impl DfsConfigManager {
-    /// Keep the engine handle so changes reach its live compaction scheduler.
-    pub fn new(engine: Engine) -> Self {
-        Self(engine)
+    /// Require HTTPS for online route updates when the store has a configured
+    /// CA.
+    pub fn new(engine: Engine, require_https: bool) -> Self {
+        Self {
+            engine,
+            require_https,
+        }
     }
 }
 
@@ -41,8 +48,14 @@ impl ConfigManager for DfsConfigManager {
                 {
                     return Err("dfs.remote-compactor-addr must be an absolute HTTP(S) URL".into());
                 }
+                if self.require_https && uri.scheme_str() != Some("https") {
+                    return Err(
+                        "dfs.remote-compactor-addr must use HTTPS when security.ca-path is set"
+                            .into(),
+                    );
+                }
             }
-            self.0.set_remote_compactor_addr(url);
+            self.engine.set_remote_compactor_addr(url);
         }
         Ok(())
     }
