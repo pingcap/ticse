@@ -2,10 +2,12 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use cloud_server::mock_kv_engine::TestKvEngine;
 use codec::prelude::NumberEncoder;
+use concurrency_manager::ConcurrencyManager;
 use futures::executor::block_on;
 use kvengine::{
-    STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
+    KvEngineConfig, STORAGE_CLASS_KEY, ShardStats, SnapAccess, WRITE_CF,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{Dfs, new_dfs_from_config},
     ia::{
@@ -21,13 +23,15 @@ use kvengine::{
 };
 use kvproto::{
     coprocessor::{self as coppb, Request},
-    kvrpcpb::{ApiVersion, Context},
+    kvrpcpb::{ApiVersion, Context, IsolationLevel},
 };
 use protobuf::Message;
+use resource_control::{ResourceController, TotalCpuMonitor};
+use resource_metering::ResourceTagFactory;
 use rfstore::store::RegionSnapshot;
 use rstest::rstest;
 use schema::schema::{StorageClass, StorageClassSpec};
-use security::SecurityConfig;
+use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
@@ -38,7 +42,7 @@ use test_cloud_server::{
 };
 use test_coprocessor::{
     Column, ColumnBuilder, DagChunkSpliter, DagSelect, TYPE_LONG, TYPE_VAR_CHAR, Table,
-    TableBuilder, next_id, offset_for_column,
+    TableBuilder, handle_request, handle_streaming_select, next_id, offset_for_column,
 };
 use test_pd_client::PdWrapper;
 use tidb_query_datatype::{
@@ -46,17 +50,27 @@ use tidb_query_datatype::{
     expr::EvalContext,
 };
 use tikv::{
-    coprocessor::{Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG},
-    server::config::RpcWorkerTasks,
+    config::CoprReadPoolConfig,
+    coprocessor::{
+        Endpoint, Error as CopError, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG,
+        readpool_impl,
+    },
+    read_pool::ReadPool,
+    server::{Config, config::RpcWorkerTasks},
+    storage::txn::tests::{must_commit, must_prewrite_put},
 };
+use tikv_kv::{Engine, Snapshot, SnapshotExt};
 use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
+    config::{ReadableDuration, ReadableSize, VersionTrack},
     deadline::Deadline,
     info,
     memory::MemoryLimiter,
     yatp_pool::{DefaultTicker, YatpPoolBuilder},
 };
-use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
+use tipb::{
+    Chunk, ColumnInfo, DagRequest, ExecType, Executor, Expr, ExprType, ScalarFuncSig,
+    SelectResponse,
+};
 use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
 
 use crate::{
@@ -67,6 +81,127 @@ const FLAG_IGNORE_TRUNCATE: u64 = 1;
 const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
 const MAX_INSERT_BATCH_SIZE: i64 = 200;
 const MAJOR_COMPACTION_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn remote_cache_test_endpoint() -> (Endpoint<TestKvEngine>, Arc<TotalCpuMonitor>, Request) {
+    let mut engine = TestKvEngine::new().unwrap();
+    let row_key = table::encode_row_key(1, 0);
+    let row_value =
+        table::encode_row(&mut EvalContext::default(), vec![Datum::I64(1)], &[1]).unwrap();
+    must_prewrite_put(&mut engine, &row_key, &row_value, &row_key, 1);
+    must_commit(&mut engine, &row_key, 1, 2);
+
+    let snapshot = block_on(engine.async_snapshot(Default::default())).unwrap();
+    let snap_access = snapshot.get_kvengine_snap().unwrap();
+    let keyspace_id = snap_access.get_keyspace_id();
+    let mut start = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    let mut end = start.clone();
+    start.extend(row_key);
+    end.extend(table::encode_row_key(1, 1));
+    let mut range = coppb::KeyRange::default();
+    range.set_start(start);
+    range.set_end(end);
+
+    let mut scan = Executor::default();
+    scan.set_tp(ExecType::TypeTableScan);
+    scan.mut_tbl_scan().set_table_id(1);
+    let mut column = ColumnInfo::default();
+    column.set_column_id(1);
+    column.set_tp(TYPE_LONG);
+    scan.mut_tbl_scan().mut_columns().push(column);
+    let mut dag = DagRequest::default();
+    dag.mut_executors().push(scan);
+    dag.mut_output_offsets().push(0);
+
+    let mut request = Request::default();
+    request.set_tp(REQ_TYPE_DAG);
+    request.set_start_ts(u64::MAX);
+    request.set_is_cache_enabled(true);
+    request.set_cache_if_match_version(snapshot.ext().get_data_version().unwrap());
+    request
+        .mut_context()
+        .set_isolation_level(IsolationLevel::Si);
+    request.mut_context().set_api_version(ApiVersion::V2);
+    request.mut_context().set_keyspace_id(keyspace_id);
+    request.mut_context().set_region_id(snap_access.get_id());
+    request.mut_ranges().push(range);
+    request.set_data(dag.write_to_bytes().unwrap());
+
+    let read_pool = ReadPool::from(readpool_impl::build_read_pool_for_test(
+        &CoprReadPoolConfig::default_for_test(),
+        engine,
+    ));
+    let mut endpoint = Endpoint::new(
+        &Config::default(),
+        read_pool.handle(),
+        ConcurrencyManager::new(1.into()),
+        None,
+        ResourceTagFactory::new_for_test(),
+        Arc::new(SecurityManager::default()),
+    );
+    let controller = ResourceController::new(resource_control::Config::default());
+    let monitor = controller.total_cpu_monitor();
+    endpoint.configure_remote_coprocessor(
+        Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
+            remote_coprocessor_min_blocks_size: 0,
+            ..KvEngineConfig::default()
+        })),
+        controller,
+    );
+    (endpoint, monitor, request)
+}
+
+#[test]
+fn test_cache_hit_skips_remote_coprocessor_dispatch() {
+    let (endpoint, monitor, mut request) = remote_cache_test_endpoint();
+    let data_version = request.get_cache_if_match_version();
+
+    monitor.set_ratio(0.8);
+    let hit = handle_request(&endpoint, request.clone());
+    assert!(hit.get_other_error().is_empty(), "{:?}", hit);
+    assert!(hit.get_is_cache_hit(), "{:?}", hit);
+    assert_eq!(hit.get_cache_last_version(), data_version);
+    assert!(hit.get_data().is_empty());
+
+    request.set_cache_if_match_version(data_version.saturating_add(1));
+    monitor.set_ratio(0.2);
+    let local = handle_request(&endpoint, request.clone());
+    assert!(local.get_other_error().is_empty(), "{:?}", local);
+    assert!(!local.has_region_error(), "{:?}", local);
+    assert!(!local.get_is_cache_hit(), "{:?}", local);
+    let mut select = SelectResponse::default();
+    select.merge_from_bytes(local.get_data()).unwrap();
+    assert!(!select.has_error(), "{:?}", select);
+    let rows: Vec<_> = DagChunkSpliter::new(select.take_chunks().into(), 1).collect();
+    assert_eq!(rows, vec![vec![Datum::I64(1)]]);
+
+    monitor.set_ratio(0.8);
+    let remote = handle_request(&endpoint, request);
+    assert!(!remote.get_is_cache_hit(), "{:?}", remote);
+    assert!(
+        remote.get_other_error().contains("invalid"),
+        "busy TiKV should reach the configured remote worker URL, got {:?}",
+        remote,
+    );
+}
+
+#[test]
+fn test_stream_cache_match_does_not_use_coprocessor_cache_hit() {
+    let (endpoint, monitor, request) = remote_cache_test_endpoint();
+    monitor.set_ratio(0.8);
+    let responses = handle_streaming_select(&endpoint, request, |response| {
+        assert!(!response.get_is_cache_hit(), "{:?}", response);
+        assert!(!response.has_region_error(), "{:?}", response);
+        assert!(response.get_other_error().is_empty(), "{:?}", response);
+    });
+    assert_eq!(responses.len(), 1);
+    let response = &responses[0];
+    assert!(!response.has_error(), "{:?}", response);
+    let mut chunk = Chunk::default();
+    chunk.merge_from_bytes(response.get_data()).unwrap();
+    let rows: Vec<_> = DagChunkSpliter::new(vec![chunk], 1).collect();
+    assert_eq!(rows, vec![vec![Datum::I64(1)]]);
+}
 
 // sort_by sorts the `$v`(a vector of `Vec<Datum>`) by the $index elements in
 // `Vec<Datum>`
