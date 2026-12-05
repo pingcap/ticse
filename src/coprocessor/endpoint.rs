@@ -1109,12 +1109,14 @@ impl<E: Engine> Endpoint<E> {
                     i if i != 0 && allow_paging => Some(i),
                     _ => None,
                 };
-                remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
-                    &dag,
-                    &req_ctx,
-                    remote_ctx.as_ref(),
-                    paging_size,
-                );
+                if !is_streaming {
+                    remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
+                        &dag,
+                        &req_ctx,
+                        remote_ctx.as_ref(),
+                        paging_size,
+                    );
+                }
                 let region_info_accessor = self.region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 let quota_limiter = self.quota_limiter.clone();
@@ -1134,13 +1136,17 @@ impl<E: Engine> Endpoint<E> {
                         })
                         .unwrap_or_default();
                 builder = Box::new(move |snap, req_ctx| {
-                    let remote_handler = try_remote_dag_handler(
-                        snap.get_kvengine_snap(),
-                        &dag,
-                        req_ctx,
-                        remote_ctx,
-                        paging_size,
-                    );
+                    let remote_handler = if is_streaming {
+                        None
+                    } else {
+                        try_remote_dag_handler(
+                            snap.get_kvengine_snap(),
+                            &dag,
+                            req_ctx,
+                            remote_ctx,
+                            paging_size,
+                        )
+                    };
                     let remote_tag = snap
                         .get_kvengine_snap()
                         .map(|snap| remote_cop_request_tag(snap, req_ctx))
@@ -1798,6 +1804,15 @@ impl<E: Engine> Endpoint<E> {
         // task suspending duration.
         let processed_time =
             Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns);
+        // Remote runs are skipped: their process time excludes the cop-worker wait.
+        with_tls_tracker(|tls_tracker| {
+            let reason = tls_tracker.req_info.remote_decision_reason;
+            if !reason.is_empty() && !tls_tracker.req_info.is_remote {
+                COPR_REMOTE_DECISION_DURATION_HISTOGRAM
+                    .with_label_values(&[reason])
+                    .observe(processed_time.as_secs_f64());
+            }
+        });
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
@@ -4653,8 +4668,8 @@ mod tests {
         copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
             remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
             remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            remote_coprocessor_load_aware: false,
             ..KvEngineConfig::default()
         })));
 
@@ -4740,6 +4755,10 @@ mod tests {
     #[test]
     fn test_stream_cache_match_does_not_use_copr_cache_hit() {
         let mut engine = TestKvEngine::new().unwrap();
+        let row_key = table::encode_row_key(1, 0);
+        let row_value =
+            table::encode_row(&mut EvalContext::default(), vec![Datum::I64(1)], &[1]).unwrap();
+        put_db9_committed_row(&mut engine, row_key, row_value, 1, 2);
         let snap = block_on(crate::storage::Engine::async_snapshot(
             &mut engine,
             Default::default(),
@@ -4750,24 +4769,24 @@ mod tests {
         copr.set_remote_url(Arc::new(VersionTrack::new(KvEngineConfig {
             remote_coprocessor_addr: "%%%invalid-dag-remote-uri%%%".to_owned(),
             remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            remote_coprocessor_load_aware: false,
             ..KvEngineConfig::default()
         })));
 
-        let responses = block_on_stream(copr.parse_and_handle_stream_request(
-            make_remote_cache_test_dag_request(&engine, data_version),
-            None,
-        ))
-        .collect::<Vec<_>>();
+        let mut request = make_remote_test_dag_request(&engine, ExecType::TypeTableScan);
+        request.set_is_cache_enabled(true);
+        request.set_cache_if_match_version(data_version);
+        let responses = block_on_stream(copr.parse_and_handle_stream_request(request, None))
+            .collect::<Vec<_>>();
         assert_eq!(responses.len(), 1);
         assert!(
             !responses[0].get_is_cache_hit(),
             "streaming requests must not use the coprocessor cache-hit response"
         );
         assert!(
-            responses[0].get_other_error().contains("invalid"),
-            "cache-valid streaming request should follow normal remote policy, got: {}",
+            responses[0].get_other_error().is_empty(),
+            "cache-valid streaming request should run locally, got: {}",
             responses[0].get_other_error()
         );
     }
@@ -6418,8 +6437,8 @@ mod tests {
             remote_worker_addr: String::new(),
             remote_coprocessor_addr: "%%%invalid-db9-remote-uri%%%".to_owned(),
             remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
+            remote_coprocessor_load_aware: false,
             ..KvEngineConfig::default()
         })));
 
@@ -6548,13 +6567,10 @@ mod tests {
             remote_worker_addr: String::new(),
             remote_coprocessor_addr: "%%%invalid-db9-remote-uri%%%".to_owned(),
             remote_coprocessor_min_blocks_size: 0,
-            remote_coprocessor_num_ranges: 1,
             remote_coprocessor_min_process_duration: tikv_util::config::ReadableDuration::millis(1),
             remote_coprocessor_load_aware: true,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
-            remote_coprocessor_load_aware_force_blocks_size: 256 * 1024 * 1024,
-            remote_coprocessor_load_aware_force_num_ranges: 2,
             ..KvEngineConfig::default()
         }));
         let total_cpu_monitor = controller.total_cpu_monitor();

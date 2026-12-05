@@ -295,7 +295,7 @@ pub(crate) struct RecoverTxnFileLocksContext<'a> {
     store_id: u64,
     raft: &'a RfEngine,
     raft_wb: WriteBatch,
-    remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+    remove_dependents: Vec<rfengine::SplitDependency>,
     apply_msgs: ApplyMsgs,
     cfg: Config,
     destroying: std::collections::HashSet<u64>,
