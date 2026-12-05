@@ -51,6 +51,24 @@ fn test_kvengine_online_config_via_http() {
     let cfg = get_config(status_addr.clone());
     assert_eq!(cfg["kvengine"]["remote-worker-addr"], "");
     assert_eq!(cfg["kvengine"]["remote-coprocessor-addr"], "");
+    assert_eq!(cfg["kvengine"]["remote-coprocessor-num-ranges"], 8192);
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-min-process-duration"],
+        "200ms"
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-num-ranges-enable"],
+        true
+    );
+    assert_eq!(cfg["kvengine"]["remote-coprocessor-load-aware"], true);
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-idle-threshold"],
+        0.3
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-busy-threshold"],
+        0.5
+    );
 
     // Update remote-worker-addr twice to verify repeated changes.
     update_config(
@@ -74,7 +92,7 @@ fn test_kvengine_online_config_via_http() {
     let cfg = get_config(status_addr.clone());
     assert_eq!(cfg["kvengine"]["remote-worker-addr"], "");
 
-    // Update the other 4 online fields.
+    // Update the remaining remote coprocessor fields.
     update_config(
         status_addr.clone(),
         "kvengine.remote-coprocessor-addr",
@@ -100,6 +118,14 @@ fn test_kvengine_online_config_via_http() {
         "kvengine.remote-coprocessor-topn-max-pushdown-rows",
         "12345",
     );
+    for (key, value) in [
+        ("remote-coprocessor-num-ranges-enable", "false"),
+        ("remote-coprocessor-load-aware", "false"),
+        ("remote-coprocessor-load-aware-idle-threshold", "0.2"),
+        ("remote-coprocessor-load-aware-busy-threshold", "0.6"),
+    ] {
+        update_config(status_addr.clone(), &format!("kvengine.{key}"), value);
+    }
     let cfg = get_config(status_addr);
     assert_eq!(cfg["kvengine"]["remote-coprocessor-addr"], "http://cop:3");
     assert_eq!(cfg["kvengine"]["remote-coprocessor-min-blocks-size"], 4096);
@@ -111,5 +137,18 @@ fn test_kvengine_online_config_via_http() {
     assert_eq!(
         cfg["kvengine"]["remote-coprocessor-topn-max-pushdown-rows"],
         12345
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-num-ranges-enable"],
+        false
+    );
+    assert_eq!(cfg["kvengine"]["remote-coprocessor-load-aware"], false);
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-idle-threshold"],
+        0.2
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-load-aware-busy-threshold"],
+        0.6
     );
 }
