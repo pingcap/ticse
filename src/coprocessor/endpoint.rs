@@ -852,6 +852,12 @@ impl<E: Engine> Endpoint<E> {
         ))
     }
 
+    /// Builds the remote coprocessor context from the provided configuration.
+    ///
+    /// The context captures the current resource controller's total CPU
+    /// monitor. Installing a resource controller after this call does not
+    /// update the context. Use [`Self::configure_remote_coprocessor`] when
+    /// configuring both.
     pub fn set_remote_url(&mut self, kvengine_config: Arc<VersionTrack<KvEngineConfig>>) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
         let pool = Arc::new(
@@ -878,6 +884,21 @@ impl<E: Engine> Endpoint<E> {
         self.remote_pool = Some(pool);
     }
 
+    /// Configures the resource controller before building the remote
+    /// coprocessor context.
+    ///
+    /// `RemoteContext` captures the controller's total CPU monitor when it is
+    /// built, so the controller must be installed first for load-aware
+    /// dispatch to receive CPU signals.
+    pub fn configure_remote_coprocessor(
+        &mut self,
+        kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
+        controller: ResourceController,
+    ) {
+        self.set_resource_controller(controller);
+        self.set_remote_url(kvengine_config);
+    }
+
     /// Shares the server's RPC codec dispatcher with the configured remote
     /// coprocessor endpoint. Response bodies that wait for the dispatcher are
     /// charged to this endpoint's memory quota.
@@ -897,6 +918,11 @@ impl<E: Engine> Endpoint<E> {
         self.read_reschedule_config = config;
     }
 
+    /// Installs the resource controller used by the coprocessor endpoint.
+    ///
+    /// This does not update an existing remote coprocessor context. Use
+    /// [`Self::configure_remote_coprocessor`] when configuring both so the
+    /// context captures the controller's total CPU monitor.
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
         self.resource_publisher = Some(controller.publisher());
         self.read_limiter = controller.get_read_limiter();
@@ -1048,12 +1074,14 @@ impl<E: Engine> Endpoint<E> {
                     i if i != 0 && allow_paging => Some(i),
                     _ => None,
                 };
-                remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
-                    &dag,
-                    &req_ctx,
-                    remote_ctx.as_ref(),
-                    paging_size,
-                );
+                if !is_streaming {
+                    remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
+                        &dag,
+                        &req_ctx,
+                        remote_ctx.as_ref(),
+                        paging_size,
+                    );
+                }
                 let region_info_accessor = self.region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 let quota_limiter = self.quota_limiter.clone();
@@ -1073,13 +1101,17 @@ impl<E: Engine> Endpoint<E> {
                         })
                         .unwrap_or_default();
                 builder = Box::new(move |snap, req_ctx| {
-                    let remote_handler = try_remote_dag_handler(
-                        snap.get_kvengine_snap(),
-                        &dag,
-                        req_ctx,
-                        remote_ctx,
-                        paging_size,
-                    );
+                    let remote_handler = if is_streaming {
+                        None
+                    } else {
+                        try_remote_dag_handler(
+                            snap.get_kvengine_snap(),
+                            &dag,
+                            req_ctx,
+                            remote_ctx,
+                            paging_size,
+                        )
+                    };
                     let remote_tag = snap
                         .get_kvengine_snap()
                         .map(|snap| remote_cop_request_tag(snap, req_ctx))
@@ -1669,6 +1701,15 @@ impl<E: Engine> Endpoint<E> {
         // task suspending duration.
         let processed_time =
             Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns);
+        // Remote runs are skipped: their process time excludes the cop-worker wait.
+        with_tls_tracker(|tls_tracker| {
+            let reason = tls_tracker.req_info.remote_decision_reason;
+            if !reason.is_empty() && !tls_tracker.req_info.is_remote {
+                COPR_REMOTE_DECISION_DURATION_HISTOGRAM
+                    .with_label_values(&[reason])
+                    .observe(processed_time.as_secs_f64());
+            }
+        });
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
@@ -2121,6 +2162,7 @@ impl<E: Engine> Endpoint<E> {
                 remote_dispatch_precharge_bytes,
             );
 
+            tracker.on_slow_down();
             tracker.on_begin_all_items();
 
             loop {
