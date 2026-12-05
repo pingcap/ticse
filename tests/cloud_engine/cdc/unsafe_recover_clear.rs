@@ -374,8 +374,11 @@ impl UnsafeRecoverFixture {
     }
 
     fn inject_dependency(&self, parent_region_id: u64, child_region_id: u64) {
-        self.rep_raft
-            .add_dependent(parent_region_id, child_region_id);
+        self.rep_raft.add_dependent(rfengine::SplitDependency::new(
+            parent_region_id,
+            child_region_id,
+            1,
+        ));
     }
 
     fn assert_region_ids_on_group(&self, region_ids: &[u64], expected_store_ids: &[u64]) {

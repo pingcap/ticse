@@ -177,7 +177,7 @@ Raft worker threads.
 - One main Raft worker (`RaftWorker`) runs the main loop.
 - Optional auxiliary Raft workers (`RaftAuxWorker`) offload inbox processing.
 - Aux workers are enabled dynamically based on `main_worker_max_util` and `aux_worker_max_util`.
-- Aux workers only take work when the main worker is saturated and `raft_wb` is empty.
+- Before delegating an inbox, the main worker submits any pending Ready-only notifications. WAL writes, deferred releases, and ordering barriers keep the inboxes on the main worker for that round.
 - The main worker syncs with aux workers each loop to avoid races.
 - Raft workers handle `PeerMsg` and `StoreMsg`, then call `Peer::handle_raft_ready`.
 - Raft workers own the `RaftContext` and `StoreContext` lifetimes.
@@ -990,7 +990,7 @@ Dependency mechanics.
 - A child region depends on its parent until initial flush or snapshot.
 - rfengine stores dependent relationships between region ids.
 - Dependency releases from preprocessing, snapshot replacement, and destruction
-  run only after the corresponding state is persisted. These transitions remain
+  match the historical parent version and run only after the corresponding state is persisted. These transitions remain
   ordering barriers, so parent cleanup cannot overtake child recovery metadata.
 - A delayed destroy retains its parent dependency until its own tombstone is
   prepared and persisted. A self-dependency does not block that destruction
