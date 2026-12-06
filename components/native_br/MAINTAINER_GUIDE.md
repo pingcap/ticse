@@ -387,15 +387,27 @@ Boundary preparation, scheduling-guard installation, and operator drain run
 concurrently across keyspaces before selecting the shared timestamp. The final
 pre-T Region scan supplies both the version baseline and initial capture targets;
 only operator waits and uncovered-range retries require another scan. Before capture,
-online pack and direct online restore use PD's `GetGCState` RPC to read the
-published MVCC GC safe point and pin it with a service lease. This preserves
-primary records needed by captured secondaries. Both paths choose the snapshot
-timestamp after acquiring the pins, so GC can advance while a source is queued.
-A source enters capture only if its lease is healthy and its pin is at or below
-that timestamp. Both paths reread the effective GC scope and watermarks
-after capture. A scope change or a watermark past the pin invalidates that
-source's captures. Once validated, the lease renews at
-the snapshot timestamp during materialization, target restore, and publication.
+online pack and direct online restore read the published GC safe point with
+`GetGCSafePointV2` for the source keyspace. Only `ErrGCOnInvalidKeyspace`
+on the initial read selects the cluster's `GetGCSafePoint`. A missing V2 RPC
+fails that source. Both readers pin the published point with
+`UpdateServiceSafePointV2` on the source keyspace to retain primary records
+needed by captured secondaries. A cluster-wide read requires a GC worker
+that honors the source keyspace's lease.
+Both operations choose the snapshot timestamp after acquiring the pins, so GC
+can advance while a source is queued. A source enters capture only if its
+lease is healthy and its pin is at or below that timestamp. After capture the
+lease rereads the same RPC and rejects a published watermark above the pin.
+Because the published point can lag the transaction safe point, the lease
+also resubmits its original pin with the same service ID. Each source lease
+serializes its own validation and renewal writes.
+When multiple pack sources share unified GC, they pin under one attempt-specific
+service ID and renew the validated snapshot timestamp under a second shared ID.
+This lets slower sources validate their original pin. Different sources can
+write the same barrier concurrently. If PD applies an earlier-timestamped
+request last, it can shorten the barrier's expiry. After its last write the
+capture pin expires by TTL or is removed at batch cleanup. A source with its
+own GC barrier, including direct restore, renews in place after validation.
 Acquisition takes at most five minutes per keyspace. Concurrent acquisition waves
 share at most half the remaining attempt time so healthy sources can proceed after
 a timeout. Lease validity is bounded by the acknowledged RPC start plus TTL. Renewal errors retry

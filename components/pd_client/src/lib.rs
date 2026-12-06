@@ -595,12 +595,12 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     }
 
     fn get_gc_safe_point(&self) -> PdFuture<u64> {
-        unimplemented!();
+        Box::pin(async { Err(Error::Incompatible) })
     }
 
-    /// Reads the GC and transaction safe points together from the keyspace's
-    /// effective GC scope. The request excludes GC barriers.
-    fn get_keyspace_gc_state(&self, _keyspace_id: u32) -> PdFuture<txn_types::GcState> {
+    /// Reads the published GC safe point for this keyspace using
+    /// GetGCSafePointV2.
+    fn get_gc_safe_point_v2(&self, _keyspace_id: u32) -> PdFuture<u64> {
         Box::pin(async { Err(Error::Incompatible) })
     }
 

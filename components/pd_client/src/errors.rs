@@ -15,6 +15,8 @@ pub enum Error {
     ClusterNotBootstrapped(u64),
     #[error("feature is not supported in other cluster components")]
     Incompatible,
+    #[error("keyspace-level GC is not enabled for keyspace {0}")]
+    GcOnInvalidKeyspace(u32),
     #[error("keyspace not found: {0}")]
     KeyspaceNotFound(u32),
     #[error("keyspace not found: requested {requested}, got {returned}")]
@@ -70,6 +72,7 @@ impl Error {
             | Error::GlobalConfigNotFound(_)
             | Error::ClusterBootstrapped(_)
             | Error::Incompatible
+            | Error::GcOnInvalidKeyspace(_)
             | Error::UnsafeServiceGcSafePoint { .. } => false,
             e @ Error::SplitRegionsNotFinished { .. } => {
                 debug_assert!(false, "unreachable: {:?}", e);
@@ -92,9 +95,9 @@ impl ErrorCodeExt for Error {
             Error::ClusterBootstrapped(_) => error_code::pd::CLUSTER_BOOTSTRAPPED,
             Error::ClusterNotBootstrapped(_) => error_code::pd::CLUSTER_NOT_BOOTSTRAPPED,
             Error::Incompatible => error_code::pd::INCOMPATIBLE,
-            Error::KeyspaceNotFound(_) | Error::KeyspaceIdMismatch { .. } => {
-                error_code::pd::UNKNOWN
-            }
+            Error::KeyspaceNotFound(_)
+            | Error::KeyspaceIdMismatch { .. }
+            | Error::GcOnInvalidKeyspace(_) => error_code::pd::UNKNOWN,
             Error::Grpc(_) => error_code::pd::GRPC,
             Error::StreamDisconnect(_) => error_code::pd::STREAM_DISCONNECT,
             Error::RegionNotFound(_) => error_code::pd::REGION_NOT_FOUND,

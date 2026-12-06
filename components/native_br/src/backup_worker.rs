@@ -526,7 +526,11 @@ mod tests {
         );
 
         update_service_safe_point(&pd_client, 2000).unwrap();
-        // Will try to init with 1000.
+        // PD has advanced the transaction safe point while the published GC point is
+        // still 1000.
+        block_on(pd_client.advance_txn_safe_point(txn_types::NULL_KEYSPACE_ID, 2000.into()))
+            .unwrap();
+        assert_eq!(block_on(pd_client.get_gc_safe_point()).unwrap(), 1000);
         assert_eq!(
             BackupRunner::init_service_safe_point(&pd_client).unwrap(),
             2000
