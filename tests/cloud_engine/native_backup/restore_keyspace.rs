@@ -2495,49 +2495,15 @@ fn check_learners(
 }
 
 #[rstest]
-fn test_online_pack_renews_shared_gc_sources_under_a_second_name(
+fn test_online_pack_rejects_shared_gc_source_and_packs_independent_source(
     runtime: Runtime,
     mut dfs: TestDfs,
 ) {
-    use std::{
-        sync::{Mutex, mpsc::Receiver},
-        time::Instant,
-    };
-
     use native_br::{
-        online_snapshot::pack_backups_from_online_snapshot_with_cfg,
-        packing::{PackBackupStep, PackConfig, ReportPackBackupStepTrait},
+        error::Error, online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+        packing::PackConfig,
     };
-    use test_pd_client::{GcServiceSafePoint, TestPdControlServer};
-
-    struct ObserveRenewals {
-        updates: Mutex<Option<Receiver<(u32, GcServiceSafePoint)>>>,
-        observed: Mutex<Vec<(u32, GcServiceSafePoint)>>,
-    }
-
-    impl ReportPackBackupStepTrait for ObserveRenewals {
-        fn report_step(&self, step: PackBackupStep) {
-            if !matches!(step, PackBackupStep::CreateAdHocKvEngine) {
-                return;
-            }
-            let Some(updates) = self.updates.lock().unwrap().take() else {
-                return;
-            };
-            // Hold the first materialization until every source has renewed at T.
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let mut renewed = HashSet::new();
-            let mut observed = self.observed.lock().unwrap();
-            while renewed.len() < 3 {
-                let (id, pin) = updates
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .expect("all three pack sources should renew at the snapshot timestamp");
-                if pin.safe_point > 0 {
-                    renewed.insert(id);
-                }
-                observed.push((id, pin));
-            }
-        }
-    }
+    use test_pd_client::TestPdControlServer;
 
     let _enter = runtime.enter();
     let security = new_security_config();
@@ -2550,30 +2516,25 @@ fn test_online_pack_renews_shared_gc_sources_under_a_second_name(
     .build();
     source.wait_region_replicated(&[], 1);
     let mut client = source.new_client();
-    for id in [1, 2, 3] {
+    for id in [1, 2] {
         create_keyspace_meta(&source, id, &runtime);
         client.split_keyspace(id);
         client.put_kv(0..1, gen_keyspace_key(id), |_| b"committed".to_vec());
     }
 
-    // Two sources share the null GC scope. The third advances independently.
     let pd = source.get_pd_client();
-    pd.set_keyspace_gc_scopes([(1, false), (2, false), (3, true)]);
-    let reporter = Arc::new(ObserveRenewals {
-        updates: Mutex::new(Some(pd.observe_keyspace_gc_pins())),
-        observed: Default::default(),
-    });
+    pd.set_keyspace_gc_scopes([(1, false), (2, true)]);
     let control = TestPdControlServer::start(&runtime, pd.clone(), |_| None);
     let work = TempDir::new().unwrap();
     let results = pack_backups_from_online_snapshot_with_cfg(
-        reporter.clone(),
+        Arc::new(NoopReporter),
         PackConfig {
             dfs: dfs.cfg.clone(),
             security: security.clone(),
             data_dir: Some(work.path().to_owned()),
             ..Default::default()
         },
-        &["ks1".into(), "ks2".into(), "ks3".into()],
+        &["ks1".into(), "ks2".into()],
         RestoreConfig {
             pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
             security,
@@ -2581,41 +2542,17 @@ fn test_online_pack_renews_shared_gc_sources_under_a_second_name(
         },
         pd,
         None,
-        |backup| backup.packed_content.backup_ts,
+        |backup| backup.packed_content.keyspace_id,
     )
     .unwrap();
-    let timestamps: Vec<_> = results
-        .into_iter()
-        .map(|outcome| outcome.result.unwrap())
-        .collect();
-    let ts = timestamps[0];
-    assert_eq!(timestamps, [ts; 3]);
-
-    // Compare distinct accepted RPCs, independent of renewal order and retries.
-    let observed = reporter.observed.lock().unwrap();
-    let capture = observed
-        .iter()
-        .find(|(id, pin)| *id == 1 && pin.safe_point == 0)
-        .unwrap()
-        .1
-        .service
-        .as_str();
-    let snapshot = format!("{capture}-snapshot");
-    let actual = observed
-        .iter()
-        .map(|(id, pin)| (*id, pin.service.as_str(), pin.safe_point))
-        .collect::<HashSet<_>>();
-    assert_eq!(
-        actual,
-        HashSet::from([
-            (1, capture, 0),
-            (2, capture, 0),
-            (3, capture, 0),
-            (1, snapshot.as_str(), ts),
-            (2, snapshot.as_str(), ts),
-            (3, capture, ts),
-        ])
-    );
+    let [shared, independent] = results.as_slice() else {
+        panic!("expected one outcome per source");
+    };
+    assert!(matches!(
+        shared.result,
+        Err(Error::PdError(pd_client::Error::Other(ref err))) if err.to_string().contains("keyspace 1 uses unified GC")
+    ));
+    assert_eq!(independent.result.as_ref().unwrap(), &2);
     source.stop();
     drop(control);
     dfs.oss.shutdown();

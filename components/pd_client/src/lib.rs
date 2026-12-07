@@ -595,7 +595,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     }
 
     fn get_gc_safe_point(&self) -> PdFuture<u64> {
-        Box::pin(async { Err(Error::Incompatible) })
+        unimplemented!();
     }
 
     /// Reads the published GC safe point for this keyspace using

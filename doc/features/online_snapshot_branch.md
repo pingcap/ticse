@@ -419,7 +419,7 @@ ResolveLocks -> FlushShards -> TruncateTs
 
 ### Logical MVCC Retention
 
-Before changing the target, direct online restore reads the published source GC safe point with `GetGCSafePointV2`. Only an initial `ErrGCOnInvalidKeyspace` selects the cluster-wide `GetGCSafePoint`. Restore pins the result with `UpdateServiceSafePointV2` on the source keyspace and retries a rejected pin within its acquisition deadline. It then selects `branch_ts` and checks that the pin is at or below it. After capturing all Regions, restore rereads the same watermark and verifies that PD still accepts the original pin. The captured primary records can then resolve secondary locks locally, so subsequent renewals use `branch_ts` through completion.
+Before changing the target, direct online restore reads the published source GC safe point with `GetGCSafePointV2`. If PD rejects or does not implement this read, restore fails before capture. Restore pins the result with `UpdateServiceSafePointV2` on the source keyspace and retries a rejected pin within its acquisition deadline. It then selects `branch_ts` and checks that the pin is at or below it. After capturing all Regions, restore rereads the same watermark and verifies that PD still accepts the original pin. The captured primary records can then resolve secondary locks locally, so subsequent renewals use `branch_ts` through completion.
 
 ### Branch Deadline
 
