@@ -1236,7 +1236,7 @@ pub struct PdRunner {
     router: RaftRouter,
     cold_store_liveness: Arc<ColdStoreLiveness>,
     ia_leaders: Arc<crate::store::ia_leader::IaLeaderRecovery>,
-    ia_sticky_leader_enabled: bool,
+    ia_policy_interval: Option<Duration>,
     region_peers: HashMap<u64, PeerStat>,
     readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
     region_storage_size_metrics: HashMap<u64, RegionStorageSizeMetric>,
@@ -1525,6 +1525,18 @@ fn collect_report_peers_for_store_heartbeat(
     }
 }
 
+/// Use the same rounded cadence as the Store ticker, including online changes.
+fn ia_policy_interval(cfg: &RfStoreConfig) -> Option<Duration> {
+    let ticks = crate::store::store_heartbeat_tick_count(cfg);
+    (cfg.enable_ia_sticky_leader && ticks != 0).then(|| {
+        Duration::from_millis(
+            cfg.raft_base_tick_interval
+                .as_millis()
+                .saturating_mul(ticks),
+        )
+    })
+}
+
 impl PdRunner {
     #[allow(unused)]
     const INTERVAL_DIVISOR: u32 = 2;
@@ -1604,7 +1616,7 @@ impl PdRunner {
             readers,
             cold_store_liveness,
             ia_leaders,
-            ia_sticky_leader_enabled: cfg.enable_ia_sticky_leader,
+            ia_policy_interval: ia_policy_interval(cfg),
             store_heartbeat_interval,
             store_cfg_tracker,
             cold_store_down_grace_period: (cfg.cold_region.policy != ColdRegionPolicy::Disabled)
@@ -2443,7 +2455,7 @@ impl PdRunner {
         let optional_report = None;
         let resp = self.pd_client.store_heartbeat(stats, optional_report, None);
         if let Some(cfg) = self.store_cfg_tracker.any_new() {
-            self.ia_sticky_leader_enabled = cfg.enable_ia_sticky_leader;
+            self.ia_policy_interval = ia_policy_interval(&cfg);
             self.cold_store_down_grace_period = (cfg.cold_region.policy
                 != ColdRegionPolicy::Disabled)
                 .then_some(cfg.cold_region.store_down_grace_period.0);
@@ -2456,14 +2468,14 @@ impl PdRunner {
                 grace_period,
             )
         });
-        if self.ia_sticky_leader_enabled && self.kv.is_ia_enabled() {
+        if let Some(interval) = self.ia_policy_interval.filter(|_| self.kv.is_ia_enabled()) {
             self.ia_leaders.refresh(
                 self.store_id,
                 self.pd_client.clone(),
                 self.router.clone(),
                 self.transfer_leader_limiter.clone(),
                 self.kv.get_dfs().get_runtime(),
-                self.store_heartbeat_interval,
+                interval,
             );
         } else {
             self.ia_leaders.disable();
@@ -4214,7 +4226,7 @@ mod tests {
     use raftstore::store::RegionPeerId;
     use security::SecurityConfig;
     use test_pd_client::PdWrapper;
-    use tikv_util::config::VersionTrack;
+    use tikv_util::config::{ReadableDuration, VersionTrack};
 
     use super::*;
     use crate::store::tests::GC_SAFE_POINT_METRICS_TEST_LOCK;
@@ -4275,6 +4287,17 @@ mod tests {
             .flow
             .read_bytes = 100;
         read_stats
+    }
+
+    #[test]
+    fn test_ia_policy_interval_tracks_store_ticks() {
+        let mut cfg = RfStoreConfig::default();
+        cfg.enable_ia_sticky_leader = true;
+        cfg.raft_base_tick_interval = ReadableDuration::secs(5);
+        for (configured, effective) in [(1, Some(5)), (11, Some(15)), (60, Some(60)), (0, None)] {
+            cfg.pd_store_heartbeat_tick_interval = ReadableDuration::secs(configured);
+            assert_eq!(ia_policy_interval(&cfg), effective.map(Duration::from_secs));
+        }
     }
 
     #[test]

@@ -249,6 +249,7 @@ pub struct TransferLeaderLimiter {
 pub struct TransferLeaderLimiterCore {
     pub(crate) enabled: AtomicBool,
     rate_limiter: UniformLimiter,
+    voluntary_limiter: UniformLimiter,
     last_time: AtomicTime,
     stats_interval: AtomicDuration,
     last_rate: AtomicU64,
@@ -273,6 +274,7 @@ impl TransferLeaderLimiterCore {
                 TimeUnit::Millisecond,
             ),
             rate_limiter,
+            voluntary_limiter: UniformLimiter::new(config.max_transfer_leader_per_second),
             last_rate: AtomicU64::default(),
         }
     }
@@ -299,6 +301,7 @@ impl TransferLeaderLimiter {
 
     pub(crate) fn update_limit(&self, speed_limit: u64) {
         self.rate_limiter.set_speed_limit(speed_limit);
+        self.voluntary_limiter.set_speed_limit(speed_limit);
         self.update_statistics();
     }
 
@@ -307,9 +310,19 @@ impl TransferLeaderLimiter {
             return true;
         }
         let allow = self.rate_limiter.allow(1);
+        if allow {
+            // PD takes priority. An explicit transfer also uses a voluntary
+            // slot if available, but a prior probe cannot reject PD's command.
+            self.voluntary_limiter.allow(1);
+        }
 
         self.update_statistics(); // TODO: Remove this line after implementing dynamic speed adjustment.
         allow
+    }
+
+    /// Limits elective probes without consuming the allowance for PD commands.
+    pub fn allow_voluntary(&self) -> bool {
+        !self.get_enabled() || self.voluntary_limiter.allow(1)
     }
 
     fn update_statistics(&self) {
@@ -418,6 +431,25 @@ mod tests {
     use std::thread::sleep;
 
     use super::*;
+
+    #[test]
+    fn test_voluntary_leader_probe_preserves_pd_allowance() {
+        let config = Config {
+            enabled: true,
+            transfer_leader_enabled: true,
+            max_transfer_leader_per_second: 1,
+            ..Default::default()
+        };
+        let limiter = TransferLeaderLimiter::new(config.clone());
+        assert!(limiter.allow_voluntary());
+        assert!(!limiter.allow_voluntary());
+        assert!(limiter.allow());
+        assert!(!limiter.allow());
+
+        let limiter = TransferLeaderLimiter::new(config);
+        assert!(limiter.allow());
+        assert!(!limiter.allow_voluntary());
+    }
 
     #[test]
     fn test_uniform_limiter() {

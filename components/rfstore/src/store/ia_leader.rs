@@ -34,6 +34,7 @@ use super::{CasualMessage, PeerMsg};
 use crate::RaftRouter;
 
 const RETURNS_PER_BATCH: usize = 32;
+const POLICY_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Selects one preferred data voter by rendezvous hashing stable Region and
 /// Store IDs. Peer replacement on the same Store preserves cache affinity.
@@ -60,19 +61,34 @@ struct ReturnRequest {
 
 #[derive(Default)]
 struct RecoveryQueue {
+    heartbeat_interval: Option<Duration>,
     policy: Option<(IaLeaderTransferPolicy, Instant)>,
     ids: HashSet<u64>,
     requests: VecDeque<ReturnRequest>,
 }
 
 impl RecoveryQueue {
-    fn active_policy(&self) -> Option<&IaLeaderTransferPolicy> {
-        let (policy, deadline) = self.policy.as_ref()?;
-        (Instant::now() < *deadline).then_some(policy)
+    // A keyspace approval belongs to exactly one policy window. The eviction
+    // snapshot alone has a short grace period while the next heartbeat polls PD.
+    fn active_policy(&self, approved_until: Option<Instant>) -> Option<&IaLeaderTransferPolicy> {
+        let (policy, refresh_at) = self.policy.as_ref()?;
+        let deadline = match approved_until {
+            Some(until) if until != *refresh_at => return None,
+            Some(until) => until,
+            None => *refresh_at + POLICY_REFRESH_TIMEOUT,
+        };
+        (Instant::now() < deadline).then_some(policy)
     }
 
-    fn can_return_to(&self, store_id: u64) -> bool {
-        self.active_policy()
+    fn set_interval(&mut self, interval: Duration) {
+        if self.heartbeat_interval != Some(interval) {
+            self.heartbeat_interval = Some(interval);
+            self.policy = None;
+        }
+    }
+
+    fn can_return_to(&self, store_id: u64, approved_until: Option<Instant>) -> bool {
+        self.active_policy(approved_until)
             .is_some_and(|p| !p.is_evicting(store_id))
     }
 }
@@ -82,19 +98,18 @@ impl RecoveryQueue {
 #[derive(Default)]
 pub(crate) struct IaLeaderRecovery {
     polling: AtomicBool,
-    enabled: AtomicBool,
     queue: Mutex<RecoveryQueue>,
 }
 
 impl IaLeaderRecovery {
-    pub(crate) fn can_return_to(&self, store_id: u64) -> bool {
-        self.queue.lock().can_return_to(store_id)
+    pub(crate) fn can_return_to(&self, store_id: u64, approved_until: Option<Instant>) -> bool {
+        self.queue.lock().can_return_to(store_id, approved_until)
     }
 
     pub(crate) fn accepts_leader(&self) -> bool {
         self.queue
             .lock()
-            .active_policy()
+            .active_policy(None)
             .is_some_and(|p| p.accepts_leader)
     }
 
@@ -103,7 +118,7 @@ impl IaLeaderRecovery {
             return;
         };
         let mut q = self.queue.lock();
-        if q.can_return_to(target.store_id) && q.ids.insert(region.id) {
+        if q.can_return_to(target.store_id, None) && q.ids.insert(region.id) {
             q.requests.push_back(ReturnRequest {
                 keyspace,
                 target_store_id: target.store_id,
@@ -115,8 +130,9 @@ impl IaLeaderRecovery {
     }
 
     pub(crate) fn disable(&self) {
-        if self.enabled.swap(false, Ordering::AcqRel) {
-            *self.queue.lock() = RecoveryQueue::default();
+        let mut q = self.queue.lock();
+        if q.heartbeat_interval.is_some() {
+            *q = RecoveryQueue::default();
         }
     }
 
@@ -129,14 +145,14 @@ impl IaLeaderRecovery {
         runtime: &tokio::runtime::Runtime,
         heartbeat_interval: Duration,
     ) {
-        self.enabled.store(true, Ordering::Release);
+        self.queue.lock().set_interval(heartbeat_interval);
         if self.polling.swap(true, Ordering::AcqRel) {
             return;
         }
         let recovery = self.clone();
         runtime.spawn(async move {
             tikv_util::defer! { recovery.polling.store(false, Ordering::Release) }
-            let result = recovery.run(store, &*pd, router, limiter, heartbeat_interval).await;
+            let result = recovery.run(store, &*pd, router, limiter).await;
             if let Err(err) = result {
                 *recovery.queue.lock() = RecoveryQueue::default();
                 warn!("failed to refresh IA leader return policy"; "store_id" => store, "err" => ?err);
@@ -150,35 +166,40 @@ impl IaLeaderRecovery {
         pd: &dyn PdClient,
         router: RaftRouter,
         limiter: TransferLeaderLimiter,
-        heartbeat_interval: Duration,
     ) -> pd_client::pd_control::Result<()> {
         let mut ctl = PdControl::new(
             pd_client::Config::new(pd.get_leader_client_urls()),
             pd.get_security_mgr(),
         )?;
-        let timeout = Duration::from_secs(3);
-        ctl.set_timeout(timeout);
+        ctl.set_timeout(POLICY_REFRESH_TIMEOUT);
         let mut next_refresh = Instant::now();
         let mut keyspaces = IaKeyspacePolicies::default();
         loop {
-            if Instant::now() >= next_refresh {
+            let refresh_due = {
+                let q = self.queue.lock();
+                if q.heartbeat_interval.is_none() {
+                    break;
+                }
+                q.policy.is_none() || Instant::now() >= next_refresh
+            };
+            if refresh_due {
                 let meta = pd
                     .get_store_async(store)
                     .await
                     .map_err(|err| pd_client::pd_control::Error::PdOtherError(err.to_string()))?;
                 let policy = ctl.ia_leader_transfer_policy(pd, &meta).await?;
                 let mut q = self.queue.lock();
-                let Some(policy) = policy.filter(|_| self.enabled.load(Ordering::Acquire)) else {
+                let (Some(policy), Some(interval)) = (policy, q.heartbeat_interval) else {
                     *q = RecoveryQueue::default();
                     break;
                 };
-                next_refresh = Instant::now() + heartbeat_interval;
+                next_refresh = Instant::now() + interval;
                 keyspaces = IaKeyspacePolicies::default();
-                q.policy = Some((policy, next_refresh + timeout));
+                q.policy = Some((policy, next_refresh));
             }
             let batch_size = {
                 let q = self.queue.lock();
-                if q.active_policy().is_none() || q.requests.is_empty() {
+                if q.requests.is_empty() {
                     break;
                 }
                 q.requests.len().min(RETURNS_PER_BATCH)
@@ -186,10 +207,17 @@ impl IaLeaderRecovery {
             for _ in 0..batch_size {
                 let req = {
                     let mut q = self.queue.lock();
-                    let Some(req) = q.requests.pop_front() else {
+                    // Leave unprocessed requests queued if this batch's window
+                    // expired or the Store heartbeat interval changed.
+                    let Some(front) = q.requests.front() else {
                         return Ok(());
                     };
-                    if !q.can_return_to(req.target_store_id) {
+                    let Some(policy) = q.active_policy(Some(next_refresh)) else {
+                        break;
+                    };
+                    let evicted = policy.is_evicting(front.target_store_id);
+                    let req = q.requests.pop_front().unwrap();
+                    if evicted {
                         q.ids.remove(&req.region);
                         continue;
                     }
@@ -199,12 +227,16 @@ impl IaLeaderRecovery {
                     .allows_return(&ctl, pd, req.keyspace, req.region, req.target_store_id)
                     .await
                 {
-                    Ok(true) if self.can_return_to(req.target_store_id) && limiter.allow() => {
+                    Ok(true)
+                        if self.can_return_to(req.target_store_id, Some(next_refresh))
+                            && limiter.allow_voluntary() =>
+                    {
                         router.send(
                             req.region,
                             PeerMsg::CasualMessage(CasualMessage::CheckIaLeader {
                                 epoch: req.epoch,
                                 term: req.term,
+                                approved_until: next_refresh,
                             }),
                         )
                     }
@@ -233,14 +265,15 @@ mod tests {
         use super::super::peer::{
             IA_LEADER_RETURN_CTX, PendingLeaderTransfer, TRANSFER_LEADER_COMMAND_REPLY_CTX,
         };
-        let mut pending = PendingLeaderTransfer::new(2, 8, true);
+        let mut pending =
+            PendingLeaderTransfer::new(2, 8, Some(Instant::now() + Duration::from_secs(60)));
         assert!(!pending.accepts(2, 8, &[]));
         assert!(!pending.accepts(2, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX));
         assert!(pending.accepts(2, 8, IA_LEADER_RETURN_CTX));
         assert!(pending.accepts(2, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX));
 
         // Forced evacuation to C supersedes B, including B's delayed lock fence.
-        pending = PendingLeaderTransfer::new(3, 8, false);
+        pending = PendingLeaderTransfer::new(3, 8, None);
         for reply in [
             &[][..],
             IA_LEADER_RETURN_CTX,
@@ -252,6 +285,45 @@ mod tests {
         assert!(!pending.accepts(3, 8, IA_LEADER_RETURN_CTX));
         assert!(pending.accepts(3, 8, &[]));
         assert!(pending.accepts(3, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX));
+    }
+
+    #[test]
+    fn test_ia_leader_approval_expires_and_cannot_cross_a_refresh() {
+        use test_pd_client::{TestPdClient, TestPdControlServer};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pd = Arc::new(TestPdClient::new(1, false));
+        let server = TestPdControlServer::start(&rt, pd.clone(), |_| None);
+        let ctl = PdControl::new(
+            pd_client::Config::new(vec![server.endpoint().into()]),
+            Default::default(),
+        )
+        .unwrap();
+        let policy = rt
+            .block_on(ctl.ia_leader_transfer_policy(&*pd, &metapb::Store::default()))
+            .unwrap()
+            .unwrap();
+        let mut queue = RecoveryQueue::default();
+        let interval = Duration::from_secs(10);
+        queue.set_interval(interval);
+        let deadline = Instant::now() + interval;
+        queue.policy = Some((policy, deadline));
+
+        assert!(queue.can_return_to(1, Some(deadline)));
+        // A new window invalidates queued probes and replies immediately, even
+        // while the old window's wall-clock deadline is still in the future.
+        queue.policy.as_mut().unwrap().1 += interval;
+        assert!(!queue.can_return_to(1, Some(deadline)));
+        let expired = Instant::now() - Duration::from_millis(1);
+        queue.policy.as_mut().unwrap().1 = expired;
+        assert!(!queue.can_return_to(1, Some(expired)));
+        assert!(queue.can_return_to(1, None));
+
+        // Online interval changes invalidate the old snapshot; the next refresh
+        // uses the new cadence even if a worker is already draining a backlog.
+        queue.set_interval(interval * 2);
+        assert!(queue.policy.is_none());
+        assert_eq!(queue.heartbeat_interval, Some(interval * 2));
     }
 
     #[test]

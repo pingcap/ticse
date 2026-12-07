@@ -30,6 +30,7 @@ pub(super) const EVICT_LEADER: &str = "evict-leader-scheduler";
 pub(super) struct MockControl {
     requests: Vec<String>,
     responses: std::collections::HashMap<String, (StatusCode, Value)>,
+    pub(super) stall_scheduler_config_rpc: bool,
 }
 
 type KeyspaceLookup = dyn Fn(&str) -> Option<u32> + Send + Sync;
@@ -490,7 +491,14 @@ mod tests {
                 id,
                 ..Default::default()
             };
-            rt.block_on(ctl.ia_leader_transfer_policy(&*pd, &store))
+            rt.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(15),
+                    ctl.ia_leader_transfer_policy(&*pd, &store),
+                )
+                .await
+                .expect("the policy refresh must release its worker")
+            })
         };
 
         for aggregate in [false, true] {
@@ -539,11 +547,31 @@ mod tests {
                 read(1).unwrap_err();
             }
             if aggregate {
-                pd.control.wl().responses.insert(
-                    AGGREGATE.into(),
-                    (StatusCode::SERVICE_UNAVAILABLE, Value::Null),
-                );
+                {
+                    let mut control = pd.control.wl();
+                    control.requests.clear();
+                    control.responses.insert(
+                        AGGREGATE.into(),
+                        (StatusCode::SERVICE_UNAVAILABLE, Value::Null),
+                    );
+                }
                 read(1).unwrap_err();
+                assert_eq!(
+                    pd.control
+                        .rl()
+                        .requests
+                        .iter()
+                        .filter(|p| p.as_str() == AGGREGATE)
+                        .count(),
+                    1
+                );
+            } else {
+                pd.control.wl().stall_scheduler_config_rpc = true;
+                assert!(matches!(
+                    read(1),
+                    Err(pd_client::pd_control::Error::Timeout(_))
+                ));
+                pd.control.wl().stall_scheduler_config_rpc = false;
             }
             pd.set_evict_leader_stores(&[]);
             clear();
@@ -609,6 +637,31 @@ mod tests {
             })
             .collect();
         assert_eq!(pd.control.rl().requests, expected);
+
+        // Only PD's placement-disabled response permits returning without a voter rule.
+        for (body, disabled) in [
+            (
+                "[PD:placement:ErrPlacementDisabled]placement rules feature is disabled",
+                true,
+            ),
+            (
+                "unrelated precondition mentioning ErrPlacementDisabled",
+                false,
+            ),
+        ] {
+            pd.control.wl().responses.insert(
+                expected[1].clone(),
+                (StatusCode::PRECONDITION_FAILED, json!(body)),
+            );
+            let (id, keyspace) = regions[0];
+            let mut policies = IaKeyspacePolicies::default();
+            let result = rt.block_on(policies.allows_return(&ctl, &*pd, keyspace, id, 1));
+            if disabled {
+                assert!(result.unwrap());
+            } else {
+                result.unwrap_err();
+            }
+        }
     }
 
     #[test]

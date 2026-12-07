@@ -453,6 +453,25 @@ impl PdControl {
         Ok(policy.for_store(store, evicted))
     }
 
+    // These policy endpoints use 4xx responses to advertise capabilities.
+    async fn get_ia_policy<T: serde::de::DeserializeOwned>(
+        &self,
+        path: impl AsRef<str>,
+    ) -> std::result::Result<T, HttpClientError> {
+        let (status, body) = self
+            .client
+            .request_with_status(path, Method::GET, None)
+            .await?;
+        if status.is_success() {
+            Ok(serde_json::from_slice(&body)?)
+        } else {
+            Err(HttpClientError::Http(
+                status,
+                body.to_str_lossy().into_owned(),
+            ))
+        }
+    }
+
     async fn slow_store_evictions(
         &self,
         pd: &dyn PdClient,
@@ -473,7 +492,7 @@ impl PdControl {
         // Both per-scheduler /list handlers omit live eviction IDs. The
         // independent scheduling service keeps them in its own config store.
         let configs: HashMap<String, serde_json::Value> =
-            match self.client.get("pd/api/v1/scheduler-config").await {
+            match self.get_ia_policy("pd/api/v1/scheduler-config").await {
                 Ok(configs) => configs,
                 Err(HttpClientError::Http(StatusCode::NOT_FOUND, _)) => {
                     // Monolithic PD has no aggregate route. Its schedulers persist
@@ -482,12 +501,16 @@ impl PdControl {
                     let mut req = LoadGlobalConfigRequest::default();
                     req.set_config_path(format!("/pd/{cluster_id}/scheduler_config"));
                     req.set_names(installed.iter().map(|(name, _)| name.to_string()).collect());
-                    pd.load_global_config(req)
-                        .await
-                        .map_err(|e| Error::Other(e.into()))?
-                        .into_iter()
-                        .map(|(name, bytes)| Ok((name, serde_json::from_slice(&bytes)?)))
-                        .collect::<Result<_>>()?
+                    tokio::time::timeout(
+                        Duration::from_secs(crate::REQUEST_TIMEOUT),
+                        pd.load_global_config(req),
+                    )
+                    .await
+                    .map_err(|_| Error::Timeout("loading PD slow-store eviction config".into()))?
+                    .map_err(|e| Error::Other(e.into()))?
+                    .into_iter()
+                    .map(|(name, bytes)| Ok((name, serde_json::from_slice(&bytes)?)))
+                    .collect::<Result<_>>()?
                 }
                 Err(err) => return Err(err.into()),
             };

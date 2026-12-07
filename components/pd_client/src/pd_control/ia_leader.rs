@@ -297,10 +297,12 @@ impl IaKeyspacePolicies {
             "pd/api/v1/config/rules/key/{}",
             hex::encode(&range.start_key)
         );
-        let mut rules = match ctl.client.get::<Vec<PlacementRule>>(path).await {
+        let mut rules = match ctl.get_ia_policy::<Vec<PlacementRule>>(path).await {
             Ok(rules) => rules,
             Err(HttpClientError::Http(StatusCode::PRECONDITION_FAILED, reason))
-                if reason.contains("ErrPlacementDisabled") =>
+                if reason
+                    .trim_start_matches('"')
+                    .starts_with("[PD:placement:ErrPlacementDisabled]") =>
             {
                 return Ok(Placement::Disabled);
             }

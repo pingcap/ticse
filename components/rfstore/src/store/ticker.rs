@@ -28,6 +28,13 @@ fn interval_to_tick_count(interval: u64, base_interval: u64) -> u64 {
     interval.div_ceil(base_interval)
 }
 
+pub(crate) fn store_heartbeat_tick_count(config: &Config) -> u64 {
+    interval_to_tick_count(
+        config.pd_store_heartbeat_tick_interval.as_millis(),
+        config.raft_base_tick_interval.as_millis(),
+    )
+}
+
 pub(crate) struct Ticker {
     tick: u64,
     pub(crate) tick_flag: u64,
@@ -122,10 +129,7 @@ impl Ticker {
     pub(crate) fn new_store(config: &Config) -> Self {
         let base_interval = config.raft_base_tick_interval.as_millis();
         let schedules = vec![
-            TickSchedule::new(interval_to_tick_count(
-                config.pd_store_heartbeat_tick_interval.as_millis(),
-                base_interval,
-            )),
+            TickSchedule::new(store_heartbeat_tick_count(config)),
             TickSchedule::new(interval_to_tick_count(
                 config.update_gc_safe_point_interval.as_millis(),
                 base_interval,
@@ -146,10 +150,7 @@ impl Ticker {
         let base_interval = config.raft_base_tick_interval.as_millis();
         self.update_store_ticker_interval(
             STORE_TICK_PD_HEARTBEAT,
-            interval_to_tick_count(
-                config.pd_store_heartbeat_tick_interval.as_millis(),
-                base_interval,
-            ),
+            store_heartbeat_tick_count(config),
         );
         self.update_store_ticker_interval(
             STORE_TICK_UPDATE_GC_SAFE_POINT,

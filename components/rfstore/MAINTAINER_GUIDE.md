@@ -1226,12 +1226,14 @@ largest FarmHash fingerprint of its little-endian Region and Store IDs.
 Normal PD transfers run immediately. A new leader waits at least
 `ia-sticky-leader-return-delay` before a maintenance tick can initiate a return.
 An explicit transfer request restarts that wait so its handshake can finish.
-Returns are batched and require a recent eviction check on both Stores, an
+PD transfers retain priority over rate-limited return probes. Returns are
+batched and require a recent eviction check on both Stores, an
 unchanged term and membership, and a recovered local IA cache index on the target.
 The Store combines PD's explicit leader, slow-store and slow-trend evictions.
 Returns skip listed destinations. Leaders on those Stores can return to eligible
 Stores. Each source Store caches scheduling and placement rules that cover the
-whole keyspace for a Store heartbeat. A keyspace-wide scheduling deny or
+whole keyspace for a Store heartbeat. A fresh window invalidates outstanding
+return approvals, including lock-fence replies. A keyspace-wide scheduling deny or
 directional placement rule suspends returns. With placement enabled, the
 target must match a non-witness voter rule. Table and Region overrides are
 ignored. Repeated PD balancing can still move the same leader away again.

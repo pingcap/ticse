@@ -921,6 +921,9 @@ impl RestfulClient {
                         return Ok((status, body));
                     } else {
                         let body = body_res.ok().and_then(|body| body.ok()).unwrap_or_default();
+                        if !self.retry_on_server_error {
+                            return Err(Error::Http(status, body.to_str_lossy().into_owned()));
+                        }
                         err = Some(box_err!(
                             "{tag}: return error: {status}: {}",
                             body.to_str_lossy()

@@ -115,16 +115,16 @@ pub(super) const IA_LEADER_RETURN_CTX: &[u8] = b"ia-leader-return";
 pub(super) struct PendingLeaderTransfer {
     target: u64,
     term: u64,
-    pub(super) ia_return: bool,
+    pub(super) ia_approved_until: Option<StdInstant>,
     cache_ready: bool,
 }
 
 impl PendingLeaderTransfer {
-    pub(super) fn new(target: u64, term: u64, ia_return: bool) -> Self {
+    pub(super) fn new(target: u64, term: u64, ia_approved_until: Option<StdInstant>) -> Self {
         Self {
             target,
             term,
-            ia_return,
+            ia_approved_until,
             cache_ready: false,
         }
     }
@@ -136,7 +136,7 @@ impl PendingLeaderTransfer {
         if self.target != from || self.term != term {
             return false;
         }
-        if !self.ia_return {
+        if self.ia_approved_until.is_none() {
             return context.is_empty() || context == TRANSFER_LEADER_COMMAND_REPLY_CTX;
         }
         if context == IA_LEADER_RETURN_CTX {
@@ -1060,7 +1060,7 @@ impl Peer {
             if self
                 .pending_leader_transfer
                 .as_ref()
-                .is_some_and(|p| p.ia_return)
+                .is_some_and(|p| p.ia_approved_until.is_some())
             {
                 self.pending_leader_transfer = None;
             }
@@ -4569,8 +4569,12 @@ impl Peer {
         self.raft_group.raft.msgs.push(msg);
     }
 
-    pub(super) fn pre_transfer_leader(&mut self, peer: &metapb::Peer, ia_return: bool) -> bool {
-        if !ia_return {
+    pub(super) fn pre_transfer_leader(
+        &mut self,
+        peer: &metapb::Peer,
+        ia_approved_until: Option<StdInstant>,
+    ) -> bool {
+        if ia_approved_until.is_none() {
             self.ia_return_wait_since = Some(StdInstant::now());
             self.pending_leader_transfer = None;
         }
@@ -4593,9 +4597,12 @@ impl Peer {
         // It's only necessary to ping the target peer, but ping all for simplicity.
         self.raft_group.ping();
         let mut msg = eraftpb::Message::new();
-        self.pending_leader_transfer =
-            Some(PendingLeaderTransfer::new(peer.id, self.term(), ia_return));
-        if ia_return {
+        self.pending_leader_transfer = Some(PendingLeaderTransfer::new(
+            peer.id,
+            self.term(),
+            ia_approved_until,
+        ));
+        if ia_approved_until.is_some() {
             msg.set_context(bytes::Bytes::from_static(IA_LEADER_RETURN_CTX));
         }
         msg.set_to(peer.get_id());
@@ -5326,7 +5333,7 @@ impl Peer {
         let transfer_leader = get_transfer_leader_cmd(&req).unwrap();
         let peer = transfer_leader.get_peer();
 
-        let transferred = self.pre_transfer_leader(peer, false);
+        let transferred = self.pre_transfer_leader(peer, None);
 
         // transfer leader command doesn't need to replicate log and apply, so we
         // return immediately. Note that this command may fail, we can view it just as

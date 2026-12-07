@@ -2096,6 +2096,10 @@ impl PdClient for TestPdClient {
     ) -> PdFuture<StdHashMap<String, Vec<u8>>> {
         let mut result = StdHashMap::new();
         if req.get_config_path() == format!("/pd/{}/scheduler_config", self.cluster_id) {
+            #[cfg(test)]
+            if self.control.rl().stall_scheduler_config_rpc {
+                return Box::pin(std::future::pending());
+            }
             let configs = self.scheduler_configs.rl();
             for name in req.get_names() {
                 if let Some(config) = configs.get(name).filter(|config| !config.is_null()) {
