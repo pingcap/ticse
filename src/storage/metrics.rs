@@ -5,17 +5,18 @@
 use std::{
     cell::{Cell, RefCell},
     mem,
+    num::NonZeroU64,
     sync::Arc,
     time::Duration,
 };
 
 use collections::HashMap;
-use kvproto::{kvrpcpb::KeyRange, pdpb::QueryKind};
+use kvproto::pdpb::QueryKind;
 use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, RegionPeerId, util::build_key_range};
+use raftstore::store::{ReadStats, RegionPeerId, next_read_stats_source_id, util::build_key_range};
 use txn_types::Key;
 
 use crate::{
@@ -26,6 +27,7 @@ use crate::{
 struct StorageLocalMetrics {
     local_scan_details: HashMap<CommandKind, Statistics>,
     local_read_stats: ReadStats,
+    source_id: NonZeroU64,
     read_stats_window_start: tikv_util::time::Instant,
 }
 
@@ -34,6 +36,7 @@ thread_local! {
         StorageLocalMetrics {
             local_scan_details: HashMap::default(),
             local_read_stats:ReadStats::default(),
+            source_id: next_read_stats_source_id(),
             read_stats_window_start: tikv_util::time::Instant::now_coarse(),
         }
     );
@@ -57,24 +60,26 @@ pub(crate) struct ReadQueryGuard<'a> {
     kind: QueryKind,
 }
 
-enum QueryRanges<'a> {
-    One(KeyRange),
+pub(crate) enum QueryRanges<'a> {
+    One(&'a [u8], &'a [u8]),
+    RawPoint(&'a [u8]),
     Batch(&'a [Key]),
 }
 
-impl<'a> ReadQueryGuard<'a> {
-    pub(crate) fn new(peer: RegionPeerId, key_range: KeyRange, kind: QueryKind) -> Self {
-        Self {
-            peer,
-            key_ranges: Some(QueryRanges::One(key_range)),
-            kind,
+impl QueryRanges<'_> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::One(..) | Self::RawPoint(_) => 1,
+            Self::Batch(keys) => keys.len(),
         }
     }
+}
 
-    pub(crate) fn new_batch(peer: RegionPeerId, keys: &'a [Key], kind: QueryKind) -> Self {
+impl<'a> ReadQueryGuard<'a> {
+    pub(crate) fn new(peer: RegionPeerId, key_ranges: QueryRanges<'a>, kind: QueryKind) -> Self {
         Self {
             peer,
-            key_ranges: Some(QueryRanges::Batch(keys)),
+            key_ranges: Some(key_ranges),
             kind,
         }
     }
@@ -87,16 +92,32 @@ impl<'a> ReadQueryGuard<'a> {
         let Some(key_ranges) = self.key_ranges.take() else {
             return;
         };
-        match key_ranges {
-            QueryRanges::One(key_range) => tls_collect_query_range(self.peer, key_range, self.kind),
-            QueryRanges::Batch(keys) => {
-                let key_ranges = keys
-                    .iter()
-                    .map(|key| build_key_range(key.as_encoded(), key.as_encoded(), false))
-                    .collect();
-                tls_collect_query_batch(self.peer, key_ranges, self.kind)
+        TLS_STORAGE_METRICS.with(|m| {
+            let mut m = m.borrow_mut();
+            match key_ranges {
+                QueryRanges::One(start, end) => m.local_read_stats.add_sampled_queries(
+                    self.peer,
+                    self.kind,
+                    std::iter::once(()),
+                    |_| build_key_range(start, end, false),
+                ),
+                QueryRanges::RawPoint(raw) => m.local_read_stats.add_sampled_queries(
+                    self.peer,
+                    self.kind,
+                    std::iter::once(raw),
+                    |raw| {
+                        let key = Key::from_raw(raw).into_encoded();
+                        build_key_range(&key, &key, false)
+                    },
+                ),
+                QueryRanges::Batch(keys) => m.local_read_stats.add_sampled_queries(
+                    self.peer,
+                    self.kind,
+                    keys.iter(),
+                    |key| build_key_range(key.as_encoded(), key.as_encoded(), false),
+                ),
             }
-        }
+        });
     }
 }
 
@@ -128,6 +149,7 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
         // Report PD metrics
         if !m.local_read_stats.is_empty() {
             let mut read_stats = mem::take(&mut m.local_read_stats);
+            read_stats.source_id = Some(m.source_id);
             read_stats.set_report_interval(report_interval);
             reporter.report_read_stats(read_stats);
         }
@@ -160,6 +182,7 @@ pub(crate) fn tls_maybe_take_sync_read_stats() -> Option<ReadStats> {
         // intentionally left to ticker-driven read-pool observations because
         // merging per-gRPC-thread bucket samples is comparatively expensive.
         read_stats.region_buckets.clear();
+        read_stats.source_id = Some(m.source_id);
         read_stats.set_report_interval(report_interval);
         Some(read_stats)
     })
@@ -195,34 +218,9 @@ pub fn tls_collect_read_flow(
     });
 }
 
-pub fn tls_collect_query(
-    peer: RegionPeerId,
-    start_key: &[u8],
-    end_key: &[u8],
-    reverse_scan: bool,
-    kind: QueryKind,
-) {
-    tls_collect_query_range(
-        peer,
-        build_key_range(start_key, end_key, reverse_scan),
-        kind,
-    );
-}
-
-fn tls_collect_query_range(peer: RegionPeerId, key_range: KeyRange, kind: QueryKind) {
-    TLS_STORAGE_METRICS.with(|m| {
-        m.borrow_mut()
-            .local_read_stats
-            .add_query_num(peer, key_range, kind);
-    });
-}
-
-pub fn tls_collect_query_batch(peer: RegionPeerId, key_ranges: Vec<KeyRange>, kind: QueryKind) {
-    TLS_STORAGE_METRICS.with(|m| {
-        let mut m = m.borrow_mut();
-        m.local_read_stats
-            .add_query_num_batch(peer, key_ranges, kind);
-    });
+#[cfg(test)]
+fn tls_collect_query(peer: RegionPeerId, start_key: &[u8], end_key: &[u8], kind: QueryKind) {
+    ReadQueryGuard::new(peer, QueryRanges::One(start_key, end_key), kind).record();
 }
 
 /// Adds query counts to the current TLS reporting window without sampling
@@ -249,11 +247,10 @@ mod tests {
     fn reset_tls_storage_metrics() {
         set_tls_has_read_stats_ticker(false);
         TLS_STORAGE_METRICS.with(|m| {
-            *m.borrow_mut() = StorageLocalMetrics {
-                local_scan_details: HashMap::default(),
-                local_read_stats: ReadStats::default(),
-                read_stats_window_start: tikv_util::time::Instant::now_coarse(),
-            };
+            let mut m = m.borrow_mut();
+            m.local_scan_details.clear();
+            m.local_read_stats = ReadStats::default();
+            m.read_stats_window_start = tikv_util::time::Instant::now_coarse();
         });
     }
 
@@ -264,7 +261,7 @@ mod tests {
         let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
 
         for _ in 0..4 {
-            tls_collect_query(peer, b"a", b"z", false, QueryKind::Get);
+            tls_collect_query(peer, b"a", b"z", QueryKind::Get);
         }
         let mut statistics = Statistics::default();
         statistics.write.flow_stats.read_keys = 3;
@@ -309,7 +306,7 @@ mod tests {
             vec![b"a".to_vec(), b"z".to_vec()],
             1024,
         ));
-        tls_collect_query(peer, b"b", b"d", false, QueryKind::Scan);
+        tls_collect_query(peer, b"b", b"d", QueryKind::Scan);
         let mut statistics = Statistics::default();
         statistics.write.flow_stats.read_keys = 3;
         statistics.write.flow_stats.read_bytes = 128;
@@ -335,21 +332,21 @@ mod tests {
         reset_tls_storage_metrics();
         let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
 
-        ReadQueryGuard::new(peer, build_key_range(b"a", b"b", false), QueryKind::Get).record();
+        ReadQueryGuard::new(peer, QueryRanges::One(b"a", b"b"), QueryKind::Get).record();
         drop(ReadQueryGuard::new(
             peer,
-            build_key_range(b"b", b"c", false),
+            QueryRanges::One(b"b", b"c"),
             QueryKind::Get,
         ));
         let batch_keys = vec![
             Key::from_encoded(b"c".to_vec()),
             Key::from_encoded(b"d".to_vec()),
         ];
-        ReadQueryGuard::new_batch(peer, &batch_keys, QueryKind::Get).record();
+        ReadQueryGuard::new(peer, QueryRanges::Batch(&batch_keys), QueryKind::Get).record();
         let dropped_batch_keys = vec![Key::from_encoded(b"e".to_vec())];
-        drop(ReadQueryGuard::new_batch(
+        drop(ReadQueryGuard::new(
             peer,
-            &dropped_batch_keys,
+            QueryRanges::Batch(&dropped_batch_keys),
             QueryKind::Get,
         ));
 

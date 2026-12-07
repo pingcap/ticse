@@ -802,11 +802,11 @@ pub(crate) fn with_test_pd_runner(check: impl FnOnce(&mut PdRunner, &Engines)) {
 pub(crate) fn deliver_region_stats(
     runner: &mut PdRunner,
     peers: &[raftstore::store::RegionPeerId],
-) {
+) -> Arc<resource_metering::RawRecords> {
     use kvproto::pdpb::QueryKind;
     use pd_client::BucketMeta;
     use raftstore::store::{FlowStatistics, ReadStats, WriteStats};
-    use resource_metering::{RawRecord, RawRecords, TagInfos, ThreadPoolType};
+    use resource_metering::{RawRecord, RawRecords, ReadCpuTag, TagInfos, ThreadPoolType};
     use tikv_util::worker::Runnable;
 
     let mut read_stats = ReadStats::default();
@@ -845,7 +845,7 @@ pub(crate) fn deliver_region_stats(
                 store_id,
                 peer.region_id,
                 peer.peer_id,
-                vec![(b"a".to_vec(), b"z".to_vec())],
+                ReadCpuTag::Span(b"a".as_slice().into(), b"z".as_slice().into()),
                 Arc::default(),
             ));
             raw_records.records.insert(tag, record);
@@ -853,7 +853,9 @@ pub(crate) fn deliver_region_stats(
     }
     runner.run(PdTask::ReadStats { read_stats });
     runner.run(PdTask::WriteStats { write_stats });
-    runner.run(PdTask::RegionCpuRecords(Arc::new(raw_records)));
+    let raw_records = Arc::new(raw_records);
+    runner.run(PdTask::RegionCpuRecords(raw_records.clone()));
+    raw_records
 }
 
 #[test]
