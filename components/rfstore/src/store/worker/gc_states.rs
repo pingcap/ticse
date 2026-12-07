@@ -53,7 +53,7 @@ impl GcStatesSync {
         // Register zero before the first poll, without overwriting another owner's
         // count.
         lazy_static::initialize(&GC_STATES_ACTIVE_WATCHES);
-        let task = Arc::new(Mutex::new(Some(run(pd, engine).boxed())));
+        let task = Arc::new(Mutex::new(Some(run(pd, engine, delay).boxed())));
         let waker = Arc::new(AtomicWaker::new());
         let polled_task = task.clone();
         let task_waker = waker.clone();
@@ -133,16 +133,21 @@ impl Drop for ActiveSubscription {
     }
 }
 
-async fn run(pd: Arc<dyn PdClient>, engine: kvengine::Engine) {
+async fn run(
+    pd: Arc<dyn PdClient>,
+    engine: kvengine::Engine,
+    sleep: impl Fn(Duration) -> BoxFuture<'static, ()>,
+) {
     let mut active = ActiveSubscription(false);
-    let mut failures = 0;
+    let mut failures = 0u32;
     loop {
-        let connected_at = match subscribe(pd.clone()).await {
+        // A healthy incremental subscription can stay silent until it ends.
+        let started_at = tokio::time::Instant::now();
+        match subscribe(pd.clone()).await {
             Ok((mut stream, first)) => {
                 // The first valid batch confirms acceptance and carries live changes.
                 apply(&engine, first);
                 active.set(true);
-                let connected_at = Instant::now();
                 let result = loop {
                     // grpcio prefetch can keep receives ready indefinitely. Yield
                     // between batches so shutdown can run.
@@ -170,7 +175,6 @@ async fn run(pd: Arc<dyn PdClient>, engine: kvengine::Engine) {
                 } else {
                     warn!("GC state subscription interrupted"; "reason" => reason, "result" => ?result);
                 }
-                Some(connected_at)
             }
             Err(error) => {
                 let incompatible = unsupported(&error);
@@ -186,12 +190,13 @@ async fn run(pd: Arc<dyn PdClient>, engine: kvengine::Engine) {
                 } else {
                     warn!("GC state subscription failed"; "error" => ?error, "unsupported" => false);
                 }
-                None
             }
-        };
-        let (next_failures, wait) = retry_after_failure(failures, connected_at, Instant::now());
-        failures = next_failures;
-        delay(wait).await;
+        }
+        if started_at.elapsed() >= STABLE_WATCH_DURATION {
+            failures = 0;
+        }
+        failures = failures.saturating_add(1);
+        sleep(reconnect_delay(failures)).await;
     }
 }
 
@@ -215,24 +220,6 @@ fn reconnect_delay(failures: u32) -> Duration {
     #[cfg(test)]
     let base = Duration::from_millis(10);
     jitter((base * (1 << failures.min(5))).min(Duration::from_secs(30)))
-}
-
-/// Counts a failure and selects its retry delay, resetting backoff only after a
-/// stable accepted watch.
-/// Silent periods after acceptance count toward stability. Repeatedly
-/// short-lived watches retain their retry history.
-fn retry_after_failure(
-    mut failures: u32,
-    connected_at: Option<Instant>,
-    disconnected_at: Instant,
-) -> (u32, Duration) {
-    if connected_at
-        .is_some_and(|start| disconnected_at.duration_since(start) >= STABLE_WATCH_DURATION)
-    {
-        failures = 0;
-    }
-    failures = failures.saturating_add(1);
-    (failures, reconnect_delay(failures))
 }
 
 fn apply(engine: &kvengine::Engine, changes: Vec<GcStateChange>) {
@@ -490,34 +477,53 @@ mod tests {
         assert_eq!(GC_STATES_ACTIVE_WATCHES.get(), 0);
     }
 
-    #[test]
-    fn test_gc_watch_retry_history_resets_only_after_stable_connection() {
-        let now = Instant::now();
-        let mut failures = 0;
-        for expected in [1, 2, 3, 4] {
-            failures = retry_after_failure(failures, None, now).0;
-            assert_eq!(failures, expected);
-        }
-        for (duration, expected) in [
-            (Duration::from_secs(30) - Duration::from_nanos(1), 5),
-            (Duration::from_secs(30), 1),
-            (Duration::from_secs(60), 1),
-        ] {
-            // Silent time counts; no additional response is needed for stability.
-            let (failures, wait) = retry_after_failure(4, Some(now), now + duration);
-            assert_eq!(failures, expected, "watch lifetime: {duration:?}");
-            let base = Duration::from_millis(10 * (1 << expected));
-            assert!((base.mul_f64(0.8)..=base.mul_f64(1.2)).contains(&wait));
-        }
-        let disconnected_at = now + Duration::from_secs(30);
-        let (failures, _) = retry_after_failure(4, Some(now), disconnected_at);
-        // A short connection after recovery starts accumulating again.
-        let (failures, wait) = retry_after_failure(
-            failures,
-            Some(disconnected_at),
-            disconnected_at + Duration::from_secs(1),
+    #[tokio::test(start_paused = true)]
+    async fn test_gc_watch_retry_counts_time_before_first_response() {
+        let (engines, _dir) = crate::store::tests::new_test_engines_with_options(
+            &crate::store::bootstrap::initial_region(1, 1, 1),
+            |opts| opts.enable_watch_gc_states = true,
         );
-        assert_eq!(failures, 2);
-        assert!((Duration::from_millis(32)..=Duration::from_millis(48)).contains(&wait));
+        let pd = Arc::new(WatchTestPdClient::default());
+        let new_stream = || {
+            let (tx, rx) = mpsc::unbounded();
+            *pd.watch.lock().unwrap() = Some(Ok(Box::pin(rx)));
+            tx
+        };
+        let mut updates = new_stream();
+        let wait = std::cell::Cell::new(None);
+        let mut task = std::pin::pin!(run(pd.clone(), engines.kv, |duration| {
+            wait.set(Some(duration));
+            future::ready(()).boxed()
+        }));
+        assert!(task.as_mut().now_or_never().is_none());
+
+        // End each stream after the given quiet period. Some deliver their
+        // first response just before EOF, others stay silent all the way.
+        for (quiet, send_batch, expected_failures) in [
+            (Duration::ZERO, false, 1),
+            (STABLE_WATCH_DURATION - Duration::from_nanos(1), true, 2),
+            (STABLE_WATCH_DURATION, false, 1),
+            (Duration::ZERO, true, 2),
+            (STABLE_WATCH_DURATION, true, 1),
+        ] {
+            tokio::time::advance(quiet).await;
+            if send_batch {
+                updates.unbounded_send(Ok(vec![])).unwrap();
+                assert!(task.as_mut().now_or_never().is_none());
+            }
+            let next = new_stream();
+            drop(updates);
+            assert!(task.as_mut().now_or_never().is_none());
+            let base = Duration::from_millis(10 * (1 << expected_failures));
+            let delay = wait.take().unwrap();
+            assert!(
+                (base.mul_f64(0.8)..=base.mul_f64(1.2)).contains(&delay),
+                "retry delay {:?} after {:?} quiet, first batch: {}",
+                delay,
+                quiet,
+                send_batch
+            );
+            updates = next;
+        }
     }
 }
