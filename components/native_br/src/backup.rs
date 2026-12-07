@@ -36,8 +36,9 @@ use crate::{
 };
 
 const BACKUP_GC_BARRIER_ID: &str = "native_br";
-// `BACKUP_GC_BARRIER_TTL` should not be too long, as failure of backup
-// will block GC.
+// A single lease expires within 12 hours after its owner stops or becomes
+// inactive. Active periodic and scheduled backups keep renewing protection
+// during repeated failures to preserve the recovery chain.
 pub(crate) const BACKUP_GC_BARRIER_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
 const MIN_BARRIER_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -144,7 +145,40 @@ pub fn init_gc_barrier(pd_client: &dyn PdClient) -> Result<u64> {
             info!(
                 "PD does not support automatic barrier timestamp selection (pre-#11623 Nextgen PD), fall back to legacy service safe point"
             );
-            init_legacy_service_safe_point(pd_client)
+            let candidate = init_legacy_service_safe_point(pd_client)?;
+            confirm_native_gc_barrier(pd_client, candidate)
+        }
+        Err(err) => Err(Error::PdError(err)),
+    }
+}
+
+// A legacy Nextgen response can acknowledge a write it did not apply if the
+// keyspace that blocked the write became disabled while PD handled the request.
+fn confirm_native_gc_barrier(pd_client: &dyn PdClient, candidate: u64) -> Result<u64> {
+    if candidate > 0 {
+        update_gc_barrier(pd_client, candidate)?;
+        return Ok(candidate);
+    }
+
+    match block_on(pd_client.set_global_gc_barrier(
+        BACKUP_GC_BARRIER_ID.to_owned(),
+        TimeStamp::zero(),
+        BACKUP_GC_BARRIER_TTL,
+    )) {
+        Ok(ts) => {
+            if ts.is_zero() {
+                warn!(
+                    "set_global_gc_barrier(0) returned 0; PD may not support automatic selection"
+                );
+            }
+            Ok(ts.into_inner())
+        }
+        Err(pd_client::Error::Incompatible) => {
+            info!(
+                "set_global_gc_barrier is incompatible/unimplemented, fall back to legacy service safe point"
+            );
+            update_legacy_service_safe_point(pd_client, 0).map_err(Error::PdError)?;
+            Ok(0)
         }
         Err(err) => Err(Error::PdError(err)),
     }
@@ -281,28 +315,76 @@ fn wait_for_protected_backup_ts(
 }
 
 #[derive(Clone, Copy, Debug)]
-struct BarrierLease {
-    ts: u64,
-    deadline: Deadline,
+enum BarrierLease {
+    Confirmed {
+        ts: u64,
+        deadline: Deadline,
+        pending_ts: Option<u64>,
+    },
+    PendingAdvance {
+        ts: u64,
+    },
+}
+
+impl BarrierLease {
+    fn confirmed(ts: u64, deadline: Deadline) -> Self {
+        Self::Confirmed {
+            ts,
+            deadline,
+            pending_ts: None,
+        }
+    }
+
+    fn after_uncertain_update(ts: u64, deadline: Deadline, target: u64) -> Self {
+        // An unacknowledged write may have established a new lease on PD.
+        // Preserve its target even after the last confirmed lease expires.
+        if deadline.check().is_ok() {
+            Self::Confirmed {
+                ts,
+                deadline,
+                pending_ts: Some(target),
+            }
+        } else {
+            Self::PendingAdvance { ts: target }
+        }
+    }
 }
 
 fn pin_or_renew_gc_barrier(
     pd_client: &dyn PdClient,
     lease: &mut Option<BarrierLease>,
 ) -> Result<(u64, Deadline)> {
-    if let Some(prev) = lease.filter(|prev| prev.ts > 0 && prev.deadline.check().is_ok()) {
+    let target = match *lease {
+        Some(BarrierLease::Confirmed {
+            pending_ts: Some(ts),
+            ..
+        })
+        | Some(BarrierLease::PendingAdvance { ts }) => Some(ts),
+        Some(BarrierLease::Confirmed { ts, deadline, .. })
+            if ts > 0 && deadline.check().is_ok() =>
+        {
+            Some(ts)
+        }
+        _ => None,
+    };
+    if let Some(target) = target {
         // Bound the lease from the start of the renewal RPC.
         let renew_deadline = Deadline::from_now(BACKUP_GC_BARRIER_TTL);
-        match update_gc_barrier(pd_client, prev.ts) {
+        match update_gc_barrier(pd_client, target) {
             Ok(()) => {
-                *lease = Some(BarrierLease {
-                    ts: prev.ts,
-                    deadline: renew_deadline,
-                });
-                return Ok((prev.ts, renew_deadline));
+                *lease = Some(BarrierLease::confirmed(target, renew_deadline));
+                return Ok((target, renew_deadline));
             }
             Err(err) if is_unsafe_backup_ts(&err) => {}
-            Err(err) => return Err(err),
+            Err(err) => {
+                *lease = Some(match *lease {
+                    Some(BarrierLease::Confirmed { ts, deadline, .. }) => {
+                        BarrierLease::after_uncertain_update(ts, deadline, target)
+                    }
+                    _ => BarrierLease::PendingAdvance { ts: target },
+                });
+                return Err(err);
+            }
         }
     }
 
@@ -312,8 +394,8 @@ fn pin_or_renew_gc_barrier(
     Ok((pinned_barrier_ts, barrier_deadline))
 }
 
-/// Creates a lightweight backup and advances the GC service safepoint after
-/// success. Returns the full object key and cluster backup metadata.
+/// Creates a lightweight backup while pinning and advancing the global GC
+/// barrier. Returns the full object key and cluster backup metadata.
 pub fn backup_cluster(
     config: BackupConfig,
     name: String,
@@ -346,10 +428,7 @@ fn backup_cluster_with_lease(
     let post_deadline = Deadline::from_now(BACKUP_GC_BARRIER_TTL);
     match update_gc_barrier(pd_client, backup_ts) {
         Ok(()) => {
-            *lease = Some(BarrierLease {
-                ts: backup_ts,
-                deadline: post_deadline,
-            });
+            *lease = Some(BarrierLease::confirmed(backup_ts, post_deadline));
             Ok(ret)
         }
         Err(err) if is_unsafe_backup_ts(&err) => {
@@ -368,12 +447,11 @@ fn backup_cluster_with_lease(
             Err(err)
         }
         Err(err) => {
-            // Preserve the attempted backup_ts for idempotent retry without extending the
-            // pre-capture lease deadline.
-            *lease = Some(BarrierLease {
-                ts: backup_ts,
-                deadline: barrier_deadline,
-            });
+            *lease = Some(BarrierLease::after_uncertain_update(
+                pinned_barrier_ts,
+                barrier_deadline,
+                backup_ts,
+            ));
             Err(err)
         }
     }
@@ -997,7 +1075,9 @@ mod tests {
     }
 
     struct LegacyNextgenPd {
+        inner: TestPdClient,
         max_txn_safe_point: u64,
+        legacy_gc_safe_point: u64,
         native_requests: Mutex<Vec<u64>>,
         legacy_writes: Mutex<Vec<u64>>,
     }
@@ -1005,7 +1085,9 @@ mod tests {
     impl LegacyNextgenPd {
         fn new(max_txn_safe_point: u64) -> Self {
             Self {
+                inner: bootstrapped_pd(),
                 max_txn_safe_point,
+                legacy_gc_safe_point: max_txn_safe_point,
                 native_requests: Mutex::default(),
                 legacy_writes: Mutex::default(),
             }
@@ -1039,7 +1121,7 @@ mod tests {
         }
 
         fn get_gc_safe_point(&self) -> PdFuture<u64> {
-            Box::pin(futures::future::ok(self.max_txn_safe_point))
+            Box::pin(futures::future::ok(self.legacy_gc_safe_point))
         }
 
         fn update_service_safe_point(
@@ -1050,9 +1132,31 @@ mod tests {
         ) -> PdFuture<()> {
             assert_eq!(id, BACKUP_GC_BARRIER_ID);
             assert_eq!(ttl, BACKUP_GC_BARRIER_TTL);
-            assert_eq!(ts.into_inner(), self.max_txn_safe_point);
+            assert_eq!(ts.into_inner(), self.legacy_gc_safe_point);
             self.legacy_writes.lock().unwrap().push(ts.into_inner());
+            // Simulate a G2 legacy response acknowledging the requested timestamp
+            // without writing the barrier after a keyspace becomes disabled.
             Box::pin(futures::future::ok(()))
+        }
+
+        fn get_min_tso(&self) -> PdFuture<TimeStamp> {
+            self.inner.get_min_tso()
+        }
+
+        fn get_tso(&self) -> PdFuture<TimeStamp> {
+            self.inner.get_tso()
+        }
+
+        fn get_cluster_id(&self) -> pd_client::Result<u64> {
+            self.inner.get_cluster_id()
+        }
+
+        fn get_all_stores_async(&self, exclude_tombstone: bool) -> PdFuture<Vec<Store>> {
+            self.inner.get_all_stores_async(exclude_tombstone)
+        }
+
+        fn alloc_id(&self) -> pd_client::Result<u64> {
+            self.inner.alloc_id()
         }
     }
 
@@ -1068,33 +1172,144 @@ mod tests {
     }
 
     #[test]
+    fn test_g2_init_confirms_barrier_via_native_rpc_after_legacy_fallback() {
+        use std::{convert::Infallible, net::TcpListener};
+
+        use hyper::{
+            Response, Server,
+            service::{make_service_fn, service_fn},
+        };
+
+        let mut pd = LegacyNextgenPd::new(50);
+        pd.max_txn_safe_point = 51;
+        let is_confirmation_error = |err| {
+            matches!(
+                err,
+                Error::PdError(PdError::GlobalGcBarrierBehindTxnSafePoint { requested, .. })
+                    if requested == TimeStamp::from(50)
+            )
+        };
+        assert!(is_confirmation_error(init_gc_barrier(&pd).unwrap_err()));
+        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 50]);
+        assert_eq!(*pd.legacy_writes.lock().unwrap(), [50]);
+
+        // Route store capture and DFS PUT to the same mock so both can be counted.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed_calls = calls.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = runtime.spawn(async move {
+            let service = make_service_fn(move |_| {
+                let calls = observed_calls.clone();
+                async move {
+                    Ok::<_, Infallible>(service_fn(move |req: Request<Body>| {
+                        let path = req.uri().path();
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push((req.method().clone(), path.to_owned()));
+                        let body = if path == "/rfengine/backup" {
+                            let mut meta = StoreBackupMeta::new();
+                            meta.set_store_id(1);
+                            Body::from(meta.write_to_bytes().unwrap())
+                        } else {
+                            Body::empty()
+                        };
+                        futures::future::ok::<_, Infallible>(Response::new(body))
+                    }))
+                }
+            });
+            Server::from_tcp(listener)
+                .unwrap()
+                .serve(service)
+                .await
+                .unwrap();
+        });
+        let mut store = Store::new();
+        store.set_id(1);
+        store.set_status_address(addr.to_string());
+        pd.inner.put_store(store).unwrap();
+        pd.inner.set_group_tso(0, 100);
+
+        let mut etcd = empty_etcd_server();
+        let (host, port) = etcd.bind_addrs().next().unwrap();
+        let mut config = BackupConfig {
+            dfs: DFSConfig {
+                s3_endpoint: format!("http://{addr}"),
+                s3_bucket: "g2-confirmation".to_owned(),
+                s3_region: "local".to_owned(),
+                s3_key_id: "admin".to_owned(),
+                s3_secret_key: "admin".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.pd.endpoints = vec![format!("{host}:{port}")];
+        let err = backup_cluster(
+            config,
+            "unconfirmed.meta".to_owned(),
+            &pd,
+            Some(ClusterBackupMeta::new()),
+        )
+        .unwrap_err();
+        assert!(is_confirmation_error(err));
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "unexpected store or DFS requests"
+        );
+        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 50, 0, 50]);
+        assert_eq!(*pd.legacy_writes.lock().unwrap(), [50, 50]);
+        server.abort();
+        block_on(etcd.shutdown()).unwrap();
+
+        pd.max_txn_safe_point = 50;
+        assert_eq!(init_gc_barrier(&pd).unwrap(), 50);
+        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 50, 0, 50, 0, 50]);
+        assert_eq!(*pd.legacy_writes.lock().unwrap(), [50, 50, 50]);
+    }
+
+    fn assert_confirmed_lease(lease: Option<BarrierLease>, expected_ts: u64) -> Deadline {
+        let Some(BarrierLease::Confirmed {
+            ts,
+            deadline,
+            pending_ts: None,
+        }) = lease
+        else {
+            panic!("expected a confirmed lease without a pending target, got {lease:?}");
+        };
+        assert_eq!(ts, expected_ts);
+        deadline
+    }
+
+    #[test]
     fn test_cron_g2_renews_natively_then_reinitializes_when_behind() {
         let mut pd = LegacyNextgenPd::new(100);
-        // The initial Set(0) is behind maxT, so init uses the legacy API.
+        // Init uses the legacy API to select a candidate and confirms it natively.
         let ts = init_gc_barrier(&pd).unwrap();
         assert_eq!(ts, 100);
-        assert_eq!(*pd.native_requests.lock().unwrap(), [0]);
+        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 100]);
         assert_eq!(*pd.legacy_writes.lock().unwrap(), [100]);
         let previous_deadline = Deadline::from_now(BACKUP_GC_BARRIER_TTL / 2);
-        let mut lease = Some(BarrierLease {
-            ts,
-            deadline: previous_deadline,
-        });
+        let mut lease = Some(BarrierLease::confirmed(ts, previous_deadline));
 
         let (renewed_ts, renewed_deadline) = pin_or_renew_gc_barrier(&pd, &mut lease).unwrap();
         assert_eq!(renewed_ts, 100);
-        let renewed = lease.unwrap();
-        assert_eq!(renewed.ts, renewed_ts);
-        assert_eq!(renewed.deadline, renewed_deadline);
+        assert_eq!(assert_confirmed_lease(lease, renewed_ts), renewed_deadline);
         assert!(renewed_deadline.inner() > previous_deadline.inner());
-        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 100]);
+        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 100, 100]);
         assert_eq!(*pd.legacy_writes.lock().unwrap(), [100]);
 
         pd.max_txn_safe_point = 110;
+        pd.legacy_gc_safe_point = 110;
         let (repinned_ts, _) = pin_or_renew_gc_barrier(&pd, &mut lease).unwrap();
         assert_eq!(repinned_ts, 110);
         assert!(lease.is_none());
-        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 100, 100, 0]);
+        assert_eq!(
+            *pd.native_requests.lock().unwrap(),
+            [0, 100, 100, 100, 0, 110]
+        );
         assert_eq!(*pd.legacy_writes.lock().unwrap(), [100, 110]);
     }
 
@@ -1359,7 +1574,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(first.backup_ts, ts1);
-            assert_eq!(lease.unwrap().ts, ts1);
+            assert_confirmed_lease(lease, ts1);
             assert_eq!(pd.safepoints.lock().unwrap().writes, [50, ts1]);
 
             let (_, second) = backup_cluster_with_lease(
@@ -1371,7 +1586,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(second.backup_ts, ts2);
-            assert_eq!(lease.unwrap().ts, ts2);
+            assert_confirmed_lease(lease, ts2);
             let safepoints = pd.safepoints.lock().unwrap();
             assert_eq!(safepoints.requests, [50, ts1, ts1, ts2]);
             assert_eq!(safepoints.writes, [50, ts1, ts1, ts2]);
@@ -1381,22 +1596,16 @@ mod tests {
     #[test]
     fn test_cron_falls_back_to_init_when_lease_expired() {
         let pd = LegacyCronPd::new(50, 50, [120].into());
-        let mut lease = Some(BarrierLease {
-            ts: 100,
-            deadline: Deadline::new(Instant::now_coarse() - Duration::from_secs(1)),
-        });
+        let mut lease = Some(BarrierLease::confirmed(
+            100,
+            Deadline::from_now(Duration::ZERO),
+        ));
 
         with_cron_backup_config(|config| {
-            let (_, meta) = backup_cluster_with_lease(
-                config,
-                String::new(),
-                &pd,
-                None,
-                &mut lease,
-            )
-            .unwrap();
+            let (_, meta) =
+                backup_cluster_with_lease(config, String::new(), &pd, None, &mut lease).unwrap();
             assert_eq!(meta.backup_ts, 120);
-            assert_eq!(lease.unwrap().ts, 120);
+            assert_confirmed_lease(lease, 120);
             assert_eq!(pd.safepoints.lock().unwrap().requests, [50, 120]);
         });
     }
@@ -1405,22 +1614,16 @@ mod tests {
     fn test_cron_falls_back_to_init_when_renewal_is_unsafe() {
         // PD has only gc_worker active, and the first TSO is behind its floor.
         let pd = LegacyCronPd::new(110, 110, [105, 120].into());
-        let mut lease = Some(BarrierLease {
-            ts: 100,
-            deadline: Deadline::from_now(BACKUP_GC_BARRIER_TTL),
-        });
+        let mut lease = Some(BarrierLease::confirmed(
+            100,
+            Deadline::from_now(BACKUP_GC_BARRIER_TTL),
+        ));
 
         with_cron_backup_config(|config| {
-            let (_, meta) = backup_cluster_with_lease(
-                config,
-                String::new(),
-                &pd,
-                None,
-                &mut lease,
-            )
-            .unwrap();
+            let (_, meta) =
+                backup_cluster_with_lease(config, String::new(), &pd, None, &mut lease).unwrap();
             assert_eq!(meta.backup_ts, 120);
-            assert_eq!(lease.unwrap().ts, 120);
+            assert_confirmed_lease(lease, 120);
             assert!(pd.backup_timestamps.lock().unwrap().is_empty());
             let safepoints = pd.safepoints.lock().unwrap();
             assert_eq!(safepoints.requests, [100, 110, 120]);
@@ -1442,8 +1645,8 @@ mod tests {
                 &mut lease,
             )
             .unwrap();
-            let previous = lease.unwrap();
-            pd.inject_update_fault(previous.ts, LegacyCronUpdateFault::FailBeforeWrite);
+            let previous_deadline = assert_confirmed_lease(lease, 100);
+            pd.inject_update_fault(100, LegacyCronUpdateFault::FailBeforeWrite);
 
             let err = backup_cluster_with_lease(
                 config.clone(),
@@ -1454,9 +1657,14 @@ mod tests {
             )
             .unwrap_err();
             assert!(matches!(err, Error::PdError(PdError::Other(_))));
-            let retained = lease.unwrap();
-            assert_eq!(retained.ts, previous.ts);
-            assert_eq!(retained.deadline, previous.deadline);
+            assert!(matches!(
+                lease,
+                Some(BarrierLease::Confirmed {
+                    ts: 100,
+                    deadline,
+                    pending_ts: Some(100),
+                }) if deadline == previous_deadline
+            ));
             assert_eq!(*pd.backup_timestamps.lock().unwrap(), [120]);
             assert_eq!(pd.safepoints.lock().unwrap().writes, [50, 100]);
 
@@ -1469,7 +1677,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(second.backup_ts, 120);
-            assert_eq!(lease.unwrap().ts, 120);
+            assert_confirmed_lease(lease, 120);
             let safepoints = pd.safepoints.lock().unwrap();
             assert_eq!(safepoints.requests, [50, 100, 100, 100, 120]);
             assert_eq!(safepoints.writes, [50, 100, 100, 120]);
@@ -1491,13 +1699,7 @@ mod tests {
 
             with_cron_backup_config(|config| {
                 let run_backup = |name: &str, last_meta, lease: &mut Option<BarrierLease>| {
-                    backup_cluster_with_lease(
-                        config.clone(),
-                        name.into(),
-                        &pd,
-                        last_meta,
-                        lease,
-                    )
+                    backup_cluster_with_lease(config.clone(), name.into(), &pd, last_meta, lease)
                 };
                 let previous_meta = steady_state.then(|| {
                     let (_, meta) = run_backup("previous.meta", None, &mut lease).unwrap();
@@ -1520,8 +1722,15 @@ mod tests {
                 let err =
                     run_backup("unconfirmed.meta", previous_meta.clone(), &mut lease).unwrap_err();
                 assert!(matches!(err, Error::PdError(PdError::Other(_))));
-                let pending = lease.unwrap();
-                assert_eq!(pending.ts, UNCONFIRMED_TS);
+                let Some(BarrierLease::Confirmed {
+                    ts: confirmed_ts,
+                    deadline: pending_deadline,
+                    pending_ts: Some(UNCONFIRMED_TS),
+                }) = lease
+                else {
+                    panic!("expected a confirmed lease with an unconfirmed target, got {lease:?}");
+                };
+                assert_eq!(confirmed_ts, if steady_state { PREVIOUS_TS } else { 50 });
                 let capture_count = {
                     let state = pd.safepoints.lock().unwrap();
                     assert_eq!(state.requests, expected_requests);
@@ -1532,7 +1741,7 @@ mod tests {
                     let latest_deadline = capture_start + BACKUP_GC_BARRIER_TTL;
                     assert!(
                         (earliest_deadline.inner()..=latest_deadline)
-                            .contains(&pending.deadline.inner())
+                            .contains(&pending_deadline.inner())
                     );
                     state.capture_starts.len()
                 };
@@ -1541,9 +1750,14 @@ mod tests {
                 pd.inject_update_fault(UNCONFIRMED_TS, LegacyCronUpdateFault::FailBeforeWrite);
                 let err = run_backup("next.meta", previous_meta.clone(), &mut lease).unwrap_err();
                 assert!(matches!(err, Error::PdError(PdError::Other(_))));
-                let retained = lease.unwrap();
-                assert_eq!(retained.ts, pending.ts);
-                assert_eq!(retained.deadline, pending.deadline);
+                assert!(matches!(
+                    lease,
+                    Some(BarrierLease::Confirmed {
+                        ts,
+                        deadline,
+                        pending_ts: Some(UNCONFIRMED_TS),
+                    }) if ts == confirmed_ts && deadline == pending_deadline
+                ));
                 assert_eq!(*pd.backup_timestamps.lock().unwrap(), [NEXT_TS]);
                 expected_requests.push(UNCONFIRMED_TS);
                 {
@@ -1555,7 +1769,7 @@ mod tests {
 
                 let (_, next) = run_backup("next.meta", previous_meta, &mut lease).unwrap();
                 assert_eq!(next.backup_ts, NEXT_TS);
-                assert_eq!(lease.unwrap().ts, NEXT_TS);
+                assert_confirmed_lease(lease, NEXT_TS);
                 expected_requests.extend([UNCONFIRMED_TS, NEXT_TS]);
                 expected_writes.extend([UNCONFIRMED_TS, NEXT_TS]);
                 let state = pd.safepoints.lock().unwrap();
@@ -1577,6 +1791,88 @@ mod tests {
         check_cron_retries_unconfirmed_post_backup_update(LegacyCronUpdateFault::FailBeforeWrite);
     }
 
+    fn check_cron_replays_lost_response_after_lease_expiry(during_renewal: bool) {
+        const PINNED_TS: u64 = 100;
+        const ADVANCED_TS: u64 = 120;
+        const NEXT_TS: u64 = 140;
+        let mut timestamps = VecDeque::from([NEXT_TS]);
+        if !during_renewal {
+            timestamps.push_front(ADVANCED_TS);
+        }
+        let pd = LegacyCronPd::new(50, 50, timestamps);
+        pd.safepoints.lock().unwrap().native_br = Some(PINNED_TS);
+        let mut lease = Some(BarrierLease::confirmed(
+            PINNED_TS,
+            Deadline::from_now(BACKUP_GC_BARRIER_TTL),
+        ));
+        let target = if during_renewal {
+            PINNED_TS
+        } else {
+            ADVANCED_TS
+        };
+
+        with_cron_backup_config(|config| {
+            let run_backup = |name: &str, lease: &mut Option<BarrierLease>| {
+                backup_cluster_with_lease(config.clone(), name.into(), &pd, None, lease)
+            };
+            pd.inject_update_fault(target, LegacyCronUpdateFault::FailAfterWrite);
+            let err = run_backup("unconfirmed.meta", &mut lease).unwrap_err();
+            assert!(matches!(err, Error::PdError(PdError::Other(_))));
+            assert!(matches!(
+                lease,
+                Some(BarrierLease::Confirmed {
+                    ts: PINNED_TS,
+                    pending_ts: Some(pending_ts),
+                    ..
+                }) if pending_ts == target
+            ));
+            let mut expected_writes = if during_renewal {
+                vec![PINNED_TS]
+            } else {
+                vec![PINNED_TS, ADVANCED_TS]
+            };
+            assert_eq!(pd.safepoints.lock().unwrap().writes, expected_writes);
+
+            // Expire the owner's acknowledged lease while PD still holds the
+            // write whose response was lost.
+            let Some(BarrierLease::Confirmed { deadline, .. }) = &mut lease else {
+                unreachable!();
+            };
+            *deadline = Deadline::from_now(Duration::ZERO);
+
+            pd.inject_update_fault(target, LegacyCronUpdateFault::FailBeforeWrite);
+            let err = run_backup("next.meta", &mut lease).unwrap_err();
+            assert!(matches!(err, Error::PdError(PdError::Other(_))));
+            assert!(matches!(
+                lease,
+                Some(BarrierLease::PendingAdvance { ts }) if ts == target
+            ));
+            assert_eq!(*pd.backup_timestamps.lock().unwrap(), [NEXT_TS]);
+            let mut expected_requests = expected_writes.clone();
+            expected_requests.push(target);
+
+            let (_, meta) = run_backup("next.meta", &mut lease).unwrap();
+            assert_eq!(meta.backup_ts, NEXT_TS);
+            assert_confirmed_lease(lease, NEXT_TS);
+            expected_requests.extend([target, NEXT_TS]);
+            expected_writes.extend([target, NEXT_TS]);
+            let state = pd.safepoints.lock().unwrap();
+            assert_eq!(state.requests, expected_requests);
+            assert_eq!(state.writes, expected_writes);
+            assert_eq!(state.capture_starts.last().unwrap().0, Some(target));
+        });
+    }
+
+    #[test]
+    fn test_cron_replays_post_backup_update_after_lost_response_and_lease_expiry() {
+        check_cron_replays_lost_response_after_lease_expiry(false);
+    }
+
+    #[test]
+    fn test_cron_replays_pre_capture_renewal_after_lost_response_and_lease_expiry() {
+        check_cron_replays_lost_response_after_lease_expiry(true);
+    }
+
     #[test]
     fn test_cron_clears_lease_when_post_backup_update_is_unsafe() {
         let pd = LegacyCronPd::new(50, 50, [100, 120, 140].into());
@@ -1584,16 +1880,10 @@ mod tests {
 
         with_cron_backup_config(|config| {
             let run_backup = |name: &str, last_meta, lease: &mut Option<BarrierLease>| {
-                backup_cluster_with_lease(
-                    config.clone(),
-                    name.into(),
-                    &pd,
-                    last_meta,
-                    lease,
-                )
+                backup_cluster_with_lease(config.clone(), name.into(), &pd, last_meta, lease)
             };
             let (_, previous) = run_backup("previous.meta", None, &mut lease).unwrap();
-            assert_eq!(lease.unwrap().ts, 100);
+            assert_confirmed_lease(lease, 100);
             pd.inject_update_fault(120, LegacyCronUpdateFault::LoseBarrierAndAdvanceGc(130));
 
             let err = run_backup("unsafe.meta", Some(previous.clone()), &mut lease).unwrap_err();
@@ -1612,7 +1902,7 @@ mod tests {
             // Best-effort re-pin leaves the next round on the cold initialization path.
             let (_, next) = run_backup("next.meta", Some(previous), &mut lease).unwrap();
             assert_eq!(next.backup_ts, 140);
-            assert_eq!(lease.unwrap().ts, 140);
+            assert_confirmed_lease(lease, 140);
             let state = pd.safepoints.lock().unwrap();
             assert_eq!(state.requests, [50, 100, 100, 120, 130, 130, 140]);
             assert_eq!(state.writes, [50, 100, 100, 130, 130, 140]);
@@ -1754,8 +2044,7 @@ mod tests {
         };
         config.pd.endpoints = vec![format!("{host}:{port}")];
 
-        let (path, meta) =
-            backup_cluster(config, String::new(), &pd, None).unwrap();
+        let (path, meta) = backup_cluster(config, String::new(), &pd, None).unwrap();
         assert!(path.ends_with("000002.meta"));
         assert_eq!(meta.backup_ts, pd.caught_up_ts);
         assert_eq!(meta.safe_ts, safe_ts);
@@ -1786,8 +2075,7 @@ mod tests {
                 timeout: ReadableDuration(timeout),
                 ..Default::default()
             };
-            let err =
-                backup_cluster(config, String::new(), &pd, None).unwrap_err();
+            let err = backup_cluster(config, String::new(), &pd, None).unwrap_err();
             assert!(
                 matches!(err, Error::BackupError(message) if message == format!(
                     "backup_ts {backup_ts} is behind pinned global gc barrier {floor}"

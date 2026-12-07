@@ -938,7 +938,8 @@ fn test_set_global_gc_barrier_legacy_timestamp_rejection_falls_back_only_at_init
 
     assert_eq!(backup::init_gc_barrier(&client).unwrap(), FLOOR);
     case.assert_native_request(0, cluster_id, 0, 43200);
-    case.assert_call_counts(1, 1, 1);
+    case.assert_native_request(1, cluster_id, FLOOR, 43200);
+    case.assert_call_counts(2, 1, 1);
     {
         let requests = case.legacy_requests.lock().unwrap();
         let req = &requests[0];
@@ -952,8 +953,8 @@ fn test_set_global_gc_barrier_legacy_timestamp_rejection_falls_back_only_at_init
         Err(BackupError::PdError(PdError::GlobalGcBarrierBehindTxnSafePoint { requested, message }))
             if requested.into_inner() == FLOOR - 1 && message == MESSAGE
     ));
-    case.assert_native_request(1, cluster_id, FLOOR - 1, 43200);
-    case.assert_call_counts(2, 1, 1);
+    case.assert_native_request(2, cluster_id, FLOOR - 1, 43200);
+    case.assert_call_counts(3, 1, 1);
 }
 
 #[test]
