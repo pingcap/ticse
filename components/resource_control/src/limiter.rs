@@ -311,9 +311,9 @@ impl TransferLeaderLimiter {
         }
         let allow = self.rate_limiter.allow(1);
         if allow {
-            // PD takes priority. An explicit transfer also uses a voluntary
-            // slot if available, but a prior probe cannot reject PD's command.
-            self.voluntary_limiter.allow(1);
+            // PD may overtake a probe. Charge its slot unconditionally so
+            // future probes wait for both transfers.
+            self.voluntary_limiter.consume(1, true);
         }
 
         self.update_statistics(); // TODO: Remove this line after implementing dynamic speed adjustment.
@@ -387,6 +387,12 @@ impl UniformLimiter {
     /// Non-blocking check. Returns true if request can proceed immediately,
     /// false if it arrives too early (would break uniform pacing).
     pub fn allow(&self, bytes: u64) -> bool {
+        self.consume(bytes, false)
+    }
+
+    // A priority operation already admitted elsewhere advances the same
+    // schedule even when ordinary work would have to wait.
+    fn consume(&self, bytes: u64, already_admitted: bool) -> bool {
         if bytes == 0 {
             return true;
         }
@@ -396,7 +402,7 @@ impl UniformLimiter {
         let duration = UniformLimiter::bytes_to_dur(self.rate_bytes_per_sec.load(Relaxed), bytes);
         let mut allowed = self.allowed_time.load();
         loop {
-            if now < allowed {
+            if now < allowed && !already_admitted {
                 // Too early, must reject to maintain smoothness
                 return false;
             }
@@ -443,7 +449,12 @@ mod tests {
         let limiter = TransferLeaderLimiter::new(config.clone());
         assert!(limiter.allow_voluntary());
         assert!(!limiter.allow_voluntary());
+        let after_probe = limiter.voluntary_limiter.allowed_time.load();
         assert!(limiter.allow());
+        assert_eq!(
+            limiter.voluntary_limiter.allowed_time.load(),
+            after_probe + Duration::from_secs(1)
+        );
         assert!(!limiter.allow());
 
         let limiter = TransferLeaderLimiter::new(config);
