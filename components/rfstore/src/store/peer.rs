@@ -108,7 +108,7 @@ pub(crate) const WAIT_SNAPSHOT_ACK_TICKS: u32 = 60;
 pub const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
 /// Identifies a voluntary IA return in the peer-to-peer cache readiness
 /// handshake.
-pub(super) const IA_LEADER_RETURN_CTX: &[u8] = b"ia-leader-return";
+const IA_LEADER_RETURN_CTX: &[u8] = b"ia-leader-return";
 
 /// Identifies the most recently issued transfer. Multiple proposals and their
 /// lock-fence replies can overlap within a single Raft term.
@@ -116,6 +116,7 @@ pub(super) struct PendingLeaderTransfer {
     target: u64,
     term: u64,
     pub(super) ia_approved_until: Option<StdInstant>,
+    pub(super) probe_context: bytes::Bytes,
     cache_ready: bool,
 }
 
@@ -125,6 +126,12 @@ impl PendingLeaderTransfer {
             target,
             term,
             ia_approved_until,
+            // A delayed reply from the same voter and term must not certify a later probe.
+            probe_context: ia_approved_until.map_or_else(bytes::Bytes::new, |_| {
+                [IA_LEADER_RETURN_CTX, Uuid::new_v4().as_bytes()]
+                    .concat()
+                    .into()
+            }),
             cache_ready: false,
         }
     }
@@ -139,7 +146,7 @@ impl PendingLeaderTransfer {
         if self.ia_approved_until.is_none() {
             return context.is_empty() || context == TRANSFER_LEADER_COMMAND_REPLY_CTX;
         }
-        if context == IA_LEADER_RETURN_CTX {
+        if context == self.probe_context.as_ref() {
             self.cache_ready = true;
             return true;
         }
@@ -4555,17 +4562,17 @@ impl Peer {
     /// can distinguish this from a regular pre-transfer ACK and know it's
     /// safe to proceed with the actual leadership transfer.
     pub(crate) fn ack_transfer_leader_msg(&mut self) {
-        self.reply_transfer_leader(TRANSFER_LEADER_COMMAND_REPLY_CTX);
+        self.reply_transfer_leader(bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX));
     }
 
-    fn reply_transfer_leader(&mut self, context: &'static [u8]) {
+    fn reply_transfer_leader(&mut self, context: bytes::Bytes) {
         let mut msg = eraftpb::Message::new();
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
         msg.set_index(self.get_store().applied_index());
         msg.set_log_term(self.term());
-        msg.set_context(bytes::Bytes::from_static(context));
+        msg.set_context(context);
         self.raft_group.raft.msgs.push(msg);
     }
 
@@ -4597,14 +4604,9 @@ impl Peer {
         // It's only necessary to ping the target peer, but ping all for simplicity.
         self.raft_group.ping();
         let mut msg = eraftpb::Message::new();
-        self.pending_leader_transfer = Some(PendingLeaderTransfer::new(
-            peer.id,
-            self.term(),
-            ia_approved_until,
-        ));
-        if ia_approved_until.is_some() {
-            msg.set_context(bytes::Bytes::from_static(IA_LEADER_RETURN_CTX));
-        }
+        let pending = PendingLeaderTransfer::new(peer.id, self.term(), ia_approved_until);
+        msg.set_context(pending.probe_context.clone());
+        self.pending_leader_transfer = Some(pending);
         msg.set_to(peer.get_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
         msg.set_from(self.peer_id());
@@ -5281,7 +5283,7 @@ impl Peer {
     ) {
         // Gate elective returns on the target's own cache recovery. Raft
         // elections and the evacuation of a draining Store run independently.
-        let ia_return = msg.get_context() == IA_LEADER_RETURN_CTX;
+        let ia_return = msg.get_context().starts_with(IA_LEADER_RETURN_CTX);
         if ia_return
             && (!ctx.cfg.enable_ia_sticky_leader
                 || !ctx.global.ia_leaders.accepts_leader()
@@ -5303,7 +5305,11 @@ impl Peer {
             return;
         }
 
-        self.reply_transfer_leader(if ia_return { IA_LEADER_RETURN_CTX } else { &[] });
+        self.reply_transfer_leader(if ia_return {
+            msg.context.clone()
+        } else {
+            bytes::Bytes::new()
+        });
     }
 
     /// Return true to if the transfer leader request is accepted.

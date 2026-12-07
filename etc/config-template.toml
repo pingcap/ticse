@@ -581,7 +581,8 @@
 [raftstore]
 ## Return IA leaders to their preferred data voters after rolling restarts.
 ## PD transfers run immediately. Explicit and slow-store evictions exclude
-## the affected destinations from voluntary returns.
+## the affected destinations from voluntary returns. Returns take precedence
+## over PD placement rules and schedule=deny Region labels.
 # enable-ia-sticky-leader = false
 ## Minimum time after election or an explicit transfer request before returning.
 # ia-sticky-leader-return-delay = "1m"

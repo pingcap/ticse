@@ -16,7 +16,6 @@ use hyper::{
 use kvproto::metapb::{self, PeerRole};
 use pd_client::PdClient;
 use serde::Deserialize;
-use serde_json::{Value, json};
 use slog_global::warn;
 use tikv_util::HandyRwLock;
 use tokio::runtime::Runtime;
@@ -29,7 +28,7 @@ pub(super) const EVICT_LEADER: &str = "evict-leader-scheduler";
 #[derive(Default)]
 pub(super) struct MockControl {
     requests: Vec<String>,
-    responses: std::collections::HashMap<String, (StatusCode, Value)>,
+    responses: std::collections::HashMap<String, (StatusCode, serde_json::Value)>,
     pub(super) stall_scheduler_config_rpc: bool,
 }
 
@@ -151,10 +150,6 @@ async fn handle_request(
             return Ok(json_response(*status, body));
         }
     }
-    let region_labels_id = path
-        .strip_prefix("/pd/api/v1/region/id/")
-        .and_then(|rest| rest.strip_suffix("/labels"));
-    let placement_key = path.strip_prefix("/pd/api/v1/config/rules/key/");
     let response = if method == Method::GET && path.starts_with(KEYSPACE_PREFIX) {
         let keyspace_name = &path[KEYSPACE_PREFIX.len()..];
         match keyspace_lookup(keyspace_name) {
@@ -170,9 +165,9 @@ async fn handle_request(
         }
     } else if method == Method::POST && path == LABEL_RULE_PATH {
         match hyper::body::to_bytes(request.into_body()).await {
-            Ok(body) => match serde_json::from_slice::<Value>(&body) {
-                Ok(document) => match pd_client.set_region_label_document(document) {
-                    Ok(()) => json_response(StatusCode::OK, json!("ok")),
+            Ok(body) => match serde_json::from_slice::<pd_client::pd_control::LabelRule>(&body) {
+                Ok(rule) => match pd_client.set_region_label_rule(&rule) {
+                    Ok(()) => json_response(StatusCode::OK, serde_json::json!("ok")),
                     Err(err) => text_response(StatusCode::BAD_REQUEST, &err),
                 },
                 Err(err) => text_response(
@@ -196,31 +191,6 @@ async fn handle_request(
         match pd_client.scheduler_configs.rl().get(EVICT_LEADER) {
             Some(config) => json_response(StatusCode::OK, config),
             None => text_response(StatusCode::NOT_FOUND, "evict-leader scheduler not found"),
-        }
-    } else if method == Method::GET && path == "/pd/api/v1/config/region-label/rules" {
-        json_response(StatusCode::OK, pd_client.list_active_label_rules())
-    } else if method == Method::GET && path == "/pd/api/v1/config/rule_groups" {
-        json_response(StatusCode::OK, serde_json::json!([]))
-    } else if let Some(key) = placement_key.filter(|_| method == Method::GET) {
-        if hex::decode(key).is_err() {
-            text_response(StatusCode::BAD_REQUEST, "invalid encoded key")
-        } else {
-            json_response(
-                StatusCode::OK,
-                serde_json::json!([{
-                    "group_id": "pd", "id": "default", "role": "voter", "count": 3,
-                    "start_key": "", "end_key": "", "index": 0,
-                }]),
-            )
-        }
-    } else if let Some(id) = region_labels_id.filter(|_| method == Method::GET) {
-        let Ok(id) = id.parse() else {
-            return Ok(text_response(StatusCode::BAD_REQUEST, "invalid Region ID"));
-        };
-        match pd_client.get_region_by_id(id).await {
-            Ok(Some(region)) => json_response(StatusCode::OK, pd_client.region_labels(&region)),
-            Ok(None) => text_response(StatusCode::NOT_FOUND, "Region not found"),
-            Err(err) => text_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
         }
     } else if method == Method::GET && path == OPERATORS_PATH {
         let operators = operator_region_ids
@@ -466,8 +436,9 @@ fn text_response(status: StatusCode, message: &str) -> Response<Body> {
 
 #[cfg(test)]
 mod tests {
-    use pd_client::pd_control::{IaKeyspace, IaKeyspacePolicies, PdControl};
+    use pd_client::pd_control::PdControl;
     use security::GetSecurityManager;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -582,107 +553,34 @@ mod tests {
     }
 
     #[test]
-    fn test_ia_policy_queries_once_per_keyspace_per_window() {
-        use api_version::ApiV2;
-        use tikv_util::store::new_peer;
-        use txn_types::Key;
-
-        let encoded = |tenant, suffix: &[u8]| {
-            let mut key = ApiV2::get_txn_keyspace_prefix(tenant);
-            key.extend_from_slice(suffix);
-            Key::from_raw(&key).into_encoded()
-        };
-        let rt = Runtime::new().unwrap();
-        let pd = Arc::new(TestPdClient::new(1, false));
-        let (_server, ctl) = control(&rt, &pd);
-        pd.set_bootstrap(true);
-        for id in [1, 2] {
-            pd.put_store(metapb::Store {
-                id,
-                ..Default::default()
-            })
-            .unwrap();
-        }
-        let regions = [(101, 9), (102, 9), (103, 10)].map(|(id, tenant)| {
-            let mut region = metapb::Region::default();
-            region.id = id;
-            region.set_start_key(encoded(tenant, &[id as u8]));
-            region.set_end_key(encoded(tenant, &[id as u8 + 1]));
-            region.mut_peers().push(new_peer(1, id));
-            pd.add_region(&region);
-            (id, IaKeyspace::for_region(&region).unwrap())
-        });
-        let run_window = |requests: &[(usize, u64)]| {
-            let mut policies = IaKeyspacePolicies::default();
-            for &(index, store) in requests {
-                let (id, keyspace) = regions[index];
-                assert!(
-                    rt.block_on(policies.allows_return(&ctl, &*pd, keyspace, id, store))
-                        .unwrap()
-                );
-            }
-        };
-        run_window(&[(0, 1), (1, 2), (2, 2), (0, 2)]);
-        run_window(&[(1, 1), (0, 2)]);
-
-        let expected: Vec<_> = [(101, 9), (103, 10), (102, 9)]
-            .iter()
-            .copied()
-            .flat_map(|(id, tenant)| {
-                let prefix = hex::encode(encoded(tenant, &[]));
-                [
-                    format!("/pd/api/v1/region/id/{id}/labels"),
-                    format!("/pd/api/v1/config/rules/key/{prefix}"),
-                ]
-            })
-            .collect();
-        assert_eq!(pd.control.rl().requests, expected);
-
-        // Only PD's placement-disabled response permits returning without a voter rule.
-        for (body, disabled) in [
-            (
-                "[PD:placement:ErrPlacementDisabled]placement rules feature is disabled",
-                true,
-            ),
-            (
-                "unrelated precondition mentioning ErrPlacementDisabled",
-                false,
-            ),
-        ] {
-            pd.control.wl().responses.insert(
-                expected[1].clone(),
-                (StatusCode::PRECONDITION_FAILED, json!(body)),
-            );
-            let (id, keyspace) = regions[0];
-            let mut policies = IaKeyspacePolicies::default();
-            let result = rt.block_on(policies.allows_return(&ctl, &*pd, keyspace, id, 1));
-            if disabled {
-                assert!(result.unwrap());
-            } else {
-                result.unwrap_err();
-            }
-        }
-    }
-
-    #[test]
     fn test_schedule_deny_rule_is_visible_to_test_pd_client() {
         let runtime = Runtime::new().unwrap();
         let pd_client = Arc::new(TestPdClient::new(1, false));
-        let document = json!({
-            "id": "deny", "index": 7, "rule_type": "key-range",
-            "labels": [{"key": "schedule", "value": "DeNy", "ttl": "1m"}],
-            "data": [{"start_key": hex::encode(b"a"), "end_key": hex::encode(b"c")}],
-        });
-        let server = TestPdControlServer::start(&runtime, pd_client.clone(), |_| None);
-        let path = format!(
-            "http://{}/pd/api/v1/config/region-label/rule",
-            server.endpoint()
-        );
-        let request = Request::post(path)
-            .body(Body::from(document.to_string()))
+        let rule = pd_client::pd_control::LabelRule {
+            id: "deny".to_string(),
+            labels: vec![pd_client::pd_control::RegionLabel {
+                key: "schedule".to_string(),
+                value: "deny".to_string(),
+                ttl: "1m".to_string(),
+            }],
+            rule_type: "key-range".to_string(),
+            data: vec![pd_client::pd_control::KeyRangeRule {
+                start_key: hex::encode(b"a"),
+                end_key: hex::encode(b"c"),
+            }],
+        };
+        let request = Request::post("/pd/api/v1/config/region-label/rule")
+            .body(Body::from(serde_json::to_vec(&rule).unwrap()))
             .unwrap();
+        let keyspace_lookup: Arc<KeyspaceLookup> = Arc::new(|_| None);
         let response = runtime
-            .block_on(async { hyper::Client::new().request(request).await })
+            .block_on(handle_request(
+                request,
+                pd_client.clone(),
+                keyspace_lookup,
+                Arc::new(Mutex::new(())),
+                Arc::new(Vec::new()),
+            ))
             .unwrap();
 
         let mut region = metapb::Region::default();
@@ -690,7 +588,5 @@ mod tests {
         region.set_end_key(b"d".to_vec());
         assert_eq!(response.status(), StatusCode::OK);
         assert!(pd_client.is_scheduling_denied(&region));
-        assert_eq!(pd_client.list_active_label_rules(), [document]);
-        assert!(pd_client.region_labels(&region).is_empty());
     }
 }

@@ -603,7 +603,6 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
 
     // PD moves the leader immediately. The new leader must stay for at least
     // the grace period before it can send the Region back.
-    let list_requests = pd.label_rule_list_requests();
     let transfer_started = std::time::Instant::now();
     cluster.transfer_leader(region, other.clone());
     let term = pd.get_region_last_report_term(region).unwrap();
@@ -619,7 +618,6 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
     }
     wait_home(&cluster);
     assert!(pd.get_region_last_report_term(region).unwrap() > term);
-    assert_eq!(pd.label_rule_list_requests(), list_requests);
 
     let assert_pd_transfer_holds = |cluster: &ServerCluster, id, target: &Peer| {
         cluster.transfer_leader(id, target.clone());
@@ -656,36 +654,6 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
         wait_home(&cluster);
         evict(&pd, &[]);
     }
-
-    // A keyspace-wide BR fence blocks returns until the guard is cleared.
-    let bounds = get_keyspace_split_keys(keyspace);
-    let mut rule = pd_client::pd_control::LabelRule {
-        id: "ia-sticky-leader-restore".into(),
-        rule_type: "key-range".into(),
-        data: vec![pd_client::pd_control::KeyRangeRule {
-            start_key: hex::encode(&bounds[0]),
-            end_key: hex::encode(&bounds[1]),
-        }],
-        labels: vec![pd_client::pd_control::RegionLabel {
-            key: "schedule".into(),
-            value: "deny".into(),
-            ttl: "1m".into(),
-        }],
-    };
-    let list_requests = pd.label_rule_list_requests();
-    pd.set_region_label_rule(&rule).unwrap();
-    assert_pd_transfer_holds(&cluster, region, &other);
-    must_wait(
-        || pd.label_rule_list_requests() > list_requests,
-        10,
-        || "the keyspace-wide scheduling rule was never checked".into(),
-    );
-    let cleared_rule = pd_client::pd_control::LabelRule {
-        id: rule.id.clone(),
-        ..Default::default()
-    };
-    pd.set_region_label_rule(&cleared_rule).unwrap();
-    wait_home(&cluster);
 
     // Lose the serving leader without installing an evict operator. The
     // other two voters must elect and serve writes while home is offline.
@@ -728,21 +696,6 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
         20,
         || "split children did not reach their own preferred voters".into(),
     );
-
-    // A label covering only one child triggers rule inspection without
-    // installing a keyspace-wide denial. Both children can still return.
-    rule.data[0].start_key = hex::encode(children[0].get_start_key());
-    rule.data[0].end_key = hex::encode(children[0].get_end_key());
-    let list_requests = pd.label_rule_list_requests();
-    pd.set_region_label_rule(&rule).unwrap();
-    for child in &children {
-        let away = cluster.get_other_peer(child.id).unwrap();
-        cluster.transfer_leader(child.id, away);
-        let preferred = preferred_ia_leader(child).unwrap().clone();
-        assert!(cluster.wait_leader(child.id, preferred, Duration::from_secs(20)));
-    }
-    assert!(pd.label_rule_list_requests() > list_requests);
-    pd.set_region_label_rule(&cleared_rule).unwrap();
 
     // PD transfers away and removes the preferred voter during the grace
     // period. The leader must recompute the preference among the two survivors.
