@@ -1784,9 +1784,10 @@ Why:
   restored segments, and `Engine::open` attributes them from shard file lists
   after `load_shards` (orphans are removed) before restore finishes.
   Reconciliation waits for that restore and the first full keyspace list.
-  The IA manifest persists the keyspace caps; the first reconciliation after a
-  restart counts them as kept, because restored queues only hold their cached
-  bytes and would otherwise give unused shares to other keyspaces.
+  The IA manifest persists the keyspace caps. Before the first split after a
+  restart, each keyspace queue is reset to its persisted cap, or to its cached
+  bytes without one, so the 256-segment startup floor never counts as a kept
+  share and a restart does not move shares between keyspaces.
 - With isolation off, the ratio-derived main queue target is rounded down to a
   `1 GiB` boundary before the segment-count floor and disk-cap ceiling apply.
   Startup and online updates both reject non-finite or negative ratios. Online

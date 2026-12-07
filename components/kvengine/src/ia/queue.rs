@@ -175,8 +175,7 @@ impl S3FifoHandle {
     }
 
     /// Set the capacities persisted before a restart. The first
-    /// reconciliation counts them as kept, because restored queues only
-    /// retain their cached bytes.
+    /// reconciliation resets the keyspace queues to them before it splits.
     pub(crate) fn set_reconciled_keyspace_caps(&self, caps: HashMap<u32, i64>) {
         *self.reconciled_keyspace_caps.lock().unwrap() = caps;
     }
@@ -730,17 +729,27 @@ impl S3Fifo {
         target_total: i64,
         shrink_step: i64,
     ) {
-        let mut current = self.keyspace_caps();
-        // Restored queues only retain their cached bytes. On the first
-        // reconciliation after a restart, count the persisted caps as kept so
-        // unused shares are not split away. Live caps still grow only into room.
+        // A restored queue's cap is its cached bytes raised to the startup
+        // floor. Before the first split after a restart, reset it to the
+        // persisted cap, or to the cached bytes without one, so the floor
+        // never counts as a kept share.
         if self.queue_state.keyspace_targets.is_none() {
-            for (&keyspace_id, &cap) in self.reconciled_keyspace_caps.lock().unwrap().iter() {
-                let current_cap = current.entry(keyspace_id).or_insert(0);
-                *current_cap = (*current_cap).max(cap);
+            let persisted_caps = self.reconciled_keyspace_caps.lock().unwrap().clone();
+            for &keyspace_id in persisted_caps.keys() {
+                self.queue_state.ensure_keyspace_queue(keyspace_id, 0);
+            }
+            for (keyspace_id, queue) in &self.queue_state.main_queues {
+                if *keyspace_id == SHARED_MAIN_QUEUE {
+                    continue;
+                }
+                let cap = persisted_caps
+                    .get(keyspace_id)
+                    .copied()
+                    .unwrap_or_else(|| queue.total_size.load(Ordering::Relaxed));
+                queue.cap.store(cap, Ordering::Relaxed);
             }
         }
-        let targets = split_keyspace_caps(&current, wanted, target_total);
+        let targets = split_keyspace_caps(&self.keyspace_caps(), wanted, target_total);
         self.set_keyspace_targets(&targets, shrink_step);
     }
 
@@ -2183,6 +2192,35 @@ mod tests {
         }
         // Its first read can use the whole share.
         assert_eq!(fifo.queue_state.main_queue_usage(2), (0, 50 * gib));
+    }
+
+    #[test]
+    fn test_restart_keeps_shares_without_the_restore_floor() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
+        // Before the restart the node was full, and keyspace 2 had a cap
+        // below the 256-segment floor that a restored queue starts with.
+        // Keyspace 3 appeared after the last manifest write.
+        *fifo.reconciled_keyspace_caps.lock().unwrap() = HashMap::from([(1, 900), (2, 100)]);
+        let restored = [keyspace_ident(2, 0), keyspace_ident(3, 0)];
+        for ident in restored {
+            ctx.set_segment_data_for_test(ident, FileSegmentData::InStore);
+        }
+        fifo.restore_keyspaces(vec![(restored[0], Some(2)), (restored[1], Some(3))]);
+        assert_eq!(fifo.keyspace_caps(), HashMap::from([(2, 256), (3, 256)]));
+
+        // Keyspaces 2 and 3 want more, but the node is full. Even with a
+        // shrink step smaller than the floor, keyspaces 1 and 2 keep their
+        // caps from before the restart and keyspace 3 keeps its cached byte.
+        let wanted = HashMap::from([(1, 900), (2, 300), (3, 300)]);
+        for _ in 0..10 {
+            fifo.reconcile_keyspace_caps(&wanted, 1001, 50);
+            assert_eq!(
+                fifo.keyspace_caps(),
+                HashMap::from([(1, 900), (2, 100), (3, 1)])
+            );
+        }
     }
 
     #[test]
