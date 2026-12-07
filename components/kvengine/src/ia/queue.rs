@@ -144,10 +144,11 @@ impl S3FifoHandle {
         Ok(())
     }
 
-    /// Split `target_total` into keyspace targets by `split_keyspace_caps`,
-    /// then move keyspace main-queue capacities toward them and trim. Each
-    /// queue shrinks by at most `shrink_step` per call. A keyspace queue
-    /// missing from `wanted` has no IA data on this node and moves toward 0.
+    /// Move keyspace main-queue capacities toward their targets and trim.
+    /// Each shrinking queue contributes up to `shrink_step` to a node-wide
+    /// allowance. Queues split it in proportion to their excess above target,
+    /// so one queue may shrink by more than `shrink_step`. A keyspace missing
+    /// from `wanted` moves toward zero.
     pub(crate) fn reconcile_keyspace_caps(
         &self,
         wanted: HashMap<u32, i64>,
