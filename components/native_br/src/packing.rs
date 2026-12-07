@@ -9,6 +9,7 @@ use std::{
 };
 
 use chrono::Utc;
+use cloud_encryption::MasterKey;
 use futures::{TryStreamExt, stream::FuturesUnordered};
 use kvengine::{
     IdAllocator, TXN_FILE_REF,
@@ -170,7 +171,7 @@ pub fn pack_backup_with_cfg(
         .enable_all()
         .build()
         .unwrap();
-    let mut ctx = PackContext::create_from_config(&cfg)?;
+    let mut ctx = PackContext::create_from_config(&cfg, None)?;
     ctx.set_reporter(reporter);
 
     let (path, content) = runtime.block_on(ctx.execute(&cfg.backup_name))?;
@@ -190,6 +191,8 @@ pub struct PackEnv {
     pub _temp_dir: Option<TempDir>,
 
     pub restore_conf: RestoreConfig,
+    /// A resolved process master key, if the caller already has one.
+    pub master_key: Option<MasterKey>,
     pub reporter: Arc<dyn ReportPackBackupStepTrait>,
 }
 
@@ -220,7 +223,9 @@ impl PackContext {
         )
     }
 
-    pub fn create_from_config(config: &PackConfig) -> Result<Self> {
+    /// Creates a packing context, resolving the master key from config
+    /// only if the caller has no cached key.
+    pub fn create_from_config(config: &PackConfig, master_key: Option<MasterKey>) -> Result<Self> {
         let dfs = new_dfs_from_config(config.dfs.clone());
         let hnd = dfs.get_runtime().handle();
 
@@ -281,6 +286,7 @@ impl PackContext {
             offline: config.offline,
             _temp_dir,
             restore_conf,
+            master_key,
             reporter: Arc::new(NoopReporter),
         };
         Self::create_from_env(env, backup_meta, archive_reader, keyspace_meta)
@@ -325,6 +331,7 @@ impl PackContext {
             load_all_tables: false,
             override_dfs: Some(Arc::clone(&overlay_fs) as Arc<dyn Dfs>),
             offline_packing: env.offline,
+            master_key: env.master_key,
         };
         let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
 
@@ -587,6 +594,8 @@ pub struct RestorePackEnv<'a> {
     pub restore_config: RestoreConfig,
     pub data_dir: &'a Path,
     pub truncate_ts: Option<u64>,
+    /// A resolved master key to reuse when opening the packed backup.
+    pub master_key: Option<MasterKey>,
 }
 
 impl RestorePackEnv<'_> {
@@ -607,7 +616,7 @@ impl RestorePackEnv<'_> {
             self.restore_config.clone(),
             self.target_keyspace,
             self.truncate_ts.unwrap_or(packed.backup_ts),
-            None,
+            self.master_key.clone(),
         )?;
 
         let restored = restore_keyspace::prepare_and_restore_cluster(
