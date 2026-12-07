@@ -598,12 +598,6 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
-    /// Reads the published GC safe point for this keyspace using
-    /// GetGCSafePointV2.
-    fn get_gc_safe_point_v2(&self, _keyspace_id: u32) -> PdFuture<u64> {
-        Box::pin(async { Err(Error::Incompatible) })
-    }
-
     /// Tries to advance the txn safe point of the specified keyspace to the
     /// given target. Returns `(old_txn_safe_point, new_txn_safe_point)`.
     fn advance_txn_safe_point(

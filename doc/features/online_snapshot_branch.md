@@ -24,8 +24,7 @@ New path:
 Ensure source keyspace Region boundaries
 -> Establish the attempt deadline
 -> Install the source RestoreShard fence
--> Pin the published source GC safe point
--> Choose branch_ts and validate the pin
+-> Choose branch_ts and register it as the source service GC safe point
 -> Install source schedule=deny
 -> Snapshot operators, scan source Regions, drain relevant operators, and rescan
 -> Install target schedule=deny guard
@@ -68,8 +67,8 @@ For each one-to-one source/target Region pair, `tikv-api` attempts to place targ
 - **Capture time**: the physical time at which one Region snapshot is created. Different Regions may have different capture times.
 - **Completeness barrier**: proof that every transaction whose final `commit_ts <= branch_ts` is represented at capture time by authoritative outcome evidence: a commit/rollback write record, or the complete async-commit lock set from which the outcome is derived. It also prevents a new outcome at or below the boundary from being established after the barrier. This design uses TiKV's existing Store-level backup-ts tracking to provide this proof.
 - **Branch deadline**: one in-memory attempt deadline created after source
-  Region boundary preparation. It bounds GC pin acquisition and timestamp
-  selection and is checked through final `RetainFiles`.
+  Region boundary preparation. It bounds timestamp selection and GC lease
+  acquisition and is checked through final `RetainFiles`.
   Cancellable Store requests and target split batches are capped by its
   remaining duration. Some long-running shared restore phases currently use
   cooperative phase/batch-boundary checks and can return after the deadline;
@@ -128,9 +127,9 @@ The new design uses these properties to obtain live shard state directly from so
                                 |
                install the source RestoreShard fence
                                 |
-                  pin the published source GC safe point
+                       select branch_ts T
                                 |
-                select branch_ts T and validate the pin
+              register T as the source service GC safe point
                                 |
                     install source schedule=deny
                                 |
@@ -212,7 +211,7 @@ This result is correct if and only if all of the following conditions hold:
 An online snapshot also captures shard metadata such as schema, delete-prefix, compaction, and storage-class state. This section covers concurrent state changes relevant to online capture. Shared restore guarantees involving schema files, vector indexes, and FTS are covered separately below.
 
 - **`RestoreShard`**: this operation has no timestamp that can be ordered relative to `T`. Before selecting `T`, `tikv-api` must install a `RestoreShard` fence for the source keyspace, wait for already-issued operations to complete, and keep the fence until final selective retention succeeds or the attempt terminates. In addition to protecting `Branch(T)`, extending the fence ensures that every immutable file ID returned by the second `file_refs` dump has been referenced continuously by the source since the first capture, instead of being removed and then reintroduced by `RestoreShard`. New `RestoreShard` operations must be rejected while the fence is active. If the fence cannot be proven effective, the attempt fails.
-- **Delete-prefix**: a dropped table becomes eligible for physical deletion after the relevant versions pass the GC safe point. The source lease pins the published GC safe point during capture and allows GC to advance to `T` afterwards.
+- **Delete-prefix**: the service GC safe point for the source keyspace at `T` protects this operation. A dropped table executes physical delete-prefix only after the relevant versions have passed the GC safe point. While the service safe point remains fixed at `T`, it cannot delete data required by the branch at `T`. For data older than `T` that has already satisfied the GC condition, executing delete-prefix before or after capture does not change the logical result visible at `T`.
 - **Compaction and storage-class transition**: these operations change only the physical organization or storage tier of the same logical data. They do not change keys, MVCC versions, or visibility. A snapshot may use either equivalent representation, provided that it references a complete and readable file set.
 
 ### Backup-ts Completeness Barrier
@@ -419,7 +418,7 @@ ResolveLocks -> FlushShards -> TruncateTs
 
 ### Logical MVCC Retention
 
-Before changing the target, direct online restore reads the published source GC safe point with `GetGCSafePointV2`. If PD rejects or does not implement this read, restore fails before capture. Restore pins the result with `UpdateServiceSafePointV2` on the source keyspace and retries a rejected pin within its acquisition deadline. It then selects `branch_ts` and checks that the pin is at or below it. After capturing all Regions, restore rereads the same watermark and verifies that PD still accepts the original pin. The captured primary records can then resolve secondary locks locally, so subsequent renewals use `branch_ts` through completion.
+Before capture begins, `tikv-api` registers a service GC safe point for the source keyspace at `branch_ts` and continuously refreshes its TTL until the branch completes or terminates. This prevents the GC safe point from passing the branch point while different Regions are captured at different physical times.
 
 ### Branch Deadline
 
@@ -436,7 +435,7 @@ relies on the existing deletion grace and does not add a per-job DFS pin or
 lease.
 
 After source Region boundary preparation, the worker establishes the attempt
-deadline. It bounds the wait to pin the published GC safe point and applies to
+deadline. It bounds timestamp selection and GC lease acquisition and applies to
 scheduling-guard installation, operator draining, target split/placement,
 capture, lock resolution, flush, truncation, every
 `RestoreShard` retry, the second metadata-only source dump, and final

@@ -654,188 +654,6 @@ enum OnlineSnapshotFinalCheckFailure {
     SourceFileRefs,
 }
 
-/// Sample PD's TSO at each successful GC pin to verify snapshot timestamp
-/// ordering.
-fn observe_gc_pin_timestamps(
-    pd: Arc<test_pd_client::TestPdClient>,
-) -> (FailpointGuard, std::sync::mpsc::Receiver<u64>) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let guard = FailpointGuard::new().cfg_callback("online_snapshot_after_gc_pin", move || {
-        tx.send(block_on(pd.get_tso()).unwrap().into_inner())
-            .unwrap();
-    });
-    (guard, rx)
-}
-
-#[test]
-fn test_online_snapshot_restore_preserves_committed_secondary_during_gc() {
-    let runtime = Runtime::new().unwrap();
-    let (work, mut oss, dfs) = prepare_dfs("online_restore_gc_");
-    let node = alloc_node_id();
-    let mut cluster = ServerCluster::new(vec![node], |_, cfg| {
-        cfg.dfs = dfs.clone();
-        cfg.raft_store.enable_inner_key_offset = true;
-    });
-    let pd = cluster.get_pd_client();
-    let mut client = cluster.new_client_opt(ClusterClientOptions {
-        with_lock_resolver: false,
-        ..Default::default()
-    });
-    for id in [1, 2] {
-        runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
-            id,
-            format!("ks{id}"),
-            &Default::default(),
-            false,
-        ));
-        client.split_keyspace(id);
-    }
-    let control = TestPdControlServer::start(&runtime, pd.clone(), |name| match name {
-        "ks1" => Some(1),
-        "ks2" => Some(2),
-        _ => None,
-    });
-    let _no_tiflash =
-        FailpointGuard::new().cfg("pd_ctl::mock_no_tiflash_placement_rule_group", "return");
-
-    // Capture the lower Region first, with its secondary still locked. The
-    // overwritten primary in the upper Region is eligible for GC in a later round.
-    let key = i_to_keyspace_key(1);
-    let secondary = key(0);
-    let primary = key(1);
-    client.split(&primary);
-    let region_id = client.get_region_id(&primary);
-    let published = client.get_ts();
-    runtime
-        .block_on(pd.advance_txn_safe_point(1, published))
-        .unwrap();
-    runtime
-        .block_on(pd.advance_gc_safe_point(1, published))
-        .unwrap();
-    client.put_kv(0..1, &key, |_| b"previous".to_vec());
-    let start_ts = client.get_ts();
-    let commit_ts = client
-        .try_put_kv(
-            [1, 0],
-            &key,
-            |_| b"committed".to_vec(),
-            MutateOptions {
-                start_ts: Some(start_ts),
-                commit_action: CommitAction::AsyncCommitSecondaryKeys(Duration::MAX),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    client.must_locked_with_properties(&secondary, &primary, start_ts, txn_types::LockType::Put);
-    client.put_kv(1..2, &key, |_| b"overwritten".to_vec());
-    let gc_target = client.get_ts();
-    cluster.flush_memtable(region_id).unwrap();
-    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
-
-    let (_observe_pins, pins) = observe_gc_pin_timestamps(pd.clone());
-    let (captured, _pause) = cfg_notify_once("online_snapshot_after_region_capture");
-    let (capture_finished, _after_capture) =
-        cfg_notify_once("online_snapshot_after_source_capture");
-    let config = RestoreConfig {
-        pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
-        dfs: dfs.clone(),
-        online_snapshot_capture_concurrency: 1,
-        ..RestoreConfig::default_for_test()
-    };
-    let restored = thread::scope(|scope| {
-        let restore = scope.spawn(|| {
-            restore_keyspace_from_online_snapshot_with_cfg(
-                config,
-                "ks1",
-                "ks2",
-                work.path().join("restore"),
-                new_dfs_from_config(dfs),
-                pd.clone(),
-                &runtime,
-                None,
-                Arc::new(DummyStepReporter::default()),
-                None,
-            )
-        });
-        let resume = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(30), captured)
-                .await
-                .unwrap()
-                .unwrap()
-        });
-
-        // Resolve the live secondary, then compact the primary at the boundary
-        // allowed by the restore lease before capturing the primary Region.
-        let (_, allowed) = runtime
-            .block_on(pd.advance_txn_safe_point(1, gc_target))
-            .unwrap();
-        assert_eq!(allowed, published);
-        client
-            .kv_resolve_lock_batch(&secondary, &[(start_ts, commit_ts)])
-            .unwrap();
-        runtime
-            .block_on(pd.advance_gc_safe_point(1, allowed))
-            .unwrap();
-        runtime
-            .block_on(cluster.update_gc_states_immediately())
-            .unwrap();
-        cluster.request_major_compaction(
-            test_cloud_server::MajorCompactionTarget::Region(region_id),
-            false,
-            Duration::from_secs(10),
-        );
-        let engine = cluster.get_kvengine(node);
-        let shard = engine.get_shard(region_id).unwrap();
-        assert!(TryWaiter::timeout(10).try_wait(|| {
-            engine.get_max_used_gc_safe_point(region_id) == allowed
-                && !shard.has_pending_manual_major_compaction()
-                && !shard.is_compacting()
-        }));
-        resume.send(()).unwrap();
-        // Keep the restore open after capture. Its next renewal must let source GC
-        // advance while lock resolution still has the captured primary record.
-        let resume_restore = runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(30), capture_finished)
-                .await
-                .unwrap()
-                .unwrap()
-        });
-        assert!(TryWaiter::timeout(60).try_wait(|| {
-            runtime
-                .block_on(pd.advance_txn_safe_point(1, gc_target))
-                .unwrap()
-                .1
-                == gc_target
-        }));
-        runtime
-            .block_on(pd.advance_gc_safe_point(1, gc_target))
-            .unwrap();
-        resume_restore.send(()).unwrap();
-        restore.join().unwrap().unwrap()
-    });
-
-    assert!(restored.ts > pins.try_recv().unwrap());
-    // Verify the actual restored value and that the completed restore released GC.
-    let source = client.get_key_version(&secondary, restored.ts).unwrap();
-    assert_eq!(source.as_deref(), Some(b"committed".as_slice()));
-    let now = client.get_ts();
-    assert_eq!(
-        client
-            .get_key_version(&i_to_keyspace_key(2)(0), now.into_inner())
-            .unwrap(),
-        source
-    );
-    assert_eq!(
-        runtime
-            .block_on(pd.advance_txn_safe_point(1, now))
-            .unwrap()
-            .1,
-        now
-    );
-    cluster.stop();
-    oss.shutdown();
-}
-
 #[test]
 fn test_online_snapshot_reports_concurrent_restore_shard_at_final_check() {
     run_online_snapshot_final_check_failure(
@@ -2976,7 +2794,6 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
     // Fail the first cache removal once. Both manifests must still publish
     // without recapturing or materializing either source a second time.
     let cleanup_failure = FailpointGuard::new().cfg("online_pack_remove_cache", "1*return->off");
-    let (observe_pins, pins) = observe_gc_pin_timestamps(cluster.get_pd_client());
     block_on(api.online_pack_backup(100, &["ks1", "ks2"])).unwrap();
     let packed = wait_online_pack_results(&api, 100)
         .into_iter()
@@ -2994,10 +2811,6 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
     drop(no_source_file_refs);
     assert_eq!(packed.len(), 2);
     assert_eq!(packed[0].backup_ts, packed[1].backup_ts);
-    drop(observe_pins);
-    let pin_times: Vec<_> = pins.try_iter().collect();
-    assert_eq!(pin_times.len(), packed.len());
-    assert!(pin_times.into_iter().all(|pin| packed[0].backup_ts > pin));
     // Queries retry the complete historical scan after metadata is repaired.
     block_on(api.list_packed_backups(&[], 0)).unwrap_err();
     block_on(api.verify_dfs_gc()).unwrap_err();

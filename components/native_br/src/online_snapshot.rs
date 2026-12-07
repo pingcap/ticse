@@ -20,7 +20,7 @@ use cloud_encryption::MasterKey;
 use cloud_server::status_server::{
     ONLINE_SNAPSHOT_CAPABILITY_VERSION, OnlineSnapshotFileRefsResponse,
 };
-use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use http::{Request, StatusCode};
 use hyper::Body;
 use kvengine::{
@@ -64,8 +64,6 @@ const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(20);
 // This does not bound renewal fan-out; larger batches may need shared admission
 // or staggered renewals. Abandoned leases also take longer to expire.
 const SAFE_POINT_TTL: Duration = Duration::from_secs(150);
-const SAFE_POINT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const SAFE_POINT_ACQUIRE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const SAFE_POINT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 // Bound preparation and metadata requests independently of payload capture.
 const ONLINE_SNAPSHOT_REQUEST_CONCURRENCY: usize = 32;
@@ -102,7 +100,7 @@ where
     }
 }
 
-/// Selects the default-group timestamp after the source GC pins are installed.
+/// Selects the snapshot boundary from the default TSO group.
 async fn select_snapshot_ts(pd: &dyn PdClient, deadline: RestoreDeadline) -> Result<u64> {
     deadline
         .run("online snapshot timestamp selection", async {
@@ -115,10 +113,6 @@ struct KeyspaceSafePointLease {
     pd_client: Arc<dyn PdClient>,
     keyspace_id: u32,
     service_id: String,
-    pinned_safe_point: u64,
-    // PD timestamps the TTL before applying the write. Hold the lock through
-    // each write so an older renewal cannot overwrite a validated pin.
-    renewal_target: Arc<tokio::sync::Mutex<u64>>,
     healthy: Arc<AtomicBool>,
     valid_until: Arc<Mutex<Instant>>,
     stop_tx: watch::Sender<bool>,
@@ -126,76 +120,28 @@ struct KeyspaceSafePointLease {
 }
 
 impl KeyspaceSafePointLease {
-    /// Capture can retain a secondary lock until its primary Region is read.
-    /// Pin the published GC boundary before selecting the snapshot timestamp.
-    async fn pin_published_gc_safe_point(
-        pd_client: Arc<dyn PdClient>,
-        keyspace_id: u32,
-        service_id: String,
-    ) -> Result<Self> {
-        let mut safe_point = pd_client.get_gc_safe_point_v2(keyspace_id).await?;
-        loop {
-            match Self::acquire(
-                pd_client.clone(),
-                keyspace_id,
-                service_id.clone(),
-                safe_point,
-            )
-            .await
-            {
-                Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
-                    current_minimal,
-                    ..
-                })) => {
-                    debug!("waiting to pin published GC safe point";
-                        "keyspace_id" => keyspace_id, "gc_safe_point" => safe_point,
-                        "current_minimal" => ?current_minimal);
-                    // PD will reject every pin below the transaction safe point it returned.
-                    loop {
-                        tokio::time::sleep(SAFE_POINT_ACQUIRE_RETRY_INTERVAL).await;
-                        safe_point = pd_client.get_gc_safe_point_v2(keyspace_id).await?;
-                        if safe_point >= current_minimal.into_inner() {
-                            break;
-                        }
-                    }
-                }
-                result => return result,
-            }
-        }
-    }
-
-    async fn write_gc_pin(
-        pd_client: &dyn PdClient,
-        keyspace_id: u32,
-        service_id: &str,
-        safe_point: u64,
-    ) -> pd_client::Result<()> {
-        let safe_point_ts = safe_point.into();
-        let current = pd_client
-            .update_keyspace_service_safe_point(
-                keyspace_id,
-                service_id.to_owned(),
-                safe_point_ts,
-                SAFE_POINT_TTL,
-            )
-            .await?;
-        if current > safe_point {
-            return Err(pd_client::Error::UnsafeServiceGcSafePoint {
-                requested: safe_point_ts,
-                current_minimal: current.into(),
-            });
-        }
-        Ok(())
-    }
-
     async fn acquire(
         pd_client: Arc<dyn PdClient>,
         keyspace_id: u32,
         service_id: String,
-        safe_point: u64,
+        branch_ts: u64,
     ) -> Result<Self> {
         let started_at = Instant::now();
-        Self::write_gc_pin(pd_client.as_ref(), keyspace_id, &service_id, safe_point).await?;
+        let current = pd_client
+            .update_keyspace_service_safe_point(
+                keyspace_id,
+                service_id.clone(),
+                branch_ts.into(),
+                SAFE_POINT_TTL,
+            )
+            .await?;
+        if current > branch_ts {
+            return Err(box_err!(
+                "source keyspace GC safe point {} has passed branch_ts {}",
+                current,
+                branch_ts
+            ));
+        }
 
         let initial_deadline = started_at + SAFE_POINT_TTL;
         if Instant::now() >= initial_deadline {
@@ -211,8 +157,6 @@ impl KeyspaceSafePointLease {
         let renew_healthy = healthy.clone();
         let renew_pd_client = pd_client.clone();
         let renew_service_id = service_id.clone();
-        let renewal_target = Arc::new(tokio::sync::Mutex::new(safe_point));
-        let renew_target = renewal_target.clone();
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let renew_task = tokio::spawn(async move {
             let mut renew_at = started_at + LEASE_RENEW_INTERVAL;
@@ -225,23 +169,18 @@ impl KeyspaceSafePointLease {
                         }
                     }
                     _ = tokio::time::sleep_until(std::cmp::min(renew_at, expires_at)) => {
-                        let Ok(target) = tokio::time::timeout_at(expires_at, renew_target.lock()).await else {
-                            renew_healthy.store(false, Ordering::Release);
-                            break;
-                        };
                         let renewal_started_at = Instant::now();
                         if renewal_started_at >= expires_at {
                             renew_healthy.store(false, Ordering::Release);
                             break;
                         }
-                        let safe_point = *target;
                         let result = tokio::time::timeout_at(
                             expires_at,
-                            Self::write_gc_pin(
-                                renew_pd_client.as_ref(),
+                            renew_pd_client.update_keyspace_service_safe_point(
                                 keyspace_id,
-                                &renew_service_id,
-                                safe_point,
+                                renew_service_id.clone(),
+                                branch_ts.into(),
+                                SAFE_POINT_TTL,
                             ),
                         ).await;
                         let mut valid_until = renew_valid_until.lock().unwrap();
@@ -254,7 +193,7 @@ impl KeyspaceSafePointLease {
                             break;
                         }
                         match result {
-                            Ok(Ok(())) => {
+                            Ok(Ok(_)) => {
                                 *valid_until = renewal_started_at + SAFE_POINT_TTL;
                                 renew_at = renewal_started_at + LEASE_RENEW_INTERVAL;
                             }
@@ -262,7 +201,7 @@ impl KeyspaceSafePointLease {
                                 warn!(
                                     "failed to renew online snapshot GC safe point";
                                     "keyspace_id" => keyspace_id,
-                                    "safe_point" => safe_point,
+                                    "branch_ts" => branch_ts,
                                     "err" => ?err,
                                 );
                                 if matches!(err, pd_client::Error::UnsafeServiceGcSafePoint { .. }) {
@@ -282,69 +221,15 @@ impl KeyspaceSafePointLease {
                 }
             }
         });
-        #[cfg(feature = "failpoints")]
-        fail::fail_point!("online_snapshot_after_gc_pin");
         Ok(Self {
             pd_client,
             keyspace_id,
             service_id,
-            pinned_safe_point: safe_point,
-            renewal_target,
             healthy,
             valid_until,
             stop_tx,
             renew_task,
         })
-    }
-
-    /// Check the acquired pin against the common TSO selected after
-    /// acquisition.
-    fn check_capture_ts(&self, snapshot_ts: u64) -> Result<()> {
-        self.check_healthy()?;
-        let pinned = self.pinned_safe_point;
-        if pinned > snapshot_ts {
-            return Err(Error::TsError(pinned, snapshot_ts));
-        }
-        Ok(())
-    }
-
-    /// Validate the original pin before promoting the renewal target.
-    async fn finish_capture(&self, snapshot_ts: u64, deadline: RestoreDeadline) -> Result<()> {
-        let published = deadline
-            .run(
-                "online snapshot GC safe point validation",
-                self.pd_client
-                    .get_gc_safe_point_v2(self.keyspace_id)
-                    .err_into(),
-            )
-            .await?;
-        let pinned = self.pinned_safe_point;
-        if published > pinned {
-            return Err(box_err!(
-                "GC advanced during capture of keyspace {}: pinned {}, GC {}",
-                self.keyspace_id,
-                pinned,
-                published
-            ));
-        }
-        // The published point can lag the transaction safe point. Resubmit
-        // the original pin to detect progress before promoting the target.
-        deadline
-            .run("online snapshot GC pin validation", async {
-                let mut target = self.renewal_target.lock().await;
-                self.check_healthy()?;
-                Self::write_gc_pin(
-                    self.pd_client.as_ref(),
-                    self.keyspace_id,
-                    &self.service_id,
-                    pinned,
-                )
-                .await?;
-                self.check_healthy()?;
-                *target = snapshot_ts;
-                Ok(())
-            })
-            .await
     }
 
     fn check_healthy(&self) -> Result<()> {
@@ -938,8 +823,6 @@ async fn capture_region(
                 } else {
                     let (change_set, mem_table_data) =
                         decode_captured_snapshot(response, &region, leader.get_store_id())?;
-                    #[cfg(feature = "failpoints")]
-                    fail::fail_point!("online_snapshot_after_region_capture");
                     return Ok(OnlineSnapshotShard {
                         region,
                         leader,
@@ -1636,65 +1519,55 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
             Err(err) => outcomes[index] = Some(Err(err)),
         }
     }
-    // Give each attempt independent lease and manifest ownership.
-    let attempt_id = Uuid::new_v4();
-    let remaining = deadline
-        .remaining("online pack GC lease acquisition")
-        .unwrap_or_default();
-    let lease_wait_timeout =
-        per_source_wait_budget(remaining, ready.len()).min(SAFE_POINT_ACQUIRE_TIMEOUT);
-    let requests = ready.into_iter().map(|(index, source)| {
-        let pd_client = pd_client.clone();
-        let id = source.keyspace.get_id();
-        let lease = async move {
-            let timeout =
-                deadline.cap_timeout(lease_wait_timeout, "online pack GC lease acquisition")?;
-            let acquire = KeyspaceSafePointLease::pin_published_gc_safe_point(
-                pd_client,
-                id,
-                format!("online-pack-{attempt_id}-{id}"),
-            );
-            tokio::time::timeout(timeout, acquire)
-                .await
-                .map_err(|_| -> Error {
-                    box_err!(
-                        "online pack GC lease acquisition timed out after {:?} for keyspace {}",
-                        timeout,
-                        id
+    if !ready.is_empty() {
+        let backup_ts = runtime.block_on(select_snapshot_ts(pd_client.as_ref(), deadline))?;
+        // Give each attempt independent lease and manifest ownership.
+        let attempt_id = Uuid::new_v4();
+        let lease_wait_timeout = per_source_wait_budget(
+            deadline.remaining("online pack GC lease acquisition")?,
+            ready.len(),
+        );
+        let requests = ready.into_iter().map(|(index, source)| {
+            let pd_client = pd_client.clone();
+            let id = source.keyspace.get_id();
+            let acquire = async move {
+                deadline
+                    .capped(lease_wait_timeout)?
+                    .run(
+                        "online pack GC lease acquisition",
+                        KeyspaceSafePointLease::acquire(
+                            pd_client,
+                            id,
+                            format!("online-pack-{attempt_id}-{id}"),
+                            backup_ts,
+                        ),
                     )
-                })?
-        };
-        async move { (index, source, lease.await) }
-    });
-    let lease_results = runtime.block_on(collect_online_pack_requests(requests));
-    let mut indices = Vec::new();
-    let mut sources = Vec::new();
-    let mut leases = Vec::new();
-    for (index, source, lease) in lease_results {
-        match lease {
-            Ok(lease) => {
-                indices.push(index);
-                sources.push(source);
-                leases.push(lease);
+                    .await
+            };
+            async move { (index, source, acquire.await) }
+        });
+        let lease_results = runtime.block_on(collect_online_pack_requests(requests));
+        let mut indices = Vec::new();
+        let mut sources = Vec::new();
+        let mut leases = Vec::new();
+        for (index, source, lease) in lease_results {
+            match lease {
+                Ok(lease) => {
+                    indices.push(index);
+                    sources.push(source);
+                    leases.push(lease);
+                }
+                Err(err) => outcomes[index] = Some(Err(err)),
             }
-            Err(err) => outcomes[index] = Some(Err(err)),
         }
-    }
-    if !leases.is_empty() {
-        // A queued source's GC can keep advancing until its lease is installed.
-        // Choose one timestamp after all pins and before scanning Store membership.
-        let backup_ts = match runtime.block_on(select_snapshot_ts(pd_client.as_ref(), deadline)) {
-            Ok(ts) => ts,
-            Err(err) => {
-                runtime.block_on(KeyspaceSafePointLease::close_all(leases));
-                return Err(err);
-            }
-        };
         let result = (|| -> Result<()> {
+            if sources.is_empty() {
+                return Ok(());
+            }
             let security_manager = pd_client.get_security_mgr();
             let client = box_try!(security_manager.http_client(hyper::Client::builder()));
             reporter.report_step(PackBackupStep::CaptureOnlineSnapshot);
-            let mut captures = runtime.block_on(batch::capture_online_pack_sources(
+            let captures = runtime.block_on(batch::capture_online_pack_sources(
                 sources,
                 &leases,
                 &config,
@@ -1714,30 +1587,12 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
                     ),
                 },
             ));
-            let remaining = deadline
-                .remaining("online pack GC safe point validation")
-                .unwrap_or_default();
-            let validation_timeout =
-                per_source_wait_budget(remaining, captures.len()).min(SAFE_POINT_ACQUIRE_TIMEOUT);
-            runtime.block_on(
-                stream::iter(captures.iter_mut().zip(&leases)).for_each_concurrent(
-                    ONLINE_SNAPSHOT_REQUEST_CONCURRENCY,
-                    |((_, snapshots), lease)| async move {
-                        if snapshots.is_ok() {
-                            let validate = async {
-                                lease
-                                    .finish_capture(backup_ts, deadline.capped(validation_timeout)?)
-                                    .await
-                            };
-                            match validate.await {
-                                Ok(()) => return,
-                                Err(err) => *snapshots = Err(err),
-                            }
-                        }
-                        lease.stop_renewing();
-                    },
-                ),
-            );
+            // Failed captures need no GC protection while other sources materialize.
+            for ((_, snapshots), lease) in captures.iter().zip(&leases) {
+                if snapshots.is_err() {
+                    lease.stop_renewing();
+                }
+            }
             for ((index, (keyspace, snapshots)), safe_point) in
                 indices.iter().copied().zip(captures).zip(&leases)
             {
@@ -1900,13 +1755,12 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
         source_region_versions(&regions)
     };
     let owner = format!("online-snapshot-branch-{}", Uuid::new_v4());
-    let safe_point = runtime.block_on(deadline.capped(SAFE_POINT_ACQUIRE_TIMEOUT)?.run(
+    let branch_ts = runtime.block_on(select_snapshot_ts(pd_client.as_ref(), deadline))?;
+    let safe_point = runtime.block_on(deadline.run(
         "online snapshot GC lease acquisition",
-        KeyspaceSafePointLease::pin_published_gc_safe_point(pd_client.clone(), source.id, owner),
+        KeyspaceSafePointLease::acquire(pd_client.clone(), source.id, owner, branch_ts),
     ))?;
     let result = (|| {
-        let branch_ts = runtime.block_on(select_snapshot_ts(pd_client.as_ref(), deadline))?;
-        safe_point.check_capture_ts(branch_ts)?;
         deadline.remaining("online snapshot source guard installation")?;
         let security_manager = pd_client.get_security_mgr();
         let client = box_try!(security_manager.http_client(hyper::Client::builder()));
@@ -1977,7 +1831,6 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
         source_schedule_guard.check_healthy()?;
         target_schedule_guard.check_healthy()?;
         drop(source_schedule_guard);
-        runtime.block_on(safe_point.finish_capture(branch_ts, deadline))?;
         fail::fail_point!("online_snapshot_after_source_capture");
         let prepared_store_ids = runtime.block_on(async { prepared_stores.lock().await.clone() });
         info!(
@@ -1988,8 +1841,8 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
             "regions" => snapshots.len(),
             "prepared_stores" => ?prepared_store_ids,
         );
-
         safe_point.check_healthy()?;
+
         let retain_file_filter = SourceFileRefsFilter {
             pd_client: pd_client.clone(),
             safe_point: &safe_point,
@@ -2416,326 +2269,6 @@ mod tests {
             .await
             .unwrap();
         (lease, pd, tx)
-    }
-
-    #[derive(Default)]
-    struct GcPinTestPd {
-        reads: Mutex<std::collections::VecDeque<pd_client::Result<u64>>>,
-        writes: Mutex<Vec<(u32, String, u64)>>,
-        write_results: Mutex<std::collections::VecDeque<pd_client::Result<u64>>>,
-        write_delay: Duration,
-    }
-
-    impl GetSecurityManager for GcPinTestPd {}
-
-    impl PdClient for GcPinTestPd {
-        fn get_gc_safe_point_v2(&self, keyspace_id: u32) -> pd_client::PdFuture<u64> {
-            assert_eq!(keyspace_id, 7);
-            let result = self
-                .reads
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("unexpected V2 GC read");
-            Box::pin(async { result })
-        }
-
-        fn update_keyspace_service_safe_point(
-            &self,
-            id: u32,
-            owner: String,
-            ts: txn_types::TimeStamp,
-            ttl: Duration,
-        ) -> pd_client::PdFuture<u64> {
-            self.writes
-                .lock()
-                .unwrap()
-                .push((id, owner, ts.into_inner()));
-            assert_eq!(ttl, SAFE_POINT_TTL);
-            let result = self
-                .write_results
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("unexpected GC pin");
-            let delay = self.write_delay;
-            Box::pin(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                result
-            })
-        }
-
-        fn remove_keyspace_service_safe_point(
-            &self,
-            id: u32,
-            owner: String,
-        ) -> pd_client::PdFuture<u64> {
-            assert_eq!((id, owner.as_str()), (7, "pack"));
-            Box::pin(async { Ok(0) })
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_renewal_waits_for_validation_and_uses_promoted_pin() {
-        let pd = Arc::new(GcPinTestPd {
-            reads: Mutex::new([Ok(10)].into()),
-            write_results: Mutex::new([Ok(10), Ok(10), Ok(20)].into()),
-            write_delay: Duration::from_secs(4),
-            ..Default::default()
-        });
-        let renewal_due = Instant::now() + LEASE_RENEW_INTERVAL;
-        let lease = KeyspaceSafePointLease::acquire(pd.clone(), 7, "pack".into(), 10)
-            .await
-            .unwrap();
-
-        // Start validation two seconds before renewal, and hold its PD write
-        // open across the renewal timer.
-        tokio::time::sleep_until(renewal_due - Duration::from_secs(2)).await;
-        {
-            let validation =
-                lease.finish_capture(20, RestoreDeadline::after(SAFE_POINT_TTL).unwrap());
-            tokio::pin!(validation);
-            assert!(futures::poll!(&mut validation).is_pending());
-            tokio::time::sleep_until(renewal_due + Duration::from_secs(1)).await;
-            assert_eq!(pd.writes.lock().unwrap().len(), 2);
-            validation.await.unwrap();
-        }
-
-        let renewal_started = Instant::now();
-        tokio::task::yield_now().await;
-        assert_eq!(pd.writes.lock().unwrap()[2], (7, "pack".to_owned(), 20));
-        tokio::time::advance(pd.write_delay).await;
-        tokio::task::yield_now().await;
-        assert_eq!(
-            *lease.valid_until.lock().unwrap(),
-            renewal_started + SAFE_POINT_TTL
-        );
-        lease.close().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_pin_validation_deadline_includes_wait_for_renewal() {
-        let pd = Arc::new(GcPinTestPd {
-            reads: Mutex::new([Ok(10)].into()),
-            write_results: Mutex::new([Ok(10), Ok(10)].into()),
-            write_delay: Duration::from_secs(4),
-            ..Default::default()
-        });
-        let renewal_due = Instant::now() + LEASE_RENEW_INTERVAL;
-        let lease = KeyspaceSafePointLease::acquire(pd.clone(), 7, "pack".into(), 10)
-            .await
-            .unwrap();
-        tokio::time::sleep_until(renewal_due + Duration::from_secs(1)).await;
-        assert_eq!(pd.writes.lock().unwrap().len(), 2);
-        let deadline = RestoreDeadline::after(Duration::from_secs(1)).unwrap();
-        let err = lease.finish_capture(20, deadline).await.unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("deadline exceeded during online snapshot GC pin validation")
-        );
-        assert_eq!(pd.writes.lock().unwrap().len(), 2);
-        assert_eq!(*lease.renewal_target.lock().await, 10);
-        lease.close().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_lease_pins_source_keyspace_and_validates_original_gc_watermark() {
-        use pd_client::Error::Incompatible;
-
-        for (validation, pin_result) in [
-            (Ok(10), Some(Ok(10))),
-            (Ok(10), Some(Ok(9))),
-            (Ok(10), Some(Ok(11))),
-            (Ok(10), Some(Err(Incompatible))),
-            (Ok(11), None),
-            (Err(Incompatible), None),
-        ] {
-            let should_pass = matches!(pin_result, Some(Ok(minimum)) if minimum <= 10);
-            let expected_writes = if pin_result.is_some() { 2 } else { 1 };
-            let pd = Arc::new(GcPinTestPd::default());
-            pd.write_results
-                .lock()
-                .unwrap()
-                .extend(std::iter::once(Ok(10)).chain(pin_result));
-            pd.reads.lock().unwrap().extend([Ok(10), validation]);
-            let lease =
-                KeyspaceSafePointLease::pin_published_gc_safe_point(pd.clone(), 7, "pack".into())
-                    .await
-                    .unwrap();
-            assert_eq!(*pd.writes.lock().unwrap(), [(7, "pack".to_owned(), 10)]);
-            let result = lease
-                .finish_capture(20, RestoreDeadline::after(SAFE_POINT_TTL).unwrap())
-                .await;
-            assert_eq!(result.is_ok(), should_pass);
-            assert_eq!(
-                *lease.renewal_target.lock().await,
-                if should_pass { 20 } else { 10 }
-            );
-            assert!(pd.reads.lock().unwrap().is_empty());
-            assert!(pd.write_results.lock().unwrap().is_empty());
-            assert_eq!(
-                *pd.writes.lock().unwrap(),
-                vec![(7, "pack".to_owned(), 10); expected_writes]
-            );
-            lease.close().await;
-        }
-    }
-
-    #[tokio::test]
-    async fn test_gc_read_errors_stop_snapshot_before_acquiring_lease() {
-        use pd_client::Error::{Incompatible, KeyspaceNotFound};
-
-        for err in [KeyspaceNotFound(7), Incompatible] {
-            let pd = Arc::new(GcPinTestPd {
-                reads: Mutex::new([Err(err)].into()),
-                ..Default::default()
-            });
-            let result =
-                KeyspaceSafePointLease::pin_published_gc_safe_point(pd.clone(), 7, "pack".into())
-                    .await;
-            assert!(matches!(result, Err(Error::PdError(_))));
-            assert!(pd.reads.lock().unwrap().is_empty());
-            assert!(pd.writes.lock().unwrap().is_empty());
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_gc_pin_retries_only_after_publication_reaches_pd_minimum() {
-        let pd = Arc::new(GcPinTestPd::default());
-        pd.reads
-            .lock()
-            .unwrap()
-            .extend([100, 100, 119, 120, 125, 135].map(Ok));
-        // PD advances again before the attempt at 120. Publication then skips over 130.
-        pd.write_results
-            .lock()
-            .unwrap()
-            .extend([Ok(120), Ok(130), Ok(135)]);
-        let lease =
-            KeyspaceSafePointLease::pin_published_gc_safe_point(pd.clone(), 7, "pack".into())
-                .await
-                .unwrap();
-
-        let writes: Vec<_> = pd
-            .writes
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|&(_, _, ts)| ts)
-            .collect();
-        assert_eq!(writes, [100, 120, 135]);
-        assert_eq!(lease.pinned_safe_point, 135);
-        lease.close().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_online_snapshot_waits_to_pin_published_gc_safe_point() {
-        let id = txn_types::NULL_KEYSPACE_ID;
-        let pd = Arc::new(TestPdClient::new(1, false));
-        pd.set_bootstrap(true);
-        pd.advance_txn_safe_point(id, 20.into()).await.unwrap();
-        pd.advance_gc_safe_point(id, 10.into()).await.unwrap();
-
-        // Wait while the GC worker is resolving locks up to 20.
-        let acquire =
-            KeyspaceSafePointLease::pin_published_gc_safe_point(pd.clone(), id, "pack".into());
-        tokio::pin!(acquire);
-        assert!(futures::poll!(&mut acquire).is_pending());
-
-        // A second GC round can move the lower bound again before the next lease.
-        pd.advance_txn_safe_point(id, 30.into()).await.unwrap();
-        for gc_ts in [10, 15, 20, 25] {
-            pd.advance_gc_safe_point(id, gc_ts.into()).await.unwrap();
-            tokio::time::advance(SAFE_POINT_ACQUIRE_RETRY_INTERVAL).await;
-            assert!(futures::poll!(&mut acquire).is_pending());
-        }
-        pd.advance_gc_safe_point(id, 30.into()).await.unwrap();
-        let lease = tokio::time::timeout(2 * SAFE_POINT_ACQUIRE_RETRY_INTERVAL, acquire)
-            .await
-            .unwrap()
-            .unwrap();
-        let advance = || pd.advance_txn_safe_point(id, 40.into());
-        assert_eq!(advance().await.unwrap().1, 30.into());
-        lease.close().await;
-        assert_eq!(advance().await.unwrap().1, 40.into());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_capture_rejects_keyspace_v2_read_after_switch_to_unified_gc() {
-        let pd = Arc::new(TestPdClient::new(1, false));
-        pd.set_bootstrap(true);
-        pd.set_keyspace_gc_scopes([(1, true)]);
-        let lease =
-            KeyspaceSafePointLease::pin_published_gc_safe_point(pd.clone(), 1, "pack".into())
-                .await
-                .unwrap();
-        pd.set_keyspace_gc_scopes([(1, false)]);
-
-        let err = lease
-            .finish_capture(100, RestoreDeadline::after(SAFE_POINT_TTL).unwrap())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::PdError(pd_client::Error::Other(_))));
-        assert_eq!(*lease.renewal_target.lock().await, 0);
-        lease.close().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_capture_rejects_gc_progress_before_renewal_detects_lost_pin() {
-        let id = txn_types::NULL_KEYSPACE_ID;
-        let pd = Arc::new(TestPdClient::new(1, false));
-        pd.set_bootstrap(true);
-        let lease =
-            KeyspaceSafePointLease::pin_published_gc_safe_point(pd.clone(), id, "pack".into())
-                .await
-                .unwrap();
-        pd.remove_keyspace_service_safe_point(id, "pack".into())
-            .await
-            .unwrap();
-        pd.advance_txn_safe_point(id, 10.into()).await.unwrap();
-        lease.check_healthy().unwrap();
-        let err = lease
-            .finish_capture(100, RestoreDeadline::after(SAFE_POINT_TTL).unwrap())
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint { .. })
-        ));
-        assert_eq!(*lease.renewal_target.lock().await, 0);
-        lease.close().await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_capture_advances_lease_to_snapshot_ts_on_next_renewal() {
-        let id = txn_types::NULL_KEYSPACE_ID;
-        let pd = Arc::new(TestPdClient::new(1, false));
-        pd.set_bootstrap(true);
-        pd.advance_txn_safe_point(id, 100.into()).await.unwrap();
-        pd.advance_gc_safe_point(id, 100.into()).await.unwrap();
-        let lease =
-            KeyspaceSafePointLease::pin_published_gc_safe_point(pd.clone(), id, "pack".into())
-                .await
-                .unwrap();
-        assert!(matches!(
-            lease.check_capture_ts(99),
-            Err(Error::TsError(100, 99))
-        ));
-        lease.check_capture_ts(100).unwrap();
-        let advance = || pd.advance_txn_safe_point(id, 300.into());
-        lease
-            .finish_capture(200, RestoreDeadline::after(SAFE_POINT_TTL).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(advance().await.unwrap().1, 100.into());
-        for _ in 0..2 {
-            tokio::time::sleep(LEASE_RENEW_INTERVAL + Duration::from_secs(1)).await;
-            assert_eq!(advance().await.unwrap().1, 200.into());
-        }
-        lease.close().await;
-        assert_eq!(advance().await.unwrap().1, 300.into());
     }
 
     #[tokio::test(start_paused = true)]

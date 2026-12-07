@@ -60,23 +60,7 @@ pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
 const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
 
-// PD reports a shared-GC keyspace as UNKNOWN. Retrying on another leader
-// cannot make a V2 read valid for that keyspace.
-fn map_gc_safe_point_v2_read_error(err: grpcio::Error) -> Error {
-    match &err {
-        grpcio::Error::RpcFailure(status)
-            if status.code() == grpcio::RpcStatusCode::UNKNOWN
-                && status
-                    .message()
-                    .starts_with("[PD:gc:ErrGCOnInvalidKeyspace]") =>
-        {
-            Error::Other(err.into())
-        }
-        _ => map_gc_state_rpc_error(err),
-    }
-}
-
-fn map_gc_state_rpc_error(err: grpcio::Error) -> Error {
+fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
     match err {
         grpcio::Error::RpcFailure(status)
             if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED =>
@@ -108,7 +92,9 @@ impl futures::Stream for GcStatesReceiver {
         use std::task::Poll;
         match std::pin::Pin::new(&mut self.0).poll_next(cx) {
             Poll::Ready(Some(Ok(response))) => Poll::Ready(Some(decode_gc_states(response))),
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(map_gc_state_rpc_error(error)))),
+            Poll::Ready(Some(Err(error))) => {
+                Poll::Ready(Some(Err(map_get_all_keyspaces_gc_states_error(error))))
+            }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
@@ -1360,35 +1346,6 @@ impl PdClient for RpcClient {
             .execute()
     }
 
-    fn get_gc_safe_point_v2(&self, keyspace_id: u32) -> PdFuture<u64> {
-        let mut req = pdpb::GetGcSafePointV2Request::default();
-        req.set_header(self.header());
-        req.set_keyspace_id(keyspace_id);
-        let executor = move |client: &Client, req: pdpb::GetGcSafePointV2Request| {
-            let timer = PD_REQUEST_HISTOGRAM_VEC
-                .with_label_values(&["get_gc_safe_point_v2"])
-                .start_coarse_timer();
-            let handler = {
-                let inner = client.inner.rl();
-                inner
-                    .client_stub
-                    .get_gc_safe_point_v2_async_opt(&req, call_option_inner(&inner))
-            };
-            Box::pin(async move {
-                let _timer = timer;
-                let resp = handler
-                    .map_err(map_gc_safe_point_v2_read_error)?
-                    .await
-                    .map_err(map_gc_safe_point_v2_read_error)?;
-                check_resp_header(resp.get_header())?;
-                Ok(resp.get_safe_point())
-            }) as PdFuture<_>
-        };
-        self.pd_client
-            .request(req, executor, LEADER_CHANGE_RETRY)
-            .execute()
-    }
-
     fn watch_gc_states(&self) -> PdFuture<crate::GcStatesStream> {
         let client = self.pd_client.clone();
         let mut req = pdpb::WatchGcStatesRequest::default();
@@ -1408,7 +1365,7 @@ impl PdClient for RpcClient {
                 inner
                     .client_stub
                     .watch_gc_states_opt(&req, inner.target_info().call_option())
-                    .map_err(map_gc_state_rpc_error)?
+                    .map_err(map_get_all_keyspaces_gc_states_error)?
             };
             Ok(Box::pin(GcStatesReceiver(receiver)) as crate::GcStatesStream)
         })
@@ -1458,7 +1415,9 @@ impl PdClient for RpcClient {
                     })
             };
             Box::pin(async move {
-                let resp = handler.await.map_err(map_gc_state_rpc_error)?;
+                let resp = handler
+                    .await
+                    .map_err(map_get_all_keyspaces_gc_states_error)?;
                 PD_REQUEST_HISTOGRAM_VEC
                     .with_label_values(&["get_all_keyspaces_gc_states"])
                     .observe(duration_to_sec(start_time.saturating_elapsed()));
@@ -2165,28 +2124,16 @@ mod tests {
     }
 
     #[test]
-    fn test_gc_safe_point_v2_retry_policy() {
-        let status_error = |code, message: &str| {
-            map_gc_safe_point_v2_read_error(GrpcError::RpcFailure(RpcStatus::with_message(
-                code,
-                message.into(),
-            )))
-        };
-        let message = "[PD:gc:ErrGCOnInvalidKeyspace]keyspace-level GC is disabled";
-        assert!(!status_error(RpcStatusCode::UNKNOWN, message).retryable());
-        assert!(!status_error(RpcStatusCode::UNIMPLEMENTED, "").retryable());
-        assert!(status_error(RpcStatusCode::DEADLINE_EXCEEDED, message).retryable());
-        assert!(status_error(RpcStatusCode::UNKNOWN, "other PD failure").retryable());
-    }
-
-    #[test]
     fn test_get_all_keyspaces_gc_states_unimplemented_is_incompatible() {
         let err = GrpcError::RpcFailure(RpcStatus::with_message(
             RpcStatusCode::UNIMPLEMENTED,
             "unknown method GetAllKeyspacesGCStates".to_owned(),
         ));
 
-        assert!(matches!(map_gc_state_rpc_error(err), Error::Incompatible));
+        assert!(matches!(
+            map_get_all_keyspaces_gc_states_error(err),
+            Error::Incompatible
+        ));
     }
 
     #[test]
@@ -2196,7 +2143,7 @@ mod tests {
             "temporary unavailable".to_owned(),
         ));
 
-        match map_gc_state_rpc_error(err) {
+        match map_get_all_keyspaces_gc_states_error(err) {
             Error::Grpc(GrpcError::RpcFailure(status)) => {
                 assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
             }

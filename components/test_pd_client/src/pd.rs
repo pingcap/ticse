@@ -419,7 +419,7 @@ struct PdCluster {
 
     gc_safe_point: u64,
     gc_service_safe_points: HashMap<String, GcServiceSafePoint>,
-    keyspace_service_safe_points: HashMap<u32, HashMap<String, KeyspaceGcLease>>,
+    keyspace_service_safe_points: HashMap<u32, HashMap<String, GcServiceSafePoint>>,
     min_resolved_ts: u64,
     keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>,
     keyspace_gc_states: HashMap<u32, GcState>,
@@ -960,25 +960,20 @@ impl PdCluster {
         }
     }
 
-    fn gc_service_scope(&self, keyspace_id: u32) -> Result<u32> {
-        let info = self
-            .get_keyspace_info(keyspace_id)
-            .filter(|info| info.is_active)
-            .ok_or_else(|| {
-                Error::Other(format!("no active GC scope for keyspace {keyspace_id}").into())
-            })?;
-        Ok(if info.keyspace_level_gc_enabled {
-            keyspace_id
-        } else {
-            NULL_KEYSPACE_ID
-        })
-    }
-
     fn mut_gc_state(&mut self, keyspace_id: u32) -> Result<&mut GcState> {
-        if self.gc_service_scope(keyspace_id)? != keyspace_id {
-            return Err(Error::Other(
-                format!("keyspace {keyspace_id} uses unified GC; advance the shared GC scope")
+        if let Some(keyspace_info) = self.get_keyspace_info(keyspace_id) {
+            if !keyspace_info.is_active {
+                return Err(Error::Other(
+                    format!(
+                        "keyspace {} (\"{}\") is not in an active state",
+                        keyspace_id, keyspace_info.name
+                    )
                     .into(),
+                ));
+            }
+        } else {
+            return Err(Error::Other(
+                format!("keyspace id {} not found", keyspace_id).into(),
             ));
         }
 
@@ -993,16 +988,9 @@ impl PdCluster {
         keyspace_id: u32,
         target: TimeStamp,
     ) -> Result<(TimeStamp, TimeStamp)> {
-        let limit = self
-            .keyspace_service_safe_points
-            .get_mut(&keyspace_id)
-            .and_then(|services| {
-                services.retain(|_, lease| lease.is_active());
-                services.values().map(|lease| lease.safe_point).min()
-            });
+        // TODO: Check GC barriers which is not yet implement here.
         let state = self.mut_gc_state(keyspace_id)?;
-        let old_txn_safe_point = state.txn_safe_point;
-        let new_txn_safe_point = limit.map_or(target, |ts| target.min(ts.into()));
+        let (old_txn_safe_point, new_txn_safe_point) = (state.txn_safe_point, target);
         if target < state.txn_safe_point {
             return Err(Error::Other("decreasing txn safe point".into()));
         }
@@ -1047,24 +1035,15 @@ impl PdCluster {
     }
 
     fn get_all_keyspace_gc_states(&self) -> HashMap<u32, GcState> {
-        self.get_all_keyspaces()
-            .into_iter()
-            .filter(|(_, info)| info.is_active)
-            .map(|(id, info)| {
-                let state = if id == NULL_KEYSPACE_ID || info.keyspace_level_gc_enabled {
-                    self.keyspace_gc_states
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_else(|| GcState::default(id))
-                } else {
-                    // PD lists a unified member's GC mode; its watermarks belong to the null scope.
-                    let mut member = GcState::default(id);
-                    member.is_keyspace_level_gc = false;
-                    member
-                };
-                (id, state)
-            })
-            .collect()
+        let keyspaces = self.get_all_keyspaces();
+        let mut keyspace_gc_states = self.keyspace_gc_states.clone();
+        keyspace_gc_states.retain(|id, _| keyspaces.get(id).is_some_and(|v| v.is_active));
+        for (id, keyspace_info) in keyspaces {
+            if keyspace_info.is_active && !keyspace_gc_states.contains_key(&id) {
+                keyspace_gc_states.insert(id, GcState::default(id));
+            }
+        }
+        keyspace_gc_states
     }
 
     fn update_keyspace_service_safe_point(
@@ -1072,36 +1051,44 @@ impl PdCluster {
         keyspace_id: u32,
         service: String,
         safe_point: TimeStamp,
-        ttl: Duration,
+        remove: bool,
     ) -> Result<u64> {
-        let keyspace_id = self.gc_service_scope(keyspace_id)?;
-        let txn_safe_point = self.mut_gc_state(keyspace_id)?.txn_safe_point.into_inner();
+        let gc_safe_point = self.mut_gc_state(keyspace_id)?.gc_safe_point.into_inner();
         let service_safe_points = self
             .keyspace_service_safe_points
             .entry(keyspace_id)
             .or_default();
-        service_safe_points.retain(|_, lease| lease.is_active());
-        if ttl.is_zero() {
+        if remove {
             service_safe_points.remove(&service);
         } else {
             let safe_point = safe_point.into_inner();
-            if safe_point < txn_safe_point {
+            if safe_point < gc_safe_point {
                 return Err(Error::UnsafeServiceGcSafePoint {
                     requested: safe_point.into(),
-                    current_minimal: txn_safe_point.into(),
+                    current_minimal: gc_safe_point.into(),
                 });
             }
+            if let Some(current) = service_safe_points.get(&service) {
+                if safe_point < current.safe_point {
+                    return Err(Error::UnsafeServiceGcSafePoint {
+                        requested: safe_point.into(),
+                        current_minimal: current.safe_point.into(),
+                    });
+                }
+            }
             service_safe_points.insert(
-                service,
-                KeyspaceGcLease {
+                service.clone(),
+                GcServiceSafePoint {
+                    service,
                     safe_point,
-                    renewed_at: tokio::time::Instant::now(),
-                    ttl,
                 },
             );
         }
-        // PD reports the transaction safe point after setting or removing the barrier.
-        Ok(txn_safe_point)
+        Ok(service_safe_points
+            .values()
+            .map(|service| service.safe_point)
+            .min()
+            .unwrap_or(gc_safe_point))
     }
 
     fn update_gc_service_safe_point(
@@ -1267,18 +1254,6 @@ pub struct TestPdClient {
 struct SchedulingDenyRule {
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
     valid_until: StdInstant,
-}
-
-struct KeyspaceGcLease {
-    safe_point: u64,
-    renewed_at: tokio::time::Instant,
-    ttl: Duration,
-}
-
-impl KeyspaceGcLease {
-    fn is_active(&self) -> bool {
-        self.renewed_at.elapsed() < self.ttl
-    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -1842,31 +1817,6 @@ impl TestPdClient {
 
     pub fn get_gc_service_safe_points(&self) -> Vec<GcServiceSafePoint> {
         self.cluster.rl().get_gc_service_safe_points()
-    }
-
-    /// Install enabled `ks{id}` keyspaces from (ID, keyspace-level GC enabled)
-    /// pairs. The null keyspace is always available for unified GC.
-    pub fn set_keyspace_gc_scopes(&self, scopes: impl IntoIterator<Item = (u32, bool)>) {
-        let infos = scopes
-            .into_iter()
-            .chain(std::iter::once((NULL_KEYSPACE_ID, false)))
-            .map(|(id, keyspace_level_gc_enabled)| {
-                (
-                    id,
-                    KeyspaceInfo {
-                        id,
-                        name: if id == NULL_KEYSPACE_ID {
-                            String::new()
-                        } else {
-                            format!("ks{id}")
-                        },
-                        keyspace_level_gc_enabled,
-                        is_active: true,
-                    },
-                )
-            })
-            .collect();
-        self.set_keyspace_info_provider(Some(Arc::new(MockKeyspaceInfoProvider(infos))));
     }
 
     pub fn get_min_resolved_ts(&self) -> u64 {
@@ -2535,22 +2485,6 @@ impl PdClient for TestPdClient {
         ))
     }
 
-    fn get_gc_safe_point_v2(&self, keyspace_id: u32) -> PdFuture<u64> {
-        let result = self.check_bootstrap().and_then(|_| {
-            let cluster = self.cluster.rl();
-            if cluster.gc_service_scope(keyspace_id)? != keyspace_id {
-                return Err(Error::Other(
-                    format!("keyspace {keyspace_id} uses unified GC").into(),
-                ));
-            }
-            Ok(cluster
-                .keyspace_gc_states
-                .get(&keyspace_id)
-                .map_or(0, |state| state.gc_safe_point.into_inner()))
-        });
-        Box::pin(ready(result))
-    }
-
     fn watch_gc_states(&self) -> PdFuture<pd_client::GcStatesStream> {
         if let Err(error) = self.check_bootstrap() {
             return Box::pin(err(error));
@@ -2742,7 +2676,7 @@ impl PdClient for TestPdClient {
             keyspace_id,
             name,
             safe_point,
-            ttl,
+            ttl.is_zero(),
         )))
     }
 
@@ -3114,21 +3048,21 @@ pub trait KeyspaceInfoProvider: Send + Sync {
     }
 }
 
-struct MockKeyspaceInfoProvider(HashMap<u32, KeyspaceInfo>);
-
-impl KeyspaceInfoProvider for MockKeyspaceInfoProvider {
-    fn get_all_keyspaces(&self) -> HashMap<u32, KeyspaceInfo> {
-        self.0.clone()
-    }
-
-    fn get_keyspace_info(&self, keyspace_id: u32) -> Option<KeyspaceInfo> {
-        self.0.get(&keyspace_id).cloned()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct MockKeyspaceInfoProvider(HashMap<u32, KeyspaceInfo>);
+
+    impl KeyspaceInfoProvider for MockKeyspaceInfoProvider {
+        fn get_all_keyspaces(&self) -> HashMap<u32, KeyspaceInfo> {
+            self.0.clone()
+        }
+
+        fn get_keyspace_info(&self, keyspace_id: u32) -> Option<KeyspaceInfo> {
+            self.0.get(&keyspace_id).cloned()
+        }
+    }
 
     #[test]
     fn test_scan_regions() {
@@ -3246,42 +3180,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_keyspace_gc_leases_expire_after_their_last_renewal() {
-        let pd = TestPdClient::new(1, false);
-        pd.set_bootstrap(true);
-        let scope = NULL_KEYSPACE_ID;
-        let register = |name: &str, ts: u64, seconds| {
-            pd.update_keyspace_service_safe_point(
-                scope,
-                name.to_owned(),
-                ts.into(),
-                Duration::from_secs(seconds),
-            )
-        };
-        let advance = || pd.advance_txn_safe_point(scope, 30.into());
-
-        register("pack", 10, 5).await.unwrap();
-        register("other", 20, 12).await.unwrap();
-        tokio::time::advance(Duration::from_secs(3)).await;
-        register("pack", 10, 5).await.unwrap();
-
-        // The renewal keeps the pack lease past its original expiry at t=5.
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert_eq!(advance().await.unwrap().1, 10.into());
-
-        // At t=8 registration reports the last advance. Only the surviving lease limits
-        // the next one.
-        tokio::time::advance(Duration::from_secs(3)).await;
-        assert_eq!(register("probe", 30, 1).await.unwrap(), 10);
-        assert_eq!(advance().await.unwrap().1, 20.into());
-
-        // At t=12 GC can advance without an explicit lease removal.
-        tokio::time::advance(Duration::from_secs(4)).await;
-        assert_eq!(advance().await.unwrap().1, 30.into());
-    }
-
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn test_gc_states() {
         let keyspaces = MockKeyspaceInfoProvider(
             vec![
@@ -3319,43 +3218,64 @@ mod tests {
         pd_client.set_bootstrap(true);
         pd_client.set_keyspace_info_provider(Some(Arc::new(keyspaces)));
 
-        // Services can replace their lease with any point at or above the txn safe
-        // point.
-        for (service, point) in [
-            ("service-1", 5),
-            ("service-2", 8),
-            ("service-1", 7),
-            ("service-1", 6),
-        ] {
-            assert_eq!(
-                pd_client
-                    .update_keyspace_service_safe_point(
-                        1,
-                        service.to_owned(),
-                        TimeStamp::new(point),
-                        Duration::from_secs(60),
-                    )
-                    .await
-                    .unwrap(),
-                0,
-            );
-        }
-        let advance = || pd_client.advance_txn_safe_point(1, 20.into());
-        assert_eq!(advance().await.unwrap().1, 6.into());
+        assert_eq!(
+            pd_client
+                .update_keyspace_service_safe_point(
+                    1,
+                    "service-1".to_string(),
+                    5.into(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            pd_client
+                .update_keyspace_service_safe_point(
+                    1,
+                    "service-2".to_string(),
+                    8.into(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            pd_client
+                .update_keyspace_service_safe_point(
+                    1,
+                    "service-1".to_string(),
+                    7.into(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap(),
+            7
+        );
+        pd_client
+            .update_keyspace_service_safe_point(
+                1,
+                "service-1".to_string(),
+                6.into(),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap_err();
         assert_eq!(
             pd_client
                 .remove_keyspace_service_safe_point(1, "service-1".to_string())
                 .await
                 .unwrap(),
-            6
+            8
         );
-        assert_eq!(advance().await.unwrap().1, 8.into());
         assert_eq!(
             pd_client
                 .remove_keyspace_service_safe_point(1, "service-2".to_string())
                 .await
                 .unwrap(),
-            8
+            0
         );
         pd_client
             .update_keyspace_service_safe_point(
@@ -3381,52 +3301,19 @@ mod tests {
             .await
             .unwrap();
 
-        // Only the shared scope can advance a unified member's watermarks.
         pd_client
             .advance_txn_safe_point(0, 20.into())
             .await
-            .unwrap_err();
-        pd_client
-            .advance_gc_safe_point(0, TimeStamp::zero())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            pd_client
-                .get_gc_safe_point_v2(NULL_KEYSPACE_ID)
-                .await
-                .unwrap(),
-            8
-        );
-
-        // A lease registered by the member pins the shared scope until expiry.
-        let ttl = Duration::from_secs(5);
-        pd_client
-            .update_keyspace_service_safe_point(0, "pack".into(), 10.into(), ttl)
-            .await
             .unwrap();
-        let advance_shared = || pd_client.advance_txn_safe_point(NULL_KEYSPACE_ID, 20.into());
-        assert_eq!(advance_shared().await.unwrap().1, 10.into());
-        tokio::time::advance(ttl).await;
-        assert_eq!(advance_shared().await.unwrap().1, 20.into());
+        // Txn safe point never decreases.
         pd_client
-            .advance_gc_safe_point(NULL_KEYSPACE_ID, 20.into())
-            .await
-            .unwrap();
-        assert_eq!(
-            pd_client
-                .get_gc_safe_point_v2(NULL_KEYSPACE_ID)
-                .await
-                .unwrap(),
-            20
-        );
-
-        // Neither shared watermark can decrease.
-        pd_client
-            .advance_txn_safe_point(NULL_KEYSPACE_ID, 15.into())
+            .advance_txn_safe_point(0, 15.into())
             .await
             .unwrap_err();
+        pd_client.advance_gc_safe_point(0, 20.into()).await.unwrap();
+        // GC safe point never decreases either.
         pd_client
-            .advance_gc_safe_point(NULL_KEYSPACE_ID, 15.into())
+            .advance_gc_safe_point(0, 15.into())
             .await
             .unwrap_err();
 
@@ -3448,13 +3335,38 @@ mod tests {
         let cluster_gc_states = pd_client.get_all_keyspaces_gc_states().await.unwrap();
         // Inactive keyspace (2) won't be collected.
         assert_eq!(cluster_gc_states.keyspace_gc_states.len(), 3);
-        let shared = &cluster_gc_states.keyspace_gc_states[&NULL_KEYSPACE_ID];
-        assert_eq!(shared.txn_safe_point, 20.into());
-        assert_eq!(shared.gc_safe_point, 20.into());
-        let member = &cluster_gc_states.keyspace_gc_states[&0];
-        assert!(!member.is_keyspace_level_gc);
-        assert_eq!(member.txn_safe_point, TimeStamp::zero());
-        assert_eq!(member.gc_safe_point, TimeStamp::zero());
+        assert_eq!(
+            cluster_gc_states
+                .keyspace_gc_states
+                .get(&NULL_KEYSPACE_ID)
+                .unwrap()
+                .txn_safe_point,
+            10.into()
+        );
+        assert_eq!(
+            cluster_gc_states
+                .keyspace_gc_states
+                .get(&NULL_KEYSPACE_ID)
+                .unwrap()
+                .gc_safe_point,
+            8.into()
+        );
+        assert_eq!(
+            cluster_gc_states
+                .keyspace_gc_states
+                .get(&0)
+                .unwrap()
+                .txn_safe_point,
+            20.into()
+        );
+        assert_eq!(
+            cluster_gc_states
+                .keyspace_gc_states
+                .get(&0)
+                .unwrap()
+                .gc_safe_point,
+            20.into()
+        );
         assert_eq!(
             cluster_gc_states
                 .keyspace_gc_states
