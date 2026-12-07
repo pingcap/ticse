@@ -70,7 +70,7 @@ pub(super) struct RegionTrace {
 impl RegionTrace {
     pub(super) fn from_region(region: &Region) -> Self {
         if region.get_region_epoch().get_version() == 0 {
-            return Self::unknown(region.id);
+            return Self::with_version(region.id, 0);
         }
         Self {
             id: region.id,
@@ -118,6 +118,13 @@ impl RegionTrace {
         )
     }
 
+    pub(super) fn with_version(id: u64, version: u64) -> Self {
+        Self {
+            version: Some(version),
+            ..Self::unknown(id)
+        }
+    }
+
     pub(super) fn unknown(id: u64) -> Self {
         Self {
             id,
@@ -154,6 +161,17 @@ impl RecoveryDependency {
             parent: RegionTrace::from_change_set(cs.get_parent()),
             dependent: RegionTrace::from_change_set(cs),
         })
+    }
+
+    pub(super) fn split_dependency(self) -> rfengine::SplitDependency {
+        rfengine::SplitDependency {
+            parent_id: self.parent.id,
+            dependent_id: self.dependent.id,
+            parent_version: self
+                .parent
+                .version
+                .expect("a split dependency requires its parent version"),
+        }
     }
 
     pub(super) fn log(self, store_id: u64, phase: &str, cause: &str) {

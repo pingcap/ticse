@@ -288,10 +288,11 @@ impl Engine {
                     let prefix = v.chunk();
                     let mut del_prefixes = DeletePrefixes::new_with_keyspace_id(shard.keyspace_id);
                     del_prefixes.merge_prefix_in_place(prefix);
-                    if del_prefixes
-                        .inner_delete_bounds()
-                        .any(|bound| mem_tbl.has_data_in_bound(bound))
-                    {
+                    if del_prefixes.inner_delete_bounds().any(|bound| {
+                        mem_tbl
+                            .has_data_in_bound(bound)
+                            .expect("check delete-prefix range during committed apply")
+                    }) {
                         info!(
                             "{} kvengine::write set_switch_mem_table for del_prefixes, prefix {:?}",
                             shard.tag(),

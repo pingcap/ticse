@@ -277,12 +277,12 @@ impl SkipList {
 
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         let mut iter = self.new_iterator(false);
-        iter.rewind();
+        iter.rewind().expect("in-memory skiplist navigation");
         if iter.valid() && iter.key() < start {
             return true;
         }
         let mut rev_iter = self.new_iterator(true);
-        rev_iter.rewind();
+        rev_iter.rewind().expect("in-memory skiplist navigation");
         if rev_iter.valid() && rev_iter.key() >= end {
             return true;
         }
@@ -389,7 +389,9 @@ impl SkipListCore {
                     || snap
                         .map(|snap| {
                             !snap.is_cf_sync(cf)
-                                || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
+                                || snap
+                                    .contains_in_older_table(InnerKey::from_inner_buf(key), cf)
+                                    .expect("determine tombstone retention during committed apply")
                         })
                         .unwrap_or_default()
                 {
@@ -957,36 +959,39 @@ impl SkIterator {
 }
 
 impl Iterator for SkIterator {
-    fn next(&mut self) {
+    fn next(&mut self) -> crate::table::Result<()> {
         if self.reversed {
             self.next_backward()
         } else {
             self.next_forward()
         }
+        Ok(())
     }
 
-    fn next_version(&mut self) -> bool {
+    fn next_version(&mut self) -> crate::table::Result<bool> {
         if self.val_list_idx + 1 < self.val_list.len() {
             self.set_value_list_idx(self.val_list_idx + 1);
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
-    fn rewind(&mut self) {
+    fn rewind(&mut self) -> crate::table::Result<()> {
         if self.reversed {
             self.seek_to_last()
         } else {
             self.seek_to_first()
         }
+        Ok(())
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
+    fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
         if self.reversed {
             self.seek_for_prev(key.deref())
         } else {
             self.seek_for_next(key.deref())
         }
+        Ok(())
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -1046,7 +1051,7 @@ mod tests {
         assert_eq!(it.valid(), false);
         it.seek_to_last();
         assert_eq!(it.valid(), false);
-        it.seek(InnerKey::from_inner_buf(key));
+        it.seek(InnerKey::from_inner_buf(key)).unwrap();
         assert_eq!(it.valid(), false);
     }
 
@@ -1300,11 +1305,11 @@ mod tests {
             l.put_batch_impl(&mut wb, None, 0);
         }
         let mut it = l.new_iterator(false);
-        it.rewind();
+        it.rewind().unwrap();
         for i in 0..n {
             assert_eq!(it.key().deref(), new_key(i).as_bytes());
             assert_eq!(it.value().get_value(), new_value(i).as_bytes());
-            it.next();
+            it.next().unwrap();
         }
         assert_eq!(it.valid(), false);
     }
@@ -1332,7 +1337,7 @@ mod tests {
         for i in (0..n).rev() {
             assert_eq!(it.valid(), true);
             assert_eq!(it.value().get_value(), new_value(i).as_bytes());
-            it.next();
+            it.next().unwrap();
         }
         assert_eq!(it.valid(), false);
     }
@@ -1363,19 +1368,23 @@ mod tests {
         assert_eq!(it.valid(), true);
         assert_eq!(it.value().get_value(), "01000".as_bytes());
 
-        it.seek(InnerKey::from_inner_buf("01000".as_bytes()));
+        it.seek(InnerKey::from_inner_buf("01000".as_bytes()))
+            .unwrap();
         assert_eq!(it.valid(), true);
         assert_eq!(it.value().get_value(), "01000".as_bytes());
 
-        it.seek(InnerKey::from_inner_buf("01005".as_bytes()));
+        it.seek(InnerKey::from_inner_buf("01005".as_bytes()))
+            .unwrap();
         assert_eq!(it.valid(), true);
         assert_eq!(it.value().get_value(), "01010".as_bytes());
 
-        it.seek(InnerKey::from_inner_buf("01010".as_bytes()));
+        it.seek(InnerKey::from_inner_buf("01010".as_bytes()))
+            .unwrap();
         assert_eq!(it.valid(), true);
         assert_eq!(it.value().get_value(), "01010".as_bytes());
 
-        it.seek(InnerKey::from_inner_buf("99999".as_bytes()));
+        it.seek(InnerKey::from_inner_buf("99999".as_bytes()))
+            .unwrap();
         assert_eq!(it.valid(), false);
 
         // try seek for prev
@@ -1441,7 +1450,7 @@ mod tests {
             cnt_got += 1;
             last_key.truncate(0);
             last_key.extend_from_slice(it.key().deref());
-            it.next();
+            it.next().unwrap();
         }
         assert_eq!(cnt, cnt_got);
     }
@@ -1491,10 +1500,10 @@ mod tests {
         }
         let mut cnt = 0;
         let mut it = l.new_iterator(false);
-        it.rewind();
+        it.rewind().unwrap();
         while it.valid() {
             cnt += 1;
-            it.next();
+            it.next().unwrap();
         }
         assert_eq!(cnt, 900);
     }
@@ -1660,7 +1669,7 @@ mod tests {
 
         // Verify values through iterator
         let mut it = l.new_iterator(false);
-        it.rewind();
+        it.rewind().unwrap();
 
         for i in 0..num_large_values * 2 {
             assert!(it.valid(), "Iterator became invalid at i={}", i);
@@ -1691,7 +1700,7 @@ mod tests {
                 assert_eq!(value_bytes, expected_value.as_bytes());
             }
 
-            it.next();
+            it.next().unwrap();
         }
         assert!(!it.valid(), "Iterator should be invalid after all elements");
 

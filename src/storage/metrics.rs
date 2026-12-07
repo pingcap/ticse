@@ -2,7 +2,12 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 //! Prometheus metrics for storage functionality.
 
-use std::{cell::RefCell, mem, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    mem,
+    sync::Arc,
+    time::Duration,
+};
 
 use collections::HashMap;
 use kvproto::{kvrpcpb::KeyRange, pdpb::QueryKind};
@@ -10,7 +15,7 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, util::build_key_range};
+use raftstore::store::{ReadStats, RegionPeerId, util::build_key_range};
 use txn_types::Key;
 
 use crate::{
@@ -32,12 +37,22 @@ thread_local! {
             read_stats_window_start: tikv_util::time::Instant::now_coarse(),
         }
     );
+    static TLS_HAS_READ_STATS_TICKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks workers whose ticker owns the read statistics reporting window.
+pub(crate) fn set_tls_has_read_stats_ticker(enabled: bool) {
+    TLS_HAS_READ_STATS_TICKER.with(|flag| flag.set(enabled));
+}
+
+pub(crate) fn tls_has_read_stats_ticker() -> bool {
+    TLS_HAS_READ_STATS_TICKER.with(Cell::get)
 }
 
 /// Defers a query observation until its flow statistics are available.
 /// Dropping the guard still records the attempted query.
 pub(crate) struct ReadQueryGuard<'a> {
-    region_id: u64,
+    peer: RegionPeerId,
     key_ranges: Option<QueryRanges<'a>>,
     kind: QueryKind,
 }
@@ -48,17 +63,17 @@ enum QueryRanges<'a> {
 }
 
 impl<'a> ReadQueryGuard<'a> {
-    pub(crate) fn new(region_id: u64, key_range: KeyRange, kind: QueryKind) -> Self {
+    pub(crate) fn new(peer: RegionPeerId, key_range: KeyRange, kind: QueryKind) -> Self {
         Self {
-            region_id,
+            peer,
             key_ranges: Some(QueryRanges::One(key_range)),
             kind,
         }
     }
 
-    pub(crate) fn new_batch(region_id: u64, keys: &'a [Key], kind: QueryKind) -> Self {
+    pub(crate) fn new_batch(peer: RegionPeerId, keys: &'a [Key], kind: QueryKind) -> Self {
         Self {
-            region_id,
+            peer,
             key_ranges: Some(QueryRanges::Batch(keys)),
             kind,
         }
@@ -73,15 +88,13 @@ impl<'a> ReadQueryGuard<'a> {
             return;
         };
         match key_ranges {
-            QueryRanges::One(key_range) => {
-                tls_collect_query_range(self.region_id, key_range, self.kind)
-            }
+            QueryRanges::One(key_range) => tls_collect_query_range(self.peer, key_range, self.kind),
             QueryRanges::Batch(keys) => {
                 let key_ranges = keys
                     .iter()
                     .map(|key| build_key_range(key.as_encoded(), key.as_encoded(), false))
                     .collect();
-                tls_collect_query_batch(self.region_id, key_ranges, self.kind)
+                tls_collect_query_batch(self.peer, key_ranges, self.kind)
             }
         }
     }
@@ -127,6 +140,9 @@ pub fn tls_flush<R: FlowStatsReporter>(reporter: &R) {
 const SYNC_READ_STATS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) fn tls_maybe_take_sync_read_stats() -> Option<ReadStats> {
+    if tls_has_read_stats_ticker() {
+        return None;
+    }
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         let now = tikv_util::time::Instant::now_coarse();
@@ -160,7 +176,7 @@ pub fn tls_collect_scan_details(cmd: CommandKind, stats: &Statistics) {
 }
 
 pub fn tls_collect_read_flow(
-    region_id: u64,
+    peer: RegionPeerId,
     start: Option<&[u8]>,
     end: Option<&[u8]>,
     statistics: &Statistics,
@@ -169,7 +185,7 @@ pub fn tls_collect_read_flow(
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         m.local_read_stats.add_flow(
-            region_id,
+            peer,
             buckets,
             start,
             end,
@@ -180,42 +196,49 @@ pub fn tls_collect_read_flow(
 }
 
 pub fn tls_collect_query(
-    region_id: u64,
+    peer: RegionPeerId,
     start_key: &[u8],
     end_key: &[u8],
     reverse_scan: bool,
     kind: QueryKind,
 ) {
     tls_collect_query_range(
-        region_id,
+        peer,
         build_key_range(start_key, end_key, reverse_scan),
         kind,
     );
 }
 
-fn tls_collect_query_range(region_id: u64, key_range: KeyRange, kind: QueryKind) {
+fn tls_collect_query_range(peer: RegionPeerId, key_range: KeyRange, kind: QueryKind) {
     TLS_STORAGE_METRICS.with(|m| {
         m.borrow_mut()
             .local_read_stats
-            .add_query_num(region_id, key_range, kind);
+            .add_query_num(peer, key_range, kind);
     });
 }
 
-pub fn tls_collect_query_batch(region_id: u64, key_ranges: Vec<KeyRange>, kind: QueryKind) {
+pub fn tls_collect_query_batch(peer: RegionPeerId, key_ranges: Vec<KeyRange>, kind: QueryKind) {
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         m.local_read_stats
-            .add_query_num_batch(region_id, key_ranges, kind);
+            .add_query_num_batch(peer, key_ranges, kind);
     });
 }
 
 /// Adds query counts to the current TLS reporting window without sampling
 /// ranges.
-pub fn tls_collect_query_count(region_id: u64, kind: QueryKind, query_num: u64) {
+pub fn tls_collect_query_count(peer: RegionPeerId, kind: QueryKind, query_num: u64) {
     TLS_STORAGE_METRICS.with(|m| {
         m.borrow_mut()
             .local_read_stats
-            .add_query_count(region_id, kind, query_num);
+            .add_query_count(peer, kind, query_num);
+    });
+}
+
+#[cfg(test)]
+fn backdate_tls_read_stats_window_for_test(age: Duration) {
+    TLS_STORAGE_METRICS.with(|m| {
+        m.borrow_mut().read_stats_window_start = tikv_util::time::Instant::now_coarse() - age;
     });
 }
 
@@ -224,6 +247,7 @@ mod tests {
     use super::*;
 
     fn reset_tls_storage_metrics() {
+        set_tls_has_read_stats_ticker(false);
         TLS_STORAGE_METRICS.with(|m| {
             *m.borrow_mut() = StorageLocalMetrics {
                 local_scan_details: HashMap::default(),
@@ -235,22 +259,21 @@ mod tests {
 
     #[test]
     fn test_take_sync_read_stats_preserves_complete_observation() {
+        let peer = RegionPeerId::new(1, 2);
         reset_tls_storage_metrics();
+        let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
 
         for _ in 0..4 {
-            tls_collect_query(1, b"a", b"z", false, QueryKind::Get);
+            tls_collect_query(peer, b"a", b"z", false, QueryKind::Get);
         }
         let mut statistics = Statistics::default();
         statistics.write.flow_stats.read_keys = 3;
         statistics.write.flow_stats.read_bytes = 128;
-        tls_collect_read_flow(1, Some(b"a"), Some(b"z"), &statistics, None);
+        tls_collect_read_flow(peer, Some(b"a"), Some(b"z"), &statistics, None);
 
-        TLS_STORAGE_METRICS.with(|m| {
-            m.borrow_mut().read_stats_window_start =
-                tikv_util::time::Instant::now_coarse() - Duration::from_secs(2);
-        });
+        backdate_tls_read_stats_window_for_test(Duration::from_secs(2));
         let read_stats = tls_maybe_take_sync_read_stats().unwrap();
-        let region_info = &read_stats.region_infos[&1];
+        let region_info = &read_stats.region_infos[&peer];
 
         assert_eq!(region_info.query_stats.get_read_query_num(), 4);
         assert!(region_info.get_read_qps() <= 2);
@@ -264,17 +287,57 @@ mod tests {
         assert_eq!(region_info.flow.read_keys, 3);
         assert_eq!(region_info.flow.read_bytes, 128);
         assert!(tls_maybe_take_sync_read_stats().is_none());
+    }
 
+    #[test]
+    fn test_read_stats_ticker_keeps_window_and_buckets_until_flush() {
+        let peer = RegionPeerId::new(1, 2);
         reset_tls_storage_metrics();
+        let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
+        set_tls_has_read_stats_ticker(true);
+        backdate_tls_read_stats_window_for_test(Duration::from_secs(2));
+        let window = || TLS_STORAGE_METRICS.with(|m| m.borrow().read_stats_window_start);
+        let window_start = window();
+
+        assert!(tls_maybe_take_sync_read_stats().is_none());
+        assert_eq!(window(), window_start);
+
+        let mut region = kvproto::metapb::Region::default();
+        region.set_id(1);
+        let buckets = Arc::new(BucketMeta::new(
+            &region,
+            vec![b"a".to_vec(), b"z".to_vec()],
+            1024,
+        ));
+        tls_collect_query(peer, b"b", b"d", false, QueryKind::Scan);
+        let mut statistics = Statistics::default();
+        statistics.write.flow_stats.read_keys = 3;
+        statistics.write.flow_stats.read_bytes = 128;
+        tls_collect_read_flow(peer, Some(b"b"), Some(b"d"), &statistics, Some(&buckets));
+
+        assert!(tls_maybe_take_sync_read_stats().is_none());
+        TLS_STORAGE_METRICS.with(|m| {
+            let metrics = m.borrow();
+            assert_eq!(metrics.read_stats_window_start, window_start);
+            let stats = &metrics.local_read_stats;
+            assert_eq!(
+                stats.region_infos[&peer].query_stats.get_read_query_num(),
+                1
+            );
+            assert_eq!(stats.region_buckets[&peer].stats.read_keys, [3]);
+            assert_eq!(stats.region_buckets[&peer].stats.read_bytes, [128]);
+        });
     }
 
     #[test]
     fn test_read_query_guard_records_once_on_record_or_drop() {
+        let peer = RegionPeerId::new(1, 2);
         reset_tls_storage_metrics();
+        let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
 
-        ReadQueryGuard::new(1, build_key_range(b"a", b"b", false), QueryKind::Get).record();
+        ReadQueryGuard::new(peer, build_key_range(b"a", b"b", false), QueryKind::Get).record();
         drop(ReadQueryGuard::new(
-            1,
+            peer,
             build_key_range(b"b", b"c", false),
             QueryKind::Get,
         ));
@@ -282,22 +345,20 @@ mod tests {
             Key::from_encoded(b"c".to_vec()),
             Key::from_encoded(b"d".to_vec()),
         ];
-        ReadQueryGuard::new_batch(1, &batch_keys, QueryKind::Get).record();
+        ReadQueryGuard::new_batch(peer, &batch_keys, QueryKind::Get).record();
         let dropped_batch_keys = vec![Key::from_encoded(b"e".to_vec())];
         drop(ReadQueryGuard::new_batch(
-            1,
+            peer,
             &dropped_batch_keys,
             QueryKind::Get,
         ));
 
         TLS_STORAGE_METRICS.with(|m| {
             let metrics = m.borrow();
-            let region_info = &metrics.local_read_stats.region_infos[&1];
+            let region_info = &metrics.local_read_stats.region_infos[&peer];
             assert_eq!(region_info.query_stats.get_read_query_num(), 5);
             assert_eq!(region_info.key_ranges.len(), 5);
         });
-
-        reset_tls_storage_metrics();
     }
 }
 

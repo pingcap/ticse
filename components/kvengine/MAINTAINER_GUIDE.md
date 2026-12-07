@@ -460,6 +460,8 @@ Why:
 
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
+- Row point reads and range probes carry misses, empty ranges and absent
+  conflicts in the successful `Result` value.
 - Sample the published write sequence around `ShardData` acquisition and retry
   if it changes. Otherwise a concurrent switch can pair an old sequence with a
   new empty writable generation, whose zero watermark cannot reveal that write.
@@ -622,7 +624,8 @@ Why:
   [BlockIterator](src/table/sstable/block_iterator.rs) owns the loaded body,
   parsing and cursor; table navigation uses block operations, not byte offsets.
 - ConcatIterator stitches files in a level that are already non-overlapping.
-- MergeIterator merges multiple sorted iterators into one stream.
+- MergeIterator merges multiple sorted iterators into one stream. Navigation
+  returns a `Result`; discard the cursor on error because a child may have moved.
 
 ### 9.2 Version Iteration
 
@@ -1364,6 +1367,24 @@ Why:
 
 - Vector index includes versions and nulls bitmap to represent deletions.
 - SnapVersion tracks the visibility horizon for the index.
+- Vector hit projection selects the newest version of each handle at or before `read_ts`,
+  retaining delete markers for outer MVCC filtering. L0/L1 files beyond the
+  index SnapVersion are excluded; L2 files remain snapshot-pinned.
+- ANN selection retains its existing top-k policy; filter its selected hits
+  against the owning snapshot's half-open inner row-key range before projection.
+  A split can retain a shared index while dropping the other child's base files.
+  Columnar GC can also remove the last physical row for an indexed handle.
+  Projection skips exact misses and keeps ANN values aligned with matched rows.
+- Sorted hits prune files by inclusive key bounds, then append selected physical
+  rows directly from per-file column packs, coalescing contiguous runs. Only
+  files with selected rows acquire accessors. Accessors retain their pack across
+  batches while the file can supply later hits.
+  Exhausted files release buffers immediately after their final selected run,
+  including when winners from overlapping files interleave. A single synchronous
+  source reuses its full table reader with exact handle checks. Column IO runs on
+  the caller's executor with bounded concurrency.
+- Pack segment-cache refills invalidate the old cache range before awaiting IO,
+  so partial writes cannot publish modified bytes under the previous identity.
 
 Why:
 
@@ -1799,7 +1820,7 @@ Why:
   while reads already holding loading locks and full quota finish; later reads
   do not extend that batch. After a final reclaim, exhaustion aborts at the handler
   boundary, releasing request guards and returning a retryable quota error
-  instead of returning an error into infallible SST iterators. Legacy synchronous
+  before SST block navigation. Legacy synchronous
   reads retain their quota wait. RSS pressure rejects new worker requests and
   bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
 - SST request prefetch reserves the whole missing batch before IO. Prefetch, handles

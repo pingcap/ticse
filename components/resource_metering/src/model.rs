@@ -330,9 +330,13 @@ impl RegionCpuRecord {
     /// Accumulates a raw record's CPU fields into this region-level record.
     #[inline]
     pub fn merge_raw_record(&mut self, raw: &RawRecord) {
-        self.cpu_time_ms += raw.cpu_time;
-        self.unified_read_cpu_time_ms += raw.unified_read_cpu_time;
-        self.scheduler_cpu_time_ms += raw.scheduler_cpu_time;
+        self.cpu_time_ms = self.cpu_time_ms.saturating_add(raw.cpu_time);
+        self.unified_read_cpu_time_ms = self
+            .unified_read_cpu_time_ms
+            .saturating_add(raw.unified_read_cpu_time);
+        self.scheduler_cpu_time_ms = self
+            .scheduler_cpu_time_ms
+            .saturating_add(raw.scheduler_cpu_time);
     }
 }
 
@@ -1852,5 +1856,15 @@ mod tests {
         assert_eq!(others.network_out_bytes, 222 + 22);
         assert_eq!(others.logical_read_bytes, 333 + 33);
         assert_eq!(others.logical_write_bytes, 444 + 44);
+    }
+
+    #[test]
+    fn test_region_cpu_record_saturates_across_merges() {
+        let mut raw = RawRecord::default();
+        raw.add_cpu_time(u32::MAX, ThreadPoolType::UnifiedRead);
+        let mut region = RegionCpuRecord::default();
+        region.merge_raw_record(&raw);
+        region.merge_raw_record(&raw);
+        assert_eq!(region.unified_read_cpu_time_ms, u32::MAX);
     }
 }

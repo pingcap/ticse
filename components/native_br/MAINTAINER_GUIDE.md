@@ -371,8 +371,10 @@ In the worker:
 requested keyspace from `ClusterBackupMeta` without contacting live PD and
 accepts only keyspaces whose backed-up state is `ENABLED`. The lower-level
 `create_from_env` constructor relies on its caller to provide an offline client
-and a validated keyspace. New manifests retain the raw backed-up PD keyspace
-metadata while continuing to populate the legacy ID and name fields.
+and a validated keyspace. The worker supplies its startup-resolved legacy
+master key; the CLI resolves it from the packing security config. New manifests
+retain the raw backed-up PD keyspace metadata while continuing to populate the
+legacy ID and name fields.
 Bulk metadata lookup for descriptive listing skips records that cannot be
 parsed and returns their count; exact-target lookup remains fail-closed.
 
@@ -491,8 +493,32 @@ Flush outputs use the online PD allocator and canonical cluster DFS paths,
 including SSTs produced by lock resolution. Every manifest enumerates typed
 file references for both existing and new files. Failed attempts leave new
 cluster files for normal DFS GC; they must not delete shared source objects.
-Callers must exclude concurrent DFS GC through manifest publication. Long-term
-retention requires DFS GC to honor published manifests' file references.
+Callers must exclude concurrent DFS GC through manifest publication. The shared
+`dfs_gc::run_gc` implementation always retains live Store files. Only scheduled
+GC also protects canonical file references from manifests under
+`packed_backup/online/`. Lightweight backups, offline packs, and unpacked
+backups rely on lifecycle retention. The CLI collects Store references only.
+Scheduled GC sweeps all eight shard data
+file types with a configurable age window (default one day). It excludes
+encryption dictionaries because Store inventories do not report them. The age
+cutoff is fixed before reference collection, and files at the cutoff are skipped.
+Store inventory HTTP requests share a
+30-second deadline covering headers and bodies, with the blocking wait bounded
+as well. A failed inventory or manifest collection aborts before removals start.
+Packed protection also rejects DFS prefixes with boundary slashes: manifest
+publication trims them but DFS listing and canonical file keys preserve them.
+Do not normalize an existing DFS namespace implicitly to resolve this mismatch.
+Removal errors drain submitted requests before returning, so callers can safely
+release exclusion.
+`dfs_gc::verify_gc` reuses these Store and canonical packed-reference collectors
+for read-only diagnostics. It lists existing canonical referenced objects and
+reads their deletion markers without the GC age filter. It reports both source
+sets and never repairs tags. Callers exclude packing and GC through the scan;
+failed inventory, manifest, listing or tag reads do not yield a success report.
+It does not establish existence or payload integrity of every reference.
+The worker uses shared read guards for concurrent online packs and an exclusive
+write guard for GC, held by blocking work through completion. External callers
+remain responsible for cross-process exclusion.
 
 Same-physical-cluster restore skips unpack only when cluster identity, content
 bucket, canonical file paths, complete snapshot file references, and copy-source
@@ -664,9 +690,8 @@ Important invariants:
   parent data they need. See `BackupCluster::setup_kv_engine_with`.
 - `shards_need_flush` and `shards_need_truncate` are computed only
   after shards are loaded and raft state is known.
-- The master key is resolved once for a restore path when `BackupCluster` is
-  built. If the caller already has a resolved key, `BackupCluster` reuses it;
-  otherwise it decrypts from `restore_conf.security`.
+- `BackupCluster` reuses a caller's resolved master key for restore or packing;
+  otherwise it decrypts from `restore_conf.security` once at construction.
 - After `BackupCluster` is built, the cached key is reused for WAL scanning
   and kvengine setup. Do not issue a second KMS decrypt from later helper
   paths.
@@ -801,10 +826,9 @@ source-keyspace `schedule=deny` lease while it discovers the source topology,
 prepares the empty target, and captures every source Region from its leader.
 Installing the rule does not
 cancel operators that PD already accepted: the adapter snapshots active
-operators before its first Region scan, waits only for merge or peer-movement
-operators whose Region IDs occur in that scan, and then rescans the source
-keyspace. Unrelated-keyspace, leader-only, and split operators do not block
-capture. After that stable scan, the target's `schedule=deny` lease is installed
+operators before its first Region scan, waits for all active operators on
+the scanned Region IDs, and then rescans the source keyspace after a wait.
+After that stable scan, the target's `schedule=deny` lease is installed
 before a lightweight plan splits and places the empty target once under both
 scheduling guards. Only then does the adapter prepare current leader Stores
 with the existing backup-ts barrier and begin capture. A leader transfer lazily prepares
