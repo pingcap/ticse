@@ -1272,8 +1272,7 @@ impl Peer {
     }
 
     pub(crate) fn has_cold_tick_obligation(&self) -> bool {
-        self.pending_merge_state.is_some()
-            || self.encryption_paused_index.is_some()
+        self.encryption_paused_index.is_some()
             || !self.pending_snapshot_acks.is_empty()
             || (self.is_leader()
                 && (self.has_pending_reads()

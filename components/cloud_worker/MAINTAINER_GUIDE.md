@@ -1129,7 +1129,8 @@ partially successful batch can contain the following array.
 ]
 ```
 
-In backup mode, `Done.info` contains a single packed-backup view.
+In backup mode, `Done.info` contains a single packed-backup view. Offline
+packing reuses the startup-resolved legacy master key from `BrContext`.
 Keyspace and Store barrier preparation, initial GC-lease acquisition, topology
 scans, and retry scans use an internal request concurrency limit of 32.
 `online-snapshot-capture-concurrency` bounds concurrent Store capture tasks,
