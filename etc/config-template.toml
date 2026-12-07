@@ -581,6 +581,8 @@
 [raftstore]
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
 ## Requires a restart and NextGen PD with incremental WatchGCStates support.
+## Enable only when every keyspace uses keyspace-level GC. PD publishes unified GC
+## updates under the null scope, so a cold store can keep using zero for a unified keyspace.
 ## When enabled, failures retry Watch without falling back to full polling or legacy GC.
 ## Disable this option and restart CSE before downgrading PD to a version without Watch support.
 # enable-watch-gc-states = false

@@ -1246,9 +1246,12 @@ GC state synchronization.
 
 Watch compatibility and limitations.
 
-- Watch requires NextGen PD with incremental `WatchGCStates` support. Before
-  downgrading to a PD without that support, disable Watch and restart CSE.
-  Evaluate the extra polling load on PD before switching Starter.
+- Watch requires NextGen PD with incremental `WatchGCStates` support. Enable it
+  only in deployments where every keyspace uses keyspace-level GC. PD publishes
+  unified GC updates under the null scope, so a cold store can keep using zero
+  for a legacy unified keyspace indefinitely. Before downgrading to a PD without
+  Watch support, disable Watch and restart CSE. Evaluate the extra polling load
+  on PD before switching Starter.
 - With the default `gc-state-cache-warmup-concurrency = 0`, PD omits keyspace
   removal events even on a healthy stream. A deleted keyspace can stay in the
   cache until CSE restarts. Runtime GC-mode changes are unsupported.
