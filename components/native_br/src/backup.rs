@@ -48,12 +48,6 @@ pub const BACKUP_TS_TTL_DEFAULT: ReadableDuration = ReadableDuration::secs(60);
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum BackupType {
-    Full,
-    Incremental,
-    Lightweight,
-}
 
 /// Generate full path `/<prefix>/backup/<name>`.
 /// When `name` is empty, `backup_ts` must be some.
@@ -82,78 +76,6 @@ pub fn packed_backup_prefixed(prefix: &str, name: &str) -> String {
     format!("{rel_prefix}/packed_backup/{rel_name}")
 }
 
-pub fn execute_incremental_backup(
-    config: BackupConfig,
-    name: String,
-    interval: Duration,
-) -> Result<()> {
-    if !name.is_empty() {
-        return Err(Error::BackupError(
-            "Don't support non-empty name for incremental backup.".to_string(),
-        ));
-    }
-
-    if interval.is_zero() {
-        return Err(Error::BackupError(
-            "Interval must be positive for incremental backup. Use full or lightweight instead to backup once.".to_string(),
-        ));
-    }
-
-    let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let gap = interval.as_secs() - duration.as_secs() % interval.as_secs();
-    let start_time = StdInstant::now()
-        .checked_add(Duration::from_secs(gap))
-        .unwrap();
-    let mut interval = GLOBAL_TIMER_HANDLE.interval(start_time, interval).compat();
-    let pd_client = create_pd_client(&config.security, &config.pd);
-    let mut cluster_backup_meta = None;
-    let mut barrier_lease = None;
-    while let Some(Ok(_)) = block_on(interval.next()) {
-        match backup_cluster_with_lease(
-            config.clone(),
-            BackupType::Incremental,
-            name.clone(),
-            &pd_client,
-            cluster_backup_meta.clone(),
-            &mut barrier_lease,
-        ) {
-            Ok((_, meta)) => {
-                cluster_backup_meta = Some(meta);
-            }
-            Err(e) => {
-                // For other errors, retry incremental backup later.
-                if need_full_backup(&e) {
-                    warn!("Incremental backup fails {:?}, fallback to full backup", e);
-                    // If incremental backup fails, restart full backup automatically.
-                    match backup_cluster_with_lease(
-                        config.clone(),
-                        BackupType::Full,
-                        name.clone(),
-                        &pd_client,
-                        None,
-                        &mut barrier_lease,
-                    ) {
-                        Ok((_, meta)) => cluster_backup_meta = Some(meta),
-                        Err(e) => {
-                            return Err(Error::BackupError(format!(
-                                "Full backup still fail {:?}",
-                                e
-                            )));
-                        }
-                    }
-                } else {
-                    warn!("Incremental backup fails {:?}, retry later", e);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn execute_full_backup(config: BackupConfig, name: String) -> Result<()> {
-    let pd_client = create_pd_client(&config.security, &config.pd);
-    backup_cluster(config, BackupType::Full, name, &pd_client, None).map(|_| ())
-}
 // Backup once if interval is 0.
 pub fn execute_lightweight_backup(
     config: BackupConfig,
@@ -164,7 +86,7 @@ pub fn execute_lightweight_backup(
 
     // Once lightweight backup.
     if interval.is_zero() {
-        return backup_cluster(config, BackupType::Lightweight, name, &pd_client, None).map(|_| ());
+        return backup_cluster(config, name, &pd_client, None).map(|_| ());
     }
 
     // Cron lightweight backup.
@@ -179,7 +101,6 @@ pub fn execute_lightweight_backup(
     while let Some(Ok(_)) = block_on(interval.next()) {
         match backup_cluster_with_lease(
             config.clone(),
-            BackupType::Lightweight,
             name.clone(),
             &pd_client,
             cluster_backup_meta.clone(),
@@ -387,28 +308,20 @@ fn pin_or_renew_gc_barrier(
     Ok((pinned_barrier_ts, barrier_deadline))
 }
 
-// return backup file key(full path) and ClusterBackupMeta
+/// Creates a lightweight backup and advances the GC service safepoint after
+/// success. Returns the full object key and cluster backup metadata.
 pub fn backup_cluster(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
     let mut lease = None;
-    backup_cluster_with_lease(
-        config,
-        backup_type,
-        name,
-        pd_client,
-        last_backup_meta,
-        &mut lease,
-    )
+    backup_cluster_with_lease(config, name, pd_client, last_backup_meta, &mut lease)
 }
 
 fn backup_cluster_with_lease(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
@@ -418,7 +331,6 @@ fn backup_cluster_with_lease(
     let backup_ts = wait_for_protected_backup_ts(pd_client, pinned_barrier_ts, config.timeout.0)?;
     let ret = backup_cluster_with_ts_and_deadline(
         config,
-        backup_type,
         name,
         pd_client,
         backup_ts,
@@ -463,9 +375,10 @@ fn backup_cluster_with_lease(
     }
 }
 
+/// Creates a lightweight backup at the supplied timestamp without advancing
+/// the GC service safepoint.
 pub fn backup_cluster_with_ts(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
@@ -473,7 +386,6 @@ pub fn backup_cluster_with_ts(
 ) -> Result<(String, ClusterBackupMeta)> {
     backup_cluster_with_ts_and_deadline(
         config,
-        backup_type,
         name,
         pd_client,
         backup_ts,
@@ -485,7 +397,6 @@ pub fn backup_cluster_with_ts(
 
 pub(crate) fn backup_cluster_with_ts_and_deadline(
     config: BackupConfig,
-    backup_type: BackupType,
     name: String,
     pd_client: &dyn PdClient,
     backup_ts: u64,
@@ -507,22 +418,15 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
     let dfs_conf = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_conf);
     let mut cluster_backup_meta = ClusterBackupMeta::new();
-    let last_backup_meta = if matches!(
-        backup_type,
-        BackupType::Incremental | BackupType::Lightweight
-    ) {
-        last_backup_meta.or_else(|| {
-            match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
-                Ok(latest) => Some(latest),
-                Err(err) => {
-                    warn!("get latest backup meta failed"; "err" => ?err);
-                    None
-                }
+    let last_backup_meta = last_backup_meta.or_else(|| {
+        match runtime.block_on(get_latest_backup_meta(dfs.as_ref(), cluster_id)) {
+            Ok(latest) => Some(latest),
+            Err(err) => {
+                warn!("get latest backup meta failed"; "err" => ?err);
+                None
             }
-        })
-    } else {
-        None
-    };
+        }
+    });
     if let Some(mut last_backup_meta) = last_backup_meta {
         // Incremental backup of keyspace meta.
         cluster_backup_meta.set_meta_revision(last_backup_meta.meta_revision);
@@ -615,7 +519,7 @@ pub(crate) fn backup_cluster_with_ts_and_deadline(
         cluster_backup_meta.get_tolerated_err(),
         backup_key,
     );
-    info!("backup done"; "takes" => ?begin.saturating_elapsed(), "backup_type" => ?backup_type);
+    info!("backup done"; "takes" => ?begin.saturating_elapsed());
     Ok((backup_key, cluster_backup_meta))
 }
 
@@ -768,10 +672,6 @@ fn check_backup_meta_intact(
     } else {
         Err(missing_stores)
     }
-}
-
-pub fn need_full_backup(err: &Error) -> bool {
-    matches!(err, Error::TopoChanged(_) | Error::MetaNotFound(_))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -1448,7 +1348,6 @@ mod tests {
         with_cron_backup_config(|config| {
             let (_, first) = backup_cluster_with_lease(
                 config.clone(),
-                BackupType::Lightweight,
                 "first.meta".into(),
                 &pd,
                 None,
@@ -1461,7 +1360,6 @@ mod tests {
 
             let (_, second) = backup_cluster_with_lease(
                 config,
-                BackupType::Lightweight,
                 "second.meta".into(),
                 &pd,
                 Some(first),
@@ -1487,7 +1385,6 @@ mod tests {
         with_cron_backup_config(|config| {
             let (_, meta) = backup_cluster_with_lease(
                 config,
-                BackupType::Lightweight,
                 String::new(),
                 &pd,
                 None,
@@ -1512,7 +1409,6 @@ mod tests {
         with_cron_backup_config(|config| {
             let (_, meta) = backup_cluster_with_lease(
                 config,
-                BackupType::Lightweight,
                 String::new(),
                 &pd,
                 None,
@@ -1536,7 +1432,6 @@ mod tests {
         with_cron_backup_config(|config| {
             let (_, first) = backup_cluster_with_lease(
                 config.clone(),
-                BackupType::Lightweight,
                 "first.meta".into(),
                 &pd,
                 None,
@@ -1548,7 +1443,6 @@ mod tests {
 
             let err = backup_cluster_with_lease(
                 config.clone(),
-                BackupType::Lightweight,
                 "second.meta".into(),
                 &pd,
                 Some(first.clone()),
@@ -1564,7 +1458,6 @@ mod tests {
 
             let (_, second) = backup_cluster_with_lease(
                 config,
-                BackupType::Lightweight,
                 "second.meta".into(),
                 &pd,
                 Some(first),
@@ -1596,7 +1489,6 @@ mod tests {
                 let run_backup = |name: &str, last_meta, lease: &mut Option<BarrierLease>| {
                     backup_cluster_with_lease(
                         config.clone(),
-                        BackupType::Lightweight,
                         name.into(),
                         &pd,
                         last_meta,
@@ -1690,7 +1582,6 @@ mod tests {
             let run_backup = |name: &str, last_meta, lease: &mut Option<BarrierLease>| {
                 backup_cluster_with_lease(
                     config.clone(),
-                    BackupType::Lightweight,
                     name.into(),
                     &pd,
                     last_meta,
@@ -1860,7 +1751,7 @@ mod tests {
         config.pd.endpoints = vec![format!("{host}:{port}")];
 
         let (path, meta) =
-            backup_cluster(config, BackupType::Full, String::new(), &pd, None).unwrap();
+            backup_cluster(config, String::new(), &pd, None).unwrap();
         assert!(path.ends_with("000002.meta"));
         assert_eq!(meta.backup_ts, pd.caught_up_ts);
         assert_eq!(meta.safe_ts, safe_ts);
@@ -1892,7 +1783,7 @@ mod tests {
                 ..Default::default()
             };
             let err =
-                backup_cluster(config, BackupType::Full, String::new(), &pd, None).unwrap_err();
+                backup_cluster(config, String::new(), &pd, None).unwrap_err();
             assert!(
                 matches!(err, Error::BackupError(message) if message == format!(
                     "backup_ts {backup_ts} is behind pinned global gc barrier {floor}"
@@ -1939,7 +1830,6 @@ mod tests {
             };
             let err = backup_cluster_with_ts_and_deadline(
                 config.clone(),
-                BackupType::Full,
                 String::new(),
                 &pd,
                 backup_ts,
@@ -2058,7 +1948,7 @@ mod tests {
         };
         config.pd.endpoints = vec![format!("{host}:{port}")];
 
-        let result = backup_cluster(config, BackupType::Full, String::new(), &pd, None);
+        let result = backup_cluster(config, String::new(), &pd, None);
         assert!(pd.expired_before_update.load(Ordering::SeqCst));
         assert!(matches!(
             result,

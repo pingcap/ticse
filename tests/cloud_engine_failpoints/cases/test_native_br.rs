@@ -180,7 +180,6 @@ fn test_backup_on_scaling_up() {
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
-                backup::BackupType::Lightweight,
                 backup_name,
                 pd_client.as_ref(),
                 backup_ts,
@@ -221,7 +220,6 @@ fn test_backup_on_scaling_up() {
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
-                backup::BackupType::Lightweight,
                 backup_name,
                 pd_client.as_ref(),
                 backup_ts,
@@ -339,7 +337,6 @@ fn test_restore_on_disk_full() {
     let backup_ts = client.get_ts().into_inner();
     backup::backup_cluster_with_ts(
         backup_config,
-        backup::BackupType::Lightweight,
         backup_name.clone(),
         pd_client.as_ref(),
         backup_ts,
@@ -705,7 +702,6 @@ fn run_online_snapshot_final_check_failure(failure: OnlineSnapshotFinalCheckFail
             skip_keyspace_meta: true,
             ..Default::default()
         },
-        backup::BackupType::Lightweight,
         backup_name.clone(),
         cluster.get_pd_client().as_ref(),
         client.get_ts().into_inner(),
@@ -1326,7 +1322,6 @@ fn test_backup_status_api_reports_auto_and_archived_backups() {
     let backup_ts0 = client.get_ts().into_inner();
     let (backup_key0, backup_meta0) = backup::backup_cluster_with_ts(
         backup_config.clone(),
-        backup::BackupType::Lightweight,
         String::default(),
         pd_client.as_ref(),
         backup_ts0,
@@ -1362,7 +1357,6 @@ fn test_backup_status_api_reports_auto_and_archived_backups() {
     let backup_ts1 = client.get_ts().into_inner();
     let (_, backup_meta1) = backup::backup_cluster_with_ts(
         backup_config,
-        backup::BackupType::Lightweight,
         String::default(),
         pd_client.as_ref(),
         backup_ts1,
@@ -1502,7 +1496,6 @@ fn test_backup_pessimistic_lock() {
         let h = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
-                backup::BackupType::Lightweight,
                 backup_name,
                 pd_client.as_ref(),
                 backup_ts,
@@ -1686,7 +1679,6 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
         let h_backup = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
-                backup::BackupType::Lightweight,
                 backup_name_cp,
                 pd_client.as_ref(),
                 backup_ts,
@@ -1865,7 +1857,6 @@ fn test_check_backup_ts_with_async_commit() {
         let h_backup = s.spawn(move || {
             backup::backup_cluster_with_ts(
                 backup_config,
-                backup::BackupType::Lightweight,
                 backup_name_cp,
                 pd_client.as_ref(),
                 backup_ts,

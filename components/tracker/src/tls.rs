@@ -190,6 +190,7 @@ mod tests {
             resource_group_tag: vec![],
             request_type: RequestType::Unknown,
             is_remote: false,
+            remote_decision_reason: "",
         }))
     }
 

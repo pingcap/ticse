@@ -24,7 +24,7 @@ impl MergedEngine {
             self.raft.with_dependents(region_id, |dependents| {
                 missing_dependents.extend(
                     dependents
-                        .iter()
+                        .keys()
                         .copied()
                         .filter(|dependent_id| !requested_set.contains(dependent_id))
                         .filter(|dependent_id| {
@@ -80,7 +80,7 @@ impl MergedEngine {
                 self.unsafe_recover_take_destroy_keyspace_id(task.region_id, task.keyspace_id)?;
             let parent_id = self.unsafe_recover_parent_id(task.region_id);
             if let Some(parent_id) = parent_id {
-                let remaining = self.raft.remove_dependent(parent_id, task.region_id);
+                let remaining = self.raft.force_remove_dependent(parent_id, task.region_id);
                 if remaining == 0 {
                     if let Some(parent_keyspace_id) = self.delay_destroy_regions.remove(&parent_id)
                     {
