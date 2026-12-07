@@ -160,6 +160,22 @@ fn build_batch_split_entry(
     index: u64,
     term: u64,
 ) -> Entry {
+    let req = build_batch_split_request(region, split_key, new_region_id, new_peer_ids);
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryNormal);
+    entry.set_term(term);
+    entry.set_index(index);
+    entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+    entry.set_data(req.write_to_bytes().unwrap().into());
+    entry
+}
+
+fn build_batch_split_request(
+    region: &metapb::Region,
+    split_key: Vec<u8>,
+    new_region_id: u64,
+    new_peer_ids: Vec<u64>,
+) -> RaftCmdRequest {
     let mut split_req = SplitRequest::default();
     split_req.set_split_key(split_key);
     split_req.set_new_region_id(new_region_id);
@@ -177,14 +193,7 @@ fn build_batch_split_entry(
     req.mut_header()
         .set_region_epoch(region.get_region_epoch().clone());
     req.set_admin_request(admin_req);
-
-    let mut entry = Entry::default();
-    entry.set_entry_type(EntryType::EntryNormal);
-    entry.set_term(term);
-    entry.set_index(index);
-    entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
-    entry.set_data(req.write_to_bytes().unwrap().into());
-    entry
+    req
 }
 
 fn install_resolve_scheduler(
@@ -2707,6 +2716,69 @@ fn test_import_mode_suppresses_load_split_only() {
         })
     ));
     set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_queued_size_and_admin_split_proposals() {
+    let _metrics = LOAD_SPLIT_METRIC_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let failures = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+    set_properties(Some(GroupProperties::default()));
+    for (kind, import_mode, disable_split, expected_rejection) in [
+        (RaftCommandKind::SizeSplit, false, true, true),
+        (RaftCommandKind::SizeSplit, true, false, false),
+        (RaftCommandKind::Default, false, true, false),
+    ] {
+        let (mut fsm, mut ctx, _tmp_dir) = build_test_env(TestConfig::default());
+        fsm.peer.raft_group.raft.state = Leader;
+        fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+        let region = fsm.peer.region();
+        let region_id = region.get_id();
+        let mut req = build_batch_split_request(region, encode_bytes(b"k1"), 11, vec![12, 13, 14]);
+        req.mut_header().set_region_id(region_id);
+        req.mut_header().set_peer(fsm.peer.peer.clone());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let callback = Callback::write(Box::new(move |resp| tx.send(resp).unwrap()));
+        let mut command = RaftCommand::new(req, TraceContext::default(), callback);
+        command.kind = kind;
+        let (peer_tx, peer_rx) = crate::raft_router_peer_channel(0);
+        let (store_tx, _store_rx) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_tx, store_tx);
+        assert!(router.try_send(region_id, PeerMsg::RaftCommand(command)));
+
+        if import_mode {
+            ctx.global.importer.enter_import_mode().unwrap();
+        }
+        if disable_split {
+            ctx.global.split_validator.disable(region_id);
+        }
+        let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
+        let (queued_region, command) = peer_rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+        assert_eq!(queued_region, region_id);
+        PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![command]);
+
+        let proposed_index = fsm.peer.raft_group.raft.raft_log.last_index();
+        if expected_rejection {
+            let response = rx.try_recv().unwrap();
+            let err = response.response.get_header().get_error();
+            assert!(
+                err.get_message().contains("auto split is disabled"),
+                "{:?}",
+                err
+            );
+            assert_eq!(proposed_index, last_index);
+        } else {
+            assert_eq!(proposed_index, last_index + 1);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+        }
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failures);
+    }
     mark_shutdown();
 }
 

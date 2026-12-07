@@ -1879,10 +1879,11 @@ impl PdRunner {
         let f = async move {
             match resp.await {
                 Ok(mut resp) => {
-                    if is_load_split && split_validator.is_disabled(region.get_id()) {
+                    if reason != SplitReason::Admin && split_validator.is_disabled(region.get_id())
+                    {
                         drop(outcome);
                         callback.invoke_with_response(message_error(
-                            "skip load-based split because auto split is disabled",
+                            "skip auto split because auto split is disabled",
                         ));
                         return;
                     }
@@ -1935,9 +1936,11 @@ impl PdRunner {
                         callback
                     };
                     let mut cmd = RaftCommand::new(req, TraceContext::default(), callback);
-                    if is_load_split {
-                        cmd.kind = RaftCommandKind::LoadSplit;
-                    }
+                    cmd.kind = match reason {
+                        SplitReason::Admin => RaftCommandKind::Default,
+                        SplitReason::Load => RaftCommandKind::LoadSplit,
+                        SplitReason::Size => RaftCommandKind::SizeSplit,
+                    };
                     if router.try_send(region_id, PeerMsg::RaftCommand(cmd)) {
                         outcome.disarm();
                     }
@@ -4340,15 +4343,20 @@ mod tests {
 
     #[test]
     fn test_import_mode_rejects_load_split_after_pd_response() {
-        check_load_split_rejection_during_pd_await(false);
+        check_split_rejection_during_pd_await(SplitReason::Load, false);
     }
 
     #[test]
     fn test_disable_auto_split_during_pd_await_records_one_failure() {
-        check_load_split_rejection_during_pd_await(true);
+        check_split_rejection_during_pd_await(SplitReason::Load, true);
     }
 
-    fn check_load_split_rejection_during_pd_await(disable_split: bool) {
+    #[test]
+    fn test_disable_auto_split_during_pd_await_rejects_size_split() {
+        check_split_rejection_during_pd_await(SplitReason::Size, true);
+    }
+
+    fn check_split_rejection_during_pd_await(reason: SplitReason, disable_split: bool) {
         use futures::channel::oneshot;
         use pd_client::PdFuture;
         use security::GetSecurityManager;
@@ -4422,16 +4430,30 @@ mod tests {
             fsm.peer.raft_group.raft.state = StateRole::Leader;
             let last_index = fsm.peer.raft_group.raft.raft_log.last_index();
             let (callback_tx, callback_rx) = mpsc::channel();
-            let request = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
-                region_epoch: region.get_region_epoch().clone(),
-                split_keys: vec![encode_bytes(b"k1")],
-                callback: Callback::write(Box::new(move |resp| callback_tx.send(resp).unwrap())),
-                source: SplitSource::Load { peer_id: 1 },
-            });
+            let callback = Callback::write(Box::new(move |resp| callback_tx.send(resp).unwrap()));
+            let split_keys = vec![encode_bytes(b"k1")];
+            let task = if reason == SplitReason::Load {
+                let request = PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                    region_epoch: region.get_region_epoch().clone(),
+                    split_keys,
+                    callback,
+                    source: SplitSource::Load { peer_id: 1 },
+                });
+                PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![Box::new(request)]);
+                tasks.recv_timeout(timeout).unwrap().unwrap()
+            } else {
+                PdTask::AskBatchSplit {
+                    region: region.clone(),
+                    split_keys,
+                    peer: fsm.peer.peer.clone(),
+                    right_derive: true,
+                    callback,
+                    reason,
+                }
+            };
 
-            PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![Box::new(request)]);
-            runner.run(tasks.recv_timeout(timeout).unwrap().unwrap());
-            assert_eq!(started_rx.recv_timeout(timeout).unwrap(), SplitReason::Load);
+            runner.run(task);
+            assert_eq!(started_rx.recv_timeout(timeout).unwrap(), reason);
 
             // Change eligibility while the PD future is still waiting for its reply.
             let expected_error = if disable_split {
@@ -4470,7 +4492,10 @@ mod tests {
                 peer_rx.try_recv().unwrap_err();
             }
             assert_eq!(fsm.peer.raft_group.raft.raft_log.last_index(), last_index);
-            assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failures + 1);
+            assert_eq!(
+                LOAD_BASE_SPLIT_EVENT.split_failed.get(),
+                failures + u64::from(reason == SplitReason::Load)
+            );
         });
         mark_shutdown();
     }
@@ -4597,41 +4622,54 @@ mod tests {
             let (cpu_tx, cpu_rx) = mpsc::sync_channel(1);
             runner.stats_monitor.read_stats_sender = Some(read_tx);
             runner.stats_monitor.cpu_stats_sender = Some(cpu_tx);
-            let check = |runner: &PdRunner, live: Option<RegionPeerId>| {
-                assert_eq!(runner.region_peers.contains_key(&1), live.is_some());
-                if let Some(peer) = live {
-                    let stats = &runner.region_peers[&1];
-                    assert_eq!(stats.read_bytes, 128);
-                    assert_eq!(stats.read_keys, 5);
-                    assert_eq!(stats.query_stats.0.get_get(), 1);
-                    assert_eq!(stats.query_stats.0.get_commit(), 1);
-                    assert_eq!(
-                        runner.region_buckets[&1].current_stat.stats.read_bytes,
-                        [128]
-                    );
-                    let read_stats = read_rx.try_recv().unwrap();
-                    assert_eq!(read_stats.region_infos.len(), 1);
-                    assert!(read_stats.region_infos.contains_key(&peer));
-                } else {
-                    assert!(!runner.region_buckets.contains_key(&1));
-                    assert!(matches!(read_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-                }
-                let records = cpu_rx.try_recv().unwrap();
-                assert_eq!(records.duration, Duration::from_secs(1));
-                assert_eq!(records.records.len(), usize::from(live.is_some()));
-                for map in [
-                    &runner.region_cpu_records_since_region_heartbeat,
-                    &runner.region_cpu_records_since_store_heartbeat,
-                ] {
-                    assert_eq!(map.contains_key(&1), live.is_some());
-                    if live.is_some() {
-                        let cpu = &map[&1];
-                        assert_eq!(cpu.cpu_time_ms, 41);
-                        assert_eq!(cpu.unified_read_cpu_time_ms, 11);
-                        assert_eq!(cpu.scheduler_cpu_time_ms, 13);
+            let controller = AutoSplitController::default();
+            let mut context =
+                AutoSplitControllerContext::new(1, runner.store_id, runner.readers.clone());
+            let (controller_tx, controller_rx) = mpsc::sync_channel(1);
+            let mut check =
+                |runner: &mut PdRunner, peers: &[RegionPeerId], live: Option<RegionPeerId>| {
+                    let submitted = deliver_region_stats(runner, peers);
+                    assert_eq!(runner.region_peers.contains_key(&1), live.is_some());
+                    if let Some(peer) = live {
+                        let stats = &runner.region_peers[&1];
+                        assert_eq!(stats.read_bytes, 128);
+                        assert_eq!(stats.read_keys, 5);
+                        assert_eq!(stats.query_stats.0.get_get(), 1);
+                        assert_eq!(stats.query_stats.0.get_commit(), 1);
+                        assert_eq!(
+                            runner.region_buckets[&1].current_stat.stats.read_bytes,
+                            [128]
+                        );
+                        let read_stats = read_rx.try_recv().unwrap();
+                        assert_eq!(read_stats.region_infos.len(), 1);
+                        assert!(read_stats.region_infos.contains_key(&peer));
+                    } else {
+                        assert!(!runner.region_buckets.contains_key(&1));
+                        assert!(matches!(read_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
                     }
-                }
-            };
+                    let records = cpu_rx.try_recv().unwrap();
+                    assert!(Arc::ptr_eq(&records, &submitted));
+                    assert_eq!(records.duration, Duration::from_secs(1));
+                    assert_eq!(records.records.len(), peers.len() * 2);
+                    controller_tx.send(records).unwrap();
+                    let cpu_stats = controller.collect_cpu_stats(&mut context, &controller_rx);
+                    assert_eq!(cpu_stats.len(), usize::from(live.is_some()));
+                    if let Some(peer) = live {
+                        assert_eq!(cpu_stats[&peer].0.0, 11.0 / 1000.0);
+                    }
+                    for map in [
+                        &runner.region_cpu_records_since_region_heartbeat,
+                        &runner.region_cpu_records_since_store_heartbeat,
+                    ] {
+                        assert_eq!(map.contains_key(&1), live.is_some());
+                        if live.is_some() {
+                            let cpu = &map[&1];
+                            assert_eq!(cpu.cpu_time_ms, 41);
+                            assert_eq!(cpu.unified_read_cpu_time_ms, 11);
+                            assert_eq!(cpu.scheduler_cpu_time_ms, 13);
+                        }
+                    }
+                };
 
             // A follower can serve stale reads before it sends a heartbeat.
             assert!(runner.region_map.get(1).is_none());
@@ -4639,8 +4677,7 @@ mod tests {
                 .readers
                 .pin()
                 .insert(1, Arc::new(ReadDelegate::mock(1)));
-            deliver_region_stats(runner, &[original]);
-            check(runner, Some(original));
+            check(runner, &[original], Some(original));
 
             runner.readers.pin().remove(&1);
             assert!(engines.kv.remove_shard(1));
@@ -4648,8 +4685,7 @@ mod tests {
                 region_id: 1,
                 keyspace_id: None,
             });
-            deliver_region_stats(runner, &[original]);
-            check(runner, None);
+            check(runner, &[original], None);
 
             engines
                 .kv
@@ -4658,13 +4694,15 @@ mod tests {
             let mut reader = ReadDelegate::mock(1);
             reader.peer_id = replacement.peer_id;
             runner.readers.pin().insert(1, Arc::new(reader));
-            deliver_region_stats(runner, &[original]);
-            check(runner, None);
+            check(runner, &[original], None);
 
             // One reporting window can contain both incarnations and requests
             // with no peer identity. Preserve all work in the store totals.
-            deliver_region_stats(runner, &[original, replacement, RegionPeerId::new(1, 0)]);
-            check(runner, Some(replacement));
+            check(
+                runner,
+                &[original, replacement, RegionPeerId::new(1, 0)],
+                Some(replacement),
+            );
             let store = &runner.store_stat;
             assert_eq!(store.engine_total_bytes_read, 6 * 128);
             assert_eq!(store.engine_total_keys_read, 6 * 5);

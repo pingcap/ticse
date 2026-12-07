@@ -824,6 +824,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let source = match cmd.kind {
                         RaftCommandKind::Default => ProposalSource::Other,
                         RaftCommandKind::LoadSplit => ProposalSource::LoadSplit,
+                        RaftCommandKind::SizeSplit => ProposalSource::SizeSplit,
                         RaftCommandKind::InlineMvcc => ProposalSource::InlineMvcc,
                     };
                     self.propose_raft_command_impl(
@@ -2392,18 +2393,20 @@ impl<'a> PeerMsgHandler<'a> {
         // not. If it's not a leader, the proposing command log entry can't be
         // committed.
 
-        if source == ProposalSource::LoadSplit {
-            let global = &self.ctx.global;
-            if global.importer.get_mode() == SwitchMode::Import {
-                cb.invoke_with_response(message_error("skip load-based split during import mode"));
-                return;
-            }
-            if global.split_validator.is_disabled(self.region_id()) {
-                cb.invoke_with_response(message_error(
-                    "skip load-based split because auto split is disabled",
-                ));
-                return;
-            }
+        let global = &self.ctx.global;
+        if source == ProposalSource::LoadSplit && global.importer.get_mode() == SwitchMode::Import {
+            cb.invoke_with_response(message_error("skip load-based split during import mode"));
+            return;
+        }
+        if matches!(
+            source,
+            ProposalSource::LoadSplit | ProposalSource::SizeSplit
+        ) && global.split_validator.is_disabled(self.region_id())
+        {
+            cb.invoke_with_response(message_error(
+                "skip auto split because auto split is disabled",
+            ));
+            return;
         }
 
         let mut resp = RaftCmdResponse::default();

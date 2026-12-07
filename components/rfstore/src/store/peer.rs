@@ -251,6 +251,7 @@ impl ProposalQueue {
 pub(super) enum ProposalSource {
     Other,
     LoadSplit,
+    SizeSplit,
     InlineMvcc,
     /// The typed ChangeSet was already known to require a Store barrier.
     IneligibleChangeSet,

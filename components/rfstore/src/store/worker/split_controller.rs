@@ -169,7 +169,7 @@ impl Samples {
 }
 
 #[derive(Debug, PartialEq, PartialOrd, Copy, Clone, Default)]
-pub struct CpuUsage(f64);
+pub struct CpuUsage(pub(super) f64);
 
 #[derive(Debug, PartialEq, PartialOrd, Copy, Clone, Default)]
 struct ThreadUsage(f64);
@@ -446,7 +446,7 @@ impl AutoSplitController {
     }
 
     // Aggregate each span across windows and resource groups before ranking it.
-    fn collect_cpu_stats<'c>(
+    pub(super) fn collect_cpu_stats<'c>(
         &self,
         ctx: &'c mut AutoSplitControllerContext,
         receiver: &Receiver<Arc<RawRecords>>,
