@@ -889,9 +889,7 @@ fn test_set_global_gc_barrier_unimplemented_falls_back_to_legacy() {
             Duration::from_secs(43200),
         ))
         .unwrap_err();
-        assert!(
-            matches!(err, PdError::RpcUnimplemented(ref rpc) if rpc == "set_global_gc_barrier")
-        );
+        assert!(matches!(err, PdError::Incompatible));
         case.assert_call_counts(1, 0, 0);
 
         assert_eq!(backup::init_gc_barrier(&client).unwrap(), gc_safe_point);
@@ -1009,13 +1007,38 @@ fn test_set_global_gc_barrier_switches_to_native_after_leader_change() {
 }
 
 #[test]
+fn test_set_global_gc_barrier_incompatible_version_falls_back_to_legacy() {
+    let request_ts = TimeStamp::from(42);
+    let case = Arc::new(GlobalGcBarrierCase::new(|_, _| {
+        let mut resp = pdpb::SetGlobalGcBarrierResponse::default();
+        let err = resp.mut_header().mut_error();
+        err.set_type(pdpb::ErrorType::IncompatibleVersion);
+        err.set_message("[PD:gc:ErrGlobalGCBarrierTSUnsafe] incompatible version".to_owned());
+        Some(Ok(resp))
+    }));
+    let server = MockServer::with_case(1, case.clone());
+    let client = new_client(server.bind_addrs(), None);
+
+    let result = block_on(client.set_global_gc_barrier(
+        "native_br".to_owned(),
+        request_ts,
+        Duration::from_secs(43200),
+    ));
+    assert!(matches!(result, Err(PdError::Incompatible)));
+    case.assert_call_counts(1, 0, 0);
+
+    backup::update_gc_barrier(&client, request_ts.into_inner()).unwrap();
+    case.assert_call_counts(2, 0, 1);
+    assert_eq!(
+        case.legacy_requests.lock().unwrap()[0].get_safe_point(),
+        request_ts.into_inner(),
+    );
+}
+
+#[test]
 fn test_set_global_gc_barrier_header_errors_do_not_fall_back_or_retry() {
     let request_ts = TimeStamp::from(42);
     for (error_type, message) in [
-        (
-            Some(pdpb::ErrorType::IncompatibleVersion),
-            "[PD:gc:ErrGlobalGCBarrierTSUnsafe] incompatible version",
-        ),
         (
             Some(pdpb::ErrorType::Unknown),
             "[PD:gc:ErrGlobalGCBarrierTSUnsafe] unsafe ts",
@@ -1044,7 +1067,6 @@ fn test_set_global_gc_barrier_header_errors_do_not_fall_back_or_retry() {
             panic!("expected PD error, got {:?}", result);
         };
         match (error_type, err) {
-            (Some(pdpb::ErrorType::IncompatibleVersion), PdError::Incompatible) => {}
             (
                 Some(pdpb::ErrorType::Unknown),
                 PdError::UnsafeGlobalGcBarrier {

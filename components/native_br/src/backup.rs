@@ -149,8 +149,10 @@ pub fn init_gc_barrier(pd_client: &dyn PdClient) -> Result<u64> {
             info!("backup global gc barrier pinned"; "barrier_ts" => %ts);
             Ok(ts.into_inner())
         }
-        Err(pd_client::Error::RpcUnimplemented(_)) => {
-            info!("set_global_gc_barrier is unimplemented, fall back to legacy service safe point");
+        Err(pd_client::Error::Incompatible) => {
+            info!(
+                "set_global_gc_barrier is incompatible/unimplemented, fall back to legacy service safe point"
+            );
             init_legacy_service_safe_point(pd_client)
         }
         Err(pd_client::Error::GlobalGcBarrierBehindTxnSafePoint { .. }) => {
@@ -215,8 +217,10 @@ pub fn update_gc_barrier(pd_client: &dyn PdClient, safepoint: u64) -> Result<()>
                 "set_global_gc_barrier returned timestamp {actual_ts}, requested {safepoint}"
             )));
         }
-        Err(pd_client::Error::RpcUnimplemented(_)) => {
-            info!("set_global_gc_barrier is unimplemented, fall back to legacy service safe point");
+        Err(pd_client::Error::Incompatible) => {
+            info!(
+                "set_global_gc_barrier is incompatible/unimplemented, fall back to legacy service safe point"
+            );
             update_legacy_service_safe_point(pd_client, safepoint)
         }
         Err(err) => Err(err),
@@ -964,7 +968,7 @@ mod tests {
                 let inner = self.0.clone();
                 Box::pin(async move {
                     let result = inner.set_global_gc_barrier(id, ts, ttl).await;
-                    if matches!(result, Err(PdError::RpcUnimplemented(_))) {
+                    if matches!(result, Err(PdError::Incompatible)) {
                         inner.set_global_gc_barrier_unimplemented(false);
                     }
                     result
@@ -1136,7 +1140,7 @@ mod tests {
         }
 
         let errors: [fn(TimeStamp) -> PdError; 4] = [
-            |_| PdError::Incompatible,
+            |_| PdError::ClusterNotBootstrapped(1),
             |requested| PdError::UnsafeGlobalGcBarrier {
                 requested,
                 message: "unsafe barrier".to_owned(),
@@ -1260,7 +1264,7 @@ mod tests {
         ) -> PdFuture<TimeStamp> {
             assert_eq!(id, BACKUP_GC_BARRIER_ID);
             assert_eq!(ttl, BACKUP_GC_BARRIER_TTL);
-            Box::pin(async { Err(PdError::RpcUnimplemented("set_global_gc_barrier".into())) })
+            Box::pin(async { Err(PdError::Incompatible) })
         }
 
         fn update_service_safe_point(
