@@ -19,7 +19,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
     thread::JoinHandle,
@@ -64,6 +64,7 @@ pub(crate) struct S3FifoHandle {
     handle: Option<JoinHandle<()>>,
     main_queue_size: Arc<AtomicI64>,
     restore_finished: Arc<AtomicBool>,
+    reconciled_keyspace_caps: Arc<Mutex<HashMap<u32, i64>>>,
 }
 
 impl S3FifoHandle {
@@ -92,6 +93,7 @@ impl S3FifoHandle {
             memory_capacity,
         );
         let main_queue_size = fifo.queue_state.main_queue_size.clone();
+        let reconciled_keyspace_caps = fifo.reconciled_keyspace_caps.clone();
         let handle = std::thread::Builder::new()
             .name("s3fifo".to_string())
             .spawn_wrapper(move || fifo.run())
@@ -101,6 +103,7 @@ impl S3FifoHandle {
             handle: Some(handle),
             main_queue_size,
             restore_finished: Arc::new(AtomicBool::new(false)),
+            reconciled_keyspace_caps,
         }
     }
 
@@ -163,6 +166,19 @@ impl S3FifoHandle {
             })
             .map_err(|e| Error::IaMgr(format!("reconcile keyspace caps: send failed: {e:?}")))?;
         Ok(())
+    }
+
+    /// Keyspace main-queue capacities after the last reconciliation, or the
+    /// ones set from the manifest until the first reconciliation.
+    pub(crate) fn reconciled_keyspace_caps(&self) -> HashMap<u32, i64> {
+        self.reconciled_keyspace_caps.lock().unwrap().clone()
+    }
+
+    /// Set the capacities persisted before a restart. The first
+    /// reconciliation counts them as kept, because restored queues only
+    /// retain their cached bytes.
+    pub(crate) fn set_reconciled_keyspace_caps(&self, caps: HashMap<u32, i64>) {
+        *self.reconciled_keyspace_caps.lock().unwrap() = caps;
     }
 
     /// Sample cache size after startup restoration, without waiting for queued
@@ -351,6 +367,8 @@ struct S3Fifo {
     runtime: WorkerPoolHandle,
     segment_data_ctx: SegmentDataContext,
     task_counter: Arc<()>,
+    /// Shared with `S3FifoHandle` so the manager can persist it.
+    reconciled_keyspace_caps: Arc<Mutex<HashMap<u32, i64>>>,
 }
 
 impl S3Fifo {
@@ -377,6 +395,7 @@ impl S3Fifo {
             runtime,
             segment_data_ctx,
             task_counter: Default::default(),
+            reconciled_keyspace_caps: Default::default(),
         }
     }
 
@@ -711,7 +730,17 @@ impl S3Fifo {
         target_total: i64,
         shrink_step: i64,
     ) {
-        let targets = split_keyspace_caps(&self.keyspace_caps(), wanted, target_total);
+        let mut current = self.keyspace_caps();
+        // Restored queues only retain their cached bytes. On the first
+        // reconciliation after a restart, count the persisted caps as kept so
+        // unused shares are not split away. Live caps still grow only into room.
+        if self.queue_state.keyspace_targets.is_none() {
+            for (&keyspace_id, &cap) in self.reconciled_keyspace_caps.lock().unwrap().iter() {
+                let current_cap = current.entry(keyspace_id).or_insert(0);
+                *current_cap = (*current_cap).max(cap);
+            }
+        }
+        let targets = split_keyspace_caps(&current, wanted, target_total);
         self.set_keyspace_targets(&targets, shrink_step);
     }
 
@@ -757,6 +786,7 @@ impl S3Fifo {
         });
         self.publish_keyspace_cap_total();
         self.update_main_queue_metrics();
+        *self.reconciled_keyspace_caps.lock().unwrap() = self.keyspace_caps();
     }
 
     /// With keyspace isolation, the shared main queue holds nothing and its

@@ -31,7 +31,7 @@ use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
 use prometheus::{IntCounterVec, core::Collector};
 use tikv_util::{
-    codec::number::{I64_SIZE, U8_SIZE},
+    codec::number::{I64_SIZE, U8_SIZE, U32_SIZE},
     config::{AbsoluteOrPercentSize, GIB, ReadableSize},
     deadline::Deadline,
     memory::{MemoryLimiter, MemoryLimiterGuard},
@@ -726,6 +726,10 @@ impl IaManagerCore {
                 main_queue_max_cap,
             );
             self.set_queue_caps(small_cap, main_cap);
+        }
+        if self.keyspace_isolation_enabled() {
+            self.fifo
+                .set_reconciled_keyspace_caps(manifest.keyspace_caps.clone());
         }
     }
 
@@ -1824,7 +1828,10 @@ impl IaManagerCore {
         }
 
         let main_queue_cap = self.main_queue_cap.load(Ordering::Relaxed);
-        let manifest = Manifest { main_queue_cap };
+        let manifest = Manifest {
+            main_queue_cap,
+            keyspace_caps: self.fifo.reconciled_keyspace_caps(),
+        };
         if let Err(err) = manifest.persist_to_path(path) {
             warn!("persist manifest failed"; "err" => ?err);
         }
@@ -1979,14 +1986,31 @@ const MANIFEST_FILE_NAME: &str = "manifest";
 #[derive(Debug, PartialEq)]
 struct Manifest {
     main_queue_cap: i64,
+    /// Keyspace main-queue capacities with keyspace isolation. They follow
+    /// `main_queue_cap` only when non-empty, so the format stays unchanged
+    /// without isolation and older versions, which ignore trailing bytes, can
+    /// still read it.
+    keyspace_caps: HashMap<u32, i64>,
     // TODO: main queue snapshot
 }
 
 impl Manifest {
     fn marshal(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(U8_SIZE /* ver */ + I64_SIZE /* main_queue_cap */);
+        let mut buf = Vec::with_capacity(
+            U8_SIZE /* ver */
+                + I64_SIZE /* main_queue_cap */
+                + U32_SIZE /* keyspace count */
+                + self.keyspace_caps.len() * (U32_SIZE + I64_SIZE),
+        );
         buf.put_u8(MANIFEST_FORMAT_VER);
         buf.put_i64_le(self.main_queue_cap);
+        if !self.keyspace_caps.is_empty() {
+            buf.put_u32_le(self.keyspace_caps.len() as u32);
+            for (&keyspace_id, &cap) in &self.keyspace_caps {
+                buf.put_u32_le(keyspace_id);
+                buf.put_i64_le(cap);
+            }
+        }
         buf
     }
 
@@ -2001,7 +2025,25 @@ impl Manifest {
         }
 
         let main_queue_cap = data.get_i64_le();
-        Ok(Self { main_queue_cap })
+        let mut keyspace_caps = HashMap::new();
+        if data.has_remaining() {
+            if data.len() < U32_SIZE {
+                return Err(Error::IaMgr("manifest keyspace caps too small".to_string()));
+            }
+            let count = data.get_u32_le() as usize;
+            if data.len() != count * (U32_SIZE + I64_SIZE) {
+                return Err(Error::IaMgr(
+                    "manifest keyspace caps size mismatch".to_string(),
+                ));
+            }
+            for _ in 0..count {
+                keyspace_caps.insert(data.get_u32_le(), data.get_i64_le());
+            }
+        }
+        Ok(Self {
+            main_queue_cap,
+            keyspace_caps,
+        })
     }
 
     fn persist_to_path(&self, path: &Path) -> std::io::Result<()> {
@@ -3205,11 +3247,24 @@ pub mod tests {
 
         let manifest = Manifest {
             main_queue_cap: 1024,
+            keyspace_caps: HashMap::new(),
         };
         manifest
             .persist_to_path(dir.path())
             .expect("persist manifest");
 
+        let manifest1 = Manifest::read_from_path(dir.path()).unwrap().unwrap();
+        assert_eq!(manifest1, manifest);
+        // Without keyspace caps the bytes match the format before they existed.
+        assert_eq!(manifest.marshal().len(), U8_SIZE + I64_SIZE);
+
+        let manifest = Manifest {
+            main_queue_cap: 1024,
+            keyspace_caps: HashMap::from([(1, 768), (2, 256)]),
+        };
+        manifest
+            .persist_to_path(dir.path())
+            .expect("persist manifest");
         let manifest1 = Manifest::read_from_path(dir.path()).unwrap().unwrap();
         assert_eq!(manifest1, manifest);
     }
@@ -3225,6 +3280,7 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         Manifest {
             main_queue_cap: 256,
+            keyspace_caps: HashMap::new(),
         }
         .persist_to_path(dir.path())
         .unwrap();
@@ -3257,6 +3313,7 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         Manifest {
             main_queue_cap: 500,
+            keyspace_caps: HashMap::new(),
         }
         .persist_to_path(dir.path())
         .unwrap();
@@ -4504,6 +4561,7 @@ pub mod tests {
             let dir = tempfile::tempdir().unwrap();
             Manifest {
                 main_queue_cap: GIB as i64,
+                keyspace_caps: HashMap::new(),
             }
             .persist_to_path(dir.path())
             .unwrap();
@@ -5472,6 +5530,56 @@ pub mod tests {
         flush_fifo(&mgr);
         assert_eq!(mgr.cache_queue_capacities().1, (210 * GIB) as i64);
         assert!(mgr.set_keyspace_cache_ratios(Box::new(ratios)).is_err());
+    }
+
+    #[test]
+    fn test_keyspace_isolation_restart_keeps_unused_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let ratios = Arc::new(TestCacheRatios::default());
+        *ratios.ratios.lock().unwrap() = HashMap::from([(501, 0.2), (502, 0.2)]);
+        ratios.synced.store(true, Ordering::Relaxed);
+        let keyspace_caps = || {
+            [501, 502].map(|keyspace_id| {
+                crate::metrics::ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY
+                    .with_label_values(&[&keyspace_id.to_string()])
+                    .get()
+            })
+        };
+        let gib = GIB as i64;
+        // A wants 200 GiB and B 100 GiB on a 200 GiB node. A had its share
+        // first, so the first-come split gives A 150 and B 50.
+        let sizes = HashMap::from([(501, 1000 * GIB), (502, 500 * GIB)]);
+        {
+            let mgr = new_keyspace_isolation_test_manager(dir.path(), (200 * GIB).into(), true);
+            mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+            flush_fifo(&mgr);
+            mgr.set_keyspace_cache_ratios(Box::new(ratios.clone()))
+                .unwrap();
+            mgr.notify_keyspace_data_sizes(&HashMap::from([(501, 500 * GIB)]), 0, 0)
+                .unwrap();
+            mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
+            flush_fifo(&mgr);
+            assert_eq!(keyspace_caps(), [150 * gib, 50 * gib]);
+            // Skip the persist interval so the manifest is written now.
+            mgr.core
+                .last_persist_manifest_time
+                .store(Instant::now_coarse().second() - 3600, Ordering::Relaxed);
+            mgr.core.persist_manifest();
+        }
+
+        // After a restart B has no cached segment, yet keeps its share.
+        for keyspace_id in ["501", "502"] {
+            crate::metrics::ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY
+                .with_label_values(&[keyspace_id])
+                .set(0);
+        }
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), (200 * GIB).into(), true);
+        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        flush_fifo(&mgr);
+        mgr.set_keyspace_cache_ratios(Box::new(ratios)).unwrap();
+        mgr.notify_keyspace_data_sizes(&sizes, 0, 0).unwrap();
+        flush_fifo(&mgr);
+        assert_eq!(keyspace_caps(), [150 * gib, 50 * gib]);
     }
 
     #[test]
