@@ -725,6 +725,14 @@ impl S3Fifo {
     }
 
     fn set_keyspace_targets(&mut self, targets: &HashMap<u32, i64>, shrink_step: i64) {
+        // A keyspace with a target gets its queue now, not on its first read,
+        // so its cap counts as its current capacity in the next split. Without
+        // a queue, it would keep nothing and lose its share to the others.
+        for (&keyspace_id, &target) in targets {
+            if target > 0 {
+                self.queue_state.ensure_keyspace_queue(keyspace_id, 0);
+            }
+        }
         let next = next_keyspace_caps(&self.keyspace_caps(), targets, shrink_step);
         for (keyspace_id, cap) in next {
             self.queue_state.main_queues[&keyspace_id]
@@ -734,8 +742,10 @@ impl S3Fifo {
         self.queue_state.keyspace_targets = Some(targets.clone());
         self.trim_main_queue();
         self.queue_state.main_queues.retain(|&keyspace_id, queue| {
-            let keep =
-                keyspace_id == SHARED_MAIN_QUEUE || queue.capacity() > 0 || !queue.items.is_empty();
+            let keep = keyspace_id == SHARED_MAIN_QUEUE
+                || queue.capacity() > 0
+                || !queue.items.is_empty()
+                || targets.get(&keyspace_id).is_some_and(|&target| target > 0);
             if !keep {
                 let label = keyspace_id.to_string();
                 let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE.remove_label_values(&[&label]);
@@ -1162,11 +1172,11 @@ struct QueueState {
     main_queues: HashMap<u32, Queue>,
     /// Sum of all main-queue sizes.
     main_queue_size: Arc<AtomicI64>,
-    /// Capacity of a new keyspace queue. Later reconciliations grow it toward
-    /// its target as room frees up.
+    /// Capacity of a keyspace queue created before the first reconciliation.
+    /// Later reconciliations move it toward its target.
     keyspace_queue_initial_cap: i64,
-    /// Last reconciled targets; missing keyspaces have no disk budget.
-    /// Before the first reconciliation, new queues use the startup floor.
+    /// Last reconciled targets; missing keyspaces have no disk budget. Every
+    /// keyspace with a positive target has a queue.
     keyspace_targets: Option<HashMap<u32, i64>>,
     /// Keyspace of each item in a keyspace main queue, so a lookup does not
     /// scan every queue. Items of `SHARED_MAIN_QUEUE` are not indexed.
@@ -1245,33 +1255,31 @@ impl QueueState {
     fn main_queue_usage(&self, keyspace_id: u32) -> (i64, i64) {
         match self.main_queues.get(&keyspace_id) {
             Some(queue) => (queue.total_size.load(Ordering::Relaxed), queue.capacity()),
-            None => (0, self.new_keyspace_queue_cap(keyspace_id)),
+            None => (0, self.new_keyspace_queue_cap()),
         }
     }
 
-    fn new_keyspace_queue_cap(&self, keyspace_id: u32) -> i64 {
+    /// Capacity of a keyspace queue created on its first promotion. After the
+    /// first reconciliation, a keyspace without a queue has no target.
+    fn new_keyspace_queue_cap(&self) -> i64 {
         if !self.keyspaces_restored {
             return i64::MAX;
         }
-        let Some(targets) = &self.keyspace_targets else {
-            return self.keyspace_queue_initial_cap;
-        };
-        let target = targets.get(&keyspace_id).copied().unwrap_or(0);
-        if target == 0 {
+        if self.keyspace_targets.is_some() {
             return 0;
         }
-        let target_total = targets
-            .values()
-            .fold(0_i64, |sum, &cap| sum.saturating_add(cap));
-        let current_total = self
-            .main_queues
-            .iter()
-            .filter(|&(&id, _)| id != SHARED_MAIN_QUEUE)
-            .fold(0_i64, |sum, (_, queue)| {
-                sum.saturating_add(queue.capacity())
-            });
-        let room = target_total.saturating_sub(current_total).max(0);
-        self.keyspace_queue_initial_cap.min(target).min(room)
+        self.keyspace_queue_initial_cap
+    }
+
+    fn ensure_keyspace_queue(&mut self, keyspace_id: u32, cap: i64) {
+        if !self.main_queues.contains_key(&keyspace_id) {
+            let queue = Queue::new(
+                Arc::new(AtomicI64::new(cap)),
+                0,
+                Some(self.main_queue_size.clone()),
+            );
+            self.main_queues.insert(keyspace_id, queue);
+        }
     }
 
     fn read(
@@ -1351,11 +1359,7 @@ impl QueueState {
     }
 
     fn insert_main(&mut self, ident: FileSegmentIdent, keyspace_id: u32) {
-        if !self.main_queues.contains_key(&keyspace_id) {
-            let cap = Arc::new(AtomicI64::new(self.new_keyspace_queue_cap(keyspace_id)));
-            let queue = Queue::new(cap, 0, Some(self.main_queue_size.clone()));
-            self.main_queues.insert(keyspace_id, queue);
-        }
+        self.ensure_keyspace_queue(keyspace_id, self.new_keyspace_queue_cap());
         // Safe: the queue was inserted above if it was missing.
         self.main_queues
             .get_mut(&keyspace_id)
@@ -2125,6 +2129,30 @@ mod tests {
             split_keyspace_caps(&current, &wanted, 80),
             HashMap::from([(1, 48), (2, 32)])
         );
+    }
+
+    #[test]
+    fn test_unread_keyspace_keeps_its_share_across_rounds() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
+        fifo.restore_keyspaces(Vec::new());
+        admit_keyspace_segment(&mut fifo, &ctx, 1, keyspace_ident(1, 0));
+        let gib = 1_i64 << 30;
+        fifo.set_keyspace_targets(&HashMap::from([(1, 100 * gib)]), i64::MAX);
+
+        // Keyspace 2 has IA data but no cached segment yet. Its share is
+        // settled in one round and holds while keyspace 1 still wants more.
+        let wanted = HashMap::from([(1, 200 * gib), (2, 100 * gib)]);
+        for _ in 0..10 {
+            fifo.reconcile_keyspace_caps(&wanted, 200 * gib, 4 * gib);
+            assert_eq!(
+                fifo.keyspace_caps(),
+                HashMap::from([(1, 150 * gib), (2, 50 * gib)])
+            );
+        }
+        // Its first read can use the whole share.
+        assert_eq!(fifo.queue_state.main_queue_usage(2), (0, 50 * gib));
     }
 
     #[test]
