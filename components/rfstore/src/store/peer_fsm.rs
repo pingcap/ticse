@@ -884,6 +884,15 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_casual_msg(&mut self, msg: CasualMessage) {
         match msg {
+            CasualMessage::CheckIaLeader { epoch, term } => {
+                if term != self.peer.term() || &epoch != self.region().get_region_epoch() {
+                    return;
+                }
+                if let Some(target) = self.ia_return_target().cloned() {
+                    self.ctx.raft_metrics.propose.transfer_leader.inc();
+                    self.fsm.peer.pre_transfer_leader(&target, true);
+                }
+            }
             CasualMessage::SplitRegion {
                 region_epoch,
                 split_keys,
@@ -1011,6 +1020,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.ctx.apply_msgs.msgs.push(ApplyMsg::TrimForCold);
         }
         self.gc_obsolete_state_versions();
+        self.check_ia_leader();
         if self.fsm.peer.is_leader() {
             self.maybe_clear_empty_keyspace_columnar();
             self.fsm.peer.check_peers();
@@ -1442,6 +1452,16 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         if self.fsm.peer.is_leader() {
+            let term = self.peer.term();
+            let Some(pending) = self.fsm.peer.pending_leader_transfer.as_mut() else {
+                return;
+            };
+            if !pending.accepts(msg.from, term, msg.get_context()) {
+                return;
+            }
+            if pending.is_ia_return() && self.ia_return_target().is_none_or(|p| p.id != msg.from) {
+                return;
+            }
             let from = match self.fsm.peer.get_peer_from_cache(msg.get_from()) {
                 Some(p) => p,
                 None => return,
@@ -1498,6 +1518,7 @@ impl<'a> PeerMsgHandler<'a> {
                             None,
                         );
                     } else {
+                        self.fsm.peer.pending_leader_transfer = None;
                         self.fsm.peer.transfer_leader(&from);
                     }
                 }
@@ -2817,6 +2838,39 @@ impl<'a> PeerMsgHandler<'a> {
         self.schedule_ask_split(keys, "auto_split", SplitReason::Size);
     }
 
+    fn ia_return_target(&self) -> Option<&metapb::Peer> {
+        if !self.ctx.cfg.enable_ia_sticky_leader
+            || !self.peer.is_leader()
+            || self
+                .peer
+                .ia_return_wait_since
+                .is_none_or(|since| since.elapsed() < self.ctx.cfg.ia_sticky_leader_return_delay.0)
+            || self.peer.raft_group.raft.lead_transferee.is_some()
+            || self.peer.raft_group.raft.has_pending_conf()
+            || self.peer.is_splitting()
+            || self.peer.pending_remove
+            || self.peer.pending_merge_state.is_some()
+            || self.peer.in_joint_state()
+            || self.peer.is_applying_snapshot()
+            || self.peer.has_pending_snapshot()
+            || self.peer.get_store().applied_index_term() != self.peer.term()
+            || !self.peer.has_ia_policy()
+            || !self.ctx.global.ia_leaders.is_open()
+        {
+            return None;
+        }
+        super::ia_leader::preferred_ia_leader(self.region()).filter(|p| p.id != self.peer.peer_id())
+    }
+
+    fn check_ia_leader(&self) {
+        if let Some(target) = self.ia_return_target() {
+            self.ctx
+                .global
+                .ia_leaders
+                .enqueue(self.region(), self.peer.term(), target.id);
+        }
+    }
+
     // For idle regions, we need tick to trigger switch mem-table and shrink
     // lock_cache to reduce memory consumption. Only the applier knows how large
     // the mem-table is and when the mem-table has been switched, so we don't
@@ -2824,6 +2878,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_maintenance_tick(&mut self) {
         fail_point!("on_maintenance_tick");
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
+        self.check_ia_leader();
         self.maybe_schedule_txn_file_lock_active_resolve();
         // We also send the message to follower to let follower do periodic maintenance
         // task.

@@ -32,6 +32,7 @@ encryption_conf_change = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
 fail = { workspace = true }
+farmhash = { workspace = true }
 fs2 = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }

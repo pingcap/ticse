@@ -1225,6 +1225,11 @@ impl IaManagerCore {
         (keyspace_permit, global_permit)
     }
 
+    /// Whether the startup scan has registered the existing local segments.
+    pub fn local_cache_restored(&self) -> bool {
+        self.fifo.main_queue_size().is_some()
+    }
+
     pub fn cache_hit_rate(&self) -> f64 {
         let hit = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.get();
         let miss = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.get();

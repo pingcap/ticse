@@ -1235,6 +1235,8 @@ pub struct PdRunner {
     enable_cmek_auto_rotation: bool,
     router: RaftRouter,
     cold_store_liveness: Arc<ColdStoreLiveness>,
+    ia_leaders: Arc<crate::store::ia_leader::IaLeaderRecovery>,
+    ia_sticky_leader_enabled: bool,
     region_peers: HashMap<u64, PeerStat>,
     readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
     region_storage_size_metrics: HashMap<u64, RegionStorageSizeMetric>,
@@ -1242,7 +1244,7 @@ pub struct PdRunner {
     region_map: RegionMap,
     region_buckets: HashMap<u64, ReportBucket>,
     store_heartbeat_interval: Duration,
-    cold_region_cfg_tracker: Tracker<RfStoreConfig>,
+    store_cfg_tracker: Tracker<RfStoreConfig>,
     cold_store_down_grace_period: Option<Duration>,
     last_cold_store_liveness_refresh: Option<Instant>,
     cold_store_liveness_refreshing: Arc<AtomicBool>,
@@ -1529,12 +1531,13 @@ impl PdRunner {
 
     pub(crate) fn new(
         cfg: &RfStoreConfig,
-        cold_region_cfg_tracker: Tracker<RfStoreConfig>,
+        store_cfg_tracker: Tracker<RfStoreConfig>,
         store_id: u64,
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
         readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
         cold_store_liveness: Arc<ColdStoreLiveness>,
+        ia_leaders: Arc<crate::store::ia_leader::IaLeaderRecovery>,
         split_validator: SplitValidator,
         scheduler: Scheduler<PdTask>,
         auto_split_controller: AutoSplitController,
@@ -1600,8 +1603,10 @@ impl PdRunner {
             router,
             readers,
             cold_store_liveness,
+            ia_leaders,
+            ia_sticky_leader_enabled: cfg.enable_ia_sticky_leader,
             store_heartbeat_interval,
-            cold_region_cfg_tracker,
+            store_cfg_tracker,
             cold_store_down_grace_period: (cfg.cold_region.policy != ColdRegionPolicy::Disabled)
                 .then_some(cfg.cold_region.store_down_grace_period.0),
             last_cold_store_liveness_refresh: None,
@@ -2437,6 +2442,12 @@ impl PdRunner {
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
         let resp = self.pd_client.store_heartbeat(stats, optional_report, None);
+        if let Some(cfg) = self.store_cfg_tracker.any_new() {
+            self.ia_sticky_leader_enabled = cfg.enable_ia_sticky_leader;
+            self.cold_store_down_grace_period = (cfg.cold_region.policy
+                != ColdRegionPolicy::Disabled)
+                .then_some(cfg.cold_region.store_down_grace_period.0);
+        }
         let liveness_refresh = self.take_cold_store_liveness_refresh().map(|grace_period| {
             (
                 self.pd_client.clone(),
@@ -2445,6 +2456,18 @@ impl PdRunner {
                 grace_period,
             )
         });
+        if self.ia_sticky_leader_enabled && self.kv.is_ia_enabled() {
+            self.ia_leaders.refresh(
+                self.store_id,
+                self.pd_client.clone(),
+                self.router.clone(),
+                self.transfer_leader_limiter.clone(),
+                self.kv.get_dfs().get_runtime(),
+                self.store_heartbeat_interval,
+            );
+        } else {
+            self.ia_leaders.disable();
+        }
         let liveness_refreshing = liveness_refresh
             .as_ref()
             .map(|_| self.cold_store_liveness_refreshing.clone());
@@ -2488,11 +2511,6 @@ impl PdRunner {
     }
 
     fn take_cold_store_liveness_refresh(&mut self) -> Option<Duration> {
-        if let Some(cfg) = self.cold_region_cfg_tracker.any_new() {
-            self.cold_store_down_grace_period = (cfg.cold_region.policy
-                != ColdRegionPolicy::Disabled)
-                .then_some(cfg.cold_region.store_down_grace_period.0);
-        }
         let grace_period = self.cold_store_down_grace_period?;
         let refresh_interval = cmp::min(MAX_COLD_STORE_LIVENESS_REFRESH_INTERVAL, grace_period);
         let now = Instant::now();
@@ -3798,6 +3816,7 @@ impl Runnable for PdRunner {
     }
 
     fn shutdown(&mut self) {
+        self.ia_leaders.disable();
         self.gc_states_sync.take();
         self.stats_monitor.stop();
     }

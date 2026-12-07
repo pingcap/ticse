@@ -9,6 +9,9 @@ pub mod config_manager;
 mod disk_probe;
 pub mod engine;
 mod fail_fast;
+mod ia_leader;
+#[cfg(feature = "testexport")]
+pub use ia_leader::preferred_ia_leader;
 pub mod ingest;
 pub mod io_limiter;
 pub mod memory;

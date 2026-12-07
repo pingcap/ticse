@@ -150,6 +150,7 @@ impl TestPdRunnerSuite {
             router,
             Arc::default(),
             Arc::default(),
+            Arc::default(),
             split_validator.clone(),
             pd_worker.scheduler(),
             auto_split_controller,

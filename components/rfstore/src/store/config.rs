@@ -803,6 +803,13 @@ pub struct Config {
     #[online_config(skip)]
     pub gc_safe_point_metrics_keyspace_count_threshold: usize,
 
+    /// Return IA leaders to their preferred voter while cluster leader eviction
+    /// is inactive.
+    pub enable_ia_sticky_leader: bool,
+    /// Minimum quiet period after election or an explicit leader transfer
+    /// request.
+    pub ia_sticky_leader_return_delay: ReadableDuration,
+
     #[online_config(submodule)]
     pub cold_region: ColdRegionConfig,
 
@@ -957,6 +964,8 @@ impl Default for Config {
             update_gc_safe_point_interval: ReadableDuration::secs(60),
             enable_watch_gc_states: false,
             raft_log_gc_no_kv_count: 4,
+            enable_ia_sticky_leader: false,
+            ia_sticky_leader_return_delay: ReadableDuration::minutes(1),
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
@@ -1340,6 +1349,11 @@ impl Config {
             ));
         }
 
+        if self.ia_sticky_leader_return_delay.0.is_zero() {
+            return Err(box_err!(
+                "raftstore.ia-sticky-leader-return-delay must be positive"
+            ));
+        }
         if self.raft_log_gc_threshold < 1 {
             return Err(box_err!(
                 "raft log gc threshold must >= 1, not {}",

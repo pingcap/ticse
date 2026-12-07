@@ -129,6 +129,12 @@ async fn handle_request(
 
     let method = request.method().clone();
     let path = request.uri().path().to_string();
+    let schedule_label_id = path
+        .strip_prefix("/pd/api/v1/region/id/")
+        .and_then(|rest| rest.strip_suffix("/label/schedule"));
+    let region_fit_id = path
+        .strip_prefix("/pd/api/v1/config/rules/region/")
+        .and_then(|rest| rest.strip_suffix("/detail"));
     let response = if method == Method::GET && path.starts_with(KEYSPACE_PREFIX) {
         let keyspace_name = &path[KEYSPACE_PREFIX.len()..];
         match keyspace_lookup(keyspace_name) {
@@ -158,6 +164,51 @@ async fn handle_request(
                 StatusCode::BAD_REQUEST,
                 &format!("failed to read Region label rule: {err}"),
             ),
+        }
+    } else if method == Method::GET && path == "/pd/api/v1/config" {
+        json_response(StatusCode::OK, serde_json::json!({"schedule": {}}))
+    } else if method == Method::GET && path == "/pd/api/v1/schedulers" {
+        let mut schedulers = vec!["balance-leader-scheduler", "balance-region-scheduler"];
+        if pd_client.has_evict_leader_scheduler() {
+            schedulers.push("evict-leader-scheduler");
+        }
+        json_response(StatusCode::OK, serde_json::json!(schedulers))
+    } else if let Some(id) = schedule_label_id
+        .or(region_fit_id)
+        .filter(|_| method == Method::GET)
+    {
+        let Ok(id) = id.parse() else {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "invalid Region ID"));
+        };
+        match pd_client.get_region_by_id(id).await {
+            Ok(Some(region)) if schedule_label_id.is_some() => {
+                let label = if pd_client.is_scheduling_denied(&region) {
+                    "deny"
+                } else {
+                    ""
+                };
+                json_response(StatusCode::OK, serde_json::json!(label))
+            }
+            Ok(Some(region)) => {
+                let peers: Vec<_> = region
+                    .get_peers()
+                    .iter()
+                    .map(|p| serde_json::json!({"id": p.id, "store_id": p.store_id}))
+                    .collect();
+                json_response(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "rule-fits": [{
+                            "rule": {"group_id": "pd", "id": "default", "role": "voter", "count": 3},
+                            "peers": peers,
+                            "peers-different-role": [],
+                        }],
+                        "orphan-peers": [],
+                    }),
+                )
+            }
+            Ok(None) => text_response(StatusCode::NOT_FOUND, "Region not found"),
+            Err(err) => text_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
         }
     } else if method == Method::GET && path == OPERATORS_PATH {
         let operators = operator_region_ids

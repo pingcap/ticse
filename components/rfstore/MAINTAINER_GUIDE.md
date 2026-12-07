@@ -1221,6 +1221,17 @@ Why GC is externalized.
 - Periodic GC keeps disk usage predictable.
 
 ## PD interaction and statistics
+With `enable-ia-sticky-leader`, each IA Region prefers the data voter with the
+largest FarmHash fingerprint of its little-endian Region and Store IDs.
+Normal PD transfers run immediately. A new leader waits at least
+`ia-sticky-leader-return-delay` before a maintenance tick can initiate a return.
+An explicit transfer request restarts that wait so its handshake can finish.
+Returns are batched and require a recent eviction check on both Stores, an
+unchanged term and membership, and a recovered local IA cache index on the target.
+The Store reads existing PD scheduling APIs. An eviction pauses voluntary returns
+cluster-wide. Regions with a scheduling deny label or directional placement rules
+are skipped. Repeated PD balancing can still move the same leader away again.
+
 rfstore relies on PD for scheduling and cluster metadata.
 
 PD tasks issued by rfstore.

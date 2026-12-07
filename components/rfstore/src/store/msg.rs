@@ -759,6 +759,11 @@ impl fmt::Display for SplitSource {
 ///
 /// These messages are not significant and can be dropped occasionally.
 pub enum CasualMessage {
+    /// Recheck whether this Region can now return to its preferred IA voter.
+    CheckIaLeader {
+        epoch: metapb::RegionEpoch,
+        term: u64,
+    },
     /// Split the target region into several partitions.
     SplitRegion {
         region_epoch: metapb::RegionEpoch,
@@ -824,6 +829,7 @@ pub enum CasualMessage {
 impl fmt::Debug for CasualMessage {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CasualMessage::CheckIaLeader { .. } => write!(fmt, "Check IA leader"),
             CasualMessage::SplitRegion {
                 ref split_keys,
                 source,

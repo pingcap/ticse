@@ -106,6 +106,50 @@ pub(crate) const WAIT_SNAPSHOT_ACK_TICKS: u32 = 60;
 /// TransferLeader message uses this context to indicate it's a reply to the
 /// initial request.
 pub const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
+/// Identifies a voluntary IA return in the peer-to-peer cache readiness
+/// handshake.
+pub(super) const IA_LEADER_RETURN_CTX: &[u8] = b"ia-leader-return";
+
+/// Identifies the most recently issued transfer. Multiple proposals and their
+/// lock-fence replies can overlap within a single Raft term.
+pub(super) struct PendingLeaderTransfer {
+    target: u64,
+    term: u64,
+    ia_return: bool,
+    cache_ready: bool,
+}
+
+impl PendingLeaderTransfer {
+    pub(super) fn new(target: u64, term: u64, ia_return: bool) -> Self {
+        Self {
+            target,
+            term,
+            ia_return,
+            cache_ready: false,
+        }
+    }
+
+    /// Checks the sender before interpreting either a probe or a lock-fence
+    /// acknowledgement. Older voters answer a cache probe with an empty
+    /// context.
+    pub(super) fn accepts(&mut self, from: u64, term: u64, context: &[u8]) -> bool {
+        if self.target != from || self.term != term {
+            return false;
+        }
+        if !self.ia_return {
+            return context.is_empty() || context == TRANSFER_LEADER_COMMAND_REPLY_CTX;
+        }
+        if context == IA_LEADER_RETURN_CTX {
+            self.cache_ready = true;
+            return true;
+        }
+        self.cache_ready && context == TRANSFER_LEADER_COMMAND_REPLY_CTX
+    }
+
+    pub(super) fn is_ia_return(&self) -> bool {
+        self.ia_return
+    }
+}
 
 /// The returned states of the peer after checking whether it is stale
 #[derive(Debug, PartialEq, Eq)]
@@ -628,6 +672,10 @@ pub(crate) struct Peer {
     /// Role observed by the last processed Ready, before any batched
     /// transitions.
     last_ready_role: StateRole,
+    pub(super) pending_leader_transfer: Option<PendingLeaderTransfer>,
+    /// Start of the current leader tenure or its most recent explicit transfer
+    /// request. A failed PD transfer also gets time to finish or be retried.
+    pub(super) ia_return_wait_since: Option<StdInstant>,
     /// Runtime-only state used by the cold-region scheduling policy.
     cold_state: ColdPeerState,
     /// Whether current Region metadata needs one more PD heartbeat attempt
@@ -783,6 +831,8 @@ impl Peer {
             delay_destroy_merged_target: None,
             reported_leader_id: 0,
             last_ready_role: StateRole::Follower,
+            pending_leader_transfer: None,
+            ia_return_wait_since: None,
             leader_missing_time: Some(Instant::now()),
             cold_state: ColdPeerState::Regular,
             region_meta_heartbeat_pending: false,
@@ -1010,6 +1060,14 @@ impl Peer {
         reason: RegionChangeReason,
     ) {
         if self.is_leader() && self.region().get_region_epoch() != region.get_region_epoch() {
+            // The return's placement check used the previous Region epoch.
+            if self
+                .pending_leader_transfer
+                .as_ref()
+                .is_some_and(PendingLeaderTransfer::is_ia_return)
+            {
+                self.pending_leader_transfer = None;
+            }
             self.mark_region_meta_heartbeat_pending();
         }
         if self.region().get_region_epoch().get_version() < region.get_region_epoch().get_version()
@@ -2052,6 +2110,8 @@ impl Peer {
                 self.leader_lease.expire();
                 self.clear_in_memory_pessimistic_locks();
             }
+            self.pending_leader_transfer = None;
+            self.ia_return_wait_since = (ss.raft_state == StateRole::Leader).then(StdInstant::now);
             self.last_ready_role = ss.raft_state;
             match ss.raft_state {
                 StateRole::Leader => {
@@ -4121,7 +4181,7 @@ impl Peer {
     }
 
     #[inline]
-    fn is_splitting(&self) -> bool {
+    pub(super) fn is_splitting(&self) -> bool {
         self.last_committed_split_idx > self.get_store().applied_index()
     }
 
@@ -4509,7 +4569,11 @@ impl Peer {
         self.raft_group.raft.msgs.push(msg);
     }
 
-    fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
+    pub(super) fn pre_transfer_leader(&mut self, peer: &metapb::Peer, ia_return: bool) -> bool {
+        if !ia_return {
+            self.ia_return_wait_since = Some(StdInstant::now());
+            self.pending_leader_transfer = None;
+        }
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
             let pending_conf_index = self.raft_group.raft.pending_conf_index;
@@ -4529,6 +4593,11 @@ impl Peer {
         // It's only necessary to ping the target peer, but ping all for simplicity.
         self.raft_group.ping();
         let mut msg = eraftpb::Message::new();
+        self.pending_leader_transfer =
+            Some(PendingLeaderTransfer::new(peer.id, self.term(), ia_return));
+        if ia_return {
+            msg.set_context(bytes::Bytes::from_static(IA_LEADER_RETURN_CTX));
+        }
         msg.set_to(peer.get_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
         msg.set_from(self.peer_id());
@@ -5178,6 +5247,13 @@ impl Peer {
         Ok(Either::Left(propose_index))
     }
 
+    pub(crate) fn has_ia_policy(&self) -> bool {
+        self.get_store()
+            .shard_meta
+            .as_ref()
+            .is_some_and(|meta| meta.get_storage_class_spec().can_be_ia())
+    }
+
     /// Responds to a pre-transfer MsgTransferLeader from the leader.
     ///
     /// This handles the initial "pre-transfer" phase where the leader checks
@@ -5193,9 +5269,20 @@ impl Peer {
     /// AdminCmdType::TransferLeader (a raft command that goes through the log).
     pub(crate) fn execute_transfer_leader(
         &mut self,
-        _ctx: &mut RaftContext,
+        ctx: &mut RaftContext,
         msg: &eraftpb::Message,
     ) {
+        // Gate elective returns on the target's own cache recovery. Raft
+        // elections and the evacuation of a draining Store run independently.
+        let ia_return = msg.get_context() == IA_LEADER_RETURN_CTX;
+        if ia_return
+            && (!ctx.cfg.enable_ia_sticky_leader
+                || !ctx.global.ia_leaders.accepts_leader()
+                || !self.has_ia_policy()
+                || !matches!(ctx.global.engines.kv.ia_ctx(), kvengine::context::IaCtx::Enabled(mgr, _) if mgr.local_cache_restored()))
+        {
+            return;
+        }
         let pending_snapshot =
             self.get_store().is_applying_snapshot() || self.has_pending_snapshot();
         if pending_snapshot || msg.get_from() != self.leader_id() {
@@ -5210,6 +5297,9 @@ impl Peer {
         }
 
         let mut msg = eraftpb::Message::new();
+        if ia_return {
+            msg.set_context(bytes::Bytes::from_static(IA_LEADER_RETURN_CTX));
+        }
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
@@ -5245,7 +5335,7 @@ impl Peer {
         let transfer_leader = get_transfer_leader_cmd(&req).unwrap();
         let peer = transfer_leader.get_peer();
 
-        let transferred = self.pre_transfer_leader(peer);
+        let transferred = self.pre_transfer_leader(peer, false);
 
         // transfer leader command doesn't need to replicate log and apply, so we
         // return immediately. Note that this command may fail, we can view it just as

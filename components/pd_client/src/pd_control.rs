@@ -150,6 +150,101 @@ pub struct Rule {
     pub count: u32,
 }
 
+/// Which side of a voluntary IA leader transfer this Store can serve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IaLeaderTransferPolicy {
+    Paused,
+    TransferOutOnly,
+    TransferInOrOut,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct LeaderSchedulingPolicy {
+    schedule: LeaderSchedulingOptions,
+    label_property: Option<HashMap<String, Vec<StoreLabel>>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct LeaderSchedulingOptions {
+    // PD omits this field when false and encodes true as a string.
+    halt_scheduling: Option<String>,
+    leader_schedule_limit: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoreLabel {
+    key: String,
+    value: String,
+}
+
+impl LeaderSchedulingPolicy {
+    fn for_store(&self, store: &metapb::Store) -> IaLeaderTransferPolicy {
+        if self
+            .schedule
+            .halt_scheduling
+            .as_deref()
+            .is_some_and(|s| s != "false")
+            || self.schedule.leader_schedule_limit == Some(0)
+        {
+            return IaLeaderTransferPolicy::Paused;
+        }
+        let reject_leader = self
+            .label_property
+            .as_ref()
+            .and_then(|props| props.get("reject-leader"))
+            .is_some_and(|labels| {
+                labels.iter().any(|label| {
+                    store
+                        .get_labels()
+                        .iter()
+                        .any(|l| l.key == label.key && l.value == label.value)
+                })
+            });
+        if store.get_state() != metapb::StoreState::Up || reject_leader {
+            IaLeaderTransferPolicy::TransferOutOnly
+        } else {
+            IaLeaderTransferPolicy::TransferInOrOut
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct RegionFit {
+    rule_fits: Vec<RuleFit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RuleFit {
+    rule: Rule,
+    peers: Option<Vec<FitPeer>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FitPeer {
+    id: u64,
+}
+
+impl RegionFit {
+    /// Defer directional rules to PD. A voter excluded by a label constraint is
+    /// an orphan in PD's fit, even if Raft still lists it as a regular voter.
+    fn allows_leader(&self, target: u64) -> bool {
+        self.rule_fits
+            .iter()
+            .all(|fit| matches!(fit.rule.role.as_str(), "voter" | "learner"))
+            && self.rule_fits.iter().any(|fit| {
+                fit.rule.role == "voter"
+                    && !fit.rule.is_witness
+                    && fit
+                        .peers
+                        .as_ref()
+                        .is_some_and(|peers| peers.iter().any(|peer| peer.id == target))
+            })
+    }
+}
+
 /// PdControl provides access to HTTP APIs of PD, which are not included in gRPC
 /// interface. It's also expected to act like the tool `pd-ctl`.
 #[derive(Clone)]
@@ -348,6 +443,75 @@ impl PdControl {
         let operator = RegionMergeOperator::new(source_region_id, target_region_id);
         let msg: Option<String> = self.client.post(PD_OPERATORS_PATH, &operator).await?;
         Ok(msg.unwrap_or_default())
+    }
+
+    /// Checks Store-wide constraints using the scheduling APIs of an unmodified
+    /// PD. An evict-leader scheduler is removed when its last Store is
+    /// removed.
+    pub async fn ia_leader_transfer_policy(
+        &self,
+        store: &metapb::Store,
+    ) -> Result<IaLeaderTransferPolicy> {
+        let schedulers = self.list_schedulers(None).await?;
+        if schedulers.iter().any(|s| s.name == EVICT_LEADER_SCHEDULER) {
+            return Ok(IaLeaderTransferPolicy::Paused);
+        }
+        let slow_schedulers = [
+            ("evict-slow-store-scheduler", "evict-stores"),
+            ("evict-slow-trend-scheduler", "evict-by-trend-stores"),
+        ];
+        if slow_schedulers
+            .iter()
+            .any(|(name, _)| schedulers.iter().any(|s| s.name == *name))
+        {
+            // The per-scheduler /list response omits the evicted Stores. The
+            // scheduling service exposes persisted state via the aggregate API.
+            let configs: serde_json::Value =
+                match self.client.get("pd/api/v1/scheduler-config").await {
+                    Ok(configs) => configs,
+                    Err(HttpClientError::Http(StatusCode::NOT_FOUND, _)) => {
+                        return Ok(IaLeaderTransferPolicy::Paused);
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+            for (name, field) in slow_schedulers {
+                if schedulers.iter().any(|s| s.name == name)
+                    && !configs[name][field].as_array().is_some_and(Vec::is_empty)
+                {
+                    return Ok(IaLeaderTransferPolicy::Paused);
+                }
+            }
+        }
+        let policy: LeaderSchedulingPolicy = self.client.get(PD_CONFIG_PATH).await?;
+        Ok(policy.for_store(store))
+    }
+
+    /// Returns whether a voluntary leader change can use any data voter in this
+    /// Region. BR can prohibit scheduling, and placement rules can pin
+    /// leadership.
+    pub async fn allows_ia_region_return(
+        &self,
+        region_id: u64,
+        target_peer_id: u64,
+    ) -> Result<bool> {
+        let label: String = self
+            .client
+            .get(format!("{PD_REGION_PATH}/id/{region_id}/label/schedule"))
+            .await?;
+        if label == "deny" {
+            return Ok(false);
+        }
+        let path = format!("pd/api/v1/config/rules/region/{region_id}/detail");
+        match self.client.get::<RegionFit>(path).await {
+            Ok(fit) => Ok(fit.allows_leader(target_peer_id)),
+            // Both PD server modes return 412 here when placement rules are disabled.
+            Err(HttpClientError::Http(StatusCode::PRECONDITION_FAILED, reason))
+                if reason.contains("ErrPlacementDisabled") =>
+            {
+                Ok(true)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Moves a Region to an explicit Store set with explicit peer roles.
@@ -979,6 +1143,50 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ia_return_obeys_placement_and_store_constraints() {
+        let fit = |role: &str| {
+            serde_json::from_value::<RegionFit>(serde_json::json!({
+                "rule-fits": [
+                    {"rule": {"role": "voter"}, "peers": [{"id": 42}]},
+                    {"rule": {"role": role}, "peers": [{"id": 43}]}
+                ],
+                "orphan-peers": [{"id": 44}]
+            }))
+            .unwrap()
+        };
+        assert!(fit("learner").allows_leader(42));
+        assert!(!fit("learner").allows_leader(43));
+        assert!(!fit("voter").allows_leader(44));
+        assert!(!fit("leader").allows_leader(42));
+        assert!(!fit("follower").allows_leader(42));
+
+        let policy = |halt: &str| {
+            serde_json::from_value::<LeaderSchedulingPolicy>(serde_json::json!({
+                "schedule": {"halt-scheduling": halt, "leader-schedule-limit": 4},
+                "label-property": {"reject-leader": [{"key": "zone", "value": "west"}]}
+            }))
+            .unwrap()
+        };
+        let mut store = metapb::Store::default();
+        assert_eq!(
+            policy("true").for_store(&store),
+            IaLeaderTransferPolicy::Paused
+        );
+        assert_eq!(
+            policy("false").for_store(&store),
+            IaLeaderTransferPolicy::TransferInOrOut
+        );
+        let mut label = metapb::StoreLabel::default();
+        label.set_key("zone".into());
+        label.set_value("west".into());
+        store.mut_labels().push(label);
+        assert_eq!(
+            policy("false").for_store(&store),
+            IaLeaderTransferPolicy::TransferOutOnly
+        );
+    }
 
     #[test]
     fn test_transfer_region_operator_payload() {

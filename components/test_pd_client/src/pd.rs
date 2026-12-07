@@ -1235,6 +1235,8 @@ struct KeyspaceGroupTso {
 }
 
 pub struct TestPdClient {
+    http_endpoint: RwLock<Option<String>>,
+    evict_leader_stores: RwLock<HashSet<u64>>,
     cluster_id: u64,
     cluster: Arc<RwLock<PdCluster>>,
     timer: Handle,
@@ -1271,6 +1273,8 @@ impl TestPdClient {
         // For easy testing, most cases don't test upgrading.
         feature_gate.set_version("999.0.0").unwrap();
         TestPdClient {
+            http_endpoint: RwLock::default(),
+            evict_leader_stores: RwLock::default(),
             cluster_id,
             cluster: Arc::new(RwLock::new(PdCluster::new(cluster_id))),
             timer: GLOBAL_TIMER_HANDLE.clone(),
@@ -1285,6 +1289,25 @@ impl TestPdClient {
             scheduling_deny_rules: Default::default(),
             keyspace_group_tso: Default::default(),
         }
+    }
+
+    /// Advertise the HTTP API to clients that discover the PD leader endpoint.
+    pub fn set_http_endpoint(&self, endpoint: String) {
+        *self.http_endpoint.wl() = Some(endpoint);
+    }
+
+    /// Adds or removes a Store from the simulated evict-leader scheduler.
+    pub fn set_evict_leader(&self, store_id: u64, evict: bool) {
+        let mut stores = self.evict_leader_stores.wl();
+        if evict {
+            stores.insert(store_id);
+        } else {
+            stores.remove(&store_id);
+        }
+    }
+
+    pub(super) fn has_evict_leader_scheduler(&self) -> bool {
+        !self.evict_leader_stores.rl().is_empty()
     }
 
     /// Replaces a Region label rule used by test schedulers.
@@ -1986,6 +2009,10 @@ impl TestPdClient {
 impl GetSecurityManager for TestPdClient {}
 
 impl PdClient for TestPdClient {
+    fn get_leader_client_urls(&self) -> Vec<String> {
+        self.http_endpoint.rl().iter().cloned().collect()
+    }
+
     fn load_global_config_by_path(
         &self,
         _path: String,

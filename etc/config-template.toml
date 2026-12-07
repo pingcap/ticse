@@ -579,6 +579,14 @@
 # enable-columnar-sync-keyspace-metrics = false
 
 [raftstore]
+## Return IA leaders to their preferred data voters after rolling restarts.
+## Explicit PD transfers follow normal Raft processing. Active leader eviction
+## pauses voluntary returns across the cluster. With a slow-store scheduler,
+## returns require PD to expose its active evictions via /scheduler-config.
+# enable-ia-sticky-leader = false
+## Minimum time after election or an explicit transfer request before returning.
+# ia-sticky-leader-return-delay = "1m"
+
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
 ## Requires restart and a PD version supporting WatchGCStates. When enabled,
 ## failures retry Watch without falling back to full polling or legacy GC.

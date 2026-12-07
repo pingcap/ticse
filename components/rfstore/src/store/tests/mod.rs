@@ -248,6 +248,7 @@ pub(crate) fn new_test_raft_ctx(
         readers: StoreMeta::new(PENDING_MSG_CAP).readers.clone(),
         router,
         cold_store_liveness: Arc::default(),
+        ia_leaders: Arc::default(),
         trans: Box::new(trans),
         pd_scheduler,
         split_validator: SplitValidator::new(),
