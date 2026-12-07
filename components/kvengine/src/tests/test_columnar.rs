@@ -73,270 +73,301 @@ use crate::{
 const COLUMNAR_COMPACTION_WAIT_TIME: usize = 10;
 const COLUMNAR_COMPACTION_IDLE_WAIT_TIME: usize = 30;
 
-fn apply_columnar_test_cs(
-    tx: &tikv_util::mpsc::Sender<crate::test_engine::ApplyTask>,
-    cs: kvenginepb::ChangeSet,
-) -> u64 {
-    let (result_tx, result_rx) = tikv_util::mpsc::bounded(1);
-    tx.send(crate::test_engine::ApplyTask::new_cs(cs, result_tx))
-        .unwrap();
-    result_rx
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap()
-        .unwrap()
+struct ColumnarIngestEnv {
+    engine: TestEngine,
+    tx: tikv_util::mpsc::Sender<crate::test_engine::ApplyTask>,
+    shard: Arc<crate::Shard>,
 }
 
-fn columnar_ingest_fixture(
-    table_ids: &[i64],
-) -> (
-    TestEngine,
-    tikv_util::mpsc::Sender<crate::test_engine::ApplyTask>,
-    Arc<crate::Shard>,
-) {
-    let (engine, tx) = new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
-        opts.for_restore = true; // Drive compactions explicitly for deterministic interleaving.
-    });
-    engine.opts.set_build_columnar(true);
-    let shard = engine.get_shard(1).unwrap();
-    let schemas = table_ids.iter().map(|&id| new_schema(id, false)).collect();
-    let id = engine.id_allocator.alloc_id(1).unwrap()[0];
-    let data: Bytes = build_schema_file(KEYSPACE_ID, 10, schemas, 0).into();
-    engine
-        .fs
-        .get_runtime()
-        .block_on(engine.fs.create(
-            id,
-            data.clone(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_schema(
-        10,
-        0,
-        Some(SchemaFile::open(Arc::new(InMemFile::new(id, data))).unwrap()),
-    );
-    builder.set_columnar_table_ids(table_ids.to_vec());
-    shard.set_data(builder.build());
-    (engine, tx, shard)
-}
-
-fn columnar_test_ingest(
-    engine: &TestEngine,
-    shard: &crate::Shard,
-    table_id: i64,
-    begin: usize,
-    l0: bool,
-) -> kvenginepb::ChangeSet {
-    let id = engine.id_allocator.alloc_id(1).unwrap()[0];
-    let mut cs = crate::new_change_set(shard.id, shard.ver);
-    if l0 {
-        let mut builder = table::sstable::L0Builder::new(
-            id,
-            DEF_BLOCK_SIZE,
-            100.into(),
-            ChecksumType::Crc32,
-            None,
-        );
-        let ctx = Mutex::new(EvalContext::default());
-        for i in begin..begin + 10 {
-            let key = engine.key_builder.gen_row_inner_key(table_id, i);
-            let val = engine.key_builder.gen_row_val(&ctx, i);
-            builder
-                .add(
-                    WRITE_CF,
-                    key.as_ref(),
-                    &table::Value::new_with_meta_version(0, 100, 0, &val),
-                    None,
-                )
-                .unwrap();
-        }
-        let (create, bytes) = builder.finish().unwrap();
-        engine
-            .fs
-            .get_runtime()
-            .block_on(engine.fs.create(id, bytes, dfs::Options::default()))
+impl ColumnarIngestEnv {
+    fn new(table_ids: &[i64], allow_fallback_local: bool) -> Self {
+        let (engine, tx) =
+            new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+                opts.for_restore = true;
+                opts.allow_fallback_local = allow_fallback_local;
+            });
+        engine.opts.set_build_columnar(true);
+        let shard = engine.get_shard(1).unwrap();
+        let id = engine.id_allocator.alloc_id(1).unwrap()[0];
+        let schemas = table_ids.iter().map(|&t| new_schema(t, false)).collect();
+        let data: Bytes = build_schema_file(KEYSPACE_ID, 10, schemas, 0).into();
+        let opts = dfs::Options::default().with_type(FileType::Schema);
+        let rt = engine.fs.get_runtime();
+        rt.block_on(engine.fs.create(id, data.clone(), opts))
             .unwrap();
-        cs.mut_ingest_files().mut_l0_creates().push(create);
-    } else {
-        let table =
-            new_sst_table_for_columnar(engine, id, table_id, begin, begin + 10, 100, &mut vec![]);
-        cs.mut_ingest_files()
-            .mut_table_creates()
-            .push(table.to_table_create(WRITE_CF, 3));
+        let mut b = ShardDataBuilder::new(shard.get_data());
+        b.set_schema(
+            10,
+            0,
+            Some(SchemaFile::open(Arc::new(InMemFile::new(id, data))).unwrap()),
+        );
+        b.set_columnar_table_ids(table_ids.to_vec());
+        shard.set_data(b.build());
+        Self { engine, tx, shard }
     }
-    cs
-}
 
-fn assert_columnar_matches_row(shard: &crate::Shard, table_id: i64, expected: usize) {
-    let snap = shard.new_snap_access();
-    let schema = new_schema(table_id, false);
-    let mut row = snap
-        .new_columnar_mvcc_reader_from_row(table_id, &schema.columns, 100)
-        .unwrap()
-        .unwrap();
-    let mut col = snap
-        .new_columnar_mvcc_reader_without_pack_clean_read(
-            table_id,
-            &schema.columns,
-            None,
-            100,
-            None,
-        )
-        .unwrap()
-        .unwrap();
-    block_on(row.set_int_handle_range(0, None)).unwrap();
-    block_on(col.set_int_handle_range(0, None)).unwrap();
-    let mut row_block = Block::new(&schema);
-    let mut col_block = Block::new(&schema);
-    assert_eq!(
-        block_on(row.read_block(&mut row_block, usize::MAX)).unwrap(),
-        expected
-    );
-    assert_eq!(
-        block_on(col.read_block(&mut col_block, usize::MAX)).unwrap(),
-        expected
-    );
-    verify_columnar_with_blocks(&row_block, &col_block);
+    fn apply_cs(
+        tx: &tikv_util::mpsc::Sender<crate::test_engine::ApplyTask>,
+        cs: kvenginepb::ChangeSet,
+    ) -> u64 {
+        let (rtx, rrx) = tikv_util::mpsc::bounded(1);
+        tx.send(crate::test_engine::ApplyTask::new_cs(cs, rtx))
+            .unwrap();
+        rrx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap()
+    }
+
+    fn apply(&self, cs: kvenginepb::ChangeSet) -> u64 {
+        Self::apply_cs(&self.tx, cs)
+    }
+
+    fn ingest(&self, tid: i64, begin: usize, l0: bool) -> kvenginepb::ChangeSet {
+        let id = self.engine.id_allocator.alloc_id(1).unwrap()[0];
+        let mut cs = crate::new_change_set(self.shard.id, self.shard.ver);
+        if l0 {
+            let mut b = table::sstable::L0Builder::new(
+                id,
+                DEF_BLOCK_SIZE,
+                100.into(),
+                ChecksumType::Crc32,
+                None,
+            );
+            let ctx = Mutex::new(EvalContext::default());
+            for i in begin..begin + 10 {
+                let k = self.engine.key_builder.gen_row_inner_key(tid, i);
+                let v = self.engine.key_builder.gen_row_val(&ctx, i);
+                let val = table::Value::new_with_meta_version(0, 100, 0, &v);
+                b.add(WRITE_CF, k.as_ref(), &val, None).unwrap();
+            }
+            let (create, bytes) = b.finish().unwrap();
+            self.engine
+                .fs
+                .get_runtime()
+                .block_on(self.engine.fs.create(id, bytes, dfs::Options::default()))
+                .unwrap();
+            cs.mut_ingest_files().mut_l0_creates().push(create);
+        } else {
+            let t = new_sst_table_for_columnar(
+                &self.engine,
+                id,
+                tid,
+                begin,
+                begin + 10,
+                100,
+                &mut vec![],
+            );
+            cs.mut_ingest_files()
+                .mut_table_creates()
+                .push(t.to_table_create(WRITE_CF, 3));
+        }
+        cs
+    }
+
+    fn apply_ingest(&self, tid: i64, begin: usize, l0: bool) -> u64 {
+        self.apply(self.ingest(tid, begin, l0))
+    }
+
+    fn major(&self, tables: Vec<i64>) -> crate::Result<kvenginepb::ChangeSet> {
+        let fut = self.engine.trigger_columnar_major_compaction_from_sst(
+            &self.shard,
+            (tables, vec![]),
+            10,
+        );
+        self.engine.fs.get_runtime().block_on(fut).unwrap()
+    }
+
+    fn before_compact(
+        &self,
+        f: impl FnOnce(&crate::compaction::CompactionRequest) + Send + 'static,
+    ) {
+        *self.engine.comp_client.before_compact.lock().unwrap() = Some(Box::new(f));
+    }
+
+    fn assert_matches(&self, tid: i64, expected: usize) {
+        let (snap, schema) = (self.shard.new_snap_access(), new_schema(tid, false));
+        let mut row = snap
+            .new_columnar_mvcc_reader_from_row(tid, &schema.columns, 100)
+            .unwrap()
+            .unwrap();
+        let mut col = snap
+            .new_columnar_mvcc_reader_without_pack_clean_read(tid, &schema.columns, None, 100, None)
+            .unwrap()
+            .unwrap();
+        block_on(row.set_int_handle_range(0, None)).unwrap();
+        block_on(col.set_int_handle_range(0, None)).unwrap();
+        let (mut rb, mut cb) = (Block::new(&schema), Block::new(&schema));
+        assert_eq!(
+            block_on(row.read_block(&mut rb, usize::MAX)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            block_on(col.read_block(&mut cb, usize::MAX)).unwrap(),
+            expected
+        );
+        verify_columnar_with_blocks(&rb, &cb);
+    }
+
+    fn spawn_mock_compactor(
+        &self,
+        exec_ver: Option<u32>,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<hyper::Result<()>>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_svc = hits.clone();
+        let backend =
+            exec_ver.map(|v| (self.engine.fs.clone(), self.engine.id_allocator.clone(), v));
+        let svc = hyper::service::make_service_fn(move |_| {
+            let (hits, backend) = (hits_svc.clone(), backend.clone());
+            async move {
+                Ok::<_, hyper::Error>(hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::Body>| {
+                        let (hits, backend) = (hits.clone(), backend.clone());
+                        async move {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                            let body = hyper::body::to_bytes(req.into_body()).await?;
+                            let r: crate::compaction::CompactionRequest =
+                                serde_json::from_slice(&body).unwrap();
+                            let Some((dfs, id_allocator, ver)) = backend else {
+                                assert!(r.compactor_version > 3);
+                                let mut resp =
+                                    hyper::Response::new(hyper::Body::from("incompatible (3)"));
+                                *resp.status_mut() = http::StatusCode::NOT_IMPLEMENTED;
+                                return Ok::<_, hyper::Error>(resp);
+                            };
+                            assert_eq!(r.compactor_version, ver);
+                            let ctx = crate::compaction::CompactionCtx {
+                                req: Arc::new(r),
+                                dfs,
+                                compression_lvl: 0,
+                                checksum_type: ChecksumType::Crc32,
+                                id_allocator,
+                                encryption_key: None,
+                                local_dirs: vec![],
+                                for_restore: false,
+                                columnar_meta_cache: ColumnarMetaCache::default(),
+                                streamed_inputs: None,
+                                max_inflight_upload_size: 64 * 1024 * 1024,
+                            };
+                            let cs = crate::compaction::local_compact(&ctx).await.unwrap();
+                            Ok(hyper::Response::new(
+                                protobuf::Message::write_to_bytes(&cs).unwrap().into(),
+                            ))
+                        }
+                    },
+                ))
+            }
+        });
+        let rt = self.engine.fs.get_runtime();
+        let _enter = rt.enter();
+        let srv = hyper::Server::from_tcp(listener).unwrap().serve(svc);
+        (url, hits, rt.spawn(srv))
+    }
 }
 
 #[rstest::rstest]
-#[case::sst(false)]
-#[case::l0(true)]
-fn test_columnar_rebuild_discards_concurrent_ingests(#[case] l0: bool) {
+#[case::sst_same_table(false, vec![30], 30)]
+#[case::l0_same_table(true, vec![30], 30)]
+#[case::unrelated_table(false, vec![30], 31)]
+#[case::multi_table_overlap(false, vec![30, 31], 30)]
+fn test_columnar_rebuild_concurrent_ingest(
+    #[case] l0: bool,
+    #[case] tables: Vec<i64>,
+    #[case] ingest_tid: i64,
+) {
     ::test_util::init_log_for_test();
-    let (engine, tx, shard) = columnar_ingest_fixture(&[30]);
-    apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, 30, 0, l0));
-    let second = columnar_test_ingest(&engine, &shard, 30, 10, l0);
-    let third = columnar_test_ingest(&engine, &shard, 30, 20, l0);
-    let tx2 = tx.clone();
-    *engine.comp_client.before_compact.lock().unwrap() = Some(Box::new(move |req| {
+    let env = ColumnarIngestEnv::new(&[30, 31], true);
+    for &tid in &tables {
+        env.apply_ingest(tid, 0, l0);
+    }
+    let (second, third, tx) = (
+        env.ingest(ingest_tid, 10, l0),
+        env.ingest(ingest_tid, 20, l0),
+        env.tx.clone(),
+    );
+    env.before_compact(move |req| {
         assert_eq!(req.compactor_version, 3);
-        apply_columnar_test_cs(&tx2, second);
-        apply_columnar_test_cs(&tx2, third);
-    }));
-    let compact = || {
-        engine
-            .fs
-            .get_runtime()
-            .block_on(engine.trigger_columnar_major_compaction_from_sst(
-                &shard,
-                (vec![30], vec![]),
-                10,
-            ))
-            .unwrap()
+        ColumnarIngestEnv::apply_cs(&tx, second);
+        ColumnarIngestEnv::apply_cs(&tx, third);
+    });
+    let first = env.major(tables.clone());
+    let overlaps = tables.contains(&ingest_tid);
+    let cs = if overlaps {
+        assert!(matches!(first, Err(crate::Error::StaleInput)));
+        env.major(tables.clone()).unwrap()
+    } else {
+        first.unwrap()
     };
-    assert!(matches!(compact(), Err(crate::Error::StaleInput)));
-    assert!(shard.get_data().columnar_table_ids.is_empty());
-    let cs = compact().unwrap();
-    assert_eq!(cs.get_columnar_compaction().get_columnar_table_ids(), &[30]);
-    apply_columnar_test_cs(&tx, cs);
-    assert_columnar_matches_row(&shard, 30, 30);
+    assert_eq!(
+        cs.get_columnar_compaction().get_columnar_table_ids(),
+        &tables
+    );
+    env.apply(cs);
+    for &tid in &tables {
+        env.assert_matches(tid, if tid == ingest_tid { 30 } else { 10 });
+    }
 }
 
 #[test]
 fn test_columnar_rebuild_generations_recover_without_proto_state() {
     ::test_util::init_log_for_test();
-    let (engine, tx, shard) = columnar_ingest_fixture(&[30, 31]);
+    let env = ColumnarIngestEnv::new(&[30, 31], true);
     let mut meta = crate::ShardMeta::new(1, &crate::test_engine::new_initial_cs(true));
-    for (table_id, l0) in [(30, false), (31, true)] {
-        let mut ingest = columnar_test_ingest(&engine, &shard, table_id, 0, l0);
-        let seq = apply_columnar_test_cs(&tx, ingest.clone());
-        ingest.set_sequence(seq);
+    for (tid, l0) in [(30, false), (31, true)] {
+        let mut ingest = env.ingest(tid, 0, l0);
+        ingest.set_sequence(env.apply(ingest.clone()));
         meta.apply_change_set(&ingest);
         assert_eq!(
-            meta.ingest_seqs.get(table_id),
-            shard.get_data().ingest_seqs.get(table_id)
+            meta.ingest_seqs.get(tid),
+            env.shard.get_data().ingest_seqs.get(tid)
         );
     }
     let restored = meta.to_change_set();
-    let mut recovered = crate::ShardMeta::new(1, &restored);
-    assert_eq!(recovered.ingest_seqs.get(30), 0);
-    assert_eq!(recovered.ingest_seqs.get(31), 0);
-    // Startup reconciles metadata reconstructed from diffs with the live shard,
-    // which can itself have replayed accepted ingests after its snapshot.
-    recovered.recover_txn_file_locks_from_kv(&engine);
-    assert_eq!(recovered.ingest_seqs.get(30), meta.ingest_seqs.get(30));
-    assert_eq!(recovered.ingest_seqs.get(31), meta.ingest_seqs.get(31));
-    let mut initial_flush = crate::new_change_set(meta.id, meta.ver);
-    initial_flush.set_sequence(meta.seq + 1);
-    initial_flush.set_initial_flush(restored.get_snapshot().clone());
-    recovered.apply_change_set(&initial_flush);
-    assert_eq!(recovered.ingest_seqs.get(30), meta.ingest_seqs.get(30));
-    assert_eq!(recovered.ingest_seqs.get(31), meta.ingest_seqs.get(31));
-}
-
-#[rstest::rstest]
-#[case::unrelated_table(false)]
-#[case::both_tables(true)]
-fn test_columnar_rebuild_checks_only_rebuilt_tables(#[case] rebuild_both: bool) {
-    ::test_util::init_log_for_test();
-    let (engine, tx, shard) = columnar_ingest_fixture(&[30, 31]);
-    apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, 30, 0, false));
-    if rebuild_both {
-        apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, 31, 0, false));
-    }
-    let concurrent_table = if rebuild_both { 30 } else { 31 };
-    let next = columnar_test_ingest(&engine, &shard, concurrent_table, 10, false);
-    let tx2 = tx.clone();
-    *engine.comp_client.before_compact.lock().unwrap() = Some(Box::new(move |_| {
-        apply_columnar_test_cs(&tx2, next);
-    }));
-    let tables = if rebuild_both { vec![30, 31] } else { vec![30] };
-    let compact = || {
-        engine
-            .fs
-            .get_runtime()
-            .block_on(engine.trigger_columnar_major_compaction_from_sst(
-                &shard,
-                (tables.clone(), vec![]),
-                10,
-            ))
-            .unwrap()
-    };
-    let first = compact();
-    let cs = if rebuild_both {
-        assert!(matches!(first, Err(crate::Error::StaleInput)));
-        compact().unwrap()
-    } else {
-        first.unwrap()
-    };
-    apply_columnar_test_cs(&tx, cs);
-    assert_columnar_matches_row(&shard, 30, if rebuild_both { 20 } else { 10 });
-    if rebuild_both {
-        assert_columnar_matches_row(&shard, 31, 10);
-    }
+    let mut rec = crate::ShardMeta::new(1, &restored);
+    assert_eq!((rec.ingest_seqs.get(30), rec.ingest_seqs.get(31)), (0, 0));
+    rec.recover_txn_file_locks_from_kv(&env.engine);
+    let expected = (meta.ingest_seqs.get(30), meta.ingest_seqs.get(31));
+    assert_eq!((rec.ingest_seqs.get(30), rec.ingest_seqs.get(31)), expected);
+    let mut init = crate::new_change_set(meta.id, meta.ver);
+    init.set_sequence(meta.seq + 1);
+    init.set_initial_flush(restored.get_snapshot().clone());
+    rec.apply_change_set(&init);
+    assert_eq!((rec.ingest_seqs.get(30), rec.ingest_seqs.get(31)), expected);
 }
 
 #[test]
 fn test_columnar_rebuild_allows_concurrent_flush() {
     ::test_util::init_log_for_test();
-    let (engine, tx, shard) = columnar_ingest_fixture(&[30]);
-    apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, 30, 0, false));
-    let seq = shard.get_data().ingest_seqs.get(30);
-    let tx2 = tx.clone();
-    *engine.comp_client.before_compact.lock().unwrap() = Some(Box::new(move |_| {
+    let env = ColumnarIngestEnv::new(&[30], true);
+    env.apply_ingest(30, 0, false);
+    let (seq, tx) = (env.shard.get_data().ingest_seqs.get(30), env.tx.clone());
+    env.before_compact(move |_| {
         let mut wb = WriteBatch::new(1);
-        let key = [keyspace_prefix(KEYSPACE_ID), encode_row_key(30, 100)].concat();
-        wb.put(WRITE_CF, &key, b"v", 0, &[], 200);
-        write_data(wb, &tx2);
+        wb.put(
+            WRITE_CF,
+            &[keyspace_prefix(KEYSPACE_ID), encode_row_key(30, 100)].concat(),
+            b"v",
+            0,
+            &[],
+            200,
+        );
+        write_data(wb, &tx);
         let mut wb = WriteBatch::new(1);
         wb.set_switch_mem_table();
-        write_data(wb, &tx2);
-    }));
-    let cs = engine
-        .fs
-        .get_runtime()
-        .block_on(engine.trigger_columnar_major_compaction_from_sst(&shard, (vec![30], vec![]), 10))
-        .unwrap()
-        .unwrap();
-    assert_eq!(shard.get_data().ingest_seqs.get(30), seq);
-    apply_columnar_test_cs(&tx, cs);
+        write_data(wb, &tx);
+    });
+    let cs = env.major(vec![30]).unwrap();
+    assert_eq!(env.shard.get_data().ingest_seqs.get(30), seq);
+    env.apply(cs);
     assert!(try_wait(
-        || !shard.get_data().get_unconverted_l0s().is_empty(),
+        || !env.shard.get_data().get_unconverted_l0s().is_empty(),
         5
     ));
-    assert_eq!(shard.get_data().columnar_table_ids, vec![30]);
+    assert_eq!(env.shard.get_data().columnar_table_ids, vec![30]);
 }
 
 #[rstest::rstest]
@@ -345,40 +376,23 @@ fn test_columnar_rebuild_allows_concurrent_flush() {
 #[case::l2(2)]
 fn test_columnar_rebuild_locally_clears_old_files(#[case] level: usize) {
     ::test_util::init_log_for_test();
-    let (engine, tx, shard) = columnar_ingest_fixture(&[30, 31]);
-    apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, 30, 0, false));
-    let compact = || {
-        engine
-            .fs
-            .get_runtime()
-            .block_on(engine.trigger_columnar_major_compaction_from_sst(
-                &shard,
-                (vec![30, 31], vec![]),
-                10,
-            ))
-            .unwrap()
-            .unwrap()
-    };
-    apply_columnar_test_cs(&tx, compact());
-    // Model old row versions/tombstones already collected from the authoritative
-    // SSTs. Reusing the derived rows would resurrect the absent handles 0..10.
-    let old_files = shard.get_data().col_levels.levels[2].files.clone();
+    let env = ColumnarIngestEnv::new(&[30, 31], true);
+    env.apply_ingest(30, 0, false);
+    env.apply(env.major(vec![30, 31]).unwrap());
+    let old_files = env.shard.get_data().col_levels.levels[2].files.clone();
     assert!(!old_files.is_empty());
     let mut levels = ColumnarLevels::new();
     levels.levels[level].files = old_files;
-    let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_columnar_levels(levels);
-    builder.set_cfs([ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)]);
-    shard.set_data(builder.build());
-    apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, 30, 10, false));
-    // A fresh table must wait for the local clear-only round as well.
-    apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, 31, 0, false));
-    *engine.comp_client.before_compact.lock().unwrap() = Some(Box::new(|_| {
-        panic!("single-table clear must not call a worker")
-    }));
-    let clear = compact();
+    let mut b = ShardDataBuilder::new(env.shard.get_data());
+    b.set_columnar_levels(levels);
+    b.set_cfs([ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)]);
+    env.shard.set_data(b.build());
+    env.apply_ingest(30, 10, false);
+    env.apply_ingest(31, 0, false);
+    env.before_compact(|_| panic!("single-table clear must not call a worker"));
+    let clear = env.major(vec![30, 31]).unwrap();
     assert!(
-        engine
+        env.engine
             .comp_client
             .before_compact
             .lock()
@@ -390,298 +404,80 @@ fn test_columnar_rebuild_locally_clears_old_files(#[case] level: usize) {
     assert!(comp.get_columnar_table_ids().is_empty());
     assert_eq!(comp.get_columnar_table_ids_to_clear(), &[30]);
     assert!(comp.get_columnar_change().get_columnar_creates().is_empty());
-    apply_columnar_test_cs(&tx, clear);
+    env.apply(clear);
+    let data = env.shard.get_data();
     assert!(
-        shard
-            .get_data()
-            .col_levels
-            .levels
-            .iter()
-            .all(|level| level.files.is_empty())
+        data.col_levels.levels.iter().all(|l| l.files.is_empty()) && data.schema_file.is_some()
     );
-    assert!(shard.get_data().schema_file.is_some());
-    let rebuild = compact();
+    let rebuild = env.major(vec![30, 31]).unwrap();
     assert_eq!(rebuild.get_columnar_compaction().target_level, 2);
-    apply_columnar_test_cs(&tx, rebuild);
-    assert_columnar_matches_row(&shard, 30, 10);
-    assert_columnar_matches_row(&shard, 31, 10);
+    env.apply(rebuild);
+    env.assert_matches(30, 10);
+    env.assert_matches(31, 10);
 }
 
-#[test]
-fn test_columnar_rebuild_versions_shared_file_clear() {
+#[rstest::rstest]
+#[case::v3_local_fallback(true)]
+#[case::v3_to_v4_rotation(false)]
+fn test_columnar_rebuild_versions_shared_file_clear(#[case] allow_fallback_local: bool) {
     ::test_util::init_log_for_test();
-    let (engine, tx, shard) = columnar_ingest_fixture(&[30, 31]);
-    for table in [30, 31] {
-        apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, table, 0, false));
-    }
-    let first = engine
-        .fs
-        .get_runtime()
-        .block_on(engine.trigger_columnar_major_compaction_from_sst(
-            &shard,
-            (vec![30, 31], vec![]),
-            10,
-        ))
-        .unwrap()
-        .unwrap();
-    apply_columnar_test_cs(&tx, first);
+    let env = ColumnarIngestEnv::new(&[30, 31], allow_fallback_local);
+    env.apply_ingest(30, 0, false);
+    env.apply_ingest(31, 0, false);
+    env.apply(env.major(vec![30, 31]).unwrap());
     assert!(
-        shard.get_data().col_levels.levels[2]
+        env.shard.get_data().col_levels.levels[2]
             .files
             .iter()
-            .any(|file| file.has_table(30) && file.has_table(31))
+            .any(|f| f.has_table(30) && f.has_table(31))
     );
-    apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, 30, 10, false));
-    *engine.comp_client.before_compact.lock().unwrap() = Some(Box::new(|req| {
+    env.apply_ingest(30, 10, false);
+    env.before_compact(|req| {
         assert_eq!(req.compactor_version, 4);
-        let crate::compaction::CompactionType::ColumnarMajor(major) = &req.compaction_tp else {
+        let crate::compaction::CompactionType::ColumnarMajor(m) = &req.compaction_tp else {
             panic!("expected major");
         };
-        let major = serde_json::to_value(major).unwrap();
-        assert_eq!(major["table_ids"], serde_json::json!([[], [30]]));
-        assert!(req.input_size > 0);
-        assert!(req.file_ids.len() > major["old_columnar_tables"].as_array().unwrap().len());
-    }));
-    // Exercise the HTTP client against the version check used by v3 workers.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let rejected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let rejected2 = rejected.clone();
-    let service = hyper::service::make_service_fn(move |_| {
-        let rejected = rejected2.clone();
-        async move {
-            Ok::<_, hyper::Error>(hyper::service::service_fn(
-                move |req: hyper::Request<hyper::Body>| {
-                    let rejected = rejected.clone();
-                    async move {
-                        let body = hyper::body::to_bytes(req.into_body()).await?;
-                        let req: crate::compaction::CompactionRequest =
-                            serde_json::from_slice(&body).unwrap();
-                        assert!(req.compactor_version > 3);
-                        rejected.fetch_add(1, Ordering::Relaxed);
-                        Ok::<_, hyper::Error>(
-                            hyper::Response::builder()
-                                .status(501)
-                                .body(hyper::Body::from("incompatible compactor version (3)"))
-                                .unwrap(),
-                        )
-                    }
-                },
-            ))
-        }
+        let m = serde_json::to_value(m).unwrap();
+        assert_eq!(m["table_ids"], serde_json::json!([[], [30]]));
+        assert!(
+            req.input_size > 0
+                && req.file_ids.len() > m["old_columnar_tables"].as_array().unwrap().len()
+        );
     });
-    let runtime = engine.fs.get_runtime();
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-    let server = {
-        let _enter = runtime.enter();
-        hyper::Server::from_tcp(listener)
-            .unwrap()
-            .serve(service)
-            .with_graceful_shutdown(async {
-                let _ = stop_rx.await;
-            })
-    };
-    let handle = runtime.spawn(server);
-    engine.comp_client.add_remote_compactor(url.clone());
-    let clear = engine
-        .fs
-        .get_runtime()
-        .block_on(engine.trigger_columnar_major_compaction_from_sst(&shard, (vec![30], vec![]), 10))
-        .unwrap()
-        .unwrap();
-    assert_eq!(rejected.load(Ordering::Relaxed), 1);
-    engine
-        .comp_client
-        .delete_remote_compactor(&crate::compaction::RemoteCompactor::new(url, false));
-    stop_tx.send(()).unwrap();
-    runtime.block_on(handle).unwrap().unwrap();
-    apply_columnar_test_cs(&tx, clear);
-    assert!(
-        shard
-            .get_data()
-            .col_levels
-            .levels
-            .iter()
-            .flat_map(|level| &level.files)
-            .all(|file| !file.has_table(30))
-    );
-    assert_columnar_matches_row(&shard, 31, 10);
-    *engine.comp_client.before_compact.lock().unwrap() =
-        Some(Box::new(|req| assert_eq!(req.compactor_version, 3)));
-    let rebuild = engine
-        .fs
-        .get_runtime()
-        .block_on(engine.trigger_columnar_major_compaction_from_sst(&shard, (vec![30], vec![]), 10))
-        .unwrap()
-        .unwrap();
-    apply_columnar_test_cs(&tx, rebuild);
-    assert_columnar_matches_row(&shard, 30, 20);
-    assert_columnar_matches_row(&shard, 31, 10);
-}
 
-#[test]
-fn test_columnar_rebuild_rotates_past_v3_worker_without_local_fallback() {
-    ::test_util::init_log_for_test();
-    let (engine, tx) = new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
-        opts.for_restore = true;
-        opts.allow_fallback_local = false;
-    });
-    engine.opts.set_build_columnar(true);
-    let shard = engine.get_shard(1).unwrap();
-    let schemas = [30, 31].iter().map(|&id| new_schema(id, false)).collect();
-    let id = engine.id_allocator.alloc_id(1).unwrap()[0];
-    let data: Bytes = build_schema_file(KEYSPACE_ID, 10, schemas, 0).into();
-    let runtime = engine.fs.get_runtime();
-    runtime
-        .block_on(engine.fs.create(
-            id,
-            data.clone(),
-            dfs::Options::default().with_type(FileType::Schema),
-        ))
-        .unwrap();
-    let mut builder = ShardDataBuilder::new(shard.get_data());
-    builder.set_schema(
-        10,
-        0,
-        Some(SchemaFile::open(Arc::new(InMemFile::new(id, data))).unwrap()),
-    );
-    builder.set_columnar_table_ids(vec![30, 31]);
-    shard.set_data(builder.build());
-
-    for table in [30, 31] {
-        apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, table, 0, false));
+    // Add v4 first so round-robin hits v3 first, then rotates to v4.
+    let mut workers = vec![];
+    if !allow_fallback_local {
+        workers.push(env.spawn_mock_compactor(Some(4)));
     }
-    let first = runtime
-        .block_on(engine.trigger_columnar_major_compaction_from_sst(
-            &shard,
-            (vec![30, 31], vec![]),
-            10,
-        ))
-        .unwrap()
-        .unwrap();
-    apply_columnar_test_cs(&tx, first);
-    apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, 30, 10, false));
+    workers.push(env.spawn_mock_compactor(None));
+    for (url, ..) in &workers {
+        env.engine.comp_client.add_remote_compactor(url.clone());
+    }
+    let clear = env.major(vec![30]).unwrap();
+    for (url, hits, handle) in workers {
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        env.engine
+            .comp_client
+            .delete_remote_compactor(&crate::compaction::RemoteCompactor::new(url, false));
+        handle.abort();
+    }
+    env.apply(clear);
+    let has_t30 = env
+        .shard
+        .get_data()
+        .col_levels
+        .levels
+        .iter()
+        .flat_map(|l| &l.files)
+        .any(|f| f.has_table(30));
+    assert!(!has_t30);
+    env.assert_matches(31, 10);
 
-    // Spawn one v3 worker (HTTP 501) and one v4 worker (executes local_compact).
-    let v3_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    v3_listener.set_nonblocking(true).unwrap();
-    let v3_url = format!("http://{}", v3_listener.local_addr().unwrap());
-    let v3_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let v3_hits2 = v3_hits.clone();
-    let v3_service = hyper::service::make_service_fn(move |_| {
-        let v3_hits = v3_hits2.clone();
-        async move {
-            Ok::<_, hyper::Error>(hyper::service::service_fn(
-                move |_req: hyper::Request<hyper::Body>| {
-                    let v3_hits = v3_hits.clone();
-                    async move {
-                        v3_hits.fetch_add(1, Ordering::Relaxed);
-                        Ok::<_, hyper::Error>(
-                            hyper::Response::builder()
-                                .status(501)
-                                .body(hyper::Body::from("incompatible compactor version (3)"))
-                                .unwrap(),
-                        )
-                    }
-                },
-            ))
-        }
-    });
-
-    let v4_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    v4_listener.set_nonblocking(true).unwrap();
-    let v4_url = format!("http://{}", v4_listener.local_addr().unwrap());
-    let v4_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let v4_hits2 = v4_hits.clone();
-    let fs = engine.fs.clone();
-    let id_alloc = engine.id_allocator.clone();
-    let v4_service = hyper::service::make_service_fn(move |_| {
-        let v4_hits = v4_hits2.clone();
-        let fs = fs.clone();
-        let id_alloc = id_alloc.clone();
-        async move {
-            Ok::<_, hyper::Error>(hyper::service::service_fn(
-                move |req: hyper::Request<hyper::Body>| {
-                    let v4_hits = v4_hits.clone();
-                    let fs = fs.clone();
-                    let id_alloc = id_alloc.clone();
-                    async move {
-                        v4_hits.fetch_add(1, Ordering::Relaxed);
-                        let body = hyper::body::to_bytes(req.into_body()).await?;
-                        let comp_req: crate::compaction::CompactionRequest =
-                            serde_json::from_slice(&body).unwrap();
-                        assert_eq!(comp_req.compactor_version, 4);
-                        let ctx = crate::compaction::CompactionCtx {
-                            req: Arc::new(comp_req),
-                            dfs: fs,
-                            compression_lvl: 0,
-                            checksum_type: ChecksumType::Crc32,
-                            id_allocator: id_alloc,
-                            encryption_key: None,
-                            local_dirs: vec![],
-                            for_restore: false,
-                            columnar_meta_cache: ColumnarMetaCache::default(),
-                            streamed_inputs: None,
-                            max_inflight_upload_size: 64 * 1024 * 1024,
-                        };
-                        let cs = crate::compaction::local_compact(&ctx).await.unwrap();
-                        let bytes = protobuf::Message::write_to_bytes(&cs).unwrap();
-                        Ok::<_, hyper::Error>(
-                            hyper::Response::builder()
-                                .status(200)
-                                .body(hyper::Body::from(bytes))
-                                .unwrap(),
-                        )
-                    }
-                },
-            ))
-        }
-    });
-
-    let (v3_stop_tx, v3_stop_rx) = tokio::sync::oneshot::channel();
-    let (v4_stop_tx, v4_stop_rx) = tokio::sync::oneshot::channel();
-    let (v3_handle, v4_handle) = {
-        let _enter = runtime.enter();
-        let v3_server = hyper::Server::from_tcp(v3_listener)
-            .unwrap()
-            .serve(v3_service)
-            .with_graceful_shutdown(async {
-                let _ = v3_stop_rx.await;
-            });
-        let v4_server = hyper::Server::from_tcp(v4_listener)
-            .unwrap()
-            .serve(v4_service)
-            .with_graceful_shutdown(async {
-                let _ = v4_stop_rx.await;
-            });
-        (runtime.spawn(v3_server), runtime.spawn(v4_server))
-    };
-
-    // Add v4 first so the first round-robin index hits v3 (index starts at 0 and
-    // increments to 1).
-    engine.comp_client.add_remote_compactor(v4_url.clone());
-    engine.comp_client.add_remote_compactor(v3_url.clone());
-    let clear = runtime
-        .block_on(engine.trigger_columnar_major_compaction_from_sst(&shard, (vec![30], vec![]), 10))
-        .unwrap()
-        .unwrap();
-    assert_eq!(v3_hits.load(Ordering::Relaxed), 1);
-    assert_eq!(v4_hits.load(Ordering::Relaxed), 1);
-
-    engine
-        .comp_client
-        .delete_remote_compactor(&crate::compaction::RemoteCompactor::new(v3_url, false));
-    engine
-        .comp_client
-        .delete_remote_compactor(&crate::compaction::RemoteCompactor::new(v4_url, false));
-    v3_stop_tx.send(()).unwrap();
-    v4_stop_tx.send(()).unwrap();
-    runtime.block_on(v3_handle).unwrap().unwrap();
-    runtime.block_on(v4_handle).unwrap().unwrap();
-
-    apply_columnar_test_cs(&tx, clear);
-    assert_columnar_matches_row(&shard, 31, 10);
+    env.before_compact(|req| assert_eq!(req.compactor_version, 3));
+    env.apply(env.major(vec![30]).unwrap());
+    env.assert_matches(30, 20);
+    env.assert_matches(31, 10);
 }
 
 #[rstest::rstest]

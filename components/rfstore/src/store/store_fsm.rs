@@ -3568,8 +3568,6 @@ impl<'a> StoreMsgHandler<'a> {
                 peer_fsm
                     .peer
                     .post_apply(&mut self.ctx.raft_ctx, &apply_result);
-                PeerMsgHandler::new(&mut peer_fsm, &mut self.ctx.raft_ctx)
-                    .maybe_resume_columnar_rebuild();
             }
         }
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();

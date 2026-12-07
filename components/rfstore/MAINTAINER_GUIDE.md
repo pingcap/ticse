@@ -647,29 +647,15 @@ Where change sets originate.
 - The peer wraps the change set in a custom raft log.
 
 SST-to-columnar rebuild proposal fence.
-- A result adding columnar-ready table IDs carries a process-local input proof
-  on its Shard. Before proposal, consume that exact result's proof and compare
-  per-table ingest generations with preprocessed ShardMeta. This check belongs
-  before Raft, never in follower preprocessing, so mixed binaries apply the same
-  replicated ChangeSet without state-machine divergence.
-- The shared proposal entry tracks successful ingest indexes in the unstable
-  Raft log for both load-data and converted legacy SSTs. Rebuilds wait until
-  preprocessing covers those proposals and any known prior-leader commit, and
-  apply has reached the current term's no-op (which commits inherited entries).
-  Before preprocessing, the shard-wide proposal fence can conservatively discard
-  a rebuild for an unrelated table. Once preprocessing identifies the affected
-  tables, per-table generations allow unrelated rebuilds to pass.
-- Rejected results are classified before touching compaction state: obsolete
-  results (missing/mismatched proof, non-leader, or stale shard/meta version)
-  are dropped without rescheduling; unapplied Raft barriers (pending ingest,
-  unapplied current-term no-op, or prior-leader commit) pause compaction only
-  while their target index exceeds Raft `applied_index`; and caught-up
-  process-local `ShardMeta.ingest_seqs` desyncs (including after snapshot apply)
-  realign from the live shard before retrying. Every post-apply path explicitly
-  resumes satisfied waits. Outstanding waits retain regular ticks, and cold
-  sweeps also release satisfied waits or cancel them on term/shard-version
-  changes. Dropped rebuild proposals are discarded, rather than requeued after
-  consuming their input proof.
+- Leader validates each SST-to-columnar rebuild's process-local input proof
+  against `ShardMeta.ingest_seqs` before Raft proposal (never in follower
+  preprocess, preserving mixed-version determinism).
+- `Peer::propose` tracks current-term ingest log indexes (load-data and legacy
+  SST). Rebuilds wait via `PauseIngest` until current-term apply, prior-leader
+  commits, and pending ingests advance past Raft `applied_index` (released on
+  all post-apply paths and cold sweeps); obsolete results are dropped without
+  rescheduling, and caught-up `ShardMeta.ingest_seqs` desyncs realign from the
+  live shard. Dropped rebuild proposals are not requeued.
 
 Preprocess for change sets.
 - Preprocess validates shard version against `ShardMeta`.

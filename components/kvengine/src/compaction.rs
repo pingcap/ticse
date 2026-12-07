@@ -484,11 +484,8 @@ impl CompactionClient {
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
         #[cfg(test)]
-        {
-            let before_compact = self.before_compact.lock().unwrap().take();
-            if let Some(before_compact) = before_compact {
-                before_compact(&req);
-            }
+        if let Some(f) = self.before_compact.lock().unwrap().take() {
+            f(&req);
         }
         #[cfg(debug_assertions)]
         req.debug_assert_input_files_match_inputs();
@@ -4228,20 +4225,18 @@ impl Engine {
         });
 
         if can_delete_locally {
-            let mut cs = new_change_set(shard.id, shard.ver);
-            let comp = cs.mut_columnar_compaction();
-            // This only removes files: preserve the L2 watermark and avoid the
-            // legacy zero-watermark clear-all semantics on every replica.
-            comp.set_target_level(1);
             let snap_version = data.col_levels.l2_snap_version.max(data.persisted_version);
             if snap_version.is_zero() {
                 info!(
                     "{} skip local columnar clear with zero snap_version",
-                    shard.tag();
-                    "tables_to_clear" => ?tables_to_clear,
+                    shard.tag()
                 );
                 return Some(Err(Error::StaleInput));
             }
+            let mut cs = new_change_set(shard.id, shard.ver);
+            let comp = cs.mut_columnar_compaction();
+            // File-only clear: preserve L2 watermark and avoid zero-watermark clear-all.
+            comp.set_target_level(1);
             comp.set_snap_version(snap_version.into_inner());
             comp.set_columnar_table_ids_to_clear(tables_to_clear);
             for (level, id) in old_columnar_tables {
@@ -4304,14 +4299,11 @@ impl Engine {
             })
             .collect::<Vec<_>>();
 
-        // The worker's zero watermark path means clear-all. Never send a
-        // rebuild or shared-file rewrite through that legacy shortcut.
+        // Zero watermark means clear-all in worker; never use it for rebuild/rewrite.
         if snap_version.is_zero() {
             info!(
                 "{} skip columnar major compaction with zero snap_version",
-                shard.tag();
-                "tables_to_add" => ?tables_to_add,
-                "tables_to_clear" => ?tables_to_clear,
+                shard.tag()
             );
             return Some(Err(Error::StaleInput));
         }
@@ -4370,11 +4362,7 @@ impl Engine {
                 .iter()
                 .any(|&(id, seq)| current.ingest_seqs.get(id) != seq)
             {
-                info!(
-                    "{} discard columnar major compaction result due to concurrent ingest",
-                    shard.tag();
-                    "captured_ingest_seqs" => ?captured_ingest_seqs,
-                );
+                info!("{} discard columnar rebuild due to concurrent ingest", shard.tag(); "captured" => ?captured_ingest_seqs);
                 return Some(Err(Error::StaleInput));
             }
             if !captured_ingest_seqs.is_empty() {
@@ -9481,12 +9469,15 @@ impl CompactRunner {
                 CompactMsg::UnblockKeyspace => self.schedule_unblocked_compaction(),
 
                 CompactMsg::PauseIngest { id_ver, term, seq } => {
-                    let fence = self.paused_ingests.entry(id_ver).or_insert((term, seq));
-                    *fence = if fence.0 == term {
-                        (term, fence.1.max(seq))
-                    } else {
-                        (term, seq)
-                    };
+                    let fence = self.paused_ingests.entry(id_ver).or_insert((term, 0));
+                    *fence = (
+                        term,
+                        if fence.0 == term {
+                            fence.1.max(seq)
+                        } else {
+                            seq
+                        },
+                    );
                 }
 
                 CompactMsg::ResumeIngest { id_ver, term, seq } => {
@@ -10368,13 +10359,8 @@ mod tests {
 
     #[test]
     fn test_local_compactor_accepts_older_request_versions() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
         let fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
-        rt.block_on(async {
+        fs.get_runtime().block_on(async {
             for version in [3, CURRENT_COMPACTOR_VERSION] {
                 let mut req = l1_plus_request_over(&fs, 1, 1, &SstInputFormat::default()).await;
                 req.compactor_version = version;
@@ -10387,37 +10373,34 @@ mod tests {
                 compactor_version: CURRENT_COMPACTOR_VERSION + 1,
                 ..Default::default()
             };
-            let result = local_compact(&compaction_ctx(req, fs.clone(), None)).await;
-            assert!(matches!(result, Err(CompactionNotRetryable(_))));
+            assert!(matches!(
+                local_compact(&compaction_ctx(req, fs.clone(), None)).await,
+                Err(CompactionNotRetryable(_))
+            ));
         });
     }
 
     #[test]
     fn test_ingest_pause_preserves_scheduled_compaction_barrier() {
         let (engine, _) =
-            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
-                opts.for_restore = true
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |o| {
+                o.for_restore = true;
             });
         let (_tx, rx) = tikv_util::mpsc::unbounded();
         let mut runner = CompactRunner::new(engine.engine.clone(), rx);
-        let id_ver = IdVer::new(42, 7);
-        runner.paused_seq.insert(id_ver, 50);
-        runner.paused_ingests.insert(id_ver, (7, 100));
-        assert!(runner.is_paused(id_ver, 40));
-        assert!(runner.resume_ingest(id_ver, 7, 100));
-        assert!(runner.is_paused(id_ver, 40));
-        assert!(!runner.is_paused(id_ver, 50));
+        let id = IdVer::new(42, 7);
+        runner.paused_seq.insert(id, 50);
+        runner.paused_ingests.insert(id, (7, 100));
+        assert!(runner.is_paused(id, 40) && runner.resume_ingest(id, 7, 100));
+        assert!(runner.is_paused(id, 40) && !runner.is_paused(id, 50));
 
-        // A delayed cancellation from the former term must not release the
-        // new leader's ingest, nor the existing scheduled-compaction barrier.
-        runner.paused_seq.insert(id_ver, 50);
-        runner.paused_ingests.insert(id_ver, (8, 60));
-        assert!(!runner.resume_ingest(id_ver, 7, 100));
-        assert!(runner.is_paused(id_ver, 50));
-        runner.clear(id_ver);
-        assert!(!runner.paused_ingests.contains_key(&id_ver));
-        assert!(runner.is_paused(id_ver, 40));
-        assert!(!runner.is_paused(id_ver, 50));
+        // Stale-term cancellation must not release a newer ingest or paused_seq.
+        runner.paused_seq.insert(id, 50);
+        runner.paused_ingests.insert(id, (8, 60));
+        assert!(!runner.resume_ingest(id, 7, 100) && runner.is_paused(id, 50));
+        runner.clear(id);
+        assert!(!runner.paused_ingests.contains_key(&id));
+        assert!(runner.is_paused(id, 40) && !runner.is_paused(id, 50));
     }
 
     /// One streamable lower-level input, so the per-level walk in

@@ -399,16 +399,6 @@ fn cold_sweep_due(
     crc32c::crc32c(&region_id.to_be_bytes()) as u64 % phase_count == sweep_id % phase_count
 }
 
-enum ColumnarRebuildValidation {
-    Valid,
-    DropObsolete(&'static str),
-    WaitForApply {
-        reason: &'static str,
-        wait_index: u64,
-    },
-    RetryNow(&'static str),
-}
-
 pub struct PeerFsm {
     pub(crate) peer: Peer,
     pub(crate) stopped: bool,
@@ -418,7 +408,6 @@ pub struct PeerFsm {
     /// transfer fails.
     pub(crate) reactivate_memory_lock_ticks: usize,
     cold_leader_probe_task: Option<ColdLeaderProbeTask>,
-    pub(crate) columnar_rebuild_wait: Option<Box<(IdVer, u64, u64)>>,
 }
 
 impl PeerFsm {
@@ -455,7 +444,6 @@ impl PeerFsm {
             ticker: Ticker::new(cfg),
             startup_state: Arc::new(StartupPeerState::default()),
             cold_leader_probe_task: None,
-            columnar_rebuild_wait: None,
         })
     }
 
@@ -491,7 +479,6 @@ impl PeerFsm {
             ticker: Ticker::new(cfg),
             startup_state: Arc::new(StartupPeerState::default()),
             cold_leader_probe_task: None,
-            columnar_rebuild_wait: None,
         })
     }
 
@@ -703,7 +690,6 @@ impl PeerFsm {
     fn has_cold_progress_obligation(&self) -> bool {
         let store = self.peer.get_store();
         self.peer.need_campaign
-            || self.columnar_rebuild_wait.is_some()
             || self.peer.is_applying_snapshot()
             || self.peer.has_pending_snapshot()
             || self.peer.has_cold_tick_obligation()
@@ -1004,7 +990,7 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_cold_region_tick(&mut self, sweep_id: u64) {
         self.fsm.peer.adjust_cfg_if_changed(self.ctx);
-        self.maybe_resume_columnar_rebuild();
+        self.fsm.peer.maybe_resume_columnar_rebuild(self.ctx);
         self.fsm.refresh_cold_state(self.ctx);
         if !self.fsm.peer.is_cold() {
             // Heal a stale cold registration after a wake outside PeerInbox.
@@ -1328,7 +1314,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_raft_base_tick(&mut self) {
-        self.maybe_resume_columnar_rebuild();
+        self.fsm.peer.maybe_resume_columnar_rebuild(self.ctx);
         if self.peer.pending_remove {
             self.peer.mut_store().flush_cache_metrics();
             return;
@@ -1446,7 +1432,6 @@ impl<'a> PeerMsgHandler<'a> {
             .engine_total_keys_written
             .fetch_add(res.metrics.written_keys, Ordering::Relaxed);
         self.fsm.peer.post_apply(self.ctx, &res);
-        self.maybe_resume_columnar_rebuild();
         if self.fsm.stopped {}
     }
 
@@ -3570,198 +3555,125 @@ impl<'a> PeerMsgHandler<'a> {
                 .get_columnar_table_ids()
                 .is_empty()
         {
-            match self.validate_columnar_rebuild(&cs) {
-                ColumnarRebuildValidation::Valid => {}
-                ColumnarRebuildValidation::DropObsolete(reason) => {
-                    info!(
-                        "{} drop obsolete columnar rebuild before proposal", tag;
-                        "reason" => reason,
-                        "shard_ver" => cs.shard_ver,
-                        "table_ids" => ?cs.get_columnar_compaction().get_columnar_table_ids(),
-                    );
-                    cb.invoke_with_response(message_error(format!(
-                        "columnar rebuild dropped before proposal: {reason}"
-                    )));
-                    return;
-                }
-                ColumnarRebuildValidation::WaitForApply { reason, wait_index } => {
+            if let Err((reason, retry_wait)) = self.validate_columnar_rebuild(&cs) {
+                let applied_index = self.peer.get_store().applied_index();
+                info!(
+                    "{} reject columnar rebuild before proposal", tag;
+                    "reason" => reason,
+                    "retry_wait" => ?retry_wait,
+                    "applied_index" => applied_index,
+                    "preprocessed_index" => self.peer.preprocessed_index,
+                );
+                if let Some(wait_index) = retry_wait {
                     let kv = &self.ctx.global.engines.kv;
-                    let id_ver = IdVer::new(cs.shard_id, cs.shard_ver);
-                    let term = self.peer.term();
-                    info!(
-                        "{} defer columnar rebuild until raft apply catches up", tag;
-                        "reason" => reason,
-                        "wait_index" => wait_index,
-                        "applied_index" => self.peer.get_store().applied_index(),
-                        "preprocessed_index" => self.peer.preprocessed_index,
-                        "table_ids" => ?cs.get_columnar_compaction().get_columnar_table_ids(),
-                    );
-                    kv.pause_compaction_for_ingest(id_ver, term, wait_index);
-                    self.fsm.columnar_rebuild_wait = Some(Box::new((id_ver, term, wait_index)));
+                    if wait_index > applied_index {
+                        let id_ver = IdVer::new(cs.shard_id, cs.shard_ver);
+                        let term = self.peer.term();
+                        kv.pause_compaction_for_ingest(id_ver, term, wait_index);
+                        self.fsm.peer.columnar_rebuild_wait =
+                            Some(Box::new((id_ver, term, wait_index)));
+                    }
                     kv.meta_committed(&cs, true);
-                    cb.invoke_with_response(message_error(format!(
-                        "columnar rebuild deferred before proposal: {reason}"
-                    )));
-                    return;
                 }
-                ColumnarRebuildValidation::RetryNow(reason) => {
-                    let kv = &self.ctx.global.engines.kv;
-                    info!(
-                        "{} reject stale columnar rebuild and reschedule", tag;
-                        "reason" => reason,
-                        "applied_index" => self.peer.get_store().applied_index(),
-                        "preprocessed_index" => self.peer.preprocessed_index,
-                        "table_ids" => ?cs.get_columnar_compaction().get_columnar_table_ids(),
-                    );
-                    kv.meta_committed(&cs, true);
-                    cb.invoke_with_response(message_error(format!(
-                        "columnar rebuild input changed before proposal: {reason}"
-                    )));
-                    return;
-                }
+                cb.invoke_with_response(message_error(format!(
+                    "columnar rebuild rejected before proposal: {reason}"
+                )));
+                return;
             }
         }
         self.propose_change_set(cs, cb);
     }
 
+    // Returns `Err((reason, None))` for obsolete results to drop silently, or
+    // `Err((reason, Some(wait_index)))` to reschedule (pausing if > applied).
     fn validate_columnar_rebuild(
         &mut self,
         cs: &kvenginepb::ChangeSet,
-    ) -> ColumnarRebuildValidation {
-        let kv = &self.ctx.global.engines.kv;
-        let Ok(shard) = kv.get_shard_with_ver(cs.shard_id, cs.shard_ver) else {
-            return ColumnarRebuildValidation::DropObsolete("shard_version_mismatch");
+    ) -> std::result::Result<(), (&'static str, Option<u64>)> {
+        let Ok(shard) = self
+            .ctx
+            .global
+            .engines
+            .kv
+            .get_shard_with_ver(cs.shard_id, cs.shard_ver)
+        else {
+            return Err(("shard_version_mismatch", None));
         };
         let Some(input) = shard.take_columnar_rebuild_input(cs.get_columnar_compaction()) else {
-            return ColumnarRebuildValidation::DropObsolete("missing_or_mismatched_proof");
+            return Err(("missing_or_mismatched_proof", None));
         };
         if !self.peer.is_leader() {
-            return ColumnarRebuildValidation::DropObsolete("not_leader");
+            return Err(("not_leader", None));
         }
         let Some(meta_ver) = self.peer.get_store().shard_meta.as_ref().map(|m| m.ver) else {
-            return ColumnarRebuildValidation::DropObsolete("missing_shard_meta");
+            return Err(("missing_shard_meta", None));
         };
         if meta_ver != cs.shard_ver {
-            return ColumnarRebuildValidation::DropObsolete("meta_version_mismatch");
+            return Err(("meta_version_mismatch", None));
         }
 
         let applied_index = self.peer.get_store().applied_index();
         let proposed_ingest = self.peer.current_term_ingest_proposed_index();
         let last_leader_committed = self.peer.last_leader_committed_idx.unwrap_or(0);
-
-        // A new leader's current-term no-op commits all inherited entries,
-        // including an ingest not known to last_ingest_proposed_index.
         if !self.peer.has_applied_to_current_term() {
-            let wait_index = self
+            let wait = self
                 .peer
                 .next_proposal_index()
                 .saturating_sub(1)
                 .max(proposed_ingest)
                 .max(last_leader_committed);
-            return if wait_index > applied_index {
-                ColumnarRebuildValidation::WaitForApply {
-                    reason: "not_applied_to_current_term",
-                    wait_index,
-                }
-            } else {
-                ColumnarRebuildValidation::RetryNow("not_applied_to_current_term")
-            };
+            return Err(("not_applied_to_current_term", Some(wait)));
         }
-        // Until preprocessing identifies the ingested tables, any pending ingest
-        // in this shard conservatively invalidates even an unrelated rebuild.
         if self.peer.preprocessed_index < proposed_ingest {
-            return if proposed_ingest > applied_index {
-                ColumnarRebuildValidation::WaitForApply {
-                    reason: "unpreprocessed_ingest",
-                    wait_index: proposed_ingest,
-                }
-            } else {
-                ColumnarRebuildValidation::RetryNow("unpreprocessed_ingest")
-            };
+            return Err(("unpreprocessed_ingest", Some(proposed_ingest)));
         }
         if self.peer.preprocessed_index < last_leader_committed {
-            let wait_index = last_leader_committed.max(proposed_ingest);
-            return if wait_index > applied_index {
-                ColumnarRebuildValidation::WaitForApply {
-                    reason: "unpreprocessed_prior_leader_commit",
-                    wait_index,
-                }
-            } else {
-                ColumnarRebuildValidation::RetryNow("unpreprocessed_prior_leader_commit")
-            };
+            return Err((
+                "unpreprocessed_prior_leader_commit",
+                Some(last_leader_committed.max(proposed_ingest)),
+            ));
         }
 
         let table_ids = cs.get_columnar_compaction().get_columnar_table_ids();
-        let (meta_seq, valid, shard_ahead_of_meta, preprocessed_ingest) = {
-            let meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-            let valid = input.len() == table_ids.len()
-                && table_ids.iter().all(|id| {
-                    input
-                        .iter()
-                        .any(|&(table_id, seq)| table_id == *id && meta.ingest_seqs.get(*id) == seq)
-                });
-            let shard_ahead_of_meta = table_ids.iter().any(|id| {
-                input
-                    .iter()
-                    .find(|&&(table_id, _)| table_id == *id)
-                    .is_some_and(|&(_, seq)| seq > meta.ingest_seqs.get(*id))
-            });
-            let preprocessed_ingest = table_ids
-                .iter()
-                .map(|&id| meta.ingest_seqs.get(id))
-                .max()
-                .unwrap_or(0);
-            (meta.seq, valid, shard_ahead_of_meta, preprocessed_ingest)
-        };
-        if valid {
-            return ColumnarRebuildValidation::Valid;
+        let meta = self.peer.get_store().shard_meta.as_ref().unwrap();
+        let meta_seq = meta.seq;
+        let (mut matched, mut shard_ahead, mut preprocessed_ingest) =
+            (input.len() == table_ids.len(), false, 0u64);
+        for &id in table_ids {
+            let seq = meta.ingest_seqs.get(id);
+            preprocessed_ingest = preprocessed_ingest.max(seq);
+            match input.iter().find(|&&(tid, _)| tid == id) {
+                Some(&(_, got)) if got == seq => {}
+                Some(&(_, got)) => {
+                    matched = false;
+                    shard_ahead |= got > seq;
+                }
+                None => matched = false,
+            }
         }
-        // ShardMeta always preprocesses ingests before ShardData applies them.
-        // Once ShardData has caught up to ShardMeta, a higher captured ingest
-        // generation means process-local metadata lost its baseline (e.g. a
-        // snapshot skipped by Engine::ingest). Realign to prevent a retry loop.
-        if shard_ahead_of_meta && applied_index >= meta_seq && shard.get_meta_sequence() >= meta_seq
-        {
+        if matched {
+            return Ok(());
+        }
+        // ShardMeta preprocesses ingests before ShardData applies them; once
+        // caught up, a higher captured seq means ShardMeta lost its local
+        // baseline (e.g. snapshot skipped by ingest), so realign once.
+        if shard_ahead && applied_index >= meta_seq && shard.get_meta_sequence() >= meta_seq {
             error!(
-                "{} columnar rebuild detected stale ShardMeta ingest_seqs, realigning from live shard",
+                "{} realigning stale ShardMeta ingest_seqs from live shard",
                 self.peer.tag();
                 "meta_seq" => meta_seq,
                 "applied_index" => applied_index,
-                "shard_meta_seq" => shard.get_meta_sequence(),
                 "table_ids" => ?table_ids,
             );
             if let Some(meta) = self.fsm.peer.mut_store().shard_meta.as_mut() {
                 meta.align_ingest_seqs_from_kv(&self.ctx.global.engines.kv);
             }
-            return ColumnarRebuildValidation::RetryNow("realigned_stale_ingest_seqs");
+            return Err(("realigned_stale_ingest_seqs", Some(0)));
         }
-        // Duplicate/rejected ingests can advance Raft apply without advancing
-        // engine meta_seq. Only wait for unapplied entries.
-        let wait_index = preprocessed_ingest.max(proposed_ingest);
-        if wait_index > applied_index {
-            ColumnarRebuildValidation::WaitForApply {
-                reason: "ingest_seq_mismatch",
-                wait_index,
-            }
-        } else {
-            ColumnarRebuildValidation::RetryNow("ingest_seq_mismatch")
-        }
-    }
-
-    pub(crate) fn maybe_resume_columnar_rebuild(&mut self) {
-        if let Some(&(id_ver, term, index)) = self.fsm.columnar_rebuild_wait.as_deref() {
-            if term != self.peer.term()
-                || id_ver.ver != self.peer.region().get_region_epoch().version
-                || self.peer.get_store().applied_index() >= index
-            {
-                self.fsm.columnar_rebuild_wait = None;
-                self.ctx
-                    .global
-                    .engines
-                    .kv
-                    .resume_compaction_for_ingest(id_ver, term, index);
-            }
-        }
+        Err((
+            "ingest_seq_mismatch",
+            Some(preprocessed_ingest.max(proposed_ingest)),
+        ))
     }
 
     fn propose_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
@@ -3852,7 +3764,6 @@ impl<'a> PeerMsgHandler<'a> {
             if let Some(meta) = self.fsm.peer.mut_store().shard_meta.as_mut() {
                 meta.align_ingest_seqs_from_kv(&self.ctx.global.engines.kv);
             }
-            self.maybe_resume_columnar_rebuild();
             let on_apply_snapshot_msgs =
                 std::mem::take(&mut self.peer.mut_store().on_apply_snapshot_msgs);
             for msg in on_apply_snapshot_msgs {

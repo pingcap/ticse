@@ -597,6 +597,7 @@ pub(crate) struct Peer {
     /// this leader, including unstable entries not yet in `PeerStorage`.
     pub(crate) last_ingest_proposed_index: u64,
     last_ingest_proposed_term: u64,
+    pub(crate) columnar_rebuild_wait: Option<Box<(kvengine::IdVer, u64, u64)>>,
 
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
@@ -805,6 +806,7 @@ impl Peer {
             pending_encryption_meta_change: None,
             last_ingest_proposed_index: 0,
             last_ingest_proposed_term: 0,
+            columnar_rebuild_wait: None,
             learner_skip_idx: 0,
             pending_truncate: None,
             leader_lease: Lease::new(
@@ -1281,6 +1283,7 @@ impl Peer {
     pub(crate) fn has_cold_tick_obligation(&self) -> bool {
         self.pending_merge_state.is_some()
             || self.encryption_paused_index.is_some()
+            || self.columnar_rebuild_wait.is_some()
             || !self.pending_snapshot_acks.is_empty()
             || (self.is_leader()
                 && (self.has_pending_reads()
@@ -3843,6 +3846,7 @@ impl Peer {
 
         let progress_to_be_updated = self.mut_store().applied_index_term() != applied_index_term;
         self.mut_store().set_applied_state(apply_state);
+        self.maybe_resume_columnar_rebuild(ctx);
         self.peer_stat.written_keys += apply_result.metrics.written_keys;
         self.peer_stat.written_bytes += apply_result.metrics.written_bytes;
         if let (Some(delta), Some(buckets)) =
@@ -4329,6 +4333,21 @@ impl Peer {
             self.last_ingest_proposed_index
         } else {
             0
+        }
+    }
+
+    pub(crate) fn maybe_resume_columnar_rebuild(&mut self, ctx: &RaftContext) {
+        if let Some(&(id_ver, term, index)) = self.columnar_rebuild_wait.as_deref() {
+            if term != self.term()
+                || id_ver.ver != self.region().get_region_epoch().version
+                || self.get_store().applied_index() >= index
+            {
+                self.columnar_rebuild_wait = None;
+                ctx.global
+                    .engines
+                    .kv
+                    .resume_compaction_for_ingest(id_ver, term, index);
+            }
         }
     }
 

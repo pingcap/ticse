@@ -417,7 +417,6 @@ impl Shard {
         }
     }
 
-    /// Supplies a rebuild result's proof in tests of the Raft proposal gate.
     #[cfg(any(test, feature = "testexport"))]
     pub fn set_columnar_rebuild_input_for_test(
         &self,
@@ -430,15 +429,10 @@ impl Shard {
         }));
     }
 
-    /// Records a process-local ingest generation in tests of proposal-gate
-    /// metadata realignment.
     #[cfg(any(test, feature = "testexport"))]
     pub fn set_ingest_seq_for_test(&self, table_id: i64, seq: u64) {
-        let old_data = self.get_data();
-        let mut ingest_seqs = old_data.ingest_seqs.clone();
-        ingest_seqs.record(table_id, seq);
-        let mut builder = ShardDataBuilder::new(old_data);
-        builder.ingest_seqs = ingest_seqs;
+        let mut builder = ShardDataBuilder::new(self.get_data());
+        builder.ingest_seqs.record(table_id, seq);
         self.set_data(builder.build());
     }
 
@@ -4137,34 +4131,26 @@ impl Deref for ShardDataCore {
 }
 
 impl ShardDataCore {
-    /// Rebuilding from row SSTs must first remove every old derived file for
-    /// that table, including L0/L1 files which do not overlap columnar L2.
+    /// Moves tables that still have columnar files at any level into
+    /// `tables_to_clear`, finishing the clear round before adding any tables.
     pub(crate) fn move_existing_columnar_tables_to_clear(
         &self,
         tables_to_add: &mut Vec<i64>,
         tables_to_clear: &mut Vec<i64>,
     ) {
-        let mut clearing_existing = false;
+        let prev_len = tables_to_add.len();
         tables_to_add.retain(|id| {
-            if self
+            let has_old = self
                 .col_levels
                 .levels
                 .iter()
-                .any(|level| level.files.iter().any(|file| file.has_table(*id)))
-            {
-                clearing_existing = true;
-                if !tables_to_clear.contains(id) {
-                    tables_to_clear.push(*id);
-                }
-                false
-            } else {
-                true
+                .any(|l| l.files.iter().any(|f| f.has_table(*id)));
+            if has_old && !tables_to_clear.contains(id) {
+                tables_to_clear.push(*id);
             }
+            !has_old
         });
-        if clearing_existing {
-            // Finish the clear-only round before adding any tables. This keeps
-            // single-table deletion independent of worker versions even when
-            // an unrelated table starts its first rebuild in the same shard.
+        if tables_to_add.len() < prev_len {
             tables_to_add.clear();
         }
     }
