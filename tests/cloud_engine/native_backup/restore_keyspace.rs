@@ -19,7 +19,7 @@ use kvengine::{
 };
 use kvproto::{kvrpcpb, metapb};
 use native_br::{
-    backup::{self, BackupType},
+    backup,
     common::now,
     metrics::{
         NATIVE_BR_RFENGINE_CACHE_HIT, NATIVE_BR_RFENGINE_CACHE_MISS,
@@ -339,7 +339,6 @@ fn test_restore_keyspace_impl(
         step!("verify before backup ok");
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config.clone(),
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -419,7 +418,6 @@ fn test_restore_keyspace_impl(
         let instant_backup_name = generate_backup_name();
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             instant_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -709,7 +707,6 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -947,7 +944,6 @@ fn test_restore_keyspace_with_leftover_pessimistic_lock(#[case] async_commit: bo
     };
     backup::backup_cluster_with_ts(
         backup_config,
-        BackupType::Lightweight,
         backup_name.clone(),
         cluster.get_pd_client().as_ref(),
         client.get_ts().into_inner(),
@@ -1038,7 +1034,6 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
     };
     let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
-        BackupType::Lightweight,
         backup_name.clone(),
         cluster.get_pd_client().as_ref(),
         backup_ts,
@@ -1213,7 +1208,6 @@ fn test_restore_keyspace_restore_on_restore() {
     let backup_a = generate_backup_name();
     backup::backup_cluster_with_ts(
         backup_config.clone(),
-        BackupType::Lightweight,
         backup_a.clone(),
         cluster.get_pd_client().as_ref(),
         client.get_ts().into_inner(),
@@ -1268,7 +1262,6 @@ fn test_restore_keyspace_restore_on_restore() {
     let backup_b = generate_backup_name();
     backup::backup_cluster_with_ts(
         backup_config,
-        BackupType::Lightweight,
         backup_b.clone(),
         cluster.get_pd_client().as_ref(),
         client.get_ts().into_inner(),
@@ -1356,7 +1349,6 @@ fn test_restore_keyspace_with_no_chunk() {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1460,7 +1452,6 @@ fn test_restore_keyspace_with_slow_dfs() {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1709,7 +1700,6 @@ fn test_restore_keyspace_with_schema(#[case] pitr: bool) {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1882,7 +1872,6 @@ fn test_restore_keyspace_with_failed_store(
 
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -2106,12 +2095,10 @@ fn dfs() -> TestDfs {
 }
 
 #[rstest]
-#[case::lightweight_rewrite_keyspace_copy(BackupType::Lightweight, 2, true)]
-#[case::lightweight_rewrite_keyspace_no_copy(BackupType::Lightweight, 2, false)]
-#[case::full_same_keyspace_copy(BackupType::Full, 1, true)]
-#[case::full_rewrite_keyspace_no_copy(BackupType::Full, 2, false)]
+#[case::lightweight_rewrite_keyspace_copy(2, true)]
+#[case::lightweight_rewrite_keyspace_no_copy(2, false)]
+#[case::same_keyspace_copy(1, true)]
 fn test_restore_packed_backup(
-    #[case] backup_type: BackupType,
     #[case] target_keyspace: u32,
     #[values(true)] offline_pack: bool,
     #[case] copy_to_elsewhere: bool,
@@ -2119,7 +2106,6 @@ fn test_restore_packed_backup(
     dfs: TestDfs,
 ) {
     run_test_restore_packed_backup(
-        backup_type,
         target_keyspace,
         offline_pack,
         copy_to_elsewhere,
@@ -2131,11 +2117,10 @@ fn test_restore_packed_backup(
 
 #[rstest]
 fn test_restore_packed_backup_with_cmek(runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(BackupType::Lightweight, 2, true, false, true, runtime, dfs);
+    run_test_restore_packed_backup(2, true, false, true, runtime, dfs);
 }
 
 fn run_test_restore_packed_backup(
-    backup_type: BackupType,
     target_keyspace: u32,
     offline_pack: bool,
     copy_to_elsewhere: bool,
@@ -2146,7 +2131,6 @@ fn run_test_restore_packed_backup(
     use uuid::Uuid;
 
     info!("Running case test_restore_packed_backup";
-        "backup_type" => ?backup_type,
         "target_keyspace" => target_keyspace,
         "offline_pack" => offline_pack,
         "copied_to_elsewhere" => copy_to_elsewhere,
@@ -2209,7 +2193,6 @@ fn run_test_restore_packed_backup(
     };
     let (path, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
-        backup_type,
         "".to_owned(),
         cluster.get_pd_client().as_ref(),
         backup_ts,

@@ -196,6 +196,14 @@ lazy_static! {
         &["result", "reason"],
     )
     .unwrap();
+    pub static ref COPR_REMOTE_DECISION_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
+        "tikv_coprocessor_remote_decision_duration_seconds",
+        "Process duration of coprocessor requests that the routing decision kept local, by reason",
+        &["reason"],
+        // 0.5ms to ~4min: random-read requests take ms, large local scans take minutes.
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
     pub static ref COPR_REMOTE_FALLBACK_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_remote_fallback_total",
         "Total number of remote coprocessor requests that fall back to local execution",

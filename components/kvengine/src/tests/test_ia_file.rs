@@ -214,6 +214,7 @@ fn test_ia_remote_read_stats_follow_cache_state() {
         resource_group_tag: vec![],
         request_type: RequestType::CoprocessorDag,
         is_remote: false,
+        remote_decision_reason: "",
     }));
     set_tls_tracker_token(token);
     let first_read = ia_file.read_async(0, 16);
@@ -244,6 +245,7 @@ fn test_ia_remote_read_stats_follow_cache_state() {
         resource_group_tag: vec![],
         request_type: RequestType::CoprocessorDag,
         is_remote: false,
+        remote_decision_reason: "",
     }));
     set_tls_tracker_token(token);
     let second_read = ia_file.read_async(0, 16);
@@ -294,6 +296,7 @@ fn test_ia_mmap_range_remote_read_stats_follow_cache_state() {
         resource_group_tag: vec![],
         request_type: RequestType::CoprocessorDag,
         is_remote: false,
+        remote_decision_reason: "",
     }));
     set_tls_tracker_token(token);
     let first_read = ia_file.mmap_range(0, 16);
@@ -324,6 +327,7 @@ fn test_ia_mmap_range_remote_read_stats_follow_cache_state() {
         resource_group_tag: vec![],
         request_type: RequestType::CoprocessorDag,
         is_remote: false,
+        remote_decision_reason: "",
     }));
     set_tls_tracker_token(token);
     let second_read = ia_file.mmap_range(0, 16);
@@ -375,6 +379,7 @@ fn test_ia_prefetch_and_read_record_remote_miss_once_and_executor_hit() {
         resource_group_tag: vec![],
         request_type: RequestType::CoprocessorDag,
         is_remote: false,
+        remote_decision_reason: "",
     }));
     set_tls_tracker_token(token);
     tokio::runtime::Builder::new_current_thread()
