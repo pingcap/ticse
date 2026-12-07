@@ -150,12 +150,26 @@ pub struct Rule {
     pub count: u32,
 }
 
-/// Which side of a voluntary IA leader transfer this Store can serve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IaLeaderTransferPolicy {
-    Paused,
-    TransferOutOnly,
-    TransferInOrOut,
+#[derive(Debug, Default, Deserialize)]
+struct EvictLeaderConfig {
+    // PD pauses transfers into the whole Store, including range-scoped evictions.
+    #[serde(rename = "store-id-ranges")]
+    stores: HashMap<u64, serde::de::IgnoredAny>,
+}
+
+/// Store-wide constraints for voluntary transfers while scheduling is enabled.
+#[derive(Debug)]
+pub struct IaLeaderTransferPolicy {
+    /// Whether this Store can acknowledge a voluntary incoming transfer.
+    pub accepts_leader: bool,
+    evict_leader: EvictLeaderConfig,
+}
+
+impl IaLeaderTransferPolicy {
+    /// Whether the preferred Store is currently listed for leader eviction.
+    pub fn is_evicting(&self, store_id: u64) -> bool {
+        self.evict_leader.stores.contains_key(&store_id)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,7 +194,11 @@ struct StoreLabel {
 }
 
 impl LeaderSchedulingPolicy {
-    fn for_store(&self, store: &metapb::Store) -> IaLeaderTransferPolicy {
+    fn for_store(
+        &self,
+        store: &metapb::Store,
+        evict_leader: EvictLeaderConfig,
+    ) -> Option<IaLeaderTransferPolicy> {
         if self
             .schedule
             .halt_scheduling
@@ -188,7 +206,7 @@ impl LeaderSchedulingPolicy {
             .is_some_and(|s| s != "false")
             || self.schedule.leader_schedule_limit == Some(0)
         {
-            return IaLeaderTransferPolicy::Paused;
+            return None;
         }
         let reject_leader = self
             .label_property
@@ -202,11 +220,12 @@ impl LeaderSchedulingPolicy {
                         .any(|l| l.key == label.key && l.value == label.value)
                 })
             });
-        if store.get_state() != metapb::StoreState::Up || reject_leader {
-            IaLeaderTransferPolicy::TransferOutOnly
-        } else {
-            IaLeaderTransferPolicy::TransferInOrOut
-        }
+        Some(IaLeaderTransferPolicy {
+            accepts_leader: store.get_state() == metapb::StoreState::Up
+                && !reject_leader
+                && !evict_leader.stores.contains_key(&store.id),
+            evict_leader,
+        })
     }
 }
 
@@ -445,17 +464,13 @@ impl PdControl {
         Ok(msg.unwrap_or_default())
     }
 
-    /// Checks Store-wide constraints using the scheduling APIs of an unmodified
-    /// PD. An evict-leader scheduler is removed when its last Store is
-    /// removed.
+    /// Reads the local admission policy and the Stores listed for explicit
+    /// eviction. Returns `None` when voluntary transfers must pause globally.
     pub async fn ia_leader_transfer_policy(
         &self,
         store: &metapb::Store,
-    ) -> Result<IaLeaderTransferPolicy> {
+    ) -> Result<Option<IaLeaderTransferPolicy>> {
         let schedulers = self.list_schedulers(None).await?;
-        if schedulers.iter().any(|s| s.name == EVICT_LEADER_SCHEDULER) {
-            return Ok(IaLeaderTransferPolicy::Paused);
-        }
         let slow_schedulers = [
             ("evict-slow-store-scheduler", "evict-stores"),
             ("evict-slow-trend-scheduler", "evict-by-trend-stores"),
@@ -470,7 +485,7 @@ impl PdControl {
                 match self.client.get("pd/api/v1/scheduler-config").await {
                     Ok(configs) => configs,
                     Err(HttpClientError::Http(StatusCode::NOT_FOUND, _)) => {
-                        return Ok(IaLeaderTransferPolicy::Paused);
+                        return Ok(None);
                     }
                     Err(err) => return Err(err.into()),
                 };
@@ -478,12 +493,21 @@ impl PdControl {
                 if schedulers.iter().any(|s| s.name == name)
                     && !configs[name][field].as_array().is_some_and(Vec::is_empty)
                 {
-                    return Ok(IaLeaderTransferPolicy::Paused);
+                    return Ok(None);
                 }
             }
         }
         let policy: LeaderSchedulingPolicy = self.client.get(PD_CONFIG_PATH).await?;
-        Ok(policy.for_store(store))
+        let evict_leader = if schedulers.iter().any(|s| s.name == EVICT_LEADER_SCHEDULER) {
+            self.client
+                .get(format!(
+                    "pd/api/v1/scheduler-config/{EVICT_LEADER_SCHEDULER}/list"
+                ))
+                .await?
+        } else {
+            EvictLeaderConfig::default()
+        };
+        Ok(policy.for_store(store, evict_leader))
     }
 
     /// Returns whether a voluntary leader change can use any data voter in this
@@ -1170,21 +1194,31 @@ mod tests {
             .unwrap()
         };
         let mut store = metapb::Store::default();
-        assert_eq!(
-            policy("true").for_store(&store),
-            IaLeaderTransferPolicy::Paused
-        );
-        assert_eq!(
-            policy("false").for_store(&store),
-            IaLeaderTransferPolicy::TransferInOrOut
-        );
+        let evictions = || {
+            serde_json::from_value::<EvictLeaderConfig>(serde_json::json!({
+                "store-id-ranges": {"42": [{"start-key": "", "end-key": ""}], "77": []}
+            }))
+            .unwrap()
+        };
+        store.id = 42;
+        assert!(policy("true").for_store(&store, evictions()).is_none());
+        let outbound = policy("false").for_store(&store, evictions()).unwrap();
+        assert!(!outbound.accepts_leader);
+        assert!(!outbound.is_evicting(12));
+        store.id = 12;
+        let healthy = policy("false").for_store(&store, evictions()).unwrap();
+        assert!(healthy.accepts_leader);
+        assert!(healthy.is_evicting(42));
+        assert!(healthy.is_evicting(77));
         let mut label = metapb::StoreLabel::default();
         label.set_key("zone".into());
         label.set_value("west".into());
         store.mut_labels().push(label);
-        assert_eq!(
-            policy("false").for_store(&store),
-            IaLeaderTransferPolicy::TransferOutOnly
+        assert!(
+            !policy("false")
+                .for_store(&store, evictions())
+                .unwrap()
+                .accepts_leader
         );
     }
 

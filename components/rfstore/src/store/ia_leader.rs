@@ -51,7 +51,8 @@ pub fn preferred_ia_leader(region: &metapb::Region) -> Option<&metapb::Peer> {
 }
 
 struct ReturnRequest {
-    target: u64,
+    target_peer_id: u64,
+    target_store_id: u64,
     region: u64,
     epoch: metapb::RegionEpoch,
     term: u64,
@@ -59,15 +60,20 @@ struct ReturnRequest {
 
 #[derive(Default)]
 struct RecoveryQueue {
-    open_until: Option<Instant>,
-    accepts_leader: bool,
+    policy: Option<(IaLeaderTransferPolicy, Instant)>,
     ids: HashSet<u64>,
     requests: VecDeque<ReturnRequest>,
 }
 
 impl RecoveryQueue {
-    fn is_open(&self) -> bool {
-        self.open_until.is_some_and(|end| Instant::now() < end)
+    fn active_policy(&self) -> Option<&IaLeaderTransferPolicy> {
+        let (policy, deadline) = self.policy.as_ref()?;
+        (Instant::now() < *deadline).then_some(policy)
+    }
+
+    fn can_return_to(&self, store_id: u64) -> bool {
+        self.active_policy()
+            .is_some_and(|p| !p.is_evicting(store_id))
     }
 }
 
@@ -81,20 +87,23 @@ pub(crate) struct IaLeaderRecovery {
 }
 
 impl IaLeaderRecovery {
-    pub(crate) fn is_open(&self) -> bool {
-        self.queue.lock().is_open()
+    pub(crate) fn can_return_to(&self, store_id: u64) -> bool {
+        self.queue.lock().can_return_to(store_id)
     }
 
     pub(crate) fn accepts_leader(&self) -> bool {
-        let q = self.queue.lock();
-        q.accepts_leader && q.is_open()
+        self.queue
+            .lock()
+            .active_policy()
+            .is_some_and(|p| p.accepts_leader)
     }
 
-    pub(crate) fn enqueue(&self, region: &metapb::Region, term: u64, target: u64) {
+    pub(crate) fn enqueue(&self, region: &metapb::Region, term: u64, target: &metapb::Peer) {
         let mut q = self.queue.lock();
-        if q.is_open() && q.ids.insert(region.id) {
+        if q.can_return_to(target.store_id) && q.ids.insert(region.id) {
             q.requests.push_back(ReturnRequest {
-                target,
+                target_peer_id: target.id,
+                target_store_id: target.store_id,
                 region: region.id,
                 epoch: region.get_region_epoch().clone(),
                 term,
@@ -155,36 +164,39 @@ impl IaLeaderRecovery {
                     .map_err(|err| pd_client::pd_control::Error::PdOtherError(err.to_string()))?;
                 let policy = ctl.ia_leader_transfer_policy(&meta).await?;
                 let mut q = self.queue.lock();
-                if policy == IaLeaderTransferPolicy::Paused || !self.enabled.load(Ordering::Acquire)
-                {
+                let Some(policy) = policy.filter(|_| self.enabled.load(Ordering::Acquire)) else {
                     *q = RecoveryQueue::default();
                     break;
-                }
+                };
                 next_refresh = Instant::now() + heartbeat_interval;
-                q.open_until = Some(next_refresh + timeout);
-                q.accepts_leader = policy == IaLeaderTransferPolicy::TransferInOrOut;
+                q.policy = Some((policy, next_refresh + timeout));
             }
             let requests: Vec<_> = {
                 let mut q = self.queue.lock();
-                if !q.is_open() || q.requests.is_empty() {
+                if q.active_policy().is_none() || q.requests.is_empty() {
                     break;
                 }
                 let n = RETURNS_PER_BATCH.min(q.requests.len());
                 q.requests.drain(..n).collect()
             };
             for req in requests {
-                if !self.is_open() {
+                if !self.can_return_to(req.target_store_id) {
                     self.queue.lock().ids.remove(&req.region);
                     continue;
                 }
-                match ctl.allows_ia_region_return(req.region, req.target).await {
-                    Ok(true) if self.is_open() && limiter.allow() => router.send(
-                        req.region,
-                        PeerMsg::CasualMessage(CasualMessage::CheckIaLeader {
-                            epoch: req.epoch,
-                            term: req.term,
-                        }),
-                    ),
+                match ctl
+                    .allows_ia_region_return(req.region, req.target_peer_id)
+                    .await
+                {
+                    Ok(true) if self.can_return_to(req.target_store_id) && limiter.allow() => {
+                        router.send(
+                            req.region,
+                            PeerMsg::CasualMessage(CasualMessage::CheckIaLeader {
+                                epoch: req.epoch,
+                                term: req.term,
+                            }),
+                        )
+                    }
                     Err(err) => {
                         debug!("unavailable IA Region return policy"; "region_id" => req.region, "err" => ?err)
                     }

@@ -580,8 +580,8 @@
 
 [raftstore]
 ## Return IA leaders to their preferred data voters after rolling restarts.
-## Explicit PD transfers follow normal Raft processing. Active leader eviction
-## pauses voluntary returns across the cluster. With a slow-store scheduler,
+## Explicit PD transfers follow normal Raft processing. evict-leader-scheduler
+## blocks voluntary returns into its listed Stores. With a slow-store scheduler,
 ## returns require PD to expose its active evictions via /scheduler-config.
 # enable-ia-sticky-leader = false
 ## Minimum time after election or an explicit transfer request before returning.

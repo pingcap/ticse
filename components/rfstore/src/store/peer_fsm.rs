@@ -2855,11 +2855,12 @@ impl<'a> PeerMsgHandler<'a> {
             || self.peer.has_pending_snapshot()
             || self.peer.get_store().applied_index_term() != self.peer.term()
             || !self.peer.has_ia_policy()
-            || !self.ctx.global.ia_leaders.is_open()
         {
             return None;
         }
-        super::ia_leader::preferred_ia_leader(self.region()).filter(|p| p.id != self.peer.peer_id())
+        super::ia_leader::preferred_ia_leader(self.region()).filter(|p| {
+            p.id != self.peer.peer_id() && self.ctx.global.ia_leaders.can_return_to(p.store_id)
+        })
     }
 
     fn check_ia_leader(&self) {
@@ -2867,7 +2868,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.ctx
                 .global
                 .ia_leaders
-                .enqueue(self.region(), self.peer.term(), target.id);
+                .enqueue(self.region(), self.peer.term(), target);
         }
     }
 

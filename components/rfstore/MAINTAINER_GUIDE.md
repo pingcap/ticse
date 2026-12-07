@@ -1228,8 +1228,9 @@ Normal PD transfers run immediately. A new leader waits at least
 An explicit transfer request restarts that wait so its handshake can finish.
 Returns are batched and require a recent eviction check on both Stores, an
 unchanged term and membership, and a recovered local IA cache index on the target.
-The Store reads existing PD scheduling APIs. An eviction pauses voluntary returns
-cluster-wide. Regions with a scheduling deny label or directional placement rules
+The Store polls existing PD scheduling APIs. Explicit leader eviction blocks
+returns into each listed Store. Leaders on those Stores can return to eligible
+Stores. Regions with a scheduling deny label or directional placement rules
 are skipped. Repeated PD balancing can still move the same leader away again.
 
 rfstore relies on PD for scheduling and cluster metadata.

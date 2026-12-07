@@ -620,17 +620,31 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
         assert_eq!(pd.get_region_last_report_term(id), term);
     };
 
-    // A third Store being drained also suppresses returns beyond the grace
-    // period. Removing its eviction allows the same leader to return.
+    // Evicting a third Store still allows a transfer between two healthy Stores.
     let third = nodes
         .iter()
         .map(|n| cluster.get_store_id(*n))
         .find(|id| *id != home.store_id && *id != other.store_id)
         .unwrap();
     pd.set_evict_leader(third, true);
-    assert_pd_transfer_holds(&cluster, region, &other);
-    pd.set_evict_leader(third, false);
+    cluster.transfer_leader(region, other.clone());
     assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
+
+    // Add the preferred Store to the eviction list, then replace the third
+    // Store with the serving Store. Home remains ineligible throughout.
+    pd.set_evict_leader(home.store_id, true);
+    assert_pd_transfer_holds(&cluster, region, &other);
+    pd.set_evict_leader(other.store_id, true);
+    pd.set_evict_leader(third, false);
+    let term = pd.get_region_last_report_term(region);
+    std::thread::sleep(past_delay);
+    assert_eq!(cluster.leader_of_region(region), Some(other.clone()));
+    assert_eq!(pd.get_region_last_report_term(region), term);
+
+    // Once home can receive leaders, the evicted source can transfer out.
+    pd.set_evict_leader(home.store_id, false);
+    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
+    pd.set_evict_leader(other.store_id, false);
 
     // Native BR fences scheduling for the Region. PD can move its leader,
     // but sticky leadership must wait until BR releases the range.

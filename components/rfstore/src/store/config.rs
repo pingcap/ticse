@@ -803,8 +803,8 @@ pub struct Config {
     #[online_config(skip)]
     pub gc_safe_point_metrics_keyspace_count_threshold: usize,
 
-    /// Return IA leaders to their preferred voter while cluster leader eviction
-    /// is inactive.
+    /// Return IA leaders to their preferred voter when its Store can receive
+    /// leaders.
     pub enable_ia_sticky_leader: bool,
     /// Minimum quiet period after election or an explicit leader transfer
     /// request.

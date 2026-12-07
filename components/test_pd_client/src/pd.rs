@@ -1306,8 +1306,8 @@ impl TestPdClient {
         }
     }
 
-    pub(super) fn has_evict_leader_scheduler(&self) -> bool {
-        !self.evict_leader_stores.rl().is_empty()
+    pub(super) fn evict_leader_stores(&self) -> Vec<u64> {
+        self.evict_leader_stores.rl().iter().copied().collect()
     }
 
     /// Replaces a Region label rule used by test schedulers.

@@ -126,6 +126,8 @@ async fn handle_request(
     const KEYSPACE_PREFIX: &str = "/pd/api/v2/keyspaces/";
     const LABEL_RULE_PATH: &str = "/pd/api/v1/config/region-label/rule";
     const OPERATORS_PATH: &str = "/pd/api/v1/operators";
+    const EVICT_LEADER_CONFIG_PATH: &str =
+        "/pd/api/v1/scheduler-config/evict-leader-scheduler/list";
 
     let method = request.method().clone();
     let path = request.uri().path().to_string();
@@ -169,10 +171,29 @@ async fn handle_request(
         json_response(StatusCode::OK, serde_json::json!({"schedule": {}}))
     } else if method == Method::GET && path == "/pd/api/v1/schedulers" {
         let mut schedulers = vec!["balance-leader-scheduler", "balance-region-scheduler"];
-        if pd_client.has_evict_leader_scheduler() {
+        if !pd_client.evict_leader_stores().is_empty() {
             schedulers.push("evict-leader-scheduler");
         }
         json_response(StatusCode::OK, serde_json::json!(schedulers))
+    } else if method == Method::GET && path == EVICT_LEADER_CONFIG_PATH {
+        let ranges: serde_json::Map<_, _> = pd_client
+            .evict_leader_stores()
+            .into_iter()
+            .map(|store| {
+                (
+                    store.to_string(),
+                    serde_json::json!([{"start-key": "", "end-key": ""}]),
+                )
+            })
+            .collect();
+        if ranges.is_empty() {
+            text_response(StatusCode::NOT_FOUND, "evict-leader scheduler not found")
+        } else {
+            json_response(
+                StatusCode::OK,
+                serde_json::json!({"store-id-ranges": ranges, "batch": 3}),
+            )
+        }
     } else if let Some(id) = schedule_label_id
         .or(region_fit_id)
         .filter(|_| method == Method::GET)
