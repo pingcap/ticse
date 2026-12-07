@@ -1064,10 +1064,10 @@ Why:
 
 Why:
 
-- Initial Watch state may span multiple responses. The default keyspace (ID 0)
-  can use independent GC and is distinct from the null scope used for unified GC.
-  Its absence does not establish its GC mode; using null's point before its own
-  state arrives could prematurely delete versions it still needs.
+- An incremental Watch may receive null's point before default's state. The
+  default keyspace (ID 0) can use independent GC, so its own state establishes
+  its GC mode. Using null's point while default is unknown could prematurely
+  delete versions it still needs.
 - Safe partial publication relies on PD's authoritative safe points and fixed
   keyspace GC modes. Runtime GC-mode changes are unsupported.
 
