@@ -456,11 +456,11 @@ impl CompactionClient {
             .collect()
     }
 
-    fn remote_compactor_count(&self) -> usize {
-        self.remote_compactors.lock().unwrap().remote_urls.len()
+    pub fn get_remote_compactor(&self) -> RemoteCompactor {
+        self.get_remote_compactor_excluding(&HashSet::new())
     }
 
-    pub fn get_remote_compactor(&self) -> RemoteCompactor {
+    fn get_remote_compactor_excluding(&self, excluded_urls: &HashSet<String>) -> RemoteCompactor {
         let mut remote_compactors = self.remote_compactors.lock().unwrap();
         // `last_failure` is updated when there has only 1 compactor. We ignore the
         // compactor when the compactor is not permanent and the last failure is
@@ -474,11 +474,19 @@ impl CompactionClient {
         {
             RemoteCompactor::default()
         } else {
-            remote_compactors.index += 1;
-            if remote_compactors.index >= remote_compactors.remote_urls.len() {
-                remote_compactors.index = 0;
+            // Scan under the lock: concurrent requests also advance this cursor,
+            // so counting attempts cannot ensure that each endpoint is tried.
+            for _ in 0..remote_compactors.remote_urls.len() {
+                remote_compactors.index += 1;
+                if remote_compactors.index >= remote_compactors.remote_urls.len() {
+                    remote_compactors.index = 0;
+                }
+                let remote_compactor = &remote_compactors.remote_urls[remote_compactors.index];
+                if !excluded_urls.contains(&remote_compactor.remote_url) {
+                    return remote_compactor.clone();
+                }
             }
-            remote_compactors.remote_urls[remote_compactors.index].clone()
+            RemoteCompactor::default()
         }
     }
 
@@ -532,22 +540,20 @@ impl CompactionClient {
             let tag = ShardTag::from_comp_req(req.as_ref());
             let mut bo =
                 ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(10), 5);
-            let mut incompatible_attempts = 0;
+            let mut incompatible_urls = HashSet::new();
             loop {
                 match self.remote_compact(req, &remote_compactor.remote_url).await {
                     result @ Ok(_) => break result,
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
-                        incompatible_attempts += 1;
-                        if incompatible_attempts < self.remote_compactor_count() {
-                            let next = self.get_remote_compactor();
-                            if !next.remote_url.is_empty() {
-                                warn!(
-                                    "{} remote compactor is incompatible, trying another worker: {:?}",
-                                    tag, e
-                                );
-                                remote_compactor = next;
-                                continue;
-                            }
+                        incompatible_urls.insert(remote_compactor.remote_url);
+                        let next = self.get_remote_compactor_excluding(&incompatible_urls);
+                        if !next.remote_url.is_empty() {
+                            warn!(
+                                "{} remote compactor is incompatible, trying another worker: {:?}",
+                                tag, e
+                            );
+                            remote_compactor = next;
+                            continue;
                         }
                         if self.allow_fallback_local {
                             warn!("{} fall back to local compact: {:?}", tag, e);
@@ -586,12 +592,14 @@ impl CompactionClient {
                         let delay = bo.next_delay();
                         if delay.is_ok() {
                             if matches!(e, RemoteCompactorIsBusy(_)) {
-                                remote_compactor = self.get_remote_compactor();
+                                remote_compactor =
+                                    self.get_remote_compactor_excluding(&incompatible_urls);
                             } else if !remote_compactor.permanent
                                 && bo.current_attempts().is_multiple_of(3)
                             {
                                 self.delete_remote_compactor(&remote_compactor);
-                                remote_compactor = self.get_remote_compactor();
+                                remote_compactor =
+                                    self.get_remote_compactor_excluding(&incompatible_urls);
                             }
                         }
 

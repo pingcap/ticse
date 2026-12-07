@@ -1084,7 +1084,9 @@ Why:
 Fallback behavior:
 
 - If no remote compactor is configured, compaction runs locally.
-- Incompatible remote compactor can trigger a local fallback (if enabled).
+- Each request skips endpoints that returned an incompatible-version response,
+  including when retrying temporary failures. Selection scans the current pool
+  under its shared cursor lock; local fallback (if enabled) follows exhaustion.
 - Temporary failures trigger retries with exponential backoff.
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
