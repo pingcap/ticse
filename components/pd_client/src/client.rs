@@ -1321,7 +1321,7 @@ impl PdClient for RpcClient {
         let client = self.pd_client.clone();
         let mut req = pdpb::WatchGcStatesRequest::default();
         req.set_header(self.header());
-        req.set_skip_loading_initial(false);
+        req.set_skip_loading_initial(true);
         Box::pin(async move {
             // Refresh the leader on every subscription. The client rate-limits
             // refreshes (including immediately after construction); still try

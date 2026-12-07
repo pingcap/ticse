@@ -127,16 +127,16 @@ async fn run(pd: Arc<dyn PdClient>, engine: kvengine::Engine) {
     loop {
         let connected_at = match subscribe(pd.clone()).await {
             Ok((mut stream, first)) => {
-                // A stream handle alone is not acceptance, even for an empty initialization.
-                apply(&engine, true, first);
+                // The first valid batch confirms acceptance and carries live changes.
+                apply(&engine, first);
                 active.set(true);
                 let connected_at = Instant::now();
                 let result = loop {
-                    // grpcio prefetch can keep receives ready indefinitely. Yield between
-                    // batches, but a synchronous clear/apply still runs to completion.
+                    // grpcio prefetch can keep receives ready indefinitely. Yield
+                    // between batches so shutdown can run.
                     yield_between_batches().await;
                     match stream.next().await {
-                        Some(Ok(changes)) => apply(&engine, false, changes),
+                        Some(Ok(changes)) => apply(&engine, changes),
                         result => break result,
                     }
                 };
@@ -207,9 +207,8 @@ fn reconnect_delay(failures: u32) -> Duration {
 
 /// Counts a failure and selects its retry delay, resetting backoff only after a
 /// stable accepted watch.
-/// Silent periods count toward stability; a first response alone must not let
-/// repeatedly short-lived watches reload initial state at the shortest
-/// interval.
+/// Silent periods after acceptance count toward stability. Repeatedly
+/// short-lived watches retain their retry history.
 fn retry_after_failure(
     mut failures: u32,
     connected_at: Option<Instant>,
@@ -224,9 +223,9 @@ fn retry_after_failure(
     (failures, reconnect_delay(failures))
 }
 
-fn apply(engine: &kvengine::Engine, reset: bool, changes: Vec<GcStateChange>) {
+fn apply(engine: &kvengine::Engine, changes: Vec<GcStateChange>) {
     let count = changes.len();
-    engine.apply_gc_states_changes(reset, changes);
+    engine.apply_gc_states_changes(changes);
     GC_STATES_CHANGES.inc_by(count as u64);
     GC_STATES_CACHE_ENTRIES.set(engine.gc_states_cache_len() as i64);
 }
