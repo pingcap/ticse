@@ -652,8 +652,8 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     ///
     /// Passing `TimeStamp::zero()` asks PD to select the protection timestamp.
     /// Fractional TTLs are rounded up to whole seconds.
-    /// `Error::RpcUnimplemented` indicates that the remote PD returned gRPC
-    /// `UNIMPLEMENTED` for this RPC.
+    /// Returns `Error::Incompatible` when PD reports an incompatible version
+    /// or returns gRPC `UNIMPLEMENTED` for this RPC.
     fn set_global_gc_barrier(
         &self,
         _barrier_id: String,

@@ -15,8 +15,6 @@ pub enum Error {
     ClusterNotBootstrapped(u64),
     #[error("feature is not supported in other cluster components")]
     Incompatible,
-    #[error("pd rpc {0} is unimplemented")]
-    RpcUnimplemented(String),
     #[error("global gc barrier ts {requested} is unsafe: {message}")]
     UnsafeGlobalGcBarrier {
         requested: txn_types::TimeStamp,
@@ -82,7 +80,6 @@ impl Error {
             | Error::GlobalConfigNotFound(_)
             | Error::ClusterBootstrapped(_)
             | Error::Incompatible
-            | Error::RpcUnimplemented(_)
             | Error::UnsafeGlobalGcBarrier { .. }
             | Error::GlobalGcBarrierBehindTxnSafePoint { .. }
             | Error::UnsafeServiceGcSafePoint { .. } => false,
@@ -106,7 +103,7 @@ impl ErrorCodeExt for Error {
         match self {
             Error::ClusterBootstrapped(_) => error_code::pd::CLUSTER_BOOTSTRAPPED,
             Error::ClusterNotBootstrapped(_) => error_code::pd::CLUSTER_NOT_BOOTSTRAPPED,
-            Error::Incompatible | Error::RpcUnimplemented(_) => error_code::pd::INCOMPATIBLE,
+            Error::Incompatible => error_code::pd::INCOMPATIBLE,
             Error::KeyspaceNotFound(_) | Error::KeyspaceIdMismatch { .. } => {
                 error_code::pd::UNKNOWN
             }

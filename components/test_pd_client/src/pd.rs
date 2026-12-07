@@ -960,7 +960,7 @@ impl PdCluster {
         ttl: Duration,
     ) -> Result<TimeStamp> {
         if self.global_gc_barrier_unimplemented {
-            return Err(Error::RpcUnimplemented("set_global_gc_barrier".to_owned()));
+            return Err(Error::Incompatible);
         }
         if !self.is_bootstraped {
             return Err(Error::ClusterNotBootstrapped(self.meta.get_id()));

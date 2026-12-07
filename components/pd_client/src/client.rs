@@ -70,7 +70,7 @@ fn ttl_to_seconds_ceil(ttl: Duration) -> i64 {
 fn map_set_global_gc_barrier_grpc_error(err: grpcio::Error) -> Error {
     let err = Error::Grpc(err);
     if grpc_error_is_unimplemented(&err) {
-        Error::RpcUnimplemented("set_global_gc_barrier".to_owned())
+        Error::Incompatible
     } else {
         err
     }
@@ -78,6 +78,7 @@ fn map_set_global_gc_barrier_grpc_error(err: grpcio::Error) -> Error {
 
 fn decode_set_global_gc_barrier_response(
     resp: &pdpb::SetGlobalGcBarrierResponse,
+    expected_barrier_id: &str,
     requested: TimeStamp,
 ) -> Result<TimeStamp> {
     let header = resp.get_header();
@@ -104,9 +105,15 @@ fn decode_set_global_gc_barrier_response(
             "set_global_gc_barrier response lacks new_barrier_info"
         ));
     }
-    Ok(TimeStamp::from(
-        resp.get_new_barrier_info().get_barrier_ts(),
-    ))
+    let info = resp.get_new_barrier_info();
+    if info.get_barrier_id() != expected_barrier_id {
+        return Err(box_err!(
+            "set_global_gc_barrier response barrier_id mismatch: expected {:?}, got {:?}",
+            expected_barrier_id,
+            info.get_barrier_id()
+        ));
+    }
+    Ok(TimeStamp::from(info.get_barrier_ts()))
 }
 
 fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
@@ -1541,14 +1548,13 @@ impl PdClient for RpcClient {
                     .set_global_gc_barrier_async_opt(&req, call_option_inner(&inner))
             };
             Box::pin(async move {
-                let resp = handler
-                    .map_err(map_set_global_gc_barrier_grpc_error)?
+                let resp = handler?
                     .await
                     .map_err(map_set_global_gc_barrier_grpc_error)?;
                 PD_REQUEST_HISTOGRAM_VEC
                     .with_label_values(&["set_global_gc_barrier"])
                     .observe(duration_to_sec(begin.saturating_elapsed()));
-                decode_set_global_gc_barrier_response(&resp, barrier_ts)
+                decode_set_global_gc_barrier_response(&resp, req.get_barrier_id(), barrier_ts)
             }) as PdFuture<_>
         };
         self.pd_client
@@ -2116,7 +2122,7 @@ mod tests {
     fn test_global_gc_barrier_transport_errors() {
         let status = |code| GrpcError::RpcFailure(RpcStatus::new(code));
         let err = map_set_global_gc_barrier_grpc_error(status(RpcStatusCode::UNIMPLEMENTED));
-        assert!(matches!(&err, Error::RpcUnimplemented(rpc) if rpc == "set_global_gc_barrier"));
+        assert!(matches!(err, Error::Incompatible));
         assert!(!err.retryable());
         assert_eq!(err.error_code(), error_code::pd::INCOMPATIBLE);
 
@@ -2137,7 +2143,7 @@ mod tests {
             .mut_error()
             .set_type(ErrorType::NotBootstrapped);
         assert!(matches!(
-            decode_set_global_gc_barrier_response(&resp, requested),
+            decode_set_global_gc_barrier_response(&resp, "native_br", requested),
             Err(Error::ClusterNotBootstrapped(11))
         ));
         resp.mut_header()
@@ -2147,7 +2153,7 @@ mod tests {
             .mut_error()
             .set_type(ErrorType::IncompatibleVersion);
         assert!(matches!(
-            decode_set_global_gc_barrier_response(&resp, requested),
+            decode_set_global_gc_barrier_response(&resp, "native_br", requested),
             Err(Error::Incompatible)
         ));
 
@@ -2156,7 +2162,7 @@ mod tests {
         resp.mut_header()
             .mut_error()
             .set_message(unsafe_message.to_owned());
-        let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();
+        let err = decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap_err();
         match &err {
             Error::UnsafeGlobalGcBarrier {
                 requested: ts,
@@ -2177,7 +2183,7 @@ mod tests {
         resp.mut_header()
             .mut_error()
             .set_message(behind_message.to_owned());
-        let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();
+        let err = decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap_err();
         assert!(matches!(
             &err,
             Error::GlobalGcBarrierBehindTxnSafePoint { requested: ts, message }
@@ -2192,18 +2198,42 @@ mod tests {
         resp.mut_header()
             .mut_error()
             .set_message("unknown".to_owned());
-        let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();
+        let err = decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap_err();
         assert!(matches!(err, Error::Other(_)));
         assert!(!err.retryable());
         assert!(err.to_string().contains("unknown"));
 
         resp.mut_header().clear_error();
-        let err = decode_set_global_gc_barrier_response(&resp, requested).unwrap_err();
+        let err = decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap_err();
         assert!(err.to_string().contains("lacks new_barrier_info"));
-        resp.mut_new_barrier_info().set_barrier_ts(43);
+        let info = resp.mut_new_barrier_info();
+        info.set_barrier_id("native_br".to_owned());
+        info.set_barrier_ts(43);
         assert_eq!(
-            decode_set_global_gc_barrier_response(&resp, requested).unwrap(),
+            decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap(),
             TimeStamp::from(43)
+        );
+    }
+
+    #[test]
+    fn test_global_gc_barrier_requires_matching_id_for_zero_timestamp() {
+        let mut resp = pdpb::SetGlobalGcBarrierResponse::default();
+        resp.set_new_barrier_info(pdpb::GlobalGcBarrierInfo::default());
+        let requested = TimeStamp::zero();
+
+        for wrong_id in ["", "other"] {
+            resp.mut_new_barrier_info()
+                .set_barrier_id(wrong_id.to_owned());
+            let err =
+                decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap_err();
+            assert!(err.to_string().contains("response barrier_id mismatch"));
+        }
+
+        resp.mut_new_barrier_info()
+            .set_barrier_id("native_br".to_owned());
+        assert_eq!(
+            decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap(),
+            TimeStamp::zero()
         );
     }
 

@@ -396,7 +396,7 @@ impl PdMocker for Service {
                 barrier.set_barrier_ts(ts.into_inner());
                 barrier.set_ttl_seconds(req.get_ttl_seconds());
             }
-            Err(ClientError::RpcUnimplemented(_)) => return None,
+            Err(ClientError::Incompatible) => return None,
             Err(e @ ClientError::ClusterNotBootstrapped(_)) => {
                 set_error_header(resp.mut_header(), &e, ErrorType::NotBootstrapped);
             }
