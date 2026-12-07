@@ -25,7 +25,7 @@ use kvproto::metapb;
 use parking_lot::Mutex;
 use pd_client::{
     PdClient,
-    pd_control::{IaLeaderTransferPolicy, PdControl},
+    pd_control::{IaKeyspace, IaKeyspacePolicies, IaLeaderTransferPolicy, PdControl},
 };
 use resource_control::TransferLeaderLimiter;
 use tikv_util::{debug, warn};
@@ -51,7 +51,7 @@ pub fn preferred_ia_leader(region: &metapb::Region) -> Option<&metapb::Peer> {
 }
 
 struct ReturnRequest {
-    target_peer_id: u64,
+    keyspace: IaKeyspace,
     target_store_id: u64,
     region: u64,
     epoch: metapb::RegionEpoch,
@@ -99,10 +99,13 @@ impl IaLeaderRecovery {
     }
 
     pub(crate) fn enqueue(&self, region: &metapb::Region, term: u64, target: &metapb::Peer) {
+        let Some(keyspace) = IaKeyspace::for_region(region) else {
+            return;
+        };
         let mut q = self.queue.lock();
         if q.can_return_to(target.store_id) && q.ids.insert(region.id) {
             q.requests.push_back(ReturnRequest {
-                target_peer_id: target.id,
+                keyspace,
                 target_store_id: target.store_id,
                 region: region.id,
                 epoch: region.get_region_epoch().clone(),
@@ -156,6 +159,7 @@ impl IaLeaderRecovery {
         let timeout = Duration::from_secs(3);
         ctl.set_timeout(timeout);
         let mut next_refresh = Instant::now();
+        let mut keyspaces = IaKeyspacePolicies::default();
         loop {
             if Instant::now() >= next_refresh {
                 let meta = pd
@@ -169,6 +173,7 @@ impl IaLeaderRecovery {
                     break;
                 };
                 next_refresh = Instant::now() + heartbeat_interval;
+                keyspaces = IaKeyspacePolicies::default();
                 q.policy = Some((policy, next_refresh + timeout));
             }
             let requests: Vec<_> = {
@@ -184,8 +189,8 @@ impl IaLeaderRecovery {
                     self.queue.lock().ids.remove(&req.region);
                     continue;
                 }
-                match ctl
-                    .allows_ia_region_return(req.region, req.target_peer_id)
+                match keyspaces
+                    .allows_return(&ctl, pd, req.keyspace, req.region, req.target_store_id)
                     .await
                 {
                     Ok(true) if self.can_return_to(req.target_store_id) && limiter.allow() => {

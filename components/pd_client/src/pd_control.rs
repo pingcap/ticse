@@ -30,6 +30,9 @@ use tikv_util::{
 
 use crate::Config;
 
+mod ia_leader;
+pub use ia_leader::{IaKeyspace, IaKeyspacePolicies};
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -226,41 +229,6 @@ impl LeaderSchedulingPolicy {
                 && !evict_leader.stores.contains_key(&store.id),
             evict_leader,
         })
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct RegionFit {
-    rule_fits: Vec<RuleFit>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RuleFit {
-    rule: Rule,
-    peers: Option<Vec<FitPeer>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct FitPeer {
-    id: u64,
-}
-
-impl RegionFit {
-    /// Defer directional rules to PD. A voter excluded by a label constraint is
-    /// an orphan in PD's fit, even if Raft still lists it as a regular voter.
-    fn allows_leader(&self, target: u64) -> bool {
-        self.rule_fits
-            .iter()
-            .all(|fit| matches!(fit.rule.role.as_str(), "voter" | "learner"))
-            && self.rule_fits.iter().any(|fit| {
-                fit.rule.role == "voter"
-                    && !fit.rule.is_witness
-                    && fit
-                        .peers
-                        .as_ref()
-                        .is_some_and(|peers| peers.iter().any(|peer| peer.id == target))
-            })
     }
 }
 
@@ -508,34 +476,6 @@ impl PdControl {
             EvictLeaderConfig::default()
         };
         Ok(policy.for_store(store, evict_leader))
-    }
-
-    /// Returns whether a voluntary leader change can use any data voter in this
-    /// Region. BR can prohibit scheduling, and placement rules can pin
-    /// leadership.
-    pub async fn allows_ia_region_return(
-        &self,
-        region_id: u64,
-        target_peer_id: u64,
-    ) -> Result<bool> {
-        let label: String = self
-            .client
-            .get(format!("{PD_REGION_PATH}/id/{region_id}/label/schedule"))
-            .await?;
-        if label == "deny" {
-            return Ok(false);
-        }
-        let path = format!("pd/api/v1/config/rules/region/{region_id}/detail");
-        match self.client.get::<RegionFit>(path).await {
-            Ok(fit) => Ok(fit.allows_leader(target_peer_id)),
-            // Both PD server modes return 412 here when placement rules are disabled.
-            Err(HttpClientError::Http(StatusCode::PRECONDITION_FAILED, reason))
-                if reason.contains("ErrPlacementDisabled") =>
-            {
-                Ok(true)
-            }
-            Err(err) => Err(err.into()),
-        }
     }
 
     /// Moves a Region to an explicit Store set with explicit peer roles.
@@ -1169,23 +1109,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ia_return_obeys_placement_and_store_constraints() {
-        let fit = |role: &str| {
-            serde_json::from_value::<RegionFit>(serde_json::json!({
-                "rule-fits": [
-                    {"rule": {"role": "voter"}, "peers": [{"id": 42}]},
-                    {"rule": {"role": role}, "peers": [{"id": 43}]}
-                ],
-                "orphan-peers": [{"id": 44}]
-            }))
-            .unwrap()
-        };
-        assert!(fit("learner").allows_leader(42));
-        assert!(!fit("learner").allows_leader(43));
-        assert!(!fit("voter").allows_leader(44));
-        assert!(!fit("leader").allows_leader(42));
-        assert!(!fit("follower").allows_leader(42));
-
+    fn test_ia_return_obeys_store_constraints() {
         let policy = |halt: &str| {
             serde_json::from_value::<LeaderSchedulingPolicy>(serde_json::json!({
                 "schedule": {"halt-scheduling": halt, "leader-schedule-limit": 4},

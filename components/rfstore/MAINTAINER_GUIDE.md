@@ -1230,8 +1230,11 @@ Returns are batched and require a recent eviction check on both Stores, an
 unchanged term and membership, and a recovered local IA cache index on the target.
 The Store polls existing PD scheduling APIs. Explicit leader eviction blocks
 returns into each listed Store. Leaders on those Stores can return to eligible
-Stores. Regions with a scheduling deny label or directional placement rules
-are skipped. Repeated PD balancing can still move the same leader away again.
+Stores. Each source Store caches scheduling and placement rules that cover the
+whole keyspace for a Store heartbeat. A keyspace-wide scheduling deny or
+directional placement rule suspends returns. With placement enabled, the
+target must match a non-witness voter rule. Table and Region overrides are
+ignored. Repeated PD balancing can still move the same leader away again.
 
 rfstore relies on PD for scheduling and cluster metadata.
 

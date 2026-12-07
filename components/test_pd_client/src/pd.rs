@@ -1236,6 +1236,8 @@ struct KeyspaceGroupTso {
 
 pub struct TestPdClient {
     http_endpoint: RwLock<Option<String>>,
+    #[cfg(test)]
+    pub(super) control_request_paths: RwLock<Vec<String>>,
     evict_leader_stores: RwLock<HashSet<u64>>,
     cluster_id: u64,
     cluster: Arc<RwLock<PdCluster>>,
@@ -1250,10 +1252,12 @@ pub struct TestPdClient {
     /// Subscribers of `watch_keyspaces`, notified on keyspace config patches.
     keyspace_watchers: RwLock<Vec<UnboundedSender<Result<Vec<kvproto::keyspacepb::KeyspaceMeta>>>>>,
     scheduling_deny_rules: RwLock<StdHashMap<String, SchedulingDenyRule>>,
+    label_rule_list_requests: AtomicUsize,
     keyspace_group_tso: RwLock<Option<KeyspaceGroupTso>>,
 }
 
 struct SchedulingDenyRule {
+    document: serde_json::Value,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
     valid_until: StdInstant,
 }
@@ -1274,6 +1278,8 @@ impl TestPdClient {
         feature_gate.set_version("999.0.0").unwrap();
         TestPdClient {
             http_endpoint: RwLock::default(),
+            #[cfg(test)]
+            control_request_paths: RwLock::default(),
             evict_leader_stores: RwLock::default(),
             cluster_id,
             cluster: Arc::new(RwLock::new(PdCluster::new(cluster_id))),
@@ -1287,6 +1293,7 @@ impl TestPdClient {
             keyspace_config: Default::default(),
             keyspace_watchers: Default::default(),
             scheduling_deny_rules: Default::default(),
+            label_rule_list_requests: AtomicUsize::default(),
             keyspace_group_tso: Default::default(),
         }
     }
@@ -1315,10 +1322,18 @@ impl TestPdClient {
         &self,
         rule: &pd_client::pd_control::LabelRule,
     ) -> std::result::Result<(), String> {
+        self.set_region_label_rule_at_index(rule, 0)
+    }
+
+    pub(super) fn set_region_label_rule_at_index(
+        &self,
+        rule: &pd_client::pd_control::LabelRule,
+        index: i64,
+    ) -> std::result::Result<(), String> {
         let deny_label = rule
             .labels
             .iter()
-            .find(|label| label.key == "schedule" && label.value == "deny");
+            .find(|label| label.key == "schedule" && label.value.eq_ignore_ascii_case("deny"));
         let mut rules = self.scheduling_deny_rules.write().unwrap();
         rules.retain(|_, rule| StdInstant::now() < rule.valid_until);
         let Some(label) = deny_label else {
@@ -1349,14 +1364,69 @@ impl TestPdClient {
                 ))
             })
             .collect::<std::result::Result<Vec<_>, String>>()?;
+        let mut document = serde_json::to_value(rule).unwrap();
+        document["index"] = index.into();
         rules.insert(
             rule.id.clone(),
             SchedulingDenyRule {
+                document,
                 ranges,
                 valid_until,
             },
         );
         Ok(())
+    }
+
+    /// Number of full label-rule lists requested over the HTTP control API.
+    pub fn label_rule_list_requests(&self) -> usize {
+        self.label_rule_list_requests.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn list_active_label_rules(&self) -> Vec<serde_json::Value> {
+        self.label_rule_list_requests
+            .fetch_add(1, Ordering::Relaxed);
+        let now = StdInstant::now();
+        self.scheduling_deny_rules
+            .rl()
+            .values()
+            .filter(|rule| now < rule.valid_until)
+            .map(|rule| rule.document.clone())
+            .collect()
+    }
+
+    pub(super) fn region_labels(&self, region: &metapb::Region) -> Vec<serde_json::Value> {
+        let start = region.get_start_key();
+        let end = region.get_end_key();
+        let keyspace = api_version::ApiV2::get_u32_keyspace_id_by_key(start).unwrap_or_default();
+        let keyspace_end =
+            txn_types::Key::from_raw(&api_version::ApiV2::get_keyspace_end_by_id(keyspace));
+        if end.is_empty() || end > keyspace_end.as_encoded().as_slice() {
+            return Vec::new();
+        }
+        let mut labels = vec![serde_json::json!({"key": "id", "value": keyspace.to_string()})];
+        let now = StdInstant::now();
+        let mut denied = false;
+        for rule in self
+            .scheduling_deny_rules
+            .rl()
+            .values()
+            .filter(|r| now < r.valid_until)
+        {
+            for (lo, hi) in &rule.ranges {
+                // PD reports no Region labels across an interior rule boundary.
+                if [lo, hi]
+                    .iter()
+                    .any(|key| start < key.as_slice() && key.as_slice() < end)
+                {
+                    return Vec::new();
+                }
+                denied |= lo.as_slice() <= start && (hi.is_empty() || end <= hi.as_slice());
+            }
+        }
+        if denied {
+            labels.push(serde_json::json!({"key": "schedule", "value": "deny"}));
+        }
+        labels
     }
 
     /// Returns whether an active `schedule=deny` rule overlaps the Region.

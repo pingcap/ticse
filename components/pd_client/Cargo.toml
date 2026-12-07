@@ -9,6 +9,7 @@ failpoints = ["fail/failpoints"]
 testexport = []
 
 [dependencies]
+api_version = { workspace = true }
 async-trait = { workspace = true }
 bstr = { workspace = true }
 bytes = { workspace = true }
