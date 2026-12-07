@@ -115,7 +115,7 @@ pub(super) const IA_LEADER_RETURN_CTX: &[u8] = b"ia-leader-return";
 pub(super) struct PendingLeaderTransfer {
     target: u64,
     term: u64,
-    ia_return: bool,
+    pub(super) ia_return: bool,
     cache_ready: bool,
 }
 
@@ -144,10 +144,6 @@ impl PendingLeaderTransfer {
             return true;
         }
         self.cache_ready && context == TRANSFER_LEADER_COMMAND_REPLY_CTX
-    }
-
-    pub(super) fn is_ia_return(&self) -> bool {
-        self.ia_return
     }
 }
 
@@ -1064,7 +1060,7 @@ impl Peer {
             if self
                 .pending_leader_transfer
                 .as_ref()
-                .is_some_and(PendingLeaderTransfer::is_ia_return)
+                .is_some_and(|p| p.ia_return)
             {
                 self.pending_leader_transfer = None;
             }
@@ -4559,13 +4555,17 @@ impl Peer {
     /// can distinguish this from a regular pre-transfer ACK and know it's
     /// safe to proceed with the actual leadership transfer.
     pub(crate) fn ack_transfer_leader_msg(&mut self) {
+        self.reply_transfer_leader(TRANSFER_LEADER_COMMAND_REPLY_CTX);
+    }
+
+    fn reply_transfer_leader(&mut self, context: &'static [u8]) {
         let mut msg = eraftpb::Message::new();
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
         msg.set_index(self.get_store().applied_index());
         msg.set_log_term(self.term());
-        msg.set_context(bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX));
+        msg.set_context(bytes::Bytes::from_static(context));
         self.raft_group.raft.msgs.push(msg);
     }
 
@@ -5296,16 +5296,7 @@ impl Peer {
             return;
         }
 
-        let mut msg = eraftpb::Message::new();
-        if ia_return {
-            msg.set_context(bytes::Bytes::from_static(IA_LEADER_RETURN_CTX));
-        }
-        msg.set_from(self.peer_id());
-        msg.set_to(self.leader_id());
-        msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
-        msg.set_index(self.get_store().applied_index());
-        msg.set_log_term(self.term());
-        self.raft_group.raft.msgs.push(msg);
+        self.reply_transfer_leader(if ia_return { IA_LEADER_RETURN_CTX } else { &[] });
     }
 
     /// Return true to if the transfer leader request is accepted.

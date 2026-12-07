@@ -1234,20 +1234,11 @@ struct KeyspaceGroupTso {
     min_tso_floor: AtomicU64,
 }
 
-#[derive(Default)]
-pub(super) struct TestSlowSchedulers {
-    // One entry per installed scheduler. None simulates missing persisted data.
-    pub(super) persisted: BTreeMap<String, Option<serde_json::Value>>,
-    // Monolithic PD has no aggregate HTTP endpoint.
-    pub(super) aggregate: Option<(http::StatusCode, serde_json::Value)>,
-}
-
 pub struct TestPdClient {
     http_endpoint: RwLock<Option<String>>,
     #[cfg(test)]
-    pub(super) control_request_paths: RwLock<Vec<String>>,
-    evict_leader_stores: RwLock<HashSet<u64>>,
-    pub(super) slow_schedulers: RwLock<TestSlowSchedulers>,
+    pub(super) control: RwLock<super::pd_control::MockControl>,
+    pub(super) scheduler_configs: RwLock<BTreeMap<String, serde_json::Value>>,
     cluster_id: u64,
     cluster: Arc<RwLock<PdCluster>>,
     timer: Handle,
@@ -1288,9 +1279,8 @@ impl TestPdClient {
         TestPdClient {
             http_endpoint: RwLock::default(),
             #[cfg(test)]
-            control_request_paths: RwLock::default(),
-            evict_leader_stores: RwLock::default(),
-            slow_schedulers: RwLock::default(),
+            control: RwLock::default(),
+            scheduler_configs: RwLock::default(),
             cluster_id,
             cluster: Arc::new(RwLock::new(PdCluster::new(cluster_id))),
             timer: GLOBAL_TIMER_HANDLE.clone(),
@@ -1313,26 +1303,27 @@ impl TestPdClient {
         *self.http_endpoint.wl() = Some(endpoint);
     }
 
-    /// Adds or removes a Store from the simulated evict-leader scheduler.
-    pub fn set_evict_leader(&self, store_id: u64, evict: bool) {
-        let mut stores = self.evict_leader_stores.wl();
-        if evict {
-            stores.insert(store_id);
-        } else {
-            stores.remove(&store_id);
+    /// Replaces the explicit eviction list, removing the scheduler when empty.
+    pub fn set_evict_leader_stores(&self, stores: &[u64]) {
+        use serde_json::json;
+
+        let name = super::pd_control::EVICT_LEADER;
+        let mut configs = self.scheduler_configs.wl();
+        if stores.is_empty() {
+            configs.remove(name);
+            return;
         }
+        let full_range = json!([{"start-key": "", "end-key": ""}]);
+        let ranges: BTreeMap<_, _> = stores.iter().map(|id| (id, &full_range)).collect();
+        configs.insert(name.into(), json!({"store-id-ranges": ranges, "batch": 3}));
     }
 
     /// Sets the persisted evict-slow-store list in the monolithic PD mock.
     pub fn set_slow_store_evictions(&self, stores: &[u64]) {
-        self.slow_schedulers.wl().persisted.insert(
+        self.scheduler_configs.wl().insert(
             "evict-slow-store-scheduler".into(),
-            Some(serde_json::json!({"evict-stores": stores})),
+            serde_json::json!({"evict-stores": stores}),
         );
-    }
-
-    pub(super) fn evict_leader_stores(&self) -> Vec<u64> {
-        self.evict_leader_stores.rl().iter().copied().collect()
     }
 
     /// Replaces a Region label rule used by test schedulers.
@@ -1340,14 +1331,21 @@ impl TestPdClient {
         &self,
         rule: &pd_client::pd_control::LabelRule,
     ) -> std::result::Result<(), String> {
-        self.set_region_label_rule_at_index(rule, 0)
+        self.set_region_label_document(serde_json::to_value(rule).unwrap())
     }
 
-    pub(super) fn set_region_label_rule_at_index(
+    pub(super) fn set_region_label_document(
         &self,
-        rule: &pd_client::pd_control::LabelRule,
-        index: i64,
+        mut document: serde_json::Value,
     ) -> std::result::Result<(), String> {
+        let fields = document
+            .as_object_mut()
+            .ok_or("expected a label rule object")?;
+        if !fields.entry("index").or_insert(0.into()).is_i64() {
+            return Err("expected an integer label rule index".into());
+        }
+        let rule: pd_client::pd_control::LabelRule =
+            serde_json::from_value(document.clone()).map_err(|e| e.to_string())?;
         let deny_label = rule
             .labels
             .iter()
@@ -1382,8 +1380,6 @@ impl TestPdClient {
                 ))
             })
             .collect::<std::result::Result<Vec<_>, String>>()?;
-        let mut document = serde_json::to_value(rule).unwrap();
-        document["index"] = index.into();
         rules.insert(
             rule.id.clone(),
             SchedulingDenyRule {
@@ -1413,54 +1409,47 @@ impl TestPdClient {
     }
 
     pub(super) fn region_labels(&self, region: &metapb::Region) -> Vec<serde_json::Value> {
-        let start = region.get_start_key();
-        let end = region.get_end_key();
-        let keyspace = api_version::ApiV2::get_u32_keyspace_id_by_key(start).unwrap_or_default();
-        let keyspace_end =
-            txn_types::Key::from_raw(&api_version::ApiV2::get_keyspace_end_by_id(keyspace));
-        if end.is_empty() || end > keyspace_end.as_encoded().as_slice() {
+        if pd_client::pd_control::IaKeyspace::for_region(region).is_none() {
             return Vec::new();
         }
-        let mut labels = vec![serde_json::json!({"key": "id", "value": keyspace.to_string()})];
-        let now = StdInstant::now();
-        let mut denied = false;
-        for rule in self
-            .scheduling_deny_rules
-            .rl()
-            .values()
-            .filter(|r| now < r.valid_until)
-        {
-            for (lo, hi) in &rule.ranges {
-                // PD reports no Region labels across an interior rule boundary.
-                if [lo, hi]
-                    .iter()
-                    .any(|key| start < key.as_slice() && key.as_slice() < end)
-                {
-                    return Vec::new();
-                }
-                denied |= lo.as_slice() <= start && (hi.is_empty() || end <= hi.as_slice());
-            }
-        }
+        let Some(denied) = self.range_scheduling_denied(region) else {
+            return Vec::new();
+        };
+        let id = api_version::ApiV2::get_u32_keyspace_id_by_key(region.get_start_key())
+            .unwrap_or_default();
+        let mut labels = vec![serde_json::json!({"key": "id", "value": id.to_string()})];
         if denied {
             labels.push(serde_json::json!({"key": "schedule", "value": "deny"}));
         }
         labels
     }
 
+    /// A partially covered Region has no effective PD labels until it splits.
+    fn range_scheduling_denied(&self, region: &metapb::Region) -> Option<bool> {
+        let (start, end) = (region.get_start_key(), region.get_end_key());
+        let now = StdInstant::now();
+        let rules = self.scheduling_deny_rules.rl();
+        let mut denied = false;
+        for (lo, hi) in rules
+            .values()
+            .filter(|r| now < r.valid_until)
+            .flat_map(|r| &r.ranges)
+        {
+            if (hi.is_empty() || start < hi.as_slice()) && (end.is_empty() || lo.as_slice() < end) {
+                if start < lo.as_slice()
+                    || (!hi.is_empty() && (end.is_empty() || end > hi.as_slice()))
+                {
+                    return None;
+                }
+                denied = true;
+            }
+        }
+        Some(denied)
+    }
+
     /// Returns whether an active `schedule=deny` rule overlaps the Region.
     pub fn is_scheduling_denied(&self, region: &metapb::Region) -> bool {
-        let now = StdInstant::now();
-        self.scheduling_deny_rules
-            .read()
-            .unwrap()
-            .values()
-            .filter(|rule| now < rule.valid_until)
-            .flat_map(|rule| &rule.ranges)
-            .any(|(start_key, end_key)| {
-                (end_key.is_empty() || region.get_start_key() < end_key.as_slice())
-                    && (region.get_end_key().is_empty()
-                        || start_key.as_slice() < region.get_end_key())
-            })
+        self.range_scheduling_denied(region) != Some(false)
     }
 
     /// Send the current metadata of `keyspace_id` to `watch_keyspaces`
@@ -2107,9 +2096,9 @@ impl PdClient for TestPdClient {
     ) -> PdFuture<StdHashMap<String, Vec<u8>>> {
         let mut result = StdHashMap::new();
         if req.get_config_path() == format!("/pd/{}/scheduler_config", self.cluster_id) {
-            let schedulers = self.slow_schedulers.rl();
+            let configs = self.scheduler_configs.rl();
             for name in req.get_names() {
-                if let Some(Some(config)) = schedulers.persisted.get(name) {
+                if let Some(config) = configs.get(name).filter(|config| !config.is_null()) {
                     result.insert(name.clone(), serde_json::to_vec(config).unwrap());
                 }
             }

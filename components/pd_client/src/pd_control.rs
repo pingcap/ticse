@@ -207,27 +207,21 @@ impl LeaderSchedulingPolicy {
         store: &metapb::Store,
         evicted_stores: HashSet<u64>,
     ) -> Option<IaLeaderTransferPolicy> {
-        if self
-            .schedule
-            .halt_scheduling
-            .as_deref()
-            .is_some_and(|s| s != "false")
-            || self.schedule.leader_schedule_limit == Some(0)
+        let opts = &self.schedule;
+        if opts.halt_scheduling.as_deref().unwrap_or("false") != "false"
+            || opts.leader_schedule_limit == Some(0)
         {
             return None;
         }
-        let reject_leader = self
+        let reject = self
             .label_property
             .as_ref()
-            .and_then(|props| props.get("reject-leader"))
-            .is_some_and(|labels| {
-                labels.iter().any(|label| {
-                    store
-                        .get_labels()
-                        .iter()
-                        .any(|l| l.key == label.key && l.value == label.value)
-                })
-            });
+            .and_then(|p| p.get("reject-leader"));
+        let labels = store.get_labels();
+        let reject_leader = reject
+            .into_iter()
+            .flatten()
+            .any(|r| labels.iter().any(|l| l.key == r.key && l.value == r.value));
         Some(IaLeaderTransferPolicy {
             accepts_leader: store.get_state() == metapb::StoreState::Up
                 && !reject_leader
@@ -464,15 +458,14 @@ impl PdControl {
         pd: &dyn PdClient,
         schedulers: &[Scheduler],
     ) -> Result<HashSet<u64>> {
-        let slow_schedulers = [
+        let installed: Vec<_> = [
             ("evict-slow-store-scheduler", "evict-stores"),
             ("evict-slow-trend-scheduler", "evict-by-trend-stores"),
-        ];
-        let installed: Vec<_> = slow_schedulers
-            .iter()
-            .copied()
-            .filter(|(name, _)| schedulers.iter().any(|s| s.name == *name))
-            .collect();
+        ]
+        .iter()
+        .copied()
+        .filter(|(name, _)| schedulers.iter().any(|s| s.name == *name))
+        .collect();
         let mut evicted = HashSet::new();
         if installed.is_empty() {
             return Ok(evicted);
@@ -1149,27 +1142,14 @@ mod tests {
             .unwrap()
         };
         let mut store = metapb::Store::default();
-        let evictions = || HashSet::from([42, 77]);
-        store.id = 42;
-        assert!(policy("true").for_store(&store, evictions()).is_none());
-        let outbound = policy("false").for_store(&store, evictions()).unwrap();
-        assert!(!outbound.accepts_leader);
-        assert!(!outbound.is_evicting(12));
-        store.id = 12;
-        let healthy = policy("false").for_store(&store, evictions()).unwrap();
-        assert!(healthy.accepts_leader);
-        assert!(healthy.is_evicting(42));
-        assert!(healthy.is_evicting(77));
+        let for_store = |halt, store: &metapb::Store| policy(halt).for_store(store, HashSet::new());
+        assert!(for_store("true", &store).is_none());
+        assert!(for_store("false", &store).unwrap().accepts_leader);
         let mut label = metapb::StoreLabel::default();
         label.set_key("zone".into());
         label.set_value("west".into());
         store.mut_labels().push(label);
-        assert!(
-            !policy("false")
-                .for_store(&store, evictions())
-                .unwrap()
-                .accepts_leader
-        );
+        assert!(!for_store("false", &store).unwrap().accepts_leader);
     }
 
     #[test]

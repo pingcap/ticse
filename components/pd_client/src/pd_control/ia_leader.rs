@@ -17,10 +17,11 @@ use std::{
     future::Future,
 };
 
-use api_version::ApiV2;
+use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
 use http::StatusCode;
 use kvproto::metapb;
 use security::HttpClientError;
+use serde::{Deserialize, Deserializer};
 use txn_types::Key;
 
 use super::{Error, PD_REGION_PATH, PdControl, RegionLabel, Result, from_hex};
@@ -52,20 +53,17 @@ impl IaKeyspace {
     }
 
     fn range(self) -> KeyRange {
-        let (start, end) = match self.0 {
-            Some(id) => {
-                let start = ApiV2::get_txn_keyspace_prefix(id);
-                // Carry into the mode byte at the last 24-bit keyspace ID.
-                let end = (u32::from_be_bytes([start[0], start[1], start[2], start[3]]) + 1)
-                    .to_be_bytes()
-                    .to_vec();
-                (start, end)
-            }
-            None => ApiV2::get_keyspace_range_by_id(0),
+        let encoded = |start: &[u8], end: &[u8]| KeyRange {
+            start_key: Key::from_raw(start).into_encoded(),
+            end_key: Key::from_raw(end).into_encoded(),
         };
-        KeyRange {
-            start_key: Key::from_raw(&start).into_encoded(),
-            end_key: Key::from_raw(&end).into_encoded(),
+        if let Some(id) = self.0 {
+            // Increment the full prefix so the last 24-bit ID carries into the mode byte.
+            let prefix = (u32::from(TXN_KEY_PREFIX) << 24) | id;
+            encoded(&prefix.to_be_bytes(), &(prefix + 1).to_be_bytes())
+        } else {
+            let (start, end) = ApiV2::get_keyspace_range_by_id(0);
+            encoded(&start, &end)
         }
     }
 }
@@ -92,8 +90,24 @@ impl KeyRange {
 struct ScheduleRule {
     #[serde(default)]
     index: i64,
-    labels: Vec<RegionLabel>,
+    #[serde(rename = "labels", deserialize_with = "schedule_decision")]
+    deny: Option<bool>,
     data: Vec<KeyRange>,
+}
+
+fn schedule_decision<'de, D: Deserializer<'de>>(
+    labels: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    // A temporary allow can expire inside the snapshot, exposing a lower-priority
+    // deny.
+    Ok(Vec::<RegionLabel>::deserialize(labels)?
+        .into_iter()
+        .filter(|l| l.key == "schedule")
+        .filter_map(|l| {
+            let deny = l.value.eq_ignore_ascii_case("deny");
+            (deny || l.ttl.is_empty()).then_some(deny)
+        })
+        .max())
 }
 
 impl ScheduleRule {
@@ -167,43 +181,41 @@ enum Placement {
 }
 
 impl Placement {
-    /// PD returns raw rules ordered by group index, group ID, rule index and
-    /// rule ID. Apply overrides after removing sub-keyspace rules.
-    fn from_rules(rules: Vec<PlacementRule>, overriding_groups: &HashSet<String>) -> Self {
-        let mut active = Vec::<PlacementRule>::new();
-        let mut group_start = 0;
-        for rule in rules {
-            if active
-                .last()
-                .is_none_or(|last| last.group_id != rule.group_id)
-            {
-                if overriding_groups.contains(&rule.group_id) {
-                    active.clear();
+    /// PD orders rules by group then rule priority. Walk backwards so each
+    /// override can discard the remaining lower-priority rules or groups.
+    fn from_rules(mut rules: Vec<PlacementRule>, overriding_groups: &HashSet<String>) -> Self {
+        let mut voters = Vec::new();
+        for group in rules.chunk_by_mut(|a, b| a.group_id == b.group_id).rev() {
+            for rule in group.iter_mut().rev() {
+                match rule.role.as_str() {
+                    "voter" if !rule.is_witness => {
+                        voters.push(std::mem::take(&mut rule.label_constraints))
+                    }
+                    "voter" | "learner" => {}
+                    _ => return Self::Deny,
                 }
-                group_start = active.len();
+                if rule.overrides {
+                    break;
+                }
             }
-            if rule.overrides {
-                active.truncate(group_start);
+            if overriding_groups.contains(&group[0].group_id) {
+                break;
             }
-            active.push(rule);
         }
-        if active
-            .iter()
-            .any(|r| !matches!(r.role.as_str(), "voter" | "learner"))
-        {
-            return Self::Deny;
-        }
-        let voters: Vec<_> = active
-            .into_iter()
-            .filter(|r| r.role == "voter" && !r.is_witness)
-            .map(|r| r.label_constraints)
-            .collect();
         if voters.is_empty() {
             Self::Deny
         } else {
+            voters.reverse(); // Preserve PD order for the per-Region short-circuit check.
             Self::Voters(voters)
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct RuleGroupOverride {
+    id: String,
+    #[serde(default, rename = "override")]
+    overrides: bool,
 }
 
 /// On-demand snapshot shared by the return worker for one Store heartbeat.
@@ -222,11 +234,11 @@ async fn load_once<T>(
     slot: &mut Option<Result<T>>,
     query: impl Future<Output = Result<T>>,
 ) -> Result<&T> {
-    if slot.is_none() {
-        *slot = Some(query.await);
-    }
-    slot.as_ref()
-        .unwrap()
+    let result = match slot {
+        Some(result) => result,
+        None => slot.insert(query.await),
+    };
+    result
         .as_ref()
         .map_err(|e| Error::PdOtherError(e.to_string()))
 }
@@ -298,17 +310,11 @@ impl IaKeyspacePolicies {
         let empty = HashSet::new();
         let groups = if rules.windows(2).any(|p| p[0].group_id != p[1].group_id) {
             load_once(&mut self.overriding_groups, async {
-                #[derive(Debug, Deserialize)]
-                struct Group {
-                    id: String,
-                    #[serde(default, rename = "override")]
-                    overrides: bool,
-                }
-                let groups: Vec<Group> = ctl.client.get("pd/api/v1/config/rule_groups").await?;
+                let groups: Vec<RuleGroupOverride> =
+                    ctl.client.get("pd/api/v1/config/rule_groups").await?;
                 Ok(groups
                     .into_iter()
-                    .filter(|g| g.overrides)
-                    .map(|g| g.id)
+                    .filter_map(|g| g.overrides.then_some(g.id))
                     .collect())
             })
             .await?
@@ -345,15 +351,11 @@ impl IaKeyspacePolicies {
                 .client
                 .get("pd/api/v1/config/region-label/rules")
                 .await?;
-            rules.retain_mut(|r| {
-                r.labels.retain(|l| l.key == "schedule");
-                if r.labels.is_empty() {
-                    return false;
-                }
-                r.data
+            rules.retain(|rule| rule.deny.is_some());
+            for rule in &mut rules {
+                rule.data
                     .sort_unstable_by(|a, b| a.start_key.cmp(&b.start_key));
-                true
-            });
+            }
             Ok(rules)
         })
         .await?;
@@ -365,21 +367,14 @@ fn schedule_denied(rules: &[ScheduleRule], range: &KeyRange) -> bool {
     rules
         .iter()
         .filter(|r| r.covers(range))
-        .flat_map(|r| {
-            r.labels.iter().filter_map(move |label| {
-                let deny = label.value.eq_ignore_ascii_case("deny");
-                // A short-lived allow can expire inside this snapshot, exposing a
-                // lower-priority deny. Only a permanent allow overrides it here.
-                (deny || label.ttl.is_empty()).then_some((r.index, deny))
-            })
-        })
+        .filter_map(|r| r.deny.map(|deny| (r.index, deny)))
         .max()
         .is_some_and(|(_, deny)| deny)
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
 
@@ -432,50 +427,36 @@ mod tests {
                 .collect();
             serde_json::from_value::<ScheduleRule>(json!({"index":index, "labels":[{"key":"schedule","value":value,"ttl":ttl}], "data":data})).unwrap()
         };
-        let mut rules = vec![rule(8, "DENY", "1m", &[("10", "12"), ("13", "20")])];
-        assert!(!schedule_denied(&rules, &range));
-        rules.push(rule(
-            1,
-            "DeNy",
-            "",
-            &[("00", "15"), ("14", "18"), ("18", "20")],
-        ));
-        assert!(schedule_denied(&rules, &range));
-        rules.push(rule(2, "allow", "1ms", &[("", "")]));
-        assert!(schedule_denied(&rules, &range));
-        rules.push(rule(2, "allow", "", &[("10", "20")]));
-        assert!(!schedule_denied(&rules, &range));
-        rules.push(rule(2, "deny", "", &[("10", "20")]));
-        assert!(schedule_denied(&rules, &range));
+        let mut rules = Vec::new();
+        for (next, denied) in [
+            (rule(8, "DENY", "1m", &[("10", "12"), ("13", "20")]), false),
+            (
+                rule(1, "DeNy", "", &[("00", "15"), ("14", "18"), ("18", "20")]),
+                true,
+            ),
+            (rule(2, "allow", "1ms", &[("", "")]), true),
+            (rule(2, "allow", "", &[("10", "20")]), false),
+            (rule(2, "deny", "", &[("10", "20")]), true),
+        ] {
+            rules.push(next);
+            assert_eq!(schedule_denied(&rules, &range), denied);
+        }
     }
 
     #[test]
     fn test_keyspace_voters_follow_placement_overrides_and_store_constraints() {
         let range: KeyRange =
             serde_json::from_value(json!({"start_key":"10","end_key":"20"})).unwrap();
-        let rule = |group, role, overrides, constraints: Value| {
-            json!({
-                "group_id":group, "role":role, "override":overrides, "label_constraints":constraints
-            })
-        };
-        let mut local = rule("other", "leader", true, json!([]));
-        local["end_key"] = "18".into();
-        let rules = vec![
-            rule("base", "leader", false, json!([])),
-            rule("tenant", "follower", false, json!([])),
-            rule(
-                "tenant",
-                "voter",
-                true,
-                json!([
-                    {"key":"zone","op":"in","values":["east"]},
-                    {"key":"engine","op":"exists"}
-                ]),
-            ),
-            local,
-        ];
         let filtered = || {
-            let mut set: Vec<PlacementRule> = serde_json::from_value(json!(rules)).unwrap();
+            let mut set: Vec<PlacementRule> = serde_json::from_value(json!([
+                {"group_id":"base","role":"leader"},
+                {"group_id":"tenant","role":"follower"},
+                {"group_id":"tenant","role":"voter","override":true,"label_constraints":[
+                    {"key":"zone","op":"in","values":["east"]}, {"key":"engine","op":"exists"}
+                ]},
+                {"group_id":"other","role":"leader","override":true,"end_key":"18"}
+            ]))
+            .unwrap();
             set.retain(|r| r.range.covers(&range));
             set
         };
@@ -490,10 +471,11 @@ mod tests {
         assert_eq!(voters.len(), 1);
         let mut store = metapb::Store::default();
         let add_label = |store: &mut metapb::Store, key: &str, value: &str| {
-            let mut label = metapb::StoreLabel::default();
-            label.set_key(key.to_owned());
-            label.set_value(value.to_owned());
-            store.mut_labels().push(label);
+            store.mut_labels().push(metapb::StoreLabel {
+                key: key.into(),
+                value: value.into(),
+                ..Default::default()
+            });
         };
         add_label(&mut store, "ZONE", "east");
         assert!(!matches_store(&voters[0], &store));

@@ -176,19 +176,25 @@ impl IaLeaderRecovery {
                 keyspaces = IaKeyspacePolicies::default();
                 q.policy = Some((policy, next_refresh + timeout));
             }
-            let requests: Vec<_> = {
-                let mut q = self.queue.lock();
+            let batch_size = {
+                let q = self.queue.lock();
                 if q.active_policy().is_none() || q.requests.is_empty() {
                     break;
                 }
-                let n = RETURNS_PER_BATCH.min(q.requests.len());
-                q.requests.drain(..n).collect()
+                q.requests.len().min(RETURNS_PER_BATCH)
             };
-            for req in requests {
-                if !self.can_return_to(req.target_store_id) {
-                    self.queue.lock().ids.remove(&req.region);
-                    continue;
-                }
+            for _ in 0..batch_size {
+                let req = {
+                    let mut q = self.queue.lock();
+                    let Some(req) = q.requests.pop_front() else {
+                        return Ok(());
+                    };
+                    if !q.can_return_to(req.target_store_id) {
+                        q.ids.remove(&req.region);
+                        continue;
+                    }
+                    req
+                };
                 match keyspaces
                     .allows_return(&ctl, pd, req.keyspace, req.region, req.target_store_id)
                     .await
@@ -252,9 +258,7 @@ mod tests {
     fn test_preferred_voter_affinity_and_distribution() {
         let mut region = metapb::Region::default();
         for id in 1..=5 {
-            let mut peer = metapb::Peer::default();
-            peer.id = 100 + id;
-            peer.store_id = id;
+            let mut peer = tikv_util::store::new_peer(id, 100 + id);
             if id == 4 {
                 peer.role = metapb::PeerRole::Learner;
             }

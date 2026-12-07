@@ -427,11 +427,47 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     oss.shutdown();
 }
 
+/// Creates a replicated table with a flushed SST before applying its IA schema.
+fn prepare_replicated_table(
+    cluster: &mut ServerCluster,
+    keyspace_id: u32,
+    replicas: usize,
+) -> (ClusterClient, i64, u64) {
+    cluster.wait_region_replicated(&[], replicas);
+    cluster.start_schema_manager(alloc_node_id());
+    let dfs = cluster.get_dfs().unwrap();
+    let table_ids = dfs
+        .get_runtime()
+        .block_on(create_keyspace_region_without_splitting_table(
+            cluster,
+            keyspace_id,
+            1,
+        ));
+    let table_id = table_ids[0];
+    let table_key = gen_row_key(keyspace_id, table_id, 0);
+    cluster.wait_region_replicated(&table_key, replicas);
+    cluster.get_pd_client().disable_default_operator();
+
+    // Persist table data before changing its storage class on all replicas.
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    let ts = client.put_kv(
+        0..100,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    let region_id = client.get_region_id(&table_key);
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+    (client, table_id, ts.into_inner())
+}
+
 #[test]
 fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
     use kvengine::{context::IaCtx, ia::types::FileSegmentData};
+    use kvproto::metapb::Peer;
     use rfstore::store::preferred_ia_leader;
-    use test_pd_client::TestPdControlServer;
+    use test_pd_client::{TestPdClient, TestPdControlServer};
 
     const RETURN_DELAY: Duration = Duration::from_secs(2);
     let past_delay = RETURN_DELAY + Duration::from_millis(500);
@@ -457,30 +493,16 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
     })
     .pd(pd_wrapper)
     .build();
-    cluster.wait_region_replicated(&[], nodes.len());
-    cluster.start_schema_manager(alloc_node_id());
-    let dfs = cluster.get_dfs().unwrap();
     let keyspace = 9;
-    let table = dfs
-        .get_runtime()
-        .block_on(create_keyspace_region_without_splitting_table(
-            &mut cluster,
-            keyspace,
-            1,
-        ))[0];
-    let key = gen_row_key(keyspace, table, 0);
-    cluster.wait_region_replicated(&key, nodes.len());
-    pd.disable_default_operator();
-    let mut client = cluster.new_client();
+    let (mut client, table, ts) = prepare_replicated_table(&mut cluster, keyspace, nodes.len());
+    let row = |i| gen_row_key(keyspace, table, i);
     let ctx = Mutex::new(EvalContext::default());
-    let ts = client.put_kv(
-        0..100,
-        |i| gen_row_key(keyspace, table, i),
-        |i| gen_row_val(&ctx, i),
-    );
-    let region = pd.get_region(&encode_bytes(&key)).unwrap().id;
-    cluster.flush_memtable(region).unwrap();
-    assert!(cluster.wait_for_memtable_flushed(region, Duration::from_secs(10)));
+    let value = |i| gen_row_val(&ctx, i);
+    let key = row(0);
+    let read_warm_row = |client: &mut ClusterClient| {
+        assert_eq!(client.get_key_version(&key, ts).unwrap(), Some(value(0)));
+    };
+    let region_for = |key: &[u8]| pd.get_region(&encode_bytes(key)).unwrap();
     let schema = generate_storage_class_schema_data_for_test(
         keyspace,
         5,
@@ -493,48 +515,44 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
     )
     .unwrap();
     put_kv_pairs(&mut client, schema);
-    must_wait(
-        || {
-            let region = pd.get_region(&encode_bytes(&key)).unwrap().id;
-            nodes.iter().all(|n| {
-                cluster
-                    .get_kvengine(*n)
-                    .get_shard(region)
-                    .is_some_and(|s| s.get_storage_class_spec().must_be_ia())
-            })
-        },
-        20,
-        || "IA policy did not reach every replica".into(),
+    let wait_replicas = |ready: fn(&kvengine::Shard) -> bool, failure: &str| {
+        must_wait(
+            || {
+                let region = region_for(&key).id;
+                nodes.iter().all(|n| {
+                    cluster
+                        .get_kvengine(*n)
+                        .get_shard(region)
+                        .as_deref()
+                        .is_some_and(ready)
+                })
+            },
+            20,
+            || failure.to_owned(),
+        );
+    };
+    wait_replicas(
+        |s| s.get_storage_class_spec().must_be_ia(),
+        "IA policy did not reach every replica",
     );
-    let region = pd.get_region(&encode_bytes(&key)).unwrap().id;
+    let region = region_for(&key).id;
     cluster.request_major_compaction(
         test_cloud_server::MajorCompactionTarget::Region(region),
         false,
         Duration::from_secs(20),
     );
-    must_wait(
-        || {
-            nodes.iter().all(|n| {
-                cluster
-                    .get_kvengine(*n)
-                    .get_shard(region)
-                    .is_some_and(|s| !s.get_local_sst_files().1.is_empty())
-            })
-        },
-        20,
-        || "no IA SST after compaction".into(),
+    wait_replicas(
+        |s| !s.get_local_sst_files().1.is_empty(),
+        "no IA SST after compaction",
     );
-    let home = preferred_ia_leader(&pd.get_region(&encode_bytes(&key)).unwrap())
-        .unwrap()
-        .clone();
-    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
+    let home = preferred_ia_leader(&region_for(&key)).unwrap().clone();
+    let wait_home = |cluster: &ServerCluster| {
+        assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
+    };
+    wait_home(&cluster);
     let home_node = cluster.get_server_node_id(home.store_id).unwrap();
     let other = cluster.get_other_peer(region).unwrap();
-    let value = gen_row_val(&ctx, 0);
-    assert_eq!(
-        client.get_key_version(&key, ts.into_inner()).unwrap(),
-        Some(value.clone())
-    );
+    read_warm_row(&mut client);
     let disk_segments = |cluster: &ServerCluster| {
         let engine = cluster.get_kvengine(home_node);
         let files = engine.get_shard(region).unwrap().get_local_sst_files().1;
@@ -557,18 +575,11 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
     let warm = disk_segments(&cluster);
 
     // Evacuate the preferred Store and reopen the same disk under active eviction.
-    pd.set_evict_leader(home.store_id, true);
+    pd.set_evict_leader_stores(&[home.store_id]);
     cluster.transfer_leader(region, other.clone());
     cluster.stop_node(home_node);
-    client.put_kv(
-        100..101,
-        |i| gen_row_key(keyspace, table, i),
-        |i| gen_row_val(&ctx, i),
-    );
-    assert_eq!(
-        client.get_key_version(&key, ts.into_inner()).unwrap(),
-        Some(value.clone())
-    );
+    client.put_kv(100..101, row, value);
+    read_warm_row(&mut client);
     cluster.start_node(home_node, |_, _| {});
     must_wait(
         || warm.is_subset(&disk_segments(&cluster)),
@@ -577,19 +588,15 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
     );
     std::thread::sleep(past_delay);
     assert_eq!(cluster.leader_of_region(region), Some(other.clone()));
-    pd.set_evict_leader(home.store_id, false);
-    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
+    pd.set_evict_leader_stores(&[]);
+    wait_home(&cluster);
 
     // A cold read would need the unavailable object store.
     oss.set_fail_all(true);
-    assert_eq!(
-        client.get_key_version(&key, ts.into_inner()).unwrap(),
-        Some(value.clone())
-    );
+    read_warm_row(&mut client);
     oss.set_fail_all(false);
     for n in nodes.iter().copied().filter(|n| *n != home_node) {
-        cluster.stop_node(n);
-        cluster.start_node(n, |_, _| {});
+        cluster.restart_node(n, Duration::ZERO, false, |_, _| {});
         cluster.wait_region_replicated(&key, nodes.len());
         assert_eq!(cluster.leader_of_region(region), Some(home.clone()));
     }
@@ -610,11 +617,11 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
         assert_eq!(reported_term, Some(term));
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
+    wait_home(&cluster);
     assert!(pd.get_region_last_report_term(region).unwrap() > term);
     assert_eq!(pd.label_rule_list_requests(), list_requests);
 
-    let assert_pd_transfer_holds = |cluster: &ServerCluster, id, target: &kvproto::metapb::Peer| {
+    let assert_pd_transfer_holds = |cluster: &ServerCluster, id, target: &Peer| {
         cluster.transfer_leader(id, target.clone());
         let term = pd.get_region_last_report_term(id);
         std::thread::sleep(past_delay);
@@ -622,42 +629,33 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
         assert_eq!(pd.get_region_last_report_term(id), term);
     };
 
-    // Evicting a third Store still allows a transfer between two healthy Stores.
-    let third = nodes
+    // Both scheduler types exclude only listed destinations. Exercise a healthy
+    // pair, overlapping evictions, and a return from an evicted source.
+    let third = region_for(&key)
+        .get_peers()
         .iter()
-        .map(|n| cluster.get_store_id(*n))
+        .map(|p| p.store_id)
         .find(|id| *id != home.store_id && *id != other.store_id)
         .unwrap();
-    pd.set_evict_leader(third, true);
-    cluster.transfer_leader(region, other.clone());
-    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
-
-    // Add the preferred Store to the eviction list, then replace the third
-    // Store with the serving Store. Home remains ineligible throughout.
-    pd.set_evict_leader(home.store_id, true);
-    assert_pd_transfer_holds(&cluster, region, &other);
-    pd.set_evict_leader(other.store_id, true);
-    pd.set_evict_leader(third, false);
-    let term = pd.get_region_last_report_term(region);
-    std::thread::sleep(past_delay);
-    assert_eq!(cluster.leader_of_region(region), Some(other.clone()));
-    assert_eq!(pd.get_region_last_report_term(region), term);
-
-    // Once home can receive leaders, the evicted source can transfer out.
-    pd.set_evict_leader(home.store_id, false);
-    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
-    pd.set_evict_leader(other.store_id, false);
-
-    // Monolithic PD persists slow-node evictions even when its HTTP
-    // scheduler-config endpoint is absent. Healthy Stores can still return.
-    pd.set_slow_store_evictions(&[third]);
-    cluster.transfer_leader(region, other.clone());
-    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
-    pd.set_slow_store_evictions(&[home.store_id]);
-    assert_pd_transfer_holds(&cluster, region, &other);
-    pd.set_slow_store_evictions(&[other.store_id]);
-    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
-    pd.set_slow_store_evictions(&[]);
+    let schedulers: [fn(&TestPdClient, &[u64]); 2] = [
+        TestPdClient::set_evict_leader_stores,
+        TestPdClient::set_slow_store_evictions,
+    ];
+    for evict in schedulers {
+        evict(&pd, &[third]);
+        cluster.transfer_leader(region, other.clone());
+        wait_home(&cluster);
+        evict(&pd, &[third, home.store_id]);
+        assert_pd_transfer_holds(&cluster, region, &other);
+        evict(&pd, &[other.store_id, home.store_id]);
+        let term = pd.get_region_last_report_term(region);
+        std::thread::sleep(past_delay);
+        assert_eq!(cluster.leader_of_region(region).as_ref(), Some(&other));
+        assert_eq!(pd.get_region_last_report_term(region), term);
+        evict(&pd, &[other.store_id]);
+        wait_home(&cluster);
+        evict(&pd, &[]);
+    }
 
     // A keyspace-wide BR fence blocks returns until the guard is cleared.
     let bounds = get_keyspace_split_keys(keyspace);
@@ -687,7 +685,7 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
         ..Default::default()
     };
     pd.set_region_label_rule(&cleared_rule).unwrap();
-    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
+    wait_home(&cluster);
 
     // Lose the serving leader without installing an evict operator. The
     // other two voters must elect and serve writes while home is offline.
@@ -697,15 +695,8 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
         30,
         || "no replacement elected".into(),
     );
-    client.put_kv(
-        101..102,
-        |i| gen_row_key(keyspace, table, i),
-        |i| gen_row_val(&ctx, i),
-    );
-    assert_eq!(
-        client.get_key_version(&key, ts.into_inner()).unwrap(),
-        Some(value)
-    );
+    client.put_kv(101..102, row, value);
+    read_warm_row(&mut client);
     // A voter that has not enabled the cache-aware protocol cannot accept
     // an elective return. An explicit PD transfer to it must still work.
     cluster.start_node(home_node, |_, conf| {
@@ -715,23 +706,19 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
     std::thread::sleep(past_delay);
     assert_ne!(cluster.leader_of_region(region), Some(home.clone()));
     cluster.transfer_leader(region, home.clone());
-    cluster.stop_node_force(home_node, true);
-    cluster.start_node(home_node, |_, conf| {
+    cluster.restart_node(home_node, Duration::ZERO, true, |_, conf| {
         conf.raft_store.enable_ia_sticky_leader = true
     });
-    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
+    wait_home(&cluster);
 
-    pd.set_evict_leader(home.store_id, true);
+    pd.set_evict_leader_stores(&[home.store_id]);
     cluster.transfer_leader(region, other);
-    let split_key = gen_row_key(keyspace, table, 50);
+    let split_key = row(50);
     client.split(&split_key);
     cluster.wait_keys_split(&key, &split_key);
-    let children = [
-        pd.get_region(&encode_bytes(&key)).unwrap(),
-        pd.get_region(&encode_bytes(&split_key)).unwrap(),
-    ];
+    let children = [region_for(&key), region_for(&split_key)];
     assert_ne!(children[0].id, children[1].id);
-    pd.set_evict_leader(home.store_id, false);
+    pd.set_evict_leader_stores(&[]);
     must_wait(
         || {
             children
@@ -794,34 +781,11 @@ fn test_storage_class_status_reports_all_replicas_after_follower_restart() {
     })
     .pd(pd_wrapper)
     .build();
-    cluster.wait_region_replicated(&[], node_ids.len());
-    cluster.start_schema_manager(alloc_node_id());
-    let dfs = cluster.get_dfs().unwrap();
     let keyspace_id = 9;
-    let table_ids = dfs
-        .get_runtime()
-        .block_on(create_keyspace_region_without_splitting_table(
-            &mut cluster,
-            keyspace_id,
-            1,
-        ));
-    let table_id = table_ids[0];
+    let (mut client, table_id, _) =
+        prepare_replicated_table(&mut cluster, keyspace_id, node_ids.len());
     let table_key = gen_row_key(keyspace_id, table_id, 0);
-    cluster.wait_region_replicated(&table_key, node_ids.len());
-    cluster.get_pd_client().disable_default_operator();
-
-    // Persist table data before changing its storage class on all replicas.
-    let mut client = cluster.new_client();
-    let ctx = Mutex::new(EvalContext::default());
-    client.put_kv(
-        0..100,
-        |i: usize| gen_row_key(keyspace_id, table_id, i),
-        |i: usize| gen_row_val(&ctx, i),
-    );
-    let region_id = client.get_region_id(&table_key);
-    cluster.flush_memtable(region_id).unwrap();
-    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
-
+    let dfs = cluster.get_dfs().unwrap();
     let wait_for_all_replicas = |cluster: &ServerCluster, target: &str| {
         must_wait(
             || {

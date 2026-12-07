@@ -16,10 +16,21 @@ use hyper::{
 use kvproto::metapb::{self, PeerRole};
 use pd_client::PdClient;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use slog_global::warn;
+use tikv_util::HandyRwLock;
 use tokio::runtime::Runtime;
 
 use crate::{PdClientExt, TestPdClient};
+
+pub(super) const EVICT_LEADER: &str = "evict-leader-scheduler";
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct MockControl {
+    requests: Vec<String>,
+    responses: std::collections::HashMap<String, (StatusCode, Value)>,
+}
 
 type KeyspaceLookup = dyn Fn(&str) -> Option<u32> + Send + Sync;
 
@@ -109,14 +120,6 @@ impl Drop for TestPdControlServer {
 }
 
 #[derive(Deserialize)]
-struct IndexedLabelRule {
-    #[serde(default)]
-    index: i64,
-    #[serde(flatten)]
-    rule: pd_client::pd_control::LabelRule,
-}
-
-#[derive(Deserialize)]
 struct TransferRegionRequest {
     name: String,
     region_id: u64,
@@ -140,11 +143,13 @@ async fn handle_request(
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     #[cfg(test)]
-    pd_client
-        .control_request_paths
-        .write()
-        .unwrap()
-        .push(path.clone());
+    {
+        let mut control = pd_client.control.wl();
+        control.requests.push(path.clone());
+        if let Some((status, body)) = control.responses.get(&path) {
+            return Ok(json_response(*status, body));
+        }
+    }
     let region_labels_id = path
         .strip_prefix("/pd/api/v1/region/id/")
         .and_then(|rest| rest.strip_suffix("/labels"));
@@ -164,13 +169,11 @@ async fn handle_request(
         }
     } else if method == Method::POST && path == LABEL_RULE_PATH {
         match hyper::body::to_bytes(request.into_body()).await {
-            Ok(body) => match serde_json::from_slice::<IndexedLabelRule>(&body) {
-                Ok(rule) => {
-                    match pd_client.set_region_label_rule_at_index(&rule.rule, rule.index) {
-                        Ok(()) => json_response(StatusCode::OK, serde_json::json!("ok")),
-                        Err(err) => text_response(StatusCode::BAD_REQUEST, &err),
-                    }
-                }
+            Ok(body) => match serde_json::from_slice::<Value>(&body) {
+                Ok(document) => match pd_client.set_region_label_document(document) {
+                    Ok(()) => json_response(StatusCode::OK, json!("ok")),
+                    Err(err) => text_response(StatusCode::BAD_REQUEST, &err),
+                },
                 Err(err) => text_response(
                     StatusCode::BAD_REQUEST,
                     &format!("invalid Region label rule: {err}"),
@@ -184,42 +187,17 @@ async fn handle_request(
     } else if method == Method::GET && path == "/pd/api/v1/config" {
         json_response(StatusCode::OK, serde_json::json!({"schedule": {}}))
     } else if method == Method::GET && path == "/pd/api/v1/schedulers" {
-        let mut schedulers = vec!["balance-leader-scheduler", "balance-region-scheduler"];
-        if !pd_client.evict_leader_stores().is_empty() {
-            schedulers.push("evict-leader-scheduler");
-        }
-        let slow = pd_client.slow_schedulers.read().unwrap();
-        schedulers.extend(slow.persisted.keys().map(String::as_str));
-        json_response(StatusCode::OK, serde_json::json!(schedulers))
-    } else if method == Method::GET && path == "/pd/api/v1/scheduler-config" {
-        match &pd_client.slow_schedulers.read().unwrap().aggregate {
-            Some((status, configs)) => json_response(*status, configs.clone()),
-            None => text_response(StatusCode::NOT_FOUND, "no aggregate scheduler config"),
-        }
+        let configs = pd_client.scheduler_configs.rl();
+        let mut names = vec!["balance-leader-scheduler", "balance-region-scheduler"];
+        names.extend(configs.keys().map(String::as_str));
+        json_response(StatusCode::OK, names)
     } else if method == Method::GET && path == EVICT_LEADER_CONFIG_PATH {
-        let ranges: serde_json::Map<_, _> = pd_client
-            .evict_leader_stores()
-            .into_iter()
-            .map(|store| {
-                (
-                    store.to_string(),
-                    serde_json::json!([{"start-key": "", "end-key": ""}]),
-                )
-            })
-            .collect();
-        if ranges.is_empty() {
-            text_response(StatusCode::NOT_FOUND, "evict-leader scheduler not found")
-        } else {
-            json_response(
-                StatusCode::OK,
-                serde_json::json!({"store-id-ranges": ranges, "batch": 3}),
-            )
+        match pd_client.scheduler_configs.rl().get(EVICT_LEADER) {
+            Some(config) => json_response(StatusCode::OK, config),
+            None => text_response(StatusCode::NOT_FOUND, "evict-leader scheduler not found"),
         }
     } else if method == Method::GET && path == "/pd/api/v1/config/region-label/rules" {
-        json_response(
-            StatusCode::OK,
-            serde_json::json!(pd_client.list_active_label_rules()),
-        )
+        json_response(StatusCode::OK, pd_client.list_active_label_rules())
     } else if method == Method::GET && path == "/pd/api/v1/config/rule_groups" {
         json_response(StatusCode::OK, serde_json::json!([]))
     } else if let Some(key) = placement_key.filter(|_| method == Method::GET) {
@@ -239,10 +217,7 @@ async fn handle_request(
             return Ok(text_response(StatusCode::BAD_REQUEST, "invalid Region ID"));
         };
         match pd_client.get_region_by_id(id).await {
-            Ok(Some(region)) => json_response(
-                StatusCode::OK,
-                serde_json::json!(pd_client.region_labels(&region)),
-            ),
+            Ok(Some(region)) => json_response(StatusCode::OK, pd_client.region_labels(&region)),
             Ok(None) => text_response(StatusCode::NOT_FOUND, "Region not found"),
             Err(err) => text_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
         }
@@ -473,11 +448,11 @@ fn wait_for_region_state(
     ))
 }
 
-fn json_response(status: StatusCode, value: serde_json::Value) -> Response<Body> {
+fn json_response(status: StatusCode, value: impl serde::Serialize) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(value.to_string()))
+        .body(Body::from(serde_json::to_vec(&value).unwrap()))
         .unwrap()
 }
 
@@ -490,67 +465,62 @@ fn text_response(status: StatusCode, message: &str) -> Response<Body> {
 
 #[cfg(test)]
 mod tests {
+    use pd_client::pd_control::{IaKeyspace, IaKeyspacePolicies, PdControl};
+    use security::GetSecurityManager;
+
     use super::*;
+
+    fn control(rt: &Runtime, pd: &Arc<TestPdClient>) -> (TestPdControlServer, PdControl) {
+        let server = TestPdControlServer::start(rt, pd.clone(), |_| None);
+        let config = pd_client::Config::new(vec![server.endpoint().into()]);
+        let client = PdControl::new(config, pd.get_security_mgr()).unwrap();
+        (server, client)
+    }
 
     #[test]
     fn test_slow_eviction_policy_refreshes_from_the_scheduling_service_or_monolithic_pd() {
-        use pd_client::pd_control::PdControl;
-        use security::GetSecurityManager;
-        use serde_json::json;
-
         const SLOW: &str = "evict-slow-store-scheduler";
         const TREND: &str = "evict-slow-trend-scheduler";
+        const AGGREGATE: &str = "/pd/api/v1/scheduler-config";
         let rt = Runtime::new().unwrap();
         let pd = Arc::new(TestPdClient::new(171, false));
-        let server = TestPdControlServer::start(&rt, pd.clone(), |_| None);
-        let ctl = PdControl::new(
-            pd_client::Config::new(vec![server.endpoint().into()]),
-            pd.get_security_mgr(),
-        )
-        .unwrap();
-        let read = |store_id| {
-            let mut store = metapb::Store::default();
-            store.id = store_id;
+        let (_server, ctl) = control(&rt, &pd);
+        let read = |id| {
+            let store = metapb::Store {
+                id,
+                ..Default::default()
+            };
             rt.block_on(ctl.ia_leader_transfer_policy(&*pd, &store))
         };
-        let write_persisted = |name: &str, value| {
-            pd.slow_schedulers
-                .write()
-                .unwrap()
-                .persisted
-                .insert(name.into(), value);
-        };
-        let set_aggregate = |response: Option<serde_json::Value>| {
-            pd.slow_schedulers.write().unwrap().aggregate =
-                response.map(|body| (StatusCode::OK, body));
-        };
 
-        for aggregate_available in [false, true] {
-            let config = |slow, trend| {
-                json!({
-                    (SLOW): {"evict-stores": slow},
-                    (TREND): {"evict-by-trend-stores": trend}
-                })
+        for aggregate in [false, true] {
+            // A live scheduling service can supersede the persisted list.
+            let install = |slow: Value, trend: Value| {
+                let mut current = json!({(SLOW): {"evict-stores": slow}});
+                if !trend.is_null() {
+                    current[TREND] = trend;
+                }
+                let mut persisted = pd.scheduler_configs.wl();
+                for (name, field) in [(SLOW, "evict-stores"), (TREND, "evict-by-trend-stores")] {
+                    let value = if aggregate {
+                        json!({(field): [99]})
+                    } else {
+                        current[name].clone()
+                    };
+                    persisted.insert(name.into(), value);
+                }
+                if aggregate {
+                    pd.control
+                        .wl()
+                        .responses
+                        .insert(AGGREGATE.into(), (StatusCode::OK, current));
+                }
             };
-            let set = |slow, trend| {
-                let current = config(slow, trend);
-                // A scheduling service may have fresher data than persisted KV.
-                let persisted = if aggregate_available {
-                    config(json!([99]), json!([99]))
-                } else {
-                    current.clone()
-                };
-                write_persisted(SLOW, Some(persisted[SLOW].clone()));
-                write_persisted(TREND, Some(persisted[TREND].clone()));
-                set_aggregate(aggregate_available.then_some(current));
-            };
-            set(json!([]), json!([]));
-            let policy = read(1).unwrap().unwrap();
-            assert!(policy.accepts_leader);
-            assert!(!policy.is_evicting(99));
-
-            pd.set_evict_leader(4, true);
-            set(json!([2, 5]), json!([3, 5]));
+            let clear = || install(json!([]), json!({"evict-by-trend-stores": []}));
+            clear();
+            assert!(read(1).unwrap().unwrap().accepts_leader);
+            pd.set_evict_leader_stores(&[4]);
+            install(json!([2, 5]), json!({"evict-by-trend-stores": [3, 5]}));
             for id in 1..=5 {
                 let policy = read(id).unwrap().unwrap();
                 assert_eq!(policy.accepts_leader, id == 1);
@@ -559,143 +529,107 @@ mod tests {
                 }
             }
 
-            // A partial or malformed authoritative response must fail closed,
-            // including when the other source still contains a valid document.
-            if aggregate_available {
-                pd.slow_schedulers.write().unwrap().aggregate =
-                    Some((StatusCode::SERVICE_UNAVAILABLE, json!("unavailable")));
+            for bad in [
+                Value::Null,
+                json!({}),
+                json!({"evict-by-trend-stores": null}),
+                json!({"evict-by-trend-stores": ["bad"]}),
+            ] {
+                install(json!([]), bad);
                 read(1).unwrap_err();
-                set_aggregate(Some(json!({(SLOW): {"evict-stores": []}})));
-            } else {
-                write_persisted(TREND, None);
             }
-            read(1).unwrap_err();
-            if aggregate_available {
-                set_aggregate(Some(json!({(SLOW): {"evict-stores": []}, (TREND): {}})));
-            } else {
-                write_persisted(TREND, Some(json!({})));
+            if aggregate {
+                pd.control.wl().responses.insert(
+                    AGGREGATE.into(),
+                    (StatusCode::SERVICE_UNAVAILABLE, Value::Null),
+                );
+                read(1).unwrap_err();
             }
-            read(1).unwrap_err();
-            set(json!([2]), json!(null));
-            read(1).unwrap_err();
-            set(json!([2]), json!(["invalid-id"]));
-            read(1).unwrap_err();
-
-            pd.set_evict_leader(4, false);
-            set(json!([]), json!([]));
+            pd.set_evict_leader_stores(&[]);
+            clear();
             let policy = read(3).unwrap().unwrap();
             assert!(policy.accepts_leader);
-            assert!((1..=5).all(|id| !policy.is_evicting(id)));
+            assert!((1..=5).chain([99]).all(|id| !policy.is_evicting(id)));
         }
     }
 
     #[test]
     fn test_ia_policy_queries_once_per_keyspace_per_window() {
         use api_version::ApiV2;
-        use pd_client::pd_control::{IaKeyspace, IaKeyspacePolicies, PdControl};
-        use security::GetSecurityManager;
         use tikv_util::store::new_peer;
         use txn_types::Key;
 
-        let region = |id, keyspace, suffix: u8| {
-            let bound = |suffix| {
-                let mut key = ApiV2::get_txn_keyspace_prefix(keyspace);
-                key.push(suffix);
-                Key::from_raw(&key).into_encoded()
-            };
+        let encoded = |tenant, suffix: &[u8]| {
+            let mut key = ApiV2::get_txn_keyspace_prefix(tenant);
+            key.extend_from_slice(suffix);
+            Key::from_raw(&key).into_encoded()
+        };
+        let rt = Runtime::new().unwrap();
+        let pd = Arc::new(TestPdClient::new(1, false));
+        let (_server, ctl) = control(&rt, &pd);
+        pd.set_bootstrap(true);
+        for id in [1, 2] {
+            pd.put_store(metapb::Store {
+                id,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let regions = [(101, 9), (102, 9), (103, 10)].map(|(id, tenant)| {
             let mut region = metapb::Region::default();
             region.id = id;
-            region.set_start_key(bound(suffix));
-            region.set_end_key(bound(suffix + 1));
-            region.set_peers(vec![new_peer(1, id * 10 + 1), new_peer(2, id * 10 + 2)].into());
-            region
+            region.set_start_key(encoded(tenant, &[id as u8]));
+            region.set_end_key(encoded(tenant, &[id as u8 + 1]));
+            region.mut_peers().push(new_peer(1, id));
+            pd.add_region(&region);
+            (id, IaKeyspace::for_region(&region).unwrap())
+        });
+        let run_window = |requests: &[(usize, u64)]| {
+            let mut policies = IaKeyspacePolicies::default();
+            for &(index, store) in requests {
+                let (id, keyspace) = regions[index];
+                assert!(
+                    rt.block_on(policies.allows_return(&ctl, &*pd, keyspace, id, store))
+                        .unwrap()
+                );
+            }
         };
-        let first = region(101, 9, 1);
-        let second = region(102, 9, 2);
-        let third = region(103, 10, 1);
-        let pd = Arc::new(TestPdClient::new(1, false));
-        let mut store = metapb::Store::default();
-        store.id = 1;
-        pd.bootstrap_cluster(store.clone(), first.clone()).unwrap();
-        store.id = 2;
-        pd.put_store(store).unwrap();
-        pd.add_region(&second);
-        pd.add_region(&third);
-        let rt = Runtime::new().unwrap();
-        let server = TestPdControlServer::start(&rt, pd.clone(), |_| None);
-        let ctl = PdControl::new(
-            pd_client::Config::new(vec![server.endpoint().to_string()]),
-            pd.get_security_mgr(),
-        )
-        .unwrap();
+        run_window(&[(0, 1), (1, 2), (2, 2), (0, 2)]);
+        run_window(&[(1, 1), (0, 2)]);
 
-        let check = |window: &mut IaKeyspacePolicies, region: &metapb::Region, target| {
-            let keyspace = IaKeyspace::for_region(region).unwrap();
-            assert!(
-                rt.block_on(window.allows_return(&ctl, &*pd, keyspace, region.id, target))
-                    .unwrap()
-            );
-        };
-        let mut window = IaKeyspacePolicies::default();
-        check(&mut window, &first, 1);
-        check(&mut window, &second, 2);
-        check(&mut window, &third, 2);
-        check(&mut window, &first, 2);
-        let mut next_window = IaKeyspacePolicies::default();
-        check(&mut next_window, &second, 1);
-        check(&mut next_window, &first, 2);
-
-        let placement_path = |id| {
-            let prefix = Key::from_raw(&ApiV2::get_txn_keyspace_prefix(id));
-            format!(
-                "/pd/api/v1/config/rules/key/{}",
-                hex::encode(prefix.as_encoded())
-            )
-        };
-        assert_eq!(
-            *pd.control_request_paths.read().unwrap(),
-            [
-                "/pd/api/v1/region/id/101/labels".to_string(),
-                placement_path(9),
-                "/pd/api/v1/region/id/103/labels".to_string(),
-                placement_path(10),
-                "/pd/api/v1/region/id/102/labels".to_string(),
-                placement_path(9),
-            ]
-        );
+        let expected: Vec<_> = [(101, 9), (103, 10), (102, 9)]
+            .iter()
+            .copied()
+            .flat_map(|(id, tenant)| {
+                let prefix = hex::encode(encoded(tenant, &[]));
+                [
+                    format!("/pd/api/v1/region/id/{id}/labels"),
+                    format!("/pd/api/v1/config/rules/key/{prefix}"),
+                ]
+            })
+            .collect();
+        assert_eq!(pd.control.rl().requests, expected);
     }
 
     #[test]
     fn test_schedule_deny_rule_is_visible_to_test_pd_client() {
         let runtime = Runtime::new().unwrap();
         let pd_client = Arc::new(TestPdClient::new(1, false));
-        let rule = pd_client::pd_control::LabelRule {
-            id: "deny".to_string(),
-            labels: vec![pd_client::pd_control::RegionLabel {
-                key: "schedule".to_string(),
-                value: "DeNy".to_string(),
-                ttl: "1m".to_string(),
-            }],
-            rule_type: "key-range".to_string(),
-            data: vec![pd_client::pd_control::KeyRangeRule {
-                start_key: hex::encode(b"a"),
-                end_key: hex::encode(b"c"),
-            }],
-        };
-        let mut document = serde_json::to_value(&rule).unwrap();
-        document["index"] = 7.into();
-        let request = Request::post("/pd/api/v1/config/region-label/rule")
+        let document = json!({
+            "id": "deny", "index": 7, "rule_type": "key-range",
+            "labels": [{"key": "schedule", "value": "DeNy", "ttl": "1m"}],
+            "data": [{"start_key": hex::encode(b"a"), "end_key": hex::encode(b"c")}],
+        });
+        let server = TestPdControlServer::start(&runtime, pd_client.clone(), |_| None);
+        let path = format!(
+            "http://{}/pd/api/v1/config/region-label/rule",
+            server.endpoint()
+        );
+        let request = Request::post(path)
             .body(Body::from(document.to_string()))
             .unwrap();
-        let keyspace_lookup: Arc<KeyspaceLookup> = Arc::new(|_| None);
         let response = runtime
-            .block_on(handle_request(
-                request,
-                pd_client.clone(),
-                keyspace_lookup,
-                Arc::new(Mutex::new(())),
-                Arc::new(Vec::new()),
-            ))
+            .block_on(async { hyper::Client::new().request(request).await })
             .unwrap();
 
         let mut region = metapb::Region::default();

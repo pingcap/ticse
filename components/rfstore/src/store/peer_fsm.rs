@@ -1459,7 +1459,7 @@ impl<'a> PeerMsgHandler<'a> {
             if !pending.accepts(msg.from, term, msg.get_context()) {
                 return;
             }
-            if pending.is_ia_return() && self.ia_return_target().is_none_or(|p| p.id != msg.from) {
+            if pending.ia_return && self.ia_return_target().is_none_or(|p| p.id != msg.from) {
                 return;
             }
             let from = match self.fsm.peer.get_peer_from_cache(msg.get_from()) {
