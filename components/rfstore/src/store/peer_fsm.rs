@@ -719,6 +719,8 @@ impl PeerFsm {
             && !self.stopped
             && !self.startup_state.is_inactive()
             && !self.peer.pending_remove
+            // A pending merge needs timeout-driven elections to recover from leader loss.
+            && self.peer.pending_merge_state.is_none()
             && self.peer.is_initialized()
             && shard.get_initial_flushed()
             && shard.data_all_persisted()
@@ -4475,6 +4477,7 @@ impl<'a> PeerMsgHandler<'a> {
         {
             return;
         }
+        fail_point!("on_check_merge", |_| {});
         fail_point!(
             "on_check_merge_not_1001",
             self.fsm.peer_id() != 1001,

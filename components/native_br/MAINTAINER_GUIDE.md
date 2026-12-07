@@ -360,8 +360,10 @@ In the worker:
 requested keyspace from `ClusterBackupMeta` without contacting live PD and
 accepts only keyspaces whose backed-up state is `ENABLED`. The lower-level
 `create_from_env` constructor relies on its caller to provide an offline client
-and a validated keyspace. New manifests retain the raw backed-up PD keyspace
-metadata while continuing to populate the legacy ID and name fields.
+and a validated keyspace. The worker supplies its startup-resolved legacy
+master key; the CLI resolves it from the packing security config. New manifests
+retain the raw backed-up PD keyspace metadata while continuing to populate the
+legacy ID and name fields.
 Bulk metadata lookup for descriptive listing skips records that cannot be
 parsed and returns their count; exact-target lookup remains fail-closed.
 
@@ -677,9 +679,8 @@ Important invariants:
   parent data they need. See `BackupCluster::setup_kv_engine_with`.
 - `shards_need_flush` and `shards_need_truncate` are computed only
   after shards are loaded and raft state is known.
-- The master key is resolved once for a restore path when `BackupCluster` is
-  built. If the caller already has a resolved key, `BackupCluster` reuses it;
-  otherwise it decrypts from `restore_conf.security`.
+- `BackupCluster` reuses a caller's resolved master key for restore or packing;
+  otherwise it decrypts from `restore_conf.security` once at construction.
 - After `BackupCluster` is built, the cached key is reused for WAL scanning
   and kvengine setup. Do not issue a second KMS decrypt from later helper
   paths.

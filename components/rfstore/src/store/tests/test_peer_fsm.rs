@@ -1037,13 +1037,39 @@ fn test_cold_sweep_retries_busy_inflight_buffer() {
     mark_shutdown();
 }
 
+#[rstest::rstest]
+#[case::enabled(ColdRegionPolicy::Enabled)]
+#[case::enable_follower(ColdRegionPolicy::EnableFollower)]
+fn test_pending_merge_startup_keeps_timeout_elections(#[case] policy: ColdRegionPolicy) {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.policy = policy;
+    fsm.peer.pending_merge_state = Some(Default::default());
+
+    start_peer(&mut fsm, &mut raft_ctx);
+
+    assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
+    assert!(!fsm.peer.is_election_elapsed_saturated());
+
+    let raft = &mut fsm.peer.raft_group.raft;
+    let election_timeout = raft.election_timeout();
+    raft.set_randomized_election_timeout(election_timeout);
+    raft.election_elapsed = election_timeout - 1;
+    fsm.ticker.schedule(PEER_TICK_RAFT);
+    tick_peer(&mut fsm, &mut raft_ctx);
+
+    assert!(matches!(fsm.peer.get_role(), PreCandidate | Candidate));
+    mark_shutdown();
+}
+
 #[test]
 fn test_initialize_cold_state_keeps_progress_in_temp_regular() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
     raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
-    fsm.peer.pending_merge_state = Some(Default::default());
+    fsm.peer.record_encryption_pause_from_apply_result(Some(1));
 
     start_peer(&mut fsm, &mut raft_ctx);
 
@@ -1347,13 +1373,13 @@ fn test_cold_peer_state_split_check_moves_temp_regular_back_to_cold() {
         .get_shard(fsm.region_id())
         .unwrap();
     assert!(shard.data_all_persisted());
-    fsm.peer.pending_merge_state = Some(Default::default());
+    fsm.peer.txn_ext.pessimistic_locks.write().status = LocksStatus::TransferringLeader;
 
     fsm.ticker.schedule(PEER_TICK_SPLIT_CHECK);
     tick_peer(&mut fsm, &mut raft_ctx);
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
 
-    fsm.peer.pending_merge_state = None;
+    fsm.peer.txn_ext.pessimistic_locks.write().status = LocksStatus::Normal;
     tick_peer(&mut fsm, &mut raft_ctx);
     assert_eq!(fsm.peer.cold_state(), ColdPeerState::TempRegular);
 
@@ -1783,7 +1809,7 @@ fn test_temp_regular_leader_with_progress_runs_normal_raft_tick() {
     fsm.peer.raft_group.raft.become_leader();
     fsm.peer.raft_group.raft.tick();
     assert_eq!(fsm.peer.raft_group.raft.heartbeat_elapsed(), 1);
-    fsm.peer.pending_merge_state = Some(Default::default());
+    fsm.peer.record_encryption_pause_from_apply_result(Some(1));
     fsm.peer.set_cold_state(ColdPeerState::TempRegular, "test");
 
     fsm.ticker.schedule(PEER_TICK_RAFT);
