@@ -520,6 +520,170 @@ fn test_columnar_rebuild_versions_shared_file_clear() {
     assert_columnar_matches_row(&shard, 31, 10);
 }
 
+#[test]
+fn test_columnar_rebuild_rotates_past_v3_worker_without_local_fallback() {
+    ::test_util::init_log_for_test();
+    let (engine, tx) = new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+        opts.for_restore = true;
+        opts.allow_fallback_local = false;
+    });
+    engine.opts.set_build_columnar(true);
+    let shard = engine.get_shard(1).unwrap();
+    let schemas = [30, 31].iter().map(|&id| new_schema(id, false)).collect();
+    let id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let data: Bytes = build_schema_file(KEYSPACE_ID, 10, schemas, 0).into();
+    let runtime = engine.fs.get_runtime();
+    runtime
+        .block_on(engine.fs.create(
+            id,
+            data.clone(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(
+        10,
+        0,
+        Some(SchemaFile::open(Arc::new(InMemFile::new(id, data))).unwrap()),
+    );
+    builder.set_columnar_table_ids(vec![30, 31]);
+    shard.set_data(builder.build());
+
+    for table in [30, 31] {
+        apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, table, 0, false));
+    }
+    let first = runtime
+        .block_on(engine.trigger_columnar_major_compaction_from_sst(
+            &shard,
+            (vec![30, 31], vec![]),
+            10,
+        ))
+        .unwrap()
+        .unwrap();
+    apply_columnar_test_cs(&tx, first);
+    apply_columnar_test_cs(&tx, columnar_test_ingest(&engine, &shard, 30, 10, false));
+
+    // Spawn one v3 worker (HTTP 501) and one v4 worker (executes local_compact).
+    let v3_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    v3_listener.set_nonblocking(true).unwrap();
+    let v3_url = format!("http://{}", v3_listener.local_addr().unwrap());
+    let v3_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let v3_hits2 = v3_hits.clone();
+    let v3_service = hyper::service::make_service_fn(move |_| {
+        let v3_hits = v3_hits2.clone();
+        async move {
+            Ok::<_, hyper::Error>(hyper::service::service_fn(
+                move |_req: hyper::Request<hyper::Body>| {
+                    let v3_hits = v3_hits.clone();
+                    async move {
+                        v3_hits.fetch_add(1, Ordering::Relaxed);
+                        Ok::<_, hyper::Error>(
+                            hyper::Response::builder()
+                                .status(501)
+                                .body(hyper::Body::from("incompatible compactor version (3)"))
+                                .unwrap(),
+                        )
+                    }
+                },
+            ))
+        }
+    });
+
+    let v4_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    v4_listener.set_nonblocking(true).unwrap();
+    let v4_url = format!("http://{}", v4_listener.local_addr().unwrap());
+    let v4_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let v4_hits2 = v4_hits.clone();
+    let fs = engine.fs.clone();
+    let id_alloc = engine.id_allocator.clone();
+    let v4_service = hyper::service::make_service_fn(move |_| {
+        let v4_hits = v4_hits2.clone();
+        let fs = fs.clone();
+        let id_alloc = id_alloc.clone();
+        async move {
+            Ok::<_, hyper::Error>(hyper::service::service_fn(
+                move |req: hyper::Request<hyper::Body>| {
+                    let v4_hits = v4_hits.clone();
+                    let fs = fs.clone();
+                    let id_alloc = id_alloc.clone();
+                    async move {
+                        v4_hits.fetch_add(1, Ordering::Relaxed);
+                        let body = hyper::body::to_bytes(req.into_body()).await?;
+                        let comp_req: crate::compaction::CompactionRequest =
+                            serde_json::from_slice(&body).unwrap();
+                        assert_eq!(comp_req.compactor_version, 4);
+                        let ctx = crate::compaction::CompactionCtx {
+                            req: Arc::new(comp_req),
+                            dfs: fs,
+                            compression_lvl: 0,
+                            checksum_type: ChecksumType::Crc32,
+                            id_allocator: id_alloc,
+                            encryption_key: None,
+                            local_dirs: vec![],
+                            for_restore: false,
+                            columnar_meta_cache: ColumnarMetaCache::default(),
+                            streamed_inputs: None,
+                            max_inflight_upload_size: 64 * 1024 * 1024,
+                        };
+                        let cs = crate::compaction::local_compact(&ctx).await.unwrap();
+                        let bytes = protobuf::Message::write_to_bytes(&cs).unwrap();
+                        Ok::<_, hyper::Error>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .body(hyper::Body::from(bytes))
+                                .unwrap(),
+                        )
+                    }
+                },
+            ))
+        }
+    });
+
+    let (v3_stop_tx, v3_stop_rx) = tokio::sync::oneshot::channel();
+    let (v4_stop_tx, v4_stop_rx) = tokio::sync::oneshot::channel();
+    let (v3_handle, v4_handle) = {
+        let _enter = runtime.enter();
+        let v3_server = hyper::Server::from_tcp(v3_listener)
+            .unwrap()
+            .serve(v3_service)
+            .with_graceful_shutdown(async {
+                let _ = v3_stop_rx.await;
+            });
+        let v4_server = hyper::Server::from_tcp(v4_listener)
+            .unwrap()
+            .serve(v4_service)
+            .with_graceful_shutdown(async {
+                let _ = v4_stop_rx.await;
+            });
+        (runtime.spawn(v3_server), runtime.spawn(v4_server))
+    };
+
+    // Add v4 first so the first round-robin index hits v3 (index starts at 0 and
+    // increments to 1).
+    engine.comp_client.add_remote_compactor(v4_url.clone());
+    engine.comp_client.add_remote_compactor(v3_url.clone());
+    let clear = runtime
+        .block_on(engine.trigger_columnar_major_compaction_from_sst(&shard, (vec![30], vec![]), 10))
+        .unwrap()
+        .unwrap();
+    assert_eq!(v3_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(v4_hits.load(Ordering::Relaxed), 1);
+
+    engine
+        .comp_client
+        .delete_remote_compactor(&crate::compaction::RemoteCompactor::new(v3_url, false));
+    engine
+        .comp_client
+        .delete_remote_compactor(&crate::compaction::RemoteCompactor::new(v4_url, false));
+    v3_stop_tx.send(()).unwrap();
+    v4_stop_tx.send(()).unwrap();
+    runtime.block_on(v3_handle).unwrap().unwrap();
+    runtime.block_on(v4_handle).unwrap().unwrap();
+
+    apply_columnar_test_cs(&tx, clear);
+    assert_columnar_matches_row(&shard, 31, 10);
+}
+
 #[rstest::rstest]
 #[case(false, None)]
 #[case(true, None)]

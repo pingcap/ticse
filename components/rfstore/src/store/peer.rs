@@ -593,6 +593,11 @@ pub(crate) struct Peer {
     /// proposal.
     pub(crate) pending_encryption_meta_change: Option<u64>,
 
+    /// Last Raft log index and term of an ingest proposal accepted into Raft by
+    /// this leader, including unstable entries not yet in `PeerStorage`.
+    pub(crate) last_ingest_proposed_index: u64,
+    last_ingest_proposed_term: u64,
+
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
     /// learner_skip_idx: the raft log which is skipped replicating to learner.
@@ -798,6 +803,8 @@ impl Peer {
             preprocessed_index: 0,
             apply_generation: 0,
             pending_encryption_meta_change: None,
+            last_ingest_proposed_index: 0,
+            last_ingest_proposed_term: 0,
             learner_skip_idx: 0,
             pending_truncate: None,
             leader_lease: Lease::new(
@@ -4239,7 +4246,7 @@ impl Peer {
         } else {
             Some(req.get_admin_request().get_cmd_type())
         };
-        let is_encryption_meta_change = Self::is_encryption_meta_change_request(&req);
+        let (is_encryption_meta_change, is_ingest_files) = Self::inspect_engine_meta_request(&req);
         let is_urgent = is_request_urgent(&req);
 
         let policy = self.inspect(&req);
@@ -4290,6 +4297,10 @@ impl Peer {
                 if is_encryption_meta_change {
                     self.pending_encryption_meta_change = Some(idx);
                 }
+                if is_ingest_files {
+                    self.last_ingest_proposed_index = idx;
+                    self.last_ingest_proposed_term = self.term();
+                }
                 let p = Proposal {
                     is_conf_change: req_admin_cmd_type == Some(AdminCmdType::ChangePeer)
                         || req_admin_cmd_type == Some(AdminCmdType::ChangePeerV2),
@@ -4313,25 +4324,39 @@ impl Peer {
         }
     }
 
-    pub(crate) fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+    pub(crate) fn current_term_ingest_proposed_index(&self) -> u64 {
+        if self.last_ingest_proposed_term == self.term() {
+            self.last_ingest_proposed_index
+        } else {
+            0
+        }
+    }
+
+    fn inspect_engine_meta_request(req: &RaftCmdRequest) -> (bool, bool) {
         if !req.has_custom_request() {
-            return false;
+            return (false, false);
         }
         let custom_req = req.get_custom_request();
         let data = custom_req.get_data();
         if data.is_empty() || !rlog::is_engine_meta_log(data) {
-            return false;
+            return (false, false);
         }
 
         let custom_log = CustomRaftLog::new_from_data(data);
         if custom_log.get_type() != CustomRaftLogType::EngineMeta {
-            return false;
+            return (false, false);
         }
         let cs = match custom_log.get_change_set() {
             Ok(cs) => cs,
-            Err(_) => return false,
+            Err(_) => return (false, false),
         };
-        !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
+        let is_encryption_meta =
+            !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY;
+        (is_encryption_meta, cs.has_ingest_files())
+    }
+
+    pub(crate) fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+        Self::inspect_engine_meta_request(req).0
     }
 
     fn push_proposal(&mut self, ctx: &mut RaftContext, mut p: Proposal) {

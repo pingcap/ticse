@@ -456,6 +456,10 @@ impl CompactionClient {
             .collect()
     }
 
+    fn remote_compactor_count(&self) -> usize {
+        self.remote_compactors.lock().unwrap().remote_urls.len()
+    }
+
     pub fn get_remote_compactor(&self) -> RemoteCompactor {
         let mut remote_compactors = self.remote_compactors.lock().unwrap();
         // `last_failure` is updated when there has only 1 compactor. We ignore the
@@ -531,10 +535,23 @@ impl CompactionClient {
             let tag = ShardTag::from_comp_req(req.as_ref());
             let mut bo =
                 ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(10), 5);
+            let mut incompatible_attempts = 0;
             loop {
                 match self.remote_compact(req, &remote_compactor.remote_url).await {
                     result @ Ok(_) => break result,
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
+                        incompatible_attempts += 1;
+                        if incompatible_attempts < self.remote_compactor_count() {
+                            let next = self.get_remote_compactor();
+                            if !next.remote_url.is_empty() {
+                                warn!(
+                                    "{} remote compactor is incompatible, trying another worker: {:?}",
+                                    tag, e
+                                );
+                                remote_compactor = next;
+                                continue;
+                            }
+                        }
                         if self.allow_fallback_local {
                             warn!("{} fall back to local compact: {:?}", tag, e);
                             break local_compact(&ctx).await;
@@ -4218,6 +4235,11 @@ impl Engine {
             comp.set_target_level(1);
             let snap_version = data.col_levels.l2_snap_version.max(data.persisted_version);
             if snap_version.is_zero() {
+                info!(
+                    "{} skip local columnar clear with zero snap_version",
+                    shard.tag();
+                    "tables_to_clear" => ?tables_to_clear,
+                );
                 return Some(Err(Error::StaleInput));
             }
             comp.set_snap_version(snap_version.into_inner());
@@ -4285,6 +4307,12 @@ impl Engine {
         // The worker's zero watermark path means clear-all. Never send a
         // rebuild or shared-file rewrite through that legacy shortcut.
         if snap_version.is_zero() {
+            info!(
+                "{} skip columnar major compaction with zero snap_version",
+                shard.tag();
+                "tables_to_add" => ?tables_to_add,
+                "tables_to_clear" => ?tables_to_clear,
+            );
             return Some(Err(Error::StaleInput));
         }
 
@@ -4342,6 +4370,11 @@ impl Engine {
                 .iter()
                 .any(|&(id, seq)| current.ingest_seqs.get(id) != seq)
             {
+                info!(
+                    "{} discard columnar major compaction result due to concurrent ingest",
+                    shard.tag();
+                    "captured_ingest_seqs" => ?captured_ingest_seqs,
+                );
                 return Some(Err(Error::StaleInput));
             }
             if !captured_ingest_seqs.is_empty() {
@@ -9580,6 +9613,7 @@ impl CompactRunner {
                 ENGINE_COMPACTION_RESULT_COUNTER
                     .with_label_values(&["stale_input"])
                     .inc();
+                info!("shard {} discard compaction result due to stale input", tag);
                 if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     store_bool(&shard.compacting, false);
                     self.engine.refresh_shard_states(&shard);

@@ -142,7 +142,7 @@ fn test_columnar_rebuild_rejects_unpreprocessed_ingest(
         handler.on_ingest_files(ingest.clone(), Callback::None);
     }
     let index = handler.peer.next_proposal_index() - 1;
-    assert_eq!(handler.fsm.last_ingest_proposed_index, index);
+    assert_eq!(handler.peer.last_ingest_proposed_index, index);
     assert!(index > handler.peer.preprocessed_index);
     // The unstable proposal is invisible to PeerStorage's last_index.
     assert!(index > handler.peer.get_store().last_index());
@@ -317,7 +317,7 @@ fn test_columnar_rebuild_does_not_wait_for_applied_ingest_on_cold_peer() {
     ingest.set_ingest_files(kvenginepb::IngestFiles::default());
     PeerMsgHandler::new(&mut fsm, &mut ctx).on_ingest_files(ingest, Callback::None);
     let index = fsm.peer.next_proposal_index() - 1;
-    assert_eq!(fsm.last_ingest_proposed_index, index);
+    assert_eq!(fsm.peer.last_ingest_proposed_index, index);
     fsm.peer.preprocessed_index = index;
     fsm.peer.raft_group.raft.raft_log.committed = index;
     let mut applied = fsm.peer.get_store().apply_state();
@@ -411,6 +411,7 @@ fn test_columnar_rebuild_wait_resumes_after_store_apply_result() {
     let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
     prepare_columnar_rebuild_leader(&mut fsm);
     let cs = columnar_rebuild_result(&fsm);
+    set_columnar_rebuild_proof(&ctx, &cs, 0);
     let mut ingest = kvengine::new_change_set(cs.shard_id, cs.shard_ver);
     ingest.set_ingest_files(kvenginepb::IngestFiles::default());
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
@@ -471,6 +472,202 @@ fn test_columnar_rebuild_wait_resumes_after_store_apply_result() {
             < index
     );
     assert!(fsm.columnar_rebuild_wait.is_none());
+    mark_shutdown();
+}
+
+#[test]
+fn test_columnar_rebuild_defers_until_current_term_apply_and_drops_obsolete() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    // Become leader without applying the current term's no-op yet.
+    fsm.peer.raft_group.raft.become_candidate();
+    fsm.peer.raft_group.raft.become_leader();
+    let noop_index = fsm.peer.next_proposal_index() - 1;
+    assert!(noop_index > fsm.peer.get_store().applied_index());
+    assert!(!fsm.peer.has_applied_to_current_term());
+
+    let cs = columnar_rebuild_result(&fsm);
+    set_columnar_rebuild_proof(&ctx, &cs, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cb = Callback::write(Box::new(move |resp| tx.send(resp.response).unwrap()));
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(cs.clone(), cb)],
+    );
+    let resp = rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+    assert!(
+        resp.get_header()
+            .get_error()
+            .get_message()
+            .contains("not_applied_to_current_term")
+    );
+    assert_eq!(
+        fsm.columnar_rebuild_wait.as_deref(),
+        Some(&(
+            kvengine::IdVer::new(cs.shard_id, cs.shard_ver),
+            fsm.peer.term(),
+            noop_index,
+        ))
+    );
+
+    // Stale meta version drops the result without registering a wait.
+    fsm.columnar_rebuild_wait = None;
+    let mut applied = fsm.peer.get_store().apply_state();
+    applied.applied_index = noop_index;
+    applied.applied_index_term = fsm.peer.term();
+    fsm.peer.mut_store().set_applied_state(applied);
+    fsm.peer.preprocessed_index = noop_index;
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().ver += 1;
+    set_columnar_rebuild_proof(&ctx, &cs, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cb = Callback::write(Box::new(move |resp| tx.send(resp.response).unwrap()));
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(cs.clone(), cb)],
+    );
+    let resp = rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+    assert!(
+        resp.get_header()
+            .get_error()
+            .get_message()
+            .contains("meta_version_mismatch")
+    );
+    assert!(fsm.columnar_rebuild_wait.is_none());
+
+    // Non-leader drops the result without registering a wait.
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().ver = cs.shard_ver;
+    let term = fsm.peer.term();
+    fsm.peer.raft_group.raft.become_follower(term + 1, 2);
+    set_columnar_rebuild_proof(&ctx, &cs, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cb = Callback::write(Box::new(move |resp| tx.send(resp.response).unwrap()));
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(cs, cb)],
+    );
+    let resp = rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+    assert!(
+        resp.get_header()
+            .get_error()
+            .get_message()
+            .contains("not_leader")
+    );
+    assert!(fsm.columnar_rebuild_wait.is_none());
+    mark_shutdown();
+}
+
+#[test]
+fn test_columnar_rebuild_realigns_stale_shard_meta_ingest_seqs() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    prepare_columnar_rebuild_leader(&mut fsm);
+    let cs = columnar_rebuild_result(&fsm);
+
+    // Simulate a live shard that kept a higher ingest generation while
+    // ShardMeta's process-local ingest_seqs was reset (e.g. a snapshot skipped
+    // by Engine::ingest), with ShardData caught up to ShardMeta.
+    let shard = ctx.global.engines.kv.get_shard(cs.shard_id).unwrap();
+    let ingest_seq = shard.get_meta_sequence().max(1);
+    shard.set_ingest_seq_for_test(30, ingest_seq);
+
+    let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    meta.seq = ingest_seq;
+    assert_eq!(meta.ingest_seqs.get(30), 0);
+    let mut applied = fsm.peer.get_store().apply_state();
+    applied.applied_index = ingest_seq;
+    applied.applied_index_term = fsm.peer.term();
+    fsm.peer.mut_store().set_applied_state(applied);
+
+    let before = fsm.peer.next_proposal_index();
+    set_columnar_rebuild_proof(&ctx, &cs, ingest_seq);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cb = Callback::write(Box::new(move |resp| tx.send(resp.response).unwrap()));
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(cs.clone(), cb)],
+    );
+    let resp = rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
+    assert!(
+        resp.get_header()
+            .get_error()
+            .get_message()
+            .contains("realigned_stale_ingest_seqs")
+    );
+    assert_eq!(fsm.peer.next_proposal_index(), before);
+    assert_eq!(
+        fsm.peer
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .unwrap()
+            .ingest_seqs
+            .get(30),
+        ingest_seq
+    );
+
+    // The retry with the aligned generation succeeds instead of looping forever.
+    set_columnar_rebuild_proof(&ctx, &cs, ingest_seq);
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(cs, Callback::None)],
+    );
+    assert_eq!(fsm.peer.next_proposal_index(), before + 1);
+    mark_shutdown();
+}
+
+#[test]
+fn test_columnar_rebuild_aligns_ingest_seqs_after_snapshot_apply() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    let region_id = fsm.region_id();
+    let region_ver = fsm.peer.region().get_region_epoch().get_version();
+    let shard = ctx.global.engines.kv.get_shard(region_id).unwrap();
+    shard.set_ingest_seq_for_test(30, 42);
+    assert_eq!(
+        fsm.peer
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .unwrap()
+            .ingest_seqs
+            .get(30),
+        0
+    );
+
+    fsm.peer.mut_store().snap_state = SnapState::Applying;
+    let snap_index = fsm.peer.get_store().applied_index();
+    let mut snap_cs = kvengine::new_change_set(region_id, region_ver);
+    snap_cs.mut_snapshot().set_data_sequence(snap_index);
+    snap_cs.mut_snapshot().set_base_version(1);
+    kvengine::set_shard_property(
+        kvengine::TERM_KEY,
+        snap_cs.mut_snapshot().mut_properties(),
+        fsm.peer.term().to_le_bytes().to_vec(),
+    );
+    snap_cs.set_sequence(snap_index);
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::ApplySnapshotResult(snap_cs)],
+    );
+    assert_eq!(
+        fsm.peer
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .unwrap()
+            .ingest_seqs
+            .get(30),
+        42
+    );
     mark_shutdown();
 }
 

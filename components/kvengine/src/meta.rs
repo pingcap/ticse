@@ -371,6 +371,13 @@ impl ShardMeta {
         );
     }
 
+    /// Aligns process-local ingest generations with the live shard in kvengine.
+    pub fn align_ingest_seqs_from_kv(&mut self, kv: &Engine) {
+        if let Ok(shard) = kv.get_shard_with_ver(self.id, self.ver) {
+            self.ingest_seqs = shard.get_data().ingest_seqs.clone();
+        }
+    }
+
     pub fn recover_txn_file_locks_from_kv(&mut self, kv: &Engine) {
         match kv.get_shard_with_ver(self.id, self.ver) {
             Ok(shard) => {

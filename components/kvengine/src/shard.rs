@@ -430,6 +430,18 @@ impl Shard {
         }));
     }
 
+    /// Records a process-local ingest generation in tests of proposal-gate
+    /// metadata realignment.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn set_ingest_seq_for_test(&self, table_id: i64, seq: u64) {
+        let old_data = self.get_data();
+        let mut ingest_seqs = old_data.ingest_seqs.clone();
+        ingest_seqs.record(table_id, seq);
+        let mut builder = ShardDataBuilder::new(old_data);
+        builder.ingest_seqs = ingest_seqs;
+        self.set_data(builder.build());
+    }
+
     pub fn new(
         engine_id: u64,
         props: &pb::Properties,
