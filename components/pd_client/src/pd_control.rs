@@ -12,12 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+    time::Duration,
+};
 
 use bstr::ByteSlice;
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use kvproto::metapb;
+use kvproto::{metapb, pdpb::LoadGlobalConfigRequest};
 use regex::Regex;
 use security::{HttpClientError, RestfulClient, SecurityManager};
 use serde::{Deserialize, Deserializer};
@@ -28,7 +33,7 @@ use tikv_util::{
     time::Instant,
 };
 
-use crate::Config;
+use crate::{Config, PdClient};
 
 mod ia_leader;
 pub use ia_leader::{IaKeyspace, IaKeyspacePolicies};
@@ -153,7 +158,7 @@ pub struct Rule {
     pub count: u32,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct EvictLeaderConfig {
     // PD pauses transfers into the whole Store, including range-scoped evictions.
     #[serde(rename = "store-id-ranges")]
@@ -165,13 +170,13 @@ struct EvictLeaderConfig {
 pub struct IaLeaderTransferPolicy {
     /// Whether this Store can acknowledge a voluntary incoming transfer.
     pub accepts_leader: bool,
-    evict_leader: EvictLeaderConfig,
+    evicted_stores: HashSet<u64>,
 }
 
 impl IaLeaderTransferPolicy {
     /// Whether the preferred Store is currently listed for leader eviction.
     pub fn is_evicting(&self, store_id: u64) -> bool {
-        self.evict_leader.stores.contains_key(&store_id)
+        self.evicted_stores.contains(&store_id)
     }
 }
 
@@ -200,7 +205,7 @@ impl LeaderSchedulingPolicy {
     fn for_store(
         &self,
         store: &metapb::Store,
-        evict_leader: EvictLeaderConfig,
+        evicted_stores: HashSet<u64>,
     ) -> Option<IaLeaderTransferPolicy> {
         if self
             .schedule
@@ -226,8 +231,8 @@ impl LeaderSchedulingPolicy {
         Some(IaLeaderTransferPolicy {
             accepts_leader: store.get_state() == metapb::StoreState::Up
                 && !reject_leader
-                && !evict_leader.stores.contains_key(&store.id),
-            evict_leader,
+                && !evicted_stores.contains(&store.id),
+            evicted_stores,
         })
     }
 }
@@ -432,50 +437,76 @@ impl PdControl {
         Ok(msg.unwrap_or_default())
     }
 
-    /// Reads the local admission policy and the Stores listed for explicit
-    /// eviction. Returns `None` when voluntary transfers must pause globally.
+    /// Reads the local admission policy and all destinations under leader
+    /// eviction. Returns `None` when PD has disabled leader scheduling.
     pub async fn ia_leader_transfer_policy(
         &self,
+        pd: &dyn PdClient,
         store: &metapb::Store,
     ) -> Result<Option<IaLeaderTransferPolicy>> {
         let schedulers = self.list_schedulers(None).await?;
+        let policy: LeaderSchedulingPolicy = self.client.get(PD_CONFIG_PATH).await?;
+        let mut evicted = self.slow_store_evictions(pd, &schedulers).await?;
+        if schedulers.iter().any(|s| s.name == EVICT_LEADER_SCHEDULER) {
+            let config: EvictLeaderConfig = self
+                .client
+                .get(format!(
+                    "pd/api/v1/scheduler-config/{EVICT_LEADER_SCHEDULER}/list"
+                ))
+                .await?;
+            evicted.extend(config.stores.into_keys());
+        }
+        Ok(policy.for_store(store, evicted))
+    }
+
+    async fn slow_store_evictions(
+        &self,
+        pd: &dyn PdClient,
+        schedulers: &[Scheduler],
+    ) -> Result<HashSet<u64>> {
         let slow_schedulers = [
             ("evict-slow-store-scheduler", "evict-stores"),
             ("evict-slow-trend-scheduler", "evict-by-trend-stores"),
         ];
-        if slow_schedulers
+        let installed: Vec<_> = slow_schedulers
             .iter()
-            .any(|(name, _)| schedulers.iter().any(|s| s.name == *name))
-        {
-            // The per-scheduler /list response omits the evicted Stores. The
-            // scheduling service exposes persisted state via the aggregate API.
-            let configs: serde_json::Value =
-                match self.client.get("pd/api/v1/scheduler-config").await {
-                    Ok(configs) => configs,
-                    Err(HttpClientError::Http(StatusCode::NOT_FOUND, _)) => {
-                        return Ok(None);
-                    }
-                    Err(err) => return Err(err.into()),
-                };
-            for (name, field) in slow_schedulers {
-                if schedulers.iter().any(|s| s.name == name)
-                    && !configs[name][field].as_array().is_some_and(Vec::is_empty)
-                {
-                    return Ok(None);
-                }
-            }
+            .copied()
+            .filter(|(name, _)| schedulers.iter().any(|s| s.name == *name))
+            .collect();
+        let mut evicted = HashSet::new();
+        if installed.is_empty() {
+            return Ok(evicted);
         }
-        let policy: LeaderSchedulingPolicy = self.client.get(PD_CONFIG_PATH).await?;
-        let evict_leader = if schedulers.iter().any(|s| s.name == EVICT_LEADER_SCHEDULER) {
-            self.client
-                .get(format!(
-                    "pd/api/v1/scheduler-config/{EVICT_LEADER_SCHEDULER}/list"
-                ))
-                .await?
-        } else {
-            EvictLeaderConfig::default()
-        };
-        Ok(policy.for_store(store, evict_leader))
+        // Both per-scheduler /list handlers omit live eviction IDs. The
+        // independent scheduling service keeps them in its own config store.
+        let configs: HashMap<String, serde_json::Value> =
+            match self.client.get("pd/api/v1/scheduler-config").await {
+                Ok(configs) => configs,
+                Err(HttpClientError::Http(StatusCode::NOT_FOUND, _)) => {
+                    // Monolithic PD has no aggregate route. Its schedulers persist
+                    // their eviction lists in PD's cluster-scoped configuration.
+                    let cluster_id = pd.get_cluster_id().map_err(|e| Error::Other(e.into()))?;
+                    let mut req = LoadGlobalConfigRequest::default();
+                    req.set_config_path(format!("/pd/{cluster_id}/scheduler_config"));
+                    req.set_names(installed.iter().map(|(name, _)| name.to_string()).collect());
+                    pd.load_global_config(req)
+                        .await
+                        .map_err(|e| Error::Other(e.into()))?
+                        .into_iter()
+                        .map(|(name, bytes)| Ok((name, serde_json::from_slice(&bytes)?)))
+                        .collect::<Result<_>>()?
+                }
+                Err(err) => return Err(err.into()),
+            };
+        for (name, field) in installed {
+            let ids = configs
+                .get(name)
+                .and_then(|config| config.get(field))
+                .ok_or_else(|| Error::PdOtherError(format!("missing {field} for {name}")))?;
+            // Both authoritative sources encode an idle scheduler as [].
+            evicted.extend(Vec::<u64>::deserialize(ids)?);
+        }
+        Ok(evicted)
     }
 
     /// Moves a Region to an explicit Store set with explicit peer roles.
@@ -1118,12 +1149,7 @@ mod tests {
             .unwrap()
         };
         let mut store = metapb::Store::default();
-        let evictions = || {
-            serde_json::from_value::<EvictLeaderConfig>(serde_json::json!({
-                "store-id-ranges": {"42": [{"start-key": "", "end-key": ""}], "77": []}
-            }))
-            .unwrap()
-        };
+        let evictions = || HashSet::from([42, 77]);
         store.id = 42;
         assert!(policy("true").for_store(&store, evictions()).is_none());
         let outbound = policy("false").for_store(&store, evictions()).unwrap();

@@ -648,6 +648,17 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
     assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
     pd.set_evict_leader(other.store_id, false);
 
+    // Monolithic PD persists slow-node evictions even when its HTTP
+    // scheduler-config endpoint is absent. Healthy Stores can still return.
+    pd.set_slow_store_evictions(&[third]);
+    cluster.transfer_leader(region, other.clone());
+    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
+    pd.set_slow_store_evictions(&[home.store_id]);
+    assert_pd_transfer_holds(&cluster, region, &other);
+    pd.set_slow_store_evictions(&[other.store_id]);
+    assert!(cluster.wait_leader(region, home.clone(), Duration::from_secs(20)));
+    pd.set_slow_store_evictions(&[]);
+
     // A keyspace-wide BR fence blocks returns until the guard is cleared.
     let bounds = get_keyspace_split_keys(keyspace);
     let mut rule = pd_client::pd_control::LabelRule {

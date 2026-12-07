@@ -188,7 +188,14 @@ async fn handle_request(
         if !pd_client.evict_leader_stores().is_empty() {
             schedulers.push("evict-leader-scheduler");
         }
+        let slow = pd_client.slow_schedulers.read().unwrap();
+        schedulers.extend(slow.persisted.keys().map(String::as_str));
         json_response(StatusCode::OK, serde_json::json!(schedulers))
+    } else if method == Method::GET && path == "/pd/api/v1/scheduler-config" {
+        match &pd_client.slow_schedulers.read().unwrap().aggregate {
+            Some((status, configs)) => json_response(*status, configs.clone()),
+            None => text_response(StatusCode::NOT_FOUND, "no aggregate scheduler config"),
+        }
     } else if method == Method::GET && path == EVICT_LEADER_CONFIG_PATH {
         let ranges: serde_json::Map<_, _> = pd_client
             .evict_leader_stores()
@@ -484,6 +491,103 @@ fn text_response(status: StatusCode, message: &str) -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_slow_eviction_policy_refreshes_from_the_scheduling_service_or_monolithic_pd() {
+        use pd_client::pd_control::PdControl;
+        use security::GetSecurityManager;
+        use serde_json::json;
+
+        const SLOW: &str = "evict-slow-store-scheduler";
+        const TREND: &str = "evict-slow-trend-scheduler";
+        let rt = Runtime::new().unwrap();
+        let pd = Arc::new(TestPdClient::new(171, false));
+        let server = TestPdControlServer::start(&rt, pd.clone(), |_| None);
+        let ctl = PdControl::new(
+            pd_client::Config::new(vec![server.endpoint().into()]),
+            pd.get_security_mgr(),
+        )
+        .unwrap();
+        let read = |store_id| {
+            let mut store = metapb::Store::default();
+            store.id = store_id;
+            rt.block_on(ctl.ia_leader_transfer_policy(&*pd, &store))
+        };
+        let write_persisted = |name: &str, value| {
+            pd.slow_schedulers
+                .write()
+                .unwrap()
+                .persisted
+                .insert(name.into(), value);
+        };
+        let set_aggregate = |response: Option<serde_json::Value>| {
+            pd.slow_schedulers.write().unwrap().aggregate =
+                response.map(|body| (StatusCode::OK, body));
+        };
+
+        for aggregate_available in [false, true] {
+            let config = |slow, trend| {
+                json!({
+                    (SLOW): {"evict-stores": slow},
+                    (TREND): {"evict-by-trend-stores": trend}
+                })
+            };
+            let set = |slow, trend| {
+                let current = config(slow, trend);
+                // A scheduling service may have fresher data than persisted KV.
+                let persisted = if aggregate_available {
+                    config(json!([99]), json!([99]))
+                } else {
+                    current.clone()
+                };
+                write_persisted(SLOW, Some(persisted[SLOW].clone()));
+                write_persisted(TREND, Some(persisted[TREND].clone()));
+                set_aggregate(aggregate_available.then_some(current));
+            };
+            set(json!([]), json!([]));
+            let policy = read(1).unwrap().unwrap();
+            assert!(policy.accepts_leader);
+            assert!(!policy.is_evicting(99));
+
+            pd.set_evict_leader(4, true);
+            set(json!([2, 5]), json!([3, 5]));
+            for id in 1..=5 {
+                let policy = read(id).unwrap().unwrap();
+                assert_eq!(policy.accepts_leader, id == 1);
+                for target in [1, 2, 3, 4, 5, 99] {
+                    assert_eq!(policy.is_evicting(target), (2..=5).contains(&target));
+                }
+            }
+
+            // A partial or malformed authoritative response must fail closed,
+            // including when the other source still contains a valid document.
+            if aggregate_available {
+                pd.slow_schedulers.write().unwrap().aggregate =
+                    Some((StatusCode::SERVICE_UNAVAILABLE, json!("unavailable")));
+                read(1).unwrap_err();
+                set_aggregate(Some(json!({(SLOW): {"evict-stores": []}})));
+            } else {
+                write_persisted(TREND, None);
+            }
+            read(1).unwrap_err();
+            if aggregate_available {
+                set_aggregate(Some(json!({(SLOW): {"evict-stores": []}, (TREND): {}})));
+            } else {
+                write_persisted(TREND, Some(json!({})));
+            }
+            read(1).unwrap_err();
+            set(json!([2]), json!(null));
+            read(1).unwrap_err();
+            set(json!([2]), json!(["invalid-id"]));
+            read(1).unwrap_err();
+
+            pd.set_evict_leader(4, false);
+            set(json!([]), json!([]));
+            let policy = read(3).unwrap().unwrap();
+            assert!(policy.accepts_leader);
+            assert!((1..=5).all(|id| !policy.is_evicting(id)));
+        }
+    }
 
     #[test]
     fn test_ia_policy_queries_once_per_keyspace_per_window() {

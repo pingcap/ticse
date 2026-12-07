@@ -1234,11 +1234,20 @@ struct KeyspaceGroupTso {
     min_tso_floor: AtomicU64,
 }
 
+#[derive(Default)]
+pub(super) struct TestSlowSchedulers {
+    // One entry per installed scheduler. None simulates missing persisted data.
+    pub(super) persisted: BTreeMap<String, Option<serde_json::Value>>,
+    // Monolithic PD has no aggregate HTTP endpoint.
+    pub(super) aggregate: Option<(http::StatusCode, serde_json::Value)>,
+}
+
 pub struct TestPdClient {
     http_endpoint: RwLock<Option<String>>,
     #[cfg(test)]
     pub(super) control_request_paths: RwLock<Vec<String>>,
     evict_leader_stores: RwLock<HashSet<u64>>,
+    pub(super) slow_schedulers: RwLock<TestSlowSchedulers>,
     cluster_id: u64,
     cluster: Arc<RwLock<PdCluster>>,
     timer: Handle,
@@ -1281,6 +1290,7 @@ impl TestPdClient {
             #[cfg(test)]
             control_request_paths: RwLock::default(),
             evict_leader_stores: RwLock::default(),
+            slow_schedulers: RwLock::default(),
             cluster_id,
             cluster: Arc::new(RwLock::new(PdCluster::new(cluster_id))),
             timer: GLOBAL_TIMER_HANDLE.clone(),
@@ -1311,6 +1321,14 @@ impl TestPdClient {
         } else {
             stores.remove(&store_id);
         }
+    }
+
+    /// Sets the persisted evict-slow-store list in the monolithic PD mock.
+    pub fn set_slow_store_evictions(&self, stores: &[u64]) {
+        self.slow_schedulers.wl().persisted.insert(
+            "evict-slow-store-scheduler".into(),
+            Some(serde_json::json!({"evict-stores": stores})),
+        );
     }
 
     pub(super) fn evict_leader_stores(&self) -> Vec<u64> {
@@ -2081,6 +2099,22 @@ impl GetSecurityManager for TestPdClient {}
 impl PdClient for TestPdClient {
     fn get_leader_client_urls(&self) -> Vec<String> {
         self.http_endpoint.rl().iter().cloned().collect()
+    }
+
+    fn load_global_config(
+        &self,
+        req: pdpb::LoadGlobalConfigRequest,
+    ) -> PdFuture<StdHashMap<String, Vec<u8>>> {
+        let mut result = StdHashMap::new();
+        if req.get_config_path() == format!("/pd/{}/scheduler_config", self.cluster_id) {
+            let schedulers = self.slow_schedulers.rl();
+            for name in req.get_names() {
+                if let Some(Some(config)) = schedulers.persisted.get(name) {
+                    result.insert(name.clone(), serde_json::to_vec(config).unwrap());
+                }
+            }
+        }
+        Box::pin(ok(result))
     }
 
     fn load_global_config_by_path(

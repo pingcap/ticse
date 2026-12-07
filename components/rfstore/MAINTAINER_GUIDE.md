@@ -1228,8 +1228,8 @@ Normal PD transfers run immediately. A new leader waits at least
 An explicit transfer request restarts that wait so its handshake can finish.
 Returns are batched and require a recent eviction check on both Stores, an
 unchanged term and membership, and a recovered local IA cache index on the target.
-The Store polls existing PD scheduling APIs. Explicit leader eviction blocks
-returns into each listed Store. Leaders on those Stores can return to eligible
+The Store combines PD's explicit leader, slow-store and slow-trend evictions.
+Returns skip listed destinations. Leaders on those Stores can return to eligible
 Stores. Each source Store caches scheduling and placement rules that cover the
 whole keyspace for a Store heartbeat. A keyspace-wide scheduling deny or
 directional placement rule suspends returns. With placement enabled, the

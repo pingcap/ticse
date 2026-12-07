@@ -166,7 +166,7 @@ impl IaLeaderRecovery {
                     .get_store_async(store)
                     .await
                     .map_err(|err| pd_client::pd_control::Error::PdOtherError(err.to_string()))?;
-                let policy = ctl.ia_leader_transfer_policy(&meta).await?;
+                let policy = ctl.ia_leader_transfer_policy(pd, &meta).await?;
                 let mut q = self.queue.lock();
                 let Some(policy) = policy.filter(|_| self.enabled.load(Ordering::Acquire)) else {
                     *q = RecoveryQueue::default();
