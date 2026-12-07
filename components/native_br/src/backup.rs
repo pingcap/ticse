@@ -75,6 +75,9 @@ pub fn backup_file_full_path(prefix: String, name: String, backup_ts: Option<u64
         .to_string()
 }
 
+/// DFS listing prefix for manifests published by online snapshot packing.
+pub const ONLINE_PACKED_BACKUP_PREFIX: &str = "packed_backup/online/";
+
 /// Generate full path `<prefix>/packed_backup/<name>`.
 pub fn packed_backup_prefixed(prefix: &str, name: &str) -> String {
     let rel_prefix = prefix.trim_matches('/');

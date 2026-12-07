@@ -440,7 +440,7 @@ pub(crate) fn print_sstable(tbl: &SsTable, indent: usize) {
     println!("{}total_blob_size: {}", indent, tbl.total_blob_size());
     println!("{}encryption_ver: {}", indent, tbl.encryption_ver());
 
-    let idx = tbl.load_index(true);
+    let idx = tbl.try_load_index(true).expect("load index");
     println!("{}num_blocks: {}", indent, idx.num_blocks());
 }
 

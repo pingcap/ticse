@@ -389,7 +389,9 @@ impl SkipListCore {
                     || snap
                         .map(|snap| {
                             !snap.is_cf_sync(cf)
-                                || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
+                                || snap
+                                    .contains_in_older_table(InnerKey::from_inner_buf(key), cf)
+                                    .expect("determine tombstone retention during committed apply")
                         })
                         .unwrap_or_default()
                 {

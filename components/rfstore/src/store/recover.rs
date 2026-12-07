@@ -494,7 +494,7 @@ impl kvengine::MetaIterator for RecoverHandler {
 
                 let dependency = RecoveryDependency::from_change_set(&cs);
                 if let Some(edge) = dependency {
-                    if self.rf_engine.add_dependent(edge.parent.id, region_id) {
+                    if self.rf_engine.add_dependent(edge.split_dependency()) {
                         edge.log(store_id, "recovered", "recovery_scan");
                     }
                 }
@@ -614,7 +614,7 @@ impl kvengine::MetaIterator for RecoverHandler {
             self.rf_engine
                 .with_dependents(peer.region_id, |dependents| {
                     has_dependent = dependents
-                        .iter()
+                        .keys()
                         .any(|dependent_id| !region_ids_to_destroy.contains(dependent_id));
                 });
             if has_dependent {
@@ -648,7 +648,7 @@ impl kvengine::MetaIterator for RecoverHandler {
             if let Some(release) = peer.release {
                 let (_, removed) = self
                     .rf_engine
-                    .remove_dependent_with_status(release.edge.parent.id, peer.region_id);
+                    .release_dependent(release.edge.split_dependency());
                 if removed {
                     persisted_releases.push(release);
                 }
