@@ -990,16 +990,14 @@ impl PdCluster {
     ) -> Result<(TimeStamp, TimeStamp)> {
         // TODO: Check GC barriers which is not yet implement here.
         let state = self.mut_gc_state(keyspace_id)?;
-        let (old_txn_safe_point, new_txn_safe_point) = (state.txn_safe_point, target);
-        if target < state.txn_safe_point {
+        let old_txn_safe_point = state.txn_safe_point;
+        if target < old_txn_safe_point {
             return Err(Error::Other("decreasing txn safe point".into()));
         }
-        state.txn_safe_point = new_txn_safe_point;
-        let changed = state.clone();
-        if old_txn_safe_point != new_txn_safe_point {
-            self.publish_gc_state(changed);
-        }
-        Ok((old_txn_safe_point, new_txn_safe_point))
+        state.txn_safe_point = target;
+        let state = state.clone();
+        self.publish_gc_state(state);
+        Ok((old_txn_safe_point, target))
     }
 
     fn advance_gc_safe_point(
@@ -1009,7 +1007,7 @@ impl PdCluster {
     ) -> Result<(TimeStamp, TimeStamp)> {
         let state = self.mut_gc_state(keyspace_id)?;
 
-        let (old_gc_safe_point, new_gc_safe_point) = (state.gc_safe_point, target);
+        let old_gc_safe_point = state.gc_safe_point;
         if target < old_gc_safe_point {
             return Err(Error::Other("decreasing gc safe point".into()));
         }
@@ -1017,15 +1015,13 @@ impl PdCluster {
             return Err(Error::Other("gc safe point exceeds txn safe point".into()));
         }
         state.gc_safe_point = target;
-        let changed = state.clone();
-        if old_gc_safe_point != new_gc_safe_point {
-            self.publish_gc_state(changed);
-        }
-        Ok((old_gc_safe_point, new_gc_safe_point))
+        let state = state.clone();
+        self.publish_gc_state(state);
+        Ok((old_gc_safe_point, target))
     }
 
-    // Match PD's current event sources: only effective safe point changes,
-    // never synthetic keyspace creation/deletion or mode-change events.
+    // PD publishes the full state on every successful advance, so a new
+    // subscriber can learn the current safe points even from a same-target retry.
     fn publish_gc_state(&mut self, state: GcState) {
         self.gc_state_watchers.retain_mut(|watcher| {
             watcher
@@ -3403,7 +3399,7 @@ mod tests {
             .await
             .unwrap();
 
-        for (before_subscribe, after_subscribe) in [(10u64, 20u64), (30, 35)] {
+        for (before_subscribe, after_subscribe) in [(10u64, 20u64), (30, 30)] {
             pd_client
                 .advance_gc_safe_point(1, before_subscribe.into())
                 .await
