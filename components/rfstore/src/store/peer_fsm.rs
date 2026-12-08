@@ -783,6 +783,13 @@ impl DerefMut for PeerMsgHandler<'_> {
     }
 }
 
+/// Next step after checking the leader's in-memory pessimistic locks.
+enum TransferLockAction {
+    Transfer,
+    ProposeFence,
+    Abort,
+}
+
 /// A file-GC compaction candidate located by the leader tick.
 enum FileGcCandidate {
     /// L1+ candidate at this level number.
@@ -1469,85 +1476,67 @@ impl<'a> PeerMsgHandler<'a> {
                 Some(p) => p,
                 None => return,
             };
-            match self
-                .fsm
-                .peer
-                .ready_to_transfer_leader(self.ctx, msg.get_index(), &from)
+            if let Some(reason) =
+                self.fsm
+                    .peer
+                    .ready_to_transfer_leader(self.ctx, msg.get_index(), &from)
             {
-                Some(reason) => {
-                    info!(
-                        "reject to transfer leader";
-                        "tag" => self.peer.tag(),
-                        "peer_id" => self.fsm.peer_id(),
-                        "to" => ?from,
-                        "reason" => reason,
-                        "index" => msg.get_index(),
-                        "last_index" => self.fsm.peer.get_store().last_index(),
-                    );
+                info!(
+                    "reject to transfer leader";
+                    "tag" => self.peer.tag(),
+                    "peer_id" => self.fsm.peer_id(),
+                    "to" => ?from,
+                    "reason" => reason,
+                    "index" => msg.get_index(),
+                    "last_index" => self.fsm.peer.get_store().last_index(),
+                );
+                return;
+            }
+            match self.prepare_locks_for_leader_transfer(msg) {
+                TransferLockAction::Transfer => {
+                    self.fsm.peer.pending_leader_transfer = None;
+                    self.fsm.peer.transfer_leader(&from);
                 }
-                None => {
-                    // Propose in-memory pessimistic locks before transferring leader.
-                    // Returns true if locks were proposed and transfer should be delayed.
-                    if self.propose_locks_before_transfer_leader(msg) {
-                        // If some pessimistic locks are just proposed, we propose another
-                        // TransferLeader command instead of transferring leader immediately.
-                        // This command acts as a fence - when the follower applies it,
-                        // everything before it (including locks) is committed. The follower
-                        // then sends back a reply with TRANSFER_LEADER_COMMAND_REPLY_CTX.
-                        info!(
-                            "propose transfer leader command";
-                            "tag" => self.peer.tag(),
-                            "peer_id" => self.fsm.peer_id(),
-                            "to" => ?from,
-                        );
-                        // Use AdminCmdType::TransferLeader command which goes through raft
-                        // replication. When the target peer applies it, an ack is sent back.
-                        let mut cmd = RaftCmdRequest::default();
-                        cmd.mut_header().set_region_id(self.region_id());
-                        cmd.mut_header()
-                            .set_region_epoch(self.region().get_region_epoch().clone());
-                        cmd.mut_header().set_peer(self.fsm.peer.peer.clone());
-                        cmd.mut_header()
-                            .set_flags(WriteBatchFlags::TRANSFER_LEADER_PROPOSAL.bits());
-                        cmd.mut_admin_request()
-                            .set_cmd_type(AdminCmdType::TransferLeader);
-                        cmd.mut_admin_request()
-                            .mut_transfer_leader()
-                            .set_peer(from.clone());
-                        let fence = self.peer.next_proposal_index();
-                        self.propose_raft_command(
-                            cmd,
-                            TraceContext::default(),
-                            Callback::None,
-                            None,
-                        );
-                        if ia_return {
-                            let proposed = self.peer.next_proposal_index() > fence;
-                            if let Some(pending) = self.fsm.peer.pending_leader_transfer.as_mut() {
-                                pending.ia_fence_index = proposed.then_some(fence);
-                            }
+                TransferLockAction::ProposeFence => {
+                    info!(
+                        "propose transfer leader command";
+                        "tag" => self.peer.tag(),
+                        "peer_id" => self.peer.peer_id(),
+                        "to" => ?from,
+                    );
+                    let mut cmd = self.new_raft_cmd_request();
+                    let admin = cmd.mut_admin_request();
+                    admin.set_cmd_type(AdminCmdType::TransferLeader);
+                    admin.mut_transfer_leader().set_peer(from);
+                    let fence = self.propose_leader_transfer_entry(cmd);
+                    if ia_return {
+                        if let Some(pending) = self.fsm.peer.pending_leader_transfer.as_mut() {
+                            pending.ia_fence_index = fence;
                         }
-                    } else {
-                        self.fsm.peer.pending_leader_transfer = None;
-                        self.fsm.peer.transfer_leader(&from);
                     }
                 }
+                TransferLockAction::Abort => self.fsm.peer.pending_leader_transfer = None,
             }
         } else {
             self.fsm.peer.execute_transfer_leader(self.ctx, msg);
         }
     }
 
-    /// Proposes in-memory pessimistic locks before transferring leader.
-    ///
-    /// Returns true if the transfer should be delayed (locks were proposed and
-    /// we need to wait for PD retry). Returns false if we can proceed with
-    /// transfer immediately.
-    ///
-    /// This prevents lock loss during leader transfer by ensuring all in-memory
-    /// pessimistic locks are persisted before the new leader takes over.
-    fn propose_locks_before_transfer_leader(&mut self, msg: &eraftpb::Message) -> bool {
-        fail_point!("propose_locks_before_transfer_leader", |_| false);
+    /// Returns the log index if this lock batch or fence was appended to Raft.
+    fn propose_leader_transfer_entry(&mut self, mut cmd: RaftCmdRequest) -> Option<u64> {
+        cmd.mut_header()
+            .set_flags(WriteBatchFlags::TRANSFER_LEADER_PROPOSAL.bits());
+        let index = self.peer.next_proposal_index();
+        self.propose_raft_command(cmd, TraceContext::default(), Callback::None, None);
+        (self.peer.next_proposal_index() > index).then_some(index)
+    }
+
+    /// Freeze in-memory lock acquisition and append any live locks before
+    /// issuing a fence.
+    fn prepare_locks_for_leader_transfer(&mut self, msg: &eraftpb::Message) -> TransferLockAction {
+        fail_point!("propose_locks_before_transfer_leader", |_| {
+            TransferLockAction::Transfer
+        });
 
         // Clone to make borrow checker happy when registering ticks.
         let txn_ext = self.fsm.peer.txn_ext.clone();
@@ -1559,19 +1548,14 @@ impl<'a> PeerMsgHandler<'a> {
         if msg.get_context() == TRANSFER_LEADER_COMMAND_REPLY_CTX
             && pessimistic_locks.status == LocksStatus::TransferringLeader
         {
-            return false;
+            return TransferLockAction::Transfer;
         }
 
-        // If not writable (e.g., already in TransferringLeader or other state),
-        // the locks have already been proposed. But we still need to return true to
-        // propose another TransferLeader command. Otherwise, some write requests that
-        // have marked some locks as deleted will fail because raft rejects more
-        // proposals.
-        // It is OK to return true here if it's in other states like MergingRegion or
-        // NotLeader. In those cases, the locks will fail to propose and nothing will
-        // happen.
+        // A retry while lock acquisition is frozen needs a fresh fence for pending
+        // writes. A merge or role change cannot complete a transfer in this
+        // state.
         if !pessimistic_locks.is_writable() {
-            return true;
+            return TransferLockAction::ProposeFence;
         }
 
         // Set status to TransferringLeader and register the reactivation tick.
@@ -1581,7 +1565,7 @@ impl<'a> PeerMsgHandler<'a> {
 
         // If there are no locks to propose, we can proceed with transfer.
         if pessimistic_locks.is_empty() {
-            return false;
+            return TransferLockAction::Transfer;
         }
 
         // Build a custom raft log to persist the pessimistic locks.
@@ -1611,18 +1595,11 @@ impl<'a> PeerMsgHandler<'a> {
         if lock_count == 0 {
             // All locks were marked as deleted. Propose a TransferLeader command to
             // ensure ordering with writes that removed them.
-            return true;
+            return TransferLockAction::ProposeFence;
         }
 
-        let mut cmd = RaftCmdRequest::default();
+        let mut cmd = self.new_raft_cmd_request();
         cmd.set_custom_request(builder.build());
-        cmd.mut_header().set_region_id(self.region_id());
-        cmd.mut_header()
-            .set_region_epoch(self.region().get_region_epoch().clone());
-        cmd.mut_header().set_peer(self.fsm.peer.peer.clone());
-        cmd.mut_header()
-            .set_flags(WriteBatchFlags::TRANSFER_LEADER_PROPOSAL.bits());
-
         info!(
             "propose locks before transferring leader";
             "tag" => self.peer.tag(),
@@ -1630,9 +1607,14 @@ impl<'a> PeerMsgHandler<'a> {
             "lock_count" => lock_count,
         );
 
-        // Propose the locks.
-        self.propose_raft_command(cmd, TraceContext::default(), Callback::None, None);
-        true
+        if self.propose_leader_transfer_entry(cmd).is_some() {
+            return TransferLockAction::ProposeFence;
+        }
+
+        // A smaller fence could succeed even though Raft rejected the lock batch.
+        // Keep the locks writable and let the next transfer retry the batch.
+        txn_ext.pessimistic_locks.write().status = LocksStatus::Normal;
+        TransferLockAction::Abort
     }
 
     /// Handles the reactivation tick for in-memory pessimistic locks.

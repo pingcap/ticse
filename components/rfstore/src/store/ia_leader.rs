@@ -239,6 +239,7 @@ mod tests {
             store::new_peer,
             thread_group::{GroupProperties, mark_shutdown, set_properties},
         };
+        use txn_types::{Key, PessimisticLock};
 
         use super::super::peer::TRANSFER_LEADER_COMMAND_REPLY_CTX;
         use crate::store::{initial_region, peer_fsm::PeerMsgHandler, tests::*};
@@ -268,7 +269,26 @@ mod tests {
         fsm.peer.raft_group.raft.term = term;
         fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
         fsm.peer.ia_return_wait_since = Some(Instant::now());
-        fsm.peer.txn_ext.pessimistic_locks.write().status = LocksStatus::TransferringLeader;
+        let txn_ext = fsm.peer.txn_ext.clone();
+        {
+            let lock = PessimisticLock {
+                primary: vec![b'p'; 640].into_boxed_slice(),
+                start_ts: 10.into(),
+                ttl: 3000,
+                for_update_ts: 10.into(),
+                min_commit_ts: 0.into(),
+                last_change_ts: 0.into(),
+                versions_to_last_change: 0,
+            };
+            let mut locks = txn_ext.pessimistic_locks.write();
+            locks.status = LocksStatus::Normal;
+            locks
+                .insert(vec![
+                    (Key::from_raw(b"a"), lock.clone()),
+                    (Key::from_raw(b"b"), lock),
+                ])
+                .unwrap();
+        }
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let pd = Arc::new(TestPdClient::new(1, false));
@@ -321,9 +341,26 @@ mod tests {
         assert!(handler.peer.pending_leader_transfer.is_none());
         assert!(handler.peer.raft_group.raft.lead_transferee.is_none());
 
-        // A healthy refresh and a duplicate tick must preserve the original probe.
+        // Each lock fits by itself. Rejecting their combined entry must also suppress
+        // its fence.
         pd.set_slow_store_evictions(&[]);
         heartbeat();
+        let lock_index = handler.peer.next_proposal_index();
+        let entry_limit = std::mem::replace(&mut handler.ctx.cfg.raft_entry_max_size.0, 1024);
+        let ack = send_probe(&mut handler);
+        handler.handle_msgs(&mut vec![reply(ack)]);
+        assert_eq!(handler.peer.next_proposal_index(), lock_index);
+        assert!(handler.peer.pending_leader_transfer.is_none());
+        assert!(handler.peer.raft_group.raft.lead_transferee.is_none());
+        {
+            let locks = txn_ext.pessimistic_locks.read();
+            assert_eq!(locks.status, LocksStatus::Normal);
+            assert_eq!(locks.len(), 2);
+        }
+
+        // Retry after the batch fits. A healthy refresh and a duplicate tick preserve
+        // the probe.
+        handler.ctx.cfg.raft_entry_max_size.0 = entry_limit;
         let mut ack = send_probe(&mut handler);
         heartbeat();
         handler.handle_msgs(&mut vec![check(), reply(ack.clone())]);
@@ -332,6 +369,7 @@ mod tests {
         // heartbeat.
         let pending = handler.peer.pending_leader_transfer.as_ref().unwrap();
         let fence = pending.ia_fence_index.unwrap();
+        assert_eq!(fence, lock_index + 1);
         ack.mut_message()
             .set_context(bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX));
         ack.mut_message().set_index(fence - 1);

@@ -1231,8 +1231,8 @@ PD transfers retain priority over rate-limited return probes. Queued returns are
 paced at up to 32 probes per second per source Store. Each requires a recent
 eviction check on both Stores and unchanged term and membership. The cache-ready
 ACK and any lock-fence ACK must arrive within 10 seconds of sending the probe.
-Each ACK uses the latest Store policy. A fence ACK must cover the current
-fence’s Raft log index.
+Each ACK uses the latest Store policy. The leader can issue a lock fence only
+after Raft accepts any required lock writes. The fence ACK must cover its log index.
 The Store combines PD's explicit leader, slow-store and slow-trend evictions.
 Returns skip listed destinations. An active slow scheduler with an unavailable
 list pauses all voluntary returns until a refresh supplies the list. Leaders on those Stores can return to eligible
