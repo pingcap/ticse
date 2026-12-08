@@ -60,6 +60,20 @@ pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
 const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
 
+fn decode_min_tso(resp: &pdpb::GetMinTsResponse) -> Result<TimeStamp> {
+    check_resp_header(resp.get_header())?;
+    let ts = resp.get_timestamp();
+    let ts = TimeStamp::compose(
+        ts.get_physical().try_into().unwrap(),
+        ts.get_logical().try_into().unwrap(),
+    );
+    // PD's embedded allocator can return an empty timestamp with a success header.
+    if ts.is_zero() {
+        return Err(box_err!("PD GetMinTS returned a zero timestamp"));
+    }
+    Ok(ts)
+}
+
 fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
     match err {
         grpcio::Error::RpcFailure(status)
@@ -1507,15 +1521,7 @@ impl PdClient for RpcClient {
                     })
             };
 
-            Box::pin(async move {
-                let resp = handler.await?;
-                check_resp_header(resp.get_header())?;
-                let ts: TimeStamp = TimeStamp::compose(
-                    resp.get_timestamp().get_physical().try_into().unwrap(),
-                    resp.get_timestamp().get_logical().try_into().unwrap(),
-                );
-                Ok(ts)
-            }) as PdFuture<_>
+            Box::pin(async move { decode_min_tso(&handler.await?) }) as PdFuture<_>
         };
 
         self.pd_client
@@ -2064,6 +2070,18 @@ mod tests {
     use grpcio::{Error as GrpcError, RpcStatus, RpcStatusCode};
 
     use super::*;
+
+    #[test]
+    fn test_get_min_tso_rejects_a_zero_timestamp() {
+        let mut resp = pdpb::GetMinTsResponse::default();
+        resp.mut_header().set_cluster_id(1);
+        decode_min_tso(&resp).expect_err("missing timestamp must fail");
+        resp.set_timestamp(pdpb::Timestamp::default());
+        decode_min_tso(&resp).expect_err("zero timestamp must fail");
+
+        resp.mut_timestamp().set_physical(42);
+        assert_eq!(decode_min_tso(&resp).unwrap(), TimeStamp::compose(42, 0));
+    }
 
     #[test]
     fn test_gc_watch_decodes_order_and_rejects_response_errors() {

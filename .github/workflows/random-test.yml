@@ -52,7 +52,8 @@ jobs:
           OSS_CHAOS_RATIO: "0.0" # Temporary disable as it is not stable
         working-directory: ./
         run: |
-          cargo nextest run --profile random -p tests --test random test_random_all
+          cargo nextest run --profile random -p tests --test random --test-threads 1 \
+            test_random_all test_random_scheduled_online_pack
       - name: Upload log on error
         if: failure()
         uses: actions/upload-artifact@v4

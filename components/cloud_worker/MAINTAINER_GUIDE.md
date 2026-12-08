@@ -1009,11 +1009,10 @@ every supplied entry is validated before persistence. Failed initialization
 retries. Unchanged schedules retain progress. Runtime progress contains only
 `next_run`; execution results are logged and published manifests supply backup
 queries. Each tick attempts due keyspaces in name order in sequential groups
-of at most 1,000, with one snapshot timestamp and attempt budget per group.
-Failed groups remain due while the tick continues to later names.
-Successful keyspaces advance to the first aligned slot after `backup_ts`'s
-physical time, independent of task completion; failed ones remain due for the
-next tick.
+of at most 1,000. Worker time determines which slots are due at tick start.
+Successful keyspaces advance to the first aligned slot after their batch
+started. Each batch shares one PD snapshot timestamp and attempt budget.
+Failed keyspaces remain due while the tick continues to later names.
 A memory-only `changed` flag tracks unsaved
 time updates. Tick-end persistence skips unchanged state, clears the flag after
 success, and retains it after failure so a later tick retries the latest times.
@@ -1029,7 +1028,8 @@ with the default interval of `"0s"` (GC disabled).
 Manual and scheduled online packs take shared read guards. DFS GC takes the write guard. Blocking work owns its guard through completion.
 Lightweight backups and offline packs rely on the existing lifecycle retention
 window. See the [GC review decisions](../../doc/features/packed-backup-schedule.md#gc-review-decisions).
-Online packs register a PD TSO bound before selecting `backup_ts`.
+Pack registration, frontier queries, and `backup_ts`
+selection all require PD's `GetMinTS` RPC and use the minimum across TSO groups.
 PD reads run outside a single synchronous state lock. Registration clamps its
 bound to the published frontier; reference counts retain shared bounds until
 all corresponding packs finish. Frontier reads advance monotonically, bounded
@@ -1067,7 +1067,8 @@ The GC thread reads its protection window at startup (default one day). See
   for historical IO and are merged with scan results. Only the recent catalog
   is reconstructed on restart. Reads enforce the 72-hour cutoff, and the BR
   maintenance thread evicts expired entries even with scheduling disabled. Results
-  have no API pagination or live PD lookups. The latest query returns the largest
+  contain one manifest per keyspace and backup timestamp. Listing
+  requires no pagination or live PD lookup. The latest query returns the largest
   TSO for one keyspace within 72 hours, scanning DFS when a clock rollback
   leaves part of the window uncovered and no newer cached entry exists. External manifest deletion can
   leave a stale path in recent and latest results until expiry or catalog rebuild.

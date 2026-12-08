@@ -95,7 +95,7 @@ pub struct ListPackedBackupResponse {
 }
 
 /// Exclusive upper bound for incremental online-backup consumption on this
-/// worker. Successful publications below it are available through the listing
+/// worker. Published restore points below it are available through the listing
 /// API.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OnlinePackResolvedTsResponse {
@@ -106,6 +106,8 @@ pub struct OnlinePackResolvedTsResponse {
 /// persisted.
 #[derive(Default)]
 struct Catalog {
+    // Each (keyspace_id, backup_ts) identifies one restore point. If multiple
+    // attempts publish it, any one of their manifest paths can represent it.
     keyspaces: BTreeMap<u32, BTreeMap<u64, PackedBackupView>>,
     // Inclusive lower bound of complete coverage after initialization. A clock
     // rollback cannot restore history excluded by initialization or pruning.
@@ -146,7 +148,7 @@ pub(super) struct OnlinePackGuard {
 impl OnlinePackProgress {
     /// Registers a batch before it may request its actual backup timestamp.
     pub(super) async fn begin(self: &Arc<Self>, pd: &dyn PdClient) -> Result<OnlinePackGuard> {
-        let ts = pd.get_tso().await?.into_inner();
+        let ts = pd.get_min_tso().await?.into_inner();
         let mut state = self.state.lock().unwrap();
         // A frontier query may have overtaken this PD request. Registration
         // still precedes the pack's actual TSO request, so that frontier is also
@@ -162,7 +164,7 @@ impl OnlinePackProgress {
     /// Returns an exclusive upper bound for incrementally listing successful
     /// packs.
     pub(super) async fn resolved_ts(&self, pd: &dyn PdClient) -> Result<u64> {
-        let now = pd.get_tso().await?.into_inner();
+        let now = pd.get_min_tso().await?.into_inner();
         let mut state = self.state.lock().unwrap();
         let candidate = state
             .active
@@ -435,12 +437,18 @@ mod tests {
     impl security::GetSecurityManager for ProgressPd {}
 
     impl PdClient for ProgressPd {
+        // Keep the default group one physical second ahead of the minimum.
         fn get_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+            let ts = self.next.load(Ordering::SeqCst) + (1000 << 18);
+            futures::future::ready(Ok(ts.into())).boxed()
+        }
+
+        fn get_min_tso(&self) -> pd_client::PdFuture<TimeStamp> {
             if self.fail.load(Ordering::Relaxed) {
-                return futures::future::ready(Err(pd_client::Error::Other(box_err!(
-                    "PD unavailable"
-                ))))
-                .boxed();
+                let err = grpcio::Error::RpcFailure(grpcio::RpcStatus::new(
+                    grpcio::RpcStatusCode::UNIMPLEMENTED,
+                ));
+                return futures::future::ready(Err(err.into())).boxed();
             }
             let ts = TimeStamp::new(self.next.fetch_add(1, Ordering::SeqCst) + 1);
             let pause = self.pause.swap(false, Ordering::Relaxed);
@@ -576,9 +584,10 @@ mod tests {
             cursor = upper;
 
             let earlier = progress.begin(pd.as_ref()).await.unwrap();
-            let earlier_ts = pd.get_tso().await.unwrap().into_inner();
+            let earlier_ts = pd.get_min_tso().await.unwrap().into_inner();
+            assert!(earlier_ts < pd.get_tso().await.unwrap().into_inner());
             let later = progress.begin(pd.as_ref()).await.unwrap();
-            let later_ts = pd.get_tso().await.unwrap().into_inner();
+            let later_ts = pd.get_min_tso().await.unwrap().into_inner();
             for (id, ts) in [(1, earlier_ts), (3, later_ts)] {
                 record_publication(&br, dfs.as_ref(), id, ts).await;
             }
@@ -615,7 +624,7 @@ mod tests {
 
             // New batches follow the saved cursor without repeating consumed backups.
             let next = progress.begin(pd.as_ref()).await.unwrap();
-            let next_ts = pd.get_tso().await.unwrap().into_inner();
+            let next_ts = pd.get_min_tso().await.unwrap().into_inner();
             assert!(next_ts >= cursor);
             record_publication(&br, dfs.as_ref(), 1, next_ts).await;
             drop(next);
@@ -708,15 +717,12 @@ mod tests {
         resume_reads: tokio::sync::Notify,
     }
 
-    fn manifest_key(keyspace_id: u32, backup_ts: u64) -> String {
-        let attempt = "392bf023-bb26-40ed-a881-b57b6438ee56";
-        format!(
-            "catalog/{ONLINE_PACKED_BACKUP_PREFIX}{keyspace_id}/{backup_ts:020}-{attempt}.packed.meta"
-        )
-    }
-
     impl CatalogDfs {
         fn publish(&self, keyspace_id: u32, backup_ts: u64) -> String {
+            self.publish_attempt(keyspace_id, backup_ts, 0)
+        }
+
+        fn publish_attempt(&self, keyspace_id: u32, backup_ts: u64, attempt: u128) -> String {
             let packed = PackedBackup {
                 keyspace_id,
                 backup_ts,
@@ -725,7 +731,10 @@ mod tests {
                 cluster_id: 42,
                 ..Default::default()
             };
-            let key = manifest_key(keyspace_id, backup_ts);
+            let attempt = uuid::Uuid::from_u128(attempt);
+            let key = format!(
+                "catalog/{ONLINE_PACKED_BACKUP_PREFIX}{keyspace_id}/{backup_ts:020}-{attempt}.packed.meta"
+            );
             self.objects
                 .lock()
                 .unwrap()
@@ -1128,10 +1137,11 @@ mod tests {
                 result = &mut scan => panic!("history scan must pause: {}", result.is_ok()),
                 () = dfs.read_started.notified() => {},
             }
-            // The scan has already listed its last page. Publish a manifest
-            // that can only be discovered through the live catalog.
+            // The scan has listed its last page. Publish two attempts for a
+            // restore point that can only be discovered through the live catalog.
             let live_ts = tso(now);
-            let live_key = dfs.publish(1, live_ts);
+            record_publication(&br, &dfs, 1, live_ts).await;
+            let live_key = dfs.publish_attempt(1, live_ts, 1);
             let backup = load(dfs.as_ref(), live_key.clone(), (1, live_ts))
                 .await
                 .unwrap();
@@ -1144,6 +1154,15 @@ mod tests {
                     keyspace_name: backup.keyspace_name.clone(),
                     backup,
                 }]);
+            let live = br
+                .context
+                .packed_backup
+                .catalog
+                .lock()
+                .await
+                .list(&[1], live_ts, now);
+            assert_eq!(live.data.len(), 1);
+            assert_eq!(live.data[0].path, format!("bucket/{live_key}"));
             dfs.resume_reads.notify_one();
             let response = scan.await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
@@ -1159,6 +1178,10 @@ mod tests {
                 vec![old, live_ts]
             );
             assert!(!br.context.packed_backup.is_catalog_loaded());
+            assert_eq!(response.data[1].path, live.data[0].path);
+            // Rebuilding from both manifests also yields one restore point.
+            let rebuilt = Catalog::load(dfs.as_ref(), now).await.unwrap();
+            assert_eq!(rebuilt.list(&[1], live_ts, now).data.len(), 1);
             // A later historical scan must omit a cached manifest removed by retention.
             dfs.objects.lock().unwrap().remove(&live_key).unwrap();
             let response = super::super::v1x::serve(br.clone(), request("?ts=0"))
@@ -1168,8 +1191,13 @@ mod tests {
             let response: ListPackedBackupResponse =
                 serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
                     .unwrap();
-            assert_eq!(response.data.len(), 1);
+            assert_eq!(response.data.len(), 2);
             assert_eq!(response.data[0].backup_ts, old);
+            assert_eq!(response.data[1].backup_ts, live_ts);
+            assert_ne!(response.data[1].path, live.data[0].path);
+            let remaining_key = response.data[1].path.strip_prefix("bucket/").unwrap();
+            dfs.objects.lock().unwrap().remove(remaining_key).unwrap();
+            assert_eq!(list(&br, &[1], 0).await.unwrap().data.len(), 1);
             dfs.fail_lists.store(true, Ordering::Relaxed);
             let response = super::super::v1x::serve(br.clone(), request("?ts=0"))
                 .await

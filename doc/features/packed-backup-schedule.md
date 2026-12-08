@@ -164,9 +164,11 @@ caller disconnects.
 An unreadable or invalid matching manifest, or a DFS listing error, fails a
 historical request without returning partial results.
 
-The listing response is `{"data":[...]}` and contains every matching published
-backup, ordered by numeric keyspace ID and then ascending `backup_ts`. There
-is no pagination, `max_count`, or `from_prefix` cursor. Each entry contains
+The listing response is `{"data":[...]}` and contains one entry per
+`(keyspace_id, backup_ts)`, ordered by numeric keyspace ID and then ascending
+`backup_ts`. If several manifests cover the same restore point, the entry
+contains one of their paths. There is no pagination, `max_count`, or
+`from_prefix` cursor. Each entry contains
 `cluster_id`, `keyspace_id`, `keyspace_name`, `backup_ts`, `safe_ts`, `resolved_ts`,
 `engine_size`, `keyspace_size`, and `path`. The path can be used directly by
 restore-packed or copy-packed requests.
@@ -200,7 +202,7 @@ curl 'http://worker:19000/api/v1/x/packed_backups/resolved_ts'
 ```
 
 This endpoint returns a PD-derived TSO usable as an exclusive upper bound for
-incremental backup consumption. All acknowledged successful publications with
+incremental backup consumption. All acknowledged restore points with
 `backup_ts < resolved_ts` are available through the listing API on this worker,
 and no online pack with an earlier timestamp is still executing.
 It covers both manual requests and scheduled batches, regardless of whether
@@ -208,8 +210,12 @@ scheduling is enabled. Equality is outside the guarantee. This response's `resol
 worker completion frontier, distinct from the per-backup metadata field of the
 same name.
 
-Before starting a batch, the worker fetches a PD TSO and registers the greater
-of that TSO and the last published frontier as its bound. Registration precedes
+Online packing requires PD's `GetMinTS` RPC.
+Registration, frontier queries, and capture all read the minimum TSO across
+PD groups. A failed read fails the request. Affected scheduled keyspaces remain
+due for the next tick.
+Before starting a batch, the worker registers the greater of the sampled
+minimum and the last published frontier as its bound. Registration precedes
 the batch's actual `backup_ts` request. PD requests run without holding the
 state lock; shared bounds are reference counted. The endpoint advances the
 frontier using fresh PD TSOs, bounded by active registrations, and never moves
@@ -242,7 +248,7 @@ earlier unfinished batch, may publish later. Reading the listing before the
 new frontier would also allow publications between those requests to be skipped.
 
 On either request failing, retain the old cursor and retry. Persist the cursor
-after processing; use `(keyspace_id, backup_ts)` to deduplicate retries after
+after processing. Use `(keyspace_id, backup_ts)` to deduplicate retries after
 partial processing or a client crash. An empty interval is valid when the
 frontier is unchanged. Always pass the saved cursor explicitly; the omitted
 `ts` default of 24 hours is not an incremental checkpoint. This is an
@@ -257,6 +263,12 @@ The frontier is local to one worker process and is not persisted. Route all
 online packs and frontier queries to the designated owner. When replacing it,
 stop the old process and prevent its restart before relying on the replacement's
 frontier; it cannot track work still executing on another process.
+
+When upgrading from a worker that used the default TSO group, pause pack
+submissions, scheduling and consumers, drain in-flight packs, and read the old
+worker's final frontier. Resume on the new worker once its minimum-TSO frontier
+reaches that value. This keeps new publications at or above saved consumer
+cursors.
 
 ## Persistence and execution
 
@@ -291,9 +303,9 @@ or allocate task IDs.
 The worker polls about every 30 seconds after the previous tick finishes. It
 processes due keyspaces in name order, in sequential groups of up to 1,000.
 Each group gets its own attempt budget and shares one PD snapshot timestamp.
-Before dispatching each group, the worker checks current schedules against the
-tick's original due-time cutoff. Online packing does not create a lightweight backup,
-flush WAL, or replay WAL. Each keyspace publishes an independent packed manifest.
+Each tick selects keyspaces whose `next_run` was due at tick start according
+to the worker's clock. The snapshot timestamp can precede the scheduled slot.
+Online packing does not create a lightweight backup, flush WAL, or replay WAL. Each keyspace publishes an independent packed manifest.
 Rewriting completes during packing, and the manifest enumerates both existing
 and new canonical cluster files. The backup remains dependent on those files;
 an independent manifest does not imply an independent copy of all data.
@@ -307,9 +319,8 @@ tick can run. Scheduling uses only the current `next_run` values; there are no
 in-flight claim IDs or completion queues.
 
 Online-pack dispatch leaves `next_run` unchanged. Once results return,
-successful keyspaces advance to the first aligned slot after the physical time
-in the returned `backup_ts`, coalescing periods before that snapshot. Task
-completion time does not shift the cadence or skip later periods. If the next
+successful keyspaces advance to the first aligned slot after their batch
+started, coalescing slots through that trigger time. If the next
 slot is already overdue at completion, the next tick starts another backup.
 Failed keyspaces retain their due time, so the next tick retries them
 with a fresh timestamp. A state-write failure does not change these in-memory

@@ -2110,17 +2110,9 @@ fn test_online_snapshot_barrier_includes_commit_at_snapshot_ts() {
             .unwrap();
     }
 
-    // Independent allocators can hand out the same numeric commit and snapshot
-    // timestamps.
-    let pd = cluster.get_pd_client();
-    let base = client.get_ts().into_inner();
-    pd.set_group_tso(1, base);
-    pd.set_group_tso(0, base);
-    pd.set_keyspace_tso_group(1, 1);
+    // Put the in-flight commit exactly on the inclusive snapshot boundary.
     let snapshot_ts = client.get_ts();
-    pd.set_group_tso(1, snapshot_ts.prev().into_inner());
-    let commit_ts = pd.get_tso_for_keyspace(1);
-    assert_eq!(commit_ts, snapshot_ts);
+    let commit_ts = snapshot_ts;
 
     let runtime = Runtime::new().unwrap();
     let url = format!(

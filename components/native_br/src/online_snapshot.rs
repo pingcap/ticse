@@ -100,11 +100,11 @@ where
     }
 }
 
-/// Selects the snapshot boundary from the default TSO group.
+/// Selects the minimum timestamp across TSO groups.
 async fn select_snapshot_ts(pd: &dyn PdClient, deadline: RestoreDeadline) -> Result<u64> {
     deadline
         .run("online snapshot timestamp selection", async {
-            Ok(pd.get_tso().await?.into_inner())
+            Ok(pd.get_min_tso().await?.into_inner())
         })
         .await
 }
