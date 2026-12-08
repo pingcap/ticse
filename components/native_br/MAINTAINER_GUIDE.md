@@ -248,9 +248,9 @@ Key design choices:
 - **GC protection follows the entry point**:
   - One backup owner writes the shared `"native_br"` ID via `SetGlobalGCBarrier`.
     gRPC UNIMPLEMENTED or an incompatible version response selects the legacy
-    service safe point path. If an older Nextgen PD rejects automatic selection
-    (`0`) as behind the transaction safe point, initialization uses the legacy
-    path to select a candidate and confirms it through the native RPC.
+    service safe point path. An older Nextgen PD can also select that path for
+    initialization by rejecting the automatic timestamp (`0`) as behind the
+    transaction safe point.
   - `backup_cluster` and the periodic `BackupWorker` pin protection before
     capture and require `backup_ts` to reach the pinned timestamp. The worker
     refreshes the pin after half its TTL, including before delayed capture.
