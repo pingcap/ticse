@@ -22,7 +22,7 @@ use std::{
 use bstr::ByteSlice;
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use kvproto::{metapb, pdpb::LoadGlobalConfigRequest};
+use kvproto::metapb;
 use regex::Regex;
 use security::{HttpClientError, RestfulClient, SecurityManager};
 use serde::{Deserialize, Deserializer};
@@ -33,7 +33,7 @@ use tikv_util::{
     time::Instant,
 };
 
-use crate::{Config, PdClient};
+use crate::Config;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -429,100 +429,76 @@ impl PdControl {
     }
 
     /// Reads the local admission policy and all destinations under leader
-    /// eviction. Returns `None` when PD has disabled leader scheduling.
+    /// eviction. A disabled scheduler limit or an unavailable slow-store
+    /// list pauses returns.
     pub async fn ia_leader_transfer_policy(
         &self,
-        pd: &dyn PdClient,
         store: &metapb::Store,
     ) -> Result<Option<IaLeaderTransferPolicy>> {
-        let schedulers = self.list_schedulers(None).await?;
-        let policy: LeaderSchedulingPolicy = self.client.get(PD_CONFIG_PATH).await?;
-        let evicted = self.leader_evictions(pd, &schedulers).await?;
-        Ok(policy.for_store(store, evicted))
-    }
+        const CONFIG: &str = "pd/api/v1/scheduler-config";
+        const SLOW: &str = "evict-slow-store-scheduler";
+        const TREND: &str = "evict-slow-trend-scheduler";
 
-    async fn leader_evictions(
-        &self,
-        pd: &dyn PdClient,
-        schedulers: &[Scheduler],
-    ) -> Result<HashSet<u64>> {
-        let installed: Vec<_> = [
-            ("evict-slow-store-scheduler", "evict-stores"),
-            ("evict-slow-trend-scheduler", "evict-by-trend-stores"),
-        ]
-        .iter()
-        .copied()
-        .filter(|(name, _)| schedulers.iter().any(|s| s.name == *name))
-        .collect();
-        // Only the independent scheduling service exposes an aggregate config.
-        // Read it when a slow scheduler needs it; it also includes explicit evictions.
-        let aggregate: Option<HashMap<String, serde_json::Value>> = if installed.is_empty() {
-            None
-        } else {
-            let (status, body) = self
-                .client
-                .request_with_status("pd/api/v1/scheduler-config", Method::GET, None)
-                .await?;
-            match status {
-                s if s.is_success() => Some(serde_json::from_slice(&body)?),
-                StatusCode::NOT_FOUND => None,
-                _ => {
-                    return Err(
-                        HttpClientError::Http(status, body.to_str_lossy().into_owned()).into(),
-                    );
-                }
-            }
-        };
+        let schedulers = self.list_schedulers(None).await?;
+        let installed = |name: &str| schedulers.iter().any(|s| s.name == name);
+        let policy: LeaderSchedulingPolicy = self.client.get(PD_CONFIG_PATH).await?;
         let mut evicted = HashSet::new();
-        if schedulers.iter().any(|s| s.name == EVICT_LEADER_SCHEDULER) {
-            let config: EvictLeaderConfig = match &aggregate {
-                Some(configs) => EvictLeaderConfig::deserialize(
-                    configs.get(EVICT_LEADER_SCHEDULER).ok_or_else(|| {
-                        Error::PdOtherError(format!("missing {EVICT_LEADER_SCHEDULER} config"))
-                    })?,
-                )?,
+        let mut aggregate = if installed(SLOW) || installed(TREND) {
+            self.scheduler_config(CONFIG).await?
+        } else {
+            None
+        };
+        for name in [SLOW, TREND, EVICT_LEADER_SCHEDULER] {
+            if !installed(name) {
+                continue;
+            }
+            // Scheduling services expose one snapshot. Monolithic PD serves each /list.
+            let config = match &mut aggregate {
+                Some(all) => all.get_mut(name).map(serde_json::Value::take),
                 None => {
-                    self.client
-                        .get(format!(
-                            "pd/api/v1/scheduler-config/{EVICT_LEADER_SCHEDULER}/list"
-                        ))
+                    self.scheduler_config(&format!("{CONFIG}/{name}/list"))
                         .await?
                 }
             };
-            evicted.extend(config.stores.into_keys());
-        }
-        if installed.is_empty() {
-            return Ok(evicted);
-        }
-        let configs = match aggregate {
-            Some(configs) => configs,
-            None => {
-                // Monolithic PD persists slow eviction IDs that its /list handlers omit.
-                let cluster_id = pd.get_cluster_id().map_err(|e| Error::Other(e.into()))?;
-                let mut req = LoadGlobalConfigRequest::default();
-                req.set_config_path(format!("/pd/{cluster_id}/scheduler_config"));
-                req.set_names(installed.iter().map(|(name, _)| name.to_string()).collect());
-                tokio::time::timeout(
-                    Duration::from_secs(crate::REQUEST_TIMEOUT),
-                    pd.load_global_config(req),
-                )
-                .await
-                .map_err(|_| Error::Timeout("loading PD slow-store eviction config".into()))?
-                .map_err(|e| Error::Other(e.into()))?
-                .into_iter()
-                .map(|(name, bytes)| Ok((name, serde_json::from_slice(&bytes)?)))
-                .collect::<Result<_>>()?
+            if name == EVICT_LEADER_SCHEDULER {
+                let config: EvictLeaderConfig = serde_json::from_value(config.unwrap_or_default())?;
+                evicted.extend(config.stores.into_keys());
+                continue;
             }
-        };
-        for (name, field) in installed {
-            let ids = configs
-                .get(name)
-                .and_then(|config| config.get(field))
-                .ok_or_else(|| Error::PdOtherError(format!("missing {field} for {name}")))?;
-            // Both authoritative sources encode an idle scheduler as [].
+            let Some(config) = config else {
+                return Ok(None);
+            };
+            let field = if name == SLOW {
+                "evict-stores"
+            } else {
+                "evict-by-trend-stores"
+            };
+            let Some(ids) = config.get(field).filter(|v| !v.is_null()) else {
+                return Ok(None);
+            };
             evicted.extend(Vec::<u64>::deserialize(ids)?);
+            if name == SLOW {
+                // Newer PD also pauses incoming leaders on network-slow Stores.
+                for field in ["paused-network-slow-stores", "evicted-network-slow-stores"] {
+                    if let Some(ids) = config.get(field).filter(|v| !v.is_null()) {
+                        evicted.extend(Vec::<u64>::deserialize(ids)?);
+                    } else if config["enable-network-slow-store"] == true {
+                        return Ok(None);
+                    }
+                }
+            }
         }
-        Ok(evicted)
+        Ok(policy.for_store(store, evicted))
+    }
+
+    /// A missing endpoint is expected on PD versions without this HTTP API.
+    async fn scheduler_config(&self, path: &str) -> Result<Option<serde_json::Value>> {
+        let (status, value) = self.client.get_with_status(path).await?;
+        if status.is_success() || status == StatusCode::NOT_FOUND {
+            Ok(value)
+        } else {
+            Err(Error::PdOtherError(format!("GET {path} returned {status}")))
+        }
     }
 
     /// Moves a Region to an explicit Store set with explicit peer roles.

@@ -3558,7 +3558,10 @@ impl<'a> StoreMsgHandler<'a> {
                         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
                         // Verify term hasn't changed since the command was proposed
                         if term == peer_fsm.peer.term() {
-                            peer_fsm.peer.ack_transfer_leader_msg();
+                            // post_apply publishes this batch to PeerStorage below.
+                            peer_fsm
+                                .peer
+                                .ack_transfer_leader_msg(apply_result.apply_state.applied_index);
                         }
                     }
                     ExecResult::SyncEncryptionMeta { region_id } => {

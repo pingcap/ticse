@@ -763,7 +763,6 @@ pub enum CasualMessage {
     CheckIaLeader {
         epoch: metapb::RegionEpoch,
         term: u64,
-        approved_until: StdInstant,
     },
     /// Split the target region into several partitions.
     SplitRegion {

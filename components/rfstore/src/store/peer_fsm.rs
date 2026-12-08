@@ -884,19 +884,14 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_casual_msg(&mut self, msg: CasualMessage) {
         match msg {
-            CasualMessage::CheckIaLeader {
-                epoch,
-                term,
-                approved_until,
-            } => {
+            CasualMessage::CheckIaLeader { epoch, term } => {
                 if term != self.peer.term() || &epoch != self.region().get_region_epoch() {
                     return;
                 }
-                if let Some(target) = self.ia_return_target(Some(approved_until)).cloned() {
-                    self.ctx.raft_metrics.propose.transfer_leader.inc();
-                    self.fsm
-                        .peer
-                        .pre_transfer_leader(&target, Some(approved_until));
+                if let Some(target) = self.ia_return_target().cloned() {
+                    if self.fsm.peer.pre_transfer_leader(&target, true) {
+                        self.ctx.raft_metrics.propose.transfer_leader.inc();
+                    }
                 }
             }
             CasualMessage::SplitRegion {
@@ -1459,19 +1454,16 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if self.fsm.peer.is_leader() {
             let term = self.peer.term();
-            let Some(pending) = self.fsm.peer.pending_leader_transfer.as_mut() else {
+            let Some(pending) = self.fsm.peer.pending_leader_transfer.as_ref() else {
                 return;
             };
-            if !pending.accepts(msg.from, term, msg.get_context()) {
+            if !pending.accepts(msg.from, term, msg.get_context(), msg.index) {
                 return;
             }
-            if let Some(until) = pending.ia_approved_until {
-                if self
-                    .ia_return_target(Some(until))
-                    .is_none_or(|p| p.id != msg.from)
-                {
-                    return;
-                }
+            let ia_return = pending.is_ia_return();
+            if ia_return && self.ia_return_target().is_none_or(|p| p.id != msg.from) {
+                self.fsm.peer.pending_leader_transfer = None;
+                return;
             }
             let from = match self.fsm.peer.get_peer_from_cache(msg.get_from()) {
                 Some(p) => p,
@@ -1522,12 +1514,19 @@ impl<'a> PeerMsgHandler<'a> {
                         cmd.mut_admin_request()
                             .mut_transfer_leader()
                             .set_peer(from.clone());
+                        let fence = self.peer.next_proposal_index();
                         self.propose_raft_command(
                             cmd,
                             TraceContext::default(),
                             Callback::None,
                             None,
                         );
+                        if ia_return {
+                            let proposed = self.peer.next_proposal_index() > fence;
+                            if let Some(pending) = self.fsm.peer.pending_leader_transfer.as_mut() {
+                                pending.ia_fence_index = proposed.then_some(fence);
+                            }
+                        }
                     } else {
                         self.fsm.peer.pending_leader_transfer = None;
                         self.fsm.peer.transfer_leader(&from);
@@ -2849,7 +2848,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.schedule_ask_split(keys, "auto_split", SplitReason::Size);
     }
 
-    fn ia_return_target(&self, approved_until: Option<StdInstant>) -> Option<&metapb::Peer> {
+    fn ia_return_candidate(&self) -> Option<&metapb::Peer> {
         if !self.ctx.cfg.enable_ia_sticky_leader
             || !self.peer.is_leader()
             || self
@@ -2869,18 +2868,16 @@ impl<'a> PeerMsgHandler<'a> {
         {
             return None;
         }
-        super::ia_leader::preferred_ia_leader(self.region()).filter(|p| {
-            p.id != self.peer.peer_id()
-                && self
-                    .ctx
-                    .global
-                    .ia_leaders
-                    .can_return_to(p.store_id, approved_until)
-        })
+        super::ia_leader::preferred_ia_leader(self.region()).filter(|p| p.id != self.peer.peer_id())
+    }
+
+    fn ia_return_target(&self) -> Option<&metapb::Peer> {
+        self.ia_return_candidate()
+            .filter(|p| self.ctx.global.ia_leaders.can_return_to(p.store_id))
     }
 
     fn check_ia_leader(&self) {
-        if let Some(target) = self.ia_return_target(None) {
+        if let Some(target) = self.ia_return_candidate() {
             self.ctx
                 .global
                 .ia_leaders

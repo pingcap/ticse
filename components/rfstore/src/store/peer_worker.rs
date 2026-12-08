@@ -2145,11 +2145,12 @@ mod tests {
         {
             let mut fsm = peer.peer_fsm.lock().unwrap();
             fsm.peer.raft_group.raft.leader_id = 2;
-            fsm.peer.ack_transfer_leader_msg();
+            let applied_index = fsm.peer.get_store().applied_index();
+            fsm.peer.ack_transfer_leader_msg(applied_index);
             fsm.peer.handle_raft_ready(&mut worker.ctx, None);
             assert!(worker.ctx.persist.has_work());
             assert!(worker.ctx.persist.is_empty());
-            fsm.peer.ack_transfer_leader_msg();
+            fsm.peer.ack_transfer_leader_msg(applied_index);
         }
         let mut inboxes = vec![test_inbox(other_peer)];
         worker.active_aux_count = 1;

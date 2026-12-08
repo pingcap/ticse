@@ -1315,7 +1315,7 @@ impl TestPdClient {
         configs.insert(name.into(), json!({"store-id-ranges": ranges, "batch": 3}));
     }
 
-    /// Sets the persisted evict-slow-store list in the monolithic PD mock.
+    /// Sets the evict-slow-store list served by the monolithic PD mock.
     pub fn set_slow_store_evictions(&self, stores: &[u64]) {
         self.scheduler_configs.wl().insert(
             "evict-slow-store-scheduler".into(),
@@ -2024,26 +2024,6 @@ impl GetSecurityManager for TestPdClient {}
 impl PdClient for TestPdClient {
     fn get_leader_client_urls(&self) -> Vec<String> {
         self.http_endpoint.rl().iter().cloned().collect()
-    }
-
-    fn load_global_config(
-        &self,
-        req: pdpb::LoadGlobalConfigRequest,
-    ) -> PdFuture<StdHashMap<String, Vec<u8>>> {
-        let mut result = StdHashMap::new();
-        if req.get_config_path() == format!("/pd/{}/scheduler_config", self.cluster_id) {
-            #[cfg(test)]
-            if self.control.rl().stall_scheduler_config_rpc {
-                return Box::pin(std::future::pending());
-            }
-            let configs = self.scheduler_configs.rl();
-            for name in req.get_names() {
-                if let Some(config) = configs.get(name).filter(|config| !config.is_null()) {
-                    result.insert(name.clone(), serde_json::to_vec(config).unwrap());
-                }
-            }
-        }
-        Box::pin(ok(result))
     }
 
     fn load_global_config_by_path(

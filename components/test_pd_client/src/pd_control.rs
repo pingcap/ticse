@@ -29,7 +29,6 @@ pub(super) const EVICT_LEADER: &str = "evict-leader-scheduler";
 pub(super) struct MockControl {
     requests: Vec<String>,
     responses: std::collections::HashMap<String, (StatusCode, serde_json::Value)>,
-    pub(super) stall_scheduler_config_rpc: bool,
 }
 
 type KeyspaceLookup = dyn Fn(&str) -> Option<u32> + Send + Sync;
@@ -137,11 +136,11 @@ async fn handle_request(
     const KEYSPACE_PREFIX: &str = "/pd/api/v2/keyspaces/";
     const LABEL_RULE_PATH: &str = "/pd/api/v1/config/region-label/rule";
     const OPERATORS_PATH: &str = "/pd/api/v1/operators";
-    const EVICT_LEADER_CONFIG_PATH: &str =
-        "/pd/api/v1/scheduler-config/evict-leader-scheduler/list";
-
     let method = request.method().clone();
     let path = request.uri().path().to_string();
+    let scheduler = path
+        .strip_prefix("/pd/api/v1/scheduler-config/")
+        .and_then(|p| p.strip_suffix("/list"));
     #[cfg(test)]
     {
         let mut control = pd_client.control.wl();
@@ -187,10 +186,10 @@ async fn handle_request(
         let mut names = vec!["balance-leader-scheduler", "balance-region-scheduler"];
         names.extend(configs.keys().map(String::as_str));
         json_response(StatusCode::OK, names)
-    } else if method == Method::GET && path == EVICT_LEADER_CONFIG_PATH {
-        match pd_client.scheduler_configs.rl().get(EVICT_LEADER) {
+    } else if let (&Method::GET, Some(name)) = (&method, scheduler) {
+        match pd_client.scheduler_configs.rl().get(name) {
             Some(config) => json_response(StatusCode::OK, config),
-            None => text_response(StatusCode::NOT_FOUND, "evict-leader scheduler not found"),
+            None => text_response(StatusCode::NOT_FOUND, "scheduler not found"),
         }
     } else if method == Method::GET && path == OPERATORS_PATH {
         let operators = operator_region_ids
@@ -463,14 +462,7 @@ mod tests {
                 id,
                 ..Default::default()
             };
-            rt.block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(15),
-                    ctl.ia_leader_transfer_policy(&*pd, &store),
-                )
-                .await
-                .expect("the policy refresh must release its worker")
-            })
+            rt.block_on(ctl.ia_leader_transfer_policy(&store))
         };
 
         let calls = |path: &str| {
@@ -487,23 +479,23 @@ mod tests {
         pd.set_evict_leader_stores(&[]);
 
         for aggregate in [false, true] {
-            // A live scheduling service can supersede the persisted list.
+            // The aggregate is authoritative when both HTTP endpoints exist.
             let install = |slow: Value, trend: Value| {
                 let mut current = json!({(SLOW): {"evict-stores": slow}});
                 if !trend.is_null() {
                     current[TREND] = trend;
                 }
-                let mut persisted = pd.scheduler_configs.wl();
+                let mut individual = pd.scheduler_configs.wl();
                 for (name, field) in [(SLOW, "evict-stores"), (TREND, "evict-by-trend-stores")] {
                     let value = if aggregate {
                         json!({(field): [99]})
                     } else {
                         current[name].clone()
                     };
-                    persisted.insert(name.into(), value);
+                    individual.insert(name.into(), value);
                 }
                 if aggregate {
-                    if let Some(explicit) = persisted.get(EVICT_LEADER) {
+                    if let Some(explicit) = individual.get(EVICT_LEADER) {
                         current[EVICT_LEADER] = explicit.clone();
                     }
                     pd.control
@@ -546,15 +538,21 @@ mod tests {
                 assert_eq!(calls(EXPLICIT_LIST), 0);
             }
 
-            for bad in [
+            // Older monolithic slow-store handlers may return null even when active.
+            install(Value::Null, json!({"evict-by-trend-stores": []}));
+            assert!(read(1).unwrap().is_none());
+
+            for unknown in [
                 Value::Null,
                 json!({}),
                 json!({"evict-by-trend-stores": null}),
-                json!({"evict-by-trend-stores": ["bad"]}),
             ] {
-                install(json!([]), bad);
-                read(1).unwrap_err();
+                install(json!([2]), unknown);
+                assert!(read(1).unwrap().is_none());
+                assert!(read(2).unwrap().is_none());
             }
+            install(json!([]), json!({"evict-by-trend-stores": ["bad"]}));
+            read(1).unwrap_err();
             if aggregate {
                 {
                     let mut control = pd.control.wl();
@@ -567,12 +565,14 @@ mod tests {
                 read(1).unwrap_err();
                 assert_eq!(calls(AGGREGATE), 1);
             } else {
-                pd.control.wl().stall_scheduler_config_rpc = true;
-                assert!(matches!(
-                    read(1),
-                    Err(pd_client::pd_control::Error::Timeout(_))
-                ));
-                pd.control.wl().stall_scheduler_config_rpc = false;
+                clear();
+                let path = format!("{AGGREGATE}/{SLOW}/list");
+                pd.control
+                    .wl()
+                    .responses
+                    .insert(path.clone(), (StatusCode::NOT_FOUND, Value::Null));
+                assert!(read(1).unwrap().is_none());
+                pd.control.wl().responses.remove(&path);
             }
             pd.set_evict_leader_stores(&[]);
             clear();
@@ -580,6 +580,31 @@ mod tests {
             assert!(policy.accepts_leader);
             assert!((1..=5).chain([99]).all(|id| !policy.is_evicting(id)));
         }
+    }
+
+    #[test]
+    fn test_network_slow_store_evictions_use_the_reported_destinations() {
+        let rt = Runtime::new().unwrap();
+        let pd = Arc::new(TestPdClient::new(1, false));
+        let (_server, ctl) = control(&rt, &pd);
+        let mut config = json!({
+            "evict-stores": [],
+            "enable-network-slow-store": true,
+            "paused-network-slow-stores": [2],
+            "evicted-network-slow-stores": [3]
+        });
+        let read = |config: &Value| {
+            pd.scheduler_configs
+                .wl()
+                .insert("evict-slow-store-scheduler".into(), config.clone());
+            rt.block_on(ctl.ia_leader_transfer_policy(&metapb::Store::default()))
+                .unwrap()
+        };
+        let policy = read(&config).unwrap();
+        assert!(!policy.is_evicting(1));
+        assert!(policy.is_evicting(2) && policy.is_evicting(3));
+        config["paused-network-slow-stores"] = Value::Null;
+        assert!(read(&config).is_none());
     }
 
     #[test]

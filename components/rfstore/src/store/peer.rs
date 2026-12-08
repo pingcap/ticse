@@ -109,48 +109,61 @@ pub const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
 /// Identifies a voluntary IA return in the peer-to-peer cache readiness
 /// handshake.
 const IA_LEADER_RETURN_CTX: &[u8] = b"ia-leader-return";
+const IA_LEADER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Identifies the most recently issued transfer. Multiple proposals and their
 /// lock-fence replies can overlap within a single Raft term.
 pub(super) struct PendingLeaderTransfer {
     target: u64,
     term: u64,
-    pub(super) ia_approved_until: Option<StdInstant>,
+    ia_probe_sent_at: Option<StdInstant>,
     pub(super) probe_context: bytes::Bytes,
-    cache_ready: bool,
+    // Only an ACK covering this probe's replicated lock fence can finish it.
+    pub(super) ia_fence_index: Option<u64>,
 }
 
 impl PendingLeaderTransfer {
-    pub(super) fn new(target: u64, term: u64, ia_approved_until: Option<StdInstant>) -> Self {
+    pub(super) fn new(target: u64, term: u64, ia_probe_sent_at: Option<StdInstant>) -> Self {
         Self {
             target,
             term,
-            ia_approved_until,
+            ia_probe_sent_at,
             // A delayed reply from the same voter and term must not certify a later probe.
-            probe_context: ia_approved_until.map_or_else(bytes::Bytes::new, |_| {
+            probe_context: ia_probe_sent_at.map_or_else(bytes::Bytes::new, |_| {
                 [IA_LEADER_RETURN_CTX, Uuid::new_v4().as_bytes()]
                     .concat()
                     .into()
             }),
-            cache_ready: false,
+            ia_fence_index: None,
         }
+    }
+
+    fn ia_probe_is_live(&self) -> bool {
+        self.ia_probe_sent_at
+            .is_some_and(|sent| sent.elapsed() < IA_LEADER_PROBE_TIMEOUT)
+    }
+
+    pub(super) fn is_ia_return(&self) -> bool {
+        self.ia_probe_sent_at.is_some()
     }
 
     /// Checks the sender before interpreting either a probe or a lock-fence
     /// acknowledgement. Older voters answer a cache probe with an empty
     /// context.
-    pub(super) fn accepts(&mut self, from: u64, term: u64, context: &[u8]) -> bool {
+    pub(super) fn accepts(&self, from: u64, term: u64, context: &[u8], applied_index: u64) -> bool {
         if self.target != from || self.term != term {
             return false;
         }
-        if self.ia_approved_until.is_none() {
+        if !self.is_ia_return() {
             return context.is_empty() || context == TRANSFER_LEADER_COMMAND_REPLY_CTX;
         }
-        if context == self.probe_context.as_ref() {
-            self.cache_ready = true;
-            return true;
+        if !self.ia_probe_is_live() {
+            return false;
         }
-        self.cache_ready && context == TRANSFER_LEADER_COMMAND_REPLY_CTX
+        match self.ia_fence_index {
+            Some(fence) => context == TRANSFER_LEADER_COMMAND_REPLY_CTX && applied_index >= fence,
+            None => context == self.probe_context.as_ref(),
+        }
     }
 }
 
@@ -1063,11 +1076,11 @@ impl Peer {
         reason: RegionChangeReason,
     ) {
         if self.is_leader() && self.region().get_region_epoch() != region.get_region_epoch() {
-            // The return's placement check used the previous Region epoch.
+            // Recompute the preferred voter after a Region epoch change.
             if self
                 .pending_leader_transfer
                 .as_ref()
-                .is_some_and(|p| p.ia_approved_until.is_some())
+                .is_some_and(PendingLeaderTransfer::is_ia_return)
             {
                 self.pending_leader_transfer = None;
             }
@@ -4561,29 +4574,36 @@ impl Peer {
     /// The message includes TRANSFER_LEADER_COMMAND_REPLY_CTX so the leader
     /// can distinguish this from a regular pre-transfer ACK and know it's
     /// safe to proceed with the actual leadership transfer.
-    pub(crate) fn ack_transfer_leader_msg(&mut self) {
-        self.reply_transfer_leader(bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX));
+    pub(crate) fn ack_transfer_leader_msg(&mut self, applied_index: u64) {
+        self.reply_transfer_leader(
+            bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX),
+            applied_index,
+        );
     }
 
-    fn reply_transfer_leader(&mut self, context: bytes::Bytes) {
+    fn reply_transfer_leader(&mut self, context: bytes::Bytes, applied_index: u64) {
         let mut msg = eraftpb::Message::new();
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
-        msg.set_index(self.get_store().applied_index());
+        msg.set_index(applied_index);
         msg.set_log_term(self.term());
         msg.set_context(context);
         self.raft_group.raft.msgs.push(msg);
     }
 
-    pub(super) fn pre_transfer_leader(
-        &mut self,
-        peer: &metapb::Peer,
-        ia_approved_until: Option<StdInstant>,
-    ) -> bool {
-        if ia_approved_until.is_none() {
+    pub(super) fn pre_transfer_leader(&mut self, peer: &metapb::Peer, ia_return: bool) -> bool {
+        if !ia_return {
             self.ia_return_wait_since = Some(StdInstant::now());
             self.pending_leader_transfer = None;
+        } else if self
+            .pending_leader_transfer
+            .as_ref()
+            .is_some_and(PendingLeaderTransfer::ia_probe_is_live)
+        {
+            // A repeated tick must allow the outstanding probe and its lock fence to
+            // finish.
+            return false;
         }
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
@@ -4604,7 +4624,8 @@ impl Peer {
         // It's only necessary to ping the target peer, but ping all for simplicity.
         self.raft_group.ping();
         let mut msg = eraftpb::Message::new();
-        let pending = PendingLeaderTransfer::new(peer.id, self.term(), ia_approved_until);
+        let pending =
+            PendingLeaderTransfer::new(peer.id, self.term(), ia_return.then(StdInstant::now));
         msg.set_context(pending.probe_context.clone());
         self.pending_leader_transfer = Some(pending);
         msg.set_to(peer.get_id());
@@ -5305,11 +5326,14 @@ impl Peer {
             return;
         }
 
-        self.reply_transfer_leader(if ia_return {
-            msg.context.clone()
-        } else {
-            bytes::Bytes::new()
-        });
+        self.reply_transfer_leader(
+            if ia_return {
+                msg.context.clone()
+            } else {
+                bytes::Bytes::new()
+            },
+            self.get_store().applied_index(),
+        );
     }
 
     /// Return true to if the transfer leader request is accepted.
@@ -5339,7 +5363,7 @@ impl Peer {
         let transfer_leader = get_transfer_leader_cmd(&req).unwrap();
         let peer = transfer_leader.get_peer();
 
-        let transferred = self.pre_transfer_leader(peer, None);
+        let transferred = self.pre_transfer_leader(peer, false);
 
         // transfer leader command doesn't need to replicate log and apply, so we
         // return immediately. Note that this command may fail, we can view it just as
@@ -6539,6 +6563,20 @@ mod tests {
     use kvproto::metapb::Region;
 
     use super::*;
+
+    #[test]
+    fn test_ia_probe_rejects_expired_cache_and_lock_fence_acks() {
+        let expired = Some(StdInstant::now() - IA_LEADER_PROBE_TIMEOUT);
+        let pending = PendingLeaderTransfer::new(2, 8, expired);
+        assert!(!pending.accepts(2, 8, &pending.probe_context, 11));
+
+        let mut pending = PendingLeaderTransfer::new(2, 8, Some(StdInstant::now()));
+        assert!(pending.accepts(2, 8, &pending.probe_context, 11));
+        pending.ia_fence_index = Some(12);
+        assert!(pending.accepts(2, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX, 12));
+        pending.ia_probe_sent_at = expired;
+        assert!(!pending.accepts(2, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX, 12));
+    }
 
     #[test]
     fn test_independent_maintenance_requires_local_epoch_and_no_recovery_edges() {
