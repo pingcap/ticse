@@ -213,23 +213,17 @@ async fn test_multi_version_merge_iterator() {
 }
 
 #[rstest]
-#[case::merge_iter(true, false)]
-#[case::merge_iter_reverse(true, true)]
-#[case::async_merge_iter(false, false)]
-#[case::async_merge_iter_reverse(false, true)]
-fn test_multi_version_merge_iterator_rnd(#[case] use_sync_merge_iter: bool, #[case] reverse: bool) {
+#[case(false)]
+#[case::reverse(true)]
+fn test_multi_version_merge_iterator_rnd(#[case] reverse: bool) {
     proptest!(|(arb in arb_simple_iterators(10, 20, 50, reverse, false))| {
-        let ArbSimpleIterators{
+        let ArbSimpleIterators {
             iters,
             mut ref_iter,
             max_key,
         } = arb;
         let iters = iters.into_iter().map(|it| Box::new(it) as Box<dyn Iterator>).collect();
-        let mut merge_it = if use_sync_merge_iter {
-            new_merge_iterator(iters, reverse)
-        } else {
-            Box::new(AsyncMergeIterator::new(iters, reverse, false))
-        };
+        let mut merge_it = new_merge_iterator(iters, reverse);
 
         verify_iter(merge_it.as_mut(), &mut ref_iter, None)?;
 
@@ -239,6 +233,36 @@ fn test_multi_version_merge_iterator_rnd(#[case] use_sync_merge_iter: bool, #[ca
             verify_iter(merge_it.as_mut(), &mut ref_iter, Some(key.as_ref()))?;
         }
     });
+}
+
+#[maybe_async::test]
+async fn test_heap_merge_advances_matching_children_after_tail_replacement() {
+    // The third "a" is the first matching child to advance. It exhausts and
+    // is replaced by the tail, but the other "a" children must still advance.
+    let first = Box::new(SimpleIterator::new(vec!["a", "d"], vec![""; 2], false, 50).await);
+    let second = Box::new(SimpleIterator::new(vec!["a", "b"], vec![""; 2], false, 40).await);
+    let third = Box::new(SimpleIterator::new(vec!["b", "e"], vec![""; 2], false, 20).await);
+    let fourth = Box::new(SimpleIterator::new(vec!["a"], vec![""], false, 30).await);
+    let fifth = Box::new(SimpleIterator::new(vec!["c", "f"], vec![""; 2], false, 10).await);
+    let mut merge = new_merge_iterator(vec![first, second, third, fourth, fifth], false).await;
+    merge.rewind().await.unwrap();
+
+    for (key, version) in [
+        ("a", 50),
+        ("b", 40),
+        ("c", 10),
+        ("d", 50),
+        ("e", 20),
+        ("f", 10),
+    ] {
+        assert!(merge.valid());
+        assert_eq!(
+            (merge.key().as_ref(), merge.version()),
+            (key.as_bytes(), version)
+        );
+        next!(merge).await.unwrap();
+    }
+    assert!(!merge.valid());
 }
 
 #[rstest]
