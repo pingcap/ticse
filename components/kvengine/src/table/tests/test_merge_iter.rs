@@ -265,6 +265,92 @@ async fn test_heap_merge_advances_matching_children_after_tail_replacement() {
     assert!(!merge.valid());
 }
 
+#[test]
+fn test_sync_heap_merge_duplicate_version_without_history() {
+    let first = Box::new(SimpleIterator::new(
+        vec!["a", "b"],
+        vec!["first", "next"],
+        false,
+        50,
+    ));
+    let second = Box::new(SimpleIterator::new(vec!["a"], vec!["second"], false, 50));
+    let mut merge = new_merge_iterator(vec![first, second], false);
+    merge.rewind().unwrap();
+
+    assert_eq!(
+        (merge.key().as_ref(), merge.version()),
+        (b"a".as_slice(), 50)
+    );
+    let selected = merge.value().get_value().to_vec();
+    assert!(!merge.next_version().unwrap());
+    assert_eq!(
+        (merge.key().as_ref(), merge.version()),
+        (b"a".as_slice(), 50)
+    );
+    assert_eq!(merge.value().get_value(), selected);
+
+    merge.next().unwrap();
+    assert_eq!(
+        (merge.key().as_ref(), merge.version()),
+        (b"b".as_slice(), 50)
+    );
+    merge.next().unwrap();
+    assert!(!merge.valid());
+}
+
+#[rstest]
+#[case(false, "b")]
+#[case::reverse(true, "0")]
+fn test_sync_heap_merge_preserves_history_from_duplicate_versions(
+    #[case] reverse: bool,
+    #[case] next_key: &'static str,
+) {
+    let mut children: Vec<Box<dyn Iterator>> = vec![];
+    for versions in [&[50, 30][..], &[50, 40], &[50, 20], &[50, 30, 10]] {
+        let entries = versions
+            .iter()
+            .map(|&version| {
+                (
+                    Bytes::from_static(b"a"),
+                    Value::encode_buf(0, &[], version, b"value"),
+                    true,
+                )
+            })
+            .collect();
+        children.push(Box::new(SimpleIterator::from_kvs(entries, reverse)));
+    }
+    children.push(Box::new(SimpleIterator::new(
+        vec![next_key],
+        vec!["value"],
+        reverse,
+        50,
+    )));
+    let mut merge = new_merge_iterator(children, reverse);
+    merge.rewind().unwrap();
+
+    assert_eq!(merge.version(), 50);
+    for version in [40, 30, 20, 10] {
+        assert!(merge.next_version().unwrap());
+        assert_eq!(
+            (merge.key().as_ref(), merge.version()),
+            (b"a".as_slice(), version)
+        );
+    }
+    assert!(!merge.next_version().unwrap());
+    assert_eq!(
+        (merge.key().as_ref(), merge.version()),
+        (b"a".as_slice(), 10)
+    );
+
+    merge.next().unwrap();
+    assert_eq!(
+        (merge.key().as_ref(), merge.version()),
+        (next_key.as_bytes(), 50)
+    );
+    merge.next().unwrap();
+    assert!(!merge.valid());
+}
+
 #[rstest]
 #[case(false)]
 #[case::reverse(true)]

@@ -126,7 +126,11 @@ impl<'a> AsyncMergeIterator<'a> {
         if cmp.is_eq() {
             return match (m.ver, n.ver) {
                 (Some(m_ver), Some(n_ver)) => {
-                    debug_assert!(m_ver != n_ver, "ver is equal: {:?}", self);
+                    debug_assert!(
+                        self.is_always_sync || m_ver != n_ver,
+                        "ver is equal: {:?}",
+                        self
+                    );
                     m_ver > n_ver
                 }
                 (None, None) => false, // To make `down()` break loop earlier.
@@ -138,6 +142,21 @@ impl<'a> AsyncMergeIterator<'a> {
             cmp = cmp.reverse()
         }
         cmp.is_lt()
+    }
+
+    fn skip_duplicate_versions(&mut self, version: u64) -> crate::table::Result<()> {
+        // A descendant can tie the root's key and version only if its parent
+        // also ties. Sifting each advanced child exposes any remaining copies
+        // in that subtree without moving the root.
+        for child in 1..self.len.min(3) {
+            while self.heap[child].ver == Some(version)
+                && self.heap[child].iter.key() == self.heap[0].iter.key()
+            {
+                self.heap[child].next_version()?;
+                self.down(child);
+            }
+        }
+        Ok(())
     }
 
     // Used after all heap nodes are reset.
@@ -221,8 +240,14 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     #[maybe_async]
     async fn next_version(&mut self) -> crate::table::Result<bool> {
-        if self.len == 0 || self.heap[0].ver.is_none() {
+        if self.len == 0 {
             return Ok(false);
+        }
+        let Some(version) = self.heap[0].ver else {
+            return Ok(false);
+        };
+        if self.is_always_sync {
+            self.skip_duplicate_versions(version)?;
         }
 
         next_version!(self.heap[0]).await?;

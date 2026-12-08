@@ -633,7 +633,8 @@ Why:
 ### 9.2 Version Iteration
 
 - `next()` advances to the next key.
-- `next_version()` walks older versions of the same key.
+- `next_version()` walks older versions of the same key. Synchronous heap
+  merges emit each key/version once across their children.
 - Exhausting old versions retains the last value on that key until navigation.
 - Read path uses `seek_to_version` to find the visible version.
 - Filtering, navigation, and logical-byte accounting use `version`, `meta`, and
