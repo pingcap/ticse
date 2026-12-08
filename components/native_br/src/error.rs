@@ -71,9 +71,6 @@ pub enum RaftLogBackupError {
     /// Region coverage or archived log coverage cannot satisfy the backup.
     #[error("incomplete backup: {0}")]
     IncompleteBackup(String),
-    /// A replay operation is incompatible with the session or Region state.
-    #[error("invalid replay state: {0}")]
-    InvalidReplayState(String),
 }
 
 #[derive(Debug, thiserror::Error)]

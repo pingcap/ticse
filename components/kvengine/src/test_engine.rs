@@ -104,6 +104,33 @@ impl Drop for TestEngine {
 }
 
 impl TestEngine {
+    /// Compacts two persisted WRITE_CF tables through the normal compaction
+    /// client.
+    pub fn compact_write_tables(
+        &self,
+        meta: &ShardMeta,
+        upper: u64,
+        lower: u64,
+        output: u64,
+    ) -> pb::ChangeSet {
+        let files = meta.all_files();
+        let level = files[&upper].level;
+        assert_eq!(files[&upper].cf, WRITE_CF as i8);
+        assert_eq!(files[&lower].cf, WRITE_CF as i8);
+        assert_eq!(files[&lower].level, level + 1);
+        let mut request = self.new_compact_request_with_meta(meta);
+        request.compaction_tp =
+            l1_plus_compaction_for_test(vec![upper], vec![lower], level as usize);
+        request.file_ids.push(output);
+        self.fs.get_runtime().block_on(async {
+            for id in [upper, lower] {
+                request.input_size += self.fs.size(id, dfs::Options::default()).await.unwrap();
+                request.input_files.insert(id, files[&id].clone());
+            }
+            self.comp_client.compact(request).await.unwrap()
+        })
+    }
+
     /// Clears a memtable-only fixture between cases without starting new
     /// workers. The shard must be inactive, with no persisted tables or
     /// live test readers.

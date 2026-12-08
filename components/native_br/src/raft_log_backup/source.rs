@@ -1,14 +1,13 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, ops::RangeInclusive, sync::Arc};
+use std::{collections::BTreeMap, ops::RangeInclusive};
 
 use bytes::Bytes;
-use futures::{Stream, StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use kvengine::dfs::{Dfs, EnumerateOptions, FileType, Options};
 use raft::eraftpb::Entry;
 use rfenginepb::{
-    RaftLogBackupMeta, RaftLogSegmentBlockRef, RaftLogSegmentBlockRefEntryType as BlockEntryType,
-    RegionMeta,
+    RaftLogSegmentBlockRef, RaftLogSegmentBlockRefEntryType as BlockEntryType, RegionMeta,
 };
 use rfstore::store::{
     needs_preprocess,
@@ -16,7 +15,7 @@ use rfstore::store::{
 };
 use tikv_util::warn;
 
-use crate::error::{Error, RaftLogBackupError, Result};
+use crate::error::{RaftLogBackupError, Result};
 
 struct RegionReplayRange {
     indexes: RangeInclusive<u64>,
@@ -76,138 +75,96 @@ pub(super) fn replay_target(region: &RegionMeta) -> Result<u64> {
     Ok(target)
 }
 
-/// Discovers snapshot metadata and selected block descriptors. Region actors
-/// own block ordering, downloads and replay.
-pub struct SegmentDownloader {
-    dfs: Arc<dyn Dfs>,
-    region_logs: ReplayRanges,
+/// One Region's resolved snapshot and the block descriptors for both passes.
+pub(crate) struct ArchiveRegion {
+    pub(super) meta: RegionMeta,
+    pub(super) preprocess: Vec<BlockRead>,
+    pub(super) ordinary: Vec<BlockRead>,
 }
 
-impl SegmentDownloader {
-    /// Captures each Region's remaining inclusive Raft index range without I/O.
-    /// Complete snapshots require no log discovery.
-    pub fn new(dfs: Arc<dyn Dfs>, meta: &RaftLogBackupMeta) -> Result<Self> {
-        let mut region_logs = ReplayRanges::default();
-        for region in &meta.regions {
-            region_logs.add_region(region)?;
+/// Reads each selected metadata object once, resolving snapshot references and
+/// grouping its block descriptors by Region. Log payloads remain on DFS.
+pub(super) async fn discover_regions(
+    dfs: &dyn Dfs,
+    region_metas: impl IntoIterator<Item = RegionMeta>,
+    concurrency: usize,
+) -> Result<Vec<ArchiveRegion>> {
+    let mut region_logs = ReplayRanges::default();
+    let mut regions = BTreeMap::new();
+    for meta in region_metas {
+        region_logs.add_region(&meta)?;
+        let id = meta.region_id;
+        if regions
+            .insert(
+                id,
+                ArchiveRegion {
+                    meta,
+                    preprocess: Vec::new(),
+                    ordinary: Vec::new(),
+                },
+            )
+            .is_some()
+        {
+            return Err(
+                RaftLogBackupError::InvalidArchive(format!("duplicate Region {id}")).into(),
+            );
         }
-        Ok(Self { dfs, region_logs })
     }
-
-    /// Materializes snapshot references while selecting replay blocks from the
-    /// same metadata stream. Only block descriptors are retained before all
-    /// snapshots are ready. The returned stream continues discovery and yields
-    /// block descriptors for Region actors after snapshot loading.
-    /// Complete snapshots read only their referenced segments, without listing.
-    pub async fn discover<'a>(
-        &'a self,
-        region_metas: &mut [RegionMeta],
-        metadata_concurrency: usize,
-    ) -> Result<impl Stream<Item = Result<BlockRead>> + Send + 'a + use<'a>> {
-        let mut snapshots = BTreeMap::<u64, Vec<usize>>::new();
-        for (index, region_meta) in region_metas.iter().enumerate() {
-            let snapshot = region_meta.get_state().get_initial_snapshot();
-            if snapshot.has_in_segment() {
-                snapshots
-                    .entry(snapshot.get_in_segment().segment_meta_id)
-                    .or_default()
-                    .push(index);
-            }
+    let mut snapshots = BTreeMap::<u64, Vec<u64>>::new();
+    for (&id, region) in &regions {
+        let snapshot = region.meta.get_state().get_initial_snapshot();
+        if snapshot.has_in_segment() {
+            snapshots
+                .entry(snapshot.get_in_segment().segment_meta_id)
+                .or_default()
+                .push(id);
         }
-        let first = self
-            .region_logs
-            .0
-            .iter()
-            .min_by_key(|(_, range)| range.first_meta_id);
-        let segment_meta_ids = if let Some((&region_id, range)) = first {
-            let first_meta_id = range.first_meta_id;
-            let min_id = if first_meta_id == 0 {
-                warn!("scanning all raft-log segment metadata: snapshot provides no positive segment lower bound";
+    }
+    let first = region_logs
+        .0
+        .iter()
+        .min_by_key(|(_, range)| range.first_meta_id);
+    let segment_meta_ids: Vec<u64> = if let Some((&region_id, range)) = first {
+        let first_meta_id = range.first_meta_id;
+        let min_id = if first_meta_id == 0 {
+            warn!("scanning all raft-log segment metadata: snapshot provides no positive segment lower bound";
                     "region_id" => region_id, "replay_range" => ?range.indexes);
-                None
-            } else {
-                Some(first_meta_id)
-            };
-            // Earlier snapshot-only Regions need just their explicitly named metadata.
-            stream::iter(snapshots.range(..first_meta_id).map(|(&id, _)| Ok(id)))
-                .chain(
-                    self.dfs
-                        .enumerate(FileType::RaftLogSegmentMeta, EnumerateOptions { min_id }),
-                )
-                .try_collect()
-                .await?
+            None
         } else {
-            snapshots.keys().copied().collect()
+            Some(first_meta_id)
         };
-        let mut segments =
-            Box::pin(self.read_segment_metas(segment_meta_ids, metadata_concurrency));
-        let mut selected = Vec::new();
-        while !snapshots.is_empty() {
-            let segment = segments.try_next().await?.ok_or_else(|| {
-                RaftLogBackupError::InvalidArchive(format!(
-                    "missing snapshot segments: {:?}",
-                    snapshots.keys().collect::<Vec<_>>()
-                ))
-            })?;
-            if let Some(indexes) = snapshots.remove(&segment.segment_meta_id) {
-                for index in indexes {
-                    let snapshot = segment
-                        .resolve_snapshot(region_metas[index].get_state().get_initial_snapshot())
-                        .map_err(|source| {
-                            super::archive_read_error("initial snapshot".to_owned(), source)
-                        })?
-                        .clone();
-                    region_metas[index]
-                        .mut_state()
-                        .set_initial_snapshot(snapshot);
-                }
+        // Earlier snapshot-only Regions need just their explicitly named metadata.
+        stream::iter(snapshots.range(..first_meta_id).map(|(&id, _)| Ok(id)))
+            .chain(dfs.enumerate(FileType::RaftLogSegmentMeta, EnumerateOptions { min_id }))
+            .try_collect()
+            .await?
+    } else {
+        snapshots.keys().copied().collect()
+    };
+    let segments = stream::iter(segment_meta_ids)
+        .map(|id| async move {
+            SegmentMeta::read(dfs, id)
+                .await
+                .map_err(|source| super::archive_read_error(format!("segment {id}"), source))
+        })
+        .buffered(concurrency.max(1));
+    futures::pin_mut!(segments);
+    while let Some(segment) = segments.try_next().await? {
+        if let Some(ids) = snapshots.remove(&segment.segment_meta_id) {
+            for id in ids {
+                let state = regions.get_mut(&id).unwrap().meta.mut_state();
+                let snapshot = segment
+                    .resolve_snapshot(state.get_initial_snapshot())
+                    .map_err(|source| {
+                        super::archive_read_error("initial snapshot".to_owned(), source)
+                    })?
+                    .clone();
+                state.set_initial_snapshot(snapshot);
             }
-            selected.extend(self.select_blocks(segment));
         }
-        Ok(self.blocks(selected, segments))
-    }
-
-    fn read_segment_metas(
-        &self,
-        segment_meta_ids: Vec<u64>,
-        metadata_concurrency: usize,
-    ) -> impl Stream<Item = Result<SegmentMeta>> + Send + '_ {
-        stream::iter(segment_meta_ids)
-            .map(|segment_meta_id| self.read_segment_meta(segment_meta_id))
-            .buffered(metadata_concurrency.max(1))
-    }
-
-    fn blocks<'a>(
-        &'a self,
-        selected: Vec<BlockRead>,
-        segments: impl Stream<Item = Result<SegmentMeta>> + Send + 'a,
-    ) -> impl Stream<Item = Result<BlockRead>> + Send + 'a {
-        let remaining = segments
-            .map(move |segment| {
-                let blocks = self.select_blocks(segment?);
-                Ok::<_, Error>(stream::iter(blocks.into_iter().map(Ok::<_, Error>)))
-            })
-            .try_flatten();
-        stream::iter(selected.into_iter().map(Ok)).chain(remaining)
-    }
-
-    /// Reads metadata without selecting Regions or starting data-file
-    /// downloads.
-    async fn read_segment_meta(&self, segment_meta_id: u64) -> Result<SegmentMeta> {
-        let segment = SegmentMeta::read(self.dfs.as_ref(), segment_meta_id)
-            .await
-            .map_err(|source| {
-                super::archive_read_error(format!("segment {segment_meta_id}"), source)
-            })?;
-        Ok(segment)
-    }
-
-    /// Selects only compressed blocks overlapping a Region's replay interval.
-    fn select_blocks(&self, segment: SegmentMeta) -> Vec<BlockRead> {
-        let mut selected = Vec::new();
         for file in segment.metadata.segment_refs.into_vec() {
-            for mut block in file.block_refs.into_vec() {
-                let Some(range) = self.region_logs.0.get(&block.region_id) else {
+            for block in file.block_refs.into_vec() {
+                let Some(range) = region_logs.0.get(&block.region_id) else {
                     continue;
                 };
                 if segment.segment_meta_id < range.first_meta_id {
@@ -216,11 +173,17 @@ impl SegmentDownloader {
                 let Some(log_range) = range.overlap(&block) else {
                     continue;
                 };
-                if block.last_payload_index < *log_range.start()
-                    || block.first_payload_index > *log_range.end()
-                {
-                    block.compressed_length = 0;
-                }
+                let region = regions.get_mut(&block.region_id).unwrap();
+                let selected = match block.entry_type {
+                    BlockEntryType::Preprocess => &mut region.preprocess,
+                    BlockEntryType::Ordinary => &mut region.ordinary,
+                    BlockEntryType::Invalid => {
+                        return Err(RaftLogBackupError::InvalidArchive(
+                            "invalid block entry type".into(),
+                        )
+                        .into());
+                    }
+                };
                 selected.push(BlockRead {
                     segment_id: file.segment_id,
                     compression_type: file.compression_type,
@@ -229,81 +192,150 @@ impl SegmentDownloader {
                 });
             }
         }
-        selected
     }
+    if !snapshots.is_empty() {
+        return Err(RaftLogBackupError::InvalidArchive(format!(
+            "missing snapshot segments: {:?}",
+            snapshots.keys()
+        ))
+        .into());
+    }
+    Ok(regions.into_values().collect())
 }
 
 /// One selected compressed block and its range request.
-pub struct BlockRead {
-    segment_id: u64,
+#[derive(Clone)]
+pub(super) struct BlockRead {
+    pub(super) segment_id: u64,
     compression_type: u32,
-    pub(super) block: RaftLogSegmentBlockRef,
+    block: RaftLogSegmentBlockRef,
     /// Selected Raft indexes; the compressed block can extend beyond them.
     pub(super) log_range: RangeInclusive<u64>,
 }
 
 impl BlockRead {
-    /// Reads one compressed block. Region actors own download admission and
-    /// decode its bytes on replay workers.
-    pub async fn download(&self, dfs: &dyn Dfs) -> Result<Bytes> {
-        let start = self.block.compressed_offset;
+    pub(super) fn has_payload(&self) -> bool {
+        self.block.compressed_length != 0
+            && self.block.last_payload_index >= *self.log_range.start()
+            && self.block.first_payload_index <= *self.log_range.end()
+    }
+
+    fn end_offset(&self) -> Result<u64> {
         // Corrupt archive offsets can overflow the end of the requested block.
-        let end = start
+        let start = self.block.compressed_offset;
+        start
             .checked_add(self.block.compressed_length)
             .ok_or_else(|| {
                 RaftLogBackupError::InvalidArchive(format!(
                     "data file {} block range overflows: offset {start}, length {}",
                     self.segment_id, self.block.compressed_length,
                 ))
-            })?;
-        let data = if start == end {
-            Bytes::new()
-        } else {
-            dfs.read_file(
+            })
+            .map_err(Into::into)
+    }
+
+    /// Reads, verifies and decodes the selected part of a tail block.
+    pub(super) async fn read_entries(&self, dfs: &dyn Dfs) -> Result<Vec<Entry>> {
+        if !self.has_payload() {
+            return Ok(Vec::new());
+        }
+        let data = dfs
+            .read_file(
                 self.segment_id,
                 Options::default()
                     .with_type(FileType::RaftLogSegment)
-                    .with_start_off(start)
-                    .with_end_off(end),
+                    .with_start_off(self.block.compressed_offset)
+                    .with_end_off(self.end_offset()?),
             )
-            .await?
-        };
-        Ok(data)
+            .await?;
+        self.decode(&data)
     }
 
-    /// Verifies the compressed block checksum and materializes entries on the
-    /// replay worker.
-    pub(super) fn decode(&self, data: &[u8]) -> Result<Vec<Entry>> {
-        if self.block.compressed_length == 0 {
-            return Ok(Vec::new());
-        }
-        let entries = format::decode_region_block(data, self.compression_type, self.block.checksum)
-            .map_err(|source| RaftLogBackupError::Decode {
-                context: format!(
-                    "segment data file {}, region {}",
-                    self.segment_id, self.block.region_id
-                ),
-                source,
-            })?;
-        // Corrupt sparse blocks must not introduce out-of-range entries or
-        // bypass metadata preprocessing through the ordinary class.
-        if self.block.entry_type == BlockEntryType::Ordinary
-            && (entries.iter().any(|entry| {
-                entry.index < self.block.first_index
-                    || entry.index > self.block.last_index
-                    || needs_preprocess(entry)
-            }) || entries
-                .windows(2)
-                .any(|pair| pair[0].index >= pair[1].index))
+    fn decode(&self, data: &[u8]) -> Result<Vec<Entry>> {
+        let mut entries =
+            format::decode_region_block(data, self.compression_type, self.block.checksum).map_err(
+                |source| RaftLogBackupError::Decode {
+                    context: format!(
+                        "segment data file {}, region {}",
+                        self.segment_id, self.block.region_id
+                    ),
+                    source,
+                },
+            )?;
+        // A corrupt block must not bypass preprocessing or introduce out-of-range
+        // entries.
+        let preprocess = self.block.entry_type == BlockEntryType::Preprocess;
+        if entries.iter().any(|entry| {
+            entry.index < self.block.first_index
+                || entry.index > self.block.last_index
+                || needs_preprocess(entry) != preprocess
+        }) || entries
+            .windows(2)
+            .any(|pair| pair[0].index >= pair[1].index)
         {
             return Err(RaftLogBackupError::InvalidArchive(format!(
-                "invalid ordinary block in file {}, region {}",
+                "invalid block in file {}, region {}",
                 self.segment_id, self.block.region_id,
             ))
             .into());
         }
+        entries.retain(|entry| self.log_range.contains(&entry.index));
         Ok(entries)
     }
+}
+
+/// A first-pass block sharing the compressed buffer of its segment.
+pub(super) struct CompressedBlock {
+    pub(super) read: BlockRead,
+    bytes: Bytes,
+}
+
+impl CompressedBlock {
+    pub(super) fn region_id(&self) -> u64 {
+        self.read.block.region_id
+    }
+
+    pub(super) fn into_entries(self) -> Result<Vec<Entry>> {
+        self.read.decode(&self.bytes)
+    }
+}
+
+/// Reads the preprocess prefix through the last selected payload in one
+/// request. The writer places every preprocess block before the ordinary
+/// blocks.
+pub(super) async fn read_preprocess_batch(
+    dfs: &dyn Dfs,
+    segment_id: u64,
+    blocks: Vec<BlockRead>,
+) -> Result<Vec<CompressedBlock>> {
+    let mut end = 0;
+    for block in &blocks {
+        end = end.max(block.end_offset()?);
+    }
+    let prefix = dfs
+        .read_file(
+            segment_id,
+            Options::default()
+                .with_type(FileType::RaftLogSegment)
+                .with_end_off(end),
+        )
+        .await?;
+    // A short range response cannot contain all the selected block slices.
+    if prefix.len() as u64 != end {
+        return Err(RaftLogBackupError::InvalidArchive(format!(
+            "segment {segment_id} preprocess prefix: expected {end} bytes, got {}",
+            prefix.len()
+        ))
+        .into());
+    }
+    Ok(blocks
+        .into_iter()
+        .map(|read| {
+            let start = read.block.compressed_offset as usize;
+            let bytes = prefix.slice(start..start + read.block.compressed_length as usize);
+            CompressedBlock { read, bytes }
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -369,25 +401,22 @@ mod tests {
         let state = meta.regions[0].mut_state();
         state.nop_after_index = 8;
         state.exported_index = 9;
-        let downloader = SegmentDownloader::new(archive.dfs.clone(), &meta).unwrap();
         archive.dfs.get_runtime().block_on(async {
-            let blocks = downloader.discover(meta.mut_regions(), 1).await.unwrap();
-            for (region_meta, snapshot) in meta.regions.iter().zip(snapshots.iter().rev()) {
-                assert_eq!(region_meta.get_state().get_initial_snapshot(), snapshot);
+            let regions = discover_regions(archive.dfs.as_ref(), meta.take_regions().into_vec(), 1)
+                .await
+                .unwrap();
+            for (region, snapshot) in regions.iter().zip(snapshots.iter().rev()) {
+                assert_eq!(region.meta.get_state().get_initial_snapshot(), snapshot);
             }
-            // Snapshot discovery selects descriptors without reading the log data.
+            // Discovery resolves the snapshots without reading any log payload.
             for id in 1..=snapshot_segment + 3 {
                 assert_eq!(archive.read_bytes(RaftLogSegment, 100 + id), 0);
-                if id > snapshot_segment {
-                    assert_eq!(archive.read_bytes(RaftLogSegmentMeta, id), 0);
-                }
             }
-            futures::pin_mut!(blocks);
             let mut entries = Vec::new();
-            while let Some(block) = blocks.try_next().await.unwrap() {
-                assert_eq!(archive.read_bytes(RaftLogSegment, block.segment_id), 0);
-                let data = block.download(archive.dfs.as_ref()).await.unwrap();
-                entries.extend(block.decode(&data).unwrap());
+            for region in regions {
+                for block in region.ordinary {
+                    entries.extend(block.read_entries(archive.dfs.as_ref()).await.unwrap());
+                }
             }
             assert_eq!(
                 entries.iter().map(|entry| entry.index).collect::<Vec<_>>(),
@@ -417,14 +446,18 @@ mod tests {
         let size = archive.segment(metadata);
         archive.segment(segment(2, &[]));
         let mut meta = backup([region_backup(11, 5, &[]).in_segment(1, 0)]);
-        let downloader = SegmentDownloader::new(archive.dfs.clone(), &meta).unwrap();
-        archive.dfs.get_runtime().block_on(async {
-            let blocks = downloader.discover(meta.mut_regions(), 2).await.unwrap();
-            futures::pin_mut!(blocks);
-            assert!(blocks.try_next().await.unwrap().is_none());
-        });
+        let regions = archive
+            .dfs
+            .get_runtime()
+            .block_on(discover_regions(
+                archive.dfs.as_ref(),
+                meta.take_regions().into_vec(),
+                2,
+            ))
+            .unwrap();
+        assert!(regions[0].ordinary.is_empty() && regions[0].preprocess.is_empty());
         assert_eq!(
-            meta.regions[0].get_state().get_initial_snapshot(),
+            regions[0].meta.get_state().get_initial_snapshot(),
             &snapshot
         );
         assert_eq!(archive.read_bytes(RaftLogSegmentMeta, 1), size);

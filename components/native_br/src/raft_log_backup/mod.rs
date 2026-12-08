@@ -18,13 +18,12 @@ mod stats;
 mod testing;
 
 pub use manifest::load_backup_meta;
-pub use replay::{RegionProgress, ReplaySession};
+pub(crate) use replay::replay_backup;
 pub use restore::{RestoreContext, restore_keyspace};
 pub use rfstore::store::raft_log_backup::format::SegmentMeta;
-pub use source::{BlockRead, SegmentDownloader};
+pub(crate) use source::ArchiveRegion;
 
 pub(crate) const BACKUP_DIR: &str = "raft_log_backup";
-pub(super) const SHARD_META_ENGINE_ID: u64 = 0;
 
 /// Returns encoded Region boundaries, preserving PD's unbounded sentinel.
 fn keyspace_region_range(keyspace_id: u32) -> (Bytes, Bytes) {

@@ -1,444 +1,227 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
-};
+use std::{cmp::Reverse, collections::HashMap, mem, sync::Arc};
 
-use futures::{
-    Stream, StreamExt, TryStreamExt,
-    channel::{mpsc, oneshot},
-    future::try_join_all,
-};
-use kvengine::{ShardMeta, dfs::Dfs};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
+use kvengine::{Engine, ShardMeta, dfs::Dfs};
 use kvproto::metapb;
+use raft::eraftpb::Entry;
 use rfenginepb::{RaftLogSegmentBlockRefEntryType as BlockEntryType, RegionMeta};
-use rfstore::store::{Replayer, peer_storage::decode_snap_data};
-use tikv_util::sys::thread::ThreadBuildWrapper;
-use tokio::{
-    runtime::{Builder, Runtime},
-    sync::Semaphore,
-};
+use rfstore::store::{ArchivePreprocessor, ArchiveRecovery, peer_storage::decode_snap_data};
+use tokio::runtime::Runtime;
 
 use super::{
-    SHARD_META_ENGINE_ID, decode_error_source,
+    decode_error_source,
     manifest::region_meta_matches_region,
-    source::{BlockRead, replay_target},
+    source::{ArchiveRegion, BlockRead, CompressedBlock, read_preprocess_batch, replay_target},
 };
-use crate::error::{Error, RaftLogBackupError, Result};
+use crate::{
+    error::{Error, RaftLogBackupError, Result},
+    restore_keyspace::{BackupShard, load_kv_engine_shards},
+};
 
-/// One Region's consumed position and checkpoint metadata. The checkpoint
-/// describes persisted files; replayed tail memtables remain in the engine.
-pub struct RegionProgress {
-    pub consumed_index: u64,
-    pub region_meta: RegionMeta,
-}
-
-enum ReplayMessage {
-    Block(BlockRead),
-    Current(oneshot::Sender<RegionProgress>),
-}
-
-/// Owns the sender that keeps one Region actor's mailbox open.
-struct ReplayHandle {
-    sender: mpsc::UnboundedSender<ReplayMessage>,
-}
-
-impl ReplayHandle {
-    fn send(&self, message: ReplayMessage) -> Result<()> {
-        self.sender.unbounded_send(message).map_err(|_| {
-            RaftLogBackupError::InvalidReplayState("Region replay actor stopped".into()).into()
-        })
-    }
-
-    fn current(&self) -> Result<oneshot::Receiver<RegionProgress>> {
-        let (sender, receiver) = oneshot::channel();
-        self.send(ReplayMessage::Current(sender))?;
-        Ok(receiver)
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum ReplayPhase {
-    Preprocess,
-    Tail,
-    Complete,
-}
-
-/// Owns one Region's input ordering and the transition from preprocessing to
-/// tail replay. Ordinary descriptors remain unread until the SST layout is
-/// final.
-struct ReplayRegion {
-    replayer: Replayer,
-    region_meta: RegionMeta,
-    order: RegionReadOrder,
-    phase: ReplayPhase,
-    ordinary: Vec<BlockRead>,
-    dfs: Arc<dyn Dfs>,
-    permits: Arc<Semaphore>,
-}
-
-impl ReplayRegion {
-    fn new(
-        engine: kvengine::Engine,
-        raft: rfengine::RfEngine,
-        region_meta: RegionMeta,
-        permits: Arc<Semaphore>,
-    ) -> Result<Self> {
-        let (region, meta) = validate_export(&region_meta)?;
-        let target = replay_target(&region_meta)?;
-        let replayer = Replayer::new(&engine, raft, region, meta, target)?;
-        let phase = if replayer.consumed_index() >= target {
-            ReplayPhase::Complete
-        } else {
-            ReplayPhase::Preprocess
-        };
-        Ok(Self {
-            order: RegionReadOrder::new(replayer.consumed_index()),
-            phase,
-            replayer,
-            region_meta,
-            ordinary: Vec::new(),
-            dfs: engine.fs.clone(),
-            permits,
-        })
-    }
-
-    async fn block(&mut self, read: BlockRead) -> Result<()> {
-        match (&self.phase, read.block.entry_type) {
-            (ReplayPhase::Preprocess, BlockEntryType::Preprocess)
-            | (ReplayPhase::Tail, BlockEntryType::Ordinary) => self.ordered_block(read).await?,
-            (ReplayPhase::Preprocess, BlockEntryType::Ordinary) => self.ordinary.push(read),
-            (ReplayPhase::Tail, BlockEntryType::Preprocess)
-            | (ReplayPhase::Complete, BlockEntryType::Preprocess | BlockEntryType::Ordinary) => {}
-            (_, BlockEntryType::Invalid) => {
-                return Err(RaftLogBackupError::InvalidArchive(
-                    "invalid block entry type".to_owned(),
+/// Restores every Region before cross-Region lock resolution begins.
+pub(crate) fn replay_backup(
+    mut regions: Vec<ArchiveRegion>,
+    engine: &Engine,
+    truncate_ts: u64,
+    runtime: &Runtime,
+    prefetch: usize,
+) -> Result<Vec<(metapb::Region, BackupShard)>> {
+    let raft_dir = tempfile::Builder::new()
+        .prefix("raft-group-replay")
+        .tempdir()
+        .map_err(|err| Error::Other(Box::new(err)))?;
+    let mut config = rfengine::RfEngineConfig::default();
+    config.disable_compaction = true;
+    let raft = rfengine::RfEngine::open(raft_dir.path(), &config, None, None)
+        .map_err(|err| Error::Other(Box::new(err)))?;
+    let mut first_pass = runtime.block_on(download_preprocess_blocks(
+        engine.get_dfs().as_ref(),
+        &mut regions,
+        prefetch,
+    ))?;
+    tikv_util::init_task_local_sync(|| {
+        regions
+            .into_iter()
+            .map(|region| {
+                tikv_util::set_current_region(region.meta.region_id);
+                let blocks = first_pass
+                    .remove(&region.meta.region_id)
+                    .unwrap_or_default();
+                restore_region(
+                    engine,
+                    &raft,
+                    region,
+                    blocks,
+                    truncate_ts,
+                    runtime,
+                    prefetch,
                 )
-                .into());
-            }
+            })
+            .collect()
+    })
+}
+
+/// Select coverage before grouping reads by file: different replicas can
+/// publish the same indexes. Empty descriptors still certify coverage.
+async fn download_preprocess_blocks(
+    dfs: &dyn Dfs,
+    regions: &mut [ArchiveRegion],
+    prefetch: usize,
+) -> Result<HashMap<u64, Vec<CompressedBlock>>> {
+    let mut by_segment = HashMap::<u64, Vec<BlockRead>>::new();
+    for region in regions {
+        region.preprocess = covered_blocks(
+            mem::take(&mut region.preprocess),
+            region.meta.region_id,
+            BlockEntryType::Preprocess,
+            region.meta.get_state().get_initial_snapshot().index,
+            replay_target(&region.meta)?,
+        )?;
+        for block in region.preprocess.iter().filter(|block| block.has_payload()) {
+            by_segment
+                .entry(block.segment_id)
+                .or_default()
+                .push(block.clone());
         }
-        self.advance().await
+    }
+    let mut batches = stream::iter(by_segment)
+        .map(|(id, blocks)| read_preprocess_batch(dfs, id, blocks))
+        .buffer_unordered(prefetch.max(1));
+    let mut by_region = HashMap::<u64, Vec<CompressedBlock>>::new();
+    while let Some(batch) = batches.try_next().await? {
+        for block in batch {
+            by_region.entry(block.region_id()).or_default().push(block);
+        }
+    }
+    for blocks in by_region.values_mut() {
+        blocks.sort_unstable_by_key(|block| *block.read.log_range.start());
+    }
+    Ok(by_region)
+}
+
+fn restore_region(
+    engine: &Engine,
+    raft: &rfengine::RfEngine,
+    archive: ArchiveRegion,
+    first_pass: Vec<CompressedBlock>,
+    truncate_ts: u64,
+    runtime: &Runtime,
+    prefetch: usize,
+) -> Result<(metapb::Region, BackupShard)> {
+    let (region, meta, recovery) = runtime.block_on(prepare_region(
+        engine.get_dfs().as_ref(),
+        engine.get_engine_id(),
+        raft,
+        archive,
+        first_pass,
+        prefetch,
+    ))?;
+    let needs_truncate = meta.max_ts >= truncate_ts;
+    load_kv_engine_shards(
+        engine,
+        [(region.id, meta.clone())].into(),
+        recovery,
+        Some(Arc::new(move |_, table| {
+            needs_truncate || table.has_locks()
+        })),
+    )?;
+
+    let shard = engine.get_shard(region.id).unwrap();
+    let mut backup = BackupShard::from_snapshot(meta, region.peers[0].id);
+    backup.need_flush = !shard.get_initial_flushed() || !shard.data_all_persisted();
+    Ok((region, backup))
+}
+
+/// Downloads one Region's tail before its synchronous recovery starts.
+async fn prepare_region(
+    dfs: &dyn Dfs,
+    store_id: u64,
+    raft: &rfengine::RfEngine,
+    archive: ArchiveRegion,
+    first_pass: Vec<CompressedBlock>,
+    prefetch: usize,
+) -> Result<(metapb::Region, ShardMeta, ArchiveRecovery)> {
+    let (region, meta) = validate_export(store_id, &archive.meta)?;
+    let id = region.id;
+    let target = replay_target(&archive.meta)?;
+    let mut pre = ArchivePreprocessor::new(raft.clone(), region, meta, target)?;
+    for block in first_pass {
+        for mut entry in block.into_entries()? {
+            pre.preprocess_entry(&mut entry)?;
+        }
     }
 
-    /// Publication ranges cover both block classes, including empty payloads.
-    /// Reaching the captured target therefore advances each phase locally.
-    async fn advance(&mut self) -> Result<()> {
-        let target = self.region_meta.get_state().replay_index();
-        if self.phase == ReplayPhase::Preprocess && self.order.covered_index >= target {
-            self.replayer.begin_tail().await?;
-            self.phase = ReplayPhase::Tail;
-            self.order = RegionReadOrder::new(self.replayer.consumed_index());
-            for read in std::mem::take(&mut self.ordinary) {
-                self.ordered_block(read).await?;
-            }
-        }
-        if self.phase == ReplayPhase::Tail && self.order.covered_index >= target {
-            self.replayer.finish_tail().await?;
-            self.phase = ReplayPhase::Complete;
-        }
-        Ok(())
+    let start = pre.data_sequence();
+    let preprocess = covered_blocks(
+        archive.preprocess,
+        id,
+        BlockEntryType::Preprocess,
+        start,
+        target,
+    )?;
+    let ordinary = covered_blocks(
+        archive.ordinary,
+        id,
+        BlockEntryType::Ordinary,
+        start,
+        target,
+    )?;
+    let mut blocks = read_blocks(dfs, preprocess.iter().chain(&ordinary), prefetch);
+    let mut entries = Vec::new();
+    while let Some(block) = blocks.try_next().await? {
+        entries.extend(block);
     }
+    entries.sort_unstable_by_key(|entry| entry.index);
+    Ok(pre.finish(entries))
+}
 
-    /// EOF detects a truncated input stream; it never drives replay work.
-    fn check_complete(&self) -> Result<()> {
-        if self.phase == ReplayPhase::Complete {
-            return Ok(());
+fn read_blocks<'a>(
+    dfs: &'a dyn Dfs,
+    blocks: impl Iterator<Item = &'a BlockRead> + 'a,
+    prefetch: usize,
+) -> impl Stream<Item = Result<Vec<Entry>>> + Unpin + 'a {
+    stream::iter(blocks)
+        .map(move |block| block.read_entries(dfs))
+        .buffered(prefetch.max(1))
+}
+
+/// Selects a continuous cover of (start, target] for one block class. Replicas
+/// can publish overlapping ranges, so only the new suffix of each block is
+/// read.
+fn covered_blocks(
+    mut blocks: Vec<BlockRead>,
+    id: u64,
+    kind: BlockEntryType,
+    start: u64,
+    target: u64,
+) -> Result<Vec<BlockRead>> {
+    blocks.sort_unstable_by_key(|read| (*read.log_range.start(), Reverse(*read.log_range.end())));
+    let mut covered = start;
+    let mut selected = Vec::new();
+    for mut read in blocks {
+        let end = target.min(*read.log_range.end());
+        if end <= covered {
+            continue;
         }
-        let region_id = self.region_meta.region_id;
-        self.order.check_pending(region_id)?;
-        Err(RaftLogBackupError::IncompleteBackup(format!(
-            "Region {region_id} has incomplete {:?} coverage at {}, target {}",
-            self.phase,
-            self.order.covered_index,
-            self.region_meta.get_state().replay_index(),
+        if *read.log_range.start() > covered + 1 {
+            break;
+        }
+        read.log_range = (covered + 1)..=end;
+        selected.push(read);
+        covered = end;
+    }
+    if covered < target {
+        return Err(RaftLogBackupError::IncompleteBackup(format!(
+            "Region {id} has incomplete {kind:?} coverage at {covered}, target {target}"
         ))
-        .into())
+        .into());
     }
-
-    async fn ordered_block(&mut self, read: BlockRead) -> Result<()> {
-        if let Some(read) = self.order.admit(read) {
-            self.apply_block(read).await?;
-        }
-        while let Some(read) = self.order.next_pending() {
-            self.apply_block(read).await?;
-        }
-        Ok(())
-    }
-
-    async fn apply_block(&mut self, mut read: BlockRead) -> Result<()> {
-        if read.block.last_payload_index <= self.replayer.consumed_index() {
-            read.block.compressed_length = 0;
-        }
-        // Hold admission through decoding and apply, so downloaded bytes share
-        // the same bound as in-flight I/O across all Region actors.
-        let _permit = self.permits.acquire().await.unwrap();
-        let data = read.download(self.dfs.as_ref()).await?;
-        let entries = read.decode(&data)?;
-        drop(data);
-        match read.block.entry_type {
-            BlockEntryType::Preprocess => {
-                self.replayer.preprocess_block(
-                    entries,
-                    read.block.first_index,
-                    read.block.last_index,
-                )?;
-            }
-            BlockEntryType::Ordinary => self.replayer.replay_tail_block(entries).await?,
-            BlockEntryType::Invalid => unreachable!("block class checked before admission"),
-        }
-        Ok(())
-    }
-
-    /// Captures the current phase's position and file layout without advancing
-    /// replay, sealing input, or changing the actor's state.
-    fn current(&self) -> RegionProgress {
-        let mut region_meta = self.region_meta.clone();
-        let consumed_index = self.replayer.consumed_index();
-        let state = region_meta.mut_state();
-        if state.get_initial_snapshot().index < state.replay_index() {
-            let snapshot = self.replayer.snapshot();
-            let mut dependencies = state.take_dependency_objects().into_vec();
-            dependencies.retain(|dependency| dependency.index > snapshot.index);
-            state.set_dependency_objects(dependencies.into());
-            state.set_initial_snapshot(snapshot);
-        }
-        RegionProgress {
-            consumed_index,
-            region_meta,
-        }
-    }
+    Ok(selected)
 }
 
-/// Routes descriptors to Region actors and collects their final states. Actors
-/// own loading, download admission, replay phases and coverage validation.
-pub struct ReplaySession {
-    // Drop mailboxes and join the runtime before releasing the scratch engine.
-    regions: HashMap<u64, ReplayHandle>,
-    runtime: Runtime,
-    raft: rfengine::RfEngine,
-    errors: mpsc::UnboundedReceiver<Error>,
-    _raft_dir: tempfile::TempDir,
-}
-
-impl ReplaySession {
-    /// Starts the replay runtime from the synchronous restore path.
-    /// `file_concurrency` bounds downloads through apply.
-    pub fn new(
-        engine: kvengine::Engine,
-        region_metas: Vec<RegionMeta>,
-        worker_threads: usize,
-        file_concurrency: usize,
-    ) -> Result<Self> {
-        let mut ids = HashSet::with_capacity(region_metas.len());
-        for meta in &region_metas {
-            if !ids.insert(meta.region_id) {
-                return Err(RaftLogBackupError::InvalidReplayState(format!(
-                    "duplicate region {}",
-                    meta.region_id
-                ))
-                .into());
-            }
-        }
-        let raft_dir = tempfile::Builder::new()
-            .prefix("raft-group-replay")
-            .tempdir()
-            .map_err(|err| Error::Other(Box::new(err)))?;
-        let mut raft_config = rfengine::RfEngineConfig::default();
-        raft_config.disable_compaction = true;
-        let raft = rfengine::RfEngine::open(raft_dir.path(), &raft_config, None, None)
-            .map_err(|err| Error::Other(Box::new(err)))?;
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(worker_threads.max(1))
-            .thread_name("raft-log-backup-replay")
-            .thread_stack_size(10 << 20)
-            .enable_all()
-            .with_sys_hooks()
-            .build()
-            .map_err(|err| Error::Other(Box::new(err)))?;
-        let permits = Arc::new(Semaphore::new(file_concurrency.max(1)));
-        let (errors, receiver) = mpsc::unbounded();
-        let mut session = Self {
-            regions: HashMap::new(),
-            runtime,
-            raft,
-            errors: receiver,
-            _raft_dir: raft_dir,
-        };
-        for region_meta in region_metas {
-            let region_id = region_meta.region_id;
-            let (sender, mut messages) = mpsc::unbounded();
-            let engine = engine.clone();
-            let raft = session.raft.clone();
-            let permits = permits.clone();
-            let errors = errors.clone();
-            session
-                .runtime
-                .spawn(tikv_util::init_task_local(async move {
-                    tikv_util::set_current_region(region_id);
-                    let mut region = ReplayRegion::new(engine, raft, region_meta, permits);
-                    let result = match region {
-                        Err(err) => Err(err),
-                        Ok(ref mut region) => loop {
-                            match messages.next().await {
-                                Some(ReplayMessage::Block(read)) => {
-                                    if let Err(err) = region.block(read).await {
-                                        break Err(err);
-                                    }
-                                }
-                                Some(ReplayMessage::Current(sender)) => {
-                                    let _ = sender.send(region.current());
-                                }
-                                None => break region.check_complete(),
-                            }
-                        },
-                    };
-                    if let Err(err) = result {
-                        let _ = errors.unbounded_send(err);
-                    }
-                }));
-            session.regions.insert(region_id, ReplayHandle { sender });
-        }
-        Ok(session)
-    }
-
-    /// Drives the descriptor stream and joins the Region actors before
-    /// returning. Call from the synchronous restore path.
-    pub fn replay(
-        mut self,
-        blocks: impl Stream<Item = Result<BlockRead>>,
-    ) -> Result<Vec<RegionProgress>> {
-        self.runtime.block_on(Self::route_blocks(
-            &mut self.regions,
-            &mut self.errors,
-            blocks,
-        ))
-    }
-
-    async fn route_blocks(
-        regions: &mut HashMap<u64, ReplayHandle>,
-        errors: &mut mpsc::UnboundedReceiver<Error>,
-        blocks: impl Stream<Item = Result<BlockRead>>,
-    ) -> Result<Vec<RegionProgress>> {
-        let replay = async {
-            futures::pin_mut!(blocks);
-            while let Some(read) = blocks.try_next().await? {
-                let id = read.block.region_id;
-                let region = regions.get(&id).ok_or_else(|| {
-                    RaftLogBackupError::InvalidReplayState(format!("input for unknown region {id}"))
-                })?;
-                region.send(ReplayMessage::Block(read))?;
-            }
-            let receivers = regions
-                .drain()
-                .map(|(_, region)| region.current())
-                .collect::<Result<Vec<_>>>()?;
-            try_join_all(receivers)
-                .await
-                .map_err(|err| Error::Other(Box::new(err)))
-        };
-        let result = tokio::select! {
-            biased;
-            Some(err) = errors.next() => return Err(err),
-            result = replay => result,
-        };
-        // An actor reports its failure before closing its mailbox or reply.
-        // If that closure wins the select race, preserve the original error.
-        let progress = result.map_err(|err| errors.try_recv().unwrap_or(err))?;
-        // A Current reply only describes state. Wait for all actors to check
-        // input EOF before reporting a successful complete restore.
-        if let Some(err) = errors.next().await {
-            return Err(err);
-        }
-        Ok(progress)
-    }
-}
-
-/// Tracks contiguous ranges admitted to download for one Region. Only metadata
-/// beyond a missing prefix is retained; replay still validates the entries.
-struct RegionReadOrder {
-    covered_index: u64,
-    // No pending range contains another, so both starts and ends increase.
-    pending: BTreeMap<u64, BlockRead>,
-}
-
-impl RegionReadOrder {
-    fn new(covered_index: u64) -> Self {
-        Self {
-            covered_index,
-            pending: BTreeMap::new(),
-        }
-    }
-
-    /// Admits a contiguous block, skips covered input, or defers a gap.
-    fn admit(&mut self, read: BlockRead) -> Option<BlockRead> {
-        if *read.log_range.end() <= self.covered_index {
-            return None;
-        }
-        if *read.log_range.start() > self.covered_index + 1 {
-            self.defer(read);
-            return None;
-        }
-        self.advance(*read.log_range.end());
-        Some(read)
-    }
-
-    /// Keeps only ranges that extend the pending coverage.
-    fn defer(&mut self, read: BlockRead) {
-        let start = *read.log_range.start();
-        let end = *read.log_range.end();
-        if self
-            .pending
-            .range(..=start)
-            .next_back()
-            .is_some_and(|(_, previous)| *previous.log_range.end() >= end)
-        {
-            return;
-        }
-        while let Some((&covered_start, previous)) = self.pending.range(start..).next() {
-            if *previous.log_range.end() > end {
-                break;
-            }
-            self.pending.remove(&covered_start);
-        }
-        self.pending.insert(start, read);
-    }
-
-    /// Chooses the furthest-reaching range whose missing prefix is covered.
-    fn next_pending(&mut self) -> Option<BlockRead> {
-        let next_index = self.covered_index.checked_add(1)?;
-        let (&start, _) = self.pending.range(..=next_index).next_back()?;
-        let read = self.pending.remove(&start).unwrap();
-        self.advance(*read.log_range.end());
-        Some(read)
-    }
-
-    /// Extends the contiguous prefix and releases covered waiting ranges.
-    fn advance(&mut self, index: u64) {
-        self.covered_index = index;
-        while let Some(entry) = self.pending.first_entry() {
-            if *entry.get().log_range.end() > index {
-                return;
-            }
-            entry.remove();
-        }
-    }
-
-    /// At input EOF, deferred descriptors prove that a prefix is still missing.
-    /// The replayer separately verifies the final consumed index.
-    fn check_pending(&self, region_id: u64) -> Result<()> {
-        let Some((&first_index, _)) = self.pending.first_key_value() else {
-            return Ok(());
-        };
-        Err(RaftLogBackupError::IncompleteBackup(format!(
-            "Region {region_id} has an index hole: expected {}, next block starts at {first_index}",
-            self.covered_index + 1,
-        ))
-        .into())
-    }
-}
-
-pub(super) fn validate_export(region_meta: &RegionMeta) -> Result<(metapb::Region, ShardMeta)> {
+fn validate_export(store_id: u64, region_meta: &RegionMeta) -> Result<(metapb::Region, ShardMeta)> {
     let region_id = region_meta.region_id;
     let state = region_meta.get_state();
     if !state.has_initial_snapshot() || !state.get_initial_snapshot().has_snapshot_data() {
@@ -455,7 +238,7 @@ pub(super) fn validate_export(region_meta: &RegionMeta) -> Result<(metapb::Regio
                 source: decode_error_source(source),
             }
         })?;
-    let mut meta = ShardMeta::new(SHARD_META_ENGINE_ID, &change_set);
+    let mut meta = ShardMeta::new(store_id, &change_set);
     if meta.data_sequence != initial_snapshot.index {
         return Err(RaftLogBackupError::InvalidArchive(format!(
             "region {region_id} snapshot index {} differs from data sequence {}",

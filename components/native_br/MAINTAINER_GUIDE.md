@@ -709,18 +709,8 @@ pipeline. Architectural requirements for the replay/restore boundary:
   current single-keyspace backup scope is a collection policy, never a restore
   restriction. Keyspace selection and coverage checks belong to the requested
   keyspace restore operation, while replay operates on individual Region epochs.
-- Replay exchanges `RegionMeta` checkpoint states, preserving source identities
-  and captured targets. Keep this representation for future serialization.
-  [ReplaySession](src/raft_log_backup/replay.rs) keeps each Region's contexts
-  independent of runtime scheduling. Closing all mailbox senders lets the actor
-  finish queued work and exit. Each actor advances from preprocessing to tail
-  apply as its publication coverage reaches the captured target. `Current` only
-  observes state; mailbox EOF validates completeness without driving apply.
-  Consumed progress is independent of the persisted data sequence: metadata
-  snapshots describe files and properties, while tail memtables remain in the
-  caller's engine. Final restore requires
-  consumed indexes at or beyond their same-epoch targets. Locks remain
-  unresolved; split/merge dependency positions remain exact.
+- The persisted data sequence belongs to the SST layout. Tail memtables and
+  unresolved locks stay in the restore engine until all Regions are ready.
 - Cluster identity validation belongs exclusively to the top-level API. Replay
   tasks and snapshot wire representations carry operational state, without
   cluster/keyspace identity fields added solely for validation. Restore policy
@@ -733,26 +723,11 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
   validate the selected snapshot against that identity before replay. Replay
   boundaries follow the
   [rfstore export contract](../rfstore/MAINTAINER_GUIDE.md#persistence-pipeline-rfengine-and-io-worker).
-- In-flight publications across leader changes can use different initial
-  snapshots and publish Raft ranges out of order.
-  Restore streams contiguous blocks immediately and retains only metadata beyond
-  an index hole, independently per Region. Filling the missing prefix releases
-  waiting blocks. Replicas export the same committed entries, so contained waiting
-  ranges are redundant and can be discarded before data download. Selection owns
-  target filtering; ordering owns continuity. Unresolved deferred blocks fail at
-  input EOF; each Region actor checks final coverage.
-- `SegmentDownloader` selects Regions independently of Session execution. DFS
-  owns file addressing; range requests read only selected compressed blocks.
-  Region actors await downloads on the session's Tokio runtime, so dropping an
-  actor drops its pending download. Replay verifies compressed-byte checksums
-  before decompression without extra I/O.
-  Region actors own ordering and both replay phases. A shared semaphore bounds
-  concurrent block downloads through apply; queued descriptors contain no payload
-  bytes. This count limit does not bound metadata or total process memory. Each
-  actor retains ordinary descriptors until preprocessing reaches its target, then
-  skips covered payloads and merges the remaining entries with its sanitized
-  metadata tail. This keeps phase boundaries local to a Region while preserving
-  the source hard-limit/flush ordering described above.
+- Leader changes can produce overlapping publications in different orders.
+  [Archive restore](src/raft_log_backup/replay.rs) selects one continuous range
+  per Region and block class before download. First-pass blocks share their
+  segment's compressed prefix until consumed in Region Raft order. Tail reads
+  still materialize one Region at a time for the synchronous recovery handler.
 - Restore expects the archive and its file dependencies in the restore worker's
   DFS namespace. Log discovery starts at the earliest snapshot meta ID among
   Regions with a replay tail. A Region's snapshot meta contains its original tail,
@@ -765,9 +740,7 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
   This boundary requires careful review: source hard-limit switches can precede
   their flush records across batches, with intervening tail writes. Compaction
   outputs are unavailable; backup retention keeps their inputs. Unexpected
-  topology or encryption state fails closed. The synchronous restore path
-  starts and joins the replay runtime before releasing the scratch RfEngine
-  and temporary directory.
+  topology or encryption state fails closed.
 - [`RaftLogBackupError`](src/error.rs) variants must describe reusable failure
   classes or a specific condition that a caller explicitly needs to identify.
   Preserve diagnostic context and decode causes within those classes. Validation
@@ -775,15 +748,16 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
   contiguous publications through each Region's target. Classified directories
   retain publication coverage independently of payload bounds: sparse metadata
   must still prove coverage, while a trailing flush record must not force reading
-  already-persisted ordinary writes. Tail apply independently checks
-  contiguous entries, allowing duplicate prefixes and past-target data.
+  already-persisted ordinary writes. Each block class certifies its own range.
+  Each entry belongs to exactly one class. Merging both payloads restores the
+  contiguous Raft tail, including empty entries and their terms.
 - Keep the replayed memtables and live lock state in the restore engine until
   the shared lock resolver finishes. A sealed memtable can carry older
   transaction-file properties than the live shard. Resolution searches primary
   records across the complete restored keyspace, including Regions covered by
   their initial snapshots. The shared flush path persists the resolved data.
-  Load deferred WRITE_CF tables when needed for primary lookup or timestamp
-  truncation.
+  The persisted max timestamp determines which Regions need all tables at load.
+  Writes above the cutoff in the tail are covered by truncating flushed Regions.
 - Exported-log state stays in the replay adapter. Online snapshots retain their
   captured Region metadata and memtables; `is_online_snapshot` gates source-voter
   placement, required scheduling guards, and target epoch fences.

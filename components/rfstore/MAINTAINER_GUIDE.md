@@ -1238,36 +1238,15 @@ Recover handler overview.
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region
   can enter encryption apply pause.
-- `raft_log_backup::replay::Replayer` uses shared preprocessing to validate the
-  source layout, including compactions, while its restore target retains their
-  inputs because compaction outputs are unavailable. Their mutable properties
-  must be independent: source cleanup must leave target delete prefixes pending.
-  The initial snapshot's metadata sequence covers accepted ingest changes for
-  shared ChangeSet deduplication, even when the data sequence leaves writes to replay.
-  Region-owned preprocess and apply contexts remain valid across yields and
-  worker migration. Blocking sections let snapshot preparation and apply
-  fetch uncached transaction chunks through the synchronous engine APIs.
-  This boundary requires careful review: hard-limit switches happen during writes,
-  and a flush record can follow later writes in another batch. Replay starts
-  from `ShardMeta`, preprocesses through the Region's target, then loads the
-  retained SST snapshot and passes entries above its data sequence to the
-  normal applier.
-  Replay uses the restore table filter to load all L0s and LOCK_CF tables so
-  the tail can consume pre-existing locks and their tombstones.
-  Archive classification shares the peer request-decoding gate and includes
-  ConfChanges for sanitizing. Keep these decisions coupled when adding commands;
-  ordinary payloads, including encrypted writes, remain opaque.
-  Block publication ranges preserve continuity checks despite sparse entry
-  indexes, while sanitized preprocessing tail entries must survive into apply.
-  The scene suppresses asynchronous prepare messages. KVEngine loads txn chunks
-  on demand using the shard's encryption state after preceding property updates.
-  Final persistence uses the shared restore flush. Source Region identity stays
-  in the checkpoint while apply uses synthetic peers. Each Region runs as an
-  actor; its handle keeps the mailbox open, preserving entry and checkpoint order.
-  Each actor advances preprocessing and tail apply from publication coverage;
-  checkpoint requests only observe its current state. The session joins replay
-  workers before releasing its empty scratch RfEngine;
-  replay never writes source logs or metadata into it.
+- The [archive recovery handler](src/store/raft_log_backup/replay.rs) receives
+  the shard installed by the shared loader and replays its prepared tail through
+  the standard Applier. Archive preprocessing retains compaction inputs because
+  backup does not retain the outputs.
+- Source and target metadata need independent mutable properties so source
+  cleanup leaves the target's delete prefixes intact. The archive reader
+  reapplies preprocessing decisions when it rereads each entry. Duplicate
+  property updates can still have memtable effects. A flush record can follow
+  newer writes, so recovery begins at the loaded shard's write sequence.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.

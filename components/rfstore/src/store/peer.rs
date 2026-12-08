@@ -5961,7 +5961,7 @@ pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
     Some(cmd)
 }
 
-fn clear_raft_group_entry(entry: &mut Entry) {
+pub(super) fn clear_raft_group_entry(entry: &mut Entry) {
     entry.entry_type = eraftpb::EntryType::EntryNormal;
     entry.data = Default::default();
     entry.context = Default::default();
