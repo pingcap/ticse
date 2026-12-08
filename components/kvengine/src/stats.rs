@@ -891,6 +891,7 @@ pub struct LevelStatsLite {
     // The followings are for WRITE_CF & level 2+ only.
     pub lv2plus_max_ts: u64,
     pub lv2plus_tombs: u64,
+    pub lv2plus_latest_tombs: u64,
     pub lv2plus_entries_write_cf: u64,
     pub lv2plus_data_size: u64,
     pub lv2plus_old_data_size: u64,
@@ -906,7 +907,28 @@ pub struct LevelStatsLite {
     pub columnar_kv_size: u64, // Total kv size of columnar tables.
 }
 
+/// GC inputs for a single WRITE_CF L2+ layout.
+pub(crate) struct LevelGcStats {
+    pub max_ts: u64,
+    pub latest_tombs: u64,
+    pub entries: u64,
+    pub old_bytes: u64,
+    pub bytes: u64,
+    pub has_obsolete_entries: bool,
+}
+
 impl LevelStatsLite {
+    pub(crate) fn lv2plus_gc_stats(&self) -> LevelGcStats {
+        LevelGcStats {
+            max_ts: self.lv2plus_max_ts,
+            latest_tombs: self.lv2plus_latest_tombs,
+            entries: self.lv2plus_entries_write_cf,
+            old_bytes: self.lv2plus_old_data_size,
+            bytes: self.lv2plus_data_size,
+            has_obsolete_entries: self.lv2plus_tombs != 0 || self.lv2plus_old_entries != 0,
+        }
+    }
+
     pub fn add(&mut self, other: &LevelStatsLite, cf: usize) {
         self.data_size += other.data_size;
         self.blob_size += other.blob_size;
@@ -917,6 +939,7 @@ impl LevelStatsLite {
             self.ia_kv_size += other.ia_kv_size;
             self.lv2plus_max_ts = cmp::max(self.lv2plus_max_ts, other.lv2plus_max_ts);
             self.lv2plus_tombs += other.lv2plus_tombs;
+            self.lv2plus_latest_tombs += other.lv2plus_latest_tombs;
             self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
             self.lv2plus_data_size += other.lv2plus_data_size;
             self.lv2plus_old_data_size += other.lv2plus_old_data_size;
@@ -1390,6 +1413,7 @@ mod tests {
             entries: 2000,
             lv2plus_max_ts: 50,
             lv2plus_tombs: 1000,
+            lv2plus_latest_tombs: 400,
             lv2plus_entries_write_cf: 1500,
             lv2plus_data_size: 2500,
             lv2plus_old_data_size: 750,
@@ -1416,6 +1440,7 @@ mod tests {
                 entries: 4000,
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,
+                lv2plus_latest_tombs: 800,
                 lv2plus_entries_write_cf: 3000,
                 lv2plus_data_size: 5000,
                 lv2plus_old_data_size: 1500,
@@ -1443,6 +1468,7 @@ mod tests {
                 entries: 6000,
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,            // unchanged
+                lv2plus_latest_tombs: 800,      // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
@@ -1468,6 +1494,7 @@ mod tests {
                 entries: 8000,
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
+                lv2plus_latest_tombs: 800,      // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
@@ -1494,6 +1521,7 @@ mod tests {
                 entries: 8000,                  // unchanged
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
+                lv2plus_latest_tombs: 800,      // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
                 lv2plus_data_size: 5000,        // unchanged
                 lv2plus_old_data_size: 1500,    // unchanged
