@@ -14,7 +14,6 @@ use pd_client::PdClient;
 use rfenginepb::ClusterBackupMeta;
 use tikv_util::{
     config::ReadableDuration,
-    deadline::Deadline,
     error,
     future::paired_future_callback,
     info,
@@ -27,7 +26,9 @@ use tikv_util::{
 
 use crate::{
     backup,
-    backup::{BackupConfig, IncrementalBackupFile, Result, SharedResult, update_gc_barrier},
+    backup::{
+        BackupConfig, IncrementalBackupFile, PinnedBarrier, Result, SharedResult, update_gc_barrier,
+    },
     error::{Error, SharedError},
     metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
     pd_meta::{PdMetaProvider, PdMetaWatchCache},
@@ -185,61 +186,6 @@ impl BackupWorker {
     }
 }
 
-/// Records the runner's local view of the shared pin, with
-/// `Some(PinnedBarrier)` alone leaving the target write and lease validity
-/// unverified.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PinnedBarrier {
-    /// Acknowledged PD barrier, possibly with an unacknowledged explicit write.
-    Confirmed {
-        ts: u64,
-        /// Start of the acknowledged RPC, a conservative bound for the TTL.
-        renewed_at: Instant,
-        pending_ts: Option<u64>,
-    },
-    /// No live confirmed lease. PD may still hold this unacknowledged explicit
-    /// write.
-    PendingAdvance { ts: u64 },
-}
-
-impl PinnedBarrier {
-    fn confirmed(ts: u64, renewed_at: Instant) -> Self {
-        Self::Confirmed {
-            ts,
-            renewed_at,
-            pending_ts: None,
-        }
-    }
-
-    fn pending_ts(self) -> Option<u64> {
-        match self {
-            Self::Confirmed { pending_ts, .. } => pending_ts,
-            Self::PendingAdvance { ts } => Some(ts),
-        }
-    }
-
-    fn is_live(self, now: Instant) -> bool {
-        matches!(self, Self::Confirmed { renewed_at, .. }
-            if now.saturating_duration_since(renewed_at) < backup::BACKUP_GC_BARRIER_TTL)
-    }
-
-    fn min_safe_ts(self) -> u64 {
-        match self {
-            Self::Confirmed { ts, pending_ts, .. } => pending_ts.map_or(ts, |p| ts.max(p)),
-            Self::PendingAdvance { ts } => ts,
-        }
-    }
-
-    fn deadline(self) -> Option<Deadline> {
-        match self {
-            Self::Confirmed { renewed_at, .. } => {
-                Some(Deadline::new(renewed_at + backup::BACKUP_GC_BARRIER_TTL))
-            }
-            Self::PendingAdvance { .. } => None,
-        }
-    }
-}
-
 struct BackupRunner {
     config: BackupConfig,
     pd_client: Arc<dyn PdClient>,
@@ -353,20 +299,14 @@ impl BackupRunner {
                 return;
             }
         };
-        if let Some(barrier) = self.pinned_barrier {
-            let min_ts = barrier.min_safe_ts();
-            if backup_ts < min_ts {
-                info!(
-                    "backup worker: backup_ts is behind pinned global gc barrier, skipping batch";
-                    "backup_ts" => backup_ts,
-                    "barrier_ts" => min_ts,
-                );
-                let err = Error::BackupError(format!(
-                    "backup_ts {backup_ts} is behind pinned global gc barrier {min_ts}"
-                ));
-                Self::fail_reqs(reqs, err);
-                return;
-            }
+        if let Err(err) = self.check_backup_ts_floor(backup_ts) {
+            info!(
+                "backup worker: backup_ts is behind pinned global gc barrier, skipping batch";
+                "backup_ts" => backup_ts,
+                "barrier_ts" => self.pinned_barrier.map(PinnedBarrier::min_safe_ts),
+            );
+            Self::fail_reqs(reqs, err);
+            return;
         }
 
         let batch = BackupBatch {
@@ -402,6 +342,18 @@ impl BackupRunner {
         backup::get_backup_ts(self.pd_client.as_ref())
     }
 
+    fn check_backup_ts_floor(&self, backup_ts: u64) -> Result<()> {
+        if let Some(barrier) = self.pinned_barrier {
+            let min_ts = barrier.min_safe_ts();
+            if backup_ts < min_ts {
+                return Err(Error::BackupError(format!(
+                    "backup_ts {backup_ts} is behind pinned global gc barrier {min_ts}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn fail_reqs(reqs: Vec<BackupRequest>, err: Error) {
         let err = SharedError::from(err);
         for req in reqs {
@@ -416,20 +368,14 @@ impl BackupRunner {
             return;
         }
         let backup_ts = batch.backup_ts;
-        if let Some(barrier) = self.pinned_barrier {
-            let min_ts = barrier.min_safe_ts();
-            if backup_ts < min_ts {
-                warn!(
-                    "backup worker: queued batch backup_ts is behind pinned global gc barrier, failing batch";
-                    "backup_ts" => backup_ts,
-                    "barrier_ts" => min_ts,
-                );
-                let err = Error::BackupError(format!(
-                    "backup_ts {backup_ts} is behind pinned global gc barrier {min_ts}"
-                ));
-                Self::fail_reqs(batch.reqs, err);
-                return;
-            }
+        if let Err(err) = self.check_backup_ts_floor(backup_ts) {
+            warn!(
+                "backup worker: queued batch backup_ts is behind pinned global gc barrier, failing batch";
+                "backup_ts" => backup_ts,
+                "barrier_ts" => self.pinned_barrier.map(PinnedBarrier::min_safe_ts),
+            );
+            Self::fail_reqs(batch.reqs, err);
+            return;
         }
         if self.last_backup_ts > 0
             && IncrementalBackupFile::from_backup_ts(self.last_backup_ts).name()
@@ -516,26 +462,16 @@ impl BackupRunner {
                 error!("backup worker: update safepoint failed";
                     "path" => backup_path, "backup_ts" => backup_ts, "err" => %err);
                 NATIVE_BR_BACKUP_ERROR.inc();
-                let pending_ts = self
+                // The previous lease bounds delivery.
+                let still_live = self
                     .pinned_barrier
-                    .and_then(PinnedBarrier::pending_ts)
-                    .map_or(backup_ts, |ts| ts.max(backup_ts));
-                // The previous lease bounds delivery. The uncertain write may have
-                // started a newer lease on PD, so retain its target after expiry.
-                if let Some(PinnedBarrier::Confirmed { ts, renewed_at, .. }) = self
-                    .pinned_barrier
-                    .filter(|barrier| barrier.is_live(self.barrier_now()))
-                {
-                    self.pinned_barrier = Some(PinnedBarrier::Confirmed {
-                        ts,
-                        renewed_at,
-                        pending_ts: Some(pending_ts),
-                    });
-                    Ok(())
-                } else {
-                    self.pinned_barrier = Some(PinnedBarrier::PendingAdvance { ts: pending_ts });
-                    Err(err)
-                }
+                    .is_some_and(|barrier| barrier.is_live(self.barrier_now()));
+                self.pinned_barrier = Some(PinnedBarrier::after_uncertain_update(
+                    self.pinned_barrier,
+                    backup_ts,
+                    still_live,
+                ));
+                if still_live { Ok(()) } else { Err(err) }
             }
         }
     }
@@ -578,23 +514,14 @@ impl BackupRunner {
                         "barrier_ts" => ts, "err" => %err);
                 }
                 Err(err) => {
-                    self.pinned_barrier = Some(
-                        match self
-                            .pinned_barrier
-                            .filter(|barrier| barrier.is_live(self.barrier_now()))
-                        {
-                            Some(PinnedBarrier::Confirmed {
-                                ts: confirmed_ts,
-                                renewed_at,
-                                ..
-                            }) => PinnedBarrier::Confirmed {
-                                ts: confirmed_ts,
-                                renewed_at,
-                                pending_ts: Some(ts),
-                            },
-                            _ => PinnedBarrier::PendingAdvance { ts },
-                        },
-                    );
+                    let still_live = self
+                        .pinned_barrier
+                        .is_some_and(|barrier| barrier.is_live(self.barrier_now()));
+                    self.pinned_barrier = Some(PinnedBarrier::after_uncertain_update(
+                        self.pinned_barrier,
+                        ts,
+                        still_live,
+                    ));
                     error!("backup worker: failed to renew global gc barrier";
                         "barrier_ts" => ts, "err" => ?err);
                     NATIVE_BR_BACKUP_ERROR.inc();
