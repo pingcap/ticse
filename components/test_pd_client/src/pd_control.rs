@@ -441,13 +441,6 @@ mod tests {
 
     use super::*;
 
-    fn control(rt: &Runtime, pd: &Arc<TestPdClient>) -> (TestPdControlServer, PdControl) {
-        let server = TestPdControlServer::start(rt, pd.clone(), |_| None);
-        let config = pd_client::Config::new(vec![server.endpoint().into()]);
-        let client = PdControl::new(config, pd.get_security_mgr()).unwrap();
-        (server, client)
-    }
-
     #[test]
     fn test_slow_eviction_policy_refreshes_from_the_scheduling_service_or_monolithic_pd() {
         const SLOW: &str = "evict-slow-store-scheduler";
@@ -455,156 +448,132 @@ mod tests {
         const AGGREGATE: &str = "/pd/api/v1/scheduler-config";
         const EXPLICIT_LIST: &str = "/pd/api/v1/scheduler-config/evict-leader-scheduler/list";
         let rt = Runtime::new().unwrap();
-        let pd = Arc::new(TestPdClient::new(171, false));
-        let (_server, ctl) = control(&rt, &pd);
-        let read = |id| {
-            let store = metapb::Store {
-                id,
-                ..Default::default()
-            };
-            rt.block_on(ctl.ia_leader_transfer_policy(&store))
-        };
-
-        let calls = |path: &str| {
-            pd.control
-                .rl()
-                .requests
-                .iter()
-                .filter(|p| p.as_str() == path)
-                .count()
-        };
-        pd.set_evict_leader_stores(&[4]);
-        assert!(read(4).unwrap().unwrap().is_evicting(4));
-        assert_eq!((calls(AGGREGATE), calls(EXPLICIT_LIST)), (0, 1));
-        pd.set_evict_leader_stores(&[]);
 
         for aggregate in [false, true] {
-            // The aggregate is authoritative when both HTTP endpoints exist.
-            let install = |slow: Value, trend: Value| {
-                let mut current = json!({(SLOW): {"evict-stores": slow}});
-                if !trend.is_null() {
-                    current[TREND] = trend;
-                }
-                let mut individual = pd.scheduler_configs.wl();
-                for (name, field) in [(SLOW, "evict-stores"), (TREND, "evict-by-trend-stores")] {
-                    let value = if aggregate {
-                        json!({(field): [99]})
-                    } else {
-                        current[name].clone()
-                    };
-                    individual.insert(name.into(), value);
-                }
+            let pd = Arc::new(TestPdClient::new(1, false));
+            let server = TestPdControlServer::start(&rt, pd.clone(), |_| None);
+            let config = pd_client::Config::new(vec![server.endpoint().into()]);
+            let ctl = PdControl::new(config, pd.get_security_mgr()).unwrap();
+            let read = |id| {
+                rt.block_on(ctl.ia_leader_transfer_policy(&metapb::Store {
+                    id,
+                    ..Default::default()
+                }))
+            };
+            let respond = |path: &str, status, body| {
+                pd.control
+                    .wl()
+                    .responses
+                    .insert(path.into(), (status, body));
+            };
+            let calls = |path: &str| {
+                pd.control
+                    .rl()
+                    .requests
+                    .iter()
+                    .filter(|p| *p == path)
+                    .count()
+            };
+
+            pd.set_evict_leader_stores(&[4]);
+            assert!(read(4).unwrap().unwrap().is_evicting(4));
+            assert_eq!((calls(AGGREGATE), calls(EXPLICIT_LIST)), (0, 1));
+
+            // Store 99 detects accidental use of individual lists in aggregate mode.
+            pd.set_slow_store_evictions(&[99]);
+            pd.scheduler_configs
+                .wl()
+                .insert(TREND.into(), json!({"evict-by-trend-stores": [99]}));
+            let install = |snapshot: &Value| {
                 if aggregate {
-                    if let Some(explicit) = individual.get(EVICT_LEADER) {
-                        current[EVICT_LEADER] = explicit.clone();
+                    respond(AGGREGATE, StatusCode::OK, snapshot.clone());
+                } else {
+                    for (name, config) in pd.scheduler_configs.wl().iter_mut() {
+                        *config = snapshot[name.as_str()].clone();
                     }
-                    pd.control
-                        .wl()
-                        .responses
-                        .insert(AGGREGATE.into(), (StatusCode::OK, current));
                 }
             };
-            let clear = || install(json!([]), json!({"evict-by-trend-stores": []}));
-            clear();
-            assert!(read(1).unwrap().unwrap().accepts_leader);
-            pd.set_evict_leader_stores(&[4]);
-            install(json!([2, 5]), json!({"evict-by-trend-stores": [3, 5]}));
+            let mut snapshot = json!({
+                (SLOW): {"evict-stores": [2, 5], "enable-network-slow-store": true,
+                         "paused-network-slow-stores": [6], "evicted-network-slow-stores": [7]},
+                (TREND): {"evict-by-trend-stores": [3, 5]},
+                (EVICT_LEADER): {"store-id-ranges": {"4": []}}
+            });
+            install(&snapshot);
             pd.control.wl().requests.clear();
             for id in 1..=5 {
                 let policy = read(id).unwrap().unwrap();
                 assert_eq!(policy.accepts_leader, id == 1);
-                for target in [1, 2, 3, 4, 5, 99] {
-                    assert_eq!(policy.is_evicting(target), (2..=5).contains(&target));
+                for target in (1..=7).chain([99]) {
+                    assert_eq!(policy.is_evicting(target), (2..=7).contains(&target));
                 }
             }
-
             assert_eq!(calls(AGGREGATE), 5);
             assert_eq!(calls(EXPLICIT_LIST), if aggregate { 0 } else { 5 });
 
-            if aggregate {
-                // The scheduler list and aggregate can race a removal or an update.
-                let reject = |snapshot| {
-                    pd.control
-                        .wl()
-                        .responses
-                        .insert(AGGREGATE.into(), (StatusCode::OK, snapshot));
-                    read(1).unwrap_err();
-                };
-                let mut snapshot = pd.control.rl().responses[AGGREGATE].1.clone();
-                snapshot.as_object_mut().unwrap().remove(EVICT_LEADER);
-                reject(snapshot.clone());
-                snapshot[EVICT_LEADER] = json!({"store-id-ranges": null});
-                reject(snapshot);
-                assert_eq!(calls(EXPLICIT_LIST), 0);
-            }
+            snapshot[SLOW]["evict-stores"] = json!([]);
+            install(&snapshot);
+            let network = read(1).unwrap().unwrap();
+            assert!(network.is_evicting(6) && network.is_evicting(7));
+            assert!(!network.is_evicting(2));
 
-            // Older monolithic slow-store handlers may return null even when active.
-            install(Value::Null, json!({"evict-by-trend-stores": []}));
-            assert!(read(1).unwrap().is_none());
-
-            for unknown in [
-                Value::Null,
-                json!({}),
-                json!({"evict-by-trend-stores": null}),
+            // A missing required list pauses the whole Store, even with other known
+            // evictions.
+            for (name, config) in [
+                (SLOW, json!({"evict-stores": null})),
+                (
+                    SLOW,
+                    json!({"evict-stores": [], "enable-network-slow-store": true,
+                              "paused-network-slow-stores": null, "evicted-network-slow-stores": [7]}),
+                ),
+                (TREND, json!({})),
+                (TREND, json!({"evict-by-trend-stores": null})),
             ] {
-                install(json!([2]), unknown);
+                let mut unknown = snapshot.clone();
+                unknown[name] = config;
+                install(&unknown);
                 assert!(read(1).unwrap().is_none());
-                assert!(read(2).unwrap().is_none());
+                assert!(read(4).unwrap().is_none());
             }
-            install(json!([]), json!({"evict-by-trend-stores": ["bad"]}));
+            snapshot.as_object_mut().unwrap().remove(TREND);
+            install(&snapshot);
+            assert!(read(1).unwrap().is_none());
+            snapshot[TREND] = json!({"evict-by-trend-stores": ["bad"]});
+            install(&snapshot);
             read(1).unwrap_err();
+
+            // A healthy refresh with explicit empty lists resumes all returns.
+            snapshot = json!({
+                (SLOW): {"evict-stores": []}, (TREND): {"evict-by-trend-stores": []},
+                (EVICT_LEADER): {"store-id-ranges": {}}
+            });
+            install(&snapshot);
+            let policy = read(3).unwrap().unwrap();
+            assert!(policy.accepts_leader);
+            assert!((1..=7).chain([99]).all(|id| !policy.is_evicting(id)));
+
             if aggregate {
-                {
-                    let mut control = pd.control.wl();
-                    control.requests.clear();
-                    control.responses.insert(
-                        AGGREGATE.into(),
-                        (StatusCode::SERVICE_UNAVAILABLE, Value::Null),
-                    );
-                }
+                // An incomplete aggregate must never fall back to the explicit endpoint.
+                snapshot.as_object_mut().unwrap().remove(EVICT_LEADER);
+                install(&snapshot);
+                read(1).unwrap_err();
+                snapshot[EVICT_LEADER] = json!({"store-id-ranges": null});
+                install(&snapshot);
+                read(1).unwrap_err();
+                assert_eq!(calls(EXPLICIT_LIST), 0);
+                pd.control.wl().requests.clear();
+                respond(AGGREGATE, StatusCode::SERVICE_UNAVAILABLE, Value::Null);
                 read(1).unwrap_err();
                 assert_eq!(calls(AGGREGATE), 1);
             } else {
-                clear();
-                let path = format!("{AGGREGATE}/{SLOW}/list");
-                pd.control
-                    .wl()
-                    .responses
-                    .insert(path.clone(), (StatusCode::NOT_FOUND, Value::Null));
+                respond(
+                    &format!("{AGGREGATE}/{SLOW}/list"),
+                    StatusCode::NOT_FOUND,
+                    Value::Null,
+                );
                 assert!(read(1).unwrap().is_none());
-                pd.control.wl().responses.remove(&path);
             }
-            pd.set_evict_leader_stores(&[]);
-            clear();
-            let policy = read(3).unwrap().unwrap();
-            assert!(policy.accepts_leader);
-            assert!((1..=5).chain([99]).all(|id| !policy.is_evicting(id)));
         }
-    }
-
-    #[test]
-    fn test_network_slow_store_evictions_use_the_reported_destinations() {
-        let rt = Runtime::new().unwrap();
-        let pd = Arc::new(TestPdClient::new(1, false));
-        let (_server, ctl) = control(&rt, &pd);
-        let mut config = json!({
-            "evict-stores": [],
-            "enable-network-slow-store": true,
-            "paused-network-slow-stores": [2],
-            "evicted-network-slow-stores": [3]
-        });
-        let read = |config: &Value| {
-            pd.scheduler_configs
-                .wl()
-                .insert("evict-slow-store-scheduler".into(), config.clone());
-            rt.block_on(ctl.ia_leader_transfer_policy(&metapb::Store::default()))
-                .unwrap()
-        };
-        let policy = read(&config).unwrap();
-        assert!(!policy.is_evicting(1));
-        assert!(policy.is_evicting(2) && policy.is_evicting(3));
-        config["paused-network-slow-stores"] = Value::Null;
-        assert!(read(&config).is_none());
     }
 
     #[test]

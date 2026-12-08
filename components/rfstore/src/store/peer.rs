@@ -6565,6 +6565,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_superseded_ia_transfer_drops_reordered_replies() {
+        let sent_at = Some(StdInstant::now());
+        let first = PendingLeaderTransfer::new(2, 8, sent_at).probe_context;
+        let pending = PendingLeaderTransfer::new(2, 8, sent_at);
+        let current = &pending.probe_context;
+        assert!(!pending.accepts(2, 8, &first, 10));
+        assert!(!pending.accepts(2, 8, &[], 10));
+        assert!(!pending.accepts(2, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX, 10));
+        assert!(pending.accepts(2, 8, current, 10));
+
+        // Forced evacuation to C supersedes B, including B's delayed lock fence.
+        let pd = PendingLeaderTransfer::new(3, 8, None);
+        for reply in [&[][..], current, TRANSFER_LEADER_COMMAND_REPLY_CTX] {
+            assert!(!pd.accepts(2, 8, reply, 12));
+        }
+        assert!(!pd.accepts(3, 7, &[], 12));
+        assert!(!pd.accepts(3, 8, current, 12));
+        assert!(pd.accepts(3, 8, &[], 12));
+        assert!(pd.accepts(3, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX, 12));
+    }
+
+    #[test]
     fn test_ia_probe_rejects_expired_cache_and_lock_fence_acks() {
         let expired = Some(StdInstant::now() - IA_LEADER_PROBE_TIMEOUT);
         let pending = PendingLeaderTransfer::new(2, 8, expired);

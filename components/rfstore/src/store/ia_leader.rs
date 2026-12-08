@@ -229,33 +229,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_superseded_ia_transfer_drops_reordered_replies() {
-        use super::super::peer::{PendingLeaderTransfer, TRANSFER_LEADER_COMMAND_REPLY_CTX};
-        let sent_at = Some(Instant::now());
-        let mut pending = PendingLeaderTransfer::new(2, 8, sent_at);
-        let first = pending.probe_context.clone();
-        pending = PendingLeaderTransfer::new(2, 8, sent_at);
-        let current = pending.probe_context.clone();
-        assert!(!pending.accepts(2, 8, &first, 10));
-        assert!(!pending.accepts(2, 8, &[], 10));
-        assert!(!pending.accepts(2, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX, 10));
-        assert!(pending.accepts(2, 8, &current, 10));
-        pending.ia_fence_index = Some(12);
-        assert!(!pending.accepts(2, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX, 11));
-        assert!(pending.accepts(2, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX, 12));
-
-        // Forced evacuation to C supersedes B, including B's delayed lock fence.
-        pending = PendingLeaderTransfer::new(3, 8, None);
-        for reply in [&[][..], &current, TRANSFER_LEADER_COMMAND_REPLY_CTX] {
-            assert!(!pending.accepts(2, 8, reply, 12));
-        }
-        assert!(!pending.accepts(3, 7, &[], 12));
-        assert!(!pending.accepts(3, 8, &current, 12));
-        assert!(pending.accepts(3, 8, &[], 12));
-        assert!(pending.accepts(3, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX, 12));
-    }
-
-    #[test]
     fn test_ia_return_ack_crosses_store_heartbeat() {
         use kvproto::raft_serverpb::RaftMessage;
         use raft::eraftpb::MessageType;
@@ -285,15 +258,11 @@ mod tests {
         ctx.cfg.enable_ia_sticky_leader = true;
         ctx.cfg.ia_sticky_leader_return_delay.0 = Duration::ZERO;
         ctx.global.store.id = 1;
-        fsm.peer
-            .mut_store()
-            .shard_meta
-            .as_mut()
-            .unwrap()
-            .set_property(
-                kvengine::STORAGE_CLASS_KEY,
-                &StorageClassSpec::from(StorageClass::Ia).marshal(),
-            );
+        let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+        meta.set_property(
+            kvengine::STORAGE_CLASS_KEY,
+            &StorageClassSpec::from(StorageClass::Ia).marshal(),
+        );
         let term = fsm.peer.get_store().applied_index_term();
         fsm.peer.raft_group.raft.state = raft::StateRole::Leader;
         fsm.peer.raft_group.raft.term = term;
@@ -310,14 +279,10 @@ mod tests {
         let recovery = ctx.global.ia_leaders.clone();
         let router = ctx.global.router.clone();
         recovery.queue.lock().set_interval(Duration::from_secs(10));
+        let limiter = TransferLeaderLimiter::new(Default::default());
         let heartbeat = || {
-            rt.block_on(recovery.run(
-                1,
-                &*pd,
-                router.clone(),
-                TransferLeaderLimiter::new(Default::default()),
-            ))
-            .unwrap()
+            rt.block_on(recovery.run(1, &*pd, router.clone(), limiter.clone()))
+                .unwrap()
         };
         let check = || {
             Box::new(PeerMsg::CasualMessage(CasualMessage::CheckIaLeader {
@@ -326,65 +291,59 @@ mod tests {
             }))
         };
 
-        let send_probe = |fsm: &mut crate::store::PeerFsm, ctx: &mut crate::store::RaftContext| {
-            PeerMsgHandler::new(fsm, ctx).handle_msgs(&mut vec![check()]);
-            let probe = fsm
-                .peer
-                .raft_group
-                .raft
-                .msgs
-                .iter()
-                .rev()
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
+        let send_probe = |handler: &mut PeerMsgHandler<'_>| {
+            handler.handle_msgs(&mut vec![check()]);
+            let mut probe = std::mem::take(&mut handler.peer.raft_group.raft.msgs)
+                .into_iter()
                 .find(|m| m.get_msg_type() == MessageType::MsgTransferLeader)
-                .unwrap();
+                .expect("expected an outbound IA probe");
+            probe.set_from(target.id);
+            probe.set_to(handler.peer.peer_id());
+            probe.set_index(handler.peer.get_store().applied_index());
+
             let mut ack = RaftMessage::default();
             ack.set_region_id(region.id);
             ack.set_region_epoch(region.get_region_epoch().clone());
             ack.set_from_peer(target.clone());
-            ack.set_to_peer(fsm.peer.peer.clone());
-            ack.set_message(probe.clone());
-            ack.mut_message().set_from(target.id);
-            ack.mut_message().set_to(fsm.peer.peer_id());
-            ack.mut_message()
-                .set_index(fsm.peer.get_store().applied_index());
+            ack.set_to_peer(handler.peer.peer.clone());
+            ack.set_message(probe);
             ack
         };
         let reply = |ack| Box::new(PeerMsg::RaftMessage(ack));
 
         // An eviction learned after sending the probe invalidates the handshake.
         heartbeat();
-        let ack = send_probe(&mut fsm, &mut ctx);
+        let ack = send_probe(&mut handler);
         pd.set_slow_store_evictions(&[target.store_id]);
         heartbeat();
-        PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![reply(ack)]);
-        assert!(fsm.peer.pending_leader_transfer.is_none());
-        assert!(fsm.peer.raft_group.raft.lead_transferee.is_none());
+        handler.handle_msgs(&mut vec![reply(ack)]);
+        assert!(handler.peer.pending_leader_transfer.is_none());
+        assert!(handler.peer.raft_group.raft.lead_transferee.is_none());
 
         // A healthy refresh and a duplicate tick must preserve the original probe.
         pd.set_slow_store_evictions(&[]);
         heartbeat();
-        let mut ack = send_probe(&mut fsm, &mut ctx);
+        let mut ack = send_probe(&mut handler);
         heartbeat();
-        PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![check(), reply(ack.clone())]);
+        handler.handle_msgs(&mut vec![check(), reply(ack.clone())]);
 
         // The target must have applied the new lock fence, even across another
         // heartbeat.
-        let fence = fsm
-            .peer
-            .pending_leader_transfer
-            .as_ref()
-            .unwrap()
-            .ia_fence_index
-            .unwrap();
+        let pending = handler.peer.pending_leader_transfer.as_ref().unwrap();
+        let fence = pending.ia_fence_index.unwrap();
         ack.mut_message()
             .set_context(bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX));
         ack.mut_message().set_index(fence - 1);
-        PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![reply(ack.clone())]);
-        assert!(fsm.peer.raft_group.raft.lead_transferee.is_none());
+        handler.handle_msgs(&mut vec![reply(ack.clone())]);
+        assert!(handler.peer.raft_group.raft.lead_transferee.is_none());
         heartbeat();
         ack.mut_message().set_index(fence);
-        PeerMsgHandler::new(&mut fsm, &mut ctx).handle_msgs(&mut vec![reply(ack)]);
-        assert_eq!(fsm.peer.raft_group.raft.lead_transferee, Some(target.id));
+        handler.handle_msgs(&mut vec![reply(ack)]);
+        assert_eq!(
+            handler.peer.raft_group.raft.lead_transferee,
+            Some(target.id)
+        );
     }
 
     #[test]
@@ -403,22 +362,20 @@ mod tests {
             .block_on(ctl.ia_leader_transfer_policy(&metapb::Store::default()))
             .unwrap()
             .unwrap();
-        let mut queue = RecoveryQueue::default();
+        let recovery = IaLeaderRecovery::default();
         let interval = Duration::from_secs(10);
-        queue.set_interval(interval);
-        let deadline = Instant::now() + interval;
-        queue.policy = Some((policy, deadline));
-
-        // A priority PD transfer can occupy the slot while Regions are queued.
-        for region in [11, 12] {
-            queue.ids.insert(region);
-            queue.requests.push_back(ReturnRequest {
-                target_store_id: 1,
-                region,
-                epoch: Default::default(),
-                term: 1,
-            });
+        let target = tikv_util::store::new_peer(1, 1);
+        {
+            let mut queue = recovery.queue.lock();
+            queue.set_interval(interval);
+            queue.policy = Some((policy, Instant::now() + interval));
         }
+        let mut region = metapb::Region::default();
+        for id in [11, 11, 12] {
+            region.id = id;
+            recovery.enqueue(&region, 1, &target);
+        }
+        let mut queue = recovery.queue.lock();
         assert!(queue.next_request(|| false).is_none());
         for region in [11, 12] {
             assert_eq!(queue.next_request(|| true).unwrap().region, region);

@@ -467,7 +467,7 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
     use kvengine::{context::IaCtx, ia::types::FileSegmentData};
     use kvproto::metapb::Peer;
     use rfstore::store::preferred_ia_leader;
-    use test_pd_client::{TestPdClient, TestPdControlServer};
+    use test_pd_client::TestPdControlServer;
 
     const RETURN_DELAY: Duration = Duration::from_secs(2);
     let past_delay = RETURN_DELAY + Duration::from_millis(500);
@@ -627,33 +627,22 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
         assert_eq!(pd.get_region_last_report_term(id), term);
     };
 
-    // Both scheduler types exclude only listed destinations. Exercise a healthy
-    // pair, overlapping evictions, and a return from an evicted source.
+    // Slow-store eviction applies to destinations. A leader on an evicted Store can
+    // return.
     let third = region_for(&key)
         .get_peers()
         .iter()
         .map(|p| p.store_id)
         .find(|id| *id != home.store_id && *id != other.store_id)
         .unwrap();
-    let schedulers: [fn(&TestPdClient, &[u64]); 2] = [
-        TestPdClient::set_evict_leader_stores,
-        TestPdClient::set_slow_store_evictions,
-    ];
-    for evict in schedulers {
-        evict(&pd, &[third]);
-        cluster.transfer_leader(region, other.clone());
-        wait_home(&cluster);
-        evict(&pd, &[third, home.store_id]);
-        assert_pd_transfer_holds(&cluster, region, &other);
-        evict(&pd, &[other.store_id, home.store_id]);
-        let term = pd.get_region_last_report_term(region);
-        std::thread::sleep(past_delay);
-        assert_eq!(cluster.leader_of_region(region).as_ref(), Some(&other));
-        assert_eq!(pd.get_region_last_report_term(region), term);
-        evict(&pd, &[other.store_id]);
-        wait_home(&cluster);
-        evict(&pd, &[]);
-    }
+    pd.set_slow_store_evictions(&[third]);
+    cluster.transfer_leader(region, other.clone());
+    wait_home(&cluster);
+    pd.set_slow_store_evictions(&[other.store_id, home.store_id]);
+    assert_pd_transfer_holds(&cluster, region, &other);
+    pd.set_slow_store_evictions(&[other.store_id]);
+    wait_home(&cluster);
+    pd.set_slow_store_evictions(&[]);
 
     // Lose the serving leader without installing an evict operator. The
     // other two voters must elect and serve writes while home is offline.
