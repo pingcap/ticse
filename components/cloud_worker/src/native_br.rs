@@ -1430,10 +1430,10 @@ impl Default for NativeBrConfig {
 
 impl NativeBrConfig {
     /// Rejects values that fail every restore task that reads them: a zero
-    /// split factor divides by zero, and zero online snapshot concurrency fails
-    /// each online snapshot. A non-finite concurrency per core sizes the
-    /// restore concurrency limit to an unintended value, and config comparison
-    /// cannot tell infinities apart.
+    /// split factor divides by zero, and zero online snapshot concurrency or
+    /// attempt timeout fails each online snapshot. A non-finite concurrency per
+    /// core sizes the restore concurrency limit to an unintended value, and
+    /// config comparison cannot tell infinities apart.
     pub fn validate(&self) -> std::result::Result<(), String> {
         for (name, value) in [
             (
@@ -1452,6 +1452,9 @@ impl NativeBrConfig {
             if value == 0 {
                 return Err(format!("native-br.{name} must be positive"));
             }
+        }
+        if self.online_snapshot_attempt_timeout.is_zero() {
+            return Err("native-br.online-snapshot-attempt-timeout must be positive".to_owned());
         }
         if !self.restore_concurrency_per_core.is_finite() {
             return Err("native-br.restore-concurrency-per-core must be finite".to_owned());

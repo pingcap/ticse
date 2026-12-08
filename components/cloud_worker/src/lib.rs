@@ -1475,12 +1475,20 @@ impl Config {
         self.addr
             .parse::<std::net::SocketAddr>()
             .map_err(|_| "addr must be a socket address")?;
+        // Startup serves gRPC on a nonempty `cop-addr` and panics if it does
+        // not parse; empty disables the gRPC server.
+        if !self.cop_addr.is_empty() {
+            self.cop_addr
+                .parse::<std::net::SocketAddr>()
+                .map_err(|_| "cop-addr must be empty or a socket address")?;
+        }
         // A non-finite factor is clamped to an unintended thread count, and
         // config comparison cannot tell infinities apart.
         if !self.thread_pool_size_factor.is_finite() {
             return Err("thread-pool-size-factor must be finite".into());
         }
         self.native_br.validate()?;
+        self.worker_scaler.validate()?;
         coprocessor_pool::pool_config(
             self.coprocessor_fairness,
             1,
@@ -1514,13 +1522,23 @@ impl Config {
                 "ia.segment-size must be positive when compaction-streaming is enabled".into(),
             );
         }
+        if self.ia_segment_store == IaSegmentStore::Memory
+            && (!self.is_ia_enabled() || self.ia.dynamic_capacity)
+        {
+            return Err("memory segment store requires enabled IA and static capacities".into());
+        }
+        if self.is_ia_enabled() {
+            self.validate_ia()?;
+        }
+        Ok(())
+    }
+
+    /// Validates an enabled IA: startup builds the IA manager from these
+    /// options and panics if they are invalid.
+    fn validate_ia(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let ia_options = self.ia_manager_options()?;
         if self.ia_segment_store == IaSegmentStore::Memory {
-            if !self.is_ia_enabled() || self.ia.dynamic_capacity {
-                return Err(
-                    "memory segment store requires enabled IA and static capacities".into(),
-                );
-            }
-            self.ia_manager_options()?
+            ia_options
                 .validate_memory_store()
                 .map_err(|err| err.to_string())?;
             let reservation = self.meta_file_cache_size();

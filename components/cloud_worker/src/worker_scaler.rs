@@ -176,6 +176,27 @@ impl Default for WorkerScalerConfig {
 }
 
 impl WorkerScalerConfig {
+    /// Rejects non-finite CPU and memory sizes, which would be written into
+    /// generated StatefulSets and which config comparison cannot tell apart.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let sizes = self.sts_configs.iter().flat_map(|sts| {
+            [
+                ("request-cpu", sts.request_cpu),
+                ("request-memory", sts.request_memory),
+                ("limit-cpu", sts.limit_cpu),
+                ("limit-memory", sts.limit_memory),
+            ]
+        });
+        for (name, value) in
+            std::iter::once(("worker-max-cores", self.worker_max_cores)).chain(sizes)
+        {
+            if !value.is_finite() {
+                return Err(format!("worker-scaler {name} must be finite"));
+            }
+        }
+        Ok(())
+    }
+
     fn label_selector(&self) -> String {
         format!("{}={}", K8S_LABEL_NAME, self.name)
     }

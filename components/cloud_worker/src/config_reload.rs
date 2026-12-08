@@ -699,6 +699,14 @@ mod tests {
         for text in [
             "addr = 'not-an-address'\n",
             "addr = 'localhost:19000'\n",
+            "cop-addr = 'localhost:9500'\n",
+            "cop-addr = '127.0.0.1:port'\n",
+            "[ia]\ncache-cap-to-total-data-size-ratio = -0.25\n",
+            "[ia]\ncache-cap-to-total-data-size-ratio = inf\n",
+            "[native-br]\nonline-snapshot-attempt-timeout = '0s'\n",
+            "[worker-scaler]\nworker-max-cores = inf\n",
+            "[worker-scaler]\nworker-max-cores = -inf\n",
+            "[[worker-scaler.sts-configs]]\nrequest-cpu = nan\n",
             "[dfs]\nzstd-compression-level = 'high'\n",
             "thread-pool-size-factor = inf\n",
             "[native-br]\nrestore-coarse-split-regions-factor = 0\n",
@@ -726,6 +734,19 @@ mod tests {
         );
         assert_eq!(resolved.dfs.zstd_compression_level, "3");
         assert_eq!(resolved.native_br.restore_concurrency_per_core, 0.5);
+        // An empty `cop-addr` disables the gRPC server.
+        for cop_addr in ["", "127.0.0.1:9500", "[::1]:9500"] {
+            assert_eq!(
+                resolve(&format!("cop-addr = '{cop_addr}'\n")).cop_addr,
+                cop_addr
+            );
+        }
+        // IA options are checked only when IA is enabled, as startup builds
+        // the IA manager only then. An `[ia]` table without `disk-cap` enables
+        // disk IA with its default capacity, so the ratios above are checked.
+        let disabled = resolve("[ia]\ndisk-cap = 0\ncache-cap-to-total-data-size-ratio = -0.25\n");
+        assert!(!disabled.is_ia_enabled());
+        assert!(resolve("[ia]\ncache-cap-to-total-data-size-ratio = 0.5\n").is_ia_enabled());
     }
 
     #[test]

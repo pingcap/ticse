@@ -282,6 +282,53 @@ fn test_copr_worker_reload_applies_remote_cop_black_list() {
                 .await
         );
 
+        // Files that the worker could not start with are invalid, not restart
+        // candidates, and their black list change is not applied: IA options
+        // that the IA manager rejects, and a gRPC address that startup cannot
+        // parse.
+        let mut unblock = config.clone();
+        unblock.black_list.remote_cop.keyspace_ids.clear();
+        let mut negative_ratio = unblock.clone();
+        negative_ratio.ia.cache_cap_to_total_data_size_ratio = -0.25;
+        let mut infinite_ratio = unblock.clone();
+        infinite_ratio.ia.cache_cap_to_total_data_size_ratio = f64::INFINITY;
+        let mut host_cop_addr = unblock.clone();
+        host_cop_addr.cop_addr = "localhost:9500".to_owned();
+        for invalid in [negative_ratio, infinite_ratio, host_cop_addr] {
+            let digest = fixture.publish(&invalid);
+            let (status, body) = fixture.reload(&client, &digest).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body, serde_json::json!({ "code": "invalid_config" }));
+            assert!(
+                fixture
+                    .black_list_rejects(&client, REQ_TYPE_DAG, BLOCKED_KEYSPACE)
+                    .await
+            );
+        }
+
+        // Valid values of the same settings need a restart.
+        let mut valid_ratio = unblock.clone();
+        valid_ratio.ia.cache_cap_to_total_data_size_ratio = 0.5;
+        let mut ipv6_cop_addr = unblock.clone();
+        ipv6_cop_addr.cop_addr = "[::1]:9500".to_owned();
+        for (restart_only, field) in [
+            (valid_ratio, "ia.cache-cap-to-total-data-size-ratio"),
+            (ipv6_cop_addr, "cop-addr"),
+        ] {
+            let digest = fixture.publish(&restart_only);
+            let (status, body) = fixture.reload(&client, &digest).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(
+                body,
+                serde_json::json!({ "code": "restart_required", "fields": [field] })
+            );
+            assert!(
+                fixture
+                    .black_list_rejects(&client, REQ_TYPE_DAG, BLOCKED_KEYSPACE)
+                    .await
+            );
+        }
+
         // Republishing the applied file confirms nothing else changed.
         let digest = fixture.publish(&config);
         let (_, body) = fixture.reload(&client, &digest).await;
@@ -410,7 +457,8 @@ fn test_tikv_worker_reload_applies_native_br_rate_limit_and_analyze_black_list()
 
         // Files that the worker could not run are invalid, not restart
         // candidates, and nothing in them is applied: a split factor that
-        // restores divide by, an address and a compression level that startup
+        // restores divide by, an online snapshot attempt timeout that fails
+        // every online snapshot, addresses and a compression level that startup
         // parses, and a misspelled master key field.
         let mut live = config.clone();
         live.black_list.analyze.keyspace_ids = vec![BLOCKED_KEYSPACE];
@@ -419,14 +467,26 @@ fn test_tikv_worker_reload_applies_native_br_rate_limit_and_analyze_black_list()
         zero_split_factor
             .native_br
             .restore_coarse_split_regions_factor = 0;
+        let mut zero_attempt_timeout = live.clone();
+        zero_attempt_timeout
+            .native_br
+            .online_snapshot_attempt_timeout = ReadableDuration::ZERO;
         let mut bad_addr = live.clone();
         bad_addr.addr = "not-an-address".to_owned();
+        let mut bad_cop_addr = live.clone();
+        bad_cop_addr.cop_addr = "127.0.0.1:port".to_owned();
         let mut bad_compression = live.clone();
         bad_compression.dfs.zstd_compression_level = "high".to_owned();
-        let mut invalid_files: Vec<_> = [zero_split_factor, bad_addr, bad_compression]
-            .iter()
-            .map(|file| toml::to_string(file).unwrap())
-            .collect();
+        let mut invalid_files: Vec<_> = [
+            zero_split_factor,
+            zero_attempt_timeout,
+            bad_addr,
+            bad_cop_addr,
+            bad_compression,
+        ]
+        .iter()
+        .map(|file| toml::to_string(file).unwrap())
+        .collect();
         let mut misspelled_master_key = toml::Value::try_from(&live).unwrap();
         misspelled_master_key["security"]["encryption"]["previous-master-key"]
             .as_table_mut()

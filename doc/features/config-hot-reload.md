@@ -91,8 +91,10 @@ uses the config controller, so reload can restore the file's level.
 
 `tikv-worker` processes, including the coprocessor worker deployment
 (`copr-worker`), serve the same `PUT /config/reload` contract on their HTTP
-address (`addr`), with the worker's access policy: a trusted client
-certificate, and a CN in `security.cert-allowed-cn` when it is set. A worker
+address (`addr`), with the worker's access policy: when TLS is enabled
+(`security.ca-path` is set), a trusted client certificate, and a CN in
+`security.cert-allowed-cn` when it is set; without TLS the route is served over
+plain HTTP to any client that reaches the address. A worker
 started without `--config` returns `config_read_failed`. The file is resolved
 as `tikv-worker` startup resolves it: defaults, the file, the command-line
 flags, the data directory canonicalization, the `DFS_*`, `CA_PATH`,
@@ -100,11 +102,14 @@ flags, the data directory canonicalization, the `DFS_*`, `CA_PATH`,
 Unlike startup, reload rejects a file with unknown fields as `invalid_config`,
 so a misspelled setting is never reset to its default; this includes keys of a
 `security.encryption` master key table that its `type` does not read.
-Validation rejects, at startup too, an `addr` that is not a socket address, a
-`dfs.zstd-compression-level` that is not an integer, a zero
-`native-br.restore-coarse-split-regions-factor` or `online-snapshot-*-concurrency`,
-and a non-finite `thread-pool-size-factor` or
-`native-br.restore-concurrency-per-core`, so such a file is `invalid_config`
+Validation rejects, at startup too, an `addr` or a nonempty `cop-addr` that is
+not an IP socket address (a host name is rejected; an empty `cop-addr` disables
+the gRPC server), a `dfs.zstd-compression-level` that is not an integer, `ia`
+options that the IA manager rejects when IA is enabled, a zero
+`native-br.restore-coarse-split-regions-factor`,
+`online-snapshot-*-concurrency` or `online-snapshot-attempt-timeout`, and a
+non-finite `thread-pool-size-factor`, `native-br.restore-concurrency-per-core`
+or `worker-scaler` CPU or memory size, so such a file is `invalid_config`
 rather than `restart_required`. WRU reporting is compared by its effective
 value, the deprecated top-level `report-wru` if set (by the file or
 `--report-wru`), otherwise `[load-data] report-wru`, and reported as
@@ -154,7 +159,12 @@ upgrading, publish native BR changes as follows:
   `instant-backup-timeout` and `restore-cache-for-decompressed-wal-chunks`,
   which the old reread partially applied (new lightweight backup retries and
   new restores) and which now need a restart even alone.
-- A file with unknown fields or an invalid value: fix it; the reread skips it. Because
-the reread can apply native BR changes first, a later reload of that file
-returns `unchanged`. A panic while applying a reload leaves the worker
-returning `runtime_state_uncertain`; restart it.
+- A file with unknown fields or an invalid value: fix it; the reread skips it.
+
+Because the reread can apply native BR changes first, a later reload of that
+file returns `unchanged`. The `tikv-worker` binary exits on a panic, so a panic
+while applying a reload usually ends the process, and the client sees a closed
+connection instead of a response; treat it like a lost response and retry once
+the Pod has restarted. Only where a panic does not end the process, for example
+in tests, does the worker return `runtime_state_uncertain` from then on;
+restart it.
