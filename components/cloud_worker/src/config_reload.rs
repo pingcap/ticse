@@ -703,6 +703,8 @@ mod tests {
             "cop-addr = '127.0.0.1:port'\n",
             "[ia]\ncache-cap-to-total-data-size-ratio = -0.25\n",
             "[ia]\ncache-cap-to-total-data-size-ratio = inf\n",
+            "[ia]\ndisk-cap = '-1%'\n",
+            "[ia]\ndisk-cap = '9223372036854775808B'\n",
             "[native-br]\nonline-snapshot-attempt-timeout = '0s'\n",
             "[worker-scaler]\nworker-max-cores = inf\n",
             "[worker-scaler]\nworker-max-cores = -inf\n",
@@ -747,6 +749,9 @@ mod tests {
         let disabled = resolve("[ia]\ndisk-cap = 0\ncache-cap-to-total-data-size-ratio = -0.25\n");
         assert!(!disabled.is_ia_enabled());
         assert!(resolve("[ia]\ncache-cap-to-total-data-size-ratio = 0.5\n").is_ia_enabled());
+        for disk_cap in ["'128MiB'", "'50%'"] {
+            assert!(resolve(&format!("[ia]\ndisk-cap = {disk_cap}\n")).is_ia_enabled());
+        }
     }
 
     #[test]

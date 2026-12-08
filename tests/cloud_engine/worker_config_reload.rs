@@ -30,7 +30,7 @@ use test_cloud_server::{ServerCluster, TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF};
 use tikv::coprocessor::{
     REQ_TYPE_ANALYZE, REQ_TYPE_DAG, remote_dispatcher::encode_remote_cop_request,
 };
-use tikv_util::config::{ReadableDuration, ReadableSize};
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::alloc_node_id;
 
@@ -283,22 +283,38 @@ fn test_copr_worker_reload_applies_remote_cop_black_list() {
         );
 
         // Files that the worker could not start with are invalid, not restart
-        // candidates, and their black list change is not applied: IA options
-        // that the IA manager rejects, and a gRPC address that startup cannot
-        // parse.
+        // candidates, and their live black list and restore rate changes are
+        // not applied, by a reload or by the native BR reread: IA options and
+        // disk capacities that the IA manager rejects, and a gRPC address that
+        // startup cannot parse.
+        assert_eq!(fixture.worker.native_br_global_speed_limit(), f64::INFINITY);
         let mut unblock = config.clone();
         unblock.black_list.remote_cop.keyspace_ids.clear();
+        unblock.native_br.restore_rate_limit.enable = true;
+        unblock.native_br.restore_rate_limit.max_throughput = ReadableSize::mb(24);
         let mut negative_ratio = unblock.clone();
         negative_ratio.ia.cache_cap_to_total_data_size_ratio = -0.25;
         let mut infinite_ratio = unblock.clone();
         infinite_ratio.ia.cache_cap_to_total_data_size_ratio = f64::INFINITY;
         let mut host_cop_addr = unblock.clone();
         host_cop_addr.cop_addr = "localhost:9500".to_owned();
-        for invalid in [negative_ratio, infinite_ratio, host_cop_addr] {
+        let mut negative_disk_cap = unblock.clone();
+        negative_disk_cap.ia.disk_cap = AbsoluteOrPercentSize::Percent(-1.0);
+        let mut over_i64_disk_cap = unblock.clone();
+        over_i64_disk_cap.ia.disk_cap = ReadableSize(1 << 63).into();
+        for invalid in [
+            negative_ratio,
+            infinite_ratio,
+            negative_disk_cap,
+            over_i64_disk_cap,
+            host_cop_addr,
+        ] {
             let digest = fixture.publish(&invalid);
             let (status, body) = fixture.reload(&client, &digest).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
             assert_eq!(body, serde_json::json!({ "code": "invalid_config" }));
+            fixture.worker.reread_native_br_config();
+            assert_eq!(fixture.worker.native_br_global_speed_limit(), f64::INFINITY);
             assert!(
                 fixture
                     .black_list_rejects(&client, REQ_TYPE_DAG, BLOCKED_KEYSPACE)
@@ -309,10 +325,13 @@ fn test_copr_worker_reload_applies_remote_cop_black_list() {
         // Valid values of the same settings need a restart.
         let mut valid_ratio = unblock.clone();
         valid_ratio.ia.cache_cap_to_total_data_size_ratio = 0.5;
+        let mut valid_disk_cap = unblock.clone();
+        valid_disk_cap.ia.disk_cap = ReadableSize::mb(128).into();
         let mut ipv6_cop_addr = unblock.clone();
         ipv6_cop_addr.cop_addr = "[::1]:9500".to_owned();
         for (restart_only, field) in [
             (valid_ratio, "ia.cache-cap-to-total-data-size-ratio"),
+            (valid_disk_cap, "ia.disk-cap"),
             (ipv6_cop_addr, "cop-addr"),
         ] {
             let digest = fixture.publish(&restart_only);
@@ -322,6 +341,8 @@ fn test_copr_worker_reload_applies_remote_cop_black_list() {
                 body,
                 serde_json::json!({ "code": "restart_required", "fields": [field] })
             );
+            fixture.worker.reread_native_br_config();
+            assert_eq!(fixture.worker.native_br_global_speed_limit(), f64::INFINITY);
             assert!(
                 fixture
                     .black_list_rejects(&client, REQ_TYPE_DAG, BLOCKED_KEYSPACE)

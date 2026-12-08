@@ -1537,6 +1537,11 @@ impl Config {
     /// options and panics if they are invalid.
     fn validate_ia(&self) -> Result<(), Box<dyn std::error::Error>> {
         let ia_options = self.ia_manager_options()?;
+        if self.ia_segment_store == IaSegmentStore::Disk {
+            ia_options
+                .validate_disk_store()
+                .map_err(|err| err.to_string())?;
+        }
         if self.ia_segment_store == IaSegmentStore::Memory {
             ia_options
                 .validate_memory_store()

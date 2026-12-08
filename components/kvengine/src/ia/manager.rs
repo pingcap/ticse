@@ -332,6 +332,13 @@ impl IaManagerOptions {
         Ok(())
     }
 
+    /// Validate the disk main-queue target without sampling the disk: a
+    /// percentage must be finite and positive, and an absolute size positive
+    /// and at most `i64::MAX`.
+    pub fn validate_disk_store(&self) -> Result<()> {
+        Self::validate_disk_cap_update(self.disk_cap.load())
+    }
+
     fn memory_main_queue_max_cap(&self) -> Result<i64> {
         let main = self.disk_cap.load();
         let bytes = main.as_memory_size();
