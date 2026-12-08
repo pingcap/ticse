@@ -1,9 +1,9 @@
 # Config Hot Reload
 
 `PUT /config/reload` applies the startup config file of a running `tikv-server`
-without a restart, when every changed setting can take effect at runtime. It is
-meant for ConfigMap rollouts: the caller publishes a file, then asks each Pod to
-apply exactly that content. Design: [#7055](https://github.com/tidbcloud/cloud-storage-engine/issues/7055).
+or [worker](#workers) without a restart, when every changed setting can take
+effect at runtime. It is meant for ConfigMap rollouts: the caller publishes a
+file, then asks each Pod to apply exactly that content. Design: [#7055](https://github.com/tidbcloud/cloud-storage-engine/issues/7055).
 
 ## Request
 
@@ -86,3 +86,45 @@ because it can apply a change before the file write fails. A manager failure
 during dispatch or a direct engine setting change through `POST /build_columnar`
 or `POST /build_fts_index` also disables reload until restart. `PUT /log-level`
 uses the config controller, so reload can restore the file's level.
+
+## Workers
+
+`tikv-worker` processes, including the coprocessor worker deployment
+(`copr-worker`), serve the same `PUT /config/reload` contract on their HTTP
+address (`addr`), with the worker's access policy: a trusted client
+certificate, and a CN in `security.cert-allowed-cn` when it is set. A worker
+started without `--config` returns `config_read_failed`. The file is resolved
+as `tikv-worker` startup resolves it: defaults, the file, the command-line
+flags, the data directory canonicalization, the `DFS_*`, `CA_PATH`,
+`CERT_PATH`, `KEY_PATH` and master-key environment variables, and validation.
+Unlike startup, reload rejects a file with unknown fields as `invalid_config`,
+so a misspelled setting is never reset to its default.
+
+Settings applied at runtime:
+
+| Setting | Consumer | Typical use |
+|---|---|---|
+| `black-list.remote-cop`, `black-list.analyze`, `black-list.checksum` | Every new HTTP, batch, and gRPC remote coprocessor request | Stop offload for one keyspace (copr-worker: DAG; tikv-worker: analyze, checksum). |
+| `native-br.restore-rate-limit.*` | The global restore rate limiter at once; new restore tasks | Throttle restores (tikv-worker). |
+| `native-br.restore-task-ttl` | The next restore task cleanup | |
+| `native-br.restore-timeout-*`, `restore-snapshot-concurrency`, `restore-max-retry`, `restore-coarse-split-regions-factor`, `restore-store-concurrency`, `restore-tolerate-err`, `restore-strict-tolerate`, `lower-memory`, `online-snapshot-*` | Restore tasks started afterwards; running tasks keep their settings | |
+
+Every other change returns `restart_required`, because its consumer is built at
+startup. Among them: `addr` and `cop-addr` (bound listeners and the compaction
+URL registered with stores), `thread-pool-size-factor` (runtime threads),
+`cop-block-cache-size`, `memory-upper-threshold` and `ia` (caches and memory
+limiters), the `*-limiter` sections (admission semaphores), `log-level` and
+`log-file` (the logger), `security` and `dfs` (clients and the master key),
+and the native BR backup settings, `instant-backup-timeout`,
+`restore-concurrency-per-core`, `restore-object-cache-capacity` and
+`restore-cache-for-decompressed-wal-chunks` (the backup worker, the restore
+concurrency limit, and the object cache).
+
+The worker also rereads the file every minute and applies it when it changes
+only the live `native-br` settings above, as it did before this endpoint
+existed. The reread uses the same resolution and lock as reload: it never
+applies a file that changes any other setting, or part of such a file, so a
+file rejected with `restart_required` stays unapplied until a restart. Because
+the reread can apply native BR changes first, a later reload of that file
+returns `unchanged`. A panic while applying a reload leaves the worker
+returning `runtime_state_uncertain`; restart it.

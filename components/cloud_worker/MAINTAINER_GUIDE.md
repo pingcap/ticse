@@ -194,10 +194,22 @@ Key categories and why they exist:
 - **Submodule knobs**
   - Each subsystem has its own config block.
 
-Dynamic reloading:
-- Only native BR configuration is reloaded by the background worker.
+Dynamic reloading ([config_reload.rs](src/config_reload.rs)):
+- Startup (`cmd/tikv-worker`) and reload share `resolve_config`, which has no
+  side effects; this is why `schema-manager.dir` defaults to empty and the
+  temporary directory is created only when the schema manager starts.
+- `ConfigReloader` owns the comparison baseline (`applied`) and the live
+  consumers: the black list (`ArcSwap`, read per request) and
+  `NativeBrManager::update_native_br_config`. `server::Context::config` stays
+  the startup config; read reloadable settings from their live owners.
+- A field is live only if every consumer reads the live value; a field with
+  any startup-built consumer is restart-only, so a reload never reports
+  success after changing only a config copy. `PUT /config/reload` applies a
+  file only if all its changes are live. The background native BR reread
+  takes the same lock and applies a file only if all its changes are live
+  native BR settings, so it never applies part of a rejected file.
 - Security config and the startup-resolved master key are not hot-reloaded.
-- Other config fields require restart to take effect.
+- Operator contract: [config-hot-reload.md](../../doc/features/config-hot-reload.md#workers).
 
 IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
@@ -1537,7 +1549,7 @@ Why in the worker:
 The worker has several loops:
 
 - Native BR background loop
-  - Reloads native BR config from file (if provided).
+  - Rereads live native BR settings from the config file (if provided).
   - Cleans up expired restore tasks.
 
 - Schema manager loop

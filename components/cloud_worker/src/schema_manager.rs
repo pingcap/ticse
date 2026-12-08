@@ -379,6 +379,9 @@ impl MetaFile {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct SchemaManagerConfig {
+    /// Empty means a new temporary directory, created when the schema manager
+    /// starts. Resolving the default lazily keeps parsing a config free of
+    /// side effects and deterministic, which config reload compares.
     pub dir: PathBuf,
     pub keyspace_refresh_interval: ReadableDuration,
     pub http_timeout: ReadableDuration,
@@ -396,7 +399,7 @@ pub struct SchemaManagerConfig {
 impl Default for SchemaManagerConfig {
     fn default() -> Self {
         Self {
-            dir: tempfile::tempdir().unwrap().keep(),
+            dir: PathBuf::new(),
             keyspace_refresh_interval: KEYSPACE_REFRESH_INTERVAL,
             http_timeout: DEFAULT_TIMEOUT,
             scan_batch_size: DEFAULT_SCAN_BATCH_SIZE,
@@ -1672,9 +1675,12 @@ impl SchemaManagerCore {
     pub(crate) fn new(
         ctx: Arc<SchemaMgrContext>,
         security_mgr: Arc<SecurityManager>,
-        config: SchemaManagerConfig,
+        mut config: SchemaManagerConfig,
         txn_client: TxnClient,
     ) -> Self {
+        if config.dir.as_os_str().is_empty() {
+            config.dir = tempfile::tempdir().unwrap().keep();
+        }
         let blacklist_keyspaces: Option<HashSet<u32>> =
             (!config.blacklist_file.as_os_str().is_empty()).then(|| {
                 let data = fs::read_to_string(&config.blacklist_file).unwrap();

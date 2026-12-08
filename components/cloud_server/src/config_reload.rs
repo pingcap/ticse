@@ -18,7 +18,8 @@
 
 use std::{collections::BTreeSet, path::PathBuf};
 
-use serde::Serialize;
+use hyper::{Body, Response, StatusCode, body::HttpBody, header};
+use serde::{Deserialize, Serialize};
 use tikv::config::{
     ConfigController, ReloadError, TikvConfig, check_critical_config_for_reload,
     reload::{ComparisonError, changed_fields},
@@ -233,7 +234,7 @@ impl ReloadContext {
         let Ok(contents) = std::fs::read(&self.config_path) else {
             return ReloadOutcome::ConfigReadFailed;
         };
-        let observed_sha256 = hex::encode(openssl::sha::sha256(&contents));
+        let observed_sha256 = sha256_hex(&contents);
         if observed_sha256 != expected_sha256 {
             return ReloadOutcome::ConfigContentMismatch {
                 expected_sha256: expected_sha256.to_owned(),
@@ -270,11 +271,70 @@ impl ReloadContext {
     }
 }
 
-fn is_sha256_hex(digest: &str) -> bool {
+/// Whether `digest` is 64 lowercase hexadecimal characters.
+pub fn is_sha256_hex(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The SHA-256 of `contents` in lowercase hexadecimal, as `expected_sha256`
+/// and `applied_sha256` carry it.
+pub fn sha256_hex(contents: &[u8]) -> String {
+    hex::encode(openssl::sha::sha256(contents))
+}
+
+/// The largest `PUT /config/reload` request body; a valid one is under 100
+/// bytes.
+const MAX_RELOAD_REQUEST_BYTES: usize = 4096;
+
+/// The `PUT /config/reload` request body.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReloadRequest {
+    /// SHA-256 of the exact config file bytes, in lowercase hexadecimal.
+    pub expected_sha256: String,
+}
+
+/// Reads a `ReloadRequest`, or returns `None` for a body that is too large,
+/// is not a JSON object, or has missing or unknown fields. The content type is
+/// not checked.
+pub async fn read_reload_request(mut body: Body) -> hyper::Result<Option<ReloadRequest>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk?;
+        if bytes.len() + chunk.len() > MAX_RELOAD_REQUEST_BYTES {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    // Serde also accepts a struct as a JSON array of its fields.
+    let is_object = bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+    Ok(is_object
+        .then(|| serde_json::from_slice(&bytes).ok())
+        .flatten())
+}
+
+/// The `PUT /config/reload` response: the serialized outcome with the HTTP
+/// status that the operator contract assigns to its code.
+pub fn reload_response(outcome: &ReloadOutcome) -> Response<Body> {
+    let status = match outcome {
+        ReloadOutcome::Reloaded { .. } | ReloadOutcome::Unchanged { .. } => StatusCode::OK,
+        ReloadOutcome::InvalidRequest | ReloadOutcome::InvalidConfig => StatusCode::BAD_REQUEST,
+        ReloadOutcome::RestartRequired { .. } | ReloadOutcome::RuntimeStateUncertain => {
+            StatusCode::CONFLICT
+        }
+        ReloadOutcome::ConfigContentMismatch { .. } => StatusCode::PRECONDITION_FAILED,
+        ReloadOutcome::ConfigReadFailed | ReloadOutcome::ApplyFailed => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(outcome).unwrap()))
+        .unwrap()
 }
 
 fn observe_overrides(
@@ -305,7 +365,9 @@ fn has_non_finite_float(value: &toml::Value) -> bool {
     }
 }
 
-fn supplied_fields(value: &toml::Value, path: &str, fields: &mut BTreeSet<String>) {
+/// Collects the dotted path of every table and value that a parsed config
+/// file supplies, including the empty root path.
+pub fn supplied_fields(value: &toml::Value, path: &str, fields: &mut BTreeSet<String>) {
     fields.insert(path.to_owned());
     if let toml::Value::Table(table) = value {
         for (key, value) in table {
@@ -398,7 +460,7 @@ mod tests {
     }
 
     fn sha256(contents: &[u8]) -> String {
-        hex::encode(openssl::sha::sha256(contents))
+        sha256_hex(contents)
     }
 
     #[test]

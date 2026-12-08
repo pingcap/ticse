@@ -2315,6 +2315,7 @@ name = "cloud_worker"
 version = "0.1.0"
 dependencies = [
  "api_version",
+ "arc-swap 1.7.1",
  "async-trait",
  "bincode",
  "bytes",

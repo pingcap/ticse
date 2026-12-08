@@ -55,6 +55,7 @@ mod storage_class;
 mod tenant_store_placement;
 mod transaction;
 mod unsafe_recover;
+mod worker_config_reload;
 mod write_sst;
 
 mod storage;

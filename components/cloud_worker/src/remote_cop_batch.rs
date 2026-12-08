@@ -649,7 +649,7 @@ async fn try_execute_remote_coprocessor_batch(
     let request_type = remote_cop_request_type(&top.request);
     let mut request_outcome = BatchRequestOutcomeGuard::new(request_type);
     let prepared = preflight_remote_coprocessor_batch(
-        &ctx.config.black_list,
+        &ctx.config_reloader.black_list(),
         top,
         decoded.children,
         Arc::clone(&body),

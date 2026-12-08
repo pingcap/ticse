@@ -175,7 +175,7 @@ impl Tikv for CopService {
             );
             return;
         };
-        if self.ctx.config.black_list.rejects_request(&req) {
+        if self.ctx.config_reloader.black_list().rejects_request(&req) {
             warn!("request rejected by blacklist"; "tag" => &tag);
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
             record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);

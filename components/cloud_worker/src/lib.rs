@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod common;
+pub mod config_reload;
 mod coprocessor_pool;
 mod encryption;
 mod error;
@@ -22,7 +23,7 @@ use std::{
     fmt, fs,
     future::Future,
     net::{IpAddr, SocketAddr},
-    path::{Path, PathBuf},
+    path::PathBuf,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -39,6 +40,7 @@ use ::memory_profile::{
 };
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use cloud_server::fatal;
+pub use config_reload::{CommandLineOverrides, StartupConfigSource, resolve_config};
 use dashmap::DashMap;
 use futures::future::join_all;
 use hyper::Method;
@@ -140,7 +142,11 @@ impl Future for ServerFuture {
 }
 
 // Entry for `tikv_worker` binary.
-pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: Arc<dyn PdClient>) {
+pub fn run_cloud_worker(
+    config: Config,
+    config_source: Option<StartupConfigSource>,
+    pd: Arc<dyn PdClient>,
+) {
     let worker_threads =
         SysQuota::cpu_cores_quota() * config.thread_pool_size_factor.clamp(1.0, 8.0);
     let thread_pool = Arc::new(AsyncSafeRuntime::new(
@@ -164,7 +170,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
     let _lifecycle_guard = lifecycle.close_on_drop();
     let (mut server, ctx, svc_handles) = start_server(
         config,
-        config_file_path,
+        config_source,
         thread_pool.clone(),
         worker_threads as usize,
         hyper_runtime.clone(),
@@ -216,11 +222,11 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
     shutdown_runtimes!(hyper_runtime, thread_pool);
 }
 
-// `config_file_path`: optional path to the config file which cloud_worker will
-// periodically reload config from it.
+// `config_source`: the config file the worker started from, if any, which
+// config reload and the native BR background reread read again.
 fn start_server(
     config: Config,
-    config_file_path: Option<PathBuf>,
+    config_source: Option<StartupConfigSource>,
     thread_pool: Arc<AsyncSafeRuntime>,
     threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
@@ -231,7 +237,7 @@ fn start_server(
     tikv_util::init_task_local_sync(|| {
         start_server_impl(
             config,
-            config_file_path,
+            config_source,
             thread_pool,
             threads_cnt,
             hyper_runtime,
@@ -244,7 +250,7 @@ fn start_server(
 
 fn start_server_impl(
     config: Config,
-    config_file_path: Option<PathBuf>,
+    config_source: Option<StartupConfigSource>,
     thread_pool: Arc<AsyncSafeRuntime>,
     threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
@@ -359,7 +365,16 @@ fn start_server_impl(
         master_key.clone(),
         config.clone(),
     ));
-    spawn_br_background_worker(br_manager.clone(), config_file_path, lifecycle.clone());
+    let config_reloader = Arc::new(config_reload::ConfigReloader::new(
+        &config,
+        config_source,
+        br_manager.clone(),
+    ));
+    spawn_br_background_worker(
+        br_manager.clone(),
+        config_reloader.clone(),
+        lifecycle.clone(),
+    );
     native_br::start_packed_backup_scheduler(br_manager.clone(), lifecycle.clone());
     native_br::start_dfs_gc_worker(
         br_manager.context.clone(),
@@ -535,6 +550,7 @@ fn start_server_impl(
         pd: pd.clone(),
         load_manager: load_manager.clone(),
         br_manager,
+        config_reloader,
         rep_scheduler,
         txn_chunk_handler,
         master_key,
@@ -783,7 +799,7 @@ pub struct CloudWorker {
     _lifecycle_guard: WorkerLifecycleGuard,
     lifecycle: WorkerLifecycle,
     config: Config,
-    config_file_path: Option<PathBuf>,
+    config_source: Option<StartupConfigSource>,
     thread_pool: Arc<AsyncSafeRuntime>,
     threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
@@ -801,7 +817,7 @@ pub struct CloudWorker {
 impl CloudWorker {
     pub fn new(
         config: Config,
-        config_file_path: Option<PathBuf>,
+        config_source: Option<StartupConfigSource>,
         threads_cnt: usize,
         pd: Arc<dyn PdClient>,
     ) -> Self {
@@ -829,7 +845,7 @@ impl CloudWorker {
             _lifecycle_guard: lifecycle_guard,
             lifecycle,
             config,
-            config_file_path,
+            config_source,
             thread_pool,
             threads_cnt,
             hyper_runtime,
@@ -852,7 +868,7 @@ impl CloudWorker {
 
         let (mut server, ctx, svc_handles) = start_server(
             self.config.clone(),
-            self.config_file_path.clone(),
+            self.config_source.clone(),
             self.thread_pool.clone(),
             self.threads_cnt,
             self.hyper_runtime.clone(),
@@ -954,6 +970,22 @@ impl CloudWorker {
     }
 
     #[cfg(feature = "testexport")]
+    /// Runs one native BR reread of the startup config file, as the
+    /// background worker does every minute.
+    pub fn reread_native_br_config(&self) {
+        let ctx = self.ctx.as_ref().expect("worker has not started");
+        ctx.config_reloader.reread_native_br(&mut None);
+    }
+
+    #[cfg(feature = "testexport")]
+    /// The speed of the global native BR restore rate limiter, in bytes per
+    /// second; infinite when disabled.
+    pub fn native_br_global_speed_limit(&self) -> f64 {
+        let ctx = self.ctx.as_ref().expect("worker has not started");
+        ctx.br_manager.context.global_speed_limit()
+    }
+
+    #[cfg(feature = "testexport")]
     pub fn random_force_shutdown(self, ratio: f64) {
         use rand::{Rng, thread_rng};
         let force = thread_rng().gen_bool(ratio);
@@ -963,17 +995,16 @@ impl CloudWorker {
 
 fn spawn_br_background_worker(
     br_manager: Arc<NativeBrManager>,
-    path: Option<PathBuf>,
+    config_reloader: Arc<config_reload::ConfigReloader>,
     lifecycle: WorkerLifecycle,
 ) {
     std::thread::Builder::new()
         .name("br-bg-worker".into())
         .spawn_wrapper(move || {
             info!("start br background worker");
+            let mut last_skipped_sha256 = None;
             while lifecycle.is_accepting() {
-                if let Some(path) = path.as_ref() {
-                    update_native_br_config(br_manager.clone(), path.as_path());
-                }
+                config_reloader.reread_native_br(&mut last_skipped_sha256);
 
                 br_manager.cleanup_expired_restores();
                 br_manager.prune_packed_backup_catalog();
@@ -984,16 +1015,6 @@ fn spawn_br_background_worker(
             }
         })
         .unwrap();
-}
-
-fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {
-    match std::fs::read(path) {
-        Ok(data) => match toml::from_slice::<Config>(&data) {
-            Ok(config) => br_manager.update_native_br_config(config.native_br),
-            Err(e) => error!("failed to parse config file {:?}", e),
-        },
-        Err(e) => error!("failed to read config file {:?}", e),
-    }
 }
 
 fn get_rg_config_from_pd(

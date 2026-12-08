@@ -36,9 +36,7 @@ use file_system::IoType;
 use flate2::{Compression, write::GzEncoder};
 use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
-    self, Body, Method, Request, Response, Server, StatusCode,
-    body::HttpBody,
-    header,
+    self, Body, Method, Request, Response, Server, StatusCode, header,
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue},
     server::{Builder as HyperBuilder, accept::Accept, conn::AddrIncoming},
     service::{make_service_fn, service_fn},
@@ -392,35 +390,6 @@ pub struct StatusServer {
     concurrency_manager: ConcurrencyManager,
     pd_client: Arc<dyn PdClient>,
     region_info_accessor: RegionInfoAccessor,
-}
-
-/// A valid `PUT /config/reload` body is under 100 bytes.
-const MAX_RELOAD_REQUEST_BYTES: usize = 4096;
-
-/// The `PUT /config/reload` request body.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReloadRequest {
-    /// SHA-256 of the exact config file bytes, in lowercase hexadecimal.
-    expected_sha256: String,
-}
-
-/// Reads a `ReloadRequest`, or `None` for a body that is too large, is not a
-/// JSON object, or has missing or unknown fields.
-async fn read_reload_request(mut body: Body) -> hyper::Result<Option<ReloadRequest>> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk?;
-        if bytes.len() + chunk.len() > MAX_RELOAD_REQUEST_BYTES {
-            return Ok(None);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    // Serde also accepts a struct as a JSON array of its fields.
-    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return Ok(None);
-    }
-    Ok(serde_json::from_slice(&bytes).ok())
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -820,13 +789,13 @@ impl StatusServer {
         })
     }
 
-    /// Handles `PUT /config/reload`, with the serialized `ReloadOutcome` as
-    /// the response body. The request content type is not checked.
+    /// Handles `PUT /config/reload`. See `ReloadContext::reload` for the
+    /// semantics and `config_reload::read_reload_request` for the request.
     async fn reload_config(
         ctx: StatusContext,
         req: Request<Body>,
     ) -> hyper::Result<Response<Body>> {
-        let outcome = match read_reload_request(req.into_body()).await? {
+        let outcome = match config_reload::read_reload_request(req.into_body()).await? {
             None => ReloadOutcome::InvalidRequest,
             Some(request) => {
                 let reload_context = ctx.reload_context.clone();
@@ -845,22 +814,7 @@ impl StatusServer {
                     })
             }
         };
-        let status = match outcome {
-            ReloadOutcome::Reloaded { .. } | ReloadOutcome::Unchanged { .. } => StatusCode::OK,
-            ReloadOutcome::InvalidRequest | ReloadOutcome::InvalidConfig => StatusCode::BAD_REQUEST,
-            ReloadOutcome::RestartRequired { .. } | ReloadOutcome::RuntimeStateUncertain => {
-                StatusCode::CONFLICT
-            }
-            ReloadOutcome::ConfigContentMismatch { .. } => StatusCode::PRECONDITION_FAILED,
-            ReloadOutcome::ConfigReadFailed | ReloadOutcome::ApplyFailed => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-        };
-        Ok(Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(serde_json::to_vec(&outcome).unwrap()))
-            .unwrap())
+        Ok(config_reload::reload_response(&outcome))
     }
 
     /// Collects a CPU profile, rejecting durations that overflow the deadline.

@@ -10,17 +10,16 @@ use std::{
 };
 
 use clap::{App, Arg, ArgMatches};
-use cloud_worker::Config;
+use cloud_worker::{CommandLineOverrides, Config, StartupConfigSource};
 use grpcio::EnvBuilder;
 use pd_client::RpcClient;
 use security::SecurityManager;
 use slog::Level;
-use slog_global::{error, info};
-use tikv_util::{config, config::ReadableDuration, sys::SysQuota};
+use slog_global::{error, info, warn};
+use tikv_util::{config::ReadableDuration, sys::SysQuota};
 
 use crate::metrics::CPU_CORES_QUOTA_GAUGE;
 
-const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
 const DEFAULT_LOG_LEVEL: Level = Level::Info;
 
 static VERSION_INFO: LazyLock<String> = LazyLock::new(|| {
@@ -178,26 +177,29 @@ fn main() {
         )
         .get_matches();
 
-    let mut config_file_path = None;
-    let mut config: Config = match matches.value_of_os("config") {
+    let command_line = command_line_overrides(&matches);
+    let (contents, config_source) = match matches.value_of_os("config") {
         Some(config_path) => {
             let path = PathBuf::from(config_path);
             info!("config path:{:?}", config_path);
-            config_file_path = Some(path.clone());
-            let data = match std::fs::read(path) {
+            let data = match std::fs::read(&path) {
                 Ok(data) => data,
                 Err(err) => {
                     error!("failed to read config file {:?}", err);
                     return;
                 }
             };
-            toml::from_slice(&data).unwrap()
+            let source = StartupConfigSource {
+                path,
+                command_line: command_line.clone(),
+            };
+            (String::from_utf8(data).unwrap(), Some(source))
         }
-        None => Config::default(),
+        None => (String::new(), None),
     };
-
-    override_from_args(&mut config, &matches);
-    prepare_data_dir(&mut config);
+    let resolved = cloud_worker::resolve_config(&contents, &command_line)
+        .unwrap_or_else(|err| panic!("{}", err));
+    let config = resolved.config;
     let log_level =
         tikv_util::logger::get_level_by_string(&config.log_level).unwrap_or(DEFAULT_LOG_LEVEL);
     if !config.log_file.is_empty() {
@@ -207,13 +209,10 @@ fn main() {
     } else if log_level != DEFAULT_LOG_LEVEL {
         init_logger(io::stdout(), log_level);
     }
-    config.dfs.override_from_env();
-    config.security.override_from_env();
-    // If zstd_compression_level is not set, set it to default value
-    if config.dfs.zstd_compression_level.is_empty() {
-        config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.to_string();
+    if !resolved.unknown_fields.is_empty() {
+        // Startup ignores them, but `PUT /config/reload` rejects the file.
+        warn!("config file has unknown fields"; "fields" => ?resolved.unknown_fields);
     }
-    config.validate().unwrap();
 
     let security_mgr = Arc::new(
         SecurityManager::new(&config.security)
@@ -234,7 +233,7 @@ fn main() {
         "config" => serde_json::to_string(&log_config).unwrap(),
     );
     config.memory.init();
-    cloud_worker::run_cloud_worker(config, config_file_path, pd);
+    cloud_worker::run_cloud_worker(config, config_source, pd);
     info!("TiKV worker exit");
 }
 
@@ -253,16 +252,6 @@ fn init_logger<W: 'static + io::Write + Send>(writer: W, level: Level) {
     slog_global::set_global(logger);
 }
 
-/// Preserve the working-directory fallback for tasks, but do not discover disk
-/// capacity there unless a data directory was explicitly configured.
-fn prepare_data_dir(config: &mut Config) {
-    if config.data_dir.is_empty() {
-        config.io_capacity.enabled = false;
-    }
-    config.data_dir = config::canonicalize_path(&config.data_dir)
-        .unwrap_or_else(|e| panic!("failed to canonicalize data dir: {:?}", e));
-}
-
 fn rename_by_timestamp(path: &Path) -> io::Result<PathBuf> {
     let mut new_path = path.parent().unwrap().to_path_buf();
     let mut new_fname = path.file_stem().unwrap().to_os_string();
@@ -276,72 +265,35 @@ fn rename_by_timestamp(path: &Path) -> io::Result<PathBuf> {
     Ok(new_path)
 }
 
-fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
-    if let Some(file) = matches.value_of("log-file") {
-        config.log_file = file.to_owned();
-    }
-
-    if let Some(addr) = matches.value_of("addr") {
-        config.addr = addr.to_owned();
-    }
-
-    if let Some(endpoints) = matches.values_of("pd-endpoints") {
-        config.pd.endpoints = endpoints.map(ToOwned::to_owned).collect();
-    }
-
-    if let Some(cacert) = matches.value_of("cacert") {
-        config.security.ca_path = cacert.to_owned();
-    }
-
-    if let Some(cert) = matches.value_of("cert") {
-        config.security.cert_path = cert.to_owned();
-    }
-
-    if let Some(key) = matches.value_of("key") {
-        config.security.key_path = key.to_owned();
-    }
-
-    if let Some(interval) = matches.value_of("interval") {
-        config.update_interval = ReadableDuration::secs(interval.parse().unwrap());
-    }
-
-    if let Some(register) = matches.value_of("register") {
-        config.register = register == "true";
-    }
-
-    if let Some(dir) = matches.value_of("data-dir") {
-        config.data_dir = dir.to_string();
-    }
-
-    if let Some(log_file) = matches.value_of("log-file") {
-        config.log_file = log_file.to_string();
-    }
-
-    if let Some(log_level) = matches.value_of("log-level") {
-        config.log_level = log_level.to_string();
-    }
-
-    if let Some(cop_addr) = matches.value_of("cop-addr") {
-        config.cop_addr = cop_addr.to_string();
-    }
-
-    if let Some(run_worker_scaler) = matches.value_of("run-worker-scaler") {
-        config.worker_scaler.run = run_worker_scaler == "true";
-    }
-
-    if let Some(report_wru) = matches.value_of("report-wru") {
-        // Routes to the deprecated top-level field so the CLI overrides both the
-        // old and new (`[load-data] report-wru`) config locations.
-        config.report_wru = Some(report_wru == "true");
-    }
-
-    if let Some(push_metrics_addr) = matches.value_of("push-metrics-addr") {
-        config.push_metrics_addr = push_metrics_addr.to_string();
-    }
-
-    if let Some(push_metrics_interval) = matches.value_of("push-metrics-interval") {
-        config.push_metrics_interval =
-            ReadableDuration::secs(push_metrics_interval.parse().unwrap());
+/// Collects the command-line settings that override the config file.
+fn command_line_overrides(matches: &ArgMatches<'_>) -> CommandLineOverrides {
+    let string = |name| matches.value_of(name).map(ToOwned::to_owned);
+    let boolean = |name| matches.value_of(name).map(|value| value == "true");
+    let seconds = |name| {
+        matches
+            .value_of(name)
+            .map(|value| ReadableDuration::secs(value.parse().unwrap()))
+    };
+    CommandLineOverrides {
+        addr: string("addr"),
+        log_file: string("log-file"),
+        log_level: string("log-level"),
+        pd_endpoints: matches
+            .values_of("pd-endpoints")
+            .map(|endpoints| endpoints.map(ToOwned::to_owned).collect()),
+        ca_path: string("cacert"),
+        cert_path: string("cert"),
+        key_path: string("key"),
+        // There is no `interval` argument, so `--update-interval` is ignored,
+        // as it has always been.
+        update_interval: seconds("interval"),
+        register: boolean("register"),
+        data_dir: string("data-dir"),
+        cop_addr: string("cop-addr"),
+        run_worker_scaler: boolean("run-worker-scaler"),
+        report_wru: boolean("report-wru"),
+        push_metrics_addr: string("push-metrics-addr"),
+        push_metrics_interval: seconds("push-metrics-interval"),
     }
 }
 
@@ -375,20 +327,5 @@ mod tests {
         assert_eq!(logged["dfs"]["azure"]["connection-string"], "[REDACTED]");
         assert_eq!(logged["dfs"]["azure"]["account-key"], "[REDACTED]");
         assert_eq!(logged["dfs"]["s3-bucket"], "worker-bucket");
-    }
-
-    #[test]
-    fn test_data_dir_preparation_gates_capacity_observer() {
-        let cwd = config::canonicalize_path(".").unwrap();
-        for (data_dir, enabled, expected) in
-            [("", true, false), (".", true, true), (".", false, false)]
-        {
-            let mut config = Config::default();
-            config.data_dir = data_dir.to_owned();
-            config.io_capacity.enabled = enabled;
-            prepare_data_dir(&mut config);
-            assert_eq!(config.data_dir, cwd);
-            assert_eq!(config.io_capacity.enabled, expected);
-        }
     }
 }

@@ -90,6 +90,7 @@ use tracker::{
 
 use crate::{
     CompactionStreamingConfig, Config,
+    config_reload::{ConfigReloader, ReloadOutcome},
     coprocessor_pool::{CoprocessorPoolHandle, ExecutionControl, ExecutionError},
     encryption::KeyspaceEncryptionInfoCache,
     load_data::{self, LoadDataManager},
@@ -109,6 +110,9 @@ pub(crate) struct Context {
     /// Close HTTP only after execution drains; until then it must still reject
     /// requests on direct URLs and reused connections.
     pub http_shutdown: CancellationToken,
+    /// The startup config. Settings that config reload changes must be read
+    /// from their live owners instead: `black_list` from `config_reloader`
+    /// and `native_br` from `br_manager`.
     pub config: Config,
     pub cluster_id: u64,
     pub block_size: usize,
@@ -119,6 +123,7 @@ pub(crate) struct Context {
     pub dfs: Arc<dyn Dfs>,
     pub load_manager: Arc<LoadDataManager>,
     pub br_manager: Arc<NativeBrManager>,
+    pub config_reloader: Arc<ConfigReloader>,
     pub rep_scheduler: Option<ReplicationScheduler>,
     pub txn_chunk_handler: Arc<TxnChunkHandler>,
     pub pd: Arc<dyn PdClient>,
@@ -255,6 +260,9 @@ where
                         // Liveness stays healthy while accepted work drains.
                         "/healthz" => http_response!(StatusCode::OK, "ok"),
                         "/readyz" => http_response!(StatusCode::OK, "ok"),
+                        "/config/reload" if req.method() == Method::PUT => {
+                            handle_config_reload(ctx, req).await
+                        }
                         "/compact" => handle_compaction(ctx, req).await,
                         path if path.starts_with("/cdc") => {
                             replication_worker::handle_cdc_request(ctx.rep_scheduler.as_ref(), req)
@@ -315,6 +323,32 @@ fn is_authorized(
         (method, path),
         (&Method::GET, "/healthz") | (&Method::GET, "/readyz") | (&Method::GET, "/metrics")
     ) || is_http_client_authorized(config, peer_identity)
+}
+
+/// Handles `PUT /config/reload`; see `ConfigReloader::reload`. The response
+/// body is the serialized `ReloadOutcome`, as on the `tikv-server` status
+/// server.
+async fn handle_config_reload(
+    ctx: Arc<Context>,
+    req: Request<Body>,
+) -> hyper::Result<hyper::Response<Body>> {
+    let outcome = match cloud_server::config_reload::read_reload_request(req.into_body()).await? {
+        None => ReloadOutcome::InvalidRequest,
+        Some(request) => {
+            let config_reloader = ctx.config_reloader.clone();
+            // Reading the file and validation block.
+            ctx.thread_pool
+                .spawn_blocking(move || config_reloader.reload(&request.expected_sha256))
+                .await
+                // A panic may have stopped it while applying; a cancelled task
+                // never ran, but cannot be told apart here.
+                .unwrap_or_else(|_| {
+                    error!("config reload task did not complete");
+                    ReloadOutcome::RuntimeStateUncertain
+                })
+        }
+    };
+    Ok(cloud_server::config_reload::reload_response(&outcome))
 }
 
 /// Reject before request-body reads or resource acquisition, keeping liveness
@@ -1143,7 +1177,7 @@ async fn handle_remote_coprocessor(
     );
     REMOTE_COPR_RANGE_COUNT_HISTOGRAM.observe(cop_req.get_ranges().len() as f64);
     let tag = get_cop_req_tag(&cop_req);
-    if ctx.config.black_list.rejects_request(&cop_req) {
+    if ctx.config_reloader.black_list().rejects_request(&cop_req) {
         warn!("request rejected by blacklist"; "tag" => &tag);
         outcome.record_failure(RemoteCopFailureType::black_list);
         return http_response!(http::StatusCode::FORBIDDEN, "rejected");
@@ -2015,6 +2049,7 @@ mod tests {
                 (Method::GET, "/api/v1/backups", false),
                 (Method::POST, "/coprocessor", false),
                 (Method::POST, "/compact", false),
+                (Method::PUT, "/config/reload", false),
                 (Method::PUT, "/load_data", false),
                 (Method::PUT, "/txn_chunk", false),
                 (Method::PUT, "/cdc/unsafe_recover", false),

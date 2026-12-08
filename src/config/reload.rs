@@ -21,6 +21,7 @@
 
 use std::collections::BTreeSet;
 
+use serde::Serialize;
 use serde_json::Value;
 
 use super::TikvConfig;
@@ -41,14 +42,26 @@ pub fn changed_fields(
     current: &TikvConfig,
     candidate: &TikvConfig,
 ) -> Result<Vec<String>, ComparisonError> {
+    changed_serialized_fields(current, candidate, is_atomic_setting)
+}
+
+/// Compares the serialized representation of any config type with the rules
+/// of [`changed_fields`]. `is_atomic` names the object-valued settings that
+/// are reported as a whole, so that caller-controlled map keys never appear
+/// in the returned paths.
+pub fn changed_serialized_fields<T: Serialize>(
+    current: &T,
+    candidate: &T,
+    is_atomic: fn(&str) -> bool,
+) -> Result<Vec<String>, ComparisonError> {
     let old = comparison_value(current)?;
     let new = comparison_value(candidate)?;
     let mut fields = BTreeSet::new();
-    compare_values(&old, &new, "", &mut fields);
+    compare_values(&old, &new, "", is_atomic, &mut fields);
     Ok(fields.into_iter().collect())
 }
 
-fn comparison_value(config: &TikvConfig) -> Result<Value, ComparisonError> {
+fn comparison_value<T: Serialize>(config: &T) -> Result<Value, ComparisonError> {
     // Do not use get_encoder(), Debug, or redacted_for_logging() here.
     serde_json::to_value(config).map_err(|_| ComparisonError)
 }
@@ -62,11 +75,17 @@ fn is_atomic_setting(path: &str) -> bool {
     )
 }
 
-fn compare_values(old: &Value, new: &Value, path: &str, fields: &mut BTreeSet<String>) {
+fn compare_values(
+    old: &Value,
+    new: &Value,
+    path: &str,
+    is_atomic: fn(&str) -> bool,
+    fields: &mut BTreeSet<String>,
+) {
     if old == new {
         return;
     }
-    if !is_atomic_setting(path) {
+    if !is_atomic(path) {
         if let (Value::Object(old), Value::Object(new)) = (old, new) {
             for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
                 let child = if path.is_empty() {
@@ -78,6 +97,7 @@ fn compare_values(old: &Value, new: &Value, path: &str, fields: &mut BTreeSet<St
                     old.get(key).unwrap_or(&Value::Null),
                     new.get(key).unwrap_or(&Value::Null),
                     &child,
+                    is_atomic,
                     fields,
                 );
             }

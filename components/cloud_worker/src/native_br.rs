@@ -896,6 +896,11 @@ impl BrContext {
         }
     }
 
+    #[cfg(feature = "testexport")]
+    pub(crate) fn global_speed_limit(&self) -> f64 {
+        self.global_limiter.speed_limit()
+    }
+
     fn update_global_limiter(&self, rate_cfg: &native_br::limiter::RateLimitConfig) {
         let new_speed = if rate_cfg.enable && rate_cfg.max_throughput.0 > 0 {
             rate_cfg.max_throughput.0 as f64
