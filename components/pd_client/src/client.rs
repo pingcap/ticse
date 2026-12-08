@@ -67,7 +67,7 @@ fn ttl_to_seconds_ceil(ttl: Duration) -> i64 {
     i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
-fn map_set_global_gc_barrier_grpc_error(err: grpcio::Error) -> Error {
+fn map_unimplemented_grpc_error(err: grpcio::Error) -> Error {
     let err = Error::Grpc(err);
     if grpc_error_is_unimplemented(&err) {
         Error::Incompatible
@@ -116,17 +116,6 @@ fn decode_set_global_gc_barrier_response(
     Ok(TimeStamp::from(info.get_barrier_ts()))
 }
 
-fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
-    match err {
-        grpcio::Error::RpcFailure(status)
-            if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED =>
-        {
-            Error::Incompatible
-        }
-        err => Error::Grpc(err),
-    }
-}
-
 /// Owns cancellation as well as transport decoding. Dropping a pending
 /// capability probe or the store's task must cancel the underlying RPC
 /// immediately.
@@ -149,7 +138,7 @@ impl futures::Stream for GcStatesReceiver {
         match std::pin::Pin::new(&mut self.0).poll_next(cx) {
             Poll::Ready(Some(Ok(response))) => Poll::Ready(Some(decode_gc_states(response))),
             Poll::Ready(Some(Err(error))) => {
-                Poll::Ready(Some(Err(map_get_all_keyspaces_gc_states_error(error))))
+                Poll::Ready(Some(Err(map_unimplemented_grpc_error(error))))
             }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
@@ -175,10 +164,7 @@ impl futures::Stream for KeyspacesReceiver {
     ) -> std::task::Poll<Option<Self::Item>> {
         std::pin::Pin::new(&mut self.0).poll_next(cx).map(|item| {
             item.map(|response| {
-                let mut response = response.map_err(|err| match Error::Grpc(err) {
-                    err if grpc_error_is_unimplemented(&err) => Error::Incompatible,
-                    err => err,
-                })?;
+                let mut response = response.map_err(map_unimplemented_grpc_error)?;
                 check_resp_header(response.get_header())?;
                 Ok(response.take_keyspaces().into())
             })
@@ -209,17 +195,6 @@ fn decode_gc_states(
             }
         })
         .collect()
-}
-
-fn map_load_keyspace_by_id_error(err: grpcio::Error) -> Error {
-    match err {
-        grpcio::Error::RpcFailure(status)
-            if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED =>
-        {
-            Error::Incompatible
-        }
-        err => Error::Grpc(err),
-    }
 }
 
 fn should_fallback_to_get_all_keyspaces(err: &Error) -> bool {
@@ -502,7 +477,7 @@ impl RpcClient {
                 let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
                 keyspace_client.load_keyspace_by_id_opt(&req, option)
             },
-            map_load_keyspace_by_id_error,
+            map_unimplemented_grpc_error,
         )?;
         if resp.get_header().has_error()
             && resp.get_header().get_error().get_type() == ErrorType::EntryNotFound
@@ -1421,7 +1396,7 @@ impl PdClient for RpcClient {
                 inner
                     .client_stub
                     .watch_gc_states_opt(&req, inner.target_info().call_option())
-                    .map_err(map_get_all_keyspaces_gc_states_error)?
+                    .map_err(map_unimplemented_grpc_error)?
             };
             Ok(Box::pin(GcStatesReceiver(receiver)) as crate::GcStatesStream)
         })
@@ -1471,9 +1446,7 @@ impl PdClient for RpcClient {
                     })
             };
             Box::pin(async move {
-                let resp = handler
-                    .await
-                    .map_err(map_get_all_keyspaces_gc_states_error)?;
+                let resp = handler.await.map_err(map_unimplemented_grpc_error)?;
                 PD_REQUEST_HISTOGRAM_VEC
                     .with_label_values(&["get_all_keyspaces_gc_states"])
                     .observe(duration_to_sec(start_time.saturating_elapsed()));
@@ -1599,9 +1572,7 @@ impl PdClient for RpcClient {
                     .set_global_gc_barrier_async_opt(&req, call_option_inner(&inner))
             };
             Box::pin(async move {
-                let resp = handler?
-                    .await
-                    .map_err(map_set_global_gc_barrier_grpc_error)?;
+                let resp = handler?.await.map_err(map_unimplemented_grpc_error)?;
                 PD_REQUEST_HISTOGRAM_VEC
                     .with_label_values(&["set_global_gc_barrier"])
                     .observe(duration_to_sec(begin.saturating_elapsed()));
@@ -2170,15 +2141,15 @@ mod tests {
     }
 
     #[test]
-    fn test_global_gc_barrier_transport_errors() {
+    fn test_map_unimplemented_grpc_error() {
         let status = |code| GrpcError::RpcFailure(RpcStatus::new(code));
-        let err = map_set_global_gc_barrier_grpc_error(status(RpcStatusCode::UNIMPLEMENTED));
+        let err = map_unimplemented_grpc_error(status(RpcStatusCode::UNIMPLEMENTED));
         assert!(matches!(err, Error::Incompatible));
         assert!(!err.retryable());
         assert_eq!(err.error_code(), error_code::pd::INCOMPATIBLE);
 
         for code in [RpcStatusCode::UNAVAILABLE, RpcStatusCode::UNKNOWN] {
-            let err = map_set_global_gc_barrier_grpc_error(status(code));
+            let err = map_unimplemented_grpc_error(status(code));
             assert!(matches!(&err, Error::Grpc(GrpcError::RpcFailure(s)) if s.code() == code));
             assert!(err.retryable());
         }
@@ -2344,62 +2315,6 @@ mod tests {
             },
         );
         assert_eq!(req.get_approximate_ia_kv_size(), 100);
-    }
-
-    #[test]
-    fn test_get_all_keyspaces_gc_states_unimplemented_is_incompatible() {
-        let err = GrpcError::RpcFailure(RpcStatus::with_message(
-            RpcStatusCode::UNIMPLEMENTED,
-            "unknown method GetAllKeyspacesGCStates".to_owned(),
-        ));
-
-        assert!(matches!(
-            map_get_all_keyspaces_gc_states_error(err),
-            Error::Incompatible
-        ));
-    }
-
-    #[test]
-    fn test_get_all_keyspaces_gc_states_keeps_other_grpc_errors() {
-        let err = GrpcError::RpcFailure(RpcStatus::with_message(
-            RpcStatusCode::UNAVAILABLE,
-            "temporary unavailable".to_owned(),
-        ));
-
-        match map_get_all_keyspaces_gc_states_error(err) {
-            Error::Grpc(GrpcError::RpcFailure(status)) => {
-                assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
-            }
-            err => panic!("unexpected error: {:?}", err),
-        }
-    }
-
-    #[test]
-    fn test_load_keyspace_by_id_unimplemented_is_incompatible() {
-        let err = GrpcError::RpcFailure(RpcStatus::with_message(
-            RpcStatusCode::UNIMPLEMENTED,
-            "unknown method LoadKeyspaceByID".to_owned(),
-        ));
-
-        assert!(matches!(
-            map_load_keyspace_by_id_error(err),
-            Error::Incompatible
-        ));
-    }
-
-    #[test]
-    fn test_load_keyspace_by_id_keeps_other_grpc_errors() {
-        let err = GrpcError::RpcFailure(RpcStatus::with_message(
-            RpcStatusCode::UNAVAILABLE,
-            "temporary unavailable".to_owned(),
-        ));
-
-        match map_load_keyspace_by_id_error(err) {
-            Error::Grpc(GrpcError::RpcFailure(status)) => {
-                assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
-            }
-            err => panic!("unexpected error: {:?}", err),
-        }
     }
 
     #[test]
