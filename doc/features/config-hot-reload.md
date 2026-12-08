@@ -98,7 +98,23 @@ as `tikv-worker` startup resolves it: defaults, the file, the command-line
 flags, the data directory canonicalization, the `DFS_*`, `CA_PATH`,
 `CERT_PATH`, `KEY_PATH` and master-key environment variables, and validation.
 Unlike startup, reload rejects a file with unknown fields as `invalid_config`,
-so a misspelled setting is never reset to its default.
+so a misspelled setting is never reset to its default; this includes keys of a
+`security.encryption` master key table that its `type` does not read.
+Validation rejects, at startup too, an `addr` that is not a socket address, a
+`dfs.zstd-compression-level` that is not an integer, a zero
+`native-br.restore-coarse-split-regions-factor` or `online-snapshot-*-concurrency`,
+and a non-finite `thread-pool-size-factor` or
+`native-br.restore-concurrency-per-core`, so such a file is `invalid_config`
+rather than `restart_required`. WRU reporting is compared by its effective
+value, the deprecated top-level `report-wru` if set (by the file or
+`--report-wru`), otherwise `[load-data] report-wru`, and reported as
+`load-data.report-wru`; a masked edit, or moving the value between the two
+fields, is `unchanged`.
+
+An explicit `[schema-manager] dir = ""` now means a new temporary directory,
+like an omitted `dir`, because a serialized default config writes it. Before,
+it read and wrote the schema files in the working directory; such a deployment
+must set `dir = "."` before upgrading.
 
 Settings applied at runtime:
 
@@ -121,10 +137,24 @@ and the native BR backup settings, `instant-backup-timeout`,
 concurrency limit, and the object cache).
 
 The worker also rereads the file every minute and applies it when it changes
-only the live `native-br` settings above, as it did before this endpoint
-existed. The reread uses the same resolution and lock as reload: it never
-applies a file that changes any other setting, or part of such a file, so a
-file rejected with `restart_required` stays unapplied until a restart. Because
+only the live `native-br` settings above. The reread uses the same resolution
+and lock as reload: it never applies a file that changes any other setting, or
+part of such a file, so a file rejected with `restart_required` stays
+unapplied until a restart.
+
+Before this endpoint existed, the reread passed the whole `native-br` section
+of any parsable file to the BR manager and ignored every other change. When
+upgrading, publish native BR changes as follows:
+
+- Only live `native-br` settings: applied by the reread, as before.
+- Live `native-br` settings with a black list change: send `PUT
+  /config/reload`; the reread skips the file.
+- `native-br` settings with any restart-only setting: publish the live
+  settings in a separate file first, or restart. This includes
+  `instant-backup-timeout` and `restore-cache-for-decompressed-wal-chunks`,
+  which the old reread partially applied (new lightweight backup retries and
+  new restores) and which now need a restart even alone.
+- A file with unknown fields or an invalid value: fix it; the reread skips it. Because
 the reread can apply native BR changes first, a later reload of that file
 returns `unchanged`. A panic while applying a reload leaves the worker
 returning `runtime_state_uncertain`; restart it.

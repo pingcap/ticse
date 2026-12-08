@@ -1065,10 +1065,7 @@ fn init_load_data_config(
         load_data_config.building_worker_num = worker_num;
     }
 
-    // Prefer the deprecated top-level `report-wru` when present for backward
-    // compatibility, otherwise use the canonical `[load-data] report-wru`.
-    let report_wru = config.report_wru.unwrap_or(load_data.report_wru);
-    let rg_config = if report_wru {
+    let rg_config = if config.effective_report_wru() {
         let rg_config = get_rg_config_from_pd(pd_client, runtime)
             .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
         info!("get rg config from pd: {:?}", rg_config);
@@ -1474,6 +1471,16 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        // Startup binds this address and panics if it does not parse.
+        self.addr
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| "addr must be a socket address")?;
+        // A non-finite factor is clamped to an unintended thread count, and
+        // config comparison cannot tell infinities apart.
+        if !self.thread_pool_size_factor.is_finite() {
+            return Err("thread-pool-size-factor must be finite".into());
+        }
+        self.native_br.validate()?;
         coprocessor_pool::pool_config(
             self.coprocessor_fairness,
             1,
@@ -1552,6 +1559,12 @@ impl Config {
     // Metadata stays in memory for both disk and memory segment stores.
     fn meta_file_cache_size(&self) -> u64 {
         self.cop_block_cache_size.0 / 4
+    }
+
+    /// Whether load data tasks report WRU: the deprecated top-level
+    /// `report-wru` when present, otherwise `[load-data] report-wru`.
+    pub fn effective_report_wru(&self) -> bool {
+        self.report_wru.unwrap_or(self.load_data.report_wru)
     }
 
     pub fn is_remote_cop_enabled(&self) -> bool {

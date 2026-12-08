@@ -1429,6 +1429,36 @@ impl Default for NativeBrConfig {
 }
 
 impl NativeBrConfig {
+    /// Rejects values that fail every restore task that reads them: a zero
+    /// split factor divides by zero, and zero online snapshot concurrency fails
+    /// each online snapshot. A non-finite concurrency per core sizes the
+    /// restore concurrency limit to an unintended value, and config comparison
+    /// cannot tell infinities apart.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        for (name, value) in [
+            (
+                "restore-coarse-split-regions-factor",
+                self.restore_coarse_split_regions_factor,
+            ),
+            (
+                "online-snapshot-capture-concurrency",
+                self.online_snapshot_capture_concurrency,
+            ),
+            (
+                "online-snapshot-placement-concurrency",
+                self.online_snapshot_placement_concurrency,
+            ),
+        ] {
+            if value == 0 {
+                return Err(format!("native-br.{name} must be positive"));
+            }
+        }
+        if !self.restore_concurrency_per_core.is_finite() {
+            return Err("native-br.restore-concurrency-per-core must be finite".to_owned());
+        }
+        Ok(())
+    }
+
     fn object_cache_average_item_size(&self) -> u64 {
         if self.restore_cache_for_decompressed_wal_chunks {
             self.wal_chunk_target_file_size.0

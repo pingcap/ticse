@@ -30,7 +30,7 @@ use test_cloud_server::{ServerCluster, TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF};
 use tikv::coprocessor::{
     REQ_TYPE_ANALYZE, REQ_TYPE_DAG, remote_dispatcher::encode_remote_cop_request,
 };
-use tikv_util::config::ReadableSize;
+use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use crate::alloc_node_id;
 
@@ -365,6 +365,87 @@ fn test_tikv_worker_reload_applies_native_br_rate_limit_and_analyze_black_list()
             serde_json::json!(["native-br.restore-concurrency-per-core"])
         );
         assert_eq!(fixture.worker.native_br_global_speed_limit(), 30.0 * MIB);
+        config.native_br.restore_concurrency_per_core = 1.0;
+        config.native_br.restore_rate_limit.max_throughput = ReadableSize::mb(30);
+
+        // Native BR settings that the background reread used to apply, but
+        // whose consumers are built at startup, need a restart, alone or
+        // together with live settings; the reread skips them too.
+        for legacy in [
+            |config: &mut Config| {
+                config.native_br.instant_backup_timeout = ReadableDuration::minutes(7)
+            },
+            |config: &mut Config| config.native_br.restore_cache_for_decompressed_wal_chunks = true,
+        ] {
+            let mut alone = config.clone();
+            legacy(&mut alone);
+            let mut with_live = alone.clone();
+            with_live.native_br.restore_rate_limit.max_throughput = ReadableSize::mb(50);
+            for file in [alone, with_live] {
+                let digest = fixture.publish(&file);
+                fixture.worker.reread_native_br_config();
+                let (status, body) = fixture.reload(&client, &digest).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert_eq!(body["code"], "restart_required");
+                assert_eq!(fixture.worker.native_br_global_speed_limit(), 30.0 * MIB);
+            }
+        }
+
+        // A file that changes live native BR settings together with the black
+        // list is skipped by the reread and applied by a reload.
+        config.native_br.restore_rate_limit.max_throughput = ReadableSize::mb(60);
+        config.black_list.analyze.keyspace_ids.clear();
+        let digest = fixture.publish(&config);
+        fixture.worker.reread_native_br_config();
+        assert_eq!(fixture.worker.native_br_global_speed_limit(), 30.0 * MIB);
+        let (status, body) = fixture.reload(&client, &digest).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["code"], "reloaded");
+        assert_eq!(fixture.worker.native_br_global_speed_limit(), 60.0 * MIB);
+        assert!(
+            !fixture
+                .black_list_rejects(&client, REQ_TYPE_ANALYZE, BLOCKED_KEYSPACE)
+                .await
+        );
+
+        // Files that the worker could not run are invalid, not restart
+        // candidates, and nothing in them is applied: a split factor that
+        // restores divide by, an address and a compression level that startup
+        // parses, and a misspelled master key field.
+        let mut live = config.clone();
+        live.black_list.analyze.keyspace_ids = vec![BLOCKED_KEYSPACE];
+        live.native_br.restore_rate_limit.max_throughput = ReadableSize::mb(70);
+        let mut zero_split_factor = live.clone();
+        zero_split_factor
+            .native_br
+            .restore_coarse_split_regions_factor = 0;
+        let mut bad_addr = live.clone();
+        bad_addr.addr = "not-an-address".to_owned();
+        let mut bad_compression = live.clone();
+        bad_compression.dfs.zstd_compression_level = "high".to_owned();
+        let mut invalid_files: Vec<_> = [zero_split_factor, bad_addr, bad_compression]
+            .iter()
+            .map(|file| toml::to_string(file).unwrap())
+            .collect();
+        let mut misspelled_master_key = toml::Value::try_from(&live).unwrap();
+        misspelled_master_key["security"]["encryption"]["previous-master-key"]
+            .as_table_mut()
+            .unwrap()
+            .insert("paht".to_owned(), "/k".into());
+        invalid_files.push(toml::to_string(&misspelled_master_key).unwrap());
+        for contents in invalid_files {
+            let digest = fixture.publish_raw(&contents);
+            let (status, body) = fixture.reload(&client, &digest).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}\n{contents}");
+            assert_eq!(body, serde_json::json!({ "code": "invalid_config" }));
+            fixture.worker.reread_native_br_config();
+            assert_eq!(fixture.worker.native_br_global_speed_limit(), 60.0 * MIB);
+            assert!(
+                !fixture
+                    .black_list_rejects(&client, REQ_TYPE_ANALYZE, BLOCKED_KEYSPACE)
+                    .await
+            );
+        }
     });
     fixture.worker.shutdown();
     cluster.stop();

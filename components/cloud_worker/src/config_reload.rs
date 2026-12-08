@@ -35,6 +35,11 @@ use crate::{Config, native_br::NativeBrManager, remote_cop::BlackListConfigWithR
 
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
 
+/// The canonical WRU setting, which the deprecated top-level `report-wru`
+/// overrides.
+const LOAD_DATA_REPORT_WRU: &str = "load-data.report-wru";
+const DEPRECATED_REPORT_WRU: &str = "report-wru";
+
 /// Black list settings, read by every remote coprocessor request.
 const BLACK_LIST: &str = "black-list";
 
@@ -176,6 +181,7 @@ pub fn resolve_config(
         .map_err(|err| ResolutionError::Parse(err.to_string()))?;
     let supplied: toml::Value =
         toml::from_str(contents).map_err(|err| ResolutionError::Parse(err.to_string()))?;
+    unknown_fields.extend(unknown_master_key_fields(&supplied, &config)?);
     let mut file_fields = BTreeSet::new();
     supplied_fields(&supplied, "", &mut file_fields);
 
@@ -191,6 +197,12 @@ pub fn resolve_config(
     if config.dfs.zstd_compression_level.is_empty() {
         config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.to_string();
     }
+    // Startup panics on a level that is not an integer.
+    if config.dfs.zstd_compression_level.parse::<i32>().is_err() {
+        return Err(ResolutionError::Validation(
+            "dfs.zstd-compression-level must be an integer".to_owned(),
+        ));
+    }
     config
         .validate()
         .map_err(|err| ResolutionError::Validation(err.to_string()))?;
@@ -198,9 +210,19 @@ pub fn resolve_config(
     let mut overrides = BTreeSet::new();
     for (before, after, source) in override_stages {
         // Names are matched literally, as `tikv-server` reload does.
-        for field in changed_fields(&before, &after).map_err(|_| ResolutionError::Comparison)? {
-            if file_fields.contains(&field) {
-                overrides.insert(OverrideDiagnostic { field, source });
+        let changed =
+            changed_setting_fields(&before, &after).map_err(|_| ResolutionError::Comparison)?;
+        for field in changed {
+            // The deprecated field masks the canonical one as well.
+            let masked = if field == DEPRECATED_REPORT_WRU {
+                vec![LOAD_DATA_REPORT_WRU.to_owned(), field]
+            } else {
+                vec![field]
+            };
+            for field in masked {
+                if file_fields.contains(&field) {
+                    overrides.insert(OverrideDiagnostic { field, source });
+                }
             }
         }
     }
@@ -209,6 +231,36 @@ pub fn resolve_config(
         unknown_fields,
         overrides: overrides.into_iter().collect(),
     })
+}
+
+/// Keys of the `security.encryption` master key tables that the selected key
+/// type does not read. `serde_ignored` cannot see them: the tables are
+/// internally tagged enums, which buffer their content before choosing a
+/// variant. The known keys are those the parsed variant serializes.
+fn unknown_master_key_fields(
+    supplied: &toml::Value,
+    config: &Config,
+) -> Result<Vec<String>, ResolutionError> {
+    let encryption = &config.security.encryption;
+    let mut unknown = Vec::new();
+    for (name, parsed) in [
+        ("master-key", &encryption.master_key),
+        ("previous-master-key", &encryption.previous_master_key),
+    ] {
+        let Some(table) = supplied
+            .get("security")
+            .and_then(|security| security.get("encryption"))
+            .and_then(|encryption| encryption.get(name))
+            .and_then(toml::Value::as_table)
+        else {
+            continue;
+        };
+        let known = serde_json::to_value(parsed).map_err(|_| ResolutionError::Comparison)?;
+        for key in table.keys().filter(|key| known.get(key.as_str()).is_none()) {
+            unknown.push(format!("security.encryption.{name}.{key}"));
+        }
+    }
+    Ok(unknown)
 }
 
 /// Preserves the working-directory fallback for tasks, but does not discover
@@ -222,17 +274,35 @@ fn prepare_data_dir(config: &mut Config) -> Result<(), String> {
     Ok(())
 }
 
-/// The serialized settings that differ, by dotted path, plus the deprecated
-/// `report-wru`, which is not serialized but still overrides
-/// `load-data.report-wru`.
-fn changed_fields(current: &Config, candidate: &Config) -> Result<Vec<String>, ComparisonError> {
+/// The settings that differ, by dotted path: the serialized settings plus the
+/// deprecated `report-wru`, which is not serialized. Used to find the file
+/// settings that an override masks.
+fn changed_setting_fields(
+    current: &Config,
+    candidate: &Config,
+) -> Result<Vec<String>, ComparisonError> {
     let mut fields: BTreeSet<_> = changed_serialized_fields(current, candidate, |path| {
         path == "security.master-key.encryption-context"
     })?
     .into_iter()
     .collect();
     if current.report_wru != candidate.report_wru {
-        fields.insert("report-wru".to_owned());
+        fields.insert(DEPRECATED_REPORT_WRU.to_owned());
+    }
+    Ok(fields.into_iter().collect())
+}
+
+/// The settings whose effective values differ, by dotted path. WRU reporting
+/// is compared by its effective value and reported as
+/// `load-data.report-wru`, so that an edit masked by the deprecated field or
+/// the command line, or a move between the two fields, changes nothing.
+fn changed_fields(current: &Config, candidate: &Config) -> Result<Vec<String>, ComparisonError> {
+    let mut fields: BTreeSet<_> = changed_setting_fields(current, candidate)?
+        .into_iter()
+        .filter(|field| field != DEPRECATED_REPORT_WRU && field != LOAD_DATA_REPORT_WRU)
+        .collect();
+    if current.effective_report_wru() != candidate.effective_report_wru() {
+        fields.insert(LOAD_DATA_REPORT_WRU.to_owned());
     }
     Ok(fields.into_iter().collect())
 }
@@ -567,15 +637,138 @@ mod tests {
     }
 
     #[test]
-    fn test_changed_fields_include_unserialized_report_wru() {
+    fn test_changed_fields_compare_effective_report_wru() {
         let current = resolve("");
         let candidate = resolve("report-wru = true\n[black-list.analyze]\nkeyspace-ids = [7]\n");
         assert_eq!(
             changed_fields(&current, &candidate),
             Ok(vec![
                 "black-list.analyze.keyspace-ids".to_owned(),
-                "report-wru".to_owned(),
+                LOAD_DATA_REPORT_WRU.to_owned(),
             ])
         );
+        // Moving the setting between the deprecated and the canonical field,
+        // or dropping a deprecated field equal to the default, changes nothing.
+        let moved = resolve("[load-data]\nreport-wru = true\n");
+        assert_eq!(
+            changed_fields(&candidate, &moved).unwrap(),
+            ["black-list.analyze.keyspace-ids"]
+        );
+        assert_eq!(
+            changed_fields(&current, &resolve("report-wru = false\n")),
+            Ok(vec![])
+        );
+        // A canonical edit masked by the deprecated field changes nothing.
+        let masked = resolve("report-wru = false\n[load-data]\nreport-wru = true\n");
+        assert_eq!(changed_fields(&current, &masked), Ok(vec![]));
+    }
+
+    #[test]
+    fn test_command_line_report_wru_masks_canonical_field() {
+        let command_line = CommandLineOverrides {
+            report_wru: Some(false),
+            ..Default::default()
+        };
+        let current = resolve_config("", &command_line).unwrap();
+        let text = "[load-data]\nreport-wru = true\n[black-list.analyze]\nkeyspace-ids = [7]\n";
+        let candidate = resolve_config(text, &command_line).unwrap();
+        assert!(!candidate.config.effective_report_wru());
+        assert_eq!(
+            changed_fields(&current.config, &candidate.config).unwrap(),
+            ["black-list.analyze.keyspace-ids"]
+        );
+        assert_eq!(
+            candidate.overrides,
+            [OverrideDiagnostic {
+                field: LOAD_DATA_REPORT_WRU.to_owned(),
+                source: OverrideSource::CommandLine,
+            }]
+        );
+        let candidate = resolve_config("report-wru = true\n", &command_line).unwrap();
+        assert_eq!(
+            candidate.overrides,
+            [OverrideDiagnostic {
+                field: DEPRECATED_REPORT_WRU.to_owned(),
+                source: OverrideSource::CommandLine,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_resolution_rejects_values_that_startup_or_restore_cannot_use() {
+        for text in [
+            "addr = 'not-an-address'\n",
+            "addr = 'localhost:19000'\n",
+            "[dfs]\nzstd-compression-level = 'high'\n",
+            "thread-pool-size-factor = inf\n",
+            "[native-br]\nrestore-coarse-split-regions-factor = 0\n",
+            "[native-br]\nonline-snapshot-capture-concurrency = 0\n",
+            "[native-br]\nonline-snapshot-placement-concurrency = 0\n",
+            "[native-br]\nrestore-concurrency-per-core = inf\n",
+            "[native-br]\nrestore-concurrency-per-core = -inf\n",
+            "[native-br]\nrestore-concurrency-per-core = nan\n",
+        ] {
+            assert!(
+                matches!(
+                    resolve_config(text, &CommandLineOverrides::default()),
+                    Err(ResolutionError::Validation(_))
+                ),
+                "{}",
+                text
+            );
+        }
+        let resolved = resolve(
+            "addr = '127.0.0.1:1'\n[dfs]\nzstd-compression-level = '3'\n\
+             [native-br]\nrestore-coarse-split-regions-factor = 1\n\
+             online-snapshot-capture-concurrency = 1\n\
+             online-snapshot-placement-concurrency = 1\n\
+             restore-concurrency-per-core = 0.5\n",
+        );
+        assert_eq!(resolved.dfs.zstd_compression_level, "3");
+        assert_eq!(resolved.native_br.restore_concurrency_per_core, 0.5);
+    }
+
+    #[test]
+    fn test_unknown_master_key_fields_are_reported_for_the_selected_type() {
+        let unknown = |text: &str| {
+            resolve_config(text, &CommandLineOverrides::default())
+                .unwrap()
+                .unknown_fields
+        };
+        for text in [
+            "",
+            "[security.encryption.master-key]\ntype = 'plaintext'\n",
+            "[security.encryption.master-key]\ntype = 'file'\npath = '/k'\n",
+            "[security.encryption.previous-master-key]\ntype = 'kms'\nkey-id = 'a'\n\
+             region = 'b'\nendpoint = 'c'\nvendor = 'd'\n",
+        ] {
+            assert!(unknown(text).is_empty(), "{}", text);
+        }
+        assert_eq!(
+            unknown("[security.encryption.master-key]\ntype = 'plaintext'\npath = '/k'\n"),
+            ["security.encryption.master-key.path"]
+        );
+        assert_eq!(
+            unknown("[security.encryption.master-key]\ntype = 'file'\npaht = '/k'\n"),
+            ["security.encryption.master-key.paht"]
+        );
+        assert_eq!(
+            unknown(
+                "[security.encryption.previous-master-key]\ntype = 'kms'\nkey-id = 'a'\n\
+                 key = 'b'\n[black-list.analyze]\nkeyspace-ids = [7]\n"
+            ),
+            ["security.encryption.previous-master-key.key"]
+        );
+    }
+
+    #[test]
+    fn test_explicit_empty_schema_dir_resolves_as_the_default() {
+        // A serialized default config writes `dir = ""`, so an explicit empty
+        // directory must mean a new temporary directory, like the default.
+        assert!(resolve("").schema_manager.dir.as_os_str().is_empty());
+        let explicit = resolve("[schema-manager]\ndir = ''\n");
+        assert!(explicit.schema_manager.dir.as_os_str().is_empty());
+        let cwd = resolve("[schema-manager]\ndir = '.'\n");
+        assert_eq!(cwd.schema_manager.dir, PathBuf::from("."));
     }
 }
