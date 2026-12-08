@@ -145,40 +145,7 @@ pub fn init_gc_barrier(pd_client: &dyn PdClient) -> Result<u64> {
             info!(
                 "PD does not support automatic barrier timestamp selection (pre-#11623 Nextgen PD), fall back to legacy service safe point"
             );
-            let candidate = init_legacy_service_safe_point(pd_client)?;
-            confirm_native_gc_barrier(pd_client, candidate)
-        }
-        Err(err) => Err(Error::PdError(err)),
-    }
-}
-
-// A legacy Nextgen response can acknowledge a write it did not apply if the
-// keyspace that blocked the write became disabled while PD handled the request.
-fn confirm_native_gc_barrier(pd_client: &dyn PdClient, candidate: u64) -> Result<u64> {
-    if candidate > 0 {
-        update_gc_barrier(pd_client, candidate)?;
-        return Ok(candidate);
-    }
-
-    match block_on(pd_client.set_global_gc_barrier(
-        BACKUP_GC_BARRIER_ID.to_owned(),
-        TimeStamp::zero(),
-        BACKUP_GC_BARRIER_TTL,
-    )) {
-        Ok(ts) => {
-            if ts.is_zero() {
-                warn!(
-                    "set_global_gc_barrier(0) returned 0; PD may not support automatic selection"
-                );
-            }
-            Ok(ts.into_inner())
-        }
-        Err(pd_client::Error::Incompatible) => {
-            info!(
-                "set_global_gc_barrier is incompatible/unimplemented, fall back to legacy service safe point"
-            );
-            update_legacy_service_safe_point(pd_client, 0).map_err(Error::PdError)?;
-            Ok(0)
+            init_legacy_service_safe_point(pd_client)
         }
         Err(err) => Err(Error::PdError(err)),
     }
@@ -1075,9 +1042,7 @@ mod tests {
     }
 
     struct LegacyNextgenPd {
-        inner: TestPdClient,
         max_txn_safe_point: u64,
-        legacy_gc_safe_point: u64,
         native_requests: Mutex<Vec<u64>>,
         legacy_writes: Mutex<Vec<u64>>,
     }
@@ -1085,9 +1050,7 @@ mod tests {
     impl LegacyNextgenPd {
         fn new(max_txn_safe_point: u64) -> Self {
             Self {
-                inner: bootstrapped_pd(),
                 max_txn_safe_point,
-                legacy_gc_safe_point: max_txn_safe_point,
                 native_requests: Mutex::default(),
                 legacy_writes: Mutex::default(),
             }
@@ -1121,7 +1084,7 @@ mod tests {
         }
 
         fn get_gc_safe_point(&self) -> PdFuture<u64> {
-            Box::pin(futures::future::ok(self.legacy_gc_safe_point))
+            Box::pin(futures::future::ok(self.max_txn_safe_point))
         }
 
         fn update_service_safe_point(
@@ -1132,31 +1095,9 @@ mod tests {
         ) -> PdFuture<()> {
             assert_eq!(id, BACKUP_GC_BARRIER_ID);
             assert_eq!(ttl, BACKUP_GC_BARRIER_TTL);
-            assert_eq!(ts.into_inner(), self.legacy_gc_safe_point);
+            assert_eq!(ts.into_inner(), self.max_txn_safe_point);
             self.legacy_writes.lock().unwrap().push(ts.into_inner());
-            // Simulate a G2 legacy response acknowledging the requested timestamp
-            // without writing the barrier after a keyspace becomes disabled.
             Box::pin(futures::future::ok(()))
-        }
-
-        fn get_min_tso(&self) -> PdFuture<TimeStamp> {
-            self.inner.get_min_tso()
-        }
-
-        fn get_tso(&self) -> PdFuture<TimeStamp> {
-            self.inner.get_tso()
-        }
-
-        fn get_cluster_id(&self) -> pd_client::Result<u64> {
-            self.inner.get_cluster_id()
-        }
-
-        fn get_all_stores_async(&self, exclude_tombstone: bool) -> PdFuture<Vec<Store>> {
-            self.inner.get_all_stores_async(exclude_tombstone)
-        }
-
-        fn alloc_id(&self) -> pd_client::Result<u64> {
-            self.inner.alloc_id()
         }
     }
 
@@ -1169,105 +1110,6 @@ mod tests {
             Err(Error::PdError(PdError::GlobalGcBarrierBehindTxnSafePoint { requested, .. }))
                 if requested == TimeStamp::from(41)
         ));
-    }
-
-    #[test]
-    fn test_g2_init_confirms_barrier_via_native_rpc_after_legacy_fallback() {
-        use std::{convert::Infallible, net::TcpListener};
-
-        use hyper::{
-            Response, Server,
-            service::{make_service_fn, service_fn},
-        };
-
-        let mut pd = LegacyNextgenPd::new(50);
-        pd.max_txn_safe_point = 51;
-        let is_confirmation_error = |err| {
-            matches!(
-                err,
-                Error::PdError(PdError::GlobalGcBarrierBehindTxnSafePoint { requested, .. })
-                    if requested == TimeStamp::from(50)
-            )
-        };
-        assert!(is_confirmation_error(init_gc_barrier(&pd).unwrap_err()));
-        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 50]);
-        assert_eq!(*pd.legacy_writes.lock().unwrap(), [50]);
-
-        // Route store capture and DFS PUT to the same mock so both can be counted.
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let observed_calls = calls.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let server = runtime.spawn(async move {
-            let service = make_service_fn(move |_| {
-                let calls = observed_calls.clone();
-                async move {
-                    Ok::<_, Infallible>(service_fn(move |req: Request<Body>| {
-                        let path = req.uri().path();
-                        calls
-                            .lock()
-                            .unwrap()
-                            .push((req.method().clone(), path.to_owned()));
-                        let body = if path == "/rfengine/backup" {
-                            let mut meta = StoreBackupMeta::new();
-                            meta.set_store_id(1);
-                            Body::from(meta.write_to_bytes().unwrap())
-                        } else {
-                            Body::empty()
-                        };
-                        futures::future::ok::<_, Infallible>(Response::new(body))
-                    }))
-                }
-            });
-            Server::from_tcp(listener)
-                .unwrap()
-                .serve(service)
-                .await
-                .unwrap();
-        });
-        let mut store = Store::new();
-        store.set_id(1);
-        store.set_status_address(addr.to_string());
-        pd.inner.put_store(store).unwrap();
-        pd.inner.set_group_tso(0, 100);
-
-        let mut etcd = empty_etcd_server();
-        let (host, port) = etcd.bind_addrs().next().unwrap();
-        let mut config = BackupConfig {
-            dfs: DFSConfig {
-                s3_endpoint: format!("http://{addr}"),
-                s3_bucket: "g2-confirmation".to_owned(),
-                s3_region: "local".to_owned(),
-                s3_key_id: "admin".to_owned(),
-                s3_secret_key: "admin".to_owned(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        config.pd.endpoints = vec![format!("{host}:{port}")];
-        let err = backup_cluster(
-            config,
-            "unconfirmed.meta".to_owned(),
-            &pd,
-            Some(ClusterBackupMeta::new()),
-        )
-        .unwrap_err();
-        assert!(is_confirmation_error(err));
-        assert!(
-            calls.lock().unwrap().is_empty(),
-            "unexpected store or DFS requests"
-        );
-        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 50, 0, 50]);
-        assert_eq!(*pd.legacy_writes.lock().unwrap(), [50, 50]);
-        server.abort();
-        block_on(etcd.shutdown()).unwrap();
-
-        pd.max_txn_safe_point = 50;
-        assert_eq!(init_gc_barrier(&pd).unwrap(), 50);
-        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 50, 0, 50, 0, 50]);
-        assert_eq!(*pd.legacy_writes.lock().unwrap(), [50, 50, 50]);
     }
 
     fn assert_confirmed_lease(lease: Option<BarrierLease>, expected_ts: u64) -> Deadline {
@@ -1286,10 +1128,10 @@ mod tests {
     #[test]
     fn test_cron_g2_renews_natively_then_reinitializes_when_behind() {
         let mut pd = LegacyNextgenPd::new(100);
-        // Init uses the legacy API to select a candidate and confirms it natively.
+        // The initial Set(0) is behind maxT, so init uses the legacy API.
         let ts = init_gc_barrier(&pd).unwrap();
         assert_eq!(ts, 100);
-        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 100]);
+        assert_eq!(*pd.native_requests.lock().unwrap(), [0]);
         assert_eq!(*pd.legacy_writes.lock().unwrap(), [100]);
         let previous_deadline = Deadline::from_now(BACKUP_GC_BARRIER_TTL / 2);
         let mut lease = Some(BarrierLease::confirmed(ts, previous_deadline));
@@ -1298,18 +1140,14 @@ mod tests {
         assert_eq!(renewed_ts, 100);
         assert_eq!(assert_confirmed_lease(lease, renewed_ts), renewed_deadline);
         assert!(renewed_deadline.inner() > previous_deadline.inner());
-        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 100, 100]);
+        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 100]);
         assert_eq!(*pd.legacy_writes.lock().unwrap(), [100]);
 
         pd.max_txn_safe_point = 110;
-        pd.legacy_gc_safe_point = 110;
         let (repinned_ts, _) = pin_or_renew_gc_barrier(&pd, &mut lease).unwrap();
         assert_eq!(repinned_ts, 110);
         assert!(lease.is_none());
-        assert_eq!(
-            *pd.native_requests.lock().unwrap(),
-            [0, 100, 100, 100, 0, 110]
-        );
+        assert_eq!(*pd.native_requests.lock().unwrap(), [0, 100, 100, 0]);
         assert_eq!(*pd.legacy_writes.lock().unwrap(), [100, 110]);
     }
 

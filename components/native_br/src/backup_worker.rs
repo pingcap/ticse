@@ -1083,24 +1083,12 @@ mod tests {
                 assert_confirmed_barrier(&runner, 100),
                 old_renewed_at + TTL / 2
             );
-            let expected_native_requests: &[u64] = match generation {
-                PdGeneration::PreAutomaticSelection => &[0, 50, 100, 100],
-                PdGeneration::Starter | PdGeneration::Nextgen => &[0, 100, 100],
-            };
-            assert_eq!(
-                *pd.native_requests.lock().unwrap(),
-                expected_native_requests
-            );
+            assert_eq!(*pd.native_requests.lock().unwrap(), [0, 100, 100]);
             match generation {
                 PdGeneration::Starter | PdGeneration::PreAutomaticSelection => {
                     {
                         let legacy = pd.legacy.lock().unwrap();
-                        let expected_legacy_writes: &[u64] = match generation {
-                            PdGeneration::PreAutomaticSelection => &[50, 50, 100, 100],
-                            PdGeneration::Starter => &[50, 100, 100],
-                            PdGeneration::Nextgen => unreachable!(),
-                        };
-                        assert_eq!(legacy.writes, expected_legacy_writes);
+                        assert_eq!(legacy.writes, [50, 100, 100]);
                         assert_eq!(legacy.native_br, Some((100, TTL + TTL / 2)));
                     }
                     if matches!(generation, PdGeneration::PreAutomaticSelection) {
