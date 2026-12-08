@@ -454,6 +454,7 @@ mod tests {
         const SLOW: &str = "evict-slow-store-scheduler";
         const TREND: &str = "evict-slow-trend-scheduler";
         const AGGREGATE: &str = "/pd/api/v1/scheduler-config";
+        const EXPLICIT_LIST: &str = "/pd/api/v1/scheduler-config/evict-leader-scheduler/list";
         let rt = Runtime::new().unwrap();
         let pd = Arc::new(TestPdClient::new(171, false));
         let (_server, ctl) = control(&rt, &pd);
@@ -472,6 +473,19 @@ mod tests {
             })
         };
 
+        let calls = |path: &str| {
+            pd.control
+                .rl()
+                .requests
+                .iter()
+                .filter(|p| p.as_str() == path)
+                .count()
+        };
+        pd.set_evict_leader_stores(&[4]);
+        assert!(read(4).unwrap().unwrap().is_evicting(4));
+        assert_eq!((calls(AGGREGATE), calls(EXPLICIT_LIST)), (0, 1));
+        pd.set_evict_leader_stores(&[]);
+
         for aggregate in [false, true] {
             // A live scheduling service can supersede the persisted list.
             let install = |slow: Value, trend: Value| {
@@ -489,6 +503,9 @@ mod tests {
                     persisted.insert(name.into(), value);
                 }
                 if aggregate {
+                    if let Some(explicit) = persisted.get(EVICT_LEADER) {
+                        current[EVICT_LEADER] = explicit.clone();
+                    }
                     pd.control
                         .wl()
                         .responses
@@ -500,12 +517,33 @@ mod tests {
             assert!(read(1).unwrap().unwrap().accepts_leader);
             pd.set_evict_leader_stores(&[4]);
             install(json!([2, 5]), json!({"evict-by-trend-stores": [3, 5]}));
+            pd.control.wl().requests.clear();
             for id in 1..=5 {
                 let policy = read(id).unwrap().unwrap();
                 assert_eq!(policy.accepts_leader, id == 1);
                 for target in [1, 2, 3, 4, 5, 99] {
                     assert_eq!(policy.is_evicting(target), (2..=5).contains(&target));
                 }
+            }
+
+            assert_eq!(calls(AGGREGATE), 5);
+            assert_eq!(calls(EXPLICIT_LIST), if aggregate { 0 } else { 5 });
+
+            if aggregate {
+                // The scheduler list and aggregate can race a removal or an update.
+                let reject = |snapshot| {
+                    pd.control
+                        .wl()
+                        .responses
+                        .insert(AGGREGATE.into(), (StatusCode::OK, snapshot));
+                    read(1).unwrap_err();
+                };
+                let mut snapshot = pd.control.rl().responses[AGGREGATE].1.clone();
+                snapshot.as_object_mut().unwrap().remove(EVICT_LEADER);
+                reject(snapshot.clone());
+                snapshot[EVICT_LEADER] = json!({"store-id-ranges": null});
+                reject(snapshot);
+                assert_eq!(calls(EXPLICIT_LIST), 0);
             }
 
             for bad in [
@@ -527,15 +565,7 @@ mod tests {
                     );
                 }
                 read(1).unwrap_err();
-                assert_eq!(
-                    pd.control
-                        .rl()
-                        .requests
-                        .iter()
-                        .filter(|p| p.as_str() == AGGREGATE)
-                        .count(),
-                    1
-                );
+                assert_eq!(calls(AGGREGATE), 1);
             } else {
                 pd.control.wl().stall_scheduler_config_rpc = true;
                 assert!(matches!(

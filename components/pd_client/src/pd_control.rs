@@ -437,20 +437,11 @@ impl PdControl {
     ) -> Result<Option<IaLeaderTransferPolicy>> {
         let schedulers = self.list_schedulers(None).await?;
         let policy: LeaderSchedulingPolicy = self.client.get(PD_CONFIG_PATH).await?;
-        let mut evicted = self.slow_store_evictions(pd, &schedulers).await?;
-        if schedulers.iter().any(|s| s.name == EVICT_LEADER_SCHEDULER) {
-            let config: EvictLeaderConfig = self
-                .client
-                .get(format!(
-                    "pd/api/v1/scheduler-config/{EVICT_LEADER_SCHEDULER}/list"
-                ))
-                .await?;
-            evicted.extend(config.stores.into_keys());
-        }
+        let evicted = self.leader_evictions(pd, &schedulers).await?;
         Ok(policy.for_store(store, evicted))
     }
 
-    async fn slow_store_evictions(
+    async fn leader_evictions(
         &self,
         pd: &dyn PdClient,
         schedulers: &[Scheduler],
@@ -463,21 +454,50 @@ impl PdControl {
         .copied()
         .filter(|(name, _)| schedulers.iter().any(|s| s.name == *name))
         .collect();
+        // Only the independent scheduling service exposes an aggregate config.
+        // Read it when a slow scheduler needs it; it also includes explicit evictions.
+        let aggregate: Option<HashMap<String, serde_json::Value>> = if installed.is_empty() {
+            None
+        } else {
+            let (status, body) = self
+                .client
+                .request_with_status("pd/api/v1/scheduler-config", Method::GET, None)
+                .await?;
+            match status {
+                s if s.is_success() => Some(serde_json::from_slice(&body)?),
+                StatusCode::NOT_FOUND => None,
+                _ => {
+                    return Err(
+                        HttpClientError::Http(status, body.to_str_lossy().into_owned()).into(),
+                    );
+                }
+            }
+        };
         let mut evicted = HashSet::new();
+        if schedulers.iter().any(|s| s.name == EVICT_LEADER_SCHEDULER) {
+            let config: EvictLeaderConfig = match &aggregate {
+                Some(configs) => EvictLeaderConfig::deserialize(
+                    configs.get(EVICT_LEADER_SCHEDULER).ok_or_else(|| {
+                        Error::PdOtherError(format!("missing {EVICT_LEADER_SCHEDULER} config"))
+                    })?,
+                )?,
+                None => {
+                    self.client
+                        .get(format!(
+                            "pd/api/v1/scheduler-config/{EVICT_LEADER_SCHEDULER}/list"
+                        ))
+                        .await?
+                }
+            };
+            evicted.extend(config.stores.into_keys());
+        }
         if installed.is_empty() {
             return Ok(evicted);
         }
-        // Both per-scheduler /list handlers omit live eviction IDs. The
-        // independent scheduling service keeps them in its own config store.
-        let (status, body) = self
-            .client
-            .request_with_status("pd/api/v1/scheduler-config", Method::GET, None)
-            .await?;
-        let configs: HashMap<String, serde_json::Value> = match status {
-            s if s.is_success() => serde_json::from_slice(&body)?,
-            StatusCode::NOT_FOUND => {
-                // Monolithic PD has no aggregate route. Its schedulers persist
-                // their eviction lists in PD's cluster-scoped configuration.
+        let configs = match aggregate {
+            Some(configs) => configs,
+            None => {
+                // Monolithic PD persists slow eviction IDs that its /list handlers omit.
                 let cluster_id = pd.get_cluster_id().map_err(|e| Error::Other(e.into()))?;
                 let mut req = LoadGlobalConfigRequest::default();
                 req.set_config_path(format!("/pd/{cluster_id}/scheduler_config"));
@@ -492,9 +512,6 @@ impl PdControl {
                 .into_iter()
                 .map(|(name, bytes)| Ok((name, serde_json::from_slice(&bytes)?)))
                 .collect::<Result<_>>()?
-            }
-            _ => {
-                return Err(HttpClientError::Http(status, body.to_str_lossy().into_owned()).into());
             }
         };
         for (name, field) in installed {
