@@ -111,6 +111,37 @@ pub const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
 const IA_LEADER_RETURN_CTX: &[u8] = b"ia-leader-return";
 const IA_LEADER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Local election history survives stepping down, but expires with the peer.
+struct IaReturnBackoff {
+    elected_at: StdInstant,
+    step: usize,
+}
+
+impl IaReturnBackoff {
+    const MULTIPLIERS: [u32; 4] = [1, 5, 30, 120];
+
+    fn delay(&self, cfg: &Config) -> Duration {
+        let max = cfg.ia_sticky_leader_max_return_delay.0;
+        Self::MULTIPLIERS.get(self.step).map_or(max, |factor| {
+            cfg.ia_sticky_leader_return_delay
+                .0
+                .saturating_mul(*factor)
+                .min(max)
+        })
+    }
+
+    fn record_election(&mut self, now: StdInstant, cfg: &Config) {
+        let window = cfg.ia_sticky_leader_max_return_delay.0 / 2;
+        self.step = if now.duration_since(self.elected_at) <= self.delay(cfg).saturating_add(window)
+        {
+            (self.step + 1).min(Self::MULTIPLIERS.len())
+        } else {
+            0
+        };
+        self.elected_at = now;
+    }
+}
+
 /// Identifies the most recently issued transfer. Multiple proposals and their
 /// lock-fence replies can overlap within a single Raft term.
 pub(super) struct PendingLeaderTransfer {
@@ -692,6 +723,7 @@ pub(crate) struct Peer {
     /// Start of the current leader tenure or its most recent explicit transfer
     /// request. A failed PD transfer also gets time to finish or be retried.
     pub(super) ia_return_wait_since: Option<StdInstant>,
+    ia_return_backoff: Option<Box<IaReturnBackoff>>,
     /// Runtime-only state used by the cold-region scheduling policy.
     cold_state: ColdPeerState,
     /// Whether current Region metadata needs one more PD heartbeat attempt
@@ -849,6 +881,7 @@ impl Peer {
             last_ready_role: StateRole::Follower,
             pending_leader_transfer: None,
             ia_return_wait_since: None,
+            ia_return_backoff: None,
             leader_missing_time: Some(Instant::now()),
             cold_state: ColdPeerState::Regular,
             region_meta_heartbeat_pending: false,
@@ -2127,7 +2160,28 @@ impl Peer {
                 self.clear_in_memory_pessimistic_locks();
             }
             self.pending_leader_transfer = None;
-            self.ia_return_wait_since = (ss.raft_state == StateRole::Leader).then(StdInstant::now);
+            if ss.raft_state == StateRole::Leader {
+                let now = StdInstant::now();
+                self.ia_return_wait_since = Some(now);
+                if ctx.cfg.enable_ia_sticky_leader
+                    && self.has_ia_policy()
+                    && preferred_ia_leader(self.region()).is_some_and(|p| p.id != self.peer_id())
+                {
+                    match &mut self.ia_return_backoff {
+                        Some(backoff) => backoff.record_election(now, &ctx.cfg),
+                        None => {
+                            self.ia_return_backoff = Some(Box::new(IaReturnBackoff {
+                                elected_at: now,
+                                step: 0,
+                            }))
+                        }
+                    }
+                } else {
+                    self.ia_return_backoff = None;
+                }
+            } else {
+                self.ia_return_wait_since = None;
+            }
             self.last_ready_role = ss.raft_state;
             match ss.raft_state {
                 StateRole::Leader => {
@@ -5277,6 +5331,20 @@ impl Peer {
         Ok(Either::Left(propose_index))
     }
 
+    /// Explicit PD requests renew the base grace period without counting as an
+    /// election.
+    pub(super) fn ia_return_delay_elapsed(&self, cfg: &Config) -> bool {
+        let Some(since) = self.ia_return_wait_since else {
+            return false;
+        };
+        let now = StdInstant::now();
+        now.duration_since(since) >= cfg.ia_sticky_leader_return_delay.0
+            && self
+                .ia_return_backoff
+                .as_ref()
+                .is_none_or(|b| now.duration_since(b.elected_at) >= b.delay(cfg))
+    }
+
     pub(crate) fn has_ia_policy(&self) -> bool {
         self.get_store()
             .shard_meta
@@ -6584,6 +6652,30 @@ mod tests {
         assert!(!pd.accepts(3, 8, current, 12));
         assert!(pd.accepts(3, 8, &[], 12));
         assert!(pd.accepts(3, 8, TRANSFER_LEADER_COMMAND_REPLY_CTX, 12));
+    }
+
+    #[test]
+    fn test_ia_return_backoff_caps_and_resets_after_a_quiet_window() {
+        let mut cfg = Config::default();
+        let mut backoff = IaReturnBackoff {
+            elected_at: StdInstant::now(),
+            step: 0,
+        };
+        for minutes in [1, 5, 30, 120, 120] {
+            let delay = Duration::from_secs(minutes * 60);
+            assert_eq!(backoff.delay(&cfg), delay);
+            // A re-election exactly one observation window after the scheduled return still
+            // counts.
+            backoff.record_election(backoff.elected_at + delay + Duration::from_secs(3600), &cfg);
+        }
+        cfg.ia_sticky_leader_max_return_delay.0 = Duration::from_secs(20 * 60);
+        let capped = backoff.delay(&cfg);
+        assert_eq!(capped, Duration::from_secs(20 * 60));
+        backoff.record_election(
+            backoff.elected_at + capped + capped / 2 + Duration::from_nanos(1),
+            &cfg,
+        );
+        assert_eq!(backoff.delay(&cfg), cfg.ia_sticky_leader_return_delay.0);
     }
 
     #[test]

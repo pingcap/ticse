@@ -490,6 +490,7 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
         conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
         conf.raft_store.enable_ia_sticky_leader = true;
         conf.raft_store.ia_sticky_leader_return_delay = ReadableDuration(RETURN_DELAY);
+        conf.raft_store.ia_sticky_leader_max_return_delay = ReadableDuration::secs(12);
     })
     .pd(pd_wrapper)
     .build();
@@ -636,7 +637,9 @@ fn test_ia_sticky_leader_returns_after_restart_and_eviction() {
         .find(|id| *id != home.store_id && *id != other.store_id)
         .unwrap();
     pd.set_slow_store_evictions(&[third]);
-    cluster.transfer_leader(region, other.clone());
+    // PD sends the Region back to the same peer just after it returned. Its
+    // second tenure must outlast the base delay even though home is eligible.
+    assert_pd_transfer_holds(&cluster, region, &other);
     wait_home(&cluster);
     pd.set_slow_store_evictions(&[other.store_id, home.store_id]);
     assert_pd_transfer_holds(&cluster, region, &other);

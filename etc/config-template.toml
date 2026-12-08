@@ -587,6 +587,9 @@
 # enable-ia-sticky-leader = false
 ## Minimum time after election or an explicit transfer request before returning.
 # ia-sticky-leader-return-delay = "1m"
+## Cap on voluntary return backoff for repeated elections on the same IA peer.
+## The observation window is half this cap. The cap must be at least the base return delay.
+# ia-sticky-leader-max-return-delay = "2h"
 
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
 ## Requires restart and a PD version supporting WatchGCStates. When enabled,

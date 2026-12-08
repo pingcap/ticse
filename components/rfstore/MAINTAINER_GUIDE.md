@@ -1226,7 +1226,12 @@ largest FarmHash fingerprint of its little-endian Region and Store IDs.
 Normal PD transfers run immediately. A new leader waits at least
 `ia-sticky-leader-return-delay` before a maintenance or cold Region tick
 can initiate a return.
-An explicit transfer request restarts that wait so its handshake can finish.
+Each non-preferred IA peer remembers its last election locally across terms.
+Re-election within the previous return delay plus half the configured maximum
+advances the delay through 1, 5, 30 and 120 times the base, then the maximum.
+Every step is capped by `ia-sticky-leader-max-return-delay` (default 2h).
+A later election or peer restart starts at the base. A PD transfer request
+renews only the base grace period; PD can transfer leadership during backoff.
 PD transfers retain priority over rate-limited return probes. Queued returns are
 paced at up to 32 probes per second per source Store. Each requires a recent
 eviction check on both Stores and unchanged term and membership. The cache-ready

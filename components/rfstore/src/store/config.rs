@@ -809,6 +809,9 @@ pub struct Config {
     /// Minimum quiet period after election or an explicit leader transfer
     /// request.
     pub ia_sticky_leader_return_delay: ReadableDuration,
+    /// Caps the return delay after repeated elections on the same non-preferred
+    /// IA peer.
+    pub ia_sticky_leader_max_return_delay: ReadableDuration,
 
     #[online_config(submodule)]
     pub cold_region: ColdRegionConfig,
@@ -966,6 +969,7 @@ impl Default for Config {
             raft_log_gc_no_kv_count: 4,
             enable_ia_sticky_leader: false,
             ia_sticky_leader_return_delay: ReadableDuration::minutes(1),
+            ia_sticky_leader_max_return_delay: ReadableDuration::hours(2),
             cold_region: ColdRegionConfig::default(),
             min_pending_apply_region_count: 10,
             store_busy_apply_check_window: ReadableDuration::hours(3),
@@ -1354,6 +1358,11 @@ impl Config {
                 "raftstore.ia-sticky-leader-return-delay must be positive"
             ));
         }
+        if self.ia_sticky_leader_max_return_delay.0 < self.ia_sticky_leader_return_delay.0 {
+            return Err(box_err!(
+                "raftstore.ia-sticky-leader-max-return-delay must be at least ia-sticky-leader-return-delay"
+            ));
+        }
         if self.raft_log_gc_threshold < 1 {
             return Err(box_err!(
                 "raft log gc threshold must >= 1, not {}",
@@ -1602,6 +1611,27 @@ mod tests {
 
         assert_eq!(cfg.apply_batch_system, default_cfg.apply_batch_system);
         assert_eq!(cfg.store_batch_system, default_cfg.store_batch_system);
+    }
+
+    #[test]
+    fn test_ia_max_return_delay_must_cover_the_base_delay() {
+        let mut cfg: Config = toml::from_str("ia-sticky-leader-max-return-delay = '30s'").unwrap();
+        let validate = |cfg: &mut Config| {
+            cfg.validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+        };
+        assert!(
+            validate(&mut cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("ia-sticky-leader-max-return-delay")
+        );
+        cfg.ia_sticky_leader_max_return_delay = cfg.ia_sticky_leader_return_delay;
+        validate(&mut cfg).unwrap();
     }
 
     #[test]

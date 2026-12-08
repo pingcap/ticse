@@ -2833,10 +2833,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn ia_return_candidate(&self) -> Option<&metapb::Peer> {
         if !self.ctx.cfg.enable_ia_sticky_leader
             || !self.peer.is_leader()
-            || self
-                .peer
-                .ia_return_wait_since
-                .is_none_or(|since| since.elapsed() < self.ctx.cfg.ia_sticky_leader_return_delay.0)
+            || !self.peer.ia_return_delay_elapsed(&self.ctx.cfg)
             || self.peer.raft_group.raft.lead_transferee.is_some()
             || self.peer.raft_group.raft.has_pending_conf()
             || self.peer.is_splitting()
