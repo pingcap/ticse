@@ -2662,7 +2662,6 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub gc: GcConfig,
 
-    // TODO: load-based split is not supported in next-gen yet.
     #[online_config(submodule)]
     pub split: SplitConfig,
 
