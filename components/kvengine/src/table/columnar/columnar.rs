@@ -1001,7 +1001,9 @@ impl ColumnBuffer {
 
     pub(crate) fn push_null(&mut self) {
         self.push_zero();
-        self.nulls.push(1);
+        if self.nullable {
+            self.nulls.push(1);
+        }
     }
 
     pub(crate) fn push_zero(&mut self) {
