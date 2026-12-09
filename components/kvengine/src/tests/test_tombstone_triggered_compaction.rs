@@ -31,7 +31,7 @@ use crate::{
         BIT_DELETE, ChecksumType, SnapVersion,
         columnar::ColumnarLevels,
         file::InMemFile,
-        sstable::{BlockCache, L0Builder, L0Table, SsTable},
+        sstable::{BlockCache, L0Builder, L0Table, SsTable, builder::Builder},
     },
     test_engine::new_test_engine_opt_with_custom_options,
     tests::{DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, TestEngine},
@@ -50,6 +50,14 @@ fn new_engine_with_ratio(ratio: f64) -> TestEngine {
     engine
 }
 
+fn sst_builder(engine: &TestEngine, id: u64) -> Builder {
+    let block_size = engine.opts.table_builder_options.block_size;
+    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
+    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
+
+    Builder::new(id, block_size, comp_tp, comp_lvl, ChecksumType::Crc32, None)
+}
+
 /// Build a single-version SST mixing PUT and DELETE records: `tomb_every`
 /// of 1 = all tombstones, 2 = 50%, 0 = none. Every entry is stamped with
 /// `max_ts`.
@@ -61,18 +69,7 @@ fn build_sst_with_tombs(
     max_ts: u64,
     tomb_every: usize,
 ) -> SsTable {
-    let block_size = engine.opts.table_builder_options.block_size;
-    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
-    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
-
-    let mut builder = table::sstable::builder::Builder::new(
-        id,
-        block_size,
-        comp_tp,
-        comp_lvl,
-        ChecksumType::Crc32,
-        None,
-    );
+    let mut builder = sst_builder(engine, id);
     for i in begin..end {
         let key = engine.key_builder.i_to_inner_key(i);
         let is_tomb = tomb_every > 0 && i % tomb_every == 0;
@@ -84,6 +81,10 @@ fn build_sst_with_tombs(
         };
         builder.add(key.as_ref(), &val, None).unwrap();
     }
+    finish_sst(engine, id, builder)
+}
+
+fn finish_sst(engine: &TestEngine, id: u64, mut builder: Builder) -> SsTable {
     let mut data_buf = Vec::new();
     builder.finish(0, &mut data_buf).unwrap();
     let data = Bytes::from(data_buf);
@@ -196,18 +197,7 @@ fn build_sst_with_old_versions(
     end: usize,
     max_ts: u64,
 ) -> SsTable {
-    let block_size = engine.opts.table_builder_options.block_size;
-    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
-    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
-
-    let mut builder = table::sstable::builder::Builder::new(
-        id,
-        block_size,
-        comp_tp,
-        comp_lvl,
-        ChecksumType::Crc32,
-        None,
-    );
+    let mut builder = sst_builder(engine, id);
     for i in begin..end {
         let key = engine.key_builder.i_to_inner_key(i);
         let payload = key.as_ref().repeat(2);
@@ -218,15 +208,7 @@ fn build_sst_with_old_versions(
         let older = table::Value::new_with_meta_version(0, max_ts - 1, 0, &payload);
         builder.add(key.as_ref(), &older, None).unwrap();
     }
-    let mut data_buf = Vec::new();
-    builder.finish(0, &mut data_buf).unwrap();
-    let data = Bytes::from(data_buf);
-    let opts = crate::dfs::Options::default();
-    let fs = engine.fs.as_ref();
-    let runtime = fs.get_runtime();
-    runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
-    let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
+    finish_sst(engine, id, builder)
 }
 
 /// L0 counterpart of `build_sst_with_old_versions`.
@@ -405,15 +387,8 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
         b"version-20"
     );
 
-    // A reconnected stream publishes null before default's independent state.
-    engine.apply_gc_states_changes(
-        true,
-        vec![
-            Upsert(gc_state(NULL_KEYSPACE_ID, false, 90)),
-            Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 10)),
-        ],
-    );
-    engine.apply_gc_states_changes(true, vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
+    // An incremental watch can receive null before default's independent state.
+    engine.apply_gc_states_changes(vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
 
     // Execute and apply real compaction while default is still unknown.
     let compact = |sequence| {
@@ -438,14 +413,46 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
     drop(snap);
 
     // Default's own safe point authorizes normal reclamation once it advances.
-    engine.apply_gc_states_changes(
-        false,
-        vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 100))],
-    );
+    engine.apply_gc_states_changes(vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 100))]);
     compact(102);
     let snap = shard.new_snap_access();
     assert!(snap.get(WRITE_CF, &key.as_ref(), 50).is_empty());
     assert_eq!(snap.get(WRITE_CF, &key.as_ref(), 100).version, 80);
+}
+
+fn new_engine_with_major_thresholds(count: u64, ratio: f64) -> TestEngine {
+    new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
+        opts.compaction_tombs_count = count;
+        opts.compaction_tombs_ratio = ratio;
+    })
+    .0
+}
+
+#[rstest::rstest]
+#[case(false, 0.18)]
+#[case(true, 0.16)]
+fn test_major_counts_deletions_across_mature_write_files(#[case] legacy: bool, #[case] ratio: f64) {
+    let engine = new_engine_with_major_thresholds(10, ratio);
+    let lower = build_sst_mixed_tombs_and_old(&engine, 1010, 0, 50, 50, legacy);
+    let live = build_sst_with_tombs(&engine, 1011, 0, 50, 55, 0);
+    let mixed = build_sst_mixed_tombs_and_old(&engine, 1012, 80, 480, 60, false);
+    let fresh = build_sst_with_tombs(&engine, 1013, 480, 580, 100, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(1, vec![live, mixed, fresh]), (2, vec![lower])],
+    );
+    assert!(!shard.check_need_gc_compaction(50, false));
+    assert!(!shard.check_need_gc_compaction(60, false));
+    // L1 adds 80 latest deletes to the current or conservative legacy L2 count.
+    assert_eq!(
+        shard.get_data().lv2plus_gc_stats().latest_tombs,
+        if legacy { 0 } else { 10 }
+    );
+    assert!(shard.check_need_gc_compaction(61, false));
+    set_gc_safe_point(&engine, 61);
+    let changes = run_compact(&engine, &shard).unwrap().unwrap();
+    assert!(changes.has_major_compaction());
 }
 
 // ---------------------------------------------------------------------------
@@ -609,6 +616,40 @@ fn test_tombstone_candidate_level_finds_l1_candidate() {
         .expect("expected L1 hit");
     assert_eq!(level, 1);
     assert!(tombs_ratio > 0.9);
+}
+
+#[rstest::rstest]
+#[case::first_l2_file(0.40, 61)]
+#[case::both_l2_files(0.55, 91)]
+fn test_l1_gc_wakes_when_enough_l2_history_matures(
+    #[case] threshold: f64,
+    #[case] first_safe_point: u64,
+) {
+    let engine = new_engine_with_ratio(0.75);
+    let opts = &engine.opts;
+    let deletes = build_sst_with_tombs(&engine, 144, 0, 120, 50, 1);
+    // Key order is the reverse of maturity order. Each L2 key has two versions.
+    let newer = build_sst_with_old_versions(&engine, 145, 0, 60, 90);
+    let older = build_sst_with_old_versions(&engine, 146, 60, 280, 60);
+    opts.set_file_gc_compaction_max_overlap_ratio(f64::MIN_POSITIVE);
+    opts.set_file_gc_l1_input_reclaim_ratio(threshold);
+    let levels = vec![(1, vec![deletes]), (2, vec![newer, older])];
+    let child = new_narrow_range_shard(&engine, 0, 120);
+    install_write_cf_levels(&child, levels.clone());
+    // The 220 old records belong to an SST shared across the split.
+    assert_eq!(child.find_file_gc_candidate_level(100), None);
+    let shard = install_layout(&engine, vec![], levels);
+    // The 120 L1 deletions plus mature L2 history cover 340/680 records at
+    // safe point 61 and 400/680 at 91.
+    assert_eq!(shard.file_gc_candidate_min_max_ts(), first_safe_point);
+    assert_eq!(
+        shard.find_file_gc_candidate_level(first_safe_point - 1),
+        None
+    );
+    assert_eq!(
+        shard.find_file_gc_candidate_level(first_safe_point),
+        Some((1, 1.0))
+    );
 }
 
 #[test]
@@ -1250,17 +1291,40 @@ fn test_compact_dispatch_tombstone_l1_moves_down_when_l2_empty() {
 
 #[test]
 fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
-    let engine = new_engine_with_ratio(0.3);
-    // An L1 candidate overlapping an L2 file: move-down is impossible, so the
-    // trigger rewrites L1+L2 into L2. L3 is empty, so the rewrite drops the
-    // tombstones right here.
-    let tombstone_candidate = build_sst_with_tombs(&engine, 611, 0, 200, 50, 1);
-    let lower = build_sst_with_tombs(&engine, 612, 0, 20, 40, 0);
-    let shard = install_layout(
-        &engine,
-        vec![],
-        vec![(1, vec![tombstone_candidate]), (2, vec![lower])],
-    );
+    let engine = new_engine_with_major_thresholds(60, 0.1);
+    let mut builder = sst_builder(&engine, 611);
+    let meta = crate::UserMeta::new(49, 50).to_array();
+    let delete = table::Value::new_with_meta_version(0, 50, meta.len() as u8, &meta);
+    for i in 0..120 {
+        builder
+            .add(engine.key_builder.i_to_inner_key(i).as_ref(), &delete, None)
+            .unwrap();
+    }
+    let deletes = finish_sst(&engine, 611, builder);
+    let lower = build_sst_with_tombs(&engine, 612, 0, 280, 40, 0);
+    let neighbor = build_sst_with_tombs(&engine, 613, 120, 130, 50, 0);
+    engine
+        .opts
+        .set_file_gc_compaction_max_overlap_ratio(lower.size() as f64 / deletes.size() as f64);
+    // L3 touches only the L2 tail. The writer must retain the 120 L1 markers.
+    let deeper = build_sst_with_tombs(&engine, 614, 275, 280, 30, 0);
+    let levels = vec![
+        (1, vec![deletes, neighbor]),
+        (2, vec![lower]),
+        (3, vec![deeper]),
+    ];
+    let child = new_narrow_range_shard(&engine, 119, 120);
+    install_write_cf_levels(&child, levels.clone());
+    let shard = install_layout(&engine, vec![], levels);
+    assert!(shard.find_file_gc_candidate_level(51).is_some());
+    engine
+        .opts
+        .set_file_gc_compaction_max_overlap_ratio(f64::MIN_POSITIVE);
+    assert!(shard.find_file_gc_candidate_level(51).is_none()); // Exactly 120 / 400.
+    engine.opts.set_file_gc_l1_input_reclaim_ratio(0.29);
+    assert!(shard.find_file_gc_candidate_level(50).is_none()); // SQL delete at the safe point.
+    assert!(child.find_file_gc_candidate_level(100).is_none());
+    assert!(!child.check_need_gc_compaction(100, false));
     set_gc_safe_point(&engine, 100);
     let (level, tombs_ratio) = shard
         .find_file_gc_candidate_level(100)
@@ -1271,10 +1335,15 @@ fn test_compact_dispatch_tombstone_l1_with_l2_overlap_rewrites() {
         .expect("compaction picked")
         .expect("compaction succeeded");
     let comp = cs.get_compaction();
-    assert!(comp.get_top_deletes().contains(&611));
+    assert_eq!(comp.get_top_deletes(), &[611]); // Density-qualified input excludes the neighbor.
     assert!(comp.get_bottom_deletes().contains(&612));
     // Rewritten, not moved down: no output table reuses the candidate id.
     assert!(comp.get_table_creates().iter().all(|t| t.get_id() != 611));
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    let output = prepared.ln_tables.values();
+    assert_eq!(output.clone().map(|t| t.latest_tombs).sum::<u32>(), 120);
+    // The 120 covered L2 values are gone; the other 160 values remain.
+    assert_eq!(output.map(|t| t.entries + t.old_entries).sum::<u32>(), 280);
 }
 
 // The crown-jewel correctness pair: a file-gc merge must KEEP the latest
@@ -1292,8 +1361,8 @@ fn test_compact_dispatch_tombstone_keeps_tombstones_when_deeper_level_overlaps()
     // (L3) overlap, so keep_latest_obsolete_tombstone must be set: the latest
     // tombstones survive into the output rather than being dropped.
     let candidate = build_sst_with_tombs(&engine, 941, 0, 200, 50, 1);
-    let l2 = build_sst_with_tombs(&engine, 942, 0, 200, 40, 1);
-    let l3 = build_sst_with_tombs(&engine, 943, 0, 200, 30, 1);
+    let l2 = build_sst_with_tombs(&engine, 942, 0, 240, 40, 1);
+    let l3 = build_sst_with_tombs(&engine, 943, 220, 240, 30, 1);
     let shard = install_layout(
         &engine,
         vec![],
@@ -2026,20 +2095,31 @@ fn test_compact_dispatch_file_gc_l0_reclaims_out_of_bound_split_leftover() {
 // OldVersion driver: find_file_gc_candidate_level / find_file_gc_candidate_l0
 // ---------------------------------------------------------------------------
 
-#[test]
-/// A file whose old_data/size ratio exceeds the threshold triggers a hit.
-fn test_old_version_candidate_level_basic_hit() {
+/// A history-only file can qualify at L2 and above the L1 byte-overlap limit.
+#[rstest::rstest]
+#[case::l2(2)]
+#[case::over_budget_l1(1)]
+fn test_old_version_candidate_level_basic_hit(#[case] level: usize) {
     let engine = new_engine_with_ratio(0.1);
     // Two MVCC versions per key: ~half the SST bytes land in old-data section.
     let sst = build_sst_with_old_versions(&engine, 1001, 0, 200, 50);
     let lower = build_sst_with_tombs(&engine, 1002, 0, 20, 40, 0);
-    install_layout(&engine, vec![], vec![(2, vec![sst]), (3, vec![lower])]);
-    let (level, ratio) = engine
+    if level == 1 {
+        engine
+            .opts
+            .set_file_gc_compaction_max_overlap_ratio(f64::MIN_POSITIVE);
+    }
+    install_layout(
+        &engine,
+        vec![],
+        vec![(level, vec![sst]), (level + 1, vec![lower])],
+    );
+    let (picked_level, ratio) = engine
         .get_shard(1)
         .unwrap()
         .find_file_gc_candidate_level(200)
         .expect("expected old-version hit");
-    assert_eq!(level, 2);
+    assert_eq!(picked_level, level);
     assert!(
         ratio > 0.1,
         "old_data ratio {} should exceed threshold",
@@ -2137,18 +2217,9 @@ fn build_sst_mixed_tombs_and_old(
     begin: usize,
     end: usize,
     max_ts: u64,
+    legacy: bool,
 ) -> SsTable {
-    let block_size = engine.opts.table_builder_options.block_size;
-    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
-    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
-    let mut builder = table::sstable::builder::Builder::new(
-        id,
-        block_size,
-        comp_tp,
-        comp_lvl,
-        ChecksumType::Crc32,
-        None,
-    );
+    let mut builder = sst_builder(engine, id);
     for i in begin..end {
         let key = engine.key_builder.i_to_inner_key(i);
         let payload = key.as_ref().repeat(2);
@@ -2167,15 +2238,10 @@ fn build_sst_mixed_tombs_and_old(
             builder.add(key.as_ref(), &put, None).unwrap();
         }
     }
-    let mut data_buf = Vec::new();
-    builder.finish(0, &mut data_buf).unwrap();
-    let data = Bytes::from(data_buf);
-    let opts = crate::dfs::Options::default();
-    let fs = engine.fs.as_ref();
-    let runtime = fs.get_runtime();
-    runtime.block_on(fs.create(id, data.clone(), opts)).unwrap();
-    let file = InMemFile::new(id, data);
-    SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
+    if legacy {
+        builder.skip_old_kv_size(); // This fixture has only PUTs among its old versions.
+    }
+    finish_sst(engine, id, builder)
 }
 
 /// L0 counterpart of `build_sst_mixed_tombs_and_old`; entries go to WRITE_CF.
@@ -2221,7 +2287,7 @@ fn test_mixed_file_triggers_under_unified_ratio() {
     // threshold would have fired, but the unified
     // (tombs + old_entries) / (entries + old_entries) = 0.33 does.
     let engine = new_engine_with_ratio(0.3);
-    let mixed = build_sst_mixed_tombs_and_old(&engine, 1100, 0, 500, 50);
+    let mixed = build_sst_mixed_tombs_and_old(&engine, 1100, 0, 500, 50, false);
     let lower = build_sst_with_tombs(&engine, 1101, 0, 20, 40, 0);
     install_layout(&engine, vec![], vec![(2, vec![mixed]), (3, vec![lower])]);
     let (level, ratio) = engine
@@ -2366,8 +2432,6 @@ fn test_file_gc_hint_matches_finder_for_l2_old_version_file() {
     let l2 = build_sst_with_old_versions(&engine, 1240, 0, 200, 60);
     let lower = build_sst_with_tombs(&engine, 1241, 0, 20, 40, 0);
     let shard = install_layout(&engine, vec![], vec![(2, vec![l2]), (3, vec![lower])]);
-    // The narrowing counter is driven by old entries here, not tombstones.
-    assert!(shard.lv2plus_old_entries.load(Ordering::Relaxed) > 0);
     let (level, ratio) = shard
         .find_file_gc_candidate_level(100)
         .expect("L2 old-version file must be found");
@@ -2400,7 +2464,6 @@ fn test_file_gc_hint_mirrors_allow_l3_gate() {
         });
     let off_file = build_sst_with_tombs(&engine_off, 814, 0, 200, 60, 1);
     let shard_off = install_layout(&engine_off, vec![], vec![(3, vec![off_file])]);
-    assert!(shard_off.lv2plus_tombs.load(Ordering::Relaxed) > 0);
     assert_eq!(shard_off.file_gc_candidate_min_max_ts(), u64::MAX);
     assert!(shard_off.find_file_gc_candidate_level(100).is_none());
 }
@@ -2751,6 +2814,8 @@ fn test_file_gc_trigger_rate_limiter_bounds_frequency() {
 // 1.0), so a reclaim compaction can never preempt user-facing compaction.
 #[test]
 fn test_file_gc_priority_score_stays_below_foreground() {
+    // Legacy footers can count historical tombstones twice.
+    assert_eq!(file_gc_priority_score(1.5), file_gc_priority_score(1.0));
     assert!((file_gc_priority_score(0.3) - 0.69).abs() < 1e-9);
     assert!((file_gc_priority_score(1.0) - 0.90).abs() < 1e-9);
     assert!(file_gc_priority_score(1.0) < 1.0);
@@ -3137,7 +3202,7 @@ fn test_compact_dispatch_old_version_l0_rewrites_candidate() {
 #[test]
 fn test_compact_dispatch_unified_l1_plus_rewrites_candidate() {
     let engine = new_engine_with_ratio(0.3);
-    let mixed = build_sst_mixed_tombs_and_old(&engine, 8411, 0, 500, 50);
+    let mixed = build_sst_mixed_tombs_and_old(&engine, 8411, 0, 500, 50, false);
     let lower = build_sst_with_tombs(&engine, 8412, 0, 20, 40, 0);
     let shard = install_layout(&engine, vec![], vec![(2, vec![mixed]), (3, vec![lower])]);
     set_gc_safe_point(&engine, 100);
