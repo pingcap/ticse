@@ -1105,6 +1105,22 @@ impl SnapAccessCore {
         table::new_merge_iterator(iters, reversed)
     }
 
+    /// Reads the logical value of a blob reference returned by a table
+    /// iterator.
+    pub async fn read_blob_value_async(&self, encoded_ref: &[u8]) -> table::Result<Vec<u8>> {
+        let blob_ref = BlobRef::try_deserialize(encoded_ref)?;
+        let table = self
+            .data
+            .blob_tbl_map
+            .get_by_ref(&blob_ref)
+            .ok_or_else(|| {
+                table::Error::Other(format!("{} missing blob table {}", self.tag, blob_ref.fid))
+            })?;
+        table
+            .get_by_ref_async(&blob_ref, &mut Vec::new(), self.encryption_key.clone())
+            .await
+    }
+
     /// Create a delta iterator of WRITE_CF that iterates over all entries with
     /// ts > since_ts.
     ///
