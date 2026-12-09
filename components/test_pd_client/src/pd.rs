@@ -1078,10 +1078,8 @@ impl PdCluster {
             .map_or(target, |ts| target.min(ts.into()))
             .max(old_txn_safe_point);
         state.txn_safe_point = new_txn_safe_point;
-        let changed = state.clone();
-        if old_txn_safe_point != new_txn_safe_point {
-            self.publish_gc_state(changed);
-        }
+        let state = state.clone();
+        self.publish_gc_state(state);
         Ok((old_txn_safe_point, new_txn_safe_point))
     }
 
@@ -1092,7 +1090,7 @@ impl PdCluster {
     ) -> Result<(TimeStamp, TimeStamp)> {
         let state = self.mut_gc_state(keyspace_id)?;
 
-        let (old_gc_safe_point, new_gc_safe_point) = (state.gc_safe_point, target);
+        let old_gc_safe_point = state.gc_safe_point;
         if target < old_gc_safe_point {
             return Err(Error::Other("decreasing gc safe point".into()));
         }
@@ -1100,15 +1098,13 @@ impl PdCluster {
             return Err(Error::Other("gc safe point exceeds txn safe point".into()));
         }
         state.gc_safe_point = target;
-        let changed = state.clone();
-        if old_gc_safe_point != new_gc_safe_point {
-            self.publish_gc_state(changed);
-        }
-        Ok((old_gc_safe_point, new_gc_safe_point))
+        let state = state.clone();
+        self.publish_gc_state(state);
+        Ok((old_gc_safe_point, target))
     }
 
-    // Match PD's current event sources: only effective safe point changes,
-    // never synthetic keyspace creation/deletion or mode-change events.
+    // PD publishes the full state on every successful advance, so a new
+    // subscriber can learn the current safe points even from a same-target retry.
     fn publish_gc_state(&mut self, state: GcState) {
         self.gc_state_watchers.retain_mut(|watcher| {
             watcher
@@ -1821,6 +1817,17 @@ impl TestPdClient {
 
     pub fn set_bootstrap(&self, is_bootstraped: bool) {
         self.cluster.wl().set_bootstrap(is_bootstraped);
+    }
+
+    /// Returns the number of open GC state subscriptions for test
+    /// synchronization.
+    pub fn gc_state_watch_count(&self) -> usize {
+        self.cluster
+            .rl()
+            .gc_state_watchers
+            .iter()
+            .filter(|watcher| !watcher.is_closed())
+            .count()
     }
 
     pub fn configure_dr_auto_sync(&self, label_key: &str) {
@@ -2626,21 +2633,9 @@ impl PdClient for TestPdClient {
         if let Err(error) = self.check_bootstrap() {
             return Box::pin(err(error));
         }
-        // Register and capture initial state under the same lock as live changes.
-        let mut cluster = self.cluster.wl();
-        let initial = cluster
-            .get_all_keyspace_gc_states()
-            .into_values()
-            .map(txn_types::GcStateChange::Upsert)
-            .collect::<Vec<_>>();
         let (sender, receiver) = mpsc::channel(128);
-        cluster.gc_state_watchers.push(sender);
-        let initial = initial
-            .chunks(2)
-            .map(|batch| Ok(batch.to_vec()))
-            .collect::<Vec<_>>();
-        let stream = stream::iter(initial).chain(receiver);
-        Box::pin(ok(Box::pin(stream) as pd_client::GcStatesStream))
+        self.cluster.wl().gc_state_watchers.push(sender);
+        Box::pin(ok(Box::pin(receiver) as pd_client::GcStatesStream))
     }
 
     fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {
@@ -3703,7 +3698,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_watch_gc_states_reloads_latest_snapshot_after_disconnect() {
+    async fn test_watch_gc_states_delivers_only_live_changes_after_subscribing() {
         let pd_client = TestPdClient::new(1, false);
         pd_client.set_bootstrap(true);
         pd_client.set_keyspace_info_provider(Some(Arc::new(MockKeyspaceInfoProvider(
@@ -3722,27 +3717,30 @@ mod tests {
             .await
             .unwrap();
 
-        // Drop each subscription before the next advance, so its replacement must
-        // recover the latest state from initial loading without another live event.
-        for gc_safe_point in [20u64, 35] {
+        for (before_subscribe, after_subscribe) in [(10u64, 20u64), (30, 30)] {
             pd_client
-                .advance_gc_safe_point(1, gc_safe_point.into())
+                .advance_gc_safe_point(1, before_subscribe.into())
                 .await
                 .unwrap();
             let mut stream = pd_client.watch_gc_states().await.unwrap();
+            assert!(stream.next().now_or_never().is_none());
+            pd_client
+                .advance_gc_safe_point(1, after_subscribe.into())
+                .await
+                .unwrap();
+
             let changes = tokio::time::timeout(Duration::from_secs(5), stream.next())
                 .await
-                .expect("initial GC state timed out")
-                .expect("GC state stream ended before initial loading")
+                .expect("live GC update timed out")
+                .expect("GC state stream ended")
                 .unwrap();
             let [txn_types::GcStateChange::Upsert(state)] = changes.as_slice() else {
-                panic!("expected initial state for keyspace 1, got {:?}", changes);
+                panic!("expected an upsert for keyspace 1, got {:?}", changes);
             };
             assert_eq!(state.keyspace_id, 1);
             assert!(state.is_keyspace_level_gc);
             assert_eq!(state.txn_safe_point, 40.into());
-            assert_eq!(state.gc_safe_point, gc_safe_point.into());
-            drop(stream);
+            assert_eq!(state.gc_safe_point, after_subscribe.into());
         }
     }
 

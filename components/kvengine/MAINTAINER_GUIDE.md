@@ -1039,10 +1039,10 @@ Why:
 
 Why:
 
-- Initial Watch state may span multiple responses. The default keyspace (ID 0)
-  can use independent GC and is distinct from the null scope used for unified GC.
-  Its absence does not establish its GC mode; using null's point before its own
-  state arrives could prematurely delete versions it still needs.
+- An incremental Watch may receive null's point before default's state. The
+  default keyspace (ID 0) can use independent GC, so its own state establishes
+  its GC mode. Using null's point while default is unknown could prematurely
+  delete versions it still needs.
 - Safe partial publication relies on PD's authoritative safe points and fixed
   keyspace GC modes. Runtime GC-mode changes are unsupported.
 
@@ -1089,6 +1089,11 @@ Why:
 - L1+ files are non-overlapping per level.
 - Compaction selects a level and merges with overlapping next level files.
 - Base size and level ratios determine pressure.
+- File GC can admit a shard-owned L1 SST above its usual byte limit when
+  latest L1 deletions and mature history exceed the configured fraction of
+  all input records. L1 deletions count once the safe point passes L1 `max_ts`,
+  even when deeper overlap requires retaining their markers in L2. L2 history
+  counts in mature, shard-owned SSTs. Only the evaluated files are merged.
 
 Why:
 
@@ -1103,13 +1108,15 @@ Why:
 ### 16.4 GC Major Compaction Triggers
 
 - Major compaction may trigger from tombstones or old-version data.
-- Both trigger families use WRITE_CF level 2+ stats and require L2+ `max_ts`
-  to be at or below the GC safe point.
 - rfstore skips automatic GC compaction when kvengine available disk space is
   below 5% of capacity, because compaction can create replacement local files
   before local file GC removes obsolete ones.
-- Tombstone GC uses tombstone count and tombstone ratio thresholds.
-- Old-version-data GC uses compressed old data block bytes from the SST footer.
+- Once WRITE_CF L2+ `max_ts` is below the GC safe point, tombstone GC applies
+  its count and ratio thresholds to L2+ and all L1 SSTs with `max_ts` below
+  that point. Both use confirmed latest deletions from the SST footer. Shared
+  L1 files contribute only to the entry count.
+- Old-version-data GC uses compressed old data block bytes from the SST footer
+  when L2+ `max_ts` is at or below the GC safe point.
   It requires both `kvengine.compaction-old-data-size` and
   `kvengine.compaction-old-data-ratio` to pass.
 - `kvengine.compaction-old-data-size = 0B` disables the old-data trigger.

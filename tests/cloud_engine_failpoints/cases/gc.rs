@@ -52,62 +52,43 @@ fn pause_gc_watch_at(
 }
 
 #[test]
-fn test_gc_watch_reset_and_partial_publication_keep_reads_conservative() {
-    for boundary in [
-        "kvengine_gc_states_after_reset",
-        "kvengine_gc_states_after_change",
+fn test_gc_watch_partial_publication_keeps_reads_conservative() {
+    let (engine, _apply_tx) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
+            opts.enable_watch_gc_states = true
+        });
+    engine.apply_gc_states_changes(vec![
+        Upsert(gc_state(NULL_KEYSPACE_ID, 90)),
+        Upsert(gc_state(1000, 30)),
+    ]);
+
+    let changes = vec![
+        Upsert(gc_state(NULL_KEYSPACE_ID, 100)),
+        Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
+    ];
+    let (entered_rx, resume_tx, _guard) = pause_gc_watch_at("kvengine_gc_states_after_change");
+    let writer_engine = engine.engine.clone();
+    let writer = thread::spawn(move || writer_engine.apply_gc_states_changes(changes));
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("GC state writer did not publish the first change");
+
+    // The callback holds no DashMap guard. Null has advanced, default is still
+    // unknown, and the keyspace outside the batch keeps its previous point.
+    for (id, expected) in [
+        (NULL_KEYSPACE_ID, 100),
+        (DEFAULT_KEYSPACE_ID, 0),
+        (1000, 30),
     ] {
-        let (engine, _apply_tx) =
-            new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
-                opts.enable_watch_gc_states = true
-            });
-        engine.apply_gc_states_changes(
-            true,
-            vec![
-                Upsert(gc_state(NULL_KEYSPACE_ID, 90)),
-                Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
-                Upsert(gc_state(1000, 30)),
-            ],
-        );
-
-        // Pause either after clearing history or after publishing only null.
-        let changes = vec![
-            Upsert(gc_state(NULL_KEYSPACE_ID, 100)),
-            Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
-        ];
-        let (entered_rx, resume_tx, _guard) = pause_gc_watch_at(boundary);
-        let writer_engine = engine.engine.clone();
-        let writer = thread::spawn(move || writer_engine.apply_gc_states_changes(true, changes));
-        entered_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("GC state writer did not reach boundary");
-
-        // No DashMap guard survives the callback. Missing default cannot use null,
-        // and the previous subscription's absent scopes must remain discarded.
-        let null = if boundary == "kvengine_gc_states_after_change" {
-            100
-        } else {
-            0
-        };
-        for (id, expected) in [
-            (NULL_KEYSPACE_ID, null),
-            (DEFAULT_KEYSPACE_ID, 0),
-            (1000, 0),
-        ] {
-            assert_eq!(
-                engine.get_gc_safe_point(id).into_inner(),
-                expected,
-                "{boundary}: {id}"
-            );
-        }
-        resume_tx.send(()).unwrap();
-        writer.join().unwrap();
-
-        assert_eq!(
-            engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
-            10
-        );
+        assert_eq!(engine.get_gc_safe_point(id).into_inner(), expected, "{id}");
     }
+    resume_tx.send(()).unwrap();
+    writer.join().unwrap();
+
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        10
+    );
 }
 
 #[test]
@@ -155,6 +136,16 @@ fn gc_safe_point_passing_to_compaction(watch: bool) {
             Duration::from_secs(10),
         )),
     ];
+
+    if watch {
+        // The mock publishes only to registered watchers. Wait before advancing
+        // any safe points so each store receives the live updates.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pd_client.gc_state_watch_count() < node_ids.len() {
+            assert!(Instant::now() < deadline, "GC watchers did not register");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     // Simulate some modification to GC states.
     // Note that GC safe point can't be advanced before advancing txn safe point, as
@@ -205,8 +196,7 @@ fn gc_safe_point_passing_to_compaction(watch: bool) {
         }
     }
 
-    // Advance again after observing the first boundaries, so Watch must deliver
-    // live events even when its initial scan raced with the earlier advances.
+    // Advance again to verify ongoing delivery to compaction.
     for (&keyspace_id, point) in keyspace_ids.iter().zip([10013u64, 10015, 10017]) {
         block_on(pd_client.advance_txn_safe_point(keyspace_id, (point + 1).into())).unwrap();
         block_on(pd_client.advance_gc_safe_point(keyspace_id, point.into())).unwrap();
