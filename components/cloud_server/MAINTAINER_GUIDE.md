@@ -1274,7 +1274,6 @@ Backup and WAL tracking notes.
 - [Raft-log backup](../rfstore/src/store/raft_log_backup/mod.rs) is independent
   of ordinary lightweight backup. Normal commit progress after the captured
   target must not delay completion.
-- WAL progress is returned asynchronously via rfengine callbacks.
 
 Recovery and blacklist.
 - Recovery mode management (/recovery/*).

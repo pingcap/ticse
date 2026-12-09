@@ -804,7 +804,6 @@ impl PeerStorage {
         );
         let snap = ready.snapshot();
         let (region, change_set) = decode_snap_data(snap.get_data())?;
-        let shard_meta = ShardMeta::new(self.store_id, &change_set);
         if region.get_id() != self.get_region_id() {
             return Err(box_err!(
                 "mismatch region id {} != {}",
@@ -836,6 +835,7 @@ impl PeerStorage {
         self.last_term = last_term;
         self.apply_state.applied_index = last_index;
         self.apply_state.applied_index_term = last_term;
+        let shard_meta = ShardMeta::new(self.store_id, &change_set);
         write_engine_meta(ctx.persist.unclassified_writes(), self.peer_id, &shard_meta);
         self.truncate_raft_log(ctx.persist.unclassified_writes(), last_index, last_term);
         if let Some(edge) = recovery_dependency {

@@ -302,7 +302,7 @@ impl From<Error> for errorpb::Error {
                 e.set_region_id(region_id);
                 errorpb.set_region_not_initialized(e);
             }
-            Error::ProposalInMergingMode(region_id) | Error::PendingPrepareMerge(region_id) => {
+            Error::ProposalInMergingMode(region_id) => {
                 errorpb
                     .mut_proposal_in_merging_mode()
                     .set_region_id(region_id);

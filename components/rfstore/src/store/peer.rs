@@ -2331,7 +2331,7 @@ impl Peer {
         fail_point!("schedule_check_split");
     }
 
-    pub(crate) fn prepare_raft_message(&self) -> RaftMessage {
+    fn prepare_raft_message(&self) -> RaftMessage {
         let mut send_msg = RaftMessage::default();
         send_msg.set_region_id(self.region_id);
         // set current epoch
@@ -2453,8 +2453,7 @@ impl Peer {
 
         let was_merge_ready = self.ready_to_check_merge();
         let new_role = ready.ss().map(|ss| ss.raft_state);
-        let committed_entries = ready.take_committed_entries();
-        self.handle_raft_committed_entries(ctx, committed_entries, new_role);
+        self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
         let check_merge_after_persist = !was_merge_ready && self.ready_to_check_merge();
 
         // Waterfall metrics: record the timestamp when raft entries are sent to
@@ -3777,14 +3776,7 @@ impl Peer {
         if self.pending_truncate.is_none() {
             return;
         }
-        let export_index = self.export_fence(&ctx.global.backup_policy);
-        self.truncate_raft_log_to(ctx, applied_index.min(export_index));
-    }
 
-    pub(crate) fn truncate_raft_log_to(&mut self, ctx: &mut RaftContext, max_truncate_index: u64) {
-        if self.pending_truncate.is_none() {
-            return;
-        }
         let (term, idx) = self.pending_truncate.unwrap();
         if ctx.global.engines.raft.has_dependents(self.region_id) {
             info!(
@@ -3796,21 +3788,19 @@ impl Peer {
             return;
         }
 
-        let truncated_index = self.get_store().truncated_index();
-        if truncated_index >= idx || idx > max_truncate_index {
-            return;
+        let export_fence = self.export_fence(&ctx.global.backup_policy);
+        if self.get_store().truncated_index() < idx && idx <= applied_index.min(export_fence) {
+            ctx.persist.require_barrier(BarrierReason::LogTruncate);
+            self.mut_store()
+                .truncate_raft_log(ctx.persist.unclassified_writes(), idx, term);
+            self.pending_truncate = None;
+            info!(
+                "{} truncate pending raft log, term {} index {}",
+                self.tag(),
+                term,
+                idx
+            );
         }
-
-        ctx.persist.require_barrier(BarrierReason::LogTruncate);
-        self.mut_store()
-            .truncate_raft_log(ctx.persist.unclassified_writes(), idx, term);
-        self.pending_truncate = None;
-        info!(
-            "{} truncate pending raft log, term {} index {}",
-            self.tag(),
-            term,
-            idx
-        );
     }
 
     pub(crate) fn get_preprocessed_region(&self) -> &Region {
@@ -5207,7 +5197,11 @@ impl Peer {
     ///
     /// This is different from `ack_transfer_leader_msg()` which responds to
     /// AdminCmdType::TransferLeader (a raft command that goes through the log).
-    pub(crate) fn execute_transfer_leader(&mut self, msg: &eraftpb::Message) {
+    pub(crate) fn execute_transfer_leader(
+        &mut self,
+        _ctx: &mut RaftContext,
+        msg: &eraftpb::Message,
+    ) {
         let pending_snapshot =
             self.get_store().is_applying_snapshot() || self.has_pending_snapshot();
         if pending_snapshot || msg.get_from() != self.leader_id() {

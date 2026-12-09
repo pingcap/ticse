@@ -1544,7 +1544,7 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             }
         } else {
-            self.fsm.peer.execute_transfer_leader(msg);
+            self.fsm.peer.execute_transfer_leader(self.ctx, msg);
         }
     }
 
@@ -3940,6 +3940,15 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
         to_truncate_idx = cmp::min(to_truncate_idx, persisted_log_idx);
+
+        // A split dependency can defer restore truncation past the last post-apply.
+        // Retry on the GC tick so an idle learner can catch up by snapshot.
+        if let Some((_, idx)) = self.peer.pending_truncate {
+            if idx <= applied_idx.min(export_fence) {
+                to_truncate_idx = idx;
+                self.peer.pending_truncate = None;
+            }
+        }
 
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();

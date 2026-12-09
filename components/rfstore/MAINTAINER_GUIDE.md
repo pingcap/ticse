@@ -198,8 +198,6 @@ IO worker thread.
 PD worker thread.
 - `PdRunner` handles store and region heartbeats, split scheduling, and stats.
 - It is wired by `RaftBatchSystem::spawn` and receives `PdTask` from store and peers.
-- Its task consumer shares a pool with heartbeat responses and split continuations.
-  Continuous heartbeat traffic must leave those futures a chance to run.
 
 GC worker thread.
 - `GcRunner` periodically removes unused local files.
