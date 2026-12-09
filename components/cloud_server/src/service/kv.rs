@@ -874,8 +874,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let begin_instant = Instant::now_coarse();
         let future = future_copr(&self.copr, Some(ctx.peer()), req);
         let task = async move {
-            let resp = future.await?.consume();
-            sink.success(resp).await?;
+            let mut resp = future.await?;
+            sink.success(resp.consume()).await?;
+            drop(resp);
             GRPC_MSG_HISTOGRAM_STATIC
                 .coprocessor
                 .observe(begin_instant.saturating_elapsed().as_secs_f64());
@@ -1134,15 +1135,21 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
 
         let mut stream = self
             .copr
-            .parse_and_handle_stream_request(req, Some(ctx.peer()))
-            .map(|resp| {
-                GrpcResult::<(Response, WriteFlags)>::Ok((
-                    resp,
-                    WriteFlags::default().buffer_hint(true),
-                ))
-            });
+            .parse_and_handle_guarded_stream_request(req, Some(ctx.peer()));
         let future = async move {
-            match sink.send_all(&mut stream).await.map_err(Error::from) {
+            let send = async {
+                while let Some(mut chunk) = stream.next().await {
+                    let reservation = chunk.take_reservation();
+                    sink.feed((chunk.consume(), WriteFlags::default().buffer_hint(true)))
+                        .await?;
+                    if reservation.is_some() {
+                        sink.flush().await?;
+                    }
+                    drop(reservation);
+                }
+                sink.flush().await
+            };
+            match send.await.map_err(Error::from) {
                 Ok(_) => {
                     GRPC_MSG_HISTOGRAM_STATIC
                         .coprocessor_stream

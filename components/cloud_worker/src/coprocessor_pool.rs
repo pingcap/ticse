@@ -22,11 +22,18 @@ use futures::{
 use kvproto::kvrpcpb::CommandPri;
 use tikv::{
     config::{FairnessConfig, UnifiedReadPoolConfig},
-    read_pool::{ReadPool, ReadPoolError, ReadPoolHandle, build_keyspace_fair_read_pool},
+    read_pool::{
+        ReadPool, ReadPoolError, ReadPoolHandle, ReadPoolTaskOptions, build_keyspace_fair_read_pool,
+    },
 };
 use tikv_util::{
-    config::ReadableSize, deadline::Deadline, sys::thread::StdThreadBuildWrapper,
-    yatp_pool::KeyspaceQueuePolicy,
+    config::ReadableSize,
+    deadline::Deadline,
+    sys::thread::StdThreadBuildWrapper,
+    yatp_pool::{
+        KeyspaceQueuePolicy,
+        cop_fairness::{CopFairness, CopRequest},
+    },
 };
 
 const POOL_NAME: &str = "cop-worker";
@@ -114,6 +121,8 @@ pub(crate) struct CoprocessorPool {
 
 #[derive(Clone)]
 pub(crate) struct CoprocessorPoolHandle {
+    pub(super) cop_fairness: Option<Arc<CopFairness>>,
+    pub(super) task_limit: usize,
     shared: Arc<Shared>,
     runtime: tokio::runtime::Handle,
 }
@@ -149,6 +158,8 @@ impl CoprocessorPool {
         let pool = build_keyspace_fair_read_pool(name, &config, KeyspaceQueuePolicy::Fifo);
         let read_handle = pool.handle();
         let handle = CoprocessorPoolHandle {
+            cop_fairness: read_handle.cop_fairness().cloned(),
+            task_limit: read_handle.cop_task_limit(),
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     handle: Some(read_handle.clone()),
@@ -282,6 +293,7 @@ impl CoprocessorPoolHandle {
         keyspace_id: u32,
         task_id: u64,
         deadline: Deadline,
+        scan: Option<Arc<CopRequest>>,
         build: impl FnOnce(ExecutionControl) -> F,
     ) -> Result<T, ExecutionError>
     where
@@ -353,7 +365,13 @@ impl CoprocessorPoolHandle {
             .map_err(|_| ExecutionError::Panicked)?
         };
         handle
-            .spawn_handle(task, CommandPri::Normal, keyspace_id, task_id)
+            .spawn_handle_with_options(
+                task,
+                CommandPri::Normal,
+                keyspace_id,
+                task_id,
+                ReadPoolTaskOptions::default().with_cop_request(scan),
+            )
             .await?
     }
 }
@@ -383,7 +401,7 @@ mod tests {
             F: Future<Output = T> + Send + 'static,
             T: Send + 'static,
         {
-            self.execute_request(keyspace_id, task_id, deadline, |_| future)
+            self.execute_request(keyspace_id, task_id, deadline, None, |_| future)
                 .await
         }
     }
@@ -803,7 +821,7 @@ mod tests {
             let request_handle = handle.clone();
             let request = runtime.spawn(async move {
                 request_handle
-                    .execute_request(1, 0, request_deadline, move |control| async move {
+                    .execute_request(1, 0, request_deadline, None, move |control| async move {
                         let _memory = memory_guard;
                         let _permit = permit;
                         control.begin_preparation();

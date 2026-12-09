@@ -2,6 +2,8 @@
 
 mod active_keyspace;
 mod context;
+pub mod cop_fairness;
+mod cop_queue;
 mod future_pool;
 mod metrics;
 mod poll_fairness;
@@ -13,6 +15,7 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::HashMap,
+    convert::TryInto,
     mem::size_of,
     ops::RangeInclusive,
     sync::{
@@ -24,6 +27,7 @@ use std::{
 
 pub use active_keyspace::KeyspaceGroupKey;
 use active_keyspace::{ActiveKeyspaceClassifier, ActiveKeyspaceMetrics};
+use cop_fairness::{CopFairness, CopFairnessConfig, CopFairnessMode};
 use cpu_time::ThreadTime;
 use crossbeam::queue::SegQueue;
 use fail::fail_point;
@@ -124,7 +128,24 @@ pub fn set_task_meta(extras: &mut Extras, meta: &TaskMetadata) {
     }
 }
 
+/// Attaches a process-local Cop request after the original metadata fields.
+pub fn set_cop_request_id(extras: &mut Extras, id: u64) {
+    extras.metadata_mut().extend_from_slice(&id.to_be_bytes());
+}
+
+fn split_task_metadata(metadata: &[u8]) -> (&[u8], Option<u64>) {
+    let n = metadata.len();
+    if n == TASK_METADATA_KEYSPACE_ID_LEN + 8 || n == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN + 8
+    {
+        let (base, request) = metadata.split_at(n - 8);
+        (base, Some(u64::from_be_bytes(request.try_into().unwrap())))
+    } else {
+        (metadata, None)
+    }
+}
+
 fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
+    let (metadata, _) = split_task_metadata(metadata);
     let keyspace_id = if metadata.len() == TASK_METADATA_KEYSPACE_ID_LEN
         || metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN
     {
@@ -564,6 +585,7 @@ pub struct YatpPoolBuilder<T: PoolTicker> {
     before_pause: Option<Arc<dyn Fn() + Send + Sync>>,
     keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
     keyspace_queue_policy: KeyspaceQueuePolicy,
+    cop_fairness: CopFairnessConfig,
     max_active_keyspaces: usize,
     min_thread_count: usize,
     core_thread_count: usize,
@@ -582,6 +604,7 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
             before_pause: None,
             keyspace_metrics: None,
             keyspace_queue_policy: KeyspaceQueuePolicy::default(),
+            cop_fairness: CopFairnessConfig::default(),
             max_active_keyspaces: 0,
             min_thread_count: 1,
             core_thread_count: 1,
@@ -629,6 +652,12 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
     /// Sets metrics used by the keyspace-fair pool.
     pub fn keyspace_metrics(&mut self, metrics: Option<Arc<KeyspaceMetrics>>) -> &mut Self {
         self.keyspace_metrics = metrics;
+        self
+    }
+
+    /// Configures adaptive Cop scheduling for this executor only.
+    pub fn cop_fairness(&mut self, config: CopFairnessConfig) -> &mut Self {
+        self.cop_fairness = config;
         self
     }
 
@@ -703,12 +732,13 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
     ) -> (ThreadPool<TaskCell>, Arc<YatpKeyspaceFairQueue>) {
         let (builder, read_pool_runner) = self.create_builder();
         let name = self.name_prefix.as_deref().unwrap_or("yatp_pool");
-        let queue = Arc::new(YatpKeyspaceFairQueue::new(
+        let queue = Arc::new(YatpKeyspaceFairQueue::with_cop_fairness(
             name,
             self.keyspace_metrics.clone(),
             admission_controller,
             self.keyspace_queue_policy,
             self.max_active_keyspaces,
+            self.cop_fairness,
         ));
         let keyspace_fair_queue = queue.clone();
         let custom_builder = CustomBuilder::new(CustomConfig::default().name(Some(name)), queue);
@@ -751,6 +781,7 @@ impl<T: PoolTicker> YatpPoolBuilder<T> {
 /// original YATP future [`TaskCell`] for execution.
 struct KeyspaceFairTaskCell {
     task_cell: TaskCell,
+    cop_dispatch: Option<cop_queue::Dispatch>,
     /// Group the task slice was pushed into.
     group: KeyspaceGroupKey,
     fair_queue_popped_task_count_at_push: u64,
@@ -766,6 +797,7 @@ impl KeyspaceFairTaskCell {
     ) -> Self {
         Self {
             task_cell,
+            cop_dispatch: None,
             group,
             fair_queue_popped_task_count_at_push,
             current_pop_waits: None,
@@ -829,6 +861,7 @@ struct KeyspaceInnerQueue {
     /// Zero means this keyspace has not popped a slice yet.
     last_task_slice_pop_time_nanos: AtomicU64,
     queues: KeyspaceTaskQueues,
+    cop: Option<(Arc<CopFairness>, Mutex<cop_queue::ReadyQueue>)>,
     /// Count of tasks covered by this queue; it may include an in-progress push
     /// before the task is visible in its queue.
     len: AtomicUsize,
@@ -855,6 +888,7 @@ impl KeyspaceInnerQueue {
             fair_queue_popped_task_count,
             task_slice_time_origin: StdInstant::now(),
             last_task_slice_pop_time_nanos: AtomicU64::new(0),
+            cop: None,
             queues: match policy {
                 KeyspaceQueuePolicy::Fifo => KeyspaceTaskQueues::Fifo(SegQueue::new()),
                 KeyspaceQueuePolicy::Multilevel => KeyspaceTaskQueues::Multilevel {
@@ -872,6 +906,27 @@ impl KeyspaceInnerQueue {
 
 impl GroupInnerQueue<KeyspaceFairTaskCell> for KeyspaceInnerQueue {
     fn push(&self, mut task_cell: KeyspaceFairTaskCell) {
+        if let Some((controller, ready)) = &self.cop {
+            let meta = task_cell.mut_extras().metadata();
+            let tenant = task_keyspace_id_from_metadata(meta);
+            let request = split_task_metadata(meta)
+                .1
+                .and_then(|id| controller.lookup(id));
+            let level = match &self.queues {
+                KeyspaceTaskQueues::Fifo(_) => 0,
+                KeyspaceTaskQueues::Multilevel { level_manager, .. } => {
+                    level_manager.adjust_task_level(&mut task_cell);
+                    task_cell.mut_extras().current_level() as usize
+                }
+            };
+            let mut ready = ready.lock();
+            let len = self.len.fetch_add(1, Ordering::AcqRel);
+            if let Some(metrics) = &self.metrics {
+                metrics.observe_fair_queue_length(len);
+            }
+            ready.push(tenant, task_cell, level, request.as_deref());
+            return;
+        }
         let queue = match &self.queues {
             KeyspaceTaskQueues::Fifo(queue) => queue,
             KeyspaceTaskQueues::Multilevel {
@@ -893,6 +948,15 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for KeyspaceInnerQueue {
     }
 
     fn pop(&self) -> Option<KeyspaceFairTaskCell> {
+        if let Some((_, ready)) = &self.cop {
+            let level = match &self.queues {
+                KeyspaceTaskQueues::Fifo(_) => 0,
+                _ => Self::next_level(),
+            };
+            let task = ready.lock().pop(level)?;
+            self.len.fetch_sub(1, Ordering::AcqRel);
+            return Some(task);
+        }
         let task_cell = match &self.queues {
             KeyspaceTaskQueues::Fifo(queue) => queue.pop(),
             KeyspaceTaskQueues::Multilevel { levels, .. } => {
@@ -1634,6 +1698,7 @@ enum PoppedTask {
 /// inactive for `MAX_KEYSPACE_INACTIVE_SECS`, with inactive cleanup
 /// additionally throttled by `KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL`.
 pub struct YatpKeyspaceFairQueue {
+    cop: Option<Arc<CopFairness>>,
     /// Fair queue of keyspace groups.
     inner: Arc<KeyspaceGroupQueue>,
     /// Active-set classifier, present only when the group count is bounded.
@@ -1662,6 +1727,7 @@ impl YatpKeyspaceFairQueue {
     /// was promoted, which bounds the latency of that `pop`.
     const MAX_LANE_MIGRATIONS_PER_POP: usize = 32;
 
+    #[cfg(test)]
     fn new(
         pool_name: &str,
         keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
@@ -1669,6 +1735,34 @@ impl YatpKeyspaceFairQueue {
         policy: KeyspaceQueuePolicy,
         max_active_keyspaces: usize,
     ) -> Self {
+        Self::with_cop_fairness(
+            pool_name,
+            keyspace_metrics,
+            admission_controller,
+            policy,
+            max_active_keyspaces,
+            CopFairnessConfig::default(),
+        )
+    }
+
+    /// Returns the pool-local controller for observation or enforcement.
+    pub fn cop_fairness(&self) -> Option<&Arc<CopFairness>> {
+        self.cop.as_ref()
+    }
+
+    fn with_cop_fairness(
+        pool_name: &str,
+        keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
+        admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
+        policy: KeyspaceQueuePolicy,
+        max_active_keyspaces: usize,
+        config: CopFairnessConfig,
+    ) -> Self {
+        let cop = (config.mode != CopFairnessMode::Off)
+            .then(|| Arc::new(CopFairness::new(config, pool_name)));
+        let scheduling = cop
+            .clone()
+            .filter(|_| config.mode == CopFairnessMode::Enforce);
         let inner_keyspace_metrics = keyspace_metrics.clone();
         let fair_queue_popped_task_count = Arc::new(AtomicU64::new(0));
         let inner_fair_queue_popped_task_count = fair_queue_popped_task_count.clone();
@@ -1680,13 +1774,23 @@ impl YatpKeyspaceFairQueue {
                 let metrics = inner_keyspace_metrics
                     .as_ref()
                     .map(|metrics| metrics.get_keyspace_metrics(KeyspaceMetricsKey::from(group)));
-                KeyspaceInnerQueue::new_with_config(
+                let mut queue = KeyspaceInnerQueue::new_with_config(
                     metrics,
                     inner_fair_queue_popped_task_count.clone(),
                     policy,
                     cfg.get_level_time_threshold(),
                     cfg.get_cleanup_interval(),
-                )
+                );
+                if let Some(controller) = &scheduling {
+                    queue.cop = Some((
+                        controller.clone(),
+                        Mutex::new(cop_queue::ReadyQueue::new(
+                            config,
+                            controller.share_metric(),
+                        )),
+                    ));
+                }
+                queue
             },
         ));
         let classifier = (max_active_keyspaces > 0).then(|| {
@@ -1701,6 +1805,7 @@ impl YatpKeyspaceFairQueue {
         });
         Self {
             inner,
+            cop,
             classifier,
             ledger,
             keyspace_metrics,
@@ -1795,6 +1900,7 @@ impl YatpKeyspaceFairQueue {
                     // Push outside the registry read lock, because creating a
                     // missing group takes the write lock.
                     task.group = group;
+                    task.cop_dispatch.take();
                     self.inner.push(group, task);
                     migrated += 1;
                 }
@@ -1928,8 +2034,9 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
             }
         }
         match self.pop_task() {
-            Some(task) => {
+            Some(mut task) => {
                 YatpDispatchContext::prepare(YatpDispatchPrepareContext {
+                    cop_dispatch: task.cop_dispatch.take(),
                     fair_queue_waited_task_slices: task.current_pop_waits,
                     fair_queue_group: Some(task.group),
                 });

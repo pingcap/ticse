@@ -40,7 +40,7 @@ mod scan_limiter;
 mod statistics;
 mod tracker;
 
-use std::{ops::Deref, sync::Arc};
+use std::{convert::TryInto, ops::Deref, sync::Arc};
 
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
@@ -77,19 +77,55 @@ pub const REQ_TYPE_CHECKSUM: i64 = 105;
 
 pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
 
+/// Direct scans and transport failover contend for the same local slot.
+fn acquire_local_scan_slot() -> Result<Option<tikv_util::yatp_pool::cop_fairness::CopExecution>> {
+    tikv_util::yatp_pool::cop_fairness::CopRequest::current()
+        .map(|request| {
+            let slot = request.start().ok_or(Error::MaxPendingTasksExceeded)?;
+            request.leave_queue();
+            Ok(slot)
+        })
+        .transpose()
+}
+
+/// Stable identity used by both physical Cop executors. A missing statement
+/// identifier falls back to a per-request sample; it never merges unrelated
+/// SQL.
+#[derive(Clone, Copy)]
+pub struct CopIdentity {
+    pub keyspace: u32,
+    pub digest: Option<tikv_util::yatp_pool::cop_fairness::SqlDigest>,
+    pub statement: Option<(u64, u64)>,
+}
+impl CopIdentity {
+    pub fn from_context(ctx: &kvrpcpb::Context, start_ts: u64) -> Self {
+        let digest = parse_sql_tag(ctx.get_resource_group_tag())
+            .and_then(|tag| tag.get_sql_digest().try_into().ok());
+        let task = ctx.get_task_id();
+        Self {
+            keyspace: ctx.get_keyspace_id(),
+            digest,
+            statement: (start_ts != 0 && start_ts != u64::MAX && task != 0)
+                .then_some((start_ts, task)),
+        }
+    }
+}
+
+fn parse_sql_tag(bytes: &[u8]) -> Option<ResourceGroupTag> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut tag = ResourceGroupTag::new();
+    tag.merge_from_bytes(bytes).ok()?;
+    Some(tag)
+}
+
 /// Decodes the SQL digest embedded in a request's resource group tag.
 ///
 /// Returns an empty string when the tag is absent or malformed.
 pub fn decode_query_digest(resource_group_tag: &[u8]) -> String {
-    if resource_group_tag.is_empty() {
-        return String::new();
-    }
-
-    let mut tag = ResourceGroupTag::new();
-    if tag.merge_from_bytes(resource_group_tag).is_err() {
-        return String::new();
-    }
-    hex::encode(tag.get_sql_digest())
+    parse_sql_tag(resource_group_tag)
+        .map_or_else(String::new, |tag| hex::encode(tag.get_sql_digest()))
 }
 
 type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;

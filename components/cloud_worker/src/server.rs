@@ -100,6 +100,9 @@ use crate::{
     write_sst::WriteSstManager,
 };
 
+mod cop_admission;
+use tikv_util::yatp_pool::cop_fairness::{CopFairness, CopLimits, CopMemory, CopRequest};
+
 pub(crate) struct Context {
     pub config: Config,
     pub cluster_id: u64,
@@ -693,6 +696,7 @@ fn memory_pressure_response() -> hyper::Response<hyper::Body> {
 struct CoprocessorBuffer {
     data: Bytes,
     _memory_guard: MemoryLimiterGuard,
+    _group_memory: Option<CopMemory>,
 }
 
 impl AsRef<[u8]> for CoprocessorBuffer {
@@ -735,6 +739,7 @@ async fn read_coprocessor_body(
         Ok(Bytes::from_owner(CoprocessorBuffer {
             data,
             _memory_guard: memory_guard,
+            _group_memory: None,
         }))
     };
     tokio::time::timeout(DEFAULT_COP_TIMEOUT, receive)
@@ -818,6 +823,17 @@ async fn collect_coprocessor_body(
     Ok((data, capacity))
 }
 
+impl Context {
+    fn cop_scan_budget(&self) -> Option<(&Arc<CopFairness>, CopLimits)> {
+        let pool = self.coprocessor_pool.as_ref()?;
+        Some((
+            pool.cop_fairness.as_ref()?,
+            self.coprocessor_limiter
+                .cop_limits(pool.task_limit, self.memory_limiter.capacity()),
+        ))
+    }
+}
+
 async fn handle_coprocessor(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
@@ -832,7 +848,28 @@ async fn handle_coprocessor(
         );
         return Ok(memory_pressure_response());
     }
-    let body = match read_coprocessor_body(body, &ctx.memory_limiter, &ctx.ia_ctx).await {
+    let body = async {
+        if let Some((controller, limits)) = ctx.cop_scan_budget().filter(|(c, _)| c.enforcing()) {
+            return cop_admission::receive(
+                body,
+                &ctx.memory_limiter,
+                &ctx.ia_ctx,
+                controller,
+                limits,
+            )
+            .await;
+        }
+        read_coprocessor_body(body, &ctx.memory_limiter, &ctx.ia_ctx)
+            .await
+            .map(|bytes| cop_admission::Received {
+                bytes,
+                decoded: None,
+                scan: None,
+                start: None,
+            })
+    }
+    .await;
+    let body = match body {
         Ok(body) => body,
         Err(response) => {
             if response.status().is_server_error() {
@@ -946,10 +983,19 @@ fn make_coprocessor_response(
     limiter: &MemoryLimiter,
 ) -> protobuf::ProtobufResult<Response<Body>> {
     let content_length = response.compute_size() as usize;
+    let request = CopRequest::current();
+    let mut group = request.as_ref().map(|r| r.memory());
+    if group
+        .as_mut()
+        .is_some_and(|g| !g.resize(content_length as u64))
+    {
+        return Ok(cop_admission::busy());
+    }
     let memory_guard = limiter.charge(content_length as u64);
     let mut data = Bytes::from_owner(CoprocessorBuffer {
         data: response.write_to_bytes()?.into(),
         _memory_guard: memory_guard,
+        _group_memory: group,
     });
     let body = if content_length <= COP_RESPONSE_CHUNK_SIZE {
         Body::from(data)
@@ -962,10 +1008,15 @@ fn make_coprocessor_response(
             let chunk = if data.len() <= COP_RESPONSE_CHUNK_SIZE {
                 // The final copy has its own allocation and charge. Shared
                 // source slices retain the full source charge until drained.
+                let mut group = request.as_ref().map(|r| r.memory());
+                if group.as_mut().is_some_and(|g| !g.resize(data.len() as u64)) {
+                    return Some(Ok(std::mem::take(&mut data)));
+                }
                 let memory_guard = limiter.charge(data.len() as u64);
                 let chunk = Bytes::from_owner(CoprocessorBuffer {
                     data: Bytes::copy_from_slice(&data),
                     _memory_guard: memory_guard,
+                    _group_memory: group,
                 });
                 data = Bytes::new();
                 chunk
@@ -1034,22 +1085,31 @@ impl RemoteCopOutcomeRecorder {
 async fn handle_remote_coprocessor(
     ctx: Arc<Context>,
     parts: Parts,
-    req_body: Bytes,
+    received: cop_admission::Received,
     cancellation: CancellationToken,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let accept_pb = parts.headers.is_accept_protobuf();
+    let cop_admission::Received {
+        bytes: req_body,
+        decoded,
+        mut scan,
+        start,
+    } = received;
     let decode_res = decode_remote_cop_request(req_body.chunk());
     if let Err(err) = decode_res {
         return http_response!(http::StatusCode::BAD_REQUEST, format!("{:?}", err));
     }
     let (req_data, mem_data, snap_data) = decode_res.unwrap();
-    let mut cop_req = kvproto::coprocessor::Request::default();
-    if let Err(err) = cop_req.merge_from_bytes(req_data) {
-        return http_response!(http::StatusCode::BAD_REQUEST, format!("{:?}", err));
-    }
+    let cop_req = match decoded {
+        Some(request) => request,
+        None => match protobuf::parse_from_bytes::<kvproto::coprocessor::Request>(req_data) {
+            Ok(request) => request,
+            Err(err) => return http_response!(http::StatusCode::BAD_REQUEST, format!("{:?}", err)),
+        },
+    };
     let cop_ctx = cop_req.get_context();
-    let keyspace_id = cop_ctx.keyspace_id;
-    let handle_start = Instant::now_coarse();
+    let keyspace_id = cop_ctx.get_keyspace_id();
+    let handle_start = start.unwrap_or_else(Instant::now_coarse);
     let outcome = RemoteCopOutcomeRecorder::new(
         remote_cop_request_type(&cop_req),
         ctx.coprocessor_pool.is_some(),
@@ -1071,6 +1131,40 @@ async fn handle_remote_coprocessor(
         Deadline::from_now(timeout)
     };
 
+    if let Some((controller, limits)) = ctx.cop_scan_budget().filter(|_| scan.is_none()) {
+        let id = tikv::coprocessor::CopIdentity::from_context(cop_ctx, cop_req.get_start_ts());
+        scan = controller.admit(
+            id.keyspace,
+            id.digest,
+            id.statement,
+            req_body.len() as u64,
+            limits,
+        );
+    }
+    let mut metadata_memory = scan.as_ref().map(|r| r.memory());
+    if metadata_memory
+        .as_mut()
+        .is_some_and(|m| !m.resize(req_data.len() as u64))
+    {
+        outcome.record_failure(RemoteCopFailureType::memory_limiter);
+        return Ok(cop_admission::busy());
+    }
+    let group_slot = if let Some(request) = &scan {
+        let slot = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return coprocessor_execution_error_response(ExecutionError::Cancelled,&outcome,accept_pb),
+            slot = tokio::time::timeout(deadline.check().unwrap_or_default(), request.wait_to_start()) => slot,
+        };
+        match slot {
+            Ok(slot) => Some(slot),
+            Err(_) => {
+                outcome.record_failure(RemoteCopFailureType::wait_timeout);
+                return Ok(cop_admission::busy());
+            }
+        }
+    } else {
+        None
+    };
     let permit_timeout = if ctx.coprocessor_pool.is_some() {
         deadline.check().unwrap_or_default()
     } else {
@@ -1088,6 +1182,9 @@ async fn handle_remote_coprocessor(
     };
     match res {
         Ok(Some(permit)) => {
+            if let Some(r) = &scan {
+                r.leave_queue();
+            }
             let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
             let pool = ctx.coprocessor_pool.clone();
             let task_id = tikv::coprocessor::build_task_id(
@@ -1108,6 +1205,8 @@ async fn handle_remote_coprocessor(
             let build = move |control: Option<ExecutionControl>| {
                 TrackedFuture::new(
                     async move {
+                        let _group_slot = group_slot;
+                        let _metadata_memory = metadata_memory;
                         let result = handle_remote_coprocessor_internal(
                             ctx,
                             cop_req,
@@ -1136,9 +1235,10 @@ async fn handle_remote_coprocessor(
             };
             // Install request TLS before pool submission and on every worker poll.
             if let Some(pool) = pool {
-                let request = pool.execute_request(keyspace_id, task_id, deadline, |control| {
-                    build(Some(control))
-                });
+                let request =
+                    pool.execute_request(keyspace_id, task_id, deadline, scan, |control| {
+                        build(Some(control))
+                    });
                 let request = TrackedFuture::new(request);
                 set_tls_tracker_token(previous_tracker);
                 let result = tokio::select! {
@@ -1288,12 +1388,31 @@ async fn handle_remote_coprocessor_internal(
     snap_ctx.prepare_on_caller = control.is_some();
     let mem_limiter = ctx.memory_limiter.clone();
     fail::fail_point!("worker_cop_before_snapshot");
-    let snap_access_res =
-        SnapAccess::construct_snapshot(&tag, &snap_ctx, &mem_data, &snap_data, mem_limiter).await;
+    let mut group_full = false;
+    let snap_access_res = SnapAccess::construct_snapshot_with_reservation(
+        &tag,
+        &snap_ctx,
+        &mem_data,
+        &snap_data,
+        mem_limiter,
+        |bytes| {
+            let mut group = CopRequest::current().map(|r| r.memory());
+            if group.as_mut().is_some_and(|g| !g.resize(bytes)) {
+                group_full = true;
+                return Err(kvengine::Error::MemoryLimitExceeded(bytes));
+            }
+            Ok(group)
+        },
+    )
+    .await;
     if let Some(control) = &control {
         // Preparation has drained even on error. Honor cancellation/deadline
         // before recording a snapshot failure or starting prefetch.
         control.finish_preparation()?;
+    }
+    if group_full {
+        outcome.record_failure(RemoteCopFailureType::memory_limiter);
+        return Ok(cop_admission::busy());
     }
     if let Err(err) = snap_access_res.as_ref() {
         let (status_code, reason) = if matches!(err, kvengine::Error::MemoryLimitExceeded(_)) {
@@ -1318,7 +1437,7 @@ async fn handle_remote_coprocessor_internal(
             "construct snapshot timeout"
         );
     }
-    let (snap_access, mem_limiter_guard) = snap_access_res.unwrap();
+    let (snap_access, mem_limiter_guard, group_memory) = snap_access_res.unwrap();
     drop(mem_data);
     drop(snap_data);
     // OFF retains its historical accounting boundary: snapshot preparation
@@ -1423,6 +1542,7 @@ async fn handle_remote_coprocessor_internal(
         .await;
         drop(prefetched_segments);
         drop(mem_limiter_guard);
+        drop(group_memory);
         tikv_util::cooperative_checkpoint().await;
         if let Err(err) = result {
             // IA exhaustion aborts execution with MemoryQuotaExceeded; legacy
@@ -1528,10 +1648,20 @@ async fn handle_remote_coprocessor_internal(
             _ => {}
         }
         fail::fail_point!("worker_cop_before_encode_response");
+        let sample_complete = !response.has_region_error()
+            && !response.has_locked()
+            && response.get_other_error().is_empty();
         match make_coprocessor_response(&response, &ctx.memory_limiter) {
             Ok(response) => {
                 if let Some(control) = &control {
                     control.check()?;
+                }
+                if !response.status().is_success() {
+                    outcome.record_failure(RemoteCopFailureType::memory_limiter);
+                    return Ok(response);
+                }
+                if let Some(request) = CopRequest::current().filter(|_| sample_complete) {
+                    request.complete();
                 }
                 outcome.record_success();
                 Ok(response)
