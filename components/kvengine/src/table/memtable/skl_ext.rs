@@ -32,6 +32,9 @@ use crate::{
 pub struct SkipListExt {
     skl: SkipList,
     txn_files: Vec<TxnFile>,
+    // TxnFile sizes are immutable. Cache their sum so retirement never walks
+    // transaction files on the Raft worker.
+    txn_files_size: usize,
 }
 
 impl SkipListExt {
@@ -39,6 +42,7 @@ impl SkipListExt {
         Self {
             skl,
             txn_files: vec![],
+            txn_files_size: 0,
         }
     }
 
@@ -55,6 +59,7 @@ impl SkipListExt {
         Self {
             skl: self.skl.clone(),
             txn_files: new_txn_files,
+            txn_files_size: self.txn_files_size + txn_files.iter().map(|t| t.size()).sum::<usize>(),
         }
     }
 
@@ -76,7 +81,7 @@ impl SkipListExt {
 
     #[inline]
     pub fn txn_files_size(&self) -> usize {
-        self.txn_files.iter().map(|t| t.size()).sum()
+        self.txn_files_size
     }
 
     pub fn skip_list_entries(&self) -> usize {
@@ -154,17 +159,17 @@ impl SkipListExt {
         key: InnerKey<'_>,
         version: u64,
         outer_owner: &mut Vec<u8>,
-    ) -> Option<Value> {
+    ) -> crate::table::Result<Option<Value>> {
         for txn_file in &self.txn_files {
             if txn_file.version() > version {
                 continue;
             }
-            let (op, val) = txn_file.get_value(key, outer_owner);
+            let (op, val) = txn_file.get_value(key, outer_owner)?;
             if val.is_valid() && op != OP_LOCK && op != OP_CHECK_NOT_EXIST {
-                return Some(val);
+                return Ok(Some(val));
             }
         }
-        None
+        Ok(None)
     }
 
     #[inline]
@@ -201,34 +206,44 @@ impl SkipListExt {
         version: u64,
         hint: &mut Hint,
         outer_owner: &mut Vec<u8>,
-    ) -> Value {
-        let txn_val = self.try_get_from_txn_file(key, version, outer_owner);
+    ) -> crate::table::Result<Value> {
+        let txn_val = self.try_get_from_txn_file(key, version, outer_owner)?;
         let skl_value = self.skl.get_with_hint(key.deref(), version, hint);
-        self.merge_skl_and_txn_file_value(&skl_value, txn_val, outer_owner)
+        Ok(self.merge_skl_and_txn_file_value(&skl_value, txn_val, outer_owner))
     }
 
-    pub fn get(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
-        let txn_val = self.try_get_from_txn_file(key, version, outer_owner);
+    pub fn get(
+        &self,
+        key: InnerKey<'_>,
+        version: u64,
+        outer_owner: &mut Vec<u8>,
+    ) -> crate::table::Result<Value> {
+        let txn_val = self.try_get_from_txn_file(key, version, outer_owner)?;
         let skl_value = self.skl.get(key.deref(), version);
-        self.merge_skl_and_txn_file_value(&skl_value, txn_val, outer_owner)
+        Ok(self.merge_skl_and_txn_file_value(&skl_value, txn_val, outer_owner))
     }
 
     // `get_newer` is not necessary to return the entry of latest version.
-    pub fn get_newer(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
+    pub fn get_newer(
+        &self,
+        key: InnerKey<'_>,
+        version: u64,
+        outer_owner: &mut Vec<u8>,
+    ) -> crate::table::Result<Value> {
         for txn_file in &self.txn_files {
-            let (op, val) = txn_file.get_value(key, outer_owner);
+            let (op, val) = txn_file.get_value(key, outer_owner)?;
             if val.is_valid() && op != OP_LOCK && op != OP_CHECK_NOT_EXIST {
                 if val.version > version {
-                    return val;
+                    return Ok(val);
                 }
                 break;
             }
         }
         let value = self.skl.get_newer(key.deref(), version);
         if value.is_valid() {
-            return value.encode_to_outer_owner(outer_owner);
+            return Ok(value.encode_to_outer_owner(outer_owner));
         }
-        Value::new()
+        Ok(Value::new())
     }
 
     pub fn data_max_ts(&self) -> u64 {
@@ -309,15 +324,17 @@ mod tests {
         for i in keys {
             let key = kb.i_to_key(i);
             let val = new_val(i);
-            batch_builder.add_entry(
-                InnerKey::from_outer_key(&key),
-                OP_PUT,
-                PessimisticAction::SkipCheck,
-                val.as_bytes(),
-            );
+            batch_builder
+                .add_entry(
+                    InnerKey::from_outer_key(&key),
+                    OP_PUT,
+                    PessimisticAction::SkipCheck,
+                    val.as_bytes(),
+                )
+                .unwrap();
         }
         let mut data_buf = vec![];
-        batch_builder.finish(&mut data_buf);
+        batch_builder.finish(&mut data_buf).unwrap();
         data_buf.into()
     }
 
@@ -354,14 +371,26 @@ mod tests {
         );
         let txn_file_id = TxnFileId::new(1, 1, 102);
         let txn_file = TxnFile::new(txn_file_id, vec![txn_file_chunk], txn_ctx).unwrap();
-        let skl_ext = SkipListExt::new(skl).add_txn_files(&[txn_file]);
+        let txn_size = txn_file.size();
+        let empty = SkipListExt::new(skl);
+        assert_eq!(empty.txn_files_size(), 0);
+        let skl_ext = empty.add_txn_files(std::slice::from_ref(&txn_file));
+        assert_eq!(skl_ext.txn_files_size(), txn_size);
+        assert_eq!(skl_ext.size(), skl_ext.skl_size() + txn_size);
+        let extended = skl_ext.clone().add_txn_files(&[txn_file]);
+        assert_eq!(extended.txn_files_size(), txn_size * 2);
+        assert_eq!(extended.add_txn_files(&[]).txn_files_size(), txn_size * 2);
+        assert_eq!(skl_ext.txn_files_size(), txn_size);
+        assert_eq!(empty.txn_files_size(), 0);
 
         write_skl_write_cf(&skl_ext.get_skl(), vec![20], 104, 105, &kb);
 
         // test find key in skl.
         let key = kb.i_to_inner_key(5);
         let mut outer_key_owner = vec![];
-        let val = skl_ext.get(key.as_ref(), u64::MAX, &mut outer_key_owner);
+        let val = skl_ext
+            .get(key.as_ref(), u64::MAX, &mut outer_key_owner)
+            .unwrap();
         assert_eq!(val.get_value(), new_val(5).as_bytes());
         assert_eq!(val.user_meta(), &UserMeta::new(100, 101).to_array());
         assert_eq!(val.version, 101);
@@ -369,7 +398,9 @@ mod tests {
         // test find key in txn file.
         let key = kb.i_to_inner_key(10);
         let mut outer_key_owner = vec![];
-        let val = skl_ext.get(key.as_ref(), u64::MAX, &mut outer_key_owner);
+        let val = skl_ext
+            .get(key.as_ref(), u64::MAX, &mut outer_key_owner)
+            .unwrap();
         assert_eq!(val.get_value(), new_val(10).as_bytes());
         assert_eq!(val.user_meta(), &UserMeta::new(102, 103).to_array());
         assert_eq!(val.version, 103);
@@ -377,7 +408,9 @@ mod tests {
         // test find key in skl newer than txn file.
         let key = kb.i_to_inner_key(20);
         let mut outer_key_owner = vec![];
-        let val = skl_ext.get(key.as_ref(), u64::MAX, &mut outer_key_owner);
+        let val = skl_ext
+            .get(key.as_ref(), u64::MAX, &mut outer_key_owner)
+            .unwrap();
         assert_eq!(val.get_value(), new_val(20).as_bytes());
         assert_eq!(val.user_meta(), &UserMeta::new(104, 105).to_array());
         assert_eq!(val.version, 105);
@@ -385,27 +418,37 @@ mod tests {
         // test get newer.
         let key = kb.i_to_inner_key(10);
         let mut outer_key_owner = vec![];
-        let mut val = skl_ext.get_newer(key.as_ref(), 102, &mut outer_key_owner);
+        let mut val = skl_ext
+            .get_newer(key.as_ref(), 102, &mut outer_key_owner)
+            .unwrap();
         assert!(val.is_valid());
         assert_eq!(val.version, 103);
-        val = skl_ext.get_newer(key.as_ref(), 102, &mut outer_key_owner);
+        val = skl_ext
+            .get_newer(key.as_ref(), 102, &mut outer_key_owner)
+            .unwrap();
         assert!(val.is_valid());
         assert_eq!(val.version, 103);
-        val = skl_ext.get_newer(key.as_ref(), 103, &mut outer_key_owner);
+        val = skl_ext
+            .get_newer(key.as_ref(), 103, &mut outer_key_owner)
+            .unwrap();
         assert!(!val.is_valid());
 
         let key = kb.i_to_inner_key(20);
-        val = skl_ext.get_newer(key.as_ref(), 102, &mut outer_key_owner);
+        val = skl_ext
+            .get_newer(key.as_ref(), 102, &mut outer_key_owner)
+            .unwrap();
         assert!(val.is_valid());
         assert_eq!(val.version, 103); // not necessary to return the latest version.
-        val = skl_ext.get_newer(key.as_ref(), 104, &mut outer_key_owner);
+        val = skl_ext
+            .get_newer(key.as_ref(), 104, &mut outer_key_owner)
+            .unwrap();
         assert!(val.is_valid());
         assert_eq!(val.version, 105);
 
         // test iterator.
         let mut iter = skl_ext.new_iterator(false);
         let mut count = 0;
-        iter.rewind();
+        iter.rewind().unwrap();
         let mut prev_key = vec![];
         let mut prev_version = 0;
         while iter.valid() {
@@ -418,13 +461,13 @@ mod tests {
             }
             prev_key = key.to_vec();
             prev_version = iter.value().version;
-            iter.next_all_version();
+            iter.next_all_version().unwrap();
         }
         assert_eq!(count, 9);
 
         fn collect_entries(iterator: &mut dyn Iterator) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
             let mut entries = Vec::new();
-            iterator.rewind();
+            iterator.rewind().unwrap();
             while iterator.valid() {
                 let value = iterator.value();
                 entries.push((
@@ -432,7 +475,7 @@ mod tests {
                     value.version,
                     value.get_value().to_vec(),
                 ));
-                iterator.next_all_version();
+                iterator.next_all_version().unwrap();
             }
             entries
         }

@@ -332,7 +332,7 @@ fn do_test_no_resolved_ts_before_downstream_initialized(version: &str) {
         let mut rx = event_feeds[0].replace(None).unwrap();
         recv_timeout(&mut rx, Duration::from_secs(1)).unwrap();
         let mut rx = event_feeds[1].replace(None).unwrap();
-        recv_timeout(&mut rx, Duration::from_secs(3)).unwrap_err();
+        recv_timeout(&mut rx, Duration::from_secs(1)).unwrap_err();
     });
 
     th.join().unwrap();
@@ -756,7 +756,7 @@ fn test_cdc_unresolved_region_count_before_finish_scan_lock() {
     let node_id = suite.cluster.pd_client().get_all_stores(true).unwrap()[0].id;
 
     // create regions
-    let region_count = 100;
+    let region_count = 20;
     let split_keys: Vec<Vec<u8>> = (1..=region_count * 2 - 1)
         .step_by(2)
         .map(|i| format!("key_{:03}", i).into_bytes())

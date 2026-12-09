@@ -24,8 +24,8 @@ use kvengine::test_engine::{DEF_BLOCK_SIZE, new_test_engine_opt_with_custom_opti
 use more_asserts::assert_le;
 use pd_client::PdClient;
 use test_cloud_server::{
-    ServerCluster, ServerClusterBuilder, alloc_node_id_vec, keyspace::CreateKeyspaceOptions,
-    util::request_major_compaction,
+    MajorCompactionTarget, ServerCluster, ServerClusterBuilder, alloc_node_id_vec,
+    keyspace::CreateKeyspaceOptions,
 };
 use txn_types::{DEFAULT_KEYSPACE_ID, GcState, GcStateChange::Upsert, Key, NULL_KEYSPACE_ID};
 
@@ -64,62 +64,43 @@ fn pause_gc_watch_at(
 }
 
 #[test]
-fn test_gc_watch_reset_and_partial_publication_keep_reads_conservative() {
-    for boundary in [
-        "kvengine_gc_states_after_reset",
-        "kvengine_gc_states_after_change",
+fn test_gc_watch_partial_publication_keeps_reads_conservative() {
+    let (engine, _apply_tx) =
+        new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
+            opts.enable_watch_gc_states = true
+        });
+    engine.apply_gc_states_changes(vec![
+        Upsert(gc_state(NULL_KEYSPACE_ID, 90)),
+        Upsert(gc_state(1000, 30)),
+    ]);
+
+    let changes = vec![
+        Upsert(gc_state(NULL_KEYSPACE_ID, 100)),
+        Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
+    ];
+    let (entered_rx, resume_tx, _guard) = pause_gc_watch_at("kvengine_gc_states_after_change");
+    let writer_engine = engine.engine.clone();
+    let writer = thread::spawn(move || writer_engine.apply_gc_states_changes(changes));
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("GC state writer did not publish the first change");
+
+    // The callback holds no DashMap guard. Null has advanced, default is still
+    // unknown, and the keyspace outside the batch keeps its previous point.
+    for (id, expected) in [
+        (NULL_KEYSPACE_ID, 100),
+        (DEFAULT_KEYSPACE_ID, 0),
+        (1000, 30),
     ] {
-        let (engine, _apply_tx) =
-            new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
-                opts.enable_watch_gc_states = true
-            });
-        engine.apply_gc_states_changes(
-            true,
-            vec![
-                Upsert(gc_state(NULL_KEYSPACE_ID, 90)),
-                Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
-                Upsert(gc_state(1000, 30)),
-            ],
-        );
-
-        // Pause either after clearing history or after publishing only null.
-        let changes = vec![
-            Upsert(gc_state(NULL_KEYSPACE_ID, 100)),
-            Upsert(gc_state(DEFAULT_KEYSPACE_ID, 10)),
-        ];
-        let (entered_rx, resume_tx, _guard) = pause_gc_watch_at(boundary);
-        let writer_engine = engine.engine.clone();
-        let writer = thread::spawn(move || writer_engine.apply_gc_states_changes(true, changes));
-        entered_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("GC state writer did not reach boundary");
-
-        // No DashMap guard survives the callback. Missing default cannot use null,
-        // and the previous subscription's absent scopes must remain discarded.
-        let null = if boundary == "kvengine_gc_states_after_change" {
-            100
-        } else {
-            0
-        };
-        for (id, expected) in [
-            (NULL_KEYSPACE_ID, null),
-            (DEFAULT_KEYSPACE_ID, 0),
-            (1000, 0),
-        ] {
-            assert_eq!(
-                engine.get_gc_safe_point(id).into_inner(),
-                expected,
-                "{boundary}: {id}"
-            );
-        }
-        resume_tx.send(()).unwrap();
-        writer.join().unwrap();
-
-        assert_eq!(
-            engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
-            10
-        );
+        assert_eq!(engine.get_gc_safe_point(id).into_inner(), expected, "{id}");
     }
+    resume_tx.send(()).unwrap();
+    writer.join().unwrap();
+
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        10
+    );
 }
 
 #[test]
@@ -167,6 +148,16 @@ fn gc_safe_point_passing_to_compaction(watch: bool) {
             Duration::from_secs(10),
         )),
     ];
+
+    if watch {
+        // The mock publishes only to registered watchers. Wait before advancing
+        // any safe points so each store receives the live updates.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pd_client.gc_state_watch_count() < node_ids.len() {
+            assert!(Instant::now() < deadline, "GC watchers did not register");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     // Simulate some modification to GC states.
     // Note that GC safe point can't be advanced before advancing txn safe point, as
@@ -217,8 +208,7 @@ fn gc_safe_point_passing_to_compaction(watch: bool) {
         }
     }
 
-    // Advance again after observing the first boundaries, so Watch must deliver
-    // live events even when its initial scan raced with the earlier advances.
+    // Advance again to verify ongoing delivery to compaction.
     for (&keyspace_id, point) in keyspace_ids.iter().zip([10013u64, 10015, 10017]) {
         block_on(pd_client.advance_txn_safe_point(keyspace_id, (point + 1).into())).unwrap();
         block_on(pd_client.advance_gc_safe_point(keyspace_id, point.into())).unwrap();
@@ -241,58 +231,32 @@ fn gc_safe_point_passing_to_compaction(watch: bool) {
 
     fail::cfg("trigger_major_compaction_no_skip_on_empty", "return").unwrap();
 
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    request_major_compaction(&runtime, &pd_client, NULL_KEYSPACE_ID);
-    for &keyspace_id in keyspace_ids {
-        request_major_compaction(&runtime, &pd_client, keyspace_id);
+    // Split requests can finish before the child peers have applied their
+    // snapshots. Compact each region only after it exists on all replicas;
+    // otherwise the keyspace-wide request can miss a new child entirely.
+    let mut regions = Vec::new();
+    for (&keyspace_id, expected) in keyspace_ids.iter().zip([10013, 10015, 10017]) {
+        let key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        cluster.wait_region_replicated(&key, node_ids.len());
+        let region_id = pd_client
+            .get_region(Key::from_raw(&key).as_encoded())
+            .unwrap()
+            .id;
+        cluster.request_major_compaction(
+            MajorCompactionTarget::Region(region_id),
+            false,
+            Duration::from_secs(10),
+        );
+        wait_max_used_gc_safe_point(
+            &cluster,
+            &node_ids,
+            region_id,
+            expected,
+            Duration::from_secs(5),
+        );
+        regions.push(region_id);
     }
-
-    // TODO: The `major-compact` HTTP API, which is used in
-    //   `request_major_compaction`, doesn't handle the null keyspace properly.
-    //   Therefore the check on the null keyspace cannot pass as expected. we
-    //   may enable this check when the API is fixed, or there's found to be some
-    //   other ways to trigger the compaction.
-    // let null_ks_region = pd_client.get_region(b"t").unwrap().id;
-    // wait_max_used_gc_safe_point(
-    //     &cluster,
-    //     &node_ids,
-    //     null_ks_region,
-    //     10001,
-    //     Duration::from_secs(5),
-    // );
-    let ks1_region = pd_client
-        .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(keyspace_ids[0])).as_encoded())
-        .unwrap()
-        .id;
-    wait_max_used_gc_safe_point(
-        &cluster,
-        &node_ids,
-        ks1_region,
-        10013,
-        Duration::from_secs(5),
-    );
-    let ks2_region = pd_client
-        .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(keyspace_ids[1])).as_encoded())
-        .unwrap()
-        .id;
-    wait_max_used_gc_safe_point(
-        &cluster,
-        &node_ids,
-        ks2_region,
-        10015,
-        Duration::from_secs(5),
-    );
-    let ks3_region = pd_client
-        .get_region(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(keyspace_ids[2])).as_encoded())
-        .unwrap()
-        .id;
-    wait_max_used_gc_safe_point(
-        &cluster,
-        &node_ids,
-        ks3_region,
-        10017,
-        Duration::from_secs(5),
-    );
+    let ks1_region = regions[0];
 
     // Advance after the first compaction completes, then compact the same region
     // again to verify it uses the new boundary delivered by the background source.
@@ -314,7 +278,11 @@ fn gc_safe_point_passing_to_compaction(watch: bool) {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    request_major_compaction(&runtime, &pd_client, keyspace_id);
+    cluster.request_major_compaction(
+        MajorCompactionTarget::Region(ks1_region),
+        false,
+        Duration::from_secs(10),
+    );
     wait_max_used_gc_safe_point(
         &cluster,
         &node_ids,

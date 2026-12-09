@@ -285,6 +285,51 @@
 ## The default value is 1s.
 # end-point-slow-log-threshold = "1s"
 
+[server.rpc-worker]
+## BatchCommands task categories offloaded from the gRPC executor to the unified
+## read pool: "stream-recv" receives and decodes requests; "stream-send" encodes
+## and sends responses. Task names are comma-separated, for example:
+## "stream-recv,stream-send".
+## "heavy-codec" runs large BatchCommands codecs and remote coprocessor
+## response decoding on the unified read pool, independently of stream placement.
+## BatchCommands streams created with "heavy-codec" disabled stay inline for
+## their lifetime. Other streams and remote responses check it per message.
+## An empty string disables offloading. Whitespace around each name is ignored,
+## as are duplicate names. "all" enables all current and future task categories
+## and can be combined with other valid names. Unknown names and empty entries
+## (for example, "stream-recv,") are rejected, including alongside "all".
+## This option can be updated online. Stream placement changes apply to streams
+## created afterwards. Streams without the `tikv-keyspace-id` metadata header
+## keep both directions on the gRPC executor.
+# tasks = ""
+
+## Minimum message size for "heavy-codec" offloading. Remote HTTP DAG and DB9
+## response decoding uses the received body length.
+## The minimum allowed value is 1KiB.
+## This option can be updated online and applies to existing streams.
+# heavy-codec-threshold = "8MiB"
+
+## Maximum number of concurrently executing heavy codec tasks, shared by encoding
+## and decoding across all keyspaces. Queued tasks are admitted separately by the
+## per-keyspace backlog limit. Explicit values must be between 1 and 65535,
+## inclusive. Defaults to half the read pool worker count at startup, rounded down,
+## with a minimum of 1. Acquisitions apply online changes by resizing the existing
+## semaphore. Shrinking does not cancel existing holders, so tasks can temporarily
+## exceed the new limit.
+## Rejected codec submissions wait for execution capacity and run locally.
+## The value below is an example override for 8 read pool workers.
+# heavy-codec-max-concurrency = 4
+
+## Per-keyspace admission limit for heavy codec tasks awaiting execution, shared
+## by all streams and both encoding and decoding. Slots are released before codec
+## execution. Tasks acquire a slot before spawning; when slots are exhausted,
+## further offloads wait until a worker releases one. Tasks waiting for admission
+## are not bounded by this limit, so total backlog can exceed the configured value.
+## This is separate from the global execution concurrency limit.
+## The allowed range is 1 to 65535, inclusive.
+## This option can be updated online and applies to existing streams.
+# heavy-codec-backlog-limit-per-keyspace = 16
+
 [storage]
 ## The path to RocksDB directory.
 # data-dir = "./"
@@ -452,6 +497,15 @@
 ## When enabled, it disables kvdb's write stall and raftdb's write stall(except memtable) and vice versa.
 # enable = true
 
+## CSE Store memory throttling: legacy keeps the existing shared limiter;
+## observe computes tenant selection without enforcing it; enforce limits the
+## selected high-load tenants first. This mode can be changed online. Observe
+## and enforce require flow control and a positive soft Store memory limit.
+# tenant-aware-mode = "legacy"
+
+## Online positive credit window, between 1ms and 1s. A legal request
+## larger than this window uses one full byte debt, not an extra token bucket.
+# tenant-aware-burst-window = "10ms"
 ## When the number of immutable memtables of kvdb reaches the threshold, the flow controller begins to work
 # memtables-threshold = 5
 
@@ -509,17 +563,42 @@
 ## Startup-only; set to true only for Premium deployments.
 # report-store-size-with-keyspace-name = false
 
+## Keep the config of every keyspace in sync through PD's `WatchKeyspaces`.
+## The cost grows with the number of keyspaces in the cluster. When false,
+## components that read keyspace config use their defaults. TiKV panics if PD
+## does not support `WatchKeyspaces`. Startup-only.
+# watch-keyspace-config = false
+
 [kvengine]
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true
 
+## Export row-to-columnar sync bytes with a keyspace_id label. Enable only
+## when the number of keyspaces is small enough. Requires restart.
+# enable-columnar-sync-keyspace-metrics = false
+
 [raftstore]
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
-## Requires restart and a PD version supporting WatchGCStates. When enabled,
-## failures retry Watch without falling back to full polling or legacy GC.
+## Requires a restart and NextGen PD with incremental WatchGCStates support.
+## Enable only when every keyspace uses keyspace-level GC. PD publishes unified GC
+## updates under the null scope, so a cold store can keep using zero for a unified keyspace.
+## When enabled, failures retry Watch without falling back to full polling or legacy GC.
 ## Disable this option and restart CSE before downgrading PD to a version without Watch support.
 # enable-watch-gc-states = false
+
+## Skip storage-size metrics for whole-keyspace ranges smaller than this size.
+## GC safe point metrics share this size threshold when the count policy below activates.
+# skip-storage-size-metrics-threshold = "50MB"
+
+## Apply skip-storage-size-metrics-threshold to GC safe point metrics only when
+## the known GC keyspace count exceeds this value. Count SYSTEM, DEFAULT, and
+## zero-valued scopes; exclude NULL only when present. At or below this count,
+## report every available nonzero keyspace safe point without local size samples.
+## SYSTEM is always exempt from size filtering. This switches reporting modes,
+## not the maximum number of exported series: all size-qualified candidates are
+## reported. Requires restart.
+# gc-safe-point-metrics-keyspace-count-threshold = 256
 
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase
@@ -569,6 +648,18 @@
 ## Values above 16MiB, up to 128MiB, require
 ## `kvengine.enable-crossbeam-memtable = true`.
 # raft-entry-max-size = "16MB"
+
+## Target batch size for Raft worker aggregation and physical Raft IO batches.
+## A single indivisible persistence unit can exceed this target. The default
+## keeps the historical 1MiB value; the validated keyspace-fairness
+## configuration sets it explicitly to "512KB".
+# raft-worker-max-batch-size = "1MB"
+
+## Schedule independently persistable Raft IO work fairly across keyspaces.
+## Includes plain memtable switches, ordinary L0 flushes, and size-triggered row
+## SST rewrites without recovery dependencies. Unknown operations and cross-peer
+## lifecycle work remain ordering barriers. Changing this setting requires a restart.
+# io-worker-keyspace-fairness = false
 
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"
@@ -1408,6 +1499,9 @@
 # ignore-keyspace-ids = "[]"
 
 ## Maximum CPU ratio for read operations.
+## When omitted, defaults to 0.8 if server.rpc-worker.tasks includes stream-recv
+## or stream-send (including all), and 0.6 otherwise. An explicit value overrides
+## this startup default. Selecting only heavy-codec keeps the 0.6 default.
 ## This is a startup-only setting because it sizes the CPU token bucket and is
 ## also the denominator used by the legacy admission path. Online config rejects
 ## changes to it; change the static configuration and restart the process.

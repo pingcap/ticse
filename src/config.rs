@@ -18,7 +18,7 @@ use std::{
 };
 
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_RAFT, CF_WRITE};
-use kvengine::{KvEngineConfig, dfs::DFSConfig};
+use kvengine::{KvEngineConfig, dfs::DFSConfig, ia::util::IaConfig};
 #[cfg(test)]
 use kvproto::kvrpcpb::ApiVersion;
 use lazy_static::lazy_static;
@@ -51,12 +51,13 @@ use tikv_util::{
 use crate::{
     import::Config as ImportConfig,
     server::{
-        CONFIG_ROCKSDB_GAUGE, Config as ServerConfig, gc_worker::GcConfig,
+        CONFIG_ROCKSDB_GAUGE, Config as ServerConfig, config::RpcWorkerTasks, gc_worker::GcConfig,
         lock_manager::Config as PessimisticTxnConfig,
     },
     storage::config::{Config as StorageConfig, DEFAULT_DATA_DIR},
 };
 
+pub mod reload;
 mod rocksdb_config;
 use rocksdb_config as rocks_config;
 pub use rocksdb_config::{
@@ -99,6 +100,7 @@ pub const LAST_CONFIG_FILE: &str = "last_tikv.toml";
 const TMP_CONFIG_FILE: &str = "tmp_tikv.toml";
 const MAX_BLOCK_SIZE: usize = 32 * MIB as usize;
 const ALIBABA_CLOUD_REGION_ID: &str = "ALIBABA_CLOUD_REGION_ID";
+const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 
 fn memory_limit_for_cf(is_raft_db: bool, cf: &str, total_mem: u64) -> ReadableSize {
     let (ratio, min, max) = match (is_raft_db, cf) {
@@ -2733,6 +2735,34 @@ impl Default for TikvConfig {
 }
 
 impl TikvConfig {
+    /// Applies DFS and security environment overrides before initialization.
+    /// Validation-dependent environment defaults remain part of validation.
+    pub fn override_from_env(&mut self) {
+        self.dfs.override_from_env();
+        self.security.override_from_env();
+    }
+
+    /// Whether startup constructs builtin DFS, after environment overrides.
+    fn uses_builtin_dfs(&self) -> bool {
+        !self.dfs.backend.eq_ignore_ascii_case("azure")
+            && self.dfs.s3_bucket.is_empty()
+            && self.dfs.s3_endpoint.is_empty()
+    }
+
+    /// Applies DFS-dependent defaults without constructing a DFS client.
+    /// Call after environment overrides. Returns whether builtin DFS is
+    /// selected.
+    pub fn adjust_dfs_config(&mut self) -> bool {
+        if self.dfs.zstd_compression_level.is_empty() {
+            self.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL_FOR_LOCAL.to_owned();
+        }
+        let builtin = self.uses_builtin_dfs();
+        if builtin {
+            self.kvengine.ia = IaConfig::disabled();
+        }
+        builtin
+    }
+
     pub fn infer_raft_db_path(&self, data_dir: Option<&str>) -> Result<String, Box<dyn Error>> {
         if self.raft_store.raftdb_path.is_empty() {
             let data_dir = data_dir.unwrap_or(&self.storage.data_dir);
@@ -2761,6 +2791,11 @@ impl TikvConfig {
             .adjust_cpu_limited_worker_counts(cpu_cores_quota);
     }
 
+    /// Validates and normalizes the configuration without updating live
+    /// metrics. Filesystem access is read-only; initialization remains the
+    /// caller's job.
+    /// Validation may log configuration values, including for rejected reload
+    /// candidates.
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.log.validate()?;
         self.readpool.validate()?;
@@ -2797,12 +2832,7 @@ impl TikvConfig {
         {
             return Err("rfengine.wal_secondary_dir can't be same as rfengine.wal_sync_dir".into());
         }
-        if !self.rfengine.enable_compact_rate_limiter {
-            // enable compact rate limiter in alibaba cloud environment
-            if std::env::var(ALIBABA_CLOUD_REGION_ID).is_ok() {
-                self.rfengine.enable_compact_rate_limiter = true;
-            }
-        }
+        self.apply_validation_environment_overrides();
 
         let kv_db_path = self.infer_kv_engine_path(None)?;
         if kv_db_path == self.raft_store.raftdb_path {
@@ -2844,7 +2874,12 @@ impl TikvConfig {
             }
         }
 
-        let expect_keepalive = self.raft_store.raft_heartbeat_interval() * 2;
+        // Validation also runs on untrusted reload candidates and historical files.
+        let expect_keepalive = self
+            .raft_store
+            .checked_raft_heartbeat_interval()
+            .and_then(|interval| interval.checked_mul(2))
+            .ok_or("twice the raftstore heartbeat interval exceeds the maximum duration")?;
         if expect_keepalive > self.server.grpc_keepalive_time.0 {
             return Err(format!(
                 "grpc_keepalive_time is too small, it should not less than the double of \
@@ -3054,6 +3089,18 @@ impl TikvConfig {
         Ok(())
     }
 
+    /// Applies environment-dependent validation defaults without
+    /// initialization. Kept separate so resolution can observe override
+    /// effects without keeping a second mapping of environment variables to
+    /// configuration fields.
+    pub fn apply_validation_environment_overrides(&mut self) {
+        if !self.rfengine.enable_compact_rate_limiter
+            && std::env::var(ALIBABA_CLOUD_REGION_ID).is_ok()
+        {
+            self.rfengine.enable_compact_rate_limiter = true;
+        }
+    }
+
     // As the init of `logger` is very early, this adjust needs to be separated and
     // called immediately after parsing the command line.
     pub fn logger_compatible_adjust(&mut self) {
@@ -3212,6 +3259,16 @@ impl TikvConfig {
         }
 
         self.readpool.adjust_use_unified_pool();
+
+        // RPC streams on the read pool share its CPU budget with reads.
+        let rpc_streams_on_read_pool = self
+            .server
+            .rpc_worker
+            .tasks
+            .intersects(RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::STREAM_SEND);
+        self.resource_control
+            .max_read_cpu_ratio
+            .get_or_insert(if rpc_streams_on_read_pool { 0.8 } else { 0.6 });
     }
 
     pub fn check_critical_cfg_with(&self, last_cfg: &Self) -> Result<(), String> {
@@ -3299,7 +3356,17 @@ impl TikvConfig {
         unrecognized_keys: Option<&mut Vec<String>>,
     ) -> Result<Self, Box<dyn Error>> {
         let s = fs::read_to_string(path)?;
-        let mut deserializer = toml::Deserializer::new(&s);
+        Self::from_toml_str(&s, path, unrecognized_keys)
+    }
+
+    /// Parses a complete configuration from one already-read file snapshot.
+    /// `path` records its source without opening or canonicalizing the file.
+    pub fn from_toml_str(
+        contents: &str,
+        path: &Path,
+        unrecognized_keys: Option<&mut Vec<String>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut deserializer = toml::Deserializer::new(contents);
         let mut cfg = if let Some(keys) = unrecognized_keys {
             serde_ignored::deserialize(&mut deserializer, |key| keys.push(key.to_string()))
         } else {
@@ -3463,20 +3530,43 @@ pub fn check_critical_config(config: &TikvConfig) -> Result<(), String> {
 }
 
 fn get_last_config(data_dir: &str) -> Option<TikvConfig> {
+    load_last_config(data_dir).unwrap_or_else(|e| {
+        panic!(
+            "invalid auto generated configuration file {}, err {}",
+            Path::new(data_dir).join(LAST_CONFIG_FILE).display(),
+            e
+        );
+    })
+}
+
+fn load_last_config(data_dir: &str) -> Result<Option<TikvConfig>, Box<dyn Error>> {
     let store_path = Path::new(data_dir);
     let last_cfg_path = store_path.join(LAST_CONFIG_FILE);
-    if last_cfg_path.exists() {
-        return Some(
-            TikvConfig::from_file(&last_cfg_path, None).unwrap_or_else(|e| {
-                panic!(
-                    "invalid auto generated configuration file {}, err {}",
-                    last_cfg_path.display(),
-                    e
-                );
-            }),
-        );
+    match fs::read_to_string(&last_cfg_path) {
+        Ok(contents) => TikvConfig::from_toml_str(&contents, &last_cfg_path, None).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
-    None
+}
+
+/// Fallible critical-config check for a candidate. As at startup, a parseable
+/// old config that fails current validation still receives the compatibility
+/// comparison; old releases need not satisfy newly introduced constraints.
+/// Errors contain no parser text, values, or file paths.
+pub fn check_critical_config_for_reload(config: &TikvConfig) -> Result<(), &'static str> {
+    if let Some(mut previous) = load_last_config(&config.storage.data_dir)
+        .map_err(|_| "persisted configuration could not be loaded")?
+    {
+        previous.compatible_adjust();
+        previous.adjust_cpu_limited_worker_counts();
+        // Best-effort normalization: old configs need not pass current validation
+        // rules.
+        let _ = previous.validate();
+        config
+            .check_critical_cfg_with(&previous)
+            .map_err(|_| "persisted configuration is incompatible")?;
+    }
+    Ok(())
 }
 
 /// Persists config to `last_tikv.toml`
@@ -3940,7 +4030,53 @@ impl ConfigController {
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::TryInto, sync::Arc};
+    #[test]
+    fn test_string_parser_uses_supplied_snapshot_and_preserves_unknown_keys() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let text = "unknown-root = true\n[server]\naddr = '127.0.0.1:20161'\nunknown-child = 42\n";
+        std::fs::write(file.path(), text).unwrap();
+        let mut file_unknown = Vec::new();
+        let from_file = super::TikvConfig::from_file(file.path(), Some(&mut file_unknown)).unwrap();
+        // Parsing never reopens the path, even when its contents have changed.
+        std::fs::write(file.path(), "not valid TOML").unwrap();
+        let mut string_unknown = Vec::new();
+        let parsed =
+            super::TikvConfig::from_toml_str(text, file.path(), Some(&mut string_unknown)).unwrap();
+        assert_eq!(parsed, from_file);
+        assert_eq!(string_unknown, file_unknown);
+        assert_eq!(string_unknown, ["unknown-root", "server.unknown-child"]);
+        super::TikvConfig::from_toml_str("[", file.path(), None).unwrap_err();
+        std::fs::write(file.path(), [0xff]).unwrap();
+        super::TikvConfig::from_file(file.path(), None).unwrap_err();
+    }
+
+    #[test]
+    fn test_reload_critical_config_is_fallible_and_preserves_old_validation_policy() {
+        let (mut config, dir) = super::TikvConfig::with_tmp().unwrap();
+        config.validate().unwrap();
+        let path = dir.path().join(super::LAST_CONFIG_FILE);
+        std::fs::write(&path, "secret = [").unwrap();
+        assert_eq!(
+            super::check_critical_config_for_reload(&config),
+            Err("persisted configuration could not be loaded")
+        );
+        // A parseable old file is still compared even if it fails a new check.
+        let mut previous = config.clone();
+        previous.server.grpc_stream_initial_window_size = tikv_util::config::ReadableSize(u64::MAX);
+        previous.write_to_file(&path).unwrap();
+        super::check_critical_config_for_reload(&config).unwrap();
+        previous.rocksdb.wal_dir = "different-wal-dir".into();
+        previous.write_to_file(&path).unwrap();
+        assert_eq!(
+            super::check_critical_config_for_reload(&config),
+            Err("persisted configuration is incompatible")
+        );
+    }
+
+    use std::{
+        convert::TryInto,
+        sync::{Arc, atomic::Ordering},
+    };
 
     use case_macros::*;
     use grpcio::ResourceQuota;
@@ -3954,7 +4090,37 @@ mod tests {
     };
 
     use super::*;
-    use crate::server::config::{ServerConfigManager, TxnProtocolAdmissionConfig};
+    use crate::server::config::{
+        RpcWorkerRuntimeConfig, RpcWorkerTasks, ServerConfigManager, TxnProtocolAdmissionConfig,
+    };
+
+    #[test]
+    fn test_dfs_dependency_uses_effective_backend_before_disabling_ia() {
+        let mut config = TikvConfig::default();
+        assert!(config.uses_builtin_dfs());
+        assert!(config.adjust_dfs_config());
+        assert_eq!(config.kvengine.ia, IaConfig::disabled());
+        assert_eq!(config.dfs.zstd_compression_level, "3");
+        for backend in ["azure", "AZURE"] {
+            let mut config = TikvConfig::default();
+            config.dfs.backend = backend.into();
+            let ia = config.kvengine.ia.clone();
+            assert!(!config.uses_builtin_dfs());
+            assert!(!config.adjust_dfs_config());
+            assert_eq!(config.kvengine.ia, ia);
+        }
+        for (bucket, endpoint) in [("bucket", ""), ("", "memory")] {
+            let mut config = TikvConfig::default();
+            config.dfs.s3_bucket = bucket.into();
+            config.dfs.s3_endpoint = endpoint.into();
+            config.dfs.zstd_compression_level = "5".into();
+            let ia = config.kvengine.ia.clone();
+            assert!(!config.uses_builtin_dfs());
+            assert!(!config.adjust_dfs_config());
+            assert_eq!(config.kvengine.ia, ia);
+            assert_eq!(config.dfs.zstd_compression_level, "5");
+        }
+    }
 
     #[test]
     fn test_case_macro() {
@@ -4722,12 +4888,17 @@ mod tests {
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
         let txn_protocol_admission =
             TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
+        let rpc_worker_runtime_config = RpcWorkerRuntimeConfig::new(
+            &cfg.server.rpc_worker,
+            cfg.readpool.unified.max_thread_count,
+        );
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
                 txn_protocol_admission.clone(),
+                rpc_worker_runtime_config.clone(),
                 Box::new(DummyCfgMgr),
             )),
         );
@@ -4763,10 +4934,272 @@ mod tests {
         assert!(!txn_protocol_admission.is_enabled());
         check_cfg(&cfg);
 
+        for (value, tasks) in [
+            ("stream-recv", RpcWorkerTasks::STREAM_RECV),
+            ("stream-send", RpcWorkerTasks::STREAM_SEND),
+            ("heavy-codec", RpcWorkerTasks::HEAVY_CODEC),
+            (
+                "stream-recv,heavy-codec",
+                RpcWorkerTasks::STREAM_RECV | RpcWorkerTasks::HEAVY_CODEC,
+            ),
+            ("all,heavy-codec", RpcWorkerTasks::ALL),
+            ("", RpcWorkerTasks::empty()),
+        ] {
+            cfg_controller
+                .update_config("server.rpc-worker.tasks", value)
+                .unwrap();
+            cfg.server.rpc_worker.tasks = tasks;
+            assert_eq!(rpc_worker_runtime_config.tasks(), tasks);
+            check_cfg(&cfg);
+            let persisted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+            assert_eq!(persisted.server.rpc_worker.tasks, tasks);
+        }
+        for value in ["unknown", "all,unknown", "true", "stream-recv,", "[]"] {
+            cfg_controller
+                .update_config("server.rpc-worker.tasks", value)
+                .unwrap_err();
+            assert_eq!(rpc_worker_runtime_config.tasks(), RpcWorkerTasks::empty());
+            check_cfg(&cfg);
+        }
+
         cfg_controller
             .update_config("server.dfs-file-read-concurrency", "0")
             .unwrap_err();
         check_cfg(&cfg);
+    }
+
+    #[test]
+    fn test_resource_control_read_cpu_ratio_default_follows_rpc_stream_tasks() {
+        for (tasks, expected) in [
+            ("", 0.6),
+            ("heavy-codec", 0.6),
+            ("stream-recv", 0.8),
+            ("stream-send", 0.8),
+            ("stream-recv,stream-send", 0.8),
+            ("stream-recv,heavy-codec", 0.8),
+            ("stream-send,heavy-codec", 0.8),
+            ("all", 0.8),
+        ] {
+            let mut cfg: TikvConfig =
+                toml::from_str(&format!("[server.rpc-worker]\ntasks = {tasks:?}\n")).unwrap();
+            assert_eq!(cfg.resource_control.max_read_cpu_ratio, None);
+            cfg.compatible_adjust();
+            cfg.validate().unwrap();
+            assert_eq!(
+                cfg.resource_control.max_read_cpu_ratio,
+                Some(expected),
+                "{tasks}"
+            );
+            assert_eq!(
+                cfg.resource_control.global_cpu_us_per_interval(10),
+                ResourceControlConfig::global_cpu_us_per_interval_for(expected, 10),
+                "{tasks}"
+            );
+
+            let persisted = toml::to_string(&cfg).unwrap();
+            let restored: TikvConfig = toml::from_str(&persisted).unwrap();
+            assert_eq!(restored.resource_control.max_read_cpu_ratio, Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_resource_control_explicit_read_cpu_ratio_overrides_rpc_default() {
+        for tasks in ["", "stream-recv", "stream-send", "all", "heavy-codec"] {
+            for ratio in [0.4, 0.6, 0.8, 0.9] {
+                let mut cfg: TikvConfig = toml::from_str(&format!(
+                    "[server.rpc-worker]\ntasks = {tasks:?}\n\
+                     [resource-control]\nmax-read-cpu-ratio = {ratio}\n"
+                ))
+                .unwrap();
+                cfg.compatible_adjust();
+                cfg.validate().unwrap();
+                assert_eq!(
+                    cfg.resource_control.max_read_cpu_ratio,
+                    Some(ratio),
+                    "tasks={tasks}, ratio={ratio}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_rpc_worker_codec_concurrency_uses_default_and_configured_readpool_workers() {
+        let default_workers =
+            (SysQuota::cpu_cores_quota() as usize).max(UNIFIED_READPOOL_MIN_CONCURRENCY);
+        for (configured_workers, expected_workers) in [
+            (None, default_workers),
+            (Some(1), 1),
+            (Some(2), 2),
+            (Some(3), 3),
+            (Some(4), 4),
+        ] {
+            for configured_codec_concurrency in [None, Some(1), Some(7)] {
+                let readpool_settings = configured_workers
+                    .map(|workers| format!("[readpool.unified]\nmax-thread-count = {workers}\n"))
+                    .unwrap_or_default();
+                let codec_settings = configured_codec_concurrency
+                    .map(|limit| {
+                        format!("[server.rpc-worker]\nheavy-codec-max-concurrency = {limit}\n")
+                    })
+                    .unwrap_or_default();
+                let mut cfg: TikvConfig =
+                    toml::from_str(&format!("{readpool_settings}\n{codec_settings}")).unwrap();
+                cfg.compatible_adjust();
+                cfg.adjust_cpu_limited_worker_counts();
+                cfg.validate().unwrap();
+
+                assert_eq!(
+                    cfg.readpool.unified.max_thread_count, expected_workers,
+                    "configured_workers={configured_workers:?}"
+                );
+                assert_eq!(
+                    cfg.server.rpc_worker.heavy_codec_max_concurrency,
+                    configured_codec_concurrency
+                );
+                let runtime = RpcWorkerRuntimeConfig::new(
+                    &cfg.server.rpc_worker,
+                    cfg.readpool.unified.max_thread_count,
+                );
+                let expected_concurrency =
+                    configured_codec_concurrency.unwrap_or((expected_workers / 2).max(1));
+                assert_eq!(
+                    runtime.heavy_codec_max_concurrency.load(Ordering::Relaxed),
+                    expected_concurrency,
+                    "configured_workers={configured_workers:?}, configured_codec_concurrency={configured_codec_concurrency:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_rpc_worker_codec_online_updates_persist_and_reject_invalid_values() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.readpool.unified.max_thread_count = 4;
+        cfg.compatible_adjust();
+        cfg.validate().unwrap();
+        let default_concurrency = (cfg.readpool.unified.max_thread_count / 2).max(1);
+        write_config(&cfg.cfg_path, toml::to_string(&cfg).unwrap().as_bytes()).unwrap();
+        let controller = ConfigController::new(cfg.clone());
+        let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+        let runtime = RpcWorkerRuntimeConfig::new(
+            &cfg.server.rpc_worker,
+            cfg.readpool.unified.max_thread_count,
+        );
+        let shared = runtime.clone();
+        controller.register(
+            Module::Server,
+            Box::new(ServerConfigManager::new(
+                version_tracker.clone(),
+                ResourceQuota::new(None),
+                TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission),
+                runtime,
+                Box::new(DummyCfgMgr),
+            )),
+        );
+
+        let check_config = |cfg: &TikvConfig| {
+            assert_eq!(controller.get_current(), *cfg);
+            assert_eq!(*version_tracker.value(), cfg.server);
+            let expected = &cfg.server.rpc_worker;
+            assert_eq!(shared.tasks(), expected.tasks);
+            assert_eq!(
+                shared.heavy_codec_threshold.load(Ordering::Relaxed),
+                expected.heavy_codec_threshold.0
+            );
+            assert_eq!(
+                shared.heavy_codec_max_concurrency.load(Ordering::Relaxed),
+                expected
+                    .heavy_codec_max_concurrency
+                    .unwrap_or(default_concurrency)
+            );
+            assert_eq!(
+                shared
+                    .heavy_codec_backlog_limit_per_keyspace
+                    .load(Ordering::Relaxed),
+                expected.heavy_codec_backlog_limit_per_keyspace
+            );
+            let persisted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+            assert_eq!(persisted.server.rpc_worker, *expected);
+        };
+
+        // Online stream placement changes must not change the startup CPU budget.
+        for tasks in [RpcWorkerTasks::ALL, RpcWorkerTasks::empty()] {
+            controller
+                .update_config("server.rpc-worker.tasks", &String::from(tasks))
+                .unwrap();
+            cfg.server.rpc_worker.tasks = tasks;
+            assert_eq!(
+                controller.get_current().resource_control.max_read_cpu_ratio,
+                Some(0.6)
+            );
+            check_config(&cfg);
+        }
+
+        // Update all codec settings together, including increases and decreases.
+        for (threshold, concurrency, backlog_limit) in [
+            (ReadableSize::kb(1), 1, 1),
+            (ReadableSize::mb(16), 65_535, 65_535),
+            (ReadableSize::mb(8), 3, 64),
+        ] {
+            controller
+                .update(HashMap::from([
+                    (
+                        "server.rpc-worker.heavy-codec-threshold".to_owned(),
+                        format!("{}B", threshold.0),
+                    ),
+                    (
+                        "server.rpc-worker.heavy-codec-max-concurrency".to_owned(),
+                        concurrency.to_string(),
+                    ),
+                    (
+                        "server.rpc-worker.heavy-codec-backlog-limit-per-keyspace".to_owned(),
+                        backlog_limit.to_string(),
+                    ),
+                ]))
+                .unwrap();
+            cfg.server.rpc_worker.heavy_codec_threshold = threshold;
+            cfg.server.rpc_worker.heavy_codec_max_concurrency = Some(concurrency);
+            cfg.server.rpc_worker.heavy_codec_backlog_limit_per_keyspace = backlog_limit;
+            check_config(&cfg);
+        }
+
+        // An invalid field must reject valid changes in the same request before
+        // updating runtime state, tracked configuration or the persisted file.
+        let persisted = fs::read(&cfg.cfg_path).unwrap();
+        for (name, value) in [
+            ("heavy-codec-threshold", "1023B".to_owned()),
+            ("heavy-codec-max-concurrency", "0".to_owned()),
+            ("heavy-codec-max-concurrency", "65536".to_owned()),
+            ("heavy-codec-backlog-limit-per-keyspace", "0".to_owned()),
+            ("heavy-codec-backlog-limit-per-keyspace", "65536".to_owned()),
+        ] {
+            let mut changes = HashMap::from([
+                ("server.rpc-worker.tasks".to_owned(), "all".to_owned()),
+                (
+                    "server.rpc-worker.heavy-codec-threshold".to_owned(),
+                    "2MiB".to_owned(),
+                ),
+                (
+                    "server.rpc-worker.heavy-codec-max-concurrency".to_owned(),
+                    "2".to_owned(),
+                ),
+                (
+                    "server.rpc-worker.heavy-codec-backlog-limit-per-keyspace".to_owned(),
+                    "2".to_owned(),
+                ),
+            ]);
+            changes.insert(format!("server.rpc-worker.{name}"), value);
+            let err = controller.update(changes).unwrap_err().to_string();
+            assert!(err.contains(name), "{}", err);
+            check_config(&cfg);
+            assert_eq!(fs::read(&cfg.cfg_path).unwrap(), persisted);
+        }
+
+        // Removing the file override restores the concurrency derived at startup.
+        cfg.server.rpc_worker.heavy_codec_max_concurrency = None;
+        write_config(&cfg.cfg_path, toml::to_string(&cfg).unwrap().as_bytes()).unwrap();
+        controller.update_from_toml_file().unwrap();
+        check_config(&cfg);
     }
 
     #[test]
@@ -4787,6 +5220,10 @@ mod tests {
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
         let txn_protocol_admission =
             TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
+        let rpc_worker_runtime_config = RpcWorkerRuntimeConfig::new(
+            &cfg.server.rpc_worker,
+            cfg.readpool.unified.max_thread_count,
+        );
 
         let (cop_tx, cop_rx) = channel::unbounded();
         let cop_manager = TestConfigManager(cop_tx);
@@ -4796,6 +5233,7 @@ mod tests {
                 version_tracker.clone(),
                 ResourceQuota::new(None),
                 txn_protocol_admission,
+                rpc_worker_runtime_config,
                 Box::new(cop_manager),
             )),
         );
@@ -5092,6 +5530,42 @@ mod tests {
         assert_eq!(
             cfg.memory_usage_limit.unwrap(),
             ReadableSize(((3 * GIB) as f64 / BLOCK_CACHE_RATE * MEMORY_USAGE_LIMIT_RATE) as u64)
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_overflowing_raft_heartbeat_timing() {
+        for (base_tick_seconds, heartbeat_ticks) in [
+            // Multiplying the base tick by the heartbeat count overflows.
+            (10_000_000_000_000, 4_000_000_000),
+            // The heartbeat interval fits, but doubling it for keepalive does not.
+            (10_000_000_000_000, 1_000_000),
+            #[cfg(target_pointer_width = "64")]
+            (1, u32::MAX as usize + 1),
+        ] {
+            let (mut config, _dir) = TikvConfig::with_tmp().unwrap();
+            config.raft_store.raft_base_tick_interval = ReadableDuration::secs(base_tick_seconds);
+            config.raft_store.raft_heartbeat_ticks = heartbeat_ticks;
+            assert_eq!(
+                config.validate().unwrap_err().to_string(),
+                "twice the raftstore heartbeat interval exceeds the maximum duration"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_preserves_raft_heartbeat_keepalive_bound() {
+        let (mut config, _dir) = TikvConfig::with_tmp().unwrap();
+        config.server.grpc_keepalive_time = ReadableDuration::secs(4);
+        config.validate().unwrap();
+
+        config.server.grpc_keepalive_time = ReadableDuration::secs(3);
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("grpc_keepalive_time is too small")
         );
     }
 

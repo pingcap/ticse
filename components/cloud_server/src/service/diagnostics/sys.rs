@@ -740,33 +740,35 @@ mod tests {
         }
         // cpu
         let cpu_info = collector.iter().find(|x| x.get_tp() == "cpu").unwrap();
-        let vendor_id = cpu_info
-            .get_pairs()
-            .iter()
-            .find(|x| x.get_key() == "cpu-vendor-id")
-            .unwrap()
-            .get_value();
-        if vendor_id != "AuthenticAMD" {
-            assert_eq!(
-                cpu_info
-                    .get_pairs()
-                    .iter()
-                    .map(|x| x.get_key())
-                    .collect::<Vec<&str>>(),
-                vec![
-                    "cpu-logical-cores",
-                    "cpu-physical-cores",
-                    "cpu-frequency",
-                    "cpu-vendor-id",
-                    "cpu-arch",
-                    "l1-cache-size",
-                    "l1-cache-line-size",
-                    "l2-cache-size",
-                    "l2-cache-line-size",
-                    "l3-cache-size",
-                    "l3-cache-line-size",
-                ]
+        let cpu_pairs = cpu_info.get_pairs();
+        for key in [
+            "cpu-logical-cores",
+            "cpu-physical-cores",
+            "cpu-frequency",
+            "cpu-vendor-id",
+            "cpu-arch",
+        ] {
+            assert!(
+                cpu_pairs.iter().any(|pair| pair.get_key() == key),
+                "missing CPU field {}",
+                key
             );
+        }
+        // Cache fields are reported only when the system exposes them.
+        for (key, expected) in [
+            ("l1-cache-size", cache_size(1)),
+            ("l1-cache-line-size", cache_line_size(1)),
+            ("l2-cache-size", cache_size(2)),
+            ("l2-cache-line-size", cache_line_size(2)),
+            ("l3-cache-size", cache_size(3)),
+            ("l3-cache-line-size", cache_line_size(3)),
+        ] {
+            let actual = cpu_pairs
+                .iter()
+                .find(|pair| pair.get_key() == key)
+                .map(|pair| pair.get_value());
+            let expected = expected.map(|value| value.to_string());
+            assert_eq!(actual, expected.as_deref(), "unexpected CPU field {key}");
         }
         let mem_info = collector.iter().find(|x| x.get_tp() == "memory").unwrap();
         assert_eq!(

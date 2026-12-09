@@ -101,6 +101,35 @@ impl futures::Stream for GcStatesReceiver {
     }
 }
 
+/// Cancels the keyspace watch RPC when dropped.
+struct KeyspacesReceiver(ClientSStreamReceiver<keyspacepb::WatchKeyspacesResponse>);
+
+impl Drop for KeyspacesReceiver {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+impl futures::Stream for KeyspacesReceiver {
+    type Item = Result<Vec<keyspacepb::KeyspaceMeta>>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.0).poll_next(cx).map(|item| {
+            item.map(|response| {
+                let mut response = response.map_err(|err| match Error::Grpc(err) {
+                    err if grpc_error_is_unimplemented(&err) => Error::Incompatible,
+                    err => err,
+                })?;
+                check_resp_header(response.get_header())?;
+                Ok(response.take_keyspaces().into())
+            })
+        })
+    }
+}
+
 fn decode_gc_states(
     response: pdpb::WatchGcStatesResponse,
 ) -> Result<Vec<txn_types::GcStateChange>> {
@@ -1321,7 +1350,7 @@ impl PdClient for RpcClient {
         let client = self.pd_client.clone();
         let mut req = pdpb::WatchGcStatesRequest::default();
         req.set_header(self.header());
-        req.set_skip_loading_initial(false);
+        req.set_skip_loading_initial(true);
         Box::pin(async move {
             // Refresh the leader on every subscription. The client rate-limits
             // refreshes (including immediately after construction); still try
@@ -1339,6 +1368,28 @@ impl PdClient for RpcClient {
                     .map_err(map_get_all_keyspaces_gc_states_error)?
             };
             Ok(Box::pin(GcStatesReceiver(receiver)) as crate::GcStatesStream)
+        })
+    }
+
+    fn watch_keyspaces(&self) -> PdFuture<crate::KeyspacesStream> {
+        let client = self.pd_client.clone();
+        let mut req = keyspacepb::WatchKeyspacesRequest::default();
+        req.set_header(self.header());
+        Box::pin(async move {
+            // Only the PD leader serves the watch, and a stream reports a stale
+            // leader only when polled, so refresh the leader on every
+            // subscription.
+            if let Err(error) = client.reconnect(true).await {
+                debug!("keyspace watch leader refresh failed"; "error" => ?error);
+            }
+            let receiver = {
+                let inner = client.inner.rl();
+                // Unary call options include a short deadline; a healthy watch
+                // may remain silent indefinitely and must not inherit it.
+                KeyspaceClient::new(inner.client_stub.client.channel().clone())
+                    .watch_keyspaces_opt(&req, inner.target_info().call_option())?
+            };
+            Ok(Box::pin(KeyspacesReceiver(receiver)) as crate::KeyspacesStream)
         })
     }
 

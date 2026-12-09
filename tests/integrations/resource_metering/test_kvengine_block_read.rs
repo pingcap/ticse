@@ -151,7 +151,7 @@ fn test_kv_engine_block_cache_miss_is_reported_by_resource_tag() {
     let table = build_test_sstable();
     // Keep index I/O outside the measured resource tag so the expected count is
     // exactly the first data-block cache miss.
-    let index = table.load_index(true);
+    let index = table.try_load_index(true).unwrap();
     assert!(index.num_blocks() > 0);
 
     // Prime resource metering on the same thread that will load the data block.

@@ -9,10 +9,6 @@ use prometheus_static_metric::*;
 use tikv_util::time::Instant;
 
 make_auto_flush_static_metric! {
-    pub label_enum SnapType {
-       generate,
-       apply
-    }
 
     // snapshot task status
     // |all---------start--------------|
@@ -30,18 +26,10 @@ make_auto_flush_static_metric! {
         ignore,
     }
 
-    pub struct SnapCounter: LocalIntCounter {
-        "type" => SnapType,
-        "status" => SnapStatus,
-    }
-
     pub struct CheckSplitCounter : LocalIntCounter {
         "type" => SnapStatus,
     }
 
-    pub struct SnapHistogram : LocalHistogram {
-        "type" => SnapType,
-    }
 }
 
 make_static_metric! {
@@ -69,21 +57,14 @@ make_static_metric! {
 
 pub struct LocalReadMetrics {
     pub local_executed_requests: LocalIntCounter,
-    pub local_executed_stale_read_requests: LocalIntCounter,
-    pub local_executed_snapshot_cache_hit: LocalIntCounter,
     pub reject_reason: LocalReadRejectCounter,
-    pub renew_lease_advance: LocalIntCounter,
     last_flush_time: Instant,
 }
-
 thread_local! {
     pub static TLS_LOCAL_READ_METRICS: RefCell<LocalReadMetrics> = RefCell::new(
         LocalReadMetrics {
             local_executed_requests: LOCAL_READ_EXECUTED_REQUESTS.local(),
-            local_executed_stale_read_requests: LOCAL_READ_EXECUTED_STALE_READ_REQUESTS.local(),
-            local_executed_snapshot_cache_hit: LOCAL_READ_EXECUTED_CACHE_REQUESTS.local(),
             reject_reason: LocalReadRejectCounter::from(&LOCAL_READ_REJECT_VEC),
-            renew_lease_advance: LOCAL_READ_RENEW_LEASE_ADVANCE_COUNTER.local(),
             last_flush_time: Instant::now_coarse(),
         }
     );
@@ -97,23 +78,13 @@ pub fn maybe_tls_local_read_metrics_flush() {
 
         if m.last_flush_time.saturating_elapsed() >= Duration::from_millis(METRICS_FLUSH_INTERVAL) {
             m.local_executed_requests.flush();
-            m.local_executed_stale_read_requests.flush();
-            m.local_executed_snapshot_cache_hit.flush();
             m.reject_reason.flush();
-            m.renew_lease_advance.flush();
             m.last_flush_time = Instant::now_coarse();
         }
     });
 }
 
 lazy_static! {
-    pub static ref SNAP_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_raftstore_snapshot_total",
-        "Total number of raftstore snapshot processed.",
-        &["type", "status"]
-    )
-    .unwrap();
-    pub static ref SNAP_COUNTER: SnapCounter = auto_flush_from!(SNAP_COUNTER_VEC, SnapCounter);
     pub static ref CHECK_SPLIT_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_raftstore_check_split_total",
         "Total number of rfstore split check.",
@@ -122,41 +93,10 @@ lazy_static! {
     .unwrap();
     pub static ref CHECK_SPLIT_COUNTER: CheckSplitCounter =
         auto_flush_from!(CHECK_SPLIT_COUNTER_VEC, CheckSplitCounter);
-    pub static ref SNAP_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
-        "tikv_raftstore_snapshot_duration_seconds",
-        "Bucketed histogram of raftstore snapshot process duration",
-        &["type"],
-        exponential_buckets(0.00001, 2.0, 26).unwrap()
-    )
-    .unwrap();
-    pub static ref SNAP_HISTOGRAM: SnapHistogram =
-        auto_flush_from!(SNAP_HISTOGRAM_VEC, SnapHistogram);
     pub static ref CHECK_SPLIT_HISTOGRAM: Histogram = register_histogram!(
         "tikv_raftstore_check_split_duration_seconds",
         "Bucketed histogram of rfstore split check duration",
         exponential_buckets(0.00001, 2.0, 26).unwrap()
-    )
-    .unwrap();
-    pub static ref COMPACT_RANGE_CF: HistogramVec = register_histogram_vec!(
-        "tikv_compact_range_cf_duration_seconds",
-        "Bucketed histogram of compact range for cf execution",
-        &["cf"]
-    )
-    .unwrap();
-    pub static ref REGION_HASH_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_raftstore_hash_duration_seconds",
-        "Bucketed histogram of raftstore hash computation duration"
-    )
-    .unwrap();
-    pub static ref STALE_PEER_PENDING_DELETE_RANGE_GAUGE: Gauge = register_gauge!(
-        "tikv_pending_delete_ranges_of_stale_peer",
-        "Total number of tikv pending delete range of stale peer"
-    )
-    .unwrap();
-    pub static ref CLEAN_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_raftstore_clean_region_count",
-        "Total number of region-worker clean range operations",
-        &["type"]
     )
     .unwrap();
     pub static ref LOCAL_READ_REJECT_VEC: IntCounterVec = register_int_counter_vec!(
@@ -168,49 +108,6 @@ lazy_static! {
     pub static ref LOCAL_READ_EXECUTED_REQUESTS: IntCounter = register_int_counter!(
         "tikv_raftstore_local_read_executed_requests",
         "Total number of requests directly executed by local reader."
-    )
-    .unwrap();
-    pub static ref LOCAL_READ_EXECUTED_CACHE_REQUESTS: IntCounter = register_int_counter!(
-        "tikv_raftstore_local_read_cache_requests",
-        "Total number of requests directly executed by local reader."
-    )
-    .unwrap();
-    pub static ref LOCAL_READ_EXECUTED_STALE_READ_REQUESTS: IntCounter = register_int_counter!(
-        "tikv_raftstore_local_read_executed_stale_read_requests",
-        "Total number of stale read requests directly executed by local reader."
-    )
-    .unwrap();
-    pub static ref RAFT_LOG_GC_WRITE_DURATION_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_raftstore_raft_log_gc_write_duration_secs",
-        "Bucketed histogram of write duration of raft log gc.",
-        exponential_buckets(0.0001, 2.0, 20).unwrap()
-    )
-    .unwrap();
-    pub static ref RAFT_LOG_GC_SEEK_OPERATIONS: IntCounter = register_int_counter!(
-        "tikv_raftstore_raft_log_gc_seek_operations_count",
-        "Total number of seek operations from raft log gc."
-    )
-    .unwrap();
-    pub static ref RAFT_LOG_GC_DELETED_KEYS_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_raftstore_raft_log_gc_deleted_keys",
-        "Bucket of number of deleted keys from raft log gc.",
-        exponential_buckets(1.0, 2.0, 20).unwrap()
-    )
-    .unwrap();
-    pub static ref RAFT_LOG_GC_FAILED: IntCounter = register_int_counter!(
-        "tikv_raftstore_raft_log_gc_failed",
-        "Total number of failed raft log gc."
-    )
-    .unwrap();
-    pub static ref RAFT_LOG_GC_KV_SYNC_DURATION_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_raftstore_raft_log_kv_sync_duration_secs",
-        "Bucketed histogram of kv sync duration of raft log gc.",
-        exponential_buckets(0.0001, 2.0, 20).unwrap()
-    )
-    .unwrap();
-    pub static ref LOCAL_READ_RENEW_LEASE_ADVANCE_COUNTER: IntCounter = register_int_counter!(
-        "tikv_raftstore_local_read_renew_lease_advance_count",
-        "Total number of renewing lease in advance from local reader."
     )
     .unwrap();
 }

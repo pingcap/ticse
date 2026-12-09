@@ -18,21 +18,26 @@ mod test_committed_lock_scan;
 mod test_compaction;
 mod test_disk_usage;
 mod test_encryption_auto_rotate;
+mod test_file_gc;
 mod test_load_data;
 mod test_merge;
 mod test_native_br;
 mod test_online_snapshot_capture;
+mod test_raft_io_fairness;
 mod test_raft_router_liveness;
 mod test_read_pool_task_details;
 mod test_remote_coprocessor;
 mod test_rfengine;
 mod test_rfstore_online_config;
+mod test_rpc_worker;
 mod test_snapshot_cache;
 mod test_split_region;
 mod test_transaction;
 mod test_trim_over_bound;
+mod test_txn_chunk_admission;
 
 mod test_local_file_gc;
+mod test_retired_file_gc;
 mod test_sst_io_error;
 
 mod test_in_memory_pessimistic_lock;

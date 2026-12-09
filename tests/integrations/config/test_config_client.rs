@@ -182,15 +182,71 @@ fn test_dispatch_change_kvengine() {
         .unwrap();
     assert_eq!(track.value().remote_coprocessor_num_ranges, 8);
 
+    assert!(track.value().remote_coprocessor_num_ranges_enable);
+    for enabled in [false, true] {
+        cfg_controller
+            .update(change(
+                "kvengine.remote-coprocessor-num-ranges-enable",
+                if enabled { "true" } else { "false" },
+            ))
+            .unwrap();
+        assert_eq!(track.value().remote_coprocessor_num_ranges_enable, enabled);
+    }
+
     cfg_controller
         .update(change(
             "kvengine.remote-coprocessor-min-process-duration",
-            "200ms",
+            "250ms",
         ))
         .unwrap();
     assert_eq!(
         track.value().remote_coprocessor_min_process_duration.0,
-        Duration::from_millis(200)
+        Duration::from_millis(250)
+    );
+
+    assert!(track.value().remote_coprocessor_load_aware);
+    for enabled in [false, true] {
+        cfg_controller
+            .update(change(
+                "kvengine.remote-coprocessor-load-aware",
+                if enabled { "true" } else { "false" },
+            ))
+            .unwrap();
+        assert_eq!(track.value().remote_coprocessor_load_aware, enabled);
+    }
+
+    cfg_controller
+        .update(change(
+            "kvengine.remote-coprocessor-load-aware-idle-threshold",
+            "0.2",
+        ))
+        .unwrap();
+    assert_eq!(
+        track.value().remote_coprocessor_load_aware_idle_threshold,
+        0.2
+    );
+
+    cfg_controller
+        .update(change(
+            "kvengine.remote-coprocessor-load-aware-busy-threshold",
+            "0.6",
+        ))
+        .unwrap();
+    assert_eq!(
+        track.value().remote_coprocessor_load_aware_busy_threshold,
+        0.6
+    );
+
+    // An idle threshold at or above the busy threshold is rejected.
+    cfg_controller
+        .update(change(
+            "kvengine.remote-coprocessor-load-aware-idle-threshold",
+            "0.7",
+        ))
+        .unwrap_err();
+    assert_eq!(
+        track.value().remote_coprocessor_load_aware_idle_threshold,
+        0.2
     );
 
     cfg_controller

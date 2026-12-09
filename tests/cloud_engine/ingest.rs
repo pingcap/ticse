@@ -43,16 +43,13 @@ const NODES_SIZE: usize = 3;
 const KEYSPACE_ID: u32 = 42;
 
 /// Test cluster context that owns all necessary resources.
-/// Fields are ordered to ensure correct destruction order - later fields drop
-/// first.
+/// Fields drop in declaration order: stop the cluster before its object store,
+/// and keep the backing directory alive until both have stopped.
 struct TestCluster {
-    // Must be kept alive for the entire test
-    _base_dir: TempDir,
-    _oss: ObjectStorageService,
-
-    // Cluster and its metadata (public for direct access)
     pub cluster: ServerCluster,
     pub nodes: Vec<u16>,
+    _oss: ObjectStorageService,
+    _base_dir: TempDir,
 }
 
 /// Setup a basic test cluster
@@ -925,4 +922,51 @@ fn test_ingest_compaction_race_when_ingest_apply_first() {
         "shard.compacting should be false after rejected compaction, \
          indicating meta_committed was properly called"
     );
+}
+
+#[test]
+fn test_duplicate_detect_returns_first_positioning_error() {
+    use futures::{StreamExt, executor::block_on};
+    use kvproto::import_sstpb::{DuplicateDetectRequest, ImportSstClient};
+
+    let node_id = alloc_node_id();
+    let cluster = ServerClusterBuilder::new(vec![node_id], |_, _| {}).build();
+    let mut client = cluster.new_client();
+    let key = crate::i_to_key_v1(1);
+    cluster.wait_region_replicated(&key, 1);
+    let region_id = client.get_region_id(&key);
+    let context = client.new_rpc_ctx(region_id, &key).unwrap();
+    let import = ImportSstClient::new(client.get_client_channel(context.get_peer().store_id));
+
+    // The first visible write points at a blob table absent from the snapshot.
+    let engine = cluster.get_kvengine(node_id);
+    let shard = engine.get_shard(region_id).unwrap();
+    let mut wb = kvengine::WriteBatch::default();
+    wb.reset(region_id);
+    wb.set_sequence(shard.get_write_sequence() + 1);
+    wb.put(
+        WRITE_CF,
+        &key,
+        &[0; std::mem::size_of::<kvengine::table::blobtable::BlobRef>()],
+        kvengine::table::BIT_BLOB_REF,
+        &kvengine::UserMeta::new(1, 2).to_array(),
+        2,
+    );
+    engine.write(&mut wb, &[]);
+
+    let mut request = DuplicateDetectRequest::default();
+    request.set_context(context);
+    request.set_start_key(key);
+    let mut stream = import.duplicate_detect(&request).unwrap();
+    let response = block_on(stream.next()).unwrap().unwrap();
+    assert!(response.has_key_error(), "{:?}", response);
+    assert!(
+        response
+            .get_key_error()
+            .get_message()
+            .contains("missing blob table"),
+        "{:?}",
+        response
+    );
+    assert!(block_on(stream.next()).is_none());
 }

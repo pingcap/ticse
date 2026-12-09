@@ -578,15 +578,26 @@ x-build-dist-debug:
 pre-test:
 	@which cargo-nextest &> /dev/null || cargo install -q cargo-nextest@0.9.85 --locked
 
+# Keep tidb_query_datatype and tidb_query_expr unit tests excluded until their
+# JSON numeric parsing and formatting compatibility failures are resolved.
 UNIT_TEST_PACKAGES := \
-	tikv tikv_util kvengine rfstore rfengine \
+	tikv tikv_util file_system kvengine rfstore rfengine raftstore \
 	cse-ctl tikv-worker cloud_worker \
 	test_cloud_server test_pd_client \
-	native_br load_data cloud_encryption \
+	native_br dfs_gc load_data cloud_encryption \
 	cloud_server pd_client api_version security \
 	concurrency_manager cdc \
 	trace_event txn_types \
-	merged_engine replication_worker
+	merged_engine replication_worker \
+	tidb_query_executors \
+	resource_control encryption_conf_change \
+	tidb_query_aggr tidb_query_common tidb_query_codegen \
+	codec keys clara_fts schema legacy_sst \
+	builtin_dfs cloud encryption engine_traits error_code \
+	external_storage external_storage_export health_controller \
+	log_wrappers memory_profile online_config sst_importer tikv_alloc tikv_kv tracker \
+	aliyun aws azure tencentcloud volcengine \
+	backup resource_metering
 UNIT_TEST_PACKAGES_STR := $(foreach p,$(UNIT_TEST_PACKAGES),-p $(p))
 
 # UNIT_TEST_PACKAGES crates that declare a `failpoints` feature. Read the package

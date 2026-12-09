@@ -41,7 +41,8 @@ impl<S: Snapshot> DuplicateDetector<S> {
             .as_ref()
             .map(|e| Bytes::copy_from_slice(e))
             .unwrap_or_else(|| Bytes::copy_from_slice(snap.get_end_key()));
-        iter.set_range(lower_bound, upper_bound);
+        iter.set_range(lower_bound, upper_bound)
+            .map_err(|err| Error::Engine(Box::new(err)))?;
         debug!(
             "snapshot meta";
             "start_key" => log_wrappers::Value::key(snap.get_start_key()),
@@ -61,7 +62,7 @@ impl<S: Snapshot> DuplicateDetector<S> {
 
     pub fn try_next(&mut self) -> Result<Option<Vec<KvPair>>> {
         let mut ret = vec![];
-        while let Some((current_key, commit_ts)) = self.move_to_next_import_key() {
+        while let Some((current_key, commit_ts)) = self.move_to_next_import_key()? {
             self.collect_current_key_duplicate(current_key, commit_ts, &mut ret)?;
             if ret.len() >= MAX_SCAN_BATCH_COUNT {
                 return Ok(Some(ret));
@@ -73,16 +74,19 @@ impl<S: Snapshot> DuplicateDetector<S> {
         Ok(Some(ret))
     }
 
-    fn move_to_next_import_key(&mut self) -> Option<(Vec<u8>, TimeStamp)> {
+    fn move_to_next_import_key(&mut self) -> Result<Option<(Vec<u8>, TimeStamp)>> {
         while self.iter.valid() {
-            let user_meta = UserMeta::from_slice(self.iter.user_meta());
+            let user_meta = UserMeta::try_from_slice(self.iter.user_meta())
+                .map_err(|e| Error::Engine(Box::new(e)))?;
             let (current_key, commit_ts) = (self.iter.key(), TimeStamp::from(user_meta.commit_ts));
             if commit_ts > self.min_commit_ts {
-                return Some((current_key.to_vec(), commit_ts));
+                return Ok(Some((current_key.to_vec(), commit_ts)));
             }
-            self.iter.next();
+            self.iter
+                .next()
+                .map_err(|err| Error::Engine(Box::new(err)))?;
         }
-        None
+        Ok(None)
     }
 
     fn collect_current_key_duplicate(
@@ -91,8 +95,12 @@ impl<S: Snapshot> DuplicateDetector<S> {
         end_commit_ts: TimeStamp,
         duplicate_pairs: &mut Vec<KvPair>,
     ) -> Result<()> {
-        let user_meta = UserMeta::from_slice(self.iter.user_meta());
-        let val = self.iter.val();
+        let user_meta = UserMeta::try_from_slice(self.iter.user_meta())
+            .map_err(|e| Error::Engine(Box::new(e)))?;
+        let val = self
+            .iter
+            .val()
+            .map_err(|err| Error::Engine(Box::new(err)))?;
         let (_, latest_write) = parse_write(&user_meta, val);
         if latest_write.write_type == WriteType::Delete {
             return Err(Error::Engine(box_err!(
@@ -109,18 +117,22 @@ impl<S: Snapshot> DuplicateDetector<S> {
             Some(latest_write)
         };
 
-        self.iter.next();
+        self.iter
+            .next()
+            .map_err(|err| Error::Engine(Box::new(err)))?;
         while self.iter.valid() && self.iter.key() == start_key {
-            let user_meta = UserMeta::from_slice(self.iter.user_meta());
-            let val = self.iter.val();
+            let user_meta = UserMeta::try_from_slice(self.iter.user_meta())
+                .map_err(|e| Error::Engine(Box::new(e)))?;
+            let val = self
+                .iter
+                .val()
+                .map_err(|err| Error::Engine(Box::new(err)))?;
             let (commit_ts, write) = parse_write(&user_meta, val);
-            if commit_ts <= self.min_commit_ts {
-                self.skip_all_version(&start_key);
-                return Ok(());
-            }
+            // A delete hides all older versions, including data from before
+            // the import. Those versions cannot conflict with imported puts.
             if write.write_type == WriteType::Delete {
-                self.iter.next();
-                continue;
+                self.skip_all_version(&start_key)?;
+                return Ok(());
             }
 
             let write = if self.key_only { None } else { Some(write) };
@@ -133,7 +145,15 @@ impl<S: Snapshot> DuplicateDetector<S> {
                 ));
             }
             duplicate_pairs.push(self.make_kv_pair(&start_key, write, commit_ts));
-            self.iter.next();
+            // Include the latest live value from before the import before
+            // skipping its older history.
+            if commit_ts <= self.min_commit_ts {
+                self.skip_all_version(&start_key)?;
+                return Ok(());
+            }
+            self.iter
+                .next()
+                .map_err(|err| Error::Engine(Box::new(err)))?;
 
             debug!(
                 "found duplicate key";
@@ -146,11 +166,16 @@ impl<S: Snapshot> DuplicateDetector<S> {
         Ok(())
     }
 
-    fn skip_all_version(&mut self, start_key: &[u8]) {
-        self.iter.next();
+    fn skip_all_version(&mut self, start_key: &[u8]) -> Result<()> {
+        self.iter
+            .next()
+            .map_err(|err| Error::Engine(Box::new(err)))?;
         while self.iter.valid() && self.iter.key() == start_key {
-            self.iter.next();
+            self.iter
+                .next()
+                .map_err(|err| Error::Engine(Box::new(err)))?;
         }
+        Ok(())
     }
 
     fn make_kv_pair(&self, key: &[u8], write: Option<Write>, ts: TimeStamp) -> KvPair {
@@ -316,10 +341,11 @@ mod tests {
             }
             base += data.len();
         }
+        assert_eq!(base, expected_kvs.len(), "missing duplicate records");
     }
 
     #[test]
-    fn test_duplicate_detect() {
+    fn test_duplicate_detect_batches_in_lexicographic_range() {
         let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
             .unwrap();
@@ -350,8 +376,12 @@ mod tests {
         )
         .unwrap();
         let mut expected_kvs = vec![];
-        for i in 0..400 {
+        // The range is lexicographic: for example, "82" sorts after "800".
+        for i in 0..500 {
             let key = format!("{}", i * 2);
+            if key.as_bytes() >= end.as_bytes() {
+                continue;
+            }
             let value = format!("{}", i * 2);
             expected_kvs.push((key.as_bytes().to_vec(), big_value.clone(), 5));
             expected_kvs.push((key.as_bytes().to_vec(), value.as_bytes().to_vec(), 3));
@@ -392,11 +422,7 @@ mod tests {
             write_data(&storage, data, start - 90);
         }
 
-        // We have to do the prewrite manually so that the mem locks don't get released.
         let snapshot = storage.get_snapshot();
-        let start = format!("{}", 0);
-        let detector =
-            DuplicateDetector::new(snapshot, start.as_bytes().to_vec(), None, 16, false).unwrap();
         let mut expected_kvs = vec![];
         for &(i, ts) in &[
             (108u64, 14),
@@ -434,7 +460,13 @@ mod tests {
                 a.0.cmp(&b.0)
             }
         });
-        check_duplicate_data(detector, expected_kvs);
+        // The pre-import value must be included both at and below the boundary.
+        for min_commit_ts in [14, 16] {
+            let detector =
+                DuplicateDetector::new(snapshot.clone(), b"0".to_vec(), None, min_commit_ts, false)
+                    .unwrap();
+            check_duplicate_data(detector, expected_kvs.clone());
+        }
     }
 
     #[test]
@@ -459,7 +491,12 @@ mod tests {
             (b"101".to_vec(), b"101".to_vec(), 10),
         ];
         let snapshot = storage.get_snapshot();
-        let detector = DuplicateDetector::new(snapshot, b"0".to_vec(), None, 13, false).unwrap();
-        check_duplicate_data(detector, expected_kvs);
+        // A delete hides the older put on either side of the import boundary.
+        for min_commit_ts in [10, 13] {
+            let detector =
+                DuplicateDetector::new(snapshot.clone(), b"0".to_vec(), None, min_commit_ts, false)
+                    .unwrap();
+            check_duplicate_data(detector, expected_kvs.clone());
+        }
     }
 }

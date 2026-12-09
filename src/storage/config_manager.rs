@@ -83,8 +83,18 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
             if let Some(capacity) = block_cache.remove("capacity") {
                 self.set_block_cache_capacity(capacity)?;
             }
-        } else if let Some(ConfigValue::Module(_flow_control)) = change.remove("flow_control") {
-            // TODO: support OnlineConfig for kvengine's flow_control
+        }
+        if let Some(ConfigValue::Module(mut flow_control)) = change.remove("flow_control") {
+            let mode = flow_control.remove("tenant_aware_mode").map(String::from);
+            let burst = flow_control
+                .remove("tenant_aware_burst_window")
+                .map(ReadableDuration::from);
+            if mode.is_some() || burst.is_some() {
+                self.scheduler
+                    .lock()
+                    .unwrap()
+                    .update_tenant_store_limiter_config(mode.as_deref(), burst.map(|v| v.0))?;
+            }
         }
         if let Some(ConfigValue::Module(mut io_rate_limit)) = change.remove("io_rate_limit") {
             if let Some(limit) = io_rate_limit.remove("max_bytes_per_sec") {

@@ -382,6 +382,7 @@ fn load_sst(engine: &TestEngine, id: u64) -> SsTable {
 fn l0_priority() -> CompactionPriority {
     CompactionPriority::L0 {
         score: 2.0,
+        size_triggered: false,
         file_candidate: None,
     }
 }
@@ -456,11 +457,11 @@ fn test_mapped_blob_refs_survive_snapshot_reload_and_major_compaction() {
             );
         }
         let mut iter = block_on(snap.new_iterator_async(WRITE_CF, false, false, None, false));
-        block_on(iter.seek_async(&engine.key_builder.i_to_outer_key(0)));
+        block_on(iter.seek_async(&engine.key_builder.i_to_outer_key(0))).unwrap();
         for i in 0..75 {
             assert!(iter.valid());
-            assert_eq!(iter.val(), large_value(i));
-            block_on(iter.next_async());
+            assert_eq!(iter.val().unwrap(), large_value(i));
+            block_on(iter.next_async()).unwrap();
         }
         assert!(!iter.valid());
 
@@ -565,7 +566,7 @@ fn assert_values_readable(engine: &TestEngine, shard: &Shard, keys: impl Iterato
     let snap = shard.new_snap_access();
     for i in keys {
         let key = engine.key_builder.i_to_outer_key(i);
-        let item = snap.get(WRITE_CF, &key, u64::MAX);
+        let item = snap.get(WRITE_CF, &key, u64::MAX).unwrap();
         assert!(item.is_valid(), "key {} not found", i);
         assert_eq!(item.get_value(), large_value(i), "key {}", i);
     }
@@ -592,7 +593,7 @@ fn test_l0_compaction_writes_checksummed_blob_tables() {
         .find(|t| t.get_cf() == WRITE_CF as i32)
         .unwrap();
     let mut iter = load_sst(&engine, sst_create.get_id()).new_iterator(false, false);
-    iter.rewind();
+    iter.rewind().unwrap();
     let blob_ref = iter.value().get_blob_ref();
     let fs = engine.fs.as_ref();
     let blob_opts = dfs::Options::default().with_type(FileType::Blob);
@@ -708,7 +709,7 @@ fn test_compaction_rotates_blob_tables_between_versions_of_a_key() {
     let snap = shard.new_snap_access();
     let outer_key = engine.key_builder.i_to_outer_key(0);
     for (&version, value) in versions.iter().zip(&values) {
-        let item = snap.get(WRITE_CF, &outer_key, version);
+        let item = snap.get(WRITE_CF, &outer_key, version).unwrap();
         assert!(item.is_valid(), "version {} not found", version);
         assert_eq!(item.get_value(), value.as_slice(), "version {}", version);
     }
@@ -1023,7 +1024,7 @@ fn assert_values_readable_async(engine: &TestEngine, shard: &Shard) {
     let snap = shard.new_snap_access();
     for i in 0..75 {
         let key = engine.key_builder.i_to_outer_key(i);
-        let item = block_on(snap.get_async(WRITE_CF, &key, u64::MAX));
+        let item = block_on(snap.get_async(WRITE_CF, &key, u64::MAX)).unwrap();
         assert!(item.is_valid(), "key {} not found", i);
         assert_eq!(item.get_value(), large_value(i), "key {}", i);
     }
@@ -1293,7 +1294,7 @@ fn test_storage_class_change_reloads_blob_tables() {
     // A reader holding the pre-transition file view can still read it.
     for i in 0..75 {
         let key = engine.key_builder.i_to_outer_key(i);
-        let item = old_snap.get(WRITE_CF, &key, u64::MAX);
+        let item = old_snap.get(WRITE_CF, &key, u64::MAX).unwrap();
         assert!(item.is_valid(), "key {} not found in old snapshot", i);
         assert_eq!(item.get_value(), large_value(i), "key {}", i);
     }

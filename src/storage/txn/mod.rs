@@ -264,6 +264,12 @@ impl Error {
     }
 }
 
+impl From<kvengine::table::Error> for ErrorInner {
+    fn from(err: kvengine::table::Error) -> Self {
+        Self::Mvcc(err.into())
+    }
+}
+
 impl From<ErrorInner> for Error {
     #[inline]
     fn from(e: ErrorInner) -> Self {
@@ -311,9 +317,7 @@ pub mod tests {
             must_succeed_return_value as must_acquire_pessimistic_lock_return_value,
             must_succeed_with_ttl as must_acquire_pessimistic_lock_with_ttl,
         },
-        cleanup::tests::{
-            must_cleanup_with_gc_fence, must_err as must_cleanup_err, must_succeed as must_cleanup,
-        },
+        cleanup::tests::{must_err as must_cleanup_err, must_succeed as must_cleanup},
         commit::tests::{
             must_err as must_commit_err, must_succeed as must_commit,
             must_succeed_on_region as must_commit_on_region,

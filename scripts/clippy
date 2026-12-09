@@ -58,5 +58,6 @@ CLIPPY_LINTS=(
 )
 
 cargo clippy --workspace \
+    --config 'future-incompat-report.frequency="never"' \
     --exclude fuzz-targets --exclude fuzzer-honggfuzz --exclude fuzzer-afl --exclude fuzzer-libfuzzer \
     --no-default-features --features "${TIKV_ENABLE_FEATURES}" "$@" -- "${CLIPPY_LINTS[@]}"

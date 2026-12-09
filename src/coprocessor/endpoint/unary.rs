@@ -15,6 +15,7 @@
 use resource_metering::ResourceMeteringTag;
 
 use super::*;
+use crate::rpc_worker::CodecTaskMetering;
 
 impl<E: Engine> Endpoint<E> {
     /// Handles a unary request on the read pool and materializes its response.
@@ -72,6 +73,7 @@ impl<E: Engine> Endpoint<E> {
             Some(Arc::clone(&submission.memory_quota_guard)),
             self.remote_ctx.clone(),
             submission.tracker_token,
+            submission.resource_tag.clone(),
             resource_publisher,
             poll_cpu_recorder.clone(),
             fair_global_cpu_gate_active,
@@ -110,6 +112,7 @@ impl<E: Engine> Endpoint<E> {
         request_memory_quota_guard: Option<SharedOwnedAllocated>,
         remote_ctx: Option<RemoteContext>,
         tracker_token: TrackerToken,
+        resource_tag: ResourceMeteringTag,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         poll_cpu_recorder: Option<Arc<CoprReadPoolPollCpuRecorder>>,
         fair_global_cpu_gate_active: bool,
@@ -136,6 +139,13 @@ impl<E: Engine> Endpoint<E> {
             is_remote = tracker.req_info.is_remote;
         });
         if is_remote {
+            // Share the request's CPU recorder with offloaded decodes.
+            handler.set_codec_metering(CodecTaskMetering {
+                resource_tag,
+                cpu_recorder: poll_cpu_recorder
+                    .clone()
+                    .map(|recorder| recorder as Arc<dyn ReadPoolTaskPollCpuRecorder>),
+            });
             if let Some(recorder) = &poll_cpu_recorder {
                 let recorder = recorder.clone();
                 handler.set_fallback_cpu_token_observer(Box::new(move |handle| {
@@ -301,20 +311,7 @@ impl<E: Engine> Endpoint<E> {
 
         // Check if the buckets version is latest.
         if let Some(ref buckets) = latest_buckets {
-            if buckets.version > tracker.req_ctx.context.buckets_version {
-                // check if the request has large range, we don't need to return error if the
-                // range is small.
-                let lower_bound_key = encode_bytes(&tracker.req_ctx.lower_bound);
-                let upper_bound_key = encode_bytes(&tracker.req_ctx.upper_bound);
-                if buckets.span_count(&lower_bound_key, &upper_bound_key) > 1 {
-                    let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
-                    bucket_not_match.set_version(buckets.version);
-                    bucket_not_match.set_keys(buckets.keys.clone().into());
-                    let mut err = errorpb::Error::default();
-                    err.set_bucket_version_not_match(bucket_not_match);
-                    return Err(Error::Region(err));
-                }
-            }
+            check_bucket_version(buckets, &tracker.req_ctx)?;
         }
         // When snapshot is retrieved, deadline may exceed.
         tracker.on_snapshot_finished();
@@ -362,6 +359,15 @@ impl<E: Engine> Endpoint<E> {
         // task suspending duration.
         let processed_time =
             Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns);
+        // Remote runs are skipped: their process time excludes the cop-worker wait.
+        with_tls_tracker(|tls_tracker| {
+            let reason = tls_tracker.req_info.remote_decision_reason;
+            if !reason.is_empty() && !tls_tracker.req_info.is_remote {
+                COPR_REMOTE_DECISION_DURATION_HISTOGRAM
+                    .with_label_values(&[reason])
+                    .observe(processed_time.as_secs_f64());
+            }
+        });
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
@@ -441,18 +447,8 @@ impl ReadPoolSubmission {
         remote_dispatch_precharge_bytes: usize,
     ) -> Self {
         let req_ctx = &tracker.req_ctx;
-        let ranges = if is_user_read_req(req_tag) {
-            req_ctx
-                .ranges
-                .iter()
-                .map(|range| (range.start.clone(), range.end.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let resource_tag = endpoint
-            .resource_tag_factory
-            .new_tag_with_key_ranges(&req_ctx.context, ranges);
+        let tag_infos = new_cop_resource_tag(req_ctx, req_tag, tracker.load_based_split_enabled());
+        let resource_tag = endpoint.resource_tag_factory.new_tag_from_infos(tag_infos);
         let task_id = req_ctx.build_task_id();
         #[cfg(feature = "testexport")]
         let task_id = crate::read_pool::test_util::mock_spawn_task_id(
@@ -508,5 +504,59 @@ impl ReadPoolSubmission {
                 .map_err(|_| Error::MaxPendingTasksExceeded)?;
             rx.await.map_err(|_| Error::MaxPendingTasksExceeded)?
         })
+    }
+}
+
+fn check_bucket_version(buckets: &pd_client::BucketMeta, req_ctx: &ReqContext) -> Result<()> {
+    if buckets.version <= req_ctx.context.buckets_version {
+        return Ok(());
+    }
+    // Only return `BucketVersionNotMatch` when the request spans more than one
+    // internal bucket boundary; empty `ranges` cover no keys.
+    let Some((lower, upper)) = req_ctx.encoded_key_span() else {
+        return Ok(());
+    };
+    if buckets.span_count(&lower, &upper) > 1 {
+        let mut bucket_not_match = errorpb::BucketVersionNotMatch::default();
+        bucket_not_match.set_version(buckets.version);
+        bucket_not_match.set_keys(buckets.keys.clone().into());
+        let mut err = errorpb::Error::default();
+        err.set_bucket_version_not_match(bucket_not_match);
+        return Err(Error::Region(err));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use pd_client::BucketMeta;
+    use tikv_util::codec::bytes::encode_bytes_maybe_empty;
+
+    use super::*;
+    use crate::coprocessor::tests::req_ctx;
+
+    #[test]
+    fn test_check_bucket_version_handles_unbounded_and_empty_ranges() {
+        let buckets = BucketMeta {
+            version: 5,
+            keys: [b"a".as_slice(), b"g", b"p", b""]
+                .map(encode_bytes_maybe_empty)
+                .into(),
+            ..Default::default()
+        };
+        let check = |version, ranges: &[(&[u8], &[u8])]| {
+            let mut ctx = kvrpcpb::Context::default();
+            ctx.set_buckets_version(version);
+            check_bucket_version(&buckets, &req_ctx(ctx, ranges, false))
+        };
+        let open = [(b"b".as_slice(), b"".as_slice())];
+        check(1, &[]).unwrap();
+        check(5, &open).unwrap();
+        check(1, &[(b"g", b"")]).unwrap();
+        check(1, &[(b"g", b"p")]).unwrap();
+        let Err(Error::Region(err)) = check(1, &open) else {
+            panic!("expected BucketVersionNotMatch");
+        };
+        assert_eq!(err.get_bucket_version_not_match().get_version(), 5);
     }
 }

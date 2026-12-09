@@ -7,8 +7,8 @@ use futures::executor::block_on;
 use kvproto::kvrpcpb::{AssertionLevel, Context, PrewriteRequestPessimisticAction::*};
 use test_util::KvGenerator;
 use tikv::storage::{
-    kv::{Engine, WriteData},
-    mvcc::{self, MvccReader, MvccTxn, SnapshotReader},
+    kv::{Engine, Snapshot, WriteData},
+    mvcc::{self, MvccTxn, SnapshotReader},
     txn::{CommitKind, TransactionKind, TransactionProperties, cleanup, commit, prewrite},
 };
 use txn_types::{Key, Mutation, TimeStamp};
@@ -241,11 +241,13 @@ fn mvcc_reader_load_lock<E: Engine, F: EngineFactory<E>>(
     b.iter_batched(
         || {
             let snapshot = engine.snapshot(Default::default()).unwrap();
+            // Build the BTree projection outside the measured reader operations.
+            snapshot.get_kvengine_snap().unwrap();
             (snapshot, &test_keys)
         },
         |(snapshot, test_kvs)| {
             for key in test_kvs {
-                let mut reader = MvccReader::new(snapshot.clone(), None, true);
+                let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot.clone(), true);
                 black_box(reader.load_lock(key).unwrap());
             }
         },
@@ -261,6 +263,8 @@ fn mvcc_reader_seek_write<E: Engine, F: EngineFactory<E>>(
     b.iter_batched(
         || {
             let snapshot = engine.snapshot(Default::default()).unwrap();
+            // Build the BTree projection outside the measured reader operations.
+            snapshot.get_kvengine_snap().unwrap();
             let test_keys: Vec<Key> = KvGenerator::with_seed(
                 config.key_length,
                 config.value_length,
@@ -274,7 +278,7 @@ fn mvcc_reader_seek_write<E: Engine, F: EngineFactory<E>>(
         },
         |(snapshot, test_keys)| {
             for key in &test_keys {
-                let mut reader = MvccReader::new(snapshot.clone(), None, true);
+                let mut reader = SnapshotReader::new(TimeStamp::max(), snapshot.clone(), true);
                 black_box(reader.seek_write(key, TimeStamp::max()).unwrap());
             }
         },

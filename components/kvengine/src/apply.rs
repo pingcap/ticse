@@ -656,7 +656,11 @@ impl EngineCore {
             // It's possible that the mem-table is not empty but doesn't have any data.
             // So we need to use has_data_in_range to check.
             let last = new_mem_tbls.last().unwrap();
-            if new_mem_tbls.len() > 1 && !last.has_data_in_bound(shard.data_bound()) {
+            if new_mem_tbls.len() > 1
+                && !last
+                    .has_data_in_bound(shard.data_bound())
+                    .expect("check empty flush during committed apply")
+            {
                 let last = new_mem_tbls.pop().unwrap();
                 let mut builder = ShardDataBuilder::new(old_data);
                 builder.set_mem_tbls(new_mem_tbls);
@@ -989,6 +993,10 @@ impl EngineCore {
         self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
         assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
         let done = DeletePrefixes::unmarshal(cs.get_property_value(), shard.keyspace_id);
+        let clear_keyspace = tc.clear_keyspace && done.covers_keyspace_shard(&shard.range);
+        if clear_keyspace {
+            builder.clear_files(&mut del_files);
+        }
         shard.set_data(builder.build());
         if cs.has_fts_update() {
             self.apply_fts_update(shard, cs);
@@ -997,6 +1005,15 @@ impl EngineCore {
         let new_del_prefixes = del_prefixes.split(&done);
         shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
         self.remove_dfs_files(shard, del_files);
+        if clear_keyspace {
+            shard.del_property(ENCRYPTION_KEY);
+            shard.del_property(ENCRYPTION_META_KEY);
+            shard.del_property(STORAGE_CLASS_KEY);
+            shard.del_property(TXN_FILE_REF);
+            shard.set_encryption_state(EncryptionState::Disabled);
+            self.encryption_key_manager
+                .deregister_current_key_for_shard(shard.id);
+        }
     }
 
     fn apply_truncate_ts(&self, shard: &Shard, cs: &ChangeSet) {

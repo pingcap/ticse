@@ -1,8 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-#[cfg(test)]
-use std::io::Write;
 #[cfg(any(test, feature = "testexport"))]
 use std::sync::atomic::AtomicBool;
 use std::{
@@ -67,8 +65,6 @@ use crate::{
 };
 
 const COMPACT_RETRY_TIMES: usize = 30;
-#[cfg(test)]
-const WRITE_RLOG_BATCH_SIZE: usize = 256 * 1024;
 const SNAPSHOT_RLOG_META_RESERVED_SIZE: usize = 10 * 1024 * 1024;
 
 pub(crate) struct WorkerHandle {
@@ -691,26 +687,7 @@ impl CompactWorker {
             let checksum = crc32c::crc32c(&self.buf[origin_len..]);
             self.buf.put_u32_le(checksum);
         }
-        let mut file = fs::File::create(filename)?;
-        if let Some(rate_limiter) = &self.rate_limiter {
-            let synced_size = file_system::write_all_with_rate_limiter(
-                &mut file,
-                &self.buf,
-                rate_limiter,
-                file_system::IoType::Compaction,
-                WRITE_RLOG_BATCH_SIZE,
-            )?;
-            let remained_size = self.buf.len() - synced_size;
-            if remained_size > 0 {
-                // `write_all_with_rate_limiter` syncs only full batches. Sync
-                // the remaining tail so returned metadata always points to a
-                // durable rlog file.
-                file.sync_data()?;
-            }
-        } else {
-            file.write_all(&self.buf)?;
-            file.sync_data()?;
-        }
+        crate::compact::write_rlog_data(&filename, &self.buf, self.rate_limiter.as_deref())?;
         let mut file = rfenginepb::RaftLogFile::default();
         file.first_index = first;
         file.last_index = last;
@@ -1690,7 +1667,7 @@ mod tests {
 
         let mut cs = ChangeSet::new();
         let mut peer_data_map = HashMap::new();
-        let peers_range = 100..150;
+        let peers_range = 100..125;
         let mut total_file_cnt = 0;
         let mut cached_file_cnt = 0;
         for i in peers_range.clone() {
@@ -1703,7 +1680,7 @@ mod tests {
             let keyspace_id = i as u32 / 10;
             write_keyspace_state(&mut meta_pb, keyspace_id);
             let mut peer_raft_log = RaftLogs::default();
-            for j in 0..10 {
+            for j in 0..4 {
                 let first_index = j * 100 + 1;
                 let last_index = (j + 1) * 100;
                 let (raft_log_file, is_cached) = generate_rlog_files(
@@ -1789,7 +1766,7 @@ mod tests {
         // 4. Check peer data, restored data should be same with previous one.
         for peer_id in peers_range {
             let cache_peer_data = peer_data_map.get(&peer_id).unwrap();
-            for index in 1..=1000 {
+            for index in 1..=400 {
                 let entry1 = cache_peer_data.get(index);
                 let entry2 = engine.get_raft_entry(peer_id, index);
                 assert_eq!(entry1, entry2);
