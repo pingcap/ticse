@@ -1379,6 +1379,11 @@ impl BlockCache {
         load: impl FnOnce() -> Result<Bytes>,
     ) -> Result<DataBlockHandle> {
         self.report_cache_lookup();
+        let load_with_metrics = || -> Result<Bytes> {
+            let block = load()?;
+            self.report_cache_miss();
+            Ok(block)
+        };
         let item = match self {
             Self::Quick(cache) if fill_cache => {
                 use quick_cache::sync::GuardResult;
@@ -1393,8 +1398,8 @@ impl BlockCache {
                     GuardResult::Guard(guard) => Some(guard),
                     GuardResult::Timeout => None,
                 };
-                self.report_cache_miss();
-                let item = CacheItem::from_raw_block(detach_from_shared_buffer(load()?));
+                let item =
+                    CacheItem::from_raw_block(detach_from_shared_buffer(load_with_metrics()?));
                 if let Some(guard) = guard {
                     let _ = guard.insert(item.clone());
                 }
@@ -1402,15 +1407,9 @@ impl BlockCache {
             }
             Self::Quick(cache) => match cache.0.get(&key) {
                 Some(item) => item,
-                None => {
-                    self.report_cache_miss();
-                    CacheItem::from_raw_block(load()?)
-                }
+                None => CacheItem::from_raw_block(load_with_metrics()?),
             },
-            Self::None => {
-                self.report_cache_miss();
-                CacheItem::from_raw_block(load()?)
-            }
+            Self::None => CacheItem::from_raw_block(load_with_metrics()?),
         };
         Ok(DataBlockHandle::from_cache_item(item))
     }
