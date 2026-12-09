@@ -72,7 +72,10 @@ pub trait ReadExecutor {
         let region_snap =
             self.get_snapshot(region.get_id(), region.get_region_epoch().get_version())?;
         let cf_num = cf_name_to_num(req.get_get().get_cf());
-        let item = region_snap.snap.get(cf_num, key, u64::MAX);
+        let item = region_snap
+            .snap
+            .get(cf_num, key, u64::MAX)
+            .map_err(kvengine::Error::from)?;
         let mut resp = Response::default();
         if item.value_len() > 0 {
             resp.mut_get().set_value(item.get_value().to_vec());
@@ -417,6 +420,7 @@ impl LocalReader {
                     }
                     _ => unreachable!(),
                 };
+                TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().local_executed_requests.inc());
                 cb.read_tracker().map(|tracker| {
                     GLOBAL_TRACKERS.with_tracker(tracker, |t| {
                         t.metrics.local_read = true;

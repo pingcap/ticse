@@ -1,4 +1,16 @@
 // Copyright 2022 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     io::Write,
@@ -18,7 +30,8 @@ use native_br::{
     restore,
     restore::{RestoreConfig, restore_pd, restore_tikv},
     restore_keyspace::{
-        ReportRestoreStepTrait, RestoreStep, RestoredKeyspace, restore_keyspace_with_cfg,
+        ReportRestoreStepTrait, RestoreSource, RestoreStep, RestoredKeyspace,
+        restore_keyspace_with_cfg,
     },
     step, step_error,
 };
@@ -246,11 +259,16 @@ fn execute_restore_keyspace_impl(
         .target_keyspace_name
         .as_deref()
         .unwrap_or(&args.keyspace_name);
+    let source = if args.packed {
+        RestoreSource::PackedBackupName(args.name.clone())
+    } else {
+        RestoreSource::BackupName(args.name.clone())
+    };
     restore_keyspace_with_cfg(
         config,
         &args.keyspace_name,
         target_keyspace_name,
-        &args.name,
+        source,
         Some(working_path),
         dfs,
         pd_client,
@@ -320,7 +338,6 @@ pub fn get_restore_keyspace_config_from_args(args: &RestoreKeyspaceArgs) -> Rest
     if args.key.exists() {
         config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
-    config.restore_packed_backup = args.packed;
     config.dfs.override_from_env();
     config.security.override_from_env();
     config

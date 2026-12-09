@@ -141,7 +141,6 @@ fn test_commit_ts_column_for_interval_and_point_ranges() {
             descriptor,
             ranges,
             None,
-            None,
             true,
             ScanRescheduleOptions::default(),
         )
@@ -250,7 +249,6 @@ fn test_reject_commit_ts_with_cse_columnar_features() {
                 descriptor.clone(),
                 vec![],
                 None,
-                None,
                 allow_columnar_scanner,
                 ScanRescheduleOptions::default(),
             );
@@ -301,7 +299,6 @@ fn test_reject_commit_ts_column() {
         false,
         false,
         false,
-        None,
         ScanRescheduleOptions::default(),
     );
     let error = match result {
@@ -553,7 +550,7 @@ fn test_table_scan_with_commit_ts() {
                 product.table_info().get_table_id(),
                 *id,
             ));
-            let item = snap.get(WRITE_CF, &key, read_ts);
+            let item = snap.get(WRITE_CF, &key, read_ts).unwrap();
             assert!(item.exists());
             let commit_ts = UserMeta::from_slice(item.user_meta()).commit_ts as i64;
             (*id, commit_ts)

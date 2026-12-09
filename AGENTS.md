@@ -26,10 +26,27 @@
 - Keep `MAINTAINER_GUIDE.md` concise and limited to durable, non-obvious architecture, design rationale, invariants, and critical flows. Exclude change history, temporary or debugging details, exhaustive inventories, and information clear from the code.
 - Update it only when existing guidance becomes inaccurate or a lasting architectural concept is introduced. Consolidate or replace content instead of appending history, prefer source links over duplication, and keep its size flat unless architectural complexity genuinely grows.
 - When creating issues or pull requests, prefer the templates under `.github/` (for example, `.github/ISSUE_TEMPLATE/` and `.github/pull_request_template.md`).
+- A PR may be opened as ready for review only if the `deep-review` skill reviewed the proposed changes before PR creation and its report concluded `approved`. Paste the full report into the PR description under `### Deep Review`. Without an approved report, open the PR as a draft.
+- Once the `deep-review` skill returns an `approved` verdict for a draft PR, you may mark the PR as ready for review after pasting the full report under `### Deep Review` in the PR description.
 - When creating git commits, always use `--signoff` (or `-s`).
-- For newly created source code files, add the copyright header, using the current year: `Copyright {{YYYY}} PingCAP, Inc.`
-  - Use the comment style of the file type: `// Copyright ...` for Rust/Go/C-style files, `# Copyright ...` for scripts (shell/Python/etc.).
-  - Place it at the top of the file; for scripts with a shebang (`#!...`), place it on the line after the shebang.
+- For newly written CSE source files, use the full PingCAP and Apache-2.0 header below. Replace `2026` with the file's creation year.
+  ```rust
+  // Copyright 2026 PingCAP, Inc.
+  //
+  // Licensed under the Apache License, Version 2.0 (the "License");
+  // you may not use this file except in compliance with the License.
+  // You may obtain a copy of the License at
+  //
+  //     http://www.apache.org/licenses/LICENSE-2.0
+  //
+  // Unless required by applicable law or agreed to in writing, software
+  // distributed under the License is distributed on an "AS IS" BASIS,
+  // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  // See the License for the specific language governing permissions and
+  // limitations under the License.
+  ```
+  Use `//` for Rust/Go/C-style files and `#` for shell/Python scripts. Put the header before code, immediately after the shebang (`#!...`) when present.
+- Preserve applicable upstream copyright and license notices in inherited or third-party files; do not replace them with a PingCAP-only header. Change generated files through their generators.
 - Don't run all tests in the workspace as it is extremely slow. Run targeted tests.
 - Add failpoint-based tests to `tests/cloud_engine_failpoints/` instead of ordinary unit or integration suites, because failpoints are global and standard Rust tests run concurrently.
 - Do not run multiple `cargo` commands concurrently; they contend on package cache locks and will block with `Blocking waiting for file lock on package cache`.

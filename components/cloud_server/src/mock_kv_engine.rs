@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 /// A mock Engine implementation for kvengine.
 ///
 /// NOTE: we put this implementation here instead of under "tikv_kv" module
@@ -13,7 +25,6 @@ use std::{
 };
 
 use collections::HashMap;
-use engine_traits::{CF_WRITE, CfName};
 use futures::{
     Future, Stream,
     channel::{mpsc, oneshot},
@@ -33,7 +44,6 @@ use tikv_util::{
     worker::{Runnable, Scheduler, Worker},
 };
 use trace_event::types::TraceContext;
-use txn_types::Key;
 
 use crate::modifies_to_requests;
 
@@ -235,26 +245,5 @@ impl Engine for TestKvEngine {
         })();
 
         async move { Ok(res?.await.unwrap()) }
-    }
-
-    fn delete_cf(&self, _ctx: &Context, cf: CfName, _key: Key) -> EngineResult<()> {
-        assert_eq!(cf, CF_WRITE);
-        // NOTE: this approach can delete the key, but it may directly remove the key
-        // in the memory table, which violate the mvcc rule.
-
-        // let ts = key.decode_ts().unwrap().next();
-        // let mut wb = kvengine::write::WriteBatch::default();
-        // let seq = {
-        //     let mut applier = self.applier.lock().unwrap();
-        //     applier.apply_ctx.exec_log_index += 1;
-        //     applier.apply_ctx.exec_log_index
-        // };
-        // wb.set_sequence(seq);
-        // wb.reset(1);
-        // let raw_key = key.into_raw().unwrap();
-        // wb.delete(WRITE_CF, &raw_key, ts.into_inner());
-        // self.engine.write(&mut wb, &[]);
-        // Ok(())
-        unimplemented!("nexte gen does not support directly delete key.")
     }
 }

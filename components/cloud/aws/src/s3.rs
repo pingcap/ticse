@@ -56,7 +56,7 @@ impl std::fmt::Debug for AccessKeyPair {
         f.debug_struct("AccessKeyPair")
             .field("access_key", &self.access_key)
             .field("secret_access_key", &"?")
-            .field("session_token", &self.session_token)
+            .field("session_token", &"?")
             .finish()
     }
 }
@@ -788,7 +788,21 @@ mod tests {
         assert_eq!(s.config.multi_part_size, 5 * 1024 * 1024);
 
         config.bucket.region = StringNonEmpty::opt("foo".to_string());
-        assert!(S3Storage::new(config).is_err());
+        // The SDK accepts custom region names at client construction time.
+        let storage = S3Storage::new(config).unwrap();
+        assert_eq!(storage.client.config().region().unwrap().as_ref(), "foo");
+    }
+
+    #[test]
+    fn test_access_key_pair_debug_omits_secrets() {
+        let pair = AccessKeyPair {
+            access_key: StringNonEmpty::required("abc".to_string()).unwrap(),
+            secret_access_key: StringNonEmpty::required("<secret_access_key>".to_string()).unwrap(),
+            session_token: Some(StringNonEmpty::required("<session_token>".to_string()).unwrap()),
+        };
+        let debug_str = format!("{:?}", pair);
+        assert!(!debug_str.contains("<secret_access_key>"), "{}", debug_str);
+        assert!(!debug_str.contains("<session_token>"), "{}", debug_str);
     }
 
     #[tokio::test]

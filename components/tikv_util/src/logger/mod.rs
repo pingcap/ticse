@@ -324,6 +324,17 @@ pub fn get_log_level() -> Option<Level> {
     Level::from_usize(LOG_LEVEL.load(Ordering::Relaxed))
 }
 
+/// Returns whether records of `level` can pass the global log level filter.
+///
+/// slog evaluates the key-value arguments of a logging macro before the record
+/// reaches the drains that filter by level, so callers with expensive
+/// arguments can check this first to skip building them.
+pub fn is_level_enabled(level: Level) -> bool {
+    // With `env-logger`, `RUST_LOG` decides which records pass; stay
+    // conservative and let the drains filter.
+    cfg!(feature = "env-logger") || level.as_usize() <= LOG_LEVEL.load(Ordering::Relaxed)
+}
+
 pub fn set_log_level(new_level: Level) {
     LOG_LEVEL.store(new_level.as_usize(), Ordering::SeqCst);
     // also change std log to new level.

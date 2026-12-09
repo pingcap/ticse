@@ -8,11 +8,7 @@ use std::{
 
 use api_version::KvFormat;
 use async_trait::async_trait;
-use bytes::Bytes;
-use kvproto::{
-    coprocessor::{KeyRange, Response},
-    kvrpcpb::ExecDetailsV2,
-};
+use kvproto::coprocessor::{KeyRange, Response};
 use mur3::Hasher128;
 use protobuf::Message;
 use rand::{Rng, rngs::StdRng};
@@ -38,25 +34,14 @@ use tidb_query_datatype::{
 use tidb_query_executors::{BatchTableScanExecutor, interface::BatchExecutor};
 use tidb_query_expr::BATCH_MAX_SIZE;
 use tikv_alloc::trace::TraceEvent;
-use tikv_util::{
-    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
-    quota_limiter::QuotaLimiter,
-    time::Instant,
-};
+use tikv_util::time::Instant;
 use tipb::{
     self, AnalyzeColumnsReq, AnalyzeIndexReq, AnalyzeReq, AnalyzeType, ColumnInfo, TableScan,
 };
 
 use super::{cmsketch::CmSketch, fmsketch::FmSketch, histogram::Histogram};
 use crate::{
-    coprocessor::{
-        MEMTRACE_ANALYZE,
-        dag::TikvStorage,
-        remote_dispatcher::{
-            RemoteContext, encode_remote_cop_request, remote_handle_request_with_retry,
-        },
-        *,
-    },
+    coprocessor::{MEMTRACE_ANALYZE, dag::TikvStorage, *},
     storage::{Snapshot, Statistics, config::StorageRuntimeConfig, txn::CloudStore},
 };
 
@@ -69,75 +54,19 @@ pub struct AnalyzeContext<S: Snapshot, F: KvFormat> {
     storage: Option<TikvStorage<CloudStore<S>>>,
     ranges: Vec<KeyRange>,
     storage_stats: Statistics,
-    quota_limiter: Option<Arc<QuotaLimiter>>,
     _phantom: PhantomData<F>,
-    remote_ctx: Option<RemoteContext>,
-    remote_req: RemoteRequest,
-    remote_exec_details: Option<ExecDetailsV2>,
-    is_auto_analyze: bool,
     reschedule: ScanRescheduleOptions,
 }
 
 impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
-    // Keep the pre-quota constructor available for downstream callers.
-    #[allow(dead_code)]
     pub fn new(
         req: AnalyzeReq,
         ranges: Vec<KeyRange>,
         start_ts: u64,
         snap: S,
         req_ctx: &ReqContext,
-        remote_ctx: Option<RemoteContext>,
-        remote_req: RemoteRequest,
         storage_runtime_config: StorageRuntimeConfig,
     ) -> Result<Self> {
-        Self::new_with_quota(
-            req,
-            ranges,
-            start_ts,
-            snap,
-            req_ctx,
-            None,
-            remote_ctx,
-            remote_req,
-            storage_runtime_config,
-        )
-    }
-
-    pub fn new_with_quota(
-        req: AnalyzeReq,
-        ranges: Vec<KeyRange>,
-        start_ts: u64,
-        snap: S,
-        req_ctx: &ReqContext,
-        quota_limiter: Option<Arc<QuotaLimiter>>,
-        remote_ctx: Option<RemoteContext>,
-        mut remote_req: RemoteRequest,
-        storage_runtime_config: StorageRuntimeConfig,
-    ) -> Result<Self> {
-        let remote_ctx = remote_ctx
-            .filter(|ctx| ctx.active_worker_addr().is_some())
-            .inspect(|_ctx| {
-                let mut kv_ranges = Vec::with_capacity(ranges.len());
-                for range in &ranges {
-                    let kv_range = (
-                        Bytes::copy_from_slice(&range.start),
-                        Bytes::copy_from_slice(&range.end),
-                    );
-                    kv_ranges.push(kv_range)
-                }
-                let (key, snap_bytes) =
-                    snap.get_kvengine_snap()
-                        .unwrap()
-                        .marshal(kv_ranges.as_slice(), false, true);
-                let req_body = encode_remote_cop_request(
-                    &remote_req.cop_req,
-                    Vec::default().as_slice(),
-                    &snap_bytes,
-                );
-                remote_req.key = format!("analyze:{}:{}", key, start_ts);
-                remote_req.req_body = Bytes::from(req_body);
-            });
         let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
         let store = CloudStore::new(
             snap,
@@ -148,18 +77,12 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             false,
             storage_runtime_config,
         );
-        let is_auto_analyze = req.get_flags() & REQ_FLAG_TIDB_SYSSESSION > 0;
         Ok(Self {
             req,
             storage: Some(TikvStorage::new(store, false)),
             ranges,
             storage_stats: Statistics::default(),
-            quota_limiter,
             _phantom: PhantomData,
-            remote_ctx,
-            remote_req,
-            remote_exec_details: None,
-            is_auto_analyze,
             reschedule: read_reschedule_options.range_scan(),
         })
     }
@@ -286,14 +209,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         let col_req = self.req.take_col_req();
         let storage = self.storage.take().unwrap();
         let ranges = std::mem::take(&mut self.ranges);
-        let mut builder = RowSampleBuilder::<_, F>::new(
-            col_req,
-            storage,
-            ranges,
-            self.quota_limiter.clone(),
-            self.is_auto_analyze,
-            self.reschedule,
-        )?;
+        let mut builder = RowSampleBuilder::<_, F>::new(col_req, storage, ranges, self.reschedule)?;
 
         let result = builder.collect_column_stats().await;
         builder.data.collect_storage_stats(&mut self.storage_stats);
@@ -372,87 +288,54 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
 impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let start_time = Instant::now_coarse();
-        let active = self
-            .remote_ctx
-            .as_ref()
-            .and_then(|ctx| ctx.active_worker_addr().map(|url| (ctx, url)));
-        let is_remote = active.is_some();
-        let remote_tag = active
-            .as_ref()
-            .map(|(_, url)| format!(" url [{}] [{}]", url, self.remote_req.key))
-            .unwrap_or_default();
-        let tag = format!("is remote {}{}", is_remote, remote_tag);
-        let ret = if let Some((remote_ctx, _)) = active {
-            remote_handle_request_with_retry("analyze", &tag, remote_ctx, &self.remote_req).await
-            // Do not fallback to local if remote analyze failed. Or else it may
-            // cause server overloaded.
+        let full_sampling = self.req.get_tp() == AnalyzeType::TypeFullSampling;
+        let ret = if full_sampling {
+            self.local_full_sampling_result().await.map(|result| {
+                HandlerOutput::mergeable_with_trace(
+                    Response::default(),
+                    Box::new(result),
+                    &MEMTRACE_ANALYZE,
+                )
+            })
         } else {
             self.local_handle_request().await.map(|data| {
-                let mut resp = Response::default();
-                resp.set_data(data);
-                resp
+                let mut response = Response::default();
+                response.set_data(data);
+                HandlerOutput::ready_with_trace(response, &MEMTRACE_ANALYZE)
             })
         };
         match ret {
-            Ok(mut resp) => {
+            // The caller serializes a full sampling result, so its size is not
+            // known here.
+            Ok(output) if full_sampling => {
                 info!(
-                    "analyze response data size {}, takes {:?}, {}",
-                    resp.data.len(),
+                    "analyze full sampling result collected, takes {:?}, is remote false",
                     start_time.saturating_elapsed(),
-                    tag,
                 );
-                if is_remote {
-                    self.remote_exec_details = resp.exec_details_v2.take();
-                }
-                Ok(HandlerOutput::ready_with_trace(resp, &MEMTRACE_ANALYZE))
+                Ok(output)
+            }
+            Ok(output) => {
+                info!(
+                    "analyze response data size {}, takes {:?}, is remote false",
+                    output.response.get_data().len(),
+                    start_time.saturating_elapsed(),
+                );
+                Ok(output)
             }
             Err(Error::Other(e)) => {
-                error!("analyze other failed, {} error {}", tag, e,);
+                error!("analyze other failed, is remote false error {}", e);
                 let mut resp = Response::default();
                 resp.set_other_error(e);
                 Ok(HandlerOutput::ready(resp))
             }
             Err(e) => {
-                error!("analyze failed, {} error {:?}", tag, e,);
+                error!("analyze failed, is remote false error {:?}", e);
                 Err(e)
             }
         }
     }
 
-    async fn handle_request_for_batch(&mut self) -> Result<HandlerOutput> {
-        // Only local full sampling yields an in-memory collector the batch can
-        // merge. With an active remote worker the result arrives serialized,
-        // so it takes the unary path unchanged.
-        if self.req.get_tp() != AnalyzeType::TypeFullSampling
-            || self
-                .remote_ctx
-                .as_ref()
-                .and_then(RemoteContext::active_worker_addr)
-                .is_some()
-        {
-            return self.handle_request().await;
-        }
-        self.local_full_sampling_result().await.map(|result| {
-            HandlerOutput::mergeable_with_trace(
-                Response::default(),
-                Box::new(result),
-                &MEMTRACE_ANALYZE,
-            )
-        })
-    }
-
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
-        if let Some(exec_details_v2) = self.remote_exec_details.take() {
-            if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
-                dest.processed_size += scan_detail_v2.processed_versions_size as usize;
-                dest.write.processed_keys += scan_detail_v2.processed_versions as usize;
-                // TODO: we treat arbitrary versions as write, this is not totally accurate,
-                // but it should be enough here.
-                dest.write.next += scan_detail_v2.total_versions as usize;
-                dest.total_size += scan_detail_v2.total_versions_size as usize;
-            }
-            return;
-        }
         dest.add(&self.storage_stats);
         self.storage_stats = Statistics::default();
     }
@@ -467,8 +350,6 @@ struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
     ndv_rate: Option<f64>,
     columns_info: Vec<tipb::ColumnInfo>,
     column_groups: Vec<tipb::AnalyzeColumnGroup>,
-    quota_limiter: Option<Arc<QuotaLimiter>>,
-    is_auto_analyze: bool,
 }
 
 impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
@@ -476,8 +357,6 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         mut req: AnalyzeColumnsReq,
         storage: TikvStorage<CloudStore<S>>,
         ranges: Vec<KeyRange>,
-        quota_limiter: Option<Arc<QuotaLimiter>>,
-        is_auto_analyze: bool,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         let columns_info: Vec<_> = req.take_columns_info().into();
@@ -507,7 +386,6 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             table_scan,
             ranges,
             snap,
-            None,
             true,
             reschedule,
         )?;
@@ -522,8 +400,6 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             ndv_rate,
             columns_info,
             column_groups: req.take_column_groups().into(),
-            quota_limiter,
-            is_auto_analyze,
         })
     }
 
@@ -567,23 +443,8 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         let mut ctx = EvalContext::default();
         let mut exec_stats = ExecuteStats::new(0);
         while !is_drained {
-            let quota_limiter = self.quota_limiter.clone();
-            let mut quota_sample = quota_limiter
-                .as_ref()
-                .map(|limiter| limiter.new_sample(!self.is_auto_analyze));
-            let quota_active = quota_sample.is_some();
-            let mut read_size: usize = 0;
             {
-                let result = if let Some(sample) = quota_sample.as_mut() {
-                    let (duration, result) = sample
-                        .observe_cpu_async(self.data.next_batch(BATCH_MAX_SIZE))
-                        .await;
-                    sample.add_cpu_time(duration);
-                    result
-                } else {
-                    self.data.next_batch(BATCH_MAX_SIZE).await
-                };
-                let _guard = quota_sample.as_mut().map(|sample| sample.observe_cpu());
+                let result = self.data.next_batch(BATCH_MAX_SIZE).await;
                 is_drained = result.is_drained?.stop();
                 self.data.collect_exec_stats(&mut exec_stats);
                 let base = collector.mut_base();
@@ -624,9 +485,6 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                                 }
                             };
                         }
-                        if quota_active {
-                            read_size += column_vals[i].len();
-                        }
                     }
                     collector.collect_column_group(
                         &column_vals,
@@ -635,19 +493,6 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                         &self.column_groups,
                     );
                     collector.collect_column(&column_vals, &collation_key_vals, &self.columns_info);
-                }
-            }
-
-            if let (Some(quota_limiter), Some(mut sample)) = (quota_limiter, quota_sample) {
-                sample.add_read_bytes(read_size);
-                // Preserve the legacy foreground/background quota classification.
-                let quota_delay = quota_limiter
-                    .consume_sample(sample, !self.is_auto_analyze)
-                    .await;
-                if !quota_delay.is_zero() {
-                    NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                        .get(ThrottleType::analyze_full_sampling)
-                        .inc_by(quota_delay.as_micros() as u64);
                 }
             }
         }
@@ -1155,7 +1000,6 @@ impl<S: Snapshot, F: KvFormat> SampleBuilder<S, F> {
             table_scan,
             ranges,
             snap,
-            None,
             true,
             reschedule,
         )?;

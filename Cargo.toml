@@ -51,11 +51,11 @@ name = "tikv"
 anyhow = { workspace = true }
 api_version = { workspace = true }
 arc-swap = { workspace = true }
-async-stream = { workspace = true }
 async-trait = { workspace = true }
 backtrace = { workspace = true }
 bigdecimal = { workspace = true }
 bincode = { workspace = true }
+bitflags = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
 case_macros = { workspace = true }
@@ -120,7 +120,6 @@ num-traits = { workspace = true }
 num_cpus = { workspace = true }
 online_config = { workspace = true }
 openssl = { workspace = true }
-overload_protector = { workspace = true }
 papaya = { workspace = true }
 parking_lot = { workspace = true }
 paste = { workspace = true }
@@ -157,6 +156,7 @@ slog = { workspace = true }
 slog-global = { workspace = true }
 smallvec = { workspace = true }
 sst_importer = { workspace = true }
+static_assertions = { workspace = true }
 strum = { version = "0.20", features = ["derive"] }
 sync_wrapper = { workspace = true }
 tempfile = { workspace = true }
@@ -206,9 +206,13 @@ zipf = { workspace = true }
 [[bench]]
 name = "yatp_fair_pool"
 path = "components/tikv_util/benches/yatp_fair_pool/mod.rs"
-test = true
+test = false
 
 [patch.crates-io]
+# Keep grpcio 0.10.4 on C-core 1.44 with the memory reclaimer fix.
+grpcio = { git = "https://github.com/tikv/grpc-rs", branch = "cse" }
+grpcio-sys = { git = "https://github.com/tikv/grpc-rs", branch = "cse" }
+
 # TODO: remove this when new raft-rs is published.
 raft = { git = "https://github.com/tikv/raft-rs", branch = "master" }
 raft-proto = { git = "https://github.com/tikv/raft-rs", branch = "master" }
@@ -269,6 +273,7 @@ members = [
     "components/codec",
     "components/collections",
     "components/concurrency_manager",
+    "components/dfs_gc",
     "components/encryption",
     "components/encryption/export",
     "components/encryption_conf_change",
@@ -287,7 +292,6 @@ members = [
     "components/merged_engine",
     "components/native_br",
     "components/online_config",
-    "components/overload_protector",
     "components/panic_hook",
     "components/pd_client",
     "components/profiler",
@@ -355,6 +359,7 @@ collections = { path = "components/collections" }
 concurrency_manager = { path = "components/concurrency_manager", default-features = false }
 crc32c = { version = "=0.6.8" }
 crossbeam = { version = "0.8", default-features = true }
+dfs_gc = { path = "components/dfs_gc" }
 encryption = { path = "components/encryption", default-features = false }
 encryption_export = { path = "components/encryption/export", default-features = false }
 encryption_conf_change = { path = "components/encryption_conf_change" }
@@ -382,7 +387,6 @@ memory_profile = { path = "components/memory_profile" }
 merged_engine = { path = "components/merged_engine" }
 native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }
-overload_protector = { path = "components/overload_protector" }
 panic_hook = { path = "components/panic_hook" }
 pd_client = { path = "components/pd_client", default-features = false }
 profiler = { path = "components/profiler" }
@@ -397,10 +401,10 @@ resource_metering = { path = "components/resource_metering" }
 rfengine = { path = "components/rfengine", default-features = true }
 rfenginepb = { path = "components/rfenginepb" }
 rfstore = { path = "components/rfstore", default-features = true }
-rusoto_core = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_core = { git = "https://github.com/tikv/rusoto", branch = "cse", default-features = false, features = ["rustls"] }
 rusoto_credential = { git = "https://github.com/tikv/rusoto", branch = "cse" }
-rusoto_mock = { git = "https://github.com/tikv/rusoto", branch = "cse" }
-rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_mock = { git = "https://github.com/tikv/rusoto", branch = "cse", default-features = false, features = ["rustls"] }
+rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse", default-features = false, features = ["rustls"] }
 schema = { path = "components/schema" }
 security = { path = "components/security", default-features = false }
 sst_importer = { path = "components/sst_importer" }
@@ -671,6 +675,7 @@ raft-proto = { version = "0.7.0", default-features = false }
 rand = { version = "0.8", default-features = true }
 rand_isaac = { version = "0.3", default-features = true }
 rand_xorshift = { version = "0.3", default-features = true }
+rcgen = { version = "0.13", features = ["crypto", "pem", "ring"], default-features = false }
 regex = { version = "1.9.5", default-features = true }
 reqwest = { version = "0.11", features = [
     "blocking",
@@ -752,7 +757,7 @@ tikv-jemallocator = { version = "0.6.0", features = [
     "unprefixed_malloc_on_supported_platforms",
 ], default-features = true }
 time = { version = "0.2.23", default-features = true }
-tokio = { version = "=1.41.1", features = [
+tokio = { version = "=1.43.1", features = [
     "fs",
     "full",
     "macros",
@@ -788,6 +793,7 @@ uuid = { version = "0.8.1", features = [
 ], default-features = true }
 vlog = { version = "0.1.4", default-features = true }
 walkdir = { version = "2", default-features = true }
+x509-parser = { version = "0.18", default-features = false }
 xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-serde", features = [
     "serde",
 ], default-features = true }

@@ -1,6 +1,18 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-use std::{cmp, collections::HashMap, sync::Arc};
+use std::{cmp, collections::HashMap, convert::TryFrom, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
@@ -8,7 +20,7 @@ use cloud_encryption::EncryptionKey;
 use kvenginepb::BlobCreate;
 use schema::schema::StorageClass;
 
-use super::{BlobRef, builder::*};
+use super::{BlobRef, BlobTables, builder::*};
 use crate::{
     error::IoContext,
     ia::{ia_auto_file::IaAutoFile, types::FileSegmentIdent},
@@ -26,7 +38,7 @@ fn verify_blob_checksum(checksum_type: u8, meta_slice: &[u8], data_slice: &[u8])
     }
 
     let checksum = LittleEndian::read_u32(meta_slice);
-    let got_checksum = ChecksumType::from(checksum_type).checksum(data_slice);
+    let got_checksum = ChecksumType::try_from(checksum_type)?.checksum(data_slice);
     if checksum != got_checksum {
         Err(Error::InvalidChecksum("blob checksum mismatch".to_owned()))
     } else {
@@ -121,6 +133,9 @@ impl BlobTable {
         }
         verify_blob_checksum(footer.checksum_type, &index_data[..4], &index_data[4..])?;
         let index = Index::new_for_blob(index_data)?;
+        if index.num_blocks() == 0 && footer.index_offset != 0 {
+            return Err(Error::InvalidFileSize);
+        }
         let mut prev_block_offset = None;
         for pos in 0..index.num_blocks() {
             let block_offset = index.get_block_addr_for_blob(pos);
@@ -162,11 +177,18 @@ impl BlobTable {
         Ok(BlobProperties::parse(props_data.chunk())?.max_ts)
     }
 
-    /// Reads the raw record that `blob_ref` points to. Decode it with
-    /// [`Self::decode_entry`].
+    fn checked_entry_len(&self, blob_ref: &BlobRef) -> Result<usize> {
+        let len = blob_entry_len(blob_ref);
+        if u64::from(blob_ref.offset) + len as u64 > u64::from(self.meta_offset()) {
+            return Err(Error::InvalidFileSize);
+        }
+        Ok(len)
+    }
+
+    /// Reads the raw record for [`Self::decode_entry`].
     pub fn read_entry(&self, blob_ref: &BlobRef) -> Result<Bytes> {
         self.file
-            .read(blob_ref.offset as u64, blob_entry_len(blob_ref))
+            .read(blob_ref.offset as u64, self.checked_entry_len(blob_ref)?)
     }
 
     /// Async version of [`Self::read_entry`]. Compaction reads streamed inputs
@@ -176,7 +198,7 @@ impl BlobTable {
             self.read_entry(blob_ref)
         } else {
             self.file
-                .read_async(blob_ref.offset as u64, blob_entry_len(blob_ref))
+                .read_async(blob_ref.offset as u64, self.checked_entry_len(blob_ref)?)
                 .await
         }
     }
@@ -195,8 +217,10 @@ impl BlobTable {
         decryption_buf: &'a mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<&'a [u8]> {
-        let meta_slice = &entry[..BLOB_ENTRY_META_SIZE];
-        let mut data_slice = &entry[BLOB_ENTRY_META_SIZE..];
+        if entry.len() != blob_entry_len(blob_ref) {
+            return Err(Error::InvalidFileSize);
+        }
+        let (meta_slice, mut data_slice) = entry.split_at(BLOB_ENTRY_META_SIZE);
         if let Err(err) = verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice) {
             self.remove_corrupted_local_file();
             return Err(err);
@@ -471,7 +495,10 @@ impl BlobTable {
         &self,
         data_bound: DataBound<'_>,
     ) -> Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
-        if self.is_sync() || !self.data_bound().overlap_bound(data_bound) {
+        if self.is_sync()
+            || self.index.num_blocks() == 0
+            || !self.data_bound().overlap_bound(data_bound)
+        {
             return Ok((vec![], 0));
         }
 
@@ -494,7 +521,7 @@ impl BoundedDataSet for BlobTable {
 }
 
 pub struct BlobPrefetcher {
-    tables: Arc<HashMap<u64, BlobTable>>,
+    tables: Arc<BlobTables>,
     tbl_buffers: HashMap<u64, (u32, Vec<u8>)>,
     prefetch_size: usize,
     /// Whether blobs are read in descending key order, i.e. descending offsets
@@ -507,7 +534,7 @@ pub struct BlobPrefetcher {
 
 impl BlobPrefetcher {
     pub fn new(
-        tables: Arc<HashMap<u64, BlobTable>>,
+        tables: Arc<BlobTables>,
         prefetch_size: usize,
         encryption_key: Option<EncryptionKey>,
         reversed: bool,
@@ -526,15 +553,16 @@ impl BlobPrefetcher {
     pub fn get(&mut self, blob_ref: &BlobRef) -> Result<&[u8]> {
         let blob_table = self
             .tables
-            .get(&blob_ref.fid)
+            .get_by_ref(blob_ref)
             .ok_or_else(|| Error::Other(format!("blob table not found, fid: {}", blob_ref.fid)))?;
-        let data_size = blob_entry_len(blob_ref);
+        let data_size = blob_table.checked_entry_len(blob_ref)?;
+        let entry_end = blob_ref.offset as u64 + data_size as u64;
         let (buffer_offset, buffer) = self
             .tbl_buffers
             .entry(blob_ref.fid)
             .or_insert_with(|| (blob_ref.offset, vec![]));
         if !(blob_ref.offset >= *buffer_offset
-            && blob_ref.offset + data_size as u32 <= *buffer_offset + buffer.len() as u32)
+            && entry_end <= u64::from(*buffer_offset) + buffer.len() as u64)
         {
             // No prefetch for IA files to avoid read excess segment boundary.
             // TODO: Support read up to segment boundary for better prefetching.
@@ -551,7 +579,11 @@ impl BlobPrefetcher {
             if len != buffer.len() {
                 buffer.resize(len, 0);
             }
-            blob_table.file.read_at(buffer, read_off as u64)?;
+            if let Err(err) = blob_table.file.read_at(buffer, read_off as u64) {
+                // read_at may have overwritten part of the previous window.
+                buffer.clear();
+                return Err(err);
+            }
             *buffer_offset = read_off as u32;
         }
         let start_off = (blob_ref.offset - *buffer_offset) as usize;
@@ -573,7 +605,7 @@ mod tests {
         collections::HashMap,
         sync::{
             Arc,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
     };
 
@@ -661,6 +693,32 @@ mod tests {
             b"plain".to_vec(),
             KEY_TYPE_AES_256_CTR_LEGACY,
         )
+    }
+
+    #[test]
+    fn test_mapped_blob_prefetch_preserves_encryption_id() {
+        let key = new_test_encryption_key();
+        let mut builder = BlobTableBuilder::new(
+            1,
+            ZSTD_COMPRESSION,
+            0,
+            0,
+            BLOB_BLOCK_SIZE,
+            Some(key.clone()),
+        );
+        let value = b"encrypted renamed blob".repeat(100);
+        let reference = builder
+            .add_blob(InnerKey::from_inner_buf(b"key"), 1, &value, None)
+            .unwrap();
+        let table = BlobTable::new(Arc::new(InMemFile::new(900, builder.finish()))).unwrap();
+        let tables = Arc::new(BlobTables {
+            files: HashMap::from([(900, table)]),
+            id_map: HashMap::from([(1, 900)]),
+        });
+        assert_eq!(tables.get_by_ref(&reference).unwrap().id(), 900);
+        let mut prefetcher = BlobPrefetcher::new(tables, 4096, Some(key), false);
+        assert_eq!(prefetcher.get(&reference).unwrap(), value);
+        assert_eq!(reference.fid, 1);
     }
 
     /// Compaction copies stored blobs as they are when the compression settings
@@ -816,7 +874,7 @@ mod tests {
         let table = BlobTable::new(Arc::new(file)).unwrap();
         let blob_tables: HashMap<u64, BlobTable> = [(1, table.clone())].into();
         let mut prefetcher =
-            BlobPrefetcher::new(Arc::new(blob_tables), 1000, encryption_key, false);
+            BlobPrefetcher::new(Arc::new(blob_tables.into()), 1000, encryption_key, false);
         for i in 0..100 {
             let expected_val = format!("val_{:03}", i);
             let val = prefetcher.get(&offsets[i]).unwrap();
@@ -828,6 +886,7 @@ mod tests {
     struct ReadCountingFile {
         inner: InMemFile,
         read_bytes: AtomicU64,
+        fail_next_read_at: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -848,6 +907,10 @@ mod tests {
         fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
             self.read_bytes
                 .fetch_add(buf.len() as u64, Ordering::Relaxed);
+            if self.fail_next_read_at.swap(false, Ordering::Relaxed) {
+                buf.fill(0xff);
+                return Err(Error::Io("interrupted prefetch".into()));
+            }
             self.inner.read_at(buf, offset)
         }
 
@@ -877,6 +940,30 @@ mod tests {
     }
 
     #[test]
+    fn test_prefetcher_reloads_after_a_failed_refill() {
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        let first = builder
+            .add_blob(InnerKey::from_inner_buf(b"a"), 1, b"first", None)
+            .unwrap();
+        let second = builder
+            .add_blob(InnerKey::from_inner_buf(b"b"), 1, b"other", None)
+            .unwrap();
+        let file = Arc::new(ReadCountingFile {
+            inner: InMemFile::new(1, builder.finish()),
+            read_bytes: AtomicU64::new(0),
+            fail_next_read_at: AtomicBool::new(false),
+        });
+        let table = BlobTable::new(file.clone()).unwrap();
+        let tables = Arc::new(BlobTables::from(HashMap::from([(1, table)])));
+        let mut reader = BlobPrefetcher::new(tables, 0, None, false);
+        assert_eq!(reader.get(&first).unwrap(), b"first");
+        file.fail_next_read_at.store(true, Ordering::Relaxed);
+        assert!(matches!(reader.get(&second), Err(Error::Io(_))));
+        assert_eq!(reader.get(&first).unwrap(), b"first");
+        assert_eq!(reader.get(&second).unwrap(), b"other");
+    }
+
+    #[test]
     fn test_prefetcher_bounds_read_bytes_in_both_directions() {
         const NUM_BLOBS: usize = 200;
         const PREFETCH_SIZE: usize = 4096;
@@ -893,9 +980,10 @@ mod tests {
         let file = Arc::new(ReadCountingFile {
             inner: InMemFile::new(1, builder.finish()),
             read_bytes: AtomicU64::new(0),
+            fail_next_read_at: AtomicBool::new(false),
         });
         let table = BlobTable::new(file.clone()).unwrap();
-        let blob_tables = Arc::new(HashMap::from([(1, table)]));
+        let blob_tables: Arc<BlobTables> = Arc::new(HashMap::from([(1, table)]).into());
 
         // Scan the middle of the table, as a seek followed by a scan does.
         let scanned_refs = &blob_refs[50..150];
@@ -988,6 +1076,38 @@ mod tests {
                 "compression type {}",
                 compression_type
             );
+        }
+    }
+
+    #[test]
+    fn test_blob_reads_reject_invalid_record_ranges() {
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        let reference = builder
+            .add_blob(InnerKey::from_inner_buf(b"k"), 1, b"v", None)
+            .unwrap();
+        let table = BlobTable::new(Arc::new(InMemFile::new(1, builder.finish()))).unwrap();
+        assert!(matches!(
+            table.decode_entry(
+                &reference,
+                &[],
+                true,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None
+            ),
+            Err(Error::InvalidFileSize)
+        ));
+        let tables = Arc::new(BlobTables::from(HashMap::from([(1, table)])));
+        for reversed in [false, true] {
+            let mut prefetcher = BlobPrefetcher::new(tables.clone(), 1024, None, reversed);
+            assert!(matches!(
+                prefetcher.get(&BlobRef {
+                    offset: u32::MAX,
+                    ..reference
+                }),
+                Err(Error::InvalidFileSize)
+            ));
+            assert_eq!(prefetcher.get(&reference).unwrap(), b"v");
         }
     }
 
@@ -1103,7 +1223,8 @@ mod tests {
             data[off..off + 4].copy_from_slice(&block_offset.to_le_bytes());
             if fix_checksum {
                 let index_end = footer.properties_offset as usize;
-                let checksum = ChecksumType::from(footer.checksum_type)
+                let checksum = ChecksumType::try_from(footer.checksum_type)
+                    .unwrap()
                     .checksum(&data[index_off + 4..index_end]);
                 data[index_off..index_off + 4].copy_from_slice(&checksum.to_le_bytes());
             }
@@ -1310,7 +1431,7 @@ mod tests {
             let table = BlobTable::new(file).unwrap();
             let blob_tables: HashMap<u64, BlobTable> = [(1, table)].into();
             let mut prefetcher =
-                BlobPrefetcher::new(Arc::new(blob_tables), 1000, encryption_key, false);
+                BlobPrefetcher::new(Arc::new(blob_tables.into()), 1000, encryption_key, false);
 
             let result = prefetcher.get(&blob_ref);
             assert!(

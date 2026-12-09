@@ -54,6 +54,12 @@ lazy_static! {
         &["type", "op"]
     ).unwrap();
 
+    pub static ref IO_STATS_READ_ERRORS: IntCounterVec = register_int_counter_vec!(
+        "tikv_io_stats_read_errors_total",
+        "Failed proc I/O samples",
+        &["scope"]
+    ).unwrap();
+
     pub static ref IO_LATENCY_MICROS_VEC: IoLatencyVec =
         register_static_histogram_vec!(
             IoLatencyVec,

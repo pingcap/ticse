@@ -40,13 +40,14 @@ futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 getrandom = { version = "0.2", default-features = false, features = ["std"] }
-grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
-grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
+grpcio = { git = "https://github.com/tikv/grpc-rs", branch = "cse", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
+grpcio-sys = { git = "https://github.com/tikv/grpc-rs", branch = "cse", default-features = false, features = ["openssl-vendored"] }
 half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "native-tokio", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "service"] }
 indexmap-dff4ba8e3ae991db = { package = "indexmap", version = "1", default-features = false, features = ["std"] }
 indexmap-f595c2ba2a3f28df = { package = "indexmap", version = "2", features = ["serde"] }
@@ -59,6 +60,7 @@ memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
 nom = { version = "7" }
 num = { version = "0.4" }
+num-bigint = { version = "0.4" }
 num-integer = { version = "0.1", features = ["i128"] }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
@@ -93,7 +95,8 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 tikv-jemallocator = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 time = { version = "0.3", features = ["local-offset", "macros", "serde-well-known"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-stream = { version = "0.1", features = ["fs", "net"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io", "time"] }
 tower = { version = "0.4", features = ["balance", "buffer", "filter", "limit", "timeout", "util"] }
@@ -123,6 +126,7 @@ crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
 deranged = { version = "0.5", features = ["powerfmt", "serde"] }
 digest = { version = "0.10", features = ["mac", "std"] }
+displaydoc = { version = "0.2" }
 either = { version = "1", features = ["serde", "use_std"] }
 event-listener = { version = "5" }
 flate2 = { version = "1", features = ["zlib"] }
@@ -135,13 +139,14 @@ futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 getrandom = { version = "0.2", default-features = false, features = ["std"] }
-grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
-grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
+grpcio = { git = "https://github.com/tikv/grpc-rs", branch = "cse", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
+grpcio-sys = { git = "https://github.com/tikv/grpc-rs", branch = "cse", default-features = false, features = ["openssl-vendored"] }
 half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "logging", "native-tokio", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "server-auto", "service"] }
 indexmap-dff4ba8e3ae991db = { package = "indexmap", version = "1", default-features = false, features = ["std"] }
 indexmap-f595c2ba2a3f28df = { package = "indexmap", version = "2", features = ["serde"] }
@@ -154,6 +159,7 @@ memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
 nom = { version = "7" }
 num = { version = "0.4" }
+num-bigint = { version = "0.4" }
 num-integer = { version = "0.1", features = ["i128"] }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
@@ -191,7 +197,9 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 tikv-jemallocator = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
 time = { version = "0.3", features = ["local-offset", "macros", "serde-well-known"] }
-tokio = { version = "1", features = ["full"] }
+time-macros = { version = "0.2", default-features = false, features = ["formatting", "parsing", "serde"] }
+tokio = { version = "1", features = ["full", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-stream = { version = "0.1", features = ["fs", "net"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io", "time"] }
 tower = { version = "0.4", features = ["balance", "buffer", "filter", "limit", "timeout", "util"] }

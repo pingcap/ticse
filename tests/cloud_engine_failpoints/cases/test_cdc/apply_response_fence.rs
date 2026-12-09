@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     sync::{Arc, Condvar, Mutex, mpsc},
@@ -94,6 +106,28 @@ impl TestEnv {
         cluster.wait_region_replicated(&[], 1);
         let mut client = cluster.new_client();
         let region_id = client.get_region_id(&i_to_key(0));
+        let shard = cluster.get_kvengine(node_id).get_shard(region_id).unwrap();
+        let flush_shard = shard.clone();
+        let (flush_tx, flush_rx) = mpsc::channel();
+        let warmup = FailpointGuard::new().cfg_callback("before_cdc_flush_apply", move || {
+            let _ = flush_tx.send(flush_shard.get_write_sequence());
+        });
+        // Replication only checks shard creation. Apply a write to establish
+        // the current term before CDC registration. Without a subscription,
+        // its callback precedes the terminal flush, so also wait until that
+        // flush has passed the hook we will use for the transaction under test.
+        client.put_kv(0..1, i_to_key, i_to_val);
+        let warmup_sequence = shard.get_write_sequence();
+        let deadline = Instant::now() + HOOK_TIMEOUT;
+        loop {
+            let sequence = flush_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("warmup did not reach before_cdc_flush_apply");
+            if sequence >= warmup_sequence {
+                break;
+            }
+        }
+        drop(warmup);
         Self {
             cluster,
             client,

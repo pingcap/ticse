@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 //! An *Single-Threading* implementation of S3-FIFO algorithm.
 
 use std::{
@@ -15,7 +27,10 @@ use std::{
 };
 
 use tikv_util::{
-    sys::thread::StdThreadBuildWrapper, time::UnixSecs, worker_pool::WorkerPoolHandle,
+    memory::{MemoryLimiter, MemoryLimiterGuard},
+    sys::thread::StdThreadBuildWrapper,
+    time::UnixSecs,
+    worker_pool::WorkerPoolHandle,
 };
 
 #[cfg(feature = "debug-trace-ia-segments")]
@@ -139,6 +154,25 @@ impl S3FifoHandle {
             .map_err(|e| Error::IaMgr(format!("reclaim memory: {e}")))
     }
 
+    /// Reclaim and reserve within one bounded pass. The reply owns the quota
+    /// until the caller receives it; cancellation drops any unused guard.
+    pub(crate) async fn acquire_memory(
+        &self,
+        limiter: MemoryLimiter,
+        bytes: u64,
+    ) -> Result<MemoryLimiterGuard> {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        self.task_tx
+            .send(FifoTask::AcquireMemory {
+                limiter,
+                bytes,
+                done,
+            })
+            .map_err(|e| Error::IaMgr(format!("acquire memory: {e}")))?;
+        wait.await
+            .map_err(|e| Error::IaMgr(format!("acquire memory: {e}")))?
+    }
+
     pub(crate) fn trim_to_capacity(&self) -> Result<()> {
         self.task_tx
             .send(FifoTask::TrimToCapacity)
@@ -189,6 +223,11 @@ enum FifoTask {
         target: MemoryReclaim,
         done: tokio::sync::oneshot::Sender<()>,
     },
+    AcquireMemory {
+        limiter: MemoryLimiter,
+        bytes: u64,
+        done: tokio::sync::oneshot::Sender<Result<MemoryLimiterGuard>>,
+    },
     FinishRestore(Arc<AtomicBool>),
     SavedToMainStore(FileSegmentIdent, Arc<()> /* task counter */),
     Stop,
@@ -216,6 +255,9 @@ impl fmt::Debug for FifoTask {
                 .debug_struct("ReclaimMemory")
                 .field("target", target)
                 .finish(),
+            FifoTask::AcquireMemory { bytes, .. } => {
+                f.debug_tuple("AcquireMemory").field(bytes).finish()
+            }
             FifoTask::FinishRestore(_) => f.debug_struct("FinishRestore").finish(),
             FifoTask::SavedToMainStore(ident, _) => f
                 .debug_struct("SavedToMainStore")
@@ -287,8 +329,26 @@ impl S3Fifo {
                 }
                 FifoTask::TrimToCapacity => self.trim_to_capacity(),
                 FifoTask::ReclaimMemory { target, done } => {
-                    self.reclaim_memory(target, &done);
+                    self.reclaim_memory(target.incoming, || done.is_closed() || target.satisfied());
                     let _ = done.send(());
+                }
+                FifoTask::AcquireMemory {
+                    limiter,
+                    bytes,
+                    done,
+                } => {
+                    if done.is_closed() {
+                        continue;
+                    }
+                    let mut memory = limiter.acquire(bytes);
+                    self.reclaim_memory(None, || {
+                        if done.is_closed() || memory.is_ok() {
+                            return true;
+                        }
+                        memory = limiter.acquire(bytes);
+                        memory.is_ok()
+                    });
+                    let _ = done.send(memory.map_err(Error::MemoryLimitExceeded));
                 }
                 FifoTask::FinishRestore(ready) => ready.store(true, Ordering::Release),
                 FifoTask::SavedToMainStore(ident, _task_counter) => {
@@ -391,21 +451,23 @@ impl S3Fifo {
         true
     }
 
-    fn reclaim_memory(&mut self, target: MemoryReclaim, done: &tokio::sync::oneshot::Sender<()>) {
+    fn reclaim_memory(
+        &mut self,
+        incoming: Option<FileSegmentIdent>,
+        mut finished: impl FnMut() -> bool,
+    ) {
         assert!(self.segment_data_ctx.bounded_memory_store);
         let mut remaining = MEMORY_RECLAIM_MAX_STEPS;
         let mut small_remaining = (remaining / 2).min(self.queue_state.small_queue.items.len());
         while remaining > 0 {
-            if target.satisfied() || done.is_closed() {
+            if finished() {
                 break;
             }
             // Make room in the incoming entry's queue before GET. In
             // particular, a cold insertion must not evict main and then also
             // trim small on completion. Shared request/RSS pressure filters
             // small first too, retaining its promotion and ghost semantics.
-            let prefer_small = target
-                .incoming
-                .is_none_or(|ident| !self.queue_state.is_in_ghost(ident));
+            let prefer_small = incoming.is_none_or(|ident| !self.queue_state.is_in_ghost(ident));
             if prefer_small && small_remaining > 0 && self.reclaim_small(&mut remaining) {
                 small_remaining -= 1;
                 continue;
@@ -428,6 +490,8 @@ impl S3Fifo {
                 break;
             }
         }
+        // The final eviction may have exhausted the scan budget.
+        finished();
         crate::metrics::ENGINE_IA_MEMORY_STORE_MAIN_BYTES
             .set(self.queue_state.main_queue_total_size());
     }
@@ -943,6 +1007,24 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_cancelled_memory_admission_releases_quota() {
+        let runtime = Runtime::new().unwrap();
+        let (fifo, _) = test_fifo(&runtime, 2, 4);
+        let limiter = MemoryLimiter::new(16, None);
+        let (done, wait) = tokio::sync::oneshot::channel();
+        drop(wait);
+        fifo.task_tx
+            .send(FifoTask::AcquireMemory {
+                limiter: limiter.clone(),
+                bytes: 16,
+                done,
+            })
+            .unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+        assert_eq!(limiter.used(), 0);
+    }
 
     fn test_ident(start_off: u64) -> FileSegmentIdent {
         FileSegmentIdent::new(42, start_off, start_off + 1)

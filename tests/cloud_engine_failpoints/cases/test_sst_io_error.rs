@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::sync::Arc;
 
@@ -36,7 +48,7 @@ fn test_set_block_panics_on_io_failure() {
     let mut iter = sst.new_iterator(false, false);
 
     fail::cfg("local_file_read_io_error", "return").unwrap();
-    iter.rewind();
+    iter.rewind().unwrap();
 }
 
 // Build a NO_COMPRESSION SST whose keys span multiple data blocks.
@@ -80,8 +92,44 @@ fn test_scan_panics_on_block_io_error_no_silent_truncation() {
 
     // First data-block read succeeds; every later one fails.
     fail::cfg("local_file_read_io_error", "1*off->return").unwrap();
-    iter.rewind();
+    iter.rewind().unwrap();
     while iter.valid() {
-        iter.next();
+        iter.next().unwrap();
     }
+}
+
+// A history read failure must not look like a key with no older version.
+#[test]
+#[should_panic(expected = "failed to seek old-version block")]
+fn test_next_version_panics_on_old_block_io_failure() {
+    let mut builder = Builder::new(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
+    for version in [2, 1] {
+        let encoded = Value::encode_buf(0, &[0], version, b"value");
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"key"),
+                &Value::decode(&encoded),
+                None,
+            )
+            .unwrap();
+    }
+    let mut data = Vec::new();
+    builder.finish(0, &mut data).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sst");
+    std::fs::write(&path, data).unwrap();
+    let file = LocalFile::open(1, path).unwrap();
+    let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
+    let table = SsTable::new(Arc::new(file), cache, EncryptionState::Disabled).unwrap();
+    // Cache only the old index so the injected failure reaches the data block.
+    table.try_load_old_index(true).unwrap();
+    let mut iter = table.new_iterator(false, false);
+
+    // Load the latest value before injecting the old-section read failure.
+    iter.rewind().unwrap();
+    assert!(iter.valid());
+    assert_eq!(iter.version(), 2);
+    fail::cfg("local_file_read_io_error", "return").unwrap();
+    iter.next_version().unwrap();
 }

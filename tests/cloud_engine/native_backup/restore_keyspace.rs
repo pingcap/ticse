@@ -1,6 +1,18 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Bytes;
@@ -15,7 +27,7 @@ use kvengine::{
 };
 use kvproto::{kvrpcpb, metapb};
 use native_br::{
-    backup::{self, BackupType},
+    backup,
     common::now,
     metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
     packing::{
@@ -330,7 +342,6 @@ fn test_restore_keyspace_impl(
         step!("verify before backup ok");
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config.clone(),
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -410,7 +421,6 @@ fn test_restore_keyspace_impl(
         let instant_backup_name = generate_backup_name();
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             instant_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -428,7 +438,7 @@ fn test_restore_keyspace_impl(
     restore_keyspace::restore_keyspace(
         keyspace_id,
         keyspace_id,
-        &snapshot_backup_name,
+        restore_keyspace::RestoreSource::BackupName(snapshot_backup_name.to_owned()),
         None,
         s3fs.clone(),
         restore_config.clone(),
@@ -474,7 +484,7 @@ fn test_restore_keyspace_impl(
         restore_keyspace::restore_keyspace(
             keyspace_id,
             keyspace_id,
-            &instant_backup_name,
+            restore_keyspace::RestoreSource::BackupName(instant_backup_name.to_owned()),
             None,
             s3fs,
             restore_config,
@@ -700,7 +710,6 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -718,7 +727,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         restore_keyspace::restore_keyspace(
             keyspace_id,
             keyspace_id,
-            &snapshot_backup_name,
+            restore_keyspace::RestoreSource::BackupName(snapshot_backup_name.to_owned()),
             None,
             s3fs.clone(),
             restore_config.clone(),
@@ -780,7 +789,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         restore_keyspace::restore_keyspace(
             keyspace_id,
             keyspace_id,
-            &snapshot_backup_name,
+            restore_keyspace::RestoreSource::BackupName(snapshot_backup_name.to_owned()),
             None,
             s3fs,
             restore_config,
@@ -937,7 +946,6 @@ fn test_restore_keyspace_discards_committed_shared_secondary_lock_metadata() {
     };
     backup::backup_cluster_with_ts(
         backup_config,
-        BackupType::Lightweight,
         backup_name.clone(),
         cluster.get_pd_client().as_ref(),
         client.get_ts().into_inner(),
@@ -948,7 +956,7 @@ fn test_restore_keyspace_discards_committed_shared_secondary_lock_metadata() {
     restore_keyspace::restore_keyspace(
         keyspace_id,
         keyspace_id,
-        &backup_name,
+        restore_keyspace::RestoreSource::BackupName(backup_name.to_owned()),
         None,
         s3fs,
         restore_config,
@@ -1125,7 +1133,6 @@ fn test_restore_keyspace_with_leftover_pessimistic_lock(#[case] async_commit: bo
     };
     backup::backup_cluster_with_ts(
         backup_config,
-        BackupType::Lightweight,
         backup_name.clone(),
         cluster.get_pd_client().as_ref(),
         client.get_ts().into_inner(),
@@ -1136,7 +1143,7 @@ fn test_restore_keyspace_with_leftover_pessimistic_lock(#[case] async_commit: bo
     restore_keyspace::restore_keyspace(
         keyspace_id,
         keyspace_id,
-        &backup_name,
+        restore_keyspace::RestoreSource::BackupName(backup_name.to_owned()),
         None,
         s3fs,
         restore_config,
@@ -1220,7 +1227,6 @@ fn test_restore_keyspace_restore_on_restore() {
     let backup_a = generate_backup_name();
     backup::backup_cluster_with_ts(
         backup_config.clone(),
-        BackupType::Lightweight,
         backup_a.clone(),
         cluster.get_pd_client().as_ref(),
         client.get_ts().into_inner(),
@@ -1239,7 +1245,7 @@ fn test_restore_keyspace_restore_on_restore() {
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &backup_a,
+        restore_keyspace::RestoreSource::BackupName(backup_a.to_owned()),
         None,
         s3fs.clone(),
         restore_config.clone(),
@@ -1275,7 +1281,6 @@ fn test_restore_keyspace_restore_on_restore() {
     let backup_b = generate_backup_name();
     backup::backup_cluster_with_ts(
         backup_config,
-        BackupType::Lightweight,
         backup_b.clone(),
         cluster.get_pd_client().as_ref(),
         client.get_ts().into_inner(),
@@ -1297,7 +1302,7 @@ fn test_restore_keyspace_restore_on_restore() {
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &backup_b,
+        restore_keyspace::RestoreSource::BackupName(backup_b.to_owned()),
         None,
         s3fs,
         restore_config,
@@ -1363,7 +1368,6 @@ fn test_restore_keyspace_with_no_chunk() {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1380,7 +1384,7 @@ fn test_restore_keyspace_with_no_chunk() {
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &snapshot_backup_name,
+        restore_keyspace::RestoreSource::BackupName(snapshot_backup_name.to_owned()),
         None,
         s3fs,
         restore_config,
@@ -1467,7 +1471,6 @@ fn test_restore_keyspace_with_slow_dfs() {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1487,7 +1490,7 @@ fn test_restore_keyspace_with_slow_dfs() {
         restore_keyspace::restore_keyspace(
             KEYSPACE_ID,
             KEYSPACE_ID,
-            &snapshot_backup_name,
+            restore_keyspace::RestoreSource::BackupName(snapshot_backup_name.to_owned()),
             None,
             s3fs.clone(),
             restore_config.clone(),
@@ -1716,7 +1719,6 @@ fn test_restore_keyspace_with_schema(#[case] pitr: bool) {
         };
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1733,7 +1735,7 @@ fn test_restore_keyspace_with_schema(#[case] pitr: bool) {
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &snapshot_backup_name,
+        restore_keyspace::RestoreSource::BackupName(snapshot_backup_name.to_owned()),
         None,
         s3fs.clone(),
         restore_config,
@@ -1889,7 +1891,6 @@ fn test_restore_keyspace_with_failed_store(
 
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config,
-            BackupType::Lightweight,
             snapshot_backup_name.clone(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -1942,7 +1943,7 @@ fn test_restore_keyspace_with_failed_store(
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &snapshot_backup_name,
+        restore_keyspace::RestoreSource::BackupName(snapshot_backup_name.to_owned()),
         None,
         s3fs.clone(),
         restore_config.clone(),
@@ -1970,7 +1971,7 @@ fn test_restore_keyspace_with_failed_store(
     let res_tolerated = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &snapshot_backup_name,
+        restore_keyspace::RestoreSource::BackupName(snapshot_backup_name.to_owned()),
         None,
         s3fs,
         restore_config,
@@ -2114,34 +2115,24 @@ fn dfs() -> TestDfs {
 }
 
 #[rstest]
-#[case::lightweight_rewrite_keyspace_copy(BackupType::Lightweight, 2, true)]
-#[case::lightweight_rewrite_keyspace_no_copy(BackupType::Lightweight, 2, false)]
-#[case::full_same_keyspace_copy(BackupType::Full, 1, true)]
-#[case::full_rewrite_keyspace_no_copy(BackupType::Full, 2, false)]
+#[case::lightweight_rewrite_keyspace_copy(2, true)]
+#[case::lightweight_rewrite_keyspace_no_copy(2, false)]
+#[case::same_keyspace_copy(1, true)]
 fn test_restore_packed_backup(
-    #[case] backup_type: BackupType,
     #[case] target_keyspace: u32,
     #[case] copy_to_elsewhere: bool,
     runtime: Runtime,
     dfs: TestDfs,
 ) {
-    run_test_restore_packed_backup(
-        backup_type,
-        target_keyspace,
-        copy_to_elsewhere,
-        false,
-        runtime,
-        dfs,
-    );
+    run_test_restore_packed_backup(target_keyspace, copy_to_elsewhere, false, runtime, dfs);
 }
 
 #[rstest]
 fn test_restore_packed_backup_with_cmek(runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(BackupType::Lightweight, 2, false, true, runtime, dfs);
+    run_test_restore_packed_backup(2, false, true, runtime, dfs);
 }
 
 fn run_test_restore_packed_backup(
-    backup_type: BackupType,
     target_keyspace: u32,
     copy_to_elsewhere: bool,
     enable_cmek: bool,
@@ -2151,7 +2142,6 @@ fn run_test_restore_packed_backup(
     use uuid::Uuid;
 
     info!("Running case test_restore_packed_backup";
-        "backup_type" => ?backup_type,
         "target_keyspace" => target_keyspace,
         "copied_to_elsewhere" => copy_to_elsewhere,
         "enable_cmek" => enable_cmek,
@@ -2182,7 +2172,7 @@ fn run_test_restore_packed_backup(
             .per_keyspace_configs
             .push(KvEnginePerKeyspaceConfig {
                 keyspace: KEYSPACE_ID,
-                enable_blob: !enable_cmek,
+                enable_blob: true,
                 ..Default::default()
             })
     })
@@ -2203,7 +2193,7 @@ fn run_test_restore_packed_backup(
     client.split_keyspace(KEYSPACE_ID);
     client.split_keyspace(target_keyspace);
 
-    write_simple_data(&cluster, KEYSPACE_ID, !enable_cmek);
+    write_simple_data(&cluster, KEYSPACE_ID, true);
 
     let backup_ts = client.get_ts().into_inner();
     let backup_config = backup::BackupConfig {
@@ -2213,7 +2203,6 @@ fn run_test_restore_packed_backup(
     };
     let (path, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
-        backup_type,
         "".to_owned(),
         cluster.get_pd_client().as_ref(),
         backup_ts,
@@ -2244,6 +2233,7 @@ fn run_test_restore_packed_backup(
             tmpfs: tmpfs.clone(),
             work_path: work_dir.path().to_owned(),
             restore_conf: Default::default(),
+            master_key: None,
             _temp_dir: None,
             reporter: Arc::new(DummyStepReporter {}),
         },
@@ -2293,6 +2283,13 @@ fn run_test_restore_packed_backup(
             conf.rfengine.lightweight_backup = true;
             conf.raft_store.enable_inner_key_offset = true;
             conf.security = security_conf.clone();
+            conf.kvengine
+                .per_keyspace_configs
+                .push(KvEnginePerKeyspaceConfig {
+                    keyspace: target_keyspace,
+                    enable_blob: true,
+                    ..Default::default()
+                });
         },
     );
     cluster.wait_region_replicated(&[], 3);
@@ -2305,25 +2302,47 @@ fn run_test_restore_packed_backup(
     client.split_keyspace(target_keyspace);
     s3fs = Arc::new(s3fs_mkii);
 
-    let env = runtime
-        .block_on(MigratePackEnv::load_exotic(s3fs.clone(), &packed_path))
-        .unwrap();
-    let packed_path = runtime
-        .block_on(
-            UnpackRun::new(env, cluster.get_pure_pd_client(), Arc::new(NoopReporter)).execute(),
-        )
-        .unwrap();
+    // Repeating unpack must allocate fresh blob IDs despite the previous copy.
+    let mut copied_blob_ids = HashSet::default();
+    let mut unpacked_path = String::new();
+    for _ in 0..2 {
+        let env = runtime
+            .block_on(MigratePackEnv::load_exotic(s3fs.clone(), &packed_path))
+            .unwrap();
+        unpacked_path = runtime
+            .block_on(
+                UnpackRun::new(env, cluster.get_pure_pd_client(), Arc::new(NoopReporter)).execute(),
+            )
+            .unwrap();
+        let unpacked =
+            native_br::archive::get_packed_backup_meta(s3fs.as_ref(), unpacked_path.clone())
+                .unwrap();
+        let blob_ids: HashSet<_> = unpacked
+            .shards
+            .iter()
+            .flat_map(|shard| shard.get_snapshot().get_blob_creates().iter().map(|b| b.id))
+            .collect();
+        assert!(!blob_ids.is_empty());
+        assert!(blob_ids.is_disjoint(&copied_blob_ids));
+        copied_blob_ids.extend(blob_ids);
+        assert!(
+            unpacked
+                .shards
+                .iter()
+                .any(|shard| !shard.get_snapshot().blob_id_map.is_empty())
+        );
+    }
+    let packed_path = unpacked_path;
 
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         target_keyspace,
-        &packed_path,
+        restore_keyspace::RestoreSource::PackedBackupName(packed_path),
         None,
         s3fs.clone(),
         RestoreConfig {
             tolerate_err: 0,
             timeout_restore_snapshot: ReadableDuration::secs(20),
-            restore_packed_backup: true,
             ..Default::default()
         },
         cluster.get_pd_client(),
@@ -2339,6 +2358,34 @@ fn run_test_restore_packed_backup(
 
     if target_keyspace != KEYSPACE_ID {
         ref_store.rewrite_keyspace_prefix(target_keyspace);
+    }
+    // Split a restored blob's key range and wait for both initial flushes.
+    let restored_key = gen_keyspace_key(target_keyspace);
+    client.split(&restored_key(8));
+    for i in [7, 8] {
+        let region = cluster
+            .get_pd_client()
+            .get_region(&restored_key(i))
+            .unwrap();
+        must_wait(
+            || cluster.flush_memtable(region.id).is_ok(),
+            10,
+            || {
+                format!(
+                    "wait for restored split region {} to accept flush",
+                    region.id
+                )
+            },
+        );
+        cluster.wait_for_memtable_flushed(region.id, Duration::from_secs(10));
+        let snapshot = cluster
+            .get_nodes()
+            .iter()
+            .find_map(|&node_id| cluster.get_kvengine(node_id).get_snap_access(region.id))
+            .unwrap();
+        let restored: kvenginepb::ChangeSet =
+            protobuf::parse_from_bytes(&snapshot.marshal_online_snapshot(1)).unwrap();
+        assert!(!restored.get_snapshot().blob_id_map.is_empty());
     }
     client
         .verify_data_with_given_ref_store(&ref_store, None, &Default::default())
@@ -2446,4 +2493,1043 @@ fn check_learners(
         "{:?}",
         check_learners_impl(cluster, start, end, min_count)
     );
+}
+
+#[rstest]
+fn test_online_pack_concurrent_attempts_keep_independent_leases_and_manifests(
+    runtime: Runtime,
+    mut dfs: TestDfs,
+) {
+    use std::sync::Mutex;
+
+    use cloud_encryption::MasterKey;
+    use native_br::{
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+        packing::{PackBackupStep, PackConfig, PackedBackupMeta, ReportPackBackupStepTrait},
+    };
+    use test_pd_client::{TestPdClient, TestPdControlServer};
+
+    struct NestedPack {
+        pd: Arc<TestPdClient>,
+        pack_config: PackConfig,
+        restore_config: RestoreConfig,
+        backup: Mutex<Option<PackedBackupMeta>>,
+    }
+
+    impl ReportPackBackupStepTrait for NestedPack {
+        fn report_step(&self, step: PackBackupStep) {
+            if !matches!(step, PackBackupStep::CaptureOnlineSnapshot) {
+                return;
+            }
+            // Finish another attempt after the outer attempt acquired its lease.
+            let backup = pack_backups_from_online_snapshot_with_cfg(
+                Arc::new(NoopReporter),
+                self.pack_config.clone(),
+                &["ks1".to_owned()],
+                self.restore_config.clone(),
+                self.pd.clone(),
+                Some(MasterKey::new(&[])),
+                |backup| backup,
+            )
+            .unwrap()
+            .pop()
+            .unwrap()
+            .result
+            .unwrap();
+            let ts = backup.packed_content.backup_ts;
+            let minimum = futures::executor::block_on(self.pd.update_keyspace_service_safe_point(
+                1,
+                "probe".to_owned(),
+                (ts + 1).into(),
+                Duration::from_secs(60),
+            ))
+            .unwrap();
+            futures::executor::block_on(
+                self.pd
+                    .remove_keyspace_service_safe_point(1, "probe".to_owned()),
+            )
+            .unwrap();
+            assert!(
+                minimum < ts,
+                "outer attempt must retain its earlier GC protection"
+            );
+            *self.backup.lock().unwrap() = Some(backup);
+        }
+    }
+
+    let _enter = runtime.enter();
+    let security = new_security_config();
+    let mut source = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, config| {
+        config.dfs = dfs.cfg.clone();
+        config.security = security.clone();
+        config.rfengine.lightweight_backup = false;
+        config.raft_store.enable_inner_key_offset = true;
+    })
+    .build();
+    source.wait_region_replicated(&[], 1);
+    let mut client = source.new_client();
+    create_keyspace_meta(&source, 1, &runtime);
+    client.split_keyspace(1);
+    client.put_kv(0..4, gen_keyspace_key(1), |_| b"committed".to_vec());
+    let pd = source.get_pd_client();
+    let ts = client.get_ts().into_inner() + 100;
+    pd.set_group_tso(1, ts);
+    pd.set_group_tso(0, ts + (1000 << 18));
+    let control = TestPdControlServer::start(&runtime, pd.clone(), |_| None);
+    let work = TempDir::new().unwrap();
+    let pack_config = PackConfig {
+        dfs: dfs.cfg.clone(),
+        security: security.clone(),
+        data_dir: Some(work.path().to_owned()),
+        ..Default::default()
+    };
+    let restore_config = RestoreConfig {
+        pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
+        security,
+        ..RestoreConfig::default_for_test()
+    };
+    let reporter = Arc::new(NestedPack {
+        pd: pd.clone(),
+        pack_config: pack_config.clone(),
+        restore_config: restore_config.clone(),
+        backup: Mutex::new(None),
+    });
+    let outer = pack_backups_from_online_snapshot_with_cfg(
+        reporter.clone(),
+        pack_config,
+        &["ks1".to_owned()],
+        restore_config,
+        pd,
+        Some(MasterKey::new(&[])),
+        |backup| backup,
+    )
+    .unwrap()
+    .pop()
+    .unwrap()
+    .result
+    .unwrap();
+    let inner = reporter.backup.lock().unwrap().take().unwrap();
+    assert!(outer.packed_content.backup_ts < inner.packed_content.backup_ts);
+    assert_ne!(outer.copyable_path, inner.copyable_path);
+
+    // Both published paths must still contain their original manifests.
+    let content_dfs = new_dfs_from_config(dfs.cfg.clone());
+    for backup in [inner, outer] {
+        let path = backup
+            .copyable_path
+            .split_once("/packed_backup/")
+            .unwrap()
+            .1
+            .to_owned();
+        let published =
+            native_br::archive::get_packed_backup_meta(content_dfs.as_ref(), path).unwrap();
+        assert_eq!(published, backup.packed_content);
+    }
+    source.stop();
+    drop(control);
+    drop(content_dfs);
+    dfs.oss.shutdown();
+}
+
+#[rstest]
+fn test_online_pack_uses_default_tso_with_post_capture_write(runtime: Runtime, mut dfs: TestDfs) {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    use bytes::Buf;
+    use cloud_encryption::MasterKey;
+    use futures::TryStreamExt;
+    use native_br::{
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+        packed_reader::{PackedBackupReader, PackedReaderConfig},
+        packing::{PackBackupStep, PackConfig, ReportPackBackupStepTrait},
+    };
+    use test_pd_client::{TestPdClient, TestPdControlServer};
+
+    fn write_in_slow_group(client: &mut ClusterClient, pd: &TestPdClient, key: usize) -> u64 {
+        let key = Bytes::from(gen_keyspace_key(1)(key));
+        let mutations = TxnMutations::from_normal(vec![Mutation {
+            op: kvrpcpb::Op::Put,
+            key: key.clone(),
+            value: Bytes::from_static(b"committed"),
+            ..Default::default()
+        }]);
+        let start_ts = pd.get_tso_for_keyspace(1);
+        client
+            .kv_prewrite(key, None, mutations.clone(), start_ts)
+            .unwrap();
+        client
+            .kv_commit(mutations, start_ts, pd.get_tso_for_keyspace(1), false)
+            .unwrap()
+            .into_inner()
+    }
+
+    struct WriteAfterCapture {
+        client: Mutex<ClusterClient>,
+        pd: Arc<TestPdClient>,
+        commit_ts: AtomicU64,
+    }
+    impl ReportPackBackupStepTrait for WriteAfterCapture {
+        fn report_step(&self, step: PackBackupStep) {
+            if matches!(step, PackBackupStep::CreateAdHocKvEngine) {
+                let ts = write_in_slow_group(&mut self.client.lock().unwrap(), &self.pd, 1);
+                self.commit_ts.store(ts, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let _enter = runtime.enter();
+    let security = new_security_config();
+    let mut source = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
+        conf.dfs = dfs.cfg.clone();
+        conf.security = security.clone();
+        conf.rfengine.lightweight_backup = false;
+        conf.raft_store.enable_inner_key_offset = true;
+    })
+    .build();
+    source.wait_region_replicated(&[], 1);
+    let mut client = source.new_client();
+    create_keyspace_meta(&source, 1, &runtime);
+    client.split_keyspace(1);
+
+    // Model a keyspace whose TSO group trails group 0 by one physical second.
+    let pd = source.get_pd_client();
+    let slow_ts = client.get_ts().into_inner() + 100;
+    let fast_ts = slow_ts + (1000 << 18);
+    pd.set_group_tso(1, slow_ts);
+    pd.set_group_tso(0, fast_ts);
+    pd.set_keyspace_tso_group(1, 1);
+    write_in_slow_group(&mut client, &pd, 0);
+    let reporter = Arc::new(WriteAfterCapture {
+        client: Mutex::new(client.clone()),
+        pd: pd.clone(),
+        commit_ts: AtomicU64::new(0),
+    });
+    let control = TestPdControlServer::start(&runtime, pd.clone(), |_| None);
+    let work = TempDir::new().unwrap();
+    let backup = pack_backups_from_online_snapshot_with_cfg(
+        reporter.clone(),
+        PackConfig {
+            dfs: dfs.cfg.clone(),
+            security: security.clone(),
+            data_dir: Some(work.path().to_owned()),
+            ..Default::default()
+        },
+        &["ks1".to_owned()],
+        RestoreConfig {
+            pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
+            security,
+            ..RestoreConfig::default_for_test()
+        },
+        pd,
+        Some(MasterKey::new(&[])),
+        |backup| backup,
+    )
+    .unwrap()
+    .pop()
+    .unwrap()
+    .result
+    .unwrap();
+    assert!(backup.packed_content.backup_ts > fast_ts);
+    assert_eq!(
+        backup.packed_content.safe_ts,
+        backup.packed_content.backup_ts
+    );
+    let late_commit_ts = reporter.commit_ts.load(Ordering::SeqCst);
+    // The default-group barrier forces the slow-group commit to retry above T.
+    assert!(late_commit_ts > backup.packed_content.backup_ts);
+    assert_eq!(
+        client
+            .get_key_version(&gen_keyspace_key(1)(1), late_commit_ts)
+            .unwrap(),
+        Some(b"committed".to_vec())
+    );
+
+    // Read the published backup: only the pre-capture commit is included.
+    let content_dfs = new_dfs_from_config(dfs.cfg.clone());
+    let reader = PackedBackupReader::new(
+        &backup.packed_content,
+        content_dfs.clone(),
+        MasterKey::new(&[]),
+        None,
+        PackedReaderConfig::default(),
+    )
+    .unwrap();
+    let rows = runtime.block_on(async {
+        let mut scan = reader.scan_range(&i_to_key(0), &i_to_key(2)).unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = scan.try_next().await.unwrap() {
+            let mut data = batch.into_bytes();
+            while !data.is_empty() {
+                let key_len = data.get_u32_le() as usize;
+                let value_len = data.get_u32_le() as usize;
+                rows.push((
+                    data.split_to(key_len).to_vec(),
+                    data.split_to(value_len).to_vec(),
+                ));
+            }
+        }
+        rows
+    });
+    assert_eq!(rows, vec![(i_to_key(0), b"committed".to_vec())]);
+    source.stop();
+    drop(control);
+    drop(content_dfs);
+    dfs.oss.shutdown();
+}
+
+#[rstest]
+fn test_online_pack_rejects_restore_shard_after_timestamp_selection(
+    runtime: Runtime,
+    mut dfs: TestDfs,
+) {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use cloud_encryption::MasterKey;
+    use native_br::{
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+        packing::{PackBackupStep, PackConfig, ReportPackBackupStepTrait, RestorePackEnv},
+    };
+    use test_pd_client::TestPdControlServer;
+
+    struct RestoreAfterTimestamp {
+        pd: Arc<dyn PdClient>,
+        dfs: Arc<dyn Dfs>,
+        config: RestoreConfig,
+        backup: Mutex<Option<kvenginepb::PackedBackup>>,
+        restored: AtomicBool,
+    }
+    impl ReportPackBackupStepTrait for RestoreAfterTimestamp {
+        fn report_step(&self, step: PackBackupStep) {
+            if !matches!(step, PackBackupStep::CaptureOnlineSnapshot) {
+                return;
+            }
+            let backup = self.backup.lock().unwrap().take().unwrap();
+            let work = TempDir::new().unwrap();
+            RestorePackEnv {
+                dfs: self.dfs.clone(),
+                pd_client: self.pd.clone(),
+                pd_control: None,
+                target_keyspace: 1,
+                reporter: Arc::new(DummyStepReporter::default()),
+                restore_config: self.config.clone(),
+                data_dir: work.path(),
+                truncate_ts: None,
+                master_key: Some(MasterKey::new(&[])),
+            }
+            .execute(backup)
+            .unwrap();
+            self.restored.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let _enter = runtime.enter();
+    let security = new_security_config();
+    let mut source = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
+        conf.dfs = dfs.cfg.clone();
+        conf.security = security.clone();
+        conf.rfengine.lightweight_backup = false;
+        conf.raft_store.enable_inner_key_offset = true;
+    })
+    .build();
+    source.wait_region_replicated(&[], 1);
+    let mut client = source.new_client();
+    for id in [1, 2] {
+        create_keyspace_meta(&source, id, &runtime);
+        client.split_keyspace(id);
+        client.put_kv(0..4, gen_keyspace_key(id), |_| b"committed".to_vec());
+    }
+    let control = TestPdControlServer::start(&runtime, source.get_pd_client(), |_| None);
+    let config = RestoreConfig {
+        pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
+        security: security.clone(),
+        ..RestoreConfig::default_for_test()
+    };
+    let work = TempDir::new().unwrap();
+    let pack_config = PackConfig {
+        dfs: dfs.cfg.clone(),
+        security,
+        data_dir: Some(work.path().to_owned()),
+        ..Default::default()
+    };
+    // Create a real manifest to restore in place during the following attempt.
+    let backup = pack_backups_from_online_snapshot_with_cfg(
+        Arc::new(NoopReporter),
+        pack_config.clone(),
+        &["ks1".to_owned()],
+        config.clone(),
+        source.get_pd_client(),
+        Some(MasterKey::new(&[])),
+        |backup| backup,
+    )
+    .unwrap()
+    .pop()
+    .unwrap()
+    .result
+    .unwrap();
+    let content_dfs = new_dfs_from_config(dfs.cfg.clone());
+    let prefix = "packed_backup/online/1/";
+    let before = content_dfs
+        .list_objects("", Some(prefix), None)
+        .unwrap()
+        .0
+        .len();
+    assert_eq!(before, 1);
+    let region_before = source
+        .get_pd_client()
+        .get_region(&gen_keyspace_key(1)(0))
+        .unwrap();
+    let reporter = Arc::new(RestoreAfterTimestamp {
+        pd: source.get_pd_client(),
+        dfs: content_dfs.clone(),
+        config: config.clone(),
+        backup: Mutex::new(Some(backup.packed_content)),
+        restored: AtomicBool::new(false),
+    });
+    // The hook applies RestoreShard after backup_ts, before the first capture.
+    let mut results = pack_backups_from_online_snapshot_with_cfg(
+        reporter.clone(),
+        pack_config,
+        &["ks1".to_owned(), "ks2".to_owned()],
+        config,
+        source.get_pd_client(),
+        Some(MasterKey::new(&[])),
+        |backup| backup,
+    )
+    .unwrap()
+    .into_iter();
+    assert!(reporter.restored.load(Ordering::SeqCst));
+    let error = results.next().unwrap().result.err().unwrap().to_string();
+    assert!(error.contains("RestoreShard"), "{}", error);
+    let healthy = results.next().unwrap().result.unwrap();
+    assert_eq!(healthy.packed_content.keyspace_id, 2);
+    let region_after = source
+        .get_pd_client()
+        .get_region(&gen_keyspace_key(1)(0))
+        .unwrap();
+    assert!(
+        region_after.get_region_epoch().get_version()
+            > region_before.get_region_epoch().get_version()
+    );
+    assert_eq!(
+        content_dfs
+            .list_objects("", Some(prefix), None)
+            .unwrap()
+            .0
+            .len(),
+        before
+    );
+    source.stop();
+    drop(control);
+    drop(content_dfs);
+    dfs.oss.shutdown();
+}
+
+#[rstest]
+#[case::one_blocked_source(1)]
+#[case::queued_healthy_source(32)]
+fn test_online_pack_operator_timeout_does_not_block_healthy_keyspace(
+    runtime: Runtime,
+    mut dfs: TestDfs,
+    #[case] blocked_sources: u32,
+) {
+    use native_br::{
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg, packing::PackConfig,
+    };
+    use test_pd_client::TestPdControlServer;
+
+    let _enter = runtime.enter();
+    let security = new_security_config();
+    let mut source = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
+        conf.dfs = dfs.cfg.clone();
+        conf.security = security.clone();
+        conf.rfengine.lightweight_backup = false;
+        conf.raft_store.enable_inner_key_offset = true;
+    })
+    .build();
+    source.wait_region_replicated(&[], 1);
+    let mut client = source.new_client();
+    let healthy_id = blocked_sources + 1;
+    let names = (1..=healthy_id)
+        .map(|id| format!("ks{}", id))
+        .collect::<Vec<_>>();
+    // All sources contain committed data; only the last has no operator.
+    for id in 1..=healthy_id {
+        create_keyspace_meta(&source, id, &runtime);
+        client.split_keyspace(id);
+        client.put_kv(0..4, gen_keyspace_key(id), |_| b"committed".to_vec());
+    }
+    let operator_regions = (1..healthy_id)
+        .map(|id| {
+            source
+                .get_pd_client()
+                .get_region(&gen_keyspace_key(id)(0))
+                .unwrap()
+                .id
+        })
+        .collect();
+    let control = TestPdControlServer::start_with_active_operators(
+        &runtime,
+        source.get_pd_client(),
+        |_| None,
+        operator_regions,
+    );
+    let work = TempDir::new().unwrap();
+    let mut outcomes = pack_backups_from_online_snapshot_with_cfg(
+        Arc::new(NoopReporter),
+        PackConfig {
+            dfs: dfs.cfg.clone(),
+            security: security.clone(),
+            data_dir: Some(work.path().to_owned()),
+            ..Default::default()
+        },
+        &names,
+        RestoreConfig {
+            pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
+            online_snapshot_attempt_timeout: ReadableDuration::secs(8),
+            ..RestoreConfig::default_for_test()
+        },
+        source.get_pd_client(),
+        None,
+        |backup| backup,
+    )
+    .unwrap()
+    .into_iter();
+    for name in &names[..blocked_sources as usize] {
+        let blocked = outcomes.next().unwrap();
+        assert_eq!(&blocked.keyspace_name, name);
+        let error = blocked.result.err().unwrap().to_string();
+        assert!(error.contains("source operator drain"), "{}", error);
+    }
+
+    // The operator is still active, but the healthy source published a real
+    // manifest after completing the common Store barrier and capture.
+    let healthy = outcomes.next().unwrap();
+    assert_eq!(healthy.keyspace_name, format!("ks{}", healthy_id));
+    let backup = healthy.result.unwrap();
+    let content_dfs = new_dfs_from_config(dfs.cfg.clone());
+    let published = native_br::archive::get_packed_backup_meta(
+        content_dfs.as_ref(),
+        backup
+            .copyable_path
+            .split_once("/packed_backup/")
+            .unwrap()
+            .1
+            .to_owned(),
+    )
+    .unwrap();
+    assert_eq!(published.keyspace_id, healthy_id);
+    assert_eq!(published.backup_ts, backup.packed_content.backup_ts);
+    assert!(!published.shards.is_empty());
+    source.stop();
+    drop(control);
+    drop(content_dfs);
+    dfs.oss.shutdown();
+}
+
+#[rstest]
+fn test_online_packed_backup_batch_restores_directly_across_keyspaces(
+    runtime: Runtime,
+    mut dfs: TestDfs,
+) {
+    use std::{
+        path::PathBuf,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    use bytes::Buf;
+    use cloud_encryption::MasterKey;
+    use futures::TryStreamExt;
+    use native_br::{
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+        packed_reader::{PackedBackupReader, PackedReaderConfig},
+        packing::{PackBackupStep, PackConfig, ReportPackBackupStepTrait},
+    };
+    use test_pd_client::TestPdControlServer;
+
+    struct WriteAfterTimestamp {
+        client: Mutex<ClusterClient>,
+        written: AtomicBool,
+        work_parent: PathBuf,
+        cache_paths: Mutex<Vec<PathBuf>>,
+    }
+
+    impl ReportPackBackupStepTrait for WriteAfterTimestamp {
+        fn report_step(&self, step: PackBackupStep) {
+            if matches!(step, PackBackupStep::CreateAdHocKvEngine) {
+                // The previous keyspace's cache must be gone before opening
+                // another engine, not merely when the whole job completes.
+                for path in self.cache_paths.lock().unwrap().iter() {
+                    assert!(!path.exists(), "completed cache remains: {:?}", path);
+                }
+            }
+            if matches!(step, PackBackupStep::FlushShard) {
+                let mut paths = self.cache_paths.lock().unwrap();
+                let job_path = std::fs::read_dir(&self.work_parent)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .find(|entry| entry.file_type().unwrap().is_dir())
+                    .unwrap()
+                    .path();
+                let path = job_path.join(["1", "3"][paths.len()]);
+                // Observe real SST files while the engine is active, so the
+                // later cleanup assertions cannot pass on an unused path.
+                assert!(std::fs::read_dir(path.join("0/db")).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "sst")
+                }));
+                paths.push(path);
+            }
+            if !matches!(step, PackBackupStep::CaptureOnlineSnapshot)
+                || self.written.swap(true, Ordering::SeqCst)
+            {
+                return;
+            }
+            let mut client = self.client.lock().unwrap();
+            for id in [1, 3] {
+                client.put_kv(0..1, gen_keyspace_key(id), |_| b"after-T".to_vec());
+                client.put_kv(64..72, gen_keyspace_key(id), |_| b"new-after-T".to_vec());
+            }
+        }
+    }
+
+    let _enter = runtime.enter();
+    let security = new_security_config();
+    let pd = PdWrapper::new_test(1, &security, None);
+    let mut source = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
+        conf.dfs = dfs.cfg.clone();
+        conf.security = security.clone();
+        // The online path must work without lightweight backups or WAL shipping.
+        conf.rfengine.lightweight_backup = false;
+        conf.raft_store.enable_inner_key_offset = true;
+        conf.kvengine
+            .per_keyspace_configs
+            .push(KvEnginePerKeyspaceConfig {
+                keyspace: 3,
+                enable_blob: true,
+                ..Default::default()
+            });
+    })
+    .pd(pd)
+    .build();
+    source.wait_region_replicated(&[], 3);
+    source.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    let mut client = source.new_client_opt(ClusterClientOptions {
+        with_lock_resolver: false,
+        txn_file_max_chunk_size: Some(64 * 1024),
+        ..Default::default()
+    });
+    // Capture both existing immutable files and committed-but-unresolved locks
+    // whose primary and secondaries span two Regions.
+    for id in [1, 3] {
+        create_keyspace_meta(&source, id, &runtime);
+        if id == 1 {
+            enable_test_cmek(source.get_pd_client(), id);
+        }
+        client.split_keyspace(id);
+        client.split(&gen_keyspace_key(id)(32));
+        client.put_kv(0..64, gen_keyspace_key(id), |_| vec![0; 128]);
+        for key in [0, 32] {
+            let region = source
+                .get_pd_client()
+                .get_region(&gen_keyspace_key(id)(key))
+                .unwrap();
+            source.flush_memtable(region.id).unwrap();
+            source.wait_for_memtable_flushed(region.id, Duration::from_secs(10));
+        }
+        client
+            .try_put_kv(
+                0..64,
+                gen_keyspace_key(id),
+                |_| vec![id as u8; 8192],
+                MutateOptions {
+                    // Keep keyspace 1's secondary Region free of KV lock
+                    // resolution writes, isolating its property-only rollback.
+                    commit_action: if id == 1 {
+                        CommitAction::SyncCommit
+                    } else {
+                        CommitAction::AsyncCommitSecondaryKeys(Duration::MAX)
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Leave an optimistic txn-file transaction uncommitted across both
+        // Regions. Appending a suffix avoids the committed transaction's locks.
+        client
+            .try_put_kv(
+                8..56,
+                |key| {
+                    let mut key = gen_keyspace_key(id)(key);
+                    key.extend_from_slice(b"uncommitted");
+                    key
+                },
+                |_| vec![0xff; 8192],
+                MutateOptions {
+                    commit_action: CommitAction::NoCommit,
+                    write_method: TxnWriteMethod::FileBased,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let secondary_region = source
+            .get_pd_client()
+            .get_region(&gen_keyspace_key(id)(40))
+            .unwrap();
+        let leader = source.leader_of_region(secondary_region.id).unwrap();
+        let shard = source
+            .get_kvengine(source.get_server_node_id(leader.store_id).unwrap())
+            .get_shard(secondary_region.id)
+            .unwrap();
+        let refs = kvengine::util::TxnFileRefPropertyHelper::from_property(
+            shard.get_property(kvengine::TXN_FILE_REF),
+        )
+        .unwrap();
+        assert!(!refs.get_all_chunk_ids().is_empty());
+    }
+    let control = TestPdControlServer::start(&runtime, source.get_pd_client(), |_| None);
+    let config = RestoreConfig {
+        pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
+        dfs: dfs.cfg.clone(),
+        security: security.clone(),
+        online_snapshot_attempt_timeout: ReadableDuration::secs(120),
+        // Force spilling to exercise incremental loading and flushing before
+        // resolving transactions whose primary and secondaries span Regions.
+        online_pack_memtable_memory_limit: ReadableSize(0),
+        ..RestoreConfig::default_for_test()
+    };
+    let work_parent = TempDir::new().unwrap();
+    let reporter = Arc::new(WriteAfterTimestamp {
+        client: Mutex::new(client),
+        written: AtomicBool::new(false),
+        work_parent: work_parent.path().to_owned(),
+        cache_paths: Mutex::new(Vec::new()),
+    });
+    let pack_config = PackConfig {
+        dfs: dfs.cfg.clone(),
+        security: security.clone(),
+        data_dir: Some(work_parent.path().to_owned()),
+        ..Default::default()
+    };
+    let names = ["ks1".to_owned(), "ks3".to_owned()];
+    let backups = pack_backups_from_online_snapshot_with_cfg(
+        reporter.clone(),
+        pack_config,
+        &names,
+        config,
+        source.get_pd_client(),
+        Some(MasterKey::new(&[])),
+        |backup| {
+            for path in reporter.cache_paths.lock().unwrap().iter() {
+                assert!(!path.exists(), "completed cache remains: {:?}", path);
+            }
+            backup
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .map(|result| result.result.unwrap())
+    .collect::<Vec<_>>();
+    assert_eq!(reporter.cache_paths.lock().unwrap().len(), 2);
+    assert!(
+        std::fs::read_dir(work_parent.path())
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert_eq!(backups.len(), 2);
+    assert_eq!(
+        backups[0].packed_content.backup_ts,
+        backups[1].packed_content.backup_ts
+    );
+    let content_dfs = new_dfs_from_config(dfs.cfg.clone());
+    let inspection_ts = source.new_client().get_ts().into_inner();
+    for backup in &backups {
+        assert_eq!(
+            backup.packed_content.safe_ts,
+            backup.packed_content.backup_ts
+        );
+        let files = &backup.packed_content.content_file_refs;
+        // Rollback in the secondary-only Region changes properties without KV
+        // writes. Both published shard metadata and the copy inventory must
+        // reflect that rollback after the captured memtables were flushed.
+        for shard in &backup.packed_content.shards {
+            let properties =
+                kvengine::shard::Properties::new().apply_pb(shard.get_snapshot().get_properties());
+            let refs = kvengine::util::TxnFileRefPropertyHelper::from_property(
+                properties.get(kvengine::TXN_FILE_REF),
+            )
+            .unwrap();
+            assert!(refs.get_all_chunk_ids().is_empty());
+        }
+        assert!(
+            files
+                .iter()
+                .all(|file| file.file_type != FileType::TxnChunk as u32)
+        );
+        let mut seen = HashSet::new();
+        for file in files {
+            let file_type = FileType::from_u8(file.file_type as u8).unwrap();
+            assert_eq!(
+                file.file_abs_path,
+                content_dfs.file_key(file.file_id, file_type)
+            );
+            assert!(seen.insert((file_type, file.file_id)));
+            assert!(
+                runtime
+                    .block_on(
+                        content_dfs.exist(file.file_abs_path.clone(), file.file_abs_path.clone())
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(native_br::packing::can_restore_without_unpack(
+            &backup.packed_content,
+            source.get_pd_client().get_cluster_id().unwrap(),
+            content_dfs.as_ref(),
+        ));
+        // Flush outputs are allocated after T by the live PD; immutable source
+        // files retain their original IDs and canonical paths.
+        assert!(
+            files
+                .iter()
+                .any(|file| file.file_id > backup.packed_content.backup_ts)
+        );
+        assert!(
+            files
+                .iter()
+                .any(|file| file.file_id < backup.packed_content.backup_ts)
+        );
+
+        // The published manifest reads at T. Widen only an in-memory copy to
+        // inspect the files and prove packing retained the post-T versions.
+        for inspect_post_t in [false, true] {
+            let mut manifest = backup.packed_content.clone();
+            if inspect_post_t {
+                manifest.set_backup_ts(inspection_ts);
+            }
+            let reader = PackedBackupReader::new(
+                &manifest,
+                content_dfs.clone(),
+                MasterKey::new(&[]),
+                None,
+                PackedReaderConfig::default(),
+            )
+            .unwrap();
+            let rows = runtime.block_on(async {
+                let mut scan = reader.scan_range(&i_to_key(0), &i_to_key(72)).unwrap();
+                let mut rows = Vec::new();
+                while let Some(batch) = scan.try_next().await.unwrap() {
+                    let mut data = batch.into_bytes();
+                    while !data.is_empty() {
+                        let key_len = data.get_u32_le() as usize;
+                        let value_len = data.get_u32_le() as usize;
+                        rows.push((
+                            data.split_to(key_len).to_vec(),
+                            data.split_to(value_len).to_vec(),
+                        ));
+                    }
+                }
+                rows
+            });
+            let keyspace_id = manifest.keyspace_id;
+            let end = if inspect_post_t { 72 } else { 64 };
+            let expected = (0..end)
+                .map(|key| {
+                    let value = if inspect_post_t && key == 0 {
+                        b"after-T".to_vec()
+                    } else if key >= 64 {
+                        b"new-after-T".to_vec()
+                    } else {
+                        vec![keyspace_id as u8; 8192]
+                    };
+                    (i_to_key(key), value)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows, expected);
+        }
+    }
+    // Restore into other logical keyspaces of the same physical cluster
+    // directly from the published manifests, with no unpack or file remapping.
+    let target = &mut source;
+    let mut client = target.new_client();
+    for backup in backups {
+        let source_id = backup.packed_content.keyspace_id;
+        let target_id = source_id + 1;
+        create_keyspace_meta(target, target_id, &runtime);
+        client.split_keyspace(target_id);
+        let work_dir = TempDir::new().unwrap();
+        native_br::packing::RestorePackEnv {
+            dfs: content_dfs.clone(),
+            pd_client: target.get_pd_client(),
+            pd_control: None,
+            target_keyspace: target_id,
+            reporter: Arc::new(DummyStepReporter::default()),
+            restore_config: RestoreConfig {
+                security: security.clone(),
+                ..Default::default()
+            },
+            data_dir: work_dir.path(),
+            truncate_ts: None,
+            master_key: Some(MasterKey::new(&[])),
+        }
+        .execute(backup.packed_content)
+        .unwrap();
+        let read_ts = client.get_ts().into_inner();
+        for key in [0, 31, 32, 63] {
+            assert_eq!(
+                client
+                    .get_key_version(&gen_keyspace_key(target_id)(key), read_ts)
+                    .unwrap(),
+                Some(vec![source_id as u8; 8192])
+            );
+        }
+        assert!(
+            client
+                .get_key_version(&gen_keyspace_key(target_id)(64), read_ts)
+                .unwrap()
+                .is_none()
+        );
+        if source_id == 1 {
+            assert_test_cmek(target.get_pd_client().as_ref(), target_id);
+        }
+    }
+    target.stop();
+    drop(control);
+    drop(content_dfs);
+    dfs.oss.shutdown();
+}
+
+#[rstest]
+fn test_online_packed_backup_restores_blob_in_source_cluster(runtime: Runtime, mut dfs: TestDfs) {
+    use native_br::{
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg, packing::PackConfig,
+    };
+    use test_pd_client::TestPdControlServer;
+
+    let _enter = runtime.enter();
+    let pd = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
+        conf.dfs = dfs.cfg.clone();
+        conf.rfengine.lightweight_backup = false;
+        conf.raft_store.enable_inner_key_offset = true;
+        conf.kvengine
+            .per_keyspace_configs
+            .push(KvEnginePerKeyspaceConfig {
+                keyspace: 1,
+                enable_blob: true,
+                ..Default::default()
+            });
+    })
+    .pd(pd)
+    .build();
+    cluster.wait_region_replicated(&[], 1);
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    for id in [1, 2] {
+        create_keyspace_meta(&cluster, id, &runtime);
+        cluster.new_client().split_keyspace(id);
+    }
+    // Major compaction creates actual Blob files, not just large memtable values.
+    write_simple_data(&cluster, 1, true);
+    let mut client = cluster.new_client();
+    let keys = [0, 15, 16, 513, 1040, 2021, 2047];
+    let read_ts = client.get_ts().into_inner();
+    let expected = keys
+        .iter()
+        .map(|&key| {
+            client
+                .get_key_version(&gen_keyspace_key(1)(key), read_ts)
+                .unwrap()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let control = TestPdControlServer::start(&runtime, cluster.get_pd_client(), |_| None);
+    let backup = pack_backups_from_online_snapshot_with_cfg(
+        Arc::new(NoopReporter),
+        PackConfig {
+            dfs: dfs.cfg.clone(),
+            ..Default::default()
+        },
+        &["ks1".to_owned()],
+        RestoreConfig {
+            pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
+            dfs: dfs.cfg.clone(),
+            online_snapshot_attempt_timeout: ReadableDuration::secs(120),
+            ..RestoreConfig::default_for_test()
+        },
+        cluster.get_pd_client(),
+        None,
+        std::convert::identity,
+    )
+    .unwrap()
+    .remove(0)
+    .result
+    .unwrap();
+    let content_dfs = new_dfs_from_config(dfs.cfg.clone());
+    let blobs = backup
+        .packed_content
+        .content_file_refs
+        .iter()
+        .filter(|file| file.file_type == FileType::Blob as u32)
+        .collect::<Vec<_>>();
+    assert!(!blobs.is_empty());
+    for blob in blobs {
+        let canonical = content_dfs.file_key(blob.file_id, FileType::Blob);
+        assert_eq!(blob.file_abs_path, canonical);
+        assert!(
+            runtime
+                .block_on(content_dfs.exist(canonical.clone(), canonical))
+                .unwrap()
+        );
+    }
+
+    // Restore while the source remains online, without remapping Blob or SST IDs.
+    let work_dir = TempDir::new().unwrap();
+    native_br::packing::RestorePackEnv {
+        dfs: content_dfs.clone(),
+        pd_client: cluster.get_pd_client(),
+        pd_control: None,
+        target_keyspace: 2,
+        reporter: Arc::new(DummyStepReporter::default()),
+        restore_config: RestoreConfig::default_for_test(),
+        data_dir: work_dir.path(),
+        truncate_ts: None,
+        master_key: None,
+    }
+    .execute(backup.packed_content.clone())
+    .unwrap();
+    let read_ts = client.get_ts().into_inner();
+    for (&key, expected) in keys.iter().zip(expected) {
+        for id in [1, 2] {
+            assert_eq!(
+                client
+                    .get_key_version(&gen_keyspace_key(id)(key), read_ts)
+                    .unwrap(),
+                Some(expected.clone()),
+            );
+        }
+    }
+    for file in &backup.packed_content.content_file_refs {
+        assert!(
+            runtime
+                .block_on(content_dfs.exist(file.file_abs_path.clone(), file.file_abs_path.clone()))
+                .unwrap()
+        );
+    }
+    drop(control);
+    cluster.stop();
+    drop(content_dfs);
+    dfs.oss.shutdown();
 }

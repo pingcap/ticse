@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     ffi::OsStr,
@@ -325,13 +337,13 @@ fn print_raw_cf_dump_body(tbl: &SsTable, indent: usize) {
 fn collect_write_cf_dump(tbl: &SsTable) -> WriteCfDumpResult {
     let mut iter = tbl.new_iterator(false, true);
     let mut result = WriteCfDumpResult::default();
-    iter.rewind();
+    iter.rewind().expect("read SST dump");
     while iter.valid() {
         collect_current_write_cf_entry(&mut result, iter.key(), iter.value());
-        while iter.next_version() {
+        while iter.next_version().expect("read SST dump") {
             collect_current_write_cf_entry(&mut result, iter.key(), iter.value());
         }
-        iter.next();
+        iter.next().expect("read SST dump");
     }
     result
 }
@@ -339,13 +351,13 @@ fn collect_write_cf_dump(tbl: &SsTable) -> WriteCfDumpResult {
 fn collect_raw_cf_dump(tbl: &SsTable) -> Vec<RawCfDumpEntry> {
     let mut iter = tbl.new_iterator(false, true);
     let mut entries = Vec::new();
-    iter.rewind();
+    iter.rewind().expect("read SST dump");
     while iter.valid() {
         entries.push(raw_cf_dump_entry(iter.key(), iter.value()));
-        while iter.next_version() {
+        while iter.next_version().expect("read SST dump") {
             entries.push(raw_cf_dump_entry(iter.key(), iter.value()));
         }
-        iter.next();
+        iter.next().expect("read SST dump");
     }
     entries
 }
@@ -428,7 +440,7 @@ pub(crate) fn print_sstable(tbl: &SsTable, indent: usize) {
     println!("{}total_blob_size: {}", indent, tbl.total_blob_size());
     println!("{}encryption_ver: {}", indent, tbl.encryption_ver());
 
-    let idx = tbl.load_index(true);
+    let idx = tbl.try_load_index(true).expect("load index");
     println!("{}num_blocks: {}", indent, idx.num_blocks());
 }
 

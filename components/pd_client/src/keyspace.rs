@@ -1,5 +1,17 @@
 // Copyright 2026 PingCAP, Inc.
 //
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
 // Keyspace mapping management for id <-> name
 // Responsible for fetching from PD, caching locally, and providing lookup APIs
 // Usage:
@@ -158,9 +170,10 @@ pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>, config: &crate::Confi
 /// - Returns `None` if the keyspace name is not in the cache. In this case, the
 ///   keyspace name will be fetched from PD asynchronously in the background
 ///   thread and then added to the cache.
+/// - Returns `None` if the keyspace manager has not been initialized.
 pub fn to_keyspace_name(keyspace_id: u32) -> Option<Arc<String>> {
     let manager_guard = KEYSPACE_MANAGER.read().unwrap();
-    let manager = manager_guard.as_ref().unwrap();
+    let manager = manager_guard.as_ref()?;
     manager.get_keyspace_name(keyspace_id)
 }
 

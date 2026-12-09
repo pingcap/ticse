@@ -9,108 +9,74 @@ use prometheus_static_metric::*;
 
 use crate::*;
 
-pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
-    let kv_all_shard_stats = kv_engine.get_all_shard_stats();
-    Engine::update_region_huge_table_bytes_metrics(
-        &kv_all_shard_stats,
-        kv_engine.opts.max_mem_table_size,
-    );
-    let EngineStats {
-        num_shards,
-        num_initial_flushed_shard,
-        num_active_shards,
-        num_compacting_shards,
-        num_pending_compaction_shards,
-        num_has_del_prefixes_shards,
-        num_inner_key_shards,
-        ready_destroy_range_shards,
-        mem_tables_count,
-        mem_tables_size: _, // Exported by PdRunner::handle_store_heartbeat
-        l0_tables_count,
-        l0_tables_size,
-        blob_tables_count,
-        in_use_blob_size,
-        total_blob_size,
-        partial_l0_count,
-        partial_blob_count,
-        partial_ln_count,
-        cf_level_files: cf_level_num_files,
-        cf_level_sizes: cf_level_total_sizes,
-        index_size,
-        filter_size,
-        open_files,
-        max_ts,
-        entries,
-        old_entries,
-        tombs,
-        kv_size,
-        total_data_size: _,
-        txn_file_locks,
-        columnar_levels,
-        vector_indexes,
-        fts_levels: _, // TODO: Export FTS levels if needed.
-        tops: _,       // TODO: Export to metrics.
-        ia:
-            StorageClassStats {
-                num_shards: ia_num_shards,
-                num_tables: ia_num_tables,
-                data_size: _, // Exported by PdRunner::handle_store_heartbeat
-                kv_size: _,   // Exported by PdRunner::handle_store_heartbeat
-            },
-    } = kv_engine.get_engine_stats(kv_all_shard_stats);
-
-    ENGINE_SHARDS.set(num_shards as i64);
-    ENGINE_INITIAL_FLUSHED_SHARDS.set(num_initial_flushed_shard as i64);
-    ENGINE_ACTIVE_SHARDS.set(num_active_shards as i64);
-    ENGINE_COMPACTING_SHARDS.set(num_compacting_shards as i64);
-    ENGINE_PENDING_COMPACTION_SHARDS.set(num_pending_compaction_shards as i64);
-    ENGINE_HAS_DEL_PREFIXES_SHARDS.set(num_has_del_prefixes_shards as i64);
-    ENGINE_INNER_KEY_SHARDS.set(num_inner_key_shards as i64);
-    ENGINE_READY_DESTROY_RANGE_SHARDS.set(ready_destroy_range_shards.len() as i64);
-    ENGINE_MEM_TABLES_COUNT.set(mem_tables_count as i64);
-    ENGINE_L0_TABLES_COUNT.set(l0_tables_count as i64);
-    ENGINE_L0_TABLES_SIZE.set(l0_tables_size as i64);
-    ENGINE_BLOB_TABLES_COUNT.set(blob_tables_count as i64);
-    ENGINE_IN_USE_BLOB_SIZE.set(in_use_blob_size as i64);
-    ENGINE_TOTAL_BLOB_SIZE.set(total_blob_size as i64);
-    ENGINE_PARTIAL_L0_COUNT.set(partial_l0_count as i64);
-    ENGINE_PARTIAL_BLOB_COUNT.set(partial_blob_count as i64);
-    ENGINE_PARTIAL_LN_COUNT.set(partial_ln_count as i64);
-    for (cf, level_files) in cf_level_num_files.iter().enumerate() {
-        for (level, num_files) in level_files.iter().enumerate() {
+pub(crate) fn flush_engine_metrics(stats: &StoreUsageStats) {
+    let engine = &stats.engine_metrics;
+    ENGINE_SHARDS.set(stats.num_shards as i64);
+    ENGINE_INITIAL_FLUSHED_SHARDS.set(stats.num_initial_flushed_shards as i64);
+    ENGINE_ACTIVE_SHARDS.set(stats.num_active_shards as i64);
+    ENGINE_COMPACTING_SHARDS.set(stats.num_compacting_shards as i64);
+    ENGINE_PENDING_COMPACTION_SHARDS.set(stats.num_pending_compaction_shards as i64);
+    ENGINE_HAS_DEL_PREFIXES_SHARDS.set(stats.num_has_del_prefixes_shards as i64);
+    ENGINE_INNER_KEY_SHARDS.set(stats.num_inner_key_shards as i64);
+    ENGINE_READY_DESTROY_RANGE_SHARDS.set(stats.ready_destroy_range_shards.len() as i64);
+    ENGINE_MEM_TABLES_COUNT.set(stats.mem_tables_count as i64);
+    ENGINE_L0_TABLES_COUNT.set(engine.l0_tables_count as i64);
+    ENGINE_L0_TABLES_SIZE.set(engine.l0_tables_size as i64);
+    ENGINE_BLOB_TABLES_COUNT.set(engine.blob_tables_count as i64);
+    ENGINE_IN_USE_BLOB_SIZE.set(engine.in_use_blob_size as i64);
+    ENGINE_TOTAL_BLOB_SIZE.set(engine.total_blob_size as i64);
+    ENGINE_PARTIAL_L0_COUNT.set(engine.partial_l0_count as i64);
+    ENGINE_PARTIAL_BLOB_COUNT.set(engine.partial_blob_count as i64);
+    ENGINE_PARTIAL_LN_COUNT.set(engine.partial_ln_count as i64);
+    for cf in 0..NUM_CFS {
+        for level in 0..CF_LEVELS[cf] {
             ENGINE_CF_LEVEL_NUM_FILES
                 .with_label_values(&[CF_NAMES[cf], &level.to_string()])
-                .set(*num_files as i64);
+                .set(engine.cf_level_files[cf][level] as i64);
         }
     }
-    for (cf, level_size) in cf_level_total_sizes.iter().enumerate() {
-        for (level, total_size) in level_size.iter().enumerate() {
+    for cf in 0..NUM_CFS {
+        for level in 0..CF_LEVELS[cf] {
             ENGINE_CF_LEVEL_TOTAL_SIZES
                 .with_label_values(&[CF_NAMES[cf], &level.to_string()])
-                .set(*total_size as i64);
+                .set(stats.cf_level_sizes[cf][level] as i64);
         }
     }
-    ENGINE_INDEX_SIZE.set(index_size as i64);
-    ENGINE_FILTER_SIZE.set(filter_size as i64);
-    ENGINE_OPEN_FILES.set(open_files);
-    ENGINE_MAX_TS.set(max_ts as i64);
-    ENGINE_ENTRIES.set(entries as i64);
-    ENGINE_OLD_ENTRIES.set(old_entries as i64);
-    ENGINE_TOMBSTONES.set(tombs as i64);
-    ENGINE_KV_SIZE.set(kv_size as i64);
-    ENGINE_TXN_FILE_LOCKS.set(txn_file_locks as i64);
-    for (level, stats) in columnar_levels.iter().enumerate() {
+    ENGINE_INDEX_SIZE.set(engine.index_size as i64);
+    ENGINE_FILTER_SIZE.set(engine.filter_size as i64);
+    ENGINE_OPEN_FILES.set(stats.open_files);
+    ENGINE_MAX_TS.set(engine.max_ts as i64);
+    ENGINE_ENTRIES.set(engine.entries as i64);
+    ENGINE_OLD_ENTRIES.set(engine.old_entries as i64);
+    ENGINE_TOMBSTONES.set(engine.tombstones as i64);
+    ENGINE_KV_SIZE.set(engine.kv_size as i64);
+    ENGINE_TXN_FILE_LOCKS.set(stats.txn_file_locks as i64);
+    for level in 0..COLUMNAR_LEVELS {
         ENGINE_COLUMNAR_FILES_COUNT
             .with_label_values(&[&level.to_string()])
-            .set(stats.num_files as i64);
+            .set(engine.columnar_level_files[level] as i64);
         ENGINE_COLUMNAR_DATA_SIZE
             .with_label_values(&[&level.to_string()])
-            .set(stats.data_size as i64);
+            .set(engine.columnar_level_sizes[level] as i64);
     }
-    ENGINE_VECTOR_INDEX_FILE_COUNT.set(vector_indexes.num_files as i64);
-    ENGINE_VECTOR_INDEX_DATA_SIZE.set(vector_indexes.data_size as i64);
-    ENGINE_IA_SHARDS.set(ia_num_shards as i64);
-    ENGINE_IA_SST_TABLES.set(ia_num_tables as i64);
+    ENGINE_VECTOR_INDEX_FILE_COUNT.set(engine.vector_index_files as i64);
+    ENGINE_VECTOR_INDEX_DATA_SIZE.set(engine.vector_index_size as i64);
+    ENGINE_IA_SHARDS.set(stats.ia.num_shards as i64);
+    ENGINE_IA_SST_TABLES.set(stats.ia.num_tables as i64);
+}
+
+lazy_static! {
+    pub static ref FTS_PREPARED_DOC_CACHE_LIVE_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_fts_prepared_doc_cache_live_bytes",
+        "Accounted retained FTS documents, including evicted documents pinned by readers"
+    )
+    .unwrap();
+    pub static ref FTS_PREPARED_DOC_CACHE_EVENTS: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_fts_prepared_doc_cache_events_total",
+        "Prepared FTS document cache events, buffered per reader",
+        &["event"]
+    )
+    .unwrap();
 }
 
 make_static_metric! {
@@ -652,17 +618,6 @@ lazy_static! {
         linear_buckets(50.0, 2.0, 25).unwrap()
     )
     .unwrap();
-    pub static ref COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM: Histogram = register_histogram!(
-        "kv_engine_columnar_fetch_snapshot_duration_seconds",
-        "Bucketed histogram of columnar fetch snapshot duration",
-        exponential_buckets(0.1, 2.0, 20).unwrap()
-    )
-    .unwrap();
-    pub static ref COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER: Counter = register_counter!(
-        "kv_engine_columnar_fetch_snapshot_retry_count",
-        "Count of columnar fetch snapshot retry",
-    )
-    .unwrap();
 
     pub static ref ENGINE_INGEST_LEVEL_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_ingest_level",
@@ -670,15 +625,7 @@ lazy_static! {
         vec![0.0, 1.0, 2.0, 3.0]
     ).unwrap();
 
-    pub static ref ENGINE_PREPARE_LOAD_REMOTE_FILE: IntCounter = register_int_counter!(
-        "kv_engine_prepare_load_remote_file",
-        "Total number of remote files loaded during preparing changeset"
-    ).unwrap();
 
-    pub static ref ENGINE_PREPARE_USE_LOCAL_FILE: IntCounter = register_int_counter!(
-        "kv_engine_prepare_use_local_file",
-        "Total number local file hit during preparing changeset"
-    ).unwrap();
 
     pub static ref ENGINE_SST_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(
         "kv_engine_sst_crypt_duration_seconds",
@@ -725,6 +672,16 @@ lazy_static! {
         "Total number of kvengine compaction with a label of compaction result",
         &["result"]
     ).unwrap();
+    pub static ref ENGINE_COLUMNAR_SYNC_BYTES_TOTAL: IntCounter = register_int_counter!(
+        "kv_engine_columnar_sync_bytes_total",
+        "Uncompressed SST KV bytes converted to columnar in successful compaction results accepted by TiKV",
+    ).unwrap();
+    pub static ref ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_columnar_sync_bytes_by_keyspace_total",
+            "Uncompressed SST KV bytes converted to columnar in successful compaction results accepted by TiKV, by keyspace",
+            &["keyspace_id"]
+        ).unwrap();
     pub static ref ENGINE_COMPACTION_PROCESS_BYTES_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "kv_engine_compaction_process_bytes_total",
@@ -789,7 +746,7 @@ lazy_static! {
     ).unwrap();
     pub static ref ENGINE_FILE_GC_OBSOLETE_OVERLAP: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_file_gc_obsolete_overlap",
-        "Number of WRITE_CF ratio-passing obsolete files bucketed by overlap ratio; read file_gc_compaction_max_overlap_ratio as a line, files right of it are stuck on the overlap gate",
+        "WRITE_CF obsolete files meeting the reclaim threshold, bucketed by overlapping lower-level bytes per candidate byte. Above file_gc_compaction_max_overlap_ratio, L1 candidates can still qualify by entry count.",
         &["overlap_bucket"]
     ).unwrap();
 }
@@ -858,6 +815,7 @@ make_static_metric! {
     pub label_enum MetaPackActionMetric {
         pack,
         compact,
+        pending_count_drop,
     }
 
     pub struct MetaPackActionCounterVec: IntCounter {

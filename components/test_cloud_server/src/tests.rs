@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 //! Test for test_cloud_server & test_pd_client themselves.
 
 use std::{
@@ -410,16 +422,20 @@ fn test_txn_client() {
             ref_store.destroy_range(&key100, &key200);
 
             let snap0 = cluster.get_latest_snap(&key0).unwrap();
-            assert!(snap0.has_data_in_prefix(prefix0), "snap: {:?}", snap0);
+            assert!(
+                snap0.has_data_in_prefix(prefix0).unwrap(),
+                "snap: {:?}",
+                snap0
+            );
 
             let snap50 = cluster.get_latest_snap(&i_to_key(50)).unwrap();
-            assert!(snap50.has_data_in_prefix(prefix0));
-            assert!(!snap50.has_data_in_prefix(prefix1));
+            assert!(snap50.has_data_in_prefix(prefix0).unwrap());
+            assert!(!snap50.has_data_in_prefix(prefix1).unwrap());
 
             let snap150 = cluster.get_latest_snap(&i_to_key(150)).unwrap();
-            assert!(!snap150.has_data_in_prefix(prefix1));
+            assert!(!snap150.has_data_in_prefix(prefix1).unwrap());
             let snap200 = cluster.get_latest_snap(&i_to_key(200)).unwrap();
-            assert!(snap200.has_data_in_prefix(prefix2));
+            assert!(snap200.has_data_in_prefix(prefix2).unwrap());
 
             // Wait for del prefixes finished.
             let ok = try_wait(|| cluster.get_shards_has_del_prefixes().is_empty(), 10);

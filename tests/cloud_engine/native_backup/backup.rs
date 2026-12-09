@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     iter::FromIterator,
@@ -83,7 +95,6 @@ fn start_cluster_and_backup(
     let backup_ts = client.get_ts().into_inner();
     let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
-        backup::BackupType::Lightweight,
         backup_name,
         cluster.get_pd_client().as_ref(),
         backup_ts,
@@ -131,12 +142,17 @@ fn restore_cluster(
     }
 
     let pd = PdWrapper::new_test(0, &SecurityConfig::default(), Some(CLUSTER_ID));
+    // Restoring stores requires an already bootstrapped PD. Otherwise the first
+    // store can create an empty full-range region before restored peers report
+    // their heartbeats, and reads can be routed to that empty region.
+    pd.test_client().unwrap().set_bootstrap(true);
     let mut cluster = ServerClusterBuilder::new(nodes, |node_id, conf: &mut TikvConfig| {
         conf.storage.data_dir = get_storage_path(node_id).to_str().unwrap().to_string();
         conf.dfs = dfs_config.clone();
     })
     .pd(pd)
     .build();
+    cluster.wait_pd_region_count(3);
     cluster.wait_region_replicated(&[], 3);
 
     let mut client = cluster.new_client();
@@ -257,7 +273,7 @@ fn test_periodic_backup() {
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        backup_file.name(),
+        restore_keyspace::RestoreSource::BackupName(backup_file.name().to_owned()),
         None,
         dfs.clone(),
         RestoreConfig::default(),
@@ -360,7 +376,7 @@ fn test_batch_backup() {
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        backup_file,
+        restore_keyspace::RestoreSource::BackupName(backup_file.to_owned()),
         None,
         dfs.clone(),
         RestoreConfig::default(),

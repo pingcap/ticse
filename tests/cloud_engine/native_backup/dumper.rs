@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{convert::TryInto, io, path::Path, sync::Arc, time::Duration};
 
@@ -7,7 +19,7 @@ use cloud_encryption::MasterKey;
 use hyper::{Body, Request, StatusCode, body::HttpBody};
 use kvengine::dfs::new_dfs_from_config;
 use native_br::{
-    backup::{self, BackupType},
+    backup,
     packed_reader::{PackedBackupReader, PackedReaderConfig, http::PackedReaderHttpServer},
     packing::{PackContext, PackEnv, offline_pd::OfflinePd},
 };
@@ -51,7 +63,6 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
             skip_keyspace_meta: true,
             ..Default::default()
         },
-        BackupType::Lightweight,
         String::new(),
         cluster.get_pd_client().as_ref(),
         backup_ts,
@@ -85,6 +96,7 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
             work_path: work_dir.path().to_owned(),
             _temp_dir: None,
             restore_conf: Default::default(),
+            master_key: None,
             reporter: Arc::new(DummyStepReporter::default()),
         },
         backup_meta,

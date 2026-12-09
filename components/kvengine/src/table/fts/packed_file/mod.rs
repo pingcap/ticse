@@ -1,6 +1,19 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
+    convert::TryFrom,
     fmt::Debug,
     sync::{Arc, RwLock},
 };
@@ -100,7 +113,7 @@ impl PackedFileFooter {
 
         let format = data.get_u8();
         let checksum_type_value = data.get_u8();
-        let checksum_type = ChecksumType::from(checksum_type_value);
+        let checksum_type = ChecksumType::try_from(checksum_type_value)?;
         data.advance(6);
         let checksum_footer = data.get_u32_le();
         let checksum_other_meta = data.get_u32_le();
@@ -1128,17 +1141,24 @@ impl<Pk: PkType> PackedFileLp<Pk> {
     /// Returns the encoded primary key bytes at the given index.
     #[inline]
     pub fn encoded_pk_at(&self, doc_id: usize) -> Bytes {
+        self.0.pk_data.slice(self.encoded_pk_range(doc_id))
+    }
+
+    #[inline]
+    pub(in crate::table::fts) fn encoded_pk_ref_at(&self, doc_id: usize) -> &[u8] {
+        &self.0.pk_data[self.encoded_pk_range(doc_id)]
+    }
+
+    #[inline]
+    fn encoded_pk_range(&self, doc_id: usize) -> std::ops::Range<usize> {
         // This `if` will be eliminated during compilation because TypeId::of()
         // is const.
         if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<IntPk>() {
             let start_offset = doc_id * 8; // Each encoded i64 is exactly 8 bytes
-            let end_offset = start_offset + 8;
-            self.0.pk_data.slice(start_offset..end_offset)
+            start_offset..start_offset + 8
         } else if std::any::TypeId::of::<Pk>() == std::any::TypeId::of::<CommonPk>() {
             let offsets = self.0.unsafe_pk_common_offsets;
-            let start_offset = offsets[doc_id] as usize;
-            let end_offset = offsets[doc_id + 1] as usize;
-            self.0.pk_data.slice(start_offset..end_offset)
+            offsets[doc_id] as usize..offsets[doc_id + 1] as usize
         } else {
             panic!("Unsupported Pk type");
         }

@@ -1,6 +1,18 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-mod test_pd_worker;
+pub(crate) mod test_pd_worker;
 mod test_peer_fsm;
 mod test_startup_batch;
 
@@ -33,6 +45,10 @@ use crate::{
     RaftRouter,
     store::{Config, initial_region, prepare_bootstrap_cluster, *},
 };
+
+// Hold this guard through the last writer, including background PD tasks, when
+// testing the process-wide NULL gauge or the fixed SYSTEM label.
+pub(super) static GC_SAFE_POINT_METRICS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 // Creates new engines (`kvengine` and `rf_engine`) for use in tests.
 pub(crate) fn new_test_engines() -> (Engines, TempDir) {
@@ -234,6 +250,7 @@ pub(crate) fn new_test_raft_ctx(
         cold_store_liveness: Arc::default(),
         trans: Box::new(trans),
         pd_scheduler,
+        split_validator: SplitValidator::new(),
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
         split_check_scheduler,

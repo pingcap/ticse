@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
@@ -22,7 +34,7 @@ use kvengine::{
             Block, ColumnarFilterReader, ColumnarMetaCache, VectorIndexDef,
             new_int_handle_column_info, new_version_column_info,
         },
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         schema_file::{Schema, SchemaBuf, build_schema_file},
         sstable::BlockCache,
         vector_index::{VIRTUAL_DISTANCE_COLUMN_ID, VectorIndexCache, VectorIndexConfig},
@@ -258,6 +270,7 @@ fn test_build_vector_index() {
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),
         fts_delta_cache: FtsDeltaCache::disabled(),
+        fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx,

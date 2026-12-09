@@ -556,7 +556,6 @@ mod tests {
         let old_master_key = encryption_key_manager
             .get_or_decrypt_master_key(base_meta)
             .unwrap();
-        let old_master_key_plaintext = old_master_key.export();
         let encryption_context = master_key_encryption_context(base_meta.get_master_key());
         let new_master_key_cfg = MasterKeyConfig {
             key_id: cmek_id.to_string(),
@@ -567,8 +566,7 @@ mod tests {
             encryption_context: encryption_context.clone(),
         };
         let encrypted_master_key =
-            block_on(new_master_key_cfg.rewrap_master_key(old_master_key_plaintext.as_ref()))
-                .unwrap();
+            block_on(new_master_key_cfg.rewrap_master_key(&old_master_key)).unwrap();
 
         let mut meta = base_meta.clone();
         let mut current = meta.get_current().clone();

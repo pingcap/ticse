@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Read-only access to one CSE packed backup.
 //!
@@ -28,7 +40,7 @@ use kvengine::{
     dfs::{self, Dfs, FileType, Options},
     table::{
         columnar::ColumnarMetaCache,
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         sstable::BlockCache,
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
@@ -320,6 +332,7 @@ impl PackedBackupReader {
             columnar_file_cache: None,
             fts_cache: FtsCache::disabled(),
             fts_delta_cache: FtsDeltaCache::disabled(),
+            fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             schema_files: None,
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
@@ -385,11 +398,11 @@ impl PackedBackupReader {
             let mut batch = PackedScanBatch::default();
             let mut key_buffer = Vec::new();
             shard_observation.start_phase();
-            iter.seek_async(&task.start).await;
+            iter.seek_async(&task.start).await.map_err(kvengine::Error::from)?;
             while iter.valid() && iter.key() < task.end.as_ref() {
                 key_buffer.clear();
                 key_buffer.extend_from_slice(iter.key());
-                let value = iter.val();
+                let value = iter.val().map_err(kvengine::Error::from)?;
                 if !value.is_empty() {
                     let inner_key = key_buffer
                         .as_slice()
@@ -406,7 +419,7 @@ impl PackedBackupReader {
                         yield mem::take(&mut batch);
                     }
                 }
-                iter.next_async().await;
+                iter.next_async().await.map_err(kvengine::Error::from)?;
             }
             if !batch.is_empty() {
                 yield batch;

@@ -1,7 +1,14 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{convert::TryFrom, iter, sync::Arc};
+use std::{
+    convert::TryFrom,
+    iter,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use api_version::KvFormat;
 use fail::fail_point;
@@ -19,19 +26,15 @@ use tidb_query_datatype::{
     codec::table::{CommonHandle, IntHandle},
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
-use tikv_util::{
-    cpu_observe::CpuObserveFuture,
-    deadline::Deadline,
-    metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
-    quota_limiter::QuotaLimiter,
-};
+use tikv_util::{cpu_observe::CpuObserveFuture, deadline::Deadline};
 use tipb::{
-    self, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary, FieldType,
-    SelectResponse, StreamResponse,
+    self, AggFunctionMode, Chunk, DagRequest, EncodeType, ExecType, ExecutorExecutionSummary,
+    FieldType, SelectResponse,
 };
 
 use super::{
-    interface::{BatchExecIsDrain, BatchExecutor, CoprRuntimeBudgetRef, ExecuteStats, ScanLimiter},
+    interface::{BatchExecIsDrain, BatchExecutor, CoprRuntimeBudgetRef, ExecuteStats},
+    partition_top_n_executor::partition_top_n_passes_through,
     *,
 };
 
@@ -58,12 +61,6 @@ struct IntermediateOutputChannel {
     encode_type: EncodeType,
     output_offsets: Vec<u32>,
     schema: Vec<FieldType>,
-}
-
-#[derive(Default)]
-struct StreamingRuStats {
-    executor_inputs: kvrpcpb::ExecutorInputs,
-    executor_iterations: u64,
 }
 
 fn collect_executor_inputs_from_stats(
@@ -123,25 +120,6 @@ fn collect_executor_iterations_from_stats(exec_stats: &ExecuteStats) -> u64 {
         .sum()
 }
 
-impl StreamingRuStats {
-    fn from_exec_stats(exec_stats: &ExecuteStats) -> Self {
-        let mut executor_inputs = kvrpcpb::ExecutorInputs::new();
-        collect_executor_inputs_from_stats(exec_stats, &mut executor_inputs);
-        let executor_iterations = collect_executor_iterations_from_stats(exec_stats);
-
-        Self {
-            executor_inputs,
-            executor_iterations,
-        }
-    }
-
-    fn write_to_ru_v2(self, ru_v2: &mut kvrpcpb::Ruv2, resp_bytes: u64) {
-        ru_v2.set_coprocessor_response_bytes(resp_bytes);
-        ru_v2.set_coprocessor_executor_iterations(self.executor_iterations);
-        ru_v2.set_executor_inputs(self.executor_inputs);
-    }
-}
-
 pub struct BatchExecutorsRunner<SS> {
     /// The deadline of this handler. For each check point (e.g. each iteration)
     /// we need to check whether or not the deadline is exceeded and break
@@ -163,9 +141,6 @@ pub struct BatchExecutorsRunner<SS> {
 
     exec_stats: ExecuteStats,
 
-    /// Maximum rows to return in batch stream mode.
-    stream_row_limit: usize,
-
     /// The encoding method for the response.
     /// Possible encoding methods are:
     /// 1. default: result is encoded row by row using datum format.
@@ -180,14 +155,11 @@ pub struct BatchExecutorsRunner<SS> {
     /// scanned bytes reach the threshold.
     paging_size_bytes: Option<u64>,
 
-    /// The maximum size of the response. If the response size exceeds this
-    /// value, the response will be returned early and the the client will
-    /// send a new request with the unprocessed range.
+    /// The response-size threshold for requesting a page break from a
+    /// resumable executor tree.
     max_resp_size: u64,
 
-    /// The pre-fairness global quota limiter. It is absent when the caller
-    /// hard-disables legacy admission (notably for keyspace fairness).
-    quota_limiter: Option<Arc<QuotaLimiter>>,
+    paging_drain: Option<Arc<AtomicBool>>,
 
     /// Optional runtime CPU budget enforced at DAG batch boundaries.
     copr_runtime_budget: Option<CoprRuntimeBudgetRef>,
@@ -200,9 +172,6 @@ pub struct BatchExecutorsRunner<SS> {
     /// It is None when BatchExecutorsRunner is created
     /// and will be set to Some by the inner code by demand
     reserved_intermediate_results: Option<Vec<Vec<BatchExecuteResult>>>,
-
-    /// Streaming RUV2 stats captured before `exec_stats` is cleared.
-    last_streaming_ru_stats: Option<StreamingRuStats>,
 }
 
 // We assign a dummy type `()` so that we can omit the type when calling
@@ -357,6 +326,20 @@ fn is_executor_under_parent_tp<'a>(
 /// key range. TiDB sends DAG executors in leaf-to-root order, so the first
 /// descriptor is expected to be TableScan or IndexScan.
 fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool {
+    can_resume_row_scan(exec_descriptors, is_stateless_for_paging)
+}
+
+fn is_stateless_for_paging(executor: &tipb::Executor) -> bool {
+    matches!(
+        executor.get_tp(),
+        ExecType::TypeSelection | ExecType::TypeProjection
+    )
+}
+
+fn can_resume_row_scan(
+    exec_descriptors: &[tipb::Executor],
+    can_resume: impl FnMut(&tipb::Executor) -> bool,
+) -> bool {
     let Some((scan, rest)) = exec_descriptors.split_first() else {
         return false;
     };
@@ -371,11 +354,53 @@ fn can_resume_by_scanned_range_only(exec_descriptors: &[tipb::Executor]) -> bool
     {
         return false;
     }
-    rest.iter().all(|ed| {
-        matches!(
-            ed.get_tp(),
-            ExecType::TypeSelection | ExecType::TypeProjection
-        )
+    rest.iter().all(can_resume)
+}
+
+/// A server-initiated page can end at a row scan or at a partial aggregation
+/// whose results TiDB will merge across pages. TopN and partitioned Limit
+/// can also resume when the existing row budget makes them pass source rows
+/// through.
+fn supports_server_paging(executors: &[tipb::Executor], paging_size: Option<u64>) -> bool {
+    if executors.iter().enumerate().any(|(idx, executor)| {
+        executor.get_parent_idx() != 0 && executor.get_parent_idx() as usize != idx + 1
+    }) {
+        return false;
+    }
+    let Some((root, input)) = executors.split_last() else {
+        return false;
+    };
+    if matches!(
+        root.get_tp(),
+        ExecType::TypeAggregation | ExecType::TypeStreamAgg
+    ) {
+        // The legacy wire format omits the mode for partial aggregation.
+        return root.get_aggregation().get_agg_func().iter().all(|agg| {
+            !agg.has_agg_func_mode()
+                || matches!(
+                    agg.get_agg_func_mode(),
+                    AggFunctionMode::Partial1Mode | AggFunctionMode::Partial2Mode
+                )
+        }) && can_resume_by_scanned_range_only(input);
+    }
+    can_resume_row_scan(executors, |executor| {
+        is_stateless_for_paging(executor)
+            || paging_size.is_some_and(|size| match executor.get_tp() {
+                ExecType::TypeTopN => {
+                    let top_n = executor.get_top_n();
+                    if top_n.get_partition_by().is_empty() {
+                        size < top_n.get_limit()
+                    } else {
+                        partition_top_n_passes_through(top_n.get_limit() as usize, size)
+                    }
+                }
+                ExecType::TypeLimit => {
+                    let limit = executor.get_limit();
+                    !limit.get_partition_by().is_empty()
+                        && partition_top_n_passes_through(limit.get_limit() as usize, size)
+                }
+                _ => false,
+            })
     })
 }
 
@@ -386,11 +411,11 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     storage: S,
     extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
     ranges: Vec<KeyRange>,
-    scan_limiter: Option<Arc<dyn ScanLimiter>>,
     config: Arc<EvalConfig>,
     snap: Option<kvengine::SnapAccess>,
     allow_columnar_scanner: bool,
     reschedule: ScanRescheduleOptions,
+    paging_drain: &mut Option<Arc<AtomicBool>>,
 ) -> Result<(
     Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
     Vec<BatchExecType>,
@@ -414,6 +439,16 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             exec_types.push(BatchExecType::TableScan);
 
             let table_scan = first_ed.take_tbl_scan();
+            if paging_drain.is_some()
+                && allow_columnar_scanner
+                && snap
+                    .as_ref()
+                    .is_some_and(|snap| snap.can_read_columnar_table(table_scan.get_table_id()))
+            {
+                // A row scan over multiple ranges can select columnar storage
+                // when only one range remains on the next page.
+                *paging_drain = None;
+            }
 
             Box::new(
                 BatchTableScanExecutor::<_, F>::new(
@@ -422,10 +457,10 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     table_scan,
                     ranges,
                     snap,
-                    scan_limiter.clone(),
                     allow_columnar_scanner,
                     reschedule,
                 )?
+                .with_paging_drain(paging_drain.clone())
                 .collect_summary(summary_slot_index),
             )
         }
@@ -458,9 +493,9 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     descriptor.get_desc(),
                     descriptor.get_unique(),
                     fill_extra_common_handles,
-                    scan_limiter.clone(),
                     reschedule,
                 )?
+                .with_paging_drain(paging_drain.clone())
                 .collect_summary(summary_slot_index),
             )
         }
@@ -707,7 +742,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     accessor: extra_storage_accessor.clone(),
                     intermediate_channel_index: channel_ids[0],
                     table_scan_child_index: summary_slot_index - 1,
-                    scan_limiter: scan_limiter.clone(),
                     reschedule,
                 };
 
@@ -760,48 +794,14 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
 
 impl<SS: 'static> BatchExecutorsRunner<SS> {
     pub fn from_request<S: Storage<Statistics = SS> + 'static, F: KvFormat>(
-        req: DagRequest,
-        ranges: Vec<KeyRange>,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
-        storage: S,
-        extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
-        deadline: Deadline,
-        stream_row_limit: usize,
-        paging_size: Option<u64>,
-        paging_size_bytes: Option<u64>,
-        max_resp_size: u64,
-        snap: Option<kvengine::SnapAccess>,
-        reschedule: ScanRescheduleOptions,
-    ) -> Result<Self> {
-        Self::from_request_with_quota::<S, F>(
-            req,
-            ranges,
-            scan_limiter,
-            storage,
-            extra_storage_accessor,
-            deadline,
-            stream_row_limit,
-            paging_size,
-            paging_size_bytes,
-            max_resp_size,
-            None,
-            snap,
-            reschedule,
-        )
-    }
-
-    pub fn from_request_with_quota<S: Storage<Statistics = SS> + 'static, F: KvFormat>(
         mut req: DagRequest,
         ranges: Vec<KeyRange>,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
         storage: S,
         extra_storage_accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
         deadline: Deadline,
-        stream_row_limit: usize,
         paging_size: Option<u64>,
         paging_size_bytes: Option<u64>,
         max_resp_size: u64,
-        quota_limiter: Option<Arc<QuotaLimiter>>,
         snap: Option<kvengine::SnapAccess>,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
@@ -821,17 +821,23 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         config.paging_size = paging_size;
         let config = Arc::new(config);
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
+        let mut paging_drain = (intermediate_output_descriptors.is_empty()
+            && supports_server_paging(req.get_executors(), paging_size)
+            // A single continuation boundary covers all previously scanned
+            // input only when request intervals are ordered and disjoint.
+            && ranges.windows(2).all(|pair| pair[0].get_end() <= pair[1].get_start()))
+        .then(|| Arc::new(AtomicBool::new(false)));
         let (out_most_executor, executor_types) = build_executors::<_, F>(
             req.take_executors().into(),
             &intermediate_output_descriptors,
             storage,
             extra_storage_accessor,
             ranges,
-            scan_limiter,
             config.clone(),
             snap,
             paging_size_bytes.is_none(),
             reschedule,
+            &mut paging_drain,
         )?;
 
         let req_encode_type = req.get_encode_type();
@@ -898,16 +904,14 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             config,
             collect_exec_summary,
             exec_stats,
-            stream_row_limit,
             encode_type,
             paging_size,
             paging_size_bytes,
             max_resp_size,
-            quota_limiter,
+            paging_drain,
             copr_runtime_budget: None,
             intermediate_channels,
             reserved_intermediate_results: None,
-            last_streaming_ru_stats: None,
         })
     }
 
@@ -975,20 +979,10 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
         loop {
             let mut chunk = Chunk::default();
-            let quota_limiter = self.quota_limiter.clone();
-            let mut quota_sample = quota_limiter
-                .as_ref()
-                .map(|quota_limiter| quota_limiter.new_sample(true));
-            // Preserve CPU observation for the RC runtime budget even when the
-            // legacy quota path is hard-disabled.
-            let observe_cpu = quota_sample
-                .as_ref()
-                .is_some_and(|sample| sample.cpu_limit_enabled())
-                || self.copr_runtime_budget.is_some();
-            let (drained, record_len, read_bytes_len) = {
+            let observe_cpu = self.copr_runtime_budget.is_some();
+            let (drained, record_len, _read_bytes_len) = {
                 let (cpu_time, res) = CpuObserveFuture::new_with_enabled(
                     self.internal_handle_request(
-                        false,
                         batch_size,
                         &mut chunk,
                         &mut intermediate_output_chunks,
@@ -998,9 +992,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                     observe_cpu,
                 )
                 .await;
-                if let Some(sample) = quota_sample.as_mut() {
-                    sample.add_cpu_time(cpu_time);
-                }
                 if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(cpu_time) {
                     budget.on_batch(cpu_delta_us).await?;
                 }
@@ -1008,30 +999,27 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 (drained, record_len, read_bytes_len)
             };
 
-            if let (Some(quota_limiter), Some(mut sample)) = (quota_limiter, quota_sample) {
-                if read_bytes_len > 0 {
-                    sample.add_read_bytes(read_bytes_len);
-                }
-                let quota_delay = quota_limiter.consume_sample(sample, true).await;
-                if !quota_delay.is_zero() {
-                    NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC
-                        .get(ThrottleType::dag)
-                        .inc_by(quota_delay.as_micros() as u64);
-                }
-            }
-
             if self.paging_size_bytes.is_some() {
                 scanned_bytes_all = self.out_most_executor.peek_scanned_bytes_sum();
             }
 
-            if record_len > 0 {
+            // Intermediate rows count toward the row budget without a main chunk.
+            record_all += record_len;
+            if chunk.has_rows_data() {
                 chunks_size += chunk.compute_size() as u64;
                 chunks.push(chunk);
-                record_all += record_len;
-                if chunks_size > self.max_resp_size {
-                    tikv_util::info!("reach max response size, row count {}", record_all);
-                    self.paging_size = Some(record_all as u64);
-                }
+            }
+
+            if let Some(paging_drain) = self
+                .paging_drain
+                .as_ref()
+                .filter(|_| drained.is_remain() && chunks_size > self.max_resp_size)
+            {
+                tikv_util::info!("reach max response size, row count {}", record_all);
+                paging_drain.store(true, Ordering::Relaxed);
+                // Pull the drain batch, which flushes buffered partial
+                // aggregates without reading more keys.
+                continue;
             }
 
             if drained.stop()
@@ -1044,7 +1032,10 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                     .collect_exec_stats(&mut self.exec_stats);
                 let range = if drained == BatchExecIsDrain::Drain {
                     None
-                } else if self.paging_size.is_some() || self.paging_size_bytes.is_some() {
+                } else if drained == BatchExecIsDrain::PagingDrain
+                    || self.paging_size.is_some()
+                    || self.paging_size_bytes.is_some()
+                {
                     // Return scanned range whenever this response is cut short
                     // by a paging budget so the caller can resume.
                     Some(self.out_most_executor.take_scanned_range())
@@ -1097,71 +1088,18 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         }
     }
 
-    pub async fn handle_streaming_request(
-        &mut self,
-    ) -> Result<(Option<(StreamResponse, IntervalRange)>, bool)> {
-        if !self.intermediate_channels.is_empty() {
-            return Err(other_err!(
-                "Intermediate result is not supported in streaming request"
-            ));
-        }
-
-        let mut warnings = self.config.new_eval_warnings();
-
-        let (mut record_len, mut is_drained) = (0, false);
-        let mut chunk = Chunk::default();
-        let mut ctx = EvalContext::new(self.config.clone());
-        let batch_size = self.stream_row_limit.min(BATCH_MAX_SIZE);
-
-        // record count less than batch size and is not drained
-        while record_len < self.stream_row_limit && !is_drained {
-            let mut current_chunk = Chunk::default();
-            // TODO: Streaming coprocessor on TiKV is just not enabled in TiDB now.
-            // Streaming only consumes cpu_time for the runtime budget; observe
-            // thread CPU only when a budget is installed, otherwise keep the
-            // zero-overhead default path.
-            let observe_cpu = self.copr_runtime_budget.is_some();
-            let (drained, len, _read_bytes_len) = {
-                let (cpu_time, res) = CpuObserveFuture::new_with_enabled(
-                    self.internal_handle_request(
-                        true,
-                        batch_size.min(self.stream_row_limit - record_len),
-                        &mut current_chunk,
-                        &mut [],
-                        &mut warnings,
-                        &mut ctx,
-                    ),
-                    observe_cpu,
-                )
-                .await;
-                if let Some((budget, cpu_delta_us)) = self.copr_runtime_batch(cpu_time) {
-                    budget.on_batch(cpu_delta_us).await?;
-                }
-                let (drained, len, read_bytes_len) = res?;
-                (drained, len, read_bytes_len)
-            };
-            chunk
-                .mut_rows_data()
-                .extend_from_slice(current_chunk.get_rows_data());
-            record_len += len;
-            is_drained = drained.stop();
-        }
-
-        if !is_drained || record_len > 0 {
-            let range = self.out_most_executor.take_scanned_range();
-            return self
-                .make_stream_response(chunk, warnings)
-                .map(|r| (Some((r, range)), is_drained));
-        }
-        Ok((None, true))
-    }
-
     pub fn collect_storage_stats(&mut self, dest: &mut SS) {
         self.out_most_executor.collect_storage_stats(dest);
     }
 
     pub fn can_be_cached(&self) -> bool {
-        self.out_most_executor.can_be_cached()
+        // A TiDB cache hit for a request with paging disabled cannot recover
+        // a continuation range from the cached response.
+        !self
+            .paging_drain
+            .as_ref()
+            .is_some_and(|drain| drain.load(Ordering::Relaxed))
+            && self.out_most_executor.can_be_cached()
     }
 
     pub fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
@@ -1179,26 +1117,11 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         collect_executor_iterations_from_stats(&self.exec_stats)
     }
 
-    pub fn take_streaming_ru_v2_metrics(
-        &mut self,
-        ru_v2: &mut kvrpcpb::Ruv2,
-        resp_bytes: u64,
-    ) -> bool {
-        match self.last_streaming_ru_stats.take() {
-            Some(stats) => {
-                stats.write_to_ru_v2(ru_v2, resp_bytes);
-                true
-            }
-            None => false,
-        }
-    }
-
     #[inline]
     fn consume_and_encode_intermediate_results(
         &mut self,
         chunks: &mut [Vec<Chunk>],
         ctx: &mut EvalContext,
-        is_streaming: bool,
     ) -> Result<(usize, usize)> {
         if self.reserved_intermediate_results.is_none() {
             self.reserved_intermediate_results = Some(
@@ -1225,7 +1148,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                     let mut chk = Chunk::default();
                     encode_result_to_chunk(
                         ctx,
-                        is_streaming,
                         ch.encode_type,
                         &ch.schema,
                         &ch.output_offsets,
@@ -1243,7 +1165,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
     async fn internal_handle_request(
         &mut self,
-        is_streaming: bool,
         batch_size: usize,
         chunk: &mut Chunk,
         intermediate_chunks: &mut [Vec<Chunk>],
@@ -1268,7 +1189,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             );
             encode_result_to_chunk(
                 ctx,
-                is_streaming,
                 self.encode_type,
                 self.out_most_executor.schema(),
                 &self.output_offsets,
@@ -1283,50 +1203,18 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
         warnings.merge(&mut result.warnings);
         if !self.intermediate_channels.is_empty() {
-            let (r_len, bytes_len) = self.consume_and_encode_intermediate_results(
-                intermediate_chunks,
-                ctx,
-                is_streaming,
-            )?;
+            let (r_len, bytes_len) =
+                self.consume_and_encode_intermediate_results(intermediate_chunks, ctx)?;
             record_len += r_len;
             read_bytes_len += bytes_len;
         }
         Ok((is_drained, record_len, read_bytes_len))
-    }
-
-    fn make_stream_response(
-        &mut self,
-        chunk: Chunk,
-        warnings: EvalWarnings,
-    ) -> Result<StreamResponse> {
-        self.out_most_executor
-            .collect_exec_stats(&mut self.exec_stats);
-        self.last_streaming_ru_stats = Some(StreamingRuStats::from_exec_stats(&self.exec_stats));
-
-        let mut s_resp = StreamResponse::default();
-        s_resp.set_data(box_try!(chunk.write_to_bytes()));
-
-        s_resp.set_output_counts(
-            self.exec_stats
-                .scanned_rows_per_range
-                .iter()
-                .map(|v| *v as i64)
-                .collect(),
-        );
-
-        s_resp.set_warnings(warnings.warnings.into());
-        s_resp.set_warning_count(warnings.warning_cnt as i64);
-
-        self.exec_stats.clear();
-
-        Ok(s_resp)
     }
 }
 
 #[inline]
 fn encode_result_to_chunk(
     ctx: &mut EvalContext,
-    is_streaming: bool,
     encode_type: EncodeType,
     schema: &[FieldType],
     output_offsets: &[u32],
@@ -1336,7 +1224,7 @@ fn encode_result_to_chunk(
     let data = chunk.mut_rows_data();
     // Although `schema()` can be deeply nested, it is ok since we process data in
     // batch.
-    if is_streaming || encode_type == EncodeType::TypeDefault {
+    if encode_type == EncodeType::TypeDefault {
         data.reserve(
             result
                 .physical_columns
@@ -1638,11 +1526,9 @@ mod tests {
         BatchExecutorsRunner::from_request::<_, ApiV1>(
             req,
             vec![],
-            None,
             MockStorage(Region::default(), vec![]),
             Some(MockRegionStorageAccessor::with_expect_mode()),
             Deadline::from_now(Duration::from_secs(300)),
-            1024,
             None,
             paging_size_bytes,
             u64::MAX,
@@ -1663,6 +1549,207 @@ mod tests {
         dag.set_output_offsets(vec![0]);
         dag.set_encode_type(EncodeType::TypeChunk);
         build_runner_for_test(dag).unwrap()
+    }
+
+    #[test]
+    fn test_response_size_paging_flushes_stream_aggregation_without_read_ahead() {
+        use std::collections::BTreeMap;
+
+        use tidb_query_common::storage::{StubAccessor, test_fixture::FixtureStorage};
+        use tidb_query_datatype::codec::table::encode_index_seek_key;
+
+        let mut ctx = EvalContext::default();
+        let mut key = |group, row| {
+            encode_index_seek_key(
+                1,
+                2,
+                &datum::encode_key(&mut ctx, &[Datum::I64(group), Datum::I64(row)]).unwrap(),
+            )
+        };
+        let group_for = |i: usize| i.div_ceil(2) as i64;
+        let row_count = BATCH_MAX_SIZE + 2;
+        let rows: Vec<_> = (0..row_count)
+            .map(|i| (key(group_for(i), i as i64), vec![]))
+            .collect();
+        let end = key(group_for(row_count), row_count as i64);
+        let mut expected_counts = BTreeMap::new();
+        for i in 0..row_count {
+            *expected_counts.entry(group_for(i)).or_insert(0) += 1;
+        }
+
+        let scan = index_scan_descriptor(
+            1,
+            2,
+            vec![
+                column_with_type(1, FieldTypeTp::LongLong),
+                column_with_type(2, FieldTypeTp::LongLong),
+            ],
+        );
+        let projection = projection_descriptor(vec![
+            ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build(),
+        ]);
+        let mut agg = aggregation_descriptor();
+        agg.set_tp(ExecType::TypeStreamAgg);
+        let mut count = ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong)
+            .push_child(ExprDefBuilder::constant_int(1))
+            .build();
+        count.set_agg_func_mode(AggFunctionMode::Partial1Mode);
+        agg.mut_aggregation().mut_agg_func().push(count);
+        agg.mut_aggregation()
+            .mut_group_by()
+            .push(ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build());
+        let mut dag = DagRequest::default();
+        dag.set_executors(vec![scan, projection, agg].into());
+        dag.set_output_offsets(vec![1, 0]);
+        dag.set_encode_type(EncodeType::TypeDefault);
+
+        let mut start = rows[0].0.clone();
+        let mut counts = BTreeMap::new();
+        for scanned in [BATCH_MAX_SIZE, 2] {
+            let mut range = super::KeyRange::default();
+            range.set_start(start.clone());
+            range.set_end(end.clone());
+            let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+                dag.clone(),
+                vec![range],
+                FixtureStorage::from(rows.clone()).with_cacheable_data(),
+                StubAccessor::none(),
+                Deadline::from_now(Duration::from_secs(10)),
+                None,
+                None,
+                1,
+                None,
+                ScanRescheduleOptions::default(),
+            )
+            .unwrap();
+            assert!(runner.can_be_cached());
+            let (response, continuation) = block_on(runner.handle_request()).unwrap();
+            assert_eq!(response.get_output_counts(), &[scanned as i64]);
+            if scanned == BATCH_MAX_SIZE {
+                let range = continuation.expect("server-initiated page");
+                assert_eq!(range.lower_inclusive, start);
+                assert!(range.upper_exclusive > start);
+                assert!(range.upper_exclusive < end);
+                start = range.upper_exclusive;
+                assert!(!runner.can_be_cached());
+            } else {
+                assert!(continuation.is_none());
+            }
+            let mut page_count = 0;
+            for chunk in response.get_chunks() {
+                let mut data = chunk.get_rows_data();
+                let decoded = datum::decode(&mut data).unwrap();
+                for row in decoded.chunks_exact(2) {
+                    let [Datum::I64(group), Datum::U64(count)] = row else {
+                        panic!("expected a numeric group and count, got {:?}", row);
+                    };
+                    *counts.entry(*group).or_insert(0) += count;
+                    page_count += count;
+                }
+            }
+            assert_eq!(page_count, scanned as u64);
+        }
+        assert_eq!(counts, expected_counts);
+    }
+
+    #[test]
+    fn test_server_paging_keeps_overlapping_ranges_in_one_response() {
+        use tidb_query_common::storage::{StubAccessor, test_fixture::FixtureStorage};
+        use tidb_query_datatype::codec::table::encode_index_seek_key;
+
+        let mut ctx = EvalContext::default();
+        let mut key = |i: usize| {
+            encode_index_seek_key(
+                1,
+                2,
+                &datum::encode_key(&mut ctx, &[Datum::I64(i as i64)]).unwrap(),
+            )
+        };
+        let rows = (0..64).map(|i| (key(i), vec![])).collect::<Vec<_>>();
+        let ranges = [(0, BATCH_INITIAL_SIZE - 1), (0, 64)]
+            .iter()
+            .copied()
+            .map(|(start, end)| super::KeyRange {
+                start: key(start),
+                end: key(end),
+                ..Default::default()
+            })
+            .collect();
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(index_scan_descriptor(
+            1,
+            2,
+            vec![column_with_type(1, FieldTypeTp::LongLong)],
+        ));
+        dag.set_output_offsets(vec![0]);
+        let mut runner = BatchExecutorsRunner::from_request::<_, ApiV1>(
+            dag,
+            ranges,
+            FixtureStorage::from(rows),
+            StubAccessor::none(),
+            Deadline::from_now(Duration::from_secs(10)),
+            None,
+            None,
+            1,
+            None,
+            ScanRescheduleOptions::default(),
+        )
+        .unwrap();
+        let (response, continuation) = block_on(runner.handle_request()).unwrap();
+        assert!(continuation.is_none());
+        assert_eq!(
+            response.get_output_counts(),
+            &[(BATCH_INITIAL_SIZE - 1) as i64, 64]
+        );
+    }
+
+    #[test]
+    fn test_server_paging_requires_resumable_plan() {
+        let scan = table_scan_descriptor(1, vec![column_with_type(1, FieldTypeTp::Long)]);
+        assert!(supports_server_paging(std::slice::from_ref(&scan), None));
+        assert!(!supports_server_paging(
+            &[scan.clone(), limit_descriptor(1)],
+            Some(1)
+        ));
+        assert!(!supports_server_paging(
+            &[table_scan_with_pushed_down_filter_descriptor()],
+            None,
+        ));
+        let mut agg = aggregation_descriptor();
+        let mut count = ExprDefBuilder::aggr_func(ExprType::Count, FieldTypeTp::LongLong).build();
+        count.set_agg_func_mode(AggFunctionMode::FinalMode);
+        agg.mut_aggregation().mut_agg_func().push(count);
+        assert!(!supports_server_paging(&[scan.clone(), agg], None));
+
+        let mut topn = top_n_descriptor();
+        topn.mut_top_n().set_limit(100);
+        let topn = [
+            scan.clone(),
+            topn,
+            projection_descriptor(vec![
+                ExprDefBuilder::column_ref(0, FieldTypeTp::Long).build(),
+            ]),
+        ];
+        assert!(supports_server_paging(&topn, Some(50)));
+        assert!(!supports_server_paging(&topn, Some(100)));
+        assert!(!supports_server_paging(&topn, None));
+
+        let mut partition_topn = topn[1].clone();
+        partition_topn
+            .mut_top_n()
+            .mut_partition_by()
+            .push(tipb::ByItem::default());
+        let mut partition_limit = limit_descriptor(100);
+        partition_limit
+            .mut_limit()
+            .mut_partition_by()
+            .push(tipb::ByItem::default());
+        for executor in [partition_topn, partition_limit] {
+            let plan = [scan.clone(), executor];
+            assert!(supports_server_paging(&plan, Some(199)));
+            assert!(!supports_server_paging(&plan, Some(200)));
+            assert!(!supports_server_paging(&plan, None));
+        }
     }
 
     #[test]
@@ -1808,35 +1895,6 @@ mod tests {
     }
 
     #[test]
-    fn test_streaming_ru_stats_survive_exec_stats_clear() {
-        let mut runner = build_simple_runner_for_test();
-        runner.exec_stats.summary_per_executor[0] = ExecSummary {
-            time_processed_ns: 0,
-            num_produced_rows: 7,
-            num_iterations: 3,
-        };
-        runner.exec_stats.executor_types = vec![BatchExecType::TableScan];
-
-        let _ = runner
-            .make_stream_response(Chunk::default(), EvalWarnings::default())
-            .unwrap();
-
-        assert_eq!(runner.collect_executor_iterations(), 0);
-
-        let mut ru_v2 = kvrpcpb::Ruv2::default();
-        assert!(runner.take_streaming_ru_v2_metrics(&mut ru_v2, 123));
-        assert_eq!(ru_v2.get_coprocessor_response_bytes(), 123);
-        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 3);
-        assert_eq!(
-            ru_v2
-                .get_executor_inputs()
-                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
-            7
-        );
-        assert!(!runner.take_streaming_ru_v2_metrics(&mut ru_v2, 123));
-    }
-
-    #[test]
     fn test_build_index_lookup_executors() {
         let index_columns = vec![
             column_with_type(2, FieldTypeTp::String),
@@ -1894,11 +1952,11 @@ mod tests {
                 MockStorage(Region::default(), vec![]),
                 Some(MockRegionStorageAccessor::with_expect_mode()),
                 vec![],
-                None,
                 Arc::new(cfg.clone()),
                 None,
                 true,
                 ScanRescheduleOptions::default(),
+                &mut None,
             )?;
             Ok(executor)
         }
@@ -2247,7 +2305,6 @@ mod tests {
             let mut chk = Chunk::default();
             encode_result_to_chunk(
                 &mut ctx,
-                false,
                 tp,
                 &field_types,
                 &output_offsets,
@@ -2378,7 +2435,7 @@ mod tests {
         let mut ctx = EvalContext::default();
         let mut chunks = vec![vec![exist_chk], vec![]];
         let (record_len, bytes_len) = runner
-            .consume_and_encode_intermediate_results(&mut chunks, &mut ctx, false)
+            .consume_and_encode_intermediate_results(&mut chunks, &mut ctx)
             .unwrap();
 
         assert_eq!(record_len, 9);
@@ -2513,28 +2570,6 @@ mod tests {
     }
 
     #[test]
-    fn test_copr_runtime_budget_called_per_streaming_batch() {
-        let mut runner = build_simple_runner_for_test();
-        let (budget, calls, _cpu_us) = counting_runtime_budget();
-        runner.set_copr_runtime_budget(Some(budget));
-        runner.stream_row_limit = 4;
-
-        let mut last = build_n_rows_int_result(10, 2);
-        last.is_drained = Ok(BatchExecIsDrain::Drain);
-        let mut mock_executor = MockExecutor::new(
-            vec![FieldTypeTp::Long.into()],
-            vec![build_n_rows_int_result(0, 2), last],
-        );
-        mock_executor.scanned_range = Some((b"a".to_vec(), b"b".to_vec()).into());
-        runner.out_most_executor = Box::new(mock_executor);
-
-        let (resp, drained) = block_on(runner.handle_streaming_request()).unwrap();
-        assert!(resp.is_some());
-        assert!(drained);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
     fn test_copr_runtime_budget_called_for_unary_error_batch() {
         let mut runner = build_simple_runner_for_test();
         let (budget, calls, _cpu_us) = counting_runtime_budget();
@@ -2545,20 +2580,6 @@ mod tests {
         ));
 
         let _err = block_on(runner.handle_request()).unwrap_err();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn test_copr_runtime_budget_called_for_streaming_error_batch() {
-        let mut runner = build_simple_runner_for_test();
-        let (budget, calls, _cpu_us) = counting_runtime_budget();
-        runner.set_copr_runtime_budget(Some(budget));
-        runner.out_most_executor = Box::new(MockExecutor::new(
-            vec![FieldTypeTp::Long.into()],
-            vec![build_error_result_for_test()],
-        ));
-
-        let _err = block_on(runner.handle_streaming_request()).unwrap_err();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 

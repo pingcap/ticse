@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{rc::Rc, sync::Arc, time::Duration};
 
@@ -96,7 +108,7 @@ pub(crate) async fn verify_table_by_scan(
 ) {
     let mut i = begin;
     let mut it = t.new_iterator(false, false);
-    it.rewind().await;
+    it.rewind().await.unwrap();
     while it.valid() {
         let key = it.key();
         assert_eq!(kb.i_to_inner_key(i).as_ref(), key);
@@ -104,7 +116,7 @@ pub(crate) async fn verify_table_by_scan(
         assert_eq!(val.version, ver);
         assert_eq!(val.get_value(), key.repeat(2));
 
-        next!(it).await;
+        next!(it).await.unwrap();
         i += 1;
     }
     assert_eq!(i, end);
@@ -249,6 +261,7 @@ fn test_ia_remote_read_stats_follow_cache_state() {
         resource_group_tag: vec![],
         request_type: RequestType::CoprocessorDag,
         is_remote: false,
+        remote_decision_reason: "",
     }));
     set_tls_tracker_token(token);
     let first_read = ia_file.read_async(0, 16);
@@ -279,6 +292,7 @@ fn test_ia_remote_read_stats_follow_cache_state() {
         resource_group_tag: vec![],
         request_type: RequestType::CoprocessorDag,
         is_remote: false,
+        remote_decision_reason: "",
     }));
     set_tls_tracker_token(token);
     let second_read = ia_file.read_async(0, 16);
@@ -329,6 +343,7 @@ fn test_ia_mmap_range_remote_read_stats_follow_cache_state() {
         resource_group_tag: vec![],
         request_type: RequestType::CoprocessorDag,
         is_remote: false,
+        remote_decision_reason: "",
     }));
     set_tls_tracker_token(token);
     let first_read = ia_file.mmap_range(0, 16);
@@ -359,6 +374,7 @@ fn test_ia_mmap_range_remote_read_stats_follow_cache_state() {
         resource_group_tag: vec![],
         request_type: RequestType::CoprocessorDag,
         is_remote: false,
+        remote_decision_reason: "",
     }));
     set_tls_tracker_token(token);
     let second_read = ia_file.mmap_range(0, 16);
@@ -410,6 +426,7 @@ fn test_ia_prefetch_and_read_record_remote_miss_once_and_executor_hit() {
         resource_group_tag: vec![],
         request_type: RequestType::CoprocessorDag,
         is_remote: false,
+        remote_decision_reason: "",
     }));
     set_tls_tracker_token(token);
     tokio::runtime::Builder::new_current_thread()

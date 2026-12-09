@@ -546,21 +546,26 @@ impl Initializer {
             match tbl {
                 TableRef::Memtable(m) => {
                     let size = m.get_cf(WRITE_CF).size() as u64;
-                    if m.data_max_ts() < hint_min_ts || !m.has_data_in_bound(range) {
+                    if m.data_max_ts() < hint_min_ts
+                        || !m.has_data_in_bound(range).expect("probe memtable range")
+                    {
                         filtered_bytes += size;
                     }
                     total_bytes += size;
                 }
                 TableRef::L0(l) => {
                     if let Some(tbl) = l.get_cf(WRITE_CF) {
-                        if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range) {
+                        if tbl.max_ts < hint_min_ts
+                            || !tbl.has_overlap(range).expect("probe SST range")
+                        {
                             filtered_bytes += tbl.kv_size;
                         }
                         total_bytes += tbl.kv_size;
                     }
                 }
                 TableRef::SsTable(tbl) => {
-                    if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range) {
+                    if tbl.max_ts < hint_min_ts || !tbl.has_overlap(range).expect("probe SST range")
+                    {
                         filtered_bytes += tbl.kv_size;
                     }
                     total_bytes += tbl.kv_size;

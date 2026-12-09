@@ -6,7 +6,6 @@ use std::{collections::HashMap, io::Write};
 use kvproto::{errorpb, pdpb};
 use lazy_static::lazy_static;
 use prometheus::{proto::MetricType, *};
-use prometheus_static_metric::*;
 
 #[cfg(target_os = "linux")]
 mod threads_linux;
@@ -124,20 +123,6 @@ pub fn dump_to(w: &mut impl Write, should_simplify: bool) {
     }
 }
 
-make_auto_flush_static_metric! {
-    // Some non-txn related types are placed here.
-    // ref `TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC`.
-    pub label_enum ThrottleType {
-        dag,
-        analyze_full_sampling,
-        quota_limiter_auto_tuned,
-    }
-
-    pub struct NonTxnCommandThrottleTimeCounterVec: LocalIntCounter {
-        "type" => ThrottleType,
-    }
-}
-
 lazy_static! {
     pub static ref CRITICAL_ERROR: IntCounterVec = register_int_counter_vec!(
         "tikv_critical_error_total",
@@ -158,20 +143,6 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
-    pub static ref NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_non_txn_command_throttle_time_total",
-            "Total throttle time (microsecond) of non txn processing.",
-            &["type"]
-        )
-        .unwrap();
-    pub static ref NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC:
-        NonTxnCommandThrottleTimeCounterVec = auto_flush_from!(
-            NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC,
-            NonTxnCommandThrottleTimeCounterVec
-        );
-    pub static ref INSTANCE_BACKEND_CPU_QUOTA: IntGauge =
-        register_int_gauge!("tikv_backend_cpu_quota", "cpu quota for backend request").unwrap();
 }
 
 /// Constructs a `ServerIsBusy` error and records it as a response intended for

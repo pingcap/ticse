@@ -1,4 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     cmp, fmt, mem,
@@ -24,8 +36,7 @@ use tikv_util::{
 use crate::{
     backup,
     backup::{
-        BackupConfig, BackupType, IncrementalBackupFile, Result, SharedResult,
-        update_service_safe_point,
+        BackupConfig, IncrementalBackupFile, Result, SharedResult, update_service_safe_point,
     },
     error::{Error, SharedError},
     metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
@@ -349,7 +360,6 @@ impl BackupRunner {
         info!("backup worker: start backup"; "backup_ts" => backup_ts);
         let res = backup::backup_cluster_with_ts_and_pd_meta_provider(
             self.config.clone(),
-            BackupType::Lightweight,
             "".to_string(),
             self.pd_client.as_ref(),
             backup_ts,

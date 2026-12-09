@@ -6,11 +6,7 @@ use api_version::ApiV2;
 use fail::FailScenario;
 use kvengine::dfs::{DFSConfig, Dfs, FileType, new_dfs_from_config};
 use native_br::{
-    archive,
-    backup::{self, BackupType},
-    common::now,
-    metrics::NATIVE_BR_RESTORE_ERROR,
-    restore::RestoreConfig,
+    archive, backup, common::now, metrics::NATIVE_BR_RESTORE_ERROR, restore::RestoreConfig,
     restore_keyspace, step,
 };
 use pd_client::PdClient;
@@ -190,7 +186,6 @@ fn test_archive_collects_files_from_store_without_keyspace_zero() {
     let backup_ts = client.get_ts().into_inner();
     let (_, mut backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
-        BackupType::Lightweight,
         generate_backup_name(),
         cluster.get_pd_client().as_ref(),
         backup_ts,
@@ -350,7 +345,6 @@ fn test_archive_retries_after_reject_replay_restore(#[case] lower_memory: bool) 
     let backup_a_ts = client.get_ts().into_inner();
     let (_, backup_a_meta) = backup::backup_cluster_with_ts(
         backup_config.clone(),
-        BackupType::Lightweight,
         backup_a_name.clone(),
         pd_client.as_ref(),
         backup_a_ts,
@@ -363,7 +357,7 @@ fn test_archive_retries_after_reject_replay_restore(#[case] lower_memory: bool) 
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &backup_a_name,
+        restore_keyspace::RestoreSource::BackupName(backup_a_name.to_owned()),
         None,
         s3fs.clone(),
         RestoreConfig::default_for_test(),
@@ -391,7 +385,6 @@ fn test_archive_retries_after_reject_replay_restore(#[case] lower_memory: bool) 
     let backup_b_name = archive_backup_name(1);
     backup::backup_cluster_with_ts(
         backup_config.clone(),
-        BackupType::Lightweight,
         backup_b_name,
         pd_client.as_ref(),
         client.get_ts().into_inner(),
@@ -412,7 +405,6 @@ fn test_archive_retries_after_reject_replay_restore(#[case] lower_memory: bool) 
     let backup_c_name = archive_backup_name(2);
     backup::backup_cluster_with_ts(
         backup_config,
-        BackupType::Lightweight,
         backup_c_name,
         pd_client.as_ref(),
         client.get_ts().into_inner(),
@@ -476,7 +468,7 @@ fn test_archive_retries_after_reject_replay_restore(#[case] lower_memory: bool) 
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &backup_a_name,
+        restore_keyspace::RestoreSource::BackupName(backup_a_name.to_owned()),
         None,
         s3fs.clone(),
         RestoreConfig {
@@ -713,7 +705,6 @@ fn test_restore_archived_keyspace_impl(
         ref_store_list.push(client.dump_ref_store());
         let (_, backup_meta) = backup::backup_cluster_with_ts(
             backup_config.clone(),
-            BackupType::Lightweight,
             String::default(),
             cluster.get_pd_client().as_ref(),
             backup_ts,
@@ -913,7 +904,7 @@ fn test_restore_archived_keyspace_impl(
             restore_keyspace::restore_keyspace(
                 keyspace_id,
                 keyspace_id,
-                &snapshot_backup_name,
+                restore_keyspace::RestoreSource::BackupName(snapshot_backup_name.to_owned()),
                 None,
                 s3fs.clone(),
                 restore_config,

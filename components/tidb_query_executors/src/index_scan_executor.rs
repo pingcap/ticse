@@ -1,7 +1,7 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use DecodeHandleStrategy::*;
 use api_version::KvFormat;
@@ -58,6 +58,11 @@ fn check_commit_ts_not_requested(columns_info: &[ColumnInfo]) -> Result<()> {
 }
 
 impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
+    pub(super) fn with_paging_drain(mut self, paging_drain: Option<Arc<AtomicBool>>) -> Self {
+        self.0.attach_paging_drain(paging_drain);
+        self
+    }
+
     pub fn new(
         storage: S,
         config: Arc<EvalConfig>,
@@ -67,7 +72,6 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
         is_backward: bool,
         unique: bool,
         is_fill_extra_common_handle_key: bool,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         check_commit_ts_not_requested(&columns_info)?;
@@ -176,7 +180,6 @@ impl<S: Storage, F: KvFormat> BatchIndexScanExecutor<S, F> {
                 is_key_only: false,
                 accept_prefix_next_point: unique,
                 load_commit_ts: false,
-                scan_limiter,
                 reschedule,
             },
             None,
@@ -1209,7 +1212,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1268,7 +1270,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1330,7 +1331,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1377,7 +1377,6 @@ mod tests {
                 true,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1431,7 +1430,6 @@ mod tests {
                 false,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1510,7 +1508,6 @@ mod tests {
                 false,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1569,7 +1566,6 @@ mod tests {
                 false,
                 true,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();
@@ -1681,7 +1677,6 @@ mod tests {
             false,
             true,
             true,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -1728,7 +1723,6 @@ mod tests {
             false,
             true,
             false,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -1826,7 +1820,6 @@ mod tests {
             false,
             false,
             true,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -1930,7 +1923,6 @@ mod tests {
             false,
             true,
             false,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -2026,7 +2018,6 @@ mod tests {
             false,
             true,
             false,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -2121,7 +2112,6 @@ mod tests {
             false,
             true,
             true,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -2256,7 +2246,6 @@ mod tests {
             false,
             true,
             true,
-            None,
             ScanRescheduleOptions::default(),
         )
         .unwrap();
@@ -4063,7 +4052,6 @@ mod tests {
                                     false,
                                     false,
                                     false,
-                                    None,
                                     ScanRescheduleOptions::default(),
                                 )
                                 .unwrap();
@@ -4261,7 +4249,6 @@ mod tests {
                 false,
                 false,
                 false,
-                None,
                 ScanRescheduleOptions::default(),
             )
             .unwrap();

@@ -1,7 +1,10 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use api_version::KvFormat;
 use async_trait::async_trait;
@@ -61,6 +64,11 @@ fn check_commit_ts_with_columnar_features(table_scan: &TableScan) -> Result<bool
 }
 
 impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
+    pub(super) fn with_paging_drain(mut self, paging_drain: Option<Arc<AtomicBool>>) -> Self {
+        self.0.attach_paging_drain(paging_drain);
+        self
+    }
+
     /// Keeps each visible row with probability `keep_rate`, after MVCC
     /// visibility is resolved and before column vectors are filled. The
     /// scanner still counts every visible row.
@@ -75,7 +83,6 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         mut table_scan: TableScan,
         key_ranges: Vec<KeyRange>,
         snap: Option<SnapAccess>,
-        scan_limiter: Option<Arc<dyn ScanLimiter>>,
         allow_columnar_scanner: bool,
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
@@ -155,7 +162,6 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 is_key_only,
                 accept_prefix_next_point: no_common_handle,
                 load_commit_ts,
-                scan_limiter,
                 reschedule,
             },
             columnar_scanner,
@@ -808,7 +814,6 @@ mod tests {
             table_scan,
             ranges,
             None,
-            None,
             true,
             ScanRescheduleOptions::default(),
         )
@@ -892,7 +897,6 @@ mod tests {
                 new_table_scan(helper.columns_info.clone()),
                 helper.mixed_ranges_for_whole_table(),
                 None,
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -934,7 +938,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![helper.whole_table_range()],
-            None,
             None,
             true,
             ScanRescheduleOptions::default(),
@@ -1079,7 +1082,6 @@ mod tests {
                     key_range_point[corrupted_row_index].clone(),
                 ],
                 None,
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1187,7 +1189,6 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1236,7 +1237,6 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1279,7 +1279,6 @@ mod tests {
                     key_range_point[2].clone(),
                 ],
                 None,
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1319,7 +1318,6 @@ mod tests {
                 table_scan,
                 vec![key_range_point[1].clone(), key_range_point[2].clone()],
                 None,
-                None,
                 true,
                 ScanRescheduleOptions::default(),
             )
@@ -1340,7 +1338,6 @@ mod tests {
                 Arc::new(EvalConfig::default()),
                 table_scan,
                 vec![key_range_point[2].clone(), key_range_point[0].clone()],
-                None,
                 None,
                 true,
                 ScanRescheduleOptions::default(),
@@ -1375,7 +1372,6 @@ mod tests {
                 Arc::new(EvalConfig::default()),
                 table_scan,
                 vec![key_range_point[1].clone()],
-                None,
                 None,
                 true,
                 ScanRescheduleOptions::default(),
@@ -1426,7 +1422,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
-            None,
             None,
             true,
             ScanRescheduleOptions::default(),
@@ -1536,7 +1531,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
-            None,
             None,
             true,
             ScanRescheduleOptions::default(),
@@ -1718,7 +1712,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
-            None,
             None,
             true,
             ScanRescheduleOptions::default(),

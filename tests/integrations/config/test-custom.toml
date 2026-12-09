@@ -73,12 +73,9 @@ grpc-keepalive-timeout = "1m"
 concurrent-send-snap-limit = 4
 concurrent-recv-snap-limit = 4
 end-point-recursion-limit = 100
-end-point-stream-channel-size = 16
 end-point-batch-row-limit = 64
-end-point-stream-batch-row-limit = 4096
 end-point-enable-batch-if-possible = true
 end-point-request-max-handle-duration = "12s"
-end-point-max-concurrency = 10
 end-point-perf-level = 5
 end-point-memory-quota = "800MB"
 snap-max-write-bytes-per-sec = "10MB"
@@ -614,6 +611,7 @@ path = "/master/key/path"
 type = "plaintext"
 
 [backup]
+enable = true
 num-threads = 456
 batch-size = 7
 s3-multi-part-size = "15MB"

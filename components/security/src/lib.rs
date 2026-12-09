@@ -3,9 +3,10 @@
 
 mod http;
 mod metrics;
+
 pub use crate::http::{
-    Error as HttpClientError, HttpClient, HttpClientOptions, RestfulClient, Result as HttpResult,
-    TlsAcceptor, TlsStream,
+    Error as HttpClientError, HttpClient, HttpClientOptions, HttpServerConnection, RestfulClient,
+    Result as HttpResult, TlsAcceptor, TlsPeerIdentity, TlsStream, is_http_client_authorized,
 };
 
 #[macro_use]
@@ -29,6 +30,16 @@ use grpcio::{
 };
 use tikv_util::config::ReadableDuration;
 
+/// A request-supplied KMS target trusted by the deployment administrator.
+/// Region and endpoint must match exactly; vendor names are case-insensitive.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TrustedKmsEndpoint {
+    pub vendor: String,
+    pub region: String,
+    pub endpoint: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -41,8 +52,12 @@ pub struct SecurityConfig {
     // Test purpose only.
     #[serde(skip)]
     pub override_ssl_target: String,
+    #[serde(serialize_with = "tikv_util::config::serialize_hash_set_sorted")]
     pub cert_allowed_cn: HashSet<String>,
     pub redact_info_log: Option<bool>,
+    /// Additional KMS targets allowed for encryption metadata generation.
+    /// Loaded at startup; changes require a restart.
+    pub trusted_kms_endpoints: Vec<TrustedKmsEndpoint>,
     pub encryption: EncryptionConfig,
     pub master_key: cloud_encryption::MasterKeyConfig,
 }
@@ -109,13 +124,25 @@ impl Default for SecurityConfig {
             redact_info_log: None,
             encryption: EncryptionConfig::default(),
             master_key: cloud_encryption::MasterKeyConfig::default(),
+            trusted_kms_endpoints: Vec::new(),
         }
     }
 }
 
 impl SecurityConfig {
-    /// Validates ca, cert and private key.
+    /// Validates TLS files and the startup KMS destination policy.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        for target in &self.trusted_kms_endpoints {
+            if target.endpoint.is_empty()
+                || (!target.region.is_empty() && !cloud::kms::is_valid_region(&target.region))
+                || !matches!(
+                    target.vendor.parse::<cloud_encryption::KmsVendor>(),
+                    Ok(cloud_encryption::KmsVendor::Aws | cloud_encryption::KmsVendor::Aliyun)
+                )
+            {
+                return Err("invalid security.trusted-kms-endpoints entry".into());
+            }
+        }
         check_key_file("ca key", &self.ca_path)?;
         check_key_file("cert key", &self.cert_path)?;
         check_key_file("private key", &self.key_path)?;
@@ -335,6 +362,25 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_cert_allowed_cn_serializes_sorted_and_round_trips() {
+        let cfg: SecurityConfig = serde_json::from_value(serde_json::json!({
+            "cert-allowed-cn": ["z-cn", "a-cn", "m-cn", "a-cn"],
+        }))
+        .unwrap();
+        let original = cfg.clone();
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            serialized["cert-allowed-cn"],
+            serde_json::json!(["a-cn", "m-cn", "z-cn"])
+        );
+        assert_eq!(
+            serde_json::from_value::<SecurityConfig>(serialized).unwrap(),
+            cfg
+        );
+        assert_eq!(cfg, original);
+    }
 
     #[test]
     fn test_security() {

@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     str::FromStr,
@@ -20,7 +32,6 @@ use test_cloud_server::{
     try_wait_result,
     util::Mutation,
 };
-use test_util::alloc_port;
 use tikv::config::TikvConfig;
 use tikv_client::TimestampExt as _;
 use tikv_util::config::ReadableDuration;
@@ -134,6 +145,9 @@ fn test_resolve_lock() {
     let (_tmp_dir, mut oss, dfs_config) = prepare_dfs("test_resolve_lock_");
 
     let nodes = alloc_node_id_vec(3);
+    // Reuse the worker ports of two test nodes, reserved across nextest processes.
+    let worker_port = 17000 + nodes[0];
+    let grpc_port = 17000 + nodes[1];
     let mut cluster = ServerClusterBuilder::new(nodes, |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
@@ -181,8 +195,6 @@ fn test_resolve_lock() {
         .expect("instant_backup");
 
     // Start a CloudWorker with replication worker enabled.
-    let worker_port = alloc_port();
-    let grpc_port = alloc_port();
     let data_dir = tempfile::Builder::new()
         .prefix("rep_worker_")
         .tempdir()
@@ -214,7 +226,9 @@ fn test_resolve_lock() {
         worker_conf.replication_worker.advertise_addr.clone(),
     );
 
-    let http = hyper::Client::new();
+    let mut connector = hyper::client::HttpConnector::new();
+    connector.set_connect_timeout(Some(Duration::from_secs(5)));
+    let http = hyper::Client::builder().build(connector);
     let add_keyspace_uri = Uri::from_str(&format!(
         "http://{}/cdc/keyspace?keyspace_id={KEYSPACE_ID}",
         worker.addr()
@@ -230,7 +244,9 @@ fn test_resolve_lock() {
         .uri(add_keyspace_uri)
         .body(Body::from(add_keyspace_body))
         .unwrap();
-    let resp = rt.block_on(http.request(req)).unwrap();
+    let resp = rt
+        .block_on(http.request(req))
+        .unwrap_or_else(|err| panic!("add keyspace on CloudWorker {}: {err}", worker.addr()));
     assert!(resp.status().is_success(), "add keyspace failed");
 
     // Wait until the replication worker store is registered to the test PD.

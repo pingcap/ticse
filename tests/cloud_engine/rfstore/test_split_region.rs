@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     sync::{Arc, mpsc::channel},
@@ -199,7 +211,7 @@ impl Filter for EraseHeartbeatCommit {
 
 fn get_key(engine: &kvengine::Engine, region_id: u64, key: &[u8]) -> Option<Vec<u8>> {
     if let Some(snapshot) = engine.get_snap_access(region_id) {
-        let item = snapshot.get(kvengine::WRITE_CF, key, 0);
+        let item = snapshot.get(kvengine::WRITE_CF, key, 0).unwrap();
         let res = item.get_value();
         if !res.is_empty() {
             return Some(res.into());

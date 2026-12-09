@@ -1,9 +1,21 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     error::Error,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicI64, Ordering},
     },
     time::Duration,
@@ -19,6 +31,7 @@ use tikv_util::{
     time::Instant,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio_util::sync::CancellationToken;
 
 use crate::metrics::{
     WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM, WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC,
@@ -81,7 +94,6 @@ impl CoprocessorLimiterConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-#[serde(deny_unknown_fields)]
 pub struct CompactionLimiterConfig {
     pub global_concurrency_factor: f64,
     pub max_queue_size: usize,
@@ -121,7 +133,6 @@ impl CompactionLimiterConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-#[serde(deny_unknown_fields)]
 pub struct WriteSstLimiterConfig {
     pub global_concurrency_factor: f64,
     pub max_queue_size: usize,
@@ -150,12 +161,82 @@ impl WriteSstLimiterConfig {
     }
 }
 
+/// Restart-only transaction upload admission, independent of other worker
+/// pools.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct TxnChunkLimiterConfig {
+    pub global_concurrency_factor: f64,
+    pub keyspace_concurrency_factor: f64,
+    pub max_queue_size: usize,
+    pub wait_timeout: ReadableDuration,
+}
+
+impl Default for TxnChunkLimiterConfig {
+    fn default() -> Self {
+        Self {
+            global_concurrency_factor: 24.0,
+            keyspace_concurrency_factor: 8.0,
+            max_queue_size: 32,
+            wait_timeout: ReadableDuration::secs(30),
+        }
+    }
+}
+
+impl TxnChunkLimiterConfig {
+    /// Validate factors against the process CPU quota, queue accounting, and
+    /// representable permit-wait deadlines.
+    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        self.validate_with_cpu_quota(SysQuota::cpu_cores_quota())
+    }
+
+    fn validate_with_cpu_quota(&self, cpu_quota: f64) -> Result<(), Box<dyn Error>> {
+        for factor in [
+            self.global_concurrency_factor,
+            self.keyspace_concurrency_factor,
+        ] {
+            if !factor.is_finite() || factor <= 0.0 {
+                return Err(
+                    "txn chunk concurrency factors must be finite and greater than 0".into(),
+                );
+            }
+            let permits = (cpu_quota * factor).floor();
+            // Check before the limiter's saturating float-to-usize conversion. Use
+            // an integer comparison because MAX_PERMITS can round up as f64.
+            if !permits.is_finite()
+                || permits < 0.0
+                || permits as u128 > Semaphore::MAX_PERMITS as u128
+            {
+                return Err("txn chunk effective concurrency exceeds semaphore capacity".into());
+            }
+        }
+        if self.keyspace_concurrency_factor > self.global_concurrency_factor {
+            return Err("txn chunk keyspace concurrency factor must not exceed global".into());
+        }
+        if self.max_queue_size == 0 || self.max_queue_size as u128 > i64::MAX as u128 {
+            return Err("txn chunk max queue size must be in 1..=i64::MAX".into());
+        }
+        // ReadableDuration parses through floating-point microseconds and
+        // saturates at u64::MAX for infinity or out-of-range input.
+        if self.wait_timeout.0.is_zero()
+            || self.wait_timeout.0.as_micros() >= u64::MAX as u128
+            || std::time::Instant::now()
+                .checked_add(self.wait_timeout.0)
+                .is_none()
+        {
+            return Err("txn chunk wait timeout must be positive and finite".into());
+        }
+        Ok(())
+    }
+}
+
 /// The type of worker, used for metrics and configuration
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerType {
     Coprocessor,
     Compaction,
     WriteSst,
+    TxnChunk,
 }
 
 impl WorkerType {
@@ -165,6 +246,138 @@ impl WorkerType {
             WorkerType::Coprocessor => "coprocessor",
             WorkerType::Compaction => "compaction",
             WorkerType::WriteSst => "write_sst",
+            WorkerType::TxnChunk => "txn_chunk",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerPhase {
+    Accepting,
+    Draining,
+    Drained,
+}
+
+struct LifecycleState {
+    phase: WorkerPhase,
+    outstanding: usize,
+}
+
+struct LifecycleInner {
+    state: Mutex<LifecycleState>,
+    changed: Condvar,
+    // Signals admission closure (`Draining` or `Drained`), not drain completion.
+    closed: CancellationToken,
+}
+
+/// Worker-wide admission boundary, independent of transport and concurrency.
+/// Accepted execution owns a guard until its last async work and bookkeeping
+/// finish; shutdown must keep its runtimes and service owners alive until then.
+#[derive(Clone)]
+pub(crate) struct WorkerLifecycle(Arc<LifecycleInner>);
+
+impl Default for WorkerLifecycle {
+    fn default() -> Self {
+        Self(Arc::new(LifecycleInner {
+            state: Mutex::new(LifecycleState {
+                phase: WorkerPhase::Accepting,
+                outstanding: 0,
+            }),
+            changed: Condvar::new(),
+            closed: CancellationToken::new(),
+        }))
+    }
+}
+
+impl WorkerLifecycle {
+    /// Close when the worker owner exits, including on drop or startup panic.
+    /// Ordinary shared lifecycle handles do not close admission on drop.
+    pub fn close_on_drop(&self) -> WorkerLifecycleGuard {
+        WorkerLifecycleGuard(self.clone())
+    }
+
+    /// Serialize admission with irreversible closure.
+    pub fn try_admit(&self) -> Option<AcceptedWork> {
+        let mut state = self.0.state.lock().unwrap();
+        if state.phase != WorkerPhase::Accepting {
+            return None;
+        }
+        state.outstanding += 1;
+        Some(AcceptedWork {
+            lifecycle: self.clone(),
+        })
+    }
+
+    /// Whether new work can be admitted; never becomes true after closure.
+    pub fn is_accepting(&self) -> bool {
+        self.0.state.lock().unwrap().phase == WorkerPhase::Accepting
+    }
+
+    /// Wake permit waiters without cancelling already accepted execution.
+    pub fn close(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        if state.phase == WorkerPhase::Accepting {
+            state.phase = WorkerPhase::Draining;
+        }
+        drop(state);
+        self.0.changed.notify_all();
+        self.0.closed.cancel();
+    }
+
+    /// Block a maintenance thread until closure or timeout; return true if
+    /// closed. Idle maintenance does not count as accepted execution.
+    pub fn wait_closed_timeout(&self, timeout: Duration) -> bool {
+        let state = self.0.state.lock().unwrap();
+        let (state, _) = self
+            .0
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                state.phase == WorkerPhase::Accepting
+            })
+            .unwrap();
+        state.phase != WorkerPhase::Accepting
+    }
+
+    /// Wait for admission closure, not for accepted execution to finish.
+    pub async fn closed(&self) {
+        self.0.closed.cancelled().await;
+    }
+
+    /// Only call from synchronous shutdown, while all execution runtimes live.
+    /// There is no timeout: elapsed time does not prove detached work has
+    /// stopped.
+    pub fn wait_drained(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        assert!(state.phase != WorkerPhase::Accepting);
+        while state.outstanding != 0 {
+            state = self.0.changed.wait(state).unwrap();
+        }
+        state.phase = WorkerPhase::Drained;
+    }
+}
+
+/// Owned only by the worker entry point, never by background loops or requests.
+#[must_use = "dropping the guard closes the worker lifecycle"]
+pub(crate) struct WorkerLifecycleGuard(WorkerLifecycle);
+
+impl Drop for WorkerLifecycleGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Ownership of accepted work, not of an HTTP connection or execution slot.
+pub(crate) struct AcceptedWork {
+    lifecycle: WorkerLifecycle,
+}
+
+impl Drop for AcceptedWork {
+    fn drop(&mut self) {
+        let mut state = self.lifecycle.0.state.lock().unwrap();
+        state.outstanding -= 1;
+        // Before closure there are no drain waiters; leave maintenance asleep.
+        if state.outstanding == 0 && state.phase != WorkerPhase::Accepting {
+            self.lifecycle.0.changed.notify_all();
         }
     }
 }
@@ -172,6 +385,14 @@ impl WorkerType {
 pub struct Permit {
     _global_permit: OwnedSemaphorePermit,
     _keyspace_permit: OwnedSemaphorePermit,
+    _work: AcceptedWork,
+}
+
+/// Why a request could not acquire a worker permit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermitError {
+    Closed,
+    QueueFull,
 }
 
 #[derive(Clone)]
@@ -185,9 +406,14 @@ pub(crate) struct WorkerLimiter {
     vector_index_semaphore: Arc<Semaphore>,
     worker_type: WorkerType,
     waiting_count: Arc<AtomicI64>,
+    lifecycle: WorkerLifecycle,
 }
 
 const MIN_CONCURRENCY: usize = 2;
+
+fn concurrency(cpu_quota: f64, factor: f64) -> usize {
+    MIN_CONCURRENCY.max((cpu_quota * factor) as usize)
+}
 
 impl WorkerLimiter {
     pub fn new(
@@ -199,11 +425,9 @@ impl WorkerLimiter {
         worker_type: WorkerType,
     ) -> Self {
         let cpu_cores = SysQuota::cpu_cores_quota();
-        let global_concurrency =
-            MIN_CONCURRENCY.max((cpu_cores * global_concurrency_factor) as usize);
+        let global_concurrency = concurrency(cpu_cores, global_concurrency_factor);
         let global_semaphore = Arc::new(Semaphore::new(global_concurrency));
-        let vector_index_concurrency =
-            MIN_CONCURRENCY.max((cpu_cores * vector_index_concurrency_factor) as usize);
+        let vector_index_concurrency = concurrency(cpu_cores, vector_index_concurrency_factor);
         let vector_index_semaphore = Arc::new(Semaphore::new(vector_index_concurrency));
         Self {
             keyspace_concurrency_factor,
@@ -214,14 +438,21 @@ impl WorkerLimiter {
             vector_index_semaphore,
             worker_type,
             waiting_count: Arc::new(AtomicI64::new(0)),
+            lifecycle: WorkerLifecycle::default(),
         }
     }
 }
 
 impl WorkerLimiter {
+    /// Bind independent concurrency budgets to the worker's common closure.
+    pub fn with_lifecycle(mut self, lifecycle: WorkerLifecycle) -> Self {
+        self.lifecycle = lifecycle;
+        self
+    }
+
     /// Acquire a permit for the given keyspace id.
-    /// Returns None if the waiting requests over the max queue size.
-    pub(crate) async fn acquire_permit(&self, keyspace_id: u32) -> Option<Permit> {
+    /// Distinguish closure from exhaustion of the bounded wait queue.
+    pub(crate) async fn acquire_permit(&self, keyspace_id: u32) -> Result<Permit, PermitError> {
         let wait_start = Instant::now_coarse();
 
         // Overflow check.
@@ -238,7 +469,13 @@ impl WorkerLimiter {
             })
             .is_err()
         {
-            return None;
+            // A full queue can still contain waiters that have not woken up
+            // since closure. Do not classify new requests as saturated then.
+            return Err(if self.lifecycle.is_accepting() {
+                PermitError::QueueFull
+            } else {
+                PermitError::Closed
+            });
         }
 
         defer!({
@@ -259,20 +496,33 @@ impl WorkerLimiter {
             .keyspace_semaphores
             .entry(keyspace_id)
             .or_insert_with(|| {
-                let keyspace_concurrency = MIN_CONCURRENCY
-                    .max((SysQuota::cpu_cores_quota() * self.keyspace_concurrency_factor) as usize);
+                let keyspace_concurrency = concurrency(
+                    SysQuota::cpu_cores_quota(),
+                    self.keyspace_concurrency_factor,
+                );
                 Arc::new(Semaphore::new(keyspace_concurrency))
             })
             .clone();
-        let _keyspace_permit = semaphore.acquire_owned().await.unwrap();
-        let global_semaphore = self.global_semaphore.clone();
-        let _global_permit = global_semaphore.acquire_owned().await.unwrap();
+        let permits = async {
+            let keyspace = semaphore.acquire_owned().await?;
+            let global = self.global_semaphore.clone().acquire_owned().await?;
+            Ok::<_, tokio::sync::AcquireError>((keyspace, global))
+        };
+        let (_keyspace_permit, _global_permit) = tokio::select! {
+            biased;
+            _ = self.lifecycle.closed() => return Err(PermitError::Closed),
+            permits = permits => permits.map_err(|_| PermitError::Closed)?,
+        };
+        // Closure can race the final semaphore acquisition. The lifecycle lock
+        // either rejects this request or makes shutdown responsible for it.
+        let _work = self.lifecycle.try_admit().ok_or(PermitError::Closed)?;
         WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM
             .with_label_values(&[self.worker_type.as_str()])
             .observe(wait_start.saturating_elapsed().as_secs_f64());
-        Some(Permit {
+        Ok(Permit {
             _global_permit,
             _keyspace_permit,
+            _work,
         })
     }
 
@@ -296,12 +546,349 @@ mod tests {
         time::Duration,
     };
 
+    use futures::FutureExt;
     use tikv_util::sys::SysQuota;
 
     use crate::worker_limiter::{
-        CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
-        WriteSstLimiterConfig,
+        CompactionLimiterConfig, CoprocessorLimiterConfig, PermitError, TxnChunkLimiterConfig,
+        WorkerLimiter, WorkerType, WriteSstLimiterConfig,
     };
+
+    #[tokio::test]
+    async fn test_worker_close_rejects_global_and_keyspace_waiters() {
+        for worker_type in [
+            WorkerType::Coprocessor,
+            WorkerType::Compaction,
+            WorkerType::WriteSst,
+            WorkerType::TxnChunk,
+        ] {
+            // Zero factors select the fixed minimum of two permits on any host.
+            let limiter = WorkerLimiter::new(0.0, 0.0, 0.0, Duration::from_secs(5), 2, worker_type);
+            let first = limiter.acquire_permit(1).await.unwrap();
+            let second = limiter.acquire_permit(1).await.unwrap();
+            let mut keyspace_waiter = Box::pin(limiter.acquire_permit(1));
+            let mut global_waiter = Box::pin(limiter.acquire_permit(2));
+            assert!(futures::poll!(&mut keyspace_waiter).is_pending());
+            assert!(futures::poll!(&mut global_waiter).is_pending());
+            assert_eq!(
+                limiter.acquire_permit(3).await.err(),
+                Some(PermitError::QueueFull)
+            );
+            limiter.lifecycle.close();
+            // The queue is still full until the existing waiters run again.
+            assert_eq!(
+                limiter.acquire_permit(3).await.err(),
+                Some(PermitError::Closed)
+            );
+            assert_eq!(keyspace_waiter.await.err(), Some(PermitError::Closed));
+            assert_eq!(global_waiter.await.err(), Some(PermitError::Closed));
+            assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
+            assert_eq!(limiter.lifecycle.0.state.lock().unwrap().outstanding, 2);
+
+            // Closing admission does not release accepted permits.
+            drop((first, second));
+            limiter.lifecycle.wait_drained();
+            limiter.lifecycle.close();
+            assert_eq!(
+                limiter.acquire_permit(4).await.err(),
+                Some(PermitError::Closed)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_worker_closed_semaphores_reject_without_panicking() {
+        let limiter = || {
+            WorkerLimiter::new(
+                0.0,
+                0.0,
+                0.0,
+                Duration::from_secs(5),
+                32,
+                WorkerType::Coprocessor,
+            )
+        };
+        let global_closed = limiter();
+        global_closed.global_semaphore.close();
+        assert_eq!(
+            global_closed.acquire_permit(1).await.err(),
+            Some(PermitError::Closed)
+        );
+        let keyspace_closed = limiter();
+        drop(keyspace_closed.acquire_permit(1).await.unwrap());
+        keyspace_closed.keyspace_semaphores.get(&1).unwrap().close();
+        assert_eq!(
+            keyspace_closed.acquire_permit(1).await.err(),
+            Some(PermitError::Closed)
+        );
+    }
+
+    #[test]
+    fn test_worker_close_and_admit_race_has_no_untracked_acceptance() {
+        use std::{sync::Barrier, thread};
+
+        for _ in 0..100 {
+            let lifecycle = super::WorkerLifecycle::default();
+            let barrier = Arc::new(Barrier::new(2));
+            let admission = {
+                let lifecycle = lifecycle.clone();
+                let barrier = barrier.clone();
+                thread::spawn(move || {
+                    barrier.wait();
+                    lifecycle.try_admit()
+                })
+            };
+            barrier.wait();
+            lifecycle.close();
+            let accepted = admission.join().unwrap();
+            assert_eq!(
+                lifecycle.0.state.lock().unwrap().outstanding,
+                usize::from(accepted.is_some())
+            );
+            assert!(lifecycle.try_admit().is_none());
+            drop(accepted);
+            lifecycle.wait_drained();
+            assert!(!lifecycle.is_accepting());
+        }
+    }
+
+    #[test]
+    fn test_worker_drain_waits_for_execution_and_async_cleanup() {
+        use std::{sync::mpsc, thread};
+
+        let lifecycle = super::WorkerLifecycle::default();
+        let execution = lifecycle.try_admit().unwrap();
+        let cleanup = lifecycle.try_admit().unwrap();
+        lifecycle.close();
+        let (started, started_rx) = mpsc::channel();
+        let (stopped, stopped_rx) = mpsc::channel();
+        let drain = thread::spawn(move || {
+            started.send(()).unwrap();
+            lifecycle.wait_drained();
+            stopped.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        drop(execution);
+        assert_eq!(stopped_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(cleanup);
+        stopped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drain.join().unwrap();
+    }
+
+    #[test]
+    fn test_worker_maintenance_wait_times_out_without_closing_admission() {
+        let lifecycle = super::WorkerLifecycle::default();
+        let timeout = Duration::from_millis(10);
+        let start = std::time::Instant::now();
+        assert!(!lifecycle.wait_closed_timeout(timeout));
+        assert!(start.elapsed() >= timeout);
+        assert!(lifecycle.is_accepting());
+        assert!(!lifecycle.wait_closed_timeout(Duration::ZERO));
+
+        lifecycle.close();
+        assert!(lifecycle.wait_closed_timeout(Duration::ZERO));
+    }
+
+    #[test]
+    fn test_worker_close_wakes_all_maintenance_waiters_before_execution_drains() {
+        use std::{sync::mpsc, thread};
+
+        let lifecycle = super::WorkerLifecycle::default();
+        let execution = lifecycle.try_admit().unwrap();
+        let (started, started_rx) = mpsc::channel();
+        let (closed, closed_rx) = mpsc::channel();
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let lifecycle = lifecycle.clone();
+                let started = started.clone();
+                let closed = closed.clone();
+                thread::spawn(move || {
+                    started.send(()).unwrap();
+                    let result = lifecycle.wait_closed_timeout(Duration::from_secs(60));
+                    closed.send(result).unwrap();
+                })
+            })
+            .collect();
+        for _ in &waiters {
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        lifecycle.close();
+        for waiter in waiters {
+            assert!(closed_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            waiter.join().unwrap();
+        }
+        assert_eq!(lifecycle.0.state.lock().unwrap().outstanding, 1);
+        drop(execution);
+        lifecycle.wait_drained();
+    }
+
+    #[test]
+    fn test_worker_owner_guard_closes_without_cancelling_accepted_execution() {
+        let lifecycle = super::WorkerLifecycle::default();
+        let owner = lifecycle.close_on_drop();
+        let execution = lifecycle.try_admit().unwrap();
+
+        drop(lifecycle.clone());
+        assert!(lifecycle.is_accepting());
+        drop(owner);
+        assert!(!lifecycle.is_accepting());
+        assert!(lifecycle.try_admit().is_none());
+        assert!(lifecycle.wait_closed_timeout(Duration::ZERO));
+        assert_eq!(lifecycle.0.state.lock().unwrap().outstanding, 1);
+        drop(execution);
+        lifecycle.wait_drained();
+    }
+
+    #[test]
+    fn test_worker_owner_guard_closes_on_startup_panic() {
+        let lifecycle = super::WorkerLifecycle::default();
+        std::panic::catch_unwind(|| {
+            let _owner = lifecycle.close_on_drop();
+            panic!("worker startup failed");
+        })
+        .unwrap_err();
+        assert!(!lifecycle.is_accepting());
+        lifecycle.wait_drained();
+    }
+
+    #[test]
+    fn test_txn_chunk_limiter_rejects_invalid_config() {
+        for factor in [
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+        ] {
+            let mut config = TxnChunkLimiterConfig::default();
+            config.global_concurrency_factor = factor;
+            assert!(
+                config.validate_with_cpu_quota(1.0).is_err(),
+                "global {}",
+                factor
+            );
+            config = TxnChunkLimiterConfig::default();
+            config.keyspace_concurrency_factor = factor;
+            assert!(
+                config.validate_with_cpu_quota(1.0).is_err(),
+                "keyspace {}",
+                factor
+            );
+        }
+        let mut config = TxnChunkLimiterConfig::default();
+        config.keyspace_concurrency_factor = config.global_concurrency_factor + 0.1;
+        assert!(config.validate().is_err());
+        config = TxnChunkLimiterConfig::default();
+        for bound in [0, usize::MAX] {
+            config.max_queue_size = bound;
+            assert!(config.validate().is_err());
+        }
+        config.max_queue_size = i64::MAX as usize;
+        config.validate().unwrap();
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            config.wait_timeout.0 = timeout;
+            assert!(config.validate().is_err());
+        }
+        for value in ["0s", "NaNs", "infs", "-1s"] {
+            if let Ok(config) =
+                toml::from_str::<TxnChunkLimiterConfig>(&format!("wait-timeout = '{value}'"))
+            {
+                assert!(config.validate().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn test_txn_chunk_limiter_effective_permit_bounds() {
+        let mut config = TxnChunkLimiterConfig::default();
+        for (quota, global, keyspace) in [(0.1, 2, 2), (0.5, 12, 4), (1.25, 30, 10), (2.75, 66, 22)]
+        {
+            config.validate_with_cpu_quota(quota).unwrap();
+            assert_eq!(
+                super::concurrency(quota, config.global_concurrency_factor),
+                global
+            );
+            assert_eq!(
+                super::concurrency(quota, config.keyspace_concurrency_factor),
+                keyspace
+            );
+        }
+        // The f64 representation of MAX_PERMITS rounds up past the boundary.
+        config.global_concurrency_factor = tokio::sync::Semaphore::MAX_PERMITS as f64;
+        assert!(config.validate_with_cpu_quota(1.0).is_err());
+        config.global_concurrency_factor = config.global_concurrency_factor.next_down();
+        config.validate_with_cpu_quota(1.0).unwrap();
+        assert!(config.validate_with_cpu_quota(2.0).is_err());
+        config.keyspace_concurrency_factor = config.global_concurrency_factor;
+        config.validate_with_cpu_quota(1.0).unwrap();
+        assert!(config.validate_with_cpu_quota(f64::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_worker_limiter_acquisition_cancellation_restores_waiting_and_permits() {
+        for waiting_keyspace in [1, 3] {
+            let quota = SysQuota::cpu_cores_quota();
+            let limiter = WorkerLimiter::new(
+                4.5 / quota,
+                2.5 / quota,
+                1.0,
+                Duration::from_secs(10),
+                8,
+                WorkerType::Coprocessor,
+            );
+            let mut holders = Vec::new();
+            for keyspace_id in [1, 1, 2, 2] {
+                holders.push(
+                    limiter
+                        .acquire_permit(keyspace_id)
+                        .now_or_never()
+                        .expect("configured capacity must be immediately available")
+                        .unwrap(),
+                );
+            }
+
+            // Keyspace 1 waits at the first gate; keyspace 3 owns a partial
+            // permit while waiting at the global gate.
+            let mut waiter = Box::pin(limiter.acquire_permit(waiting_keyspace));
+            assert!(futures::poll!(&mut waiter).is_pending());
+            assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 1);
+            let semaphore = limiter.keyspace_semaphores.get(&waiting_keyspace).unwrap();
+            let expected = if waiting_keyspace == 1 { 0 } else { 1 };
+            assert_eq!(semaphore.available_permits(), expected);
+            drop(semaphore);
+
+            // Dropping the acquisition future must immediately release waiting
+            // accounting and any partial permit.
+            drop(waiter);
+            assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
+            let expected = if waiting_keyspace == 1 { 0 } else { 2 };
+            assert_eq!(
+                limiter
+                    .keyspace_semaphores
+                    .get(&waiting_keyspace)
+                    .unwrap()
+                    .available_permits(),
+                expected
+            );
+            assert_eq!(limiter.global_semaphore.available_permits(), 0);
+            holders.clear();
+            assert_eq!(limiter.global_semaphore.available_permits(), 4);
+            for semaphore in limiter.keyspace_semaphores.iter() {
+                assert_eq!(semaphore.available_permits(), 2);
+            }
+
+            // Recovery also exercises the queue bound's internal accounting.
+            for keyspace_id in [waiting_keyspace, waiting_keyspace, 2, 2] {
+                let mut acquire = Box::pin(limiter.acquire_permit(keyspace_id));
+                match futures::poll!(&mut acquire) {
+                    std::task::Poll::Ready(Ok(permit)) => holders.push(permit),
+                    _ => panic!("cancelled acquisition must leave full capacity available"),
+                }
+            }
+            assert_eq!(limiter.waiting_count.load(Ordering::SeqCst), 0);
+        }
+    }
 
     #[test]
     fn test_coprocessor_limiter_validate_default_ok() {
@@ -442,8 +1029,7 @@ mod tests {
             let worker_limiter = worker_limiter.clone();
             let handle = runtime.spawn(async move {
                 let keyspace_id = i % 4;
-                let _permit = if let Some(permit) = worker_limiter.acquire_permit(keyspace_id).await
-                {
+                let _permit = if let Ok(permit) = worker_limiter.acquire_permit(keyspace_id).await {
                     permit
                 } else {
                     // Record waiting count when permit acquisition fails

@@ -4,10 +4,11 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use api_version::ApiV2;
-use futures::{SinkExt, StreamExt, executor::block_on};
+use futures::{SinkExt, StreamExt, channel::oneshot, executor::block_on};
 use grpcio::WriteFlags;
 use kvproto::{
     coprocessor::{KeyRange, Request as CopRequest, Response as CopResponse, StoreBatchTask},
@@ -18,15 +19,23 @@ use kvproto::{
     tikvpb::{BatchCommandsRequest, BatchCommandsRequestRequest, BatchCommandsResponseResponse},
 };
 use protobuf::Message;
+use raftstore::store::{ReadStats, WriteStats};
 use test_cloud_server::{ServerCluster, client::ClusterClient};
 use test_coprocessor::{ColumnBuilder, DagSelect, TYPE_LONG, Table, TableBuilder};
 use tikv::{
+    config::{FairnessConfig, UnifiedReadPoolConfig},
     coprocessor::REQ_TYPE_ANALYZE,
-    read_pool::test_util::{
-        PoolTaskMetricsSyncObserverGuard, SpawnIdMockGuard, set_pool_task_metrics_sync_observer,
-        set_spawn_task_id_mock,
+    read_pool::{
+        build_yatp_read_pool,
+        test_util::{
+            PoolTaskMetricsSyncObserverGuard, SpawnIdMockGuard,
+            set_pool_task_metrics_sync_observer, set_spawn_task_id_mock,
+        },
     },
+    rpc_worker::{RpcTaskType, RpcWorkerPoolHandle},
+    storage::{TestEngineBuilder, kv::FlowStatsReporter},
 };
+use tikv_util::yatp_pool::RpcTaskMetricType;
 use tipb::{AnalyzeColumnsReq, AnalyzeReq, AnalyzeType};
 use tracker::{PoolTaskMetrics, RequestType};
 use txn_types::TimeStamp;
@@ -438,7 +447,6 @@ fn test_read_pool_task_details_match_their_requests() {
         .cfg("force_batch_get_command", "return")
         .cfg("force_get_read_pool", "return");
     let cluster = ServerCluster::new(vec![node_id], |_, config| {
-        config.readpool.unified.use_tokio = false;
         config.readpool.unified.min_thread_count = 1;
         config.readpool.unified.max_thread_count = 1;
         config.readpool.unified.keyspace_fairness.enabled = true;
@@ -763,4 +771,128 @@ fn test_read_pool_task_details_match_their_requests() {
         "unexpected extra raw metric snapshots: {:?}",
         *observed,
     );
+}
+
+const RPC_WORKER_POLL_CPU_METRIC: &str = "tikv_rpc_worker_poll_cpu_duration_seconds";
+const SECONDS_PER_HOUR: u64 = 60 * 60;
+
+#[derive(Clone)]
+struct RpcMetricReporter;
+
+impl FlowStatsReporter for RpcMetricReporter {
+    fn report_read_stats(&self, _read_stats: ReadStats) {}
+    fn report_write_stats(&self, _write_stats: WriteStats) {}
+}
+
+fn rpc_poll_sample_count(keyspace_label: &str, task_type: RpcTaskMetricType) -> u64 {
+    prometheus::gather()
+        .into_iter()
+        .find(|family| family.get_name() == RPC_WORKER_POLL_CPU_METRIC)
+        .and_then(|family| {
+            family.get_metric().iter().find_map(|metric| {
+                let labels = metric.get_label();
+                let matches = |key: &str, value: &str| {
+                    labels
+                        .iter()
+                        .any(|label| label.get_name() == key && label.get_value() == value)
+                };
+                (matches("keyspace_id", keyspace_label) && matches("type", task_type.label()))
+                    .then(|| metric.get_histogram().get_sample_count())
+            })
+        })
+        .unwrap_or(0)
+}
+
+struct ReleaseRpcTaskOnDrop(Option<oneshot::Sender<()>>);
+
+impl Drop for ReleaseRpcTaskOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[test]
+fn test_inactive_rpc_stream_metrics_are_removed_from_prometheus() {
+    const RPC_KEYSPACE_ID: u32 = 71;
+    let config = UnifiedReadPoolConfig {
+        min_thread_count: 1,
+        max_thread_count: 1,
+        max_tasks_per_worker: 10,
+        auto_adjust_pool_size: false,
+        enable_yatp_keyspace_metrics: true,
+        keyspace_fairness: FairnessConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let engine = TestEngineBuilder::new().build().unwrap();
+    let pool = build_yatp_read_pool(&config, RpcMetricReporter, engine, None);
+    let read_pool = pool.handle();
+    let rpc_pool = RpcWorkerPoolHandle::new(read_pool.clone(), &Default::default());
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let mut release = ReleaseRpcTaskOnDrop(Some(release_tx));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    rpc_pool
+        .spawn(
+            RPC_KEYSPACE_ID,
+            RpcTaskType::StreamRecv,
+            CommandPri::Normal,
+            None,
+            async move {
+                started_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                done_tx.send(()).unwrap();
+            },
+        )
+        .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("RPC worker task did not start");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rpc_poll_sample_count(&RPC_KEYSPACE_ID.to_string(), RpcTaskMetricType::StreamRecv) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "RPC poll CPU metric was not recorded before cleanup"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Use a value relative to the current monotonic clock so the test remains
+    // deterministic on runners whose uptime is already greater than a fixed
+    // timestamp.
+    let future_now_secs = (tikv_util::time::Instant::now_coarse().second().max(0) as u64)
+        .saturating_add(SECONDS_PER_HOUR);
+    let failpoint_action = format!("return({future_now_secs})");
+    let _failpoint = FailpointGuard::new().cfg("yatp_keyspace_now_secs", &failpoint_action);
+    read_pool.maintain_keyspaces_if_needed();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rpc_poll_sample_count(&RPC_KEYSPACE_ID.to_string(), RpcTaskMetricType::StreamRecv) != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "inactive stream keyspace metrics were not removed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The stream is still alive and wakes after cleanup. The next poll
+    // recreates the metrics target from the registry.
+    release.0.take().unwrap().send(()).unwrap();
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("RPC worker task did not finish");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rpc_poll_sample_count(&RPC_KEYSPACE_ID.to_string(), RpcTaskMetricType::StreamRecv) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "RPC poll CPU metric was not recreated after the stream woke"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

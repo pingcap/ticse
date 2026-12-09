@@ -1,8 +1,10 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+mod authorization;
 mod encryption_meta;
 mod encryption_meta_sync;
+mod online_snapshot_batch;
 use std::{
     borrow::Cow,
     convert::{Infallible, TryInto},
@@ -18,7 +20,10 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
+use api_version::{
+    ApiV2,
+    api_v2::{MAX_KEYSPACE_ID, TXN_KEY_PREFIX},
+};
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -33,11 +38,7 @@ use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
     self, Body, Method, Request, Response, Server, StatusCode, header,
     header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue},
-    server::{
-        Builder as HyperBuilder,
-        accept::Accept,
-        conn::{AddrIncoming, AddrStream},
-    },
+    server::{Builder as HyperBuilder, accept::Accept, conn::AddrIncoming},
     service::{make_service_fn, service_fn},
 };
 use keys::next_key;
@@ -58,6 +59,11 @@ use kvproto::{
     raft_serverpb::{PeerState, StoreIdent},
 };
 use online_config::OnlineConfig;
+pub use online_snapshot_batch::{
+    ONLINE_SNAPSHOT_BATCH_CONTENT_TYPE, ONLINE_SNAPSHOT_BATCH_HEADER_BYTES,
+    ONLINE_SNAPSHOT_BATCH_MAX_REGION_BYTES, ONLINE_SNAPSHOT_BATCH_MAX_REGIONS,
+    OnlineSnapshotBatchRegion, OnlineSnapshotBatchRequest,
+};
 use pd_client::PdClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
@@ -76,7 +82,7 @@ use rfstore::{
     },
 };
 use schema::schema::StorageClass;
-use security::{self, SecurityConfig, TlsStream};
+use security::{HttpServerConnection, SecurityConfig};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
@@ -114,7 +120,9 @@ use tokio::{
 };
 use txn_types::{TimeStamp, TsSet};
 
+use self::authorization::is_authorized;
 use crate::{
+    config_reload,
     server::Result,
     status_server::metrics::{
         DFS_FILE_READ_ACTIVE, DFS_FILE_READ_IN_FLIGHT_BYTES, DFS_FILE_READ_REQUESTED_BYTES,
@@ -235,6 +243,7 @@ const SNAPSHOT_LOCK_CHECK_ERROR: &str = "error";
 const SNAPSHOT_PAYLOAD_MEMTABLE: &str = "memtable";
 const SNAPSHOT_PAYLOAD_SNAPSHOT: &str = "snapshot";
 const SNAPSHOT_PAYLOAD_RESPONSE: &str = "response";
+const SNAPSHOT_CHECK_LEADER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Current metadata-only file-reference response version.
 pub const ONLINE_SNAPSHOT_CAPABILITY_VERSION: u32 = 1;
 const ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES: usize = 512 * 1024 * 1024;
@@ -353,11 +362,6 @@ pub struct OnlineSnapshotFileRefsResponse {
     pub files: Vec<OnlineSnapshotFileRef>,
 }
 
-enum ShardLeaderCheck {
-    Leader,
-    RegionError(Vec<u8>),
-}
-
 struct OnlineSnapshotShardRequest {
     shard_id: u64,
     shard_ver: u64,
@@ -379,6 +383,7 @@ pub struct StatusServer {
     addr: Option<SocketAddr>,
     server_config: Arc<VersionTrack<ServerConfig>>,
     cfg_controller: ConfigController,
+    reload_context: Option<Arc<config_reload::ReloadContext>>,
     router: RaftRouter,
     security_config: Arc<SecurityConfig>,
     kvengine: kvengine::Engine,
@@ -432,6 +437,7 @@ impl StatusServer {
             addr: None,
             server_config,
             cfg_controller,
+            reload_context: None,
             router,
             security_config,
             kvengine,
@@ -440,6 +446,17 @@ impl StatusServer {
             pd_client,
             region_info_accessor,
         })
+    }
+
+    /// Retains startup inputs without enabling a reload route.
+    pub fn set_reload_context(&mut self, context: Arc<config_reload::ReloadContext>) {
+        self.reload_context = Some(context);
+    }
+
+    /// Startup resolution evidence, absent for standalone status-server
+    /// callers.
+    pub fn reload_context(&self) -> Option<&config_reload::ReloadContext> {
+        self.reload_context.as_deref()
     }
 
     fn load_raft_state(rf: &RfEngine, peer_id: u64, ver: u64) -> Option<RaftState> {
@@ -769,6 +786,7 @@ impl StatusServer {
         })
     }
 
+    /// Collects a CPU profile, rejecting durations that overflow the deadline.
     pub async fn dump_cpu_prof_to_resp(req: Request<Body>) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -794,8 +812,15 @@ impl StatusServer {
             hyper::http::HeaderValue::from_str("application/protobuf").unwrap();
         let output_protobuf = req.headers().get("Content-Type") == Some(&prototype_content_type);
 
-        let timer =
-            GLOBAL_TIMER_HANDLE.delay(std::time::Instant::now() + Duration::from_secs(seconds));
+        // A panic here terminates the process through the global panic hook.
+        let Some(deadline) = std::time::Instant::now().checked_add(Duration::from_secs(seconds))
+        else {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "seconds is too large".to_owned(),
+            ));
+        };
+        let timer = GLOBAL_TIMER_HANDLE.delay(deadline);
         let end = async move {
             Compat01As03::new(timer)
                 .await
@@ -1049,12 +1074,15 @@ impl StatusServer {
                     format!("failed to update max_ts: {err:?}"),
                 ));
             }
-            ctx.concurrency_manager.replace_backup_ts(branch_ts.into());
+            // A primary can commit at its marker. Drain markers through the
+            // inclusive snapshot timestamp and admit commits from its successor.
+            let min_commit_ts = TimeStamp::new(branch_ts).next();
+            ctx.concurrency_manager.replace_backup_ts(min_commit_ts);
             let wait_start = Instant::now_coarse();
             let complete = ctx
                 .concurrency_manager
                 .wait_old_backup_ts_released(
-                    branch_ts.into(),
+                    min_commit_ts,
                     wait_timeout,
                     ttl,
                     BACKUP_TS_WAIT_RETRY_INTERVAL,
@@ -1083,7 +1111,7 @@ impl StatusServer {
         ctx: StatusContext,
         shard_id: u64,
         shard_ver: u64,
-    ) -> std::result::Result<ShardLeaderCheck, String> {
+    ) -> std::result::Result<(), Response<Body>> {
         let (cb, fut) = paired_future_callback();
         let callback = Callback::read(Box::new(move |res| {
             cb(res);
@@ -1095,31 +1123,45 @@ impl StatusServer {
                 callback,
             },
         );
-        let mut res = fut.await.map_err(|err| {
-            format!(
-                "{}:{}:{} check leader channel error: {:?}",
-                ctx.kvengine.get_engine_id(),
-                shard_id,
-                shard_ver,
-                err
-            )
-        })?;
-        let mut region_error = res.response.take_header().take_error();
-        let mut response = DelegateResponse::default();
-        if region_error.has_not_leader() {
-            response
-                .mut_region_error()
-                .set_not_leader(region_error.take_not_leader());
-        } else if region_error.has_epoch_not_match() {
-            response
-                .mut_region_error()
-                .set_epoch_not_match(region_error.take_epoch_not_match());
-        } else {
-            return Ok(ShardLeaderCheck::Leader);
+        let mut res = tokio::time::timeout(SNAPSHOT_CHECK_LEADER_TIMEOUT, fut)
+            .await
+            .map_err(|_| {
+                make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("check leader timed out for shard {shard_id}:{shard_ver}"),
+                )
+            })?
+            .map_err(|err| {
+                let msg = format!(
+                    "{}:{}:{} check leader channel error: {:?}",
+                    ctx.kvengine.get_engine_id(),
+                    shard_id,
+                    shard_ver,
+                    err
+                );
+                error!("{}", msg);
+                make_response(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            })?;
+        let mut header = res.response.take_header();
+        if !header.has_error() {
+            return Ok(());
         }
-        Ok(ShardLeaderCheck::RegionError(
-            response.write_to_bytes().unwrap(),
-        ))
+        let err = header.take_error();
+        // Older clients only handle NotLeader and EpochNotMatch inside a
+        // successful HTTP response. Other Raft errors use the HTTP error path.
+        if !err.has_not_leader() && !err.has_epoch_not_match() {
+            return Err(make_errpb_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &err,
+                true,
+            ));
+        }
+        let mut response = DelegateResponse::default();
+        response.set_region_error(err);
+        Err(Response::builder()
+            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+            .body(Body::from(response.write_to_bytes().unwrap()))
+            .unwrap())
     }
 
     fn validate_online_snapshot_shard(shard: &Shard) -> std::result::Result<(), String> {
@@ -1174,21 +1216,7 @@ impl StatusServer {
                     "online snapshot dump is shutting down",
                 )
             })?;
-        match Self::check_kvengine_shard_leader(ctx.clone(), request.shard_id, request.shard_ver)
-            .await
-        {
-            Ok(ShardLeaderCheck::Leader) => {}
-            Ok(ShardLeaderCheck::RegionError(body)) => {
-                return Err(Response::builder()
-                    .header(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-                    .body(Body::from(body))
-                    .unwrap());
-            }
-            Err(err) => {
-                error!("{}", err);
-                return Err(make_response(StatusCode::INTERNAL_SERVER_ERROR, err));
-            }
-        }
+        Self::check_kvengine_shard_leader(ctx.clone(), request.shard_id, request.shard_ver).await?;
 
         let shard = ctx
             .kvengine
@@ -1249,6 +1277,14 @@ impl StatusServer {
                 "branch_ts is required and must be greater than zero",
             ));
         };
+        Self::capture_online_snapshot_region(ctx, request, branch_ts).await
+    }
+
+    async fn capture_online_snapshot_region(
+        ctx: StatusContext,
+        request: OnlineSnapshotShardRequest,
+        branch_ts: u64,
+    ) -> hyper::Result<Response<Body>> {
         let access =
             match Self::open_online_snapshot_access(ctx.clone(), &request, Some(branch_ts)).await {
                 Ok(access) => access,
@@ -1481,58 +1517,28 @@ impl StatusServer {
                     .and_then(|s| u64::from_str(s).ok()),
             );
 
-        let (cb, fut) = paired_future_callback();
-        let callback = Callback::read(Box::new(move |res| {
-            cb(res);
-        }));
-        ctx.router.send_casual_msg(
-            shard_id,
-            CasualMessage::CheckLeader {
-                shard_ver,
-                callback,
-            },
-        );
-        let mut res = match fut.await {
-            Ok(res) => res,
-            Err(e) => {
-                let err_msg = format!(
-                    "{}:{}:{} check leader channel error: {:?}",
-                    ctx.kvengine.get_engine_id(),
-                    shard_id,
-                    shard_ver,
-                    e
+        let with_snapshot_cache_capability = |mut response: Response<Body>| {
+            if for_new_snapshot_cache {
+                response.headers_mut().insert(
+                    SNAPSHOT_CACHE_CAPABILITY_HEADER,
+                    HeaderValue::from_static("1"),
                 );
-                error!("{}", err_msg);
-                return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
             }
+            response
         };
-        let make_snapshot_response =
-            |builder: hyper::http::response::Builder, body: Body| -> Response<Body> {
-                let builder = if for_new_snapshot_cache {
-                    builder.header(SNAPSHOT_CACHE_CAPABILITY_HEADER, "1")
-                } else {
-                    builder
-                };
-                builder.body(body).unwrap()
-            };
+        if let Err(response) =
+            Self::check_kvengine_shard_leader(ctx.clone(), shard_id, shard_ver).await
+        {
+            return Ok(if response.status().is_success() {
+                with_snapshot_cache_capability(response)
+            } else {
+                response
+            });
+        }
         let make_ok_response = |body: Vec<u8>| -> Response<Body> {
-            make_snapshot_response(Response::builder(), Body::from(body))
+            with_snapshot_cache_capability(Response::new(Body::from(body)))
         };
         let mut delegate_resp = DelegateResponse::default();
-        let mut err = res.response.take_header().take_error();
-        if err.has_not_leader() {
-            delegate_resp
-                .mut_region_error()
-                .set_not_leader(err.take_not_leader());
-            let body = delegate_resp.write_to_bytes().unwrap();
-            return Ok(make_ok_response(body));
-        } else if err.has_epoch_not_match() {
-            delegate_resp
-                .mut_region_error()
-                .set_epoch_not_match(err.take_epoch_not_match());
-            let body = delegate_resp.write_to_bytes().unwrap();
-            return Ok(make_ok_response(body));
-        }
         Ok(match ctx.kvengine.get_shard_with_ver(shard_id, shard_ver) {
             Ok(shard) => {
                 if !for_new_snapshot_cache {
@@ -1593,6 +1599,7 @@ impl StatusServer {
                 };
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
+                fail::fail_point!("snapshot_cache_before_check_locks");
                 let cloud_store = CloudStore::new(
                     region_snapshot,
                     start_ts,
@@ -1625,17 +1632,23 @@ impl StatusServer {
                         let server_meta_seq = snap_access.get_meta_seq();
                         let server_write_seq = snap_access.get_write_sequence();
 
+                        // Read the live start watermark after checking locks.
+                        // The snapshot's completed sequence can predate a
+                        // resolve that has already removed its lock.
                         if client_meta_seq == server_meta_seq
                             && client_write_seq == server_write_seq
+                            && !snap_access.has_memtable_write_started_after_snapshot()
                         {
                             debug!(
                                 "cache hit for shard {} with meta_seq={}, write_seq={}",
                                 shard_id, server_meta_seq, server_write_seq
                             );
                             observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_HIT);
-                            return Ok(make_snapshot_response(
-                                Response::builder().status(StatusCode::NOT_MODIFIED),
-                                Body::empty(),
+                            return Ok(with_snapshot_cache_capability(
+                                Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .body(Body::empty())
+                                    .unwrap(),
                             ));
                         }
                     }
@@ -1845,17 +1858,17 @@ impl StatusServer {
 
     async fn get_change_set_request(
         raw_req: Request<Body>,
-    ) -> hyper::Result<kvenginepb::ChangeSet> {
-        let mut body = Vec::new();
-        raw_req
-            .into_body()
-            .try_for_each(|bytes| {
-                body.extend(bytes);
-                ok(())
-            })
-            .await?;
+    ) -> std::result::Result<kvenginepb::ChangeSet, Response<Body>> {
+        let body = hyper::body::to_bytes(raw_req.into_body())
+            .await
+            .map_err(|err| make_response(StatusCode::BAD_REQUEST, err.to_string()))?;
         let mut cs = kvenginepb::ChangeSet::default();
-        cs.merge_from_bytes(&body).unwrap();
+        cs.merge_from_bytes(&body).map_err(|err| {
+            make_response(
+                StatusCode::BAD_REQUEST,
+                format!("invalid ChangeSet protobuf: {err}"),
+            )
+        })?;
         Ok(cs)
     }
 
@@ -1926,7 +1939,10 @@ impl StatusServer {
     }
 
     async fn ingest_files(req: Request<Body>, ctx: StatusContext) -> hyper::Result<Response<Body>> {
-        let cs = Self::get_change_set_request(req).await?;
+        let cs = match Self::get_change_set_request(req).await {
+            Ok(cs) => cs,
+            Err(resp) => return Ok(resp),
+        };
         Self::handle_ingest_request(cs, ctx).await
     }
 
@@ -2220,11 +2236,17 @@ impl StatusServer {
             }
             let (_, target_shard_id, target_shard_ver, _) = target_regions[0];
             let mut delegate_resp = DelegateResponse::default();
-            delegate_resp.merge_from_bytes(body.chunk()).unwrap();
+            if let Err(err) = delegate_resp.merge_from_bytes(body.chunk()) {
+                return Ok(bad_request_resp(&format!(
+                    "invalid DelegateResponse protobuf: {err}",
+                )));
+            }
             let mut change_set = kvenginepb::ChangeSet::default();
-            change_set
-                .merge_from_bytes(delegate_resp.get_snapshot())
-                .unwrap();
+            if let Err(err) = change_set.merge_from_bytes(delegate_resp.get_snapshot()) {
+                return Ok(bad_request_resp(&format!(
+                    "invalid snapshot ChangeSet protobuf: {err}",
+                )));
+            }
             if change_set.get_shard_id() != target_shard_id {
                 return Ok(bad_request_resp(&format!(
                     "body shard_id {} not match target {}",
@@ -3187,6 +3209,7 @@ impl StatusServer {
         req: Request<Body>,
         engine: kvengine::Engine,
         pd_client: Arc<dyn PdClient>,
+        security_config: &SecurityConfig,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
 
@@ -3199,6 +3222,10 @@ impl StatusServer {
                 ));
             }
         };
+
+        if let Err(e) = request.mode.validate_kms_target(security_config) {
+            return Ok(make_response(e.status_code(), e.to_string()));
+        }
 
         let shard = match engine.get_shard(request.region_id) {
             Some(s) => s,
@@ -3527,17 +3554,8 @@ impl StatusServer {
     async fn get_restore_shard_request(
         raw_req: Request<Body>,
         expected_conf_ver: Option<u64>,
-    ) -> hyper::Result<RestoreShardRequest> {
-        let mut body = Vec::new();
-        raw_req
-            .into_body()
-            .try_for_each(|bytes| {
-                body.extend(bytes);
-                ok(())
-            })
-            .await?;
-        let mut cs = kvenginepb::ChangeSet::default();
-        cs.merge_from_bytes(&body).unwrap();
+    ) -> std::result::Result<RestoreShardRequest, Response<Body>> {
+        let cs = Self::get_change_set_request(raw_req).await?;
         Ok(RestoreShardRequest {
             cs,
             expected_conf_ver,
@@ -3555,7 +3573,10 @@ impl StatusServer {
             Ok(value) => value,
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
         };
-        let req = Self::get_restore_shard_request(req, expected_conf_ver).await?;
+        let req = match Self::get_restore_shard_request(req, expected_conf_ver).await {
+            Ok(req) => req,
+            Err(resp) => return Ok(resp),
+        };
         let tag = tag_from_cs(&ctx.kvengine, &req.cs);
         let shard_id = req.cs.get_shard_id();
         debug!("[{}] receive restore_shard request: {:?}", tag, req);
@@ -3633,9 +3654,11 @@ impl StatusServer {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         let keyspace_id = match get_uint_param(&query_pairs, "keyspace_id") {
-            Some(keyspace_id) => keyspace_id,
-            None => {
-                return Ok(bad_request_resp("keyspace_id not found"));
+            Some(keyspace_id) if keyspace_id <= u64::from(MAX_KEYSPACE_ID) => keyspace_id as u32,
+            _ => {
+                return Ok(bad_request_resp(&format!(
+                    "keyspace_id must be between 0 and {MAX_KEYSPACE_ID}",
+                )));
             }
         };
         let file_id = match get_uint_param(&query_pairs, "file_id") {
@@ -3651,7 +3674,12 @@ impl StatusServer {
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
             }
         };
-        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id as u32);
+        if schema_file.get_keyspace_id() != keyspace_id {
+            return Ok(bad_request_resp(
+                "schema file keyspace_id does not match request",
+            ));
+        }
+        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
         let (callback, future) = paired_future_callback();
         ctx.router.send_store_msg(StoreMsg::GetRegionsInRange {
             start,
@@ -4402,7 +4430,7 @@ impl StatusServer {
         I: Accept<Conn = C, Error = std::io::Error> + Send + 'static,
         I::Error: Into<Box<dyn StdError + Send + Sync>>,
         I::Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        C: ServerConnection,
+        C: HttpServerConnection,
     {
         let owner_check = match load_store_ident(&self.rfengine) {
             Some(ident) if ident.store_id != 0 => OwnerCheckMode::Enforced {
@@ -4447,41 +4475,34 @@ impl StatusServer {
         };
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
-            let x509 = conn.get_x509();
+            let peer_identity = conn.peer_identity();
             let ctx = ctx.clone();
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
-                    let x509 = x509.clone();
+                    let peer_identity = peer_identity.clone();
                     let ctx = ctx.clone();
                     tikv_util::init_task_local(async move {
                         let path = req.uri().path().to_owned();
                         let method = req.method().to_owned();
+
+                        if !is_authorized(
+                            &ctx.security_config,
+                            peer_identity.as_ref(),
+                            &method,
+                            &path,
+                        ) {
+                            return Ok(make_response(
+                                StatusCode::FORBIDDEN,
+                                "certificate role error",
+                            ));
+                        }
 
                         #[cfg(feature = "failpoints")]
                         {
                             if path.starts_with(FAIL_POINTS_REQUEST_PATH) {
                                 return handle_fail_points_request(req).await;
                             }
-                        }
-
-                        // 1. POST "/config" will modify the configuration of TiKV.
-                        // 2. GET "/region" will get start key and end key. These keys could be
-                        // actual user data since in some cases the data
-                        // itself is stored in the key.
-                        let should_check_cert = !matches!(
-                            (&method, path.as_ref()),
-                            (&Method::GET, "/metrics")
-                                | (&Method::GET, "/status")
-                                | (&Method::GET, "/config")
-                                | (&Method::GET, "/debug/pprof/profile")
-                        );
-
-                        if should_check_cert && !check_cert(&ctx.security_config, x509) {
-                            return Ok(make_response(
-                                StatusCode::FORBIDDEN,
-                                "certificate role error",
-                            ));
                         }
 
                         let mut is_unknown_path = false;
@@ -4571,6 +4592,9 @@ impl StatusServer {
                             (Method::POST, "/kvengine/online-snapshot/prepare") => {
                                 Self::prepare_online_snapshot(req, ctx).await
                             }
+                            (Method::POST, "/kvengine/online-snapshot/capture-batch") => {
+                                Self::capture_online_snapshot_batch(req, ctx).await
+                            }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
                                 if path == "/rfengine/dfs_worker" {
                                     Self::get_rfengine_dfs_worker_status(&ctx.rfengine).await
@@ -4650,7 +4674,7 @@ impl StatusServer {
                                 .await
                             }
                             (Method::POST, path) if path.starts_with("/encryption/gen-meta") => {
-                                Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
+                                Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone(), &ctx.security_config).await
                             },
                             (Method::GET, path) if path.starts_with("/encryption/get-meta") => {
                                 Self::handle_get_encryption_meta(
@@ -4768,46 +4792,6 @@ impl ops::Deref for StatusContext {
     }
 }
 
-// To unify TLS/Plain connection usage in start_serve function
-trait ServerConnection {
-    fn get_x509(&self) -> Option<X509>;
-}
-
-impl ServerConnection for TlsStream<AddrStream> {
-    fn get_x509(&self) -> Option<X509> {
-        // TODO: support return x509
-        None
-    }
-}
-
-impl ServerConnection for AddrStream {
-    fn get_x509(&self) -> Option<X509> {
-        None
-    }
-}
-
-#[derive(Clone)]
-struct X509 {
-    common_name: String,
-}
-
-// Check if the peer's x509 certificate meets the requirements, this should
-// be called where the access should be controlled.
-//
-// For now, the check only verifies the role of the peer certificate.
-// If x509 is unavailable (e.g., rustls), the check is skipped.
-fn check_cert(security_config: &SecurityConfig, x509: Option<X509>) -> bool {
-    let Some(x509) = x509 else {
-        return true;
-    };
-    // if `cert_allowed_cn` is empty, skip check and return true
-    if !security_config.cert_allowed_cn.is_empty() {
-        // Check common name in peer cert
-        security::match_peer_names(&security_config.cert_allowed_cn, &x509.common_name)
-    } else {
-        true
-    }
-}
 // For handling fail points related requests
 #[cfg(feature = "failpoints")]
 async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Response<Body>> {
@@ -5373,11 +5357,12 @@ mod tests {
 
     use bytes::Bytes;
     use hyper::{
-        Body, Client, Request, Server,
+        Body, Client, Request, Server, StatusCode,
         body::HttpBody,
         header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
         service::{make_service_fn, service_fn},
     };
+    use protobuf::Message;
     use tikv_util::memory::MemoryLimiter;
     use tokio::sync::Semaphore;
 
@@ -5389,6 +5374,41 @@ mod tests {
         online_snapshot_dump_concurrency, online_snapshot_memory_permits,
     };
     use crate::StatusServer;
+
+    #[tokio::test]
+    async fn test_change_set_requests_reject_malformed_protobuf() {
+        for body in [b"\x00".as_slice(), b"\x80", b"\x0a\x02\x01"] {
+            let req = Request::new(Body::from(body));
+            let resp = StatusServer::get_change_set_request(req).await.unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+            let req = Request::new(Body::from(body));
+            let resp = StatusServer::get_restore_shard_request(req, Some(42))
+                .await
+                .unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_change_set_requests_preserve_valid_protobuf() {
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(123);
+        cs.set_shard_ver(456);
+        for cs in [cs, kvenginepb::ChangeSet::default()] {
+            let req = Request::new(Body::from(cs.write_to_bytes().unwrap()));
+            assert_eq!(StatusServer::get_change_set_request(req).await.unwrap(), cs);
+
+            for expected_conf_ver in [None, Some(42)] {
+                let req = Request::new(Body::from(cs.write_to_bytes().unwrap()));
+                let restore = StatusServer::get_restore_shard_request(req, expected_conf_ver)
+                    .await
+                    .unwrap();
+                assert_eq!(restore.cs, cs);
+                assert_eq!(restore.expected_conf_ver, expected_conf_ver);
+            }
+        }
+    }
 
     fn admit(
         request_in_flight: &Arc<AtomicUsize>,
@@ -5825,6 +5845,37 @@ mod tests {
         // keys.
         let encoded_wrong_end = keys::next_key(&encoded_start);
         assert!(encoded_row_key >= encoded_wrong_end);
+    }
+
+    #[test]
+    fn test_dump_cpu_profile_rejects_overflowing_seconds() {
+        for seconds in [u64::MAX, u64::MAX - 1] {
+            let req = Request::builder()
+                .uri(format!("/debug/pprof/profile?seconds={seconds}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp =
+                futures::executor::block_on(StatusServer::dump_cpu_prof_to_resp(req)).unwrap();
+
+            assert_eq!(resp.status(), hyper::StatusCode::BAD_REQUEST);
+            let body =
+                futures::executor::block_on(hyper::body::to_bytes(resp.into_body())).unwrap();
+            assert_eq!(body.as_ref(), b"seconds is too large");
+        }
+    }
+
+    #[test]
+    fn test_dump_cpu_profile_rejects_malformed_seconds() {
+        for seconds in ["18446744073709551616", "-1", "invalid"] {
+            let req = Request::builder()
+                .uri(format!("/debug/pprof/profile?seconds={seconds}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp =
+                futures::executor::block_on(StatusServer::dump_cpu_prof_to_resp(req)).unwrap();
+
+            assert_eq!(resp.status(), hyper::StatusCode::BAD_REQUEST);
+        }
     }
 
     #[test]

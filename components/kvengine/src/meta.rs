@@ -153,12 +153,14 @@ pub struct ShardMeta {
     /// Should be updated and ONLY be updated when LSM is changed.
     pub seq: u64,
     pub(crate) files: HashMap<u64, FileMeta>,
+    /// SST blob reference IDs mapped directly to physical blob file IDs.
+    pub blob_id_map: HashMap<u64, u64>,
 
     pub(crate) properties: Properties,
     pub base_version: u64,
 
-    /// `data_sequence` is the raft log index of data included in the latest L0
-    /// file.
+    /// Raft log index covered by persisted data, including an empty checkpoint
+    /// after whole-keyspace cleanup or advancement past data-free logs.
     ///
     /// Note: if meta is not initial flushed, the data persisted log index
     /// should be got from parent. Use `ShardMeta::data_persisted_log_index`.
@@ -248,6 +250,7 @@ impl ShardMeta {
             base_version: snap.base_version,
             data_sequence: snap.data_sequence,
             max_ts: snap.max_ts,
+            blob_id_map: snap.blob_id_map.clone(),
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
             columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
@@ -1082,6 +1085,9 @@ impl ShardMeta {
         for delete in comp.get_old_blob_tables() {
             self.delete_file(*delete, 0, FileType::Blob);
         }
+        let retained_files = &self.files;
+        self.blob_id_map
+            .retain(|_, id| retained_files.contains_key(id));
         for create in comp.get_new_blob_tables() {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
@@ -1139,6 +1145,50 @@ impl ShardMeta {
         }
 
         self.unconverted_l0s = unconverted_l0s.into_iter().collect();
+    }
+
+    fn covers_destroyed_keyspace(&self, cs: &pb::ChangeSet) -> bool {
+        if !cs.has_destroy_range() || !cs.get_destroy_range().clear_keyspace {
+            return false;
+        }
+        assert_eq!(cs.get_property_key(), DEL_PREFIXES_KEY);
+        let done = DeletePrefixes::unmarshal(cs.get_property_value(), self.range.keyspace_id);
+        done.covers_keyspace_shard(&self.range)
+    }
+
+    /// Returns whether `cs` is a whole-keyspace cleanup that advances
+    /// `data_persisted_log_index()` without a flush.
+    pub fn is_clear_keyspace_checkpoint(&self, cs: &pb::ChangeSet) -> bool {
+        if !cs.has_destroy_range() || !cs.get_destroy_range().clear_keyspace {
+            return false;
+        }
+        // A self-parent still pins `data_persisted_log_index()` to
+        // `parent.data_sequence`.
+        self.parent.as_deref().is_none_or(|p| p.id != self.id)
+            && cs.get_property_key() == DEL_PREFIXES_KEY
+            && self.covers_destroyed_keyspace(cs)
+    }
+
+    /// Clears a fully covered, permanently retired keyspace after preprocessing
+    /// its DestroyRange. Returns whether cleanup occurred. The caller must
+    /// persist a full metadata checkpoint; historical metadata diff replay must
+    /// not invoke this cleanup.
+    pub fn clear_destroyed_keyspace(&mut self, cs: &pb::ChangeSet, term: u64) -> bool {
+        if !self.covers_destroyed_keyspace(cs) {
+            return false;
+        }
+        self.files.clear();
+        self.blob_id_map.clear();
+        self.schema.clear(self.schema.restore_ver());
+        self.clear_columnar_related_meta();
+        self.txn_file_locks = TxnFileLocks::from_lock_txn_files(cs.sequence, &[]);
+        self.del_property(ENCRYPTION_KEY);
+        self.del_property(ENCRYPTION_META_KEY);
+        self.del_property(STORAGE_CLASS_KEY);
+        self.del_property(TXN_FILE_REF);
+        self.data_sequence = cs.sequence;
+        self.set_property(TERM_KEY, &term.to_le_bytes());
+        true
     }
 
     fn apply_destroy_range(&mut self, cs: &pb::ChangeSet) {
@@ -1260,6 +1310,7 @@ impl ShardMeta {
             (fm.file_type == FileType::Sst) && (fm.level == 0 || fm.cf == LOCK_CF as i8)
         });
         parent.vector_indexes.clear();
+        parent.blob_id_map.clear();
 
         for i in 0..new_shards_len {
             let (start_key, end_key) = get_splitting_start_end(
@@ -1353,6 +1404,12 @@ impl ShardMeta {
                 new_vec_idx.set_files(files.into());
                 new_shard.vector_indexes.push(new_vec_idx);
             }
+            new_shard.blob_id_map = old
+                .blob_id_map
+                .iter()
+                .filter(|(_, physical_id)| new_shard.files.contains_key(physical_id))
+                .map(|(&reference_id, &physical_id)| (reference_id, physical_id))
+                .collect();
             Self::apply_fts_split_to_new_shard(new_shard, old);
         }
         new_shards
@@ -1675,6 +1732,7 @@ impl ShardMeta {
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
+        snap.blob_id_map = self.blob_id_map.clone();
         snap.set_columnar_table_ids(self.columnar_table_ids.clone());
         snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version.into_inner());
         self.schema.to_snapshot(&mut snap);
@@ -1919,9 +1977,11 @@ impl ShardMeta {
 
             // clear all files if exists
             parent.files.clear();
+            parent.blob_id_map.clear();
             parent.vector_indexes.clear();
             parent.clear_fts();
             self.files.clear();
+            self.blob_id_map.clear();
             self.vector_indexes.clear();
             self.clear_fts();
             // remove DEL_PREFIXES_KEY property if exists
@@ -1934,6 +1994,9 @@ impl ShardMeta {
             // include source columnar L0s that are already indexed in the source shard.
             self.merge_fts(source);
 
+            crate::table::blobtable::merge_blob_id_maps(&mut self.blob_id_map, &source.blob_id_map)
+                .expect("conflicting blob mappings must be rejected before commit merge");
+            parent.blob_id_map = self.blob_id_map.clone();
             for (&id, source_file) in &source.files {
                 parent.files.insert(id, source_file.clone());
             }
@@ -2689,6 +2752,70 @@ mod tests {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
         field
+    }
+
+    #[test]
+    fn test_destroy_range_requires_whole_keyspace_coverage() {
+        let (prefix, end) = ApiV2::get_txn_keyspace_range(255);
+        let middle = [prefix.as_slice(), b"m"].concat();
+        let (_, next_end) = ApiV2::get_txn_keyspace_range(256);
+        let prefixes = DeletePrefixes::new_with_keyspace_id(255).merge_prefix(&prefix);
+        for (start, end, covered) in [
+            (&prefix[..], &end[..], true),
+            (&prefix[..], &middle[..], true),
+            (&middle[..], &end[..], true),
+            (&prefix[..], &next_end[..], false),
+            (b"", &end[..], false),
+            (&prefix[..], b"", false),
+        ] {
+            assert_eq!(
+                prefixes.covers_keyspace_shard(&ShardRange::new(start, end)),
+                covered
+            );
+        }
+
+        assert!(
+            !DeletePrefixes::new_with_keyspace_id(255)
+                .merge_prefix(&middle)
+                .covers_keyspace_shard(&ShardRange::new(&prefix, &end))
+        );
+    }
+
+    #[test]
+    fn test_destroy_range_meta_diff_preserves_encryption_until_checkpoint() {
+        let (prefix, end) = ApiV2::get_txn_keyspace_range(255);
+        let prefixes = DeletePrefixes::new_with_keyspace_id(255).merge_prefix(&prefix);
+        let mut meta = ShardMeta {
+            range: ShardRange::new(&prefix, &end),
+            data_sequence: 7,
+            ..Default::default()
+        };
+        meta.set_property(ENCRYPTION_KEY, b"old-key");
+        meta.set_property(DEL_PREFIXES_KEY, &prefixes.marshal());
+        let mut cs = crate::new_change_set(meta.id, meta.ver);
+        cs.set_sequence(8);
+        cs.set_destroy_range(pb::TableChange::default());
+        cs.set_property_key(DEL_PREFIXES_KEY.to_string());
+        cs.set_property_value(prefixes.marshal());
+
+        meta.apply_change_set(&cs);
+        assert!(!meta.clear_destroyed_keyspace(&cs, 9));
+        assert_eq!(
+            meta.get_property(ENCRYPTION_KEY).unwrap().as_ref(),
+            b"old-key"
+        );
+        assert_eq!(meta.data_sequence, 7);
+        cs.mut_destroy_range().set_clear_keyspace(true);
+        meta.apply_change_set(&cs);
+        assert!(meta.get_property(ENCRYPTION_KEY).is_some());
+        assert_eq!(meta.data_sequence, 7);
+        assert!(meta.clear_destroyed_keyspace(&cs, 9));
+        assert!(meta.get_property(ENCRYPTION_KEY).is_none());
+        assert_eq!(meta.data_sequence, 8);
+        assert_eq!(
+            meta.get_property(TERM_KEY).unwrap().as_ref(),
+            &9u64.to_le_bytes()
+        );
     }
 
     // Helper to create a ShardMeta with files for testing.

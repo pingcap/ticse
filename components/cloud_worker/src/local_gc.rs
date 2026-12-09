@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -8,7 +20,7 @@ use kvengine::ia::{
 };
 use tikv_util::{config::ReadableDuration, info};
 
-use crate::common::Running;
+use crate::worker_limiter::WorkerLifecycle;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -38,13 +50,15 @@ impl LocalGcRunner {
         Self { config, ia_runner }
     }
 
-    pub fn run(&mut self, running: Running) {
+    pub(crate) fn run(&mut self, lifecycle: WorkerLifecycle) {
         info!("worker gc runner start"; "config" => ?self.config);
 
-        while running.get() {
+        while lifecycle.is_accepting() {
             self.ia_runner.run(|_| IaFileGcState::NotLive);
 
-            std::thread::sleep(self.config.interval.0);
+            if lifecycle.wait_closed_timeout(self.config.interval.0) {
+                break;
+            }
         }
 
         info!("worker gc runner stopped");

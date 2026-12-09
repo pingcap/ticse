@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::sync::Arc;
 
@@ -31,7 +43,7 @@ impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk> {
             max_version,
             self.0.props.get_n_pk() as usize,
             |i| Ok(self.version_at(i)),
-            |i| Ok(self.encoded_pk_at(i)),
+            |i| Ok(self.encoded_pk_ref_at(i)),
         )
     }
 
@@ -44,10 +56,25 @@ impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk> {
     }
 
     async fn async_at(&self, doc_id: usize, read_ts: u64) -> Result<Option<(Bytes, u64, u8)>> {
+        Ok(self
+            .visible_at(doc_id, read_ts)?
+            .map(|(_, version)| (self.encoded_pk_at(doc_id), version, 0)))
+    }
+}
+
+impl<Pk: PkType> PackedFileLp<Pk> {
+    /// Borrows the key of a document that is visible within this LP at
+    /// `read_ts`.
+    #[inline]
+    pub(in crate::table::fts) fn visible_at(
+        &self,
+        doc_id: usize,
+        read_ts: u64,
+    ) -> Result<Option<(&[u8], u64)>> {
         let n_pk = self.0.props.get_n_pk() as usize;
         if doc_id >= n_pk {
             bail!(
-                "packed_file_lp.async_at OOB: file_id={}, lp_key={:?}, doc_id={}, n_pk={}",
+                "packed_file_lp.visible_at OOB: file_id={}, lp_key={:?}, doc_id={}, n_pk={}",
                 self.0.file_id,
                 self.lp_key(),
                 doc_id,
@@ -55,25 +82,22 @@ impl<Pk: PkType> PkReader<Pk> for PackedFileLp<Pk> {
             );
         }
 
-        let pk = self.encoded_pk_at(doc_id);
         let version = self.version_at(doc_id);
-        let is_deleted = self.is_deleted_at(doc_id);
-
-        if version > read_ts || is_deleted != 0 {
+        if version > read_ts || self.is_deleted_at(doc_id) != 0 {
             return Ok(None);
         }
 
+        let pk = self.encoded_pk_ref_at(doc_id);
         // Versions for the same PK are ordered from newest to oldest, and they
         // are stored contiguously, so we only need to check `doc_id - 1`.
         if doc_id > 0 {
             let p_i = doc_id - 1;
-            let p_pk = self.encoded_pk_at(p_i);
-            if pk == p_pk && self.version_at(p_i) <= read_ts {
+            if self.version_at(p_i) <= read_ts && pk == self.encoded_pk_ref_at(p_i) {
                 return Ok(None);
             }
         }
 
-        Ok(Some((pk, version, is_deleted)))
+        Ok(Some((pk, version)))
     }
 }
 

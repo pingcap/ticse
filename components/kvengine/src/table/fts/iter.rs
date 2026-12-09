@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
@@ -117,14 +129,14 @@ pub trait OrderedPkIterator {
 ///
 /// Returns true, if the `target_pk` is found and it has a version that is newer
 /// than `target_version` and not newer than `target_max_version`.
-pub fn has_newer_version(
+pub fn has_newer_version<K: AsRef<[u8]>>(
     target_pk_encoded: &[u8],
     target_version: u64,
     target_max_version: u64,
 
     n: usize,
     version_at: impl Fn(usize) -> Result<u64>,
-    pk_encoded_at: impl Fn(usize) -> Result<Bytes>,
+    pk_encoded_at: impl Fn(usize) -> Result<K>,
 ) -> Result<bool> {
     use std::cmp::Ordering;
     // Find the first position `pos` such that:

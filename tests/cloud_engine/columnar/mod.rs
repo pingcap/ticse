@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 mod copr;
 mod fts;
@@ -35,7 +47,7 @@ use kvengine::{
             ColumnarMetaCache, filter::TableScanCtx, new_int_handle_column_info,
             new_version_column_info,
         },
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         schema_file::{Schema, SchemaBuf, build_schema_file},
         sstable::{BlockCache, BlockCacheType},
     },
@@ -136,9 +148,86 @@ fn test_schema_file() {
     let schema_file_id = 100;
     let opts = dfs::Options::default().with_type(FileType::Schema);
     dfs.get_runtime()
-        .block_on(dfs.create(schema_file_id, schema_file_data.into(), opts))
+        .block_on(dfs.create(schema_file_id, schema_file_data.clone().into(), opts))
         .unwrap();
     let status_addr = cluster.status_addr(node_id);
+
+    // A schema must not be dispatched into a different keyspace, including via
+    // truncation of an oversized numeric id. Rejections must leave every shard
+    // untouched before the legitimate notification below.
+    dfs.get_runtime().block_on(async {
+        let client = hyper::Client::new();
+        // Exercise the real upload handler as well as schema notification.
+        // Same-length uploads succeed and leave the cached schema unchanged.
+        let conflicting = build_schema_file(
+            keyspace_id + 1, schema_version,
+            build_schemas(vec![table_ids[1], table_ids[3]]), 0,
+        );
+        assert_eq!(conflicting.len(), schema_file_data.len());
+        // Preserve the checksum and magic while corrupting the format version,
+        // which previously reached an assert in SchemaFile::open.
+        let mut malformed = schema_file_data.clone();
+        let len = malformed.len();
+        malformed[len - 6..len - 4].copy_from_slice(&u16::MAX.to_le_bytes());
+        for (file_id, data, expected) in [
+            (schema_file_id, schema_file_data.clone(), StatusCode::OK),
+            (schema_file_id, conflicting, StatusCode::OK),
+            (schema_file_id + 10000, malformed, StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let req = hyper::Request::post(format!(
+                "http://{status_addr}/dfs/{file_id}?file_type=schema"
+            )).body(Body::from(data)).unwrap();
+            assert_eq!(client.request(req).await.unwrap().status(), expected);
+        }
+        let engine = cluster.get_kvengine(node_id);
+        // Valid protobufs with unknown types must also be rejected before
+        // caching, for both ordinary columns and the handle column.
+        for (offset, invalid_handle) in [(10001, false), (10002, true)] {
+            let mut schema = build_columnar_schema_buf(table_ids[1]);
+            let inner = Arc::make_mut(&mut schema.inner);
+            let column = if invalid_handle {
+                &mut inner.handle_column
+            } else {
+                &mut inner.columns[0]
+            };
+            column.set_tp(9999);
+            let data = build_schema_file(keyspace_id, schema_version, vec![schema.into()], 0);
+            let file_id = schema_file_id + offset;
+            let req = hyper::Request::post(format!(
+                "http://{status_addr}/dfs/{file_id}?file_type=schema"
+            )).body(Body::from(data)).unwrap();
+            assert_eq!(client.request(req).await.unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
+            engine.read_local_file(file_id, FileType::Schema, 0, None, true).unwrap_err();
+        }
+        assert_eq!(engine.read_local_file(schema_file_id, FileType::Schema, 0, None, false).unwrap().as_ref(), schema_file_data.as_slice());
+        engine.read_local_file(schema_file_id + 10000, FileType::Schema, 0, None, true).unwrap_err();
+        assert_eq!(client.get(format!("http://{status_addr}/status").parse().unwrap()).await.unwrap().status(), StatusCode::OK);
+        for requested_keyspace in [
+            u64::from(keyspace_id) + 1,
+            u64::from(keyspace_id) + (1 << 24),
+            u64::from(keyspace_id) + (1 << 32),
+            (1 << 24) - 1, // Reserved unknown keyspace; its range would wrap.
+            u64::MAX,
+        ] {
+            let req = hyper::Request::post(format!(
+                "http://{status_addr}/schema_file?keyspace_id={requested_keyspace}&file_id={schema_file_id}"
+            ))
+            .body(Body::empty())
+            .unwrap();
+            let resp = client.request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+    });
+    let engine = cluster.get_kvengine(node_id);
+    for id_ver in engine.get_all_shard_id_vers() {
+        assert!(
+            engine
+                .get_shard(id_ver.id)
+                .unwrap()
+                .get_schema_file()
+                .is_none()
+        );
+    }
 
     let mut client = cluster.new_client();
     let ctx = Mutex::new(EvalContext::default());
@@ -692,6 +781,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),
         fts_delta_cache: FtsDeltaCache::disabled(),
+        fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx: IaCtx::Disabled(kvengine.transition_limiter()),
@@ -720,12 +810,12 @@ fn test_get_snapshot_from_leader_by_status_api() {
     assert!(schema_files.contains_key(&schema_file_id));
 
     let mut iter = snap_access.new_iterator(WRITE_CF, false, true, Some(start_ts), false);
-    iter.rewind();
+    iter.rewind().unwrap();
     let mut i = 0;
     while iter.valid() {
         assert_eq!(iter.key(), &gen_row_key(keyspace_id, table_id, i));
-        assert_eq!(iter.val(), &gen_row_val(&eval_ctx, i));
-        iter.next();
+        assert_eq!(iter.val().unwrap(), &gen_row_val(&eval_ctx, i));
+        iter.next().unwrap();
         i += 1;
     }
     assert_eq!(i, 200);
@@ -1588,6 +1678,7 @@ fn test_columnar_ia_file() {
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),
         fts_delta_cache: FtsDeltaCache::disabled(),
+        fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx,

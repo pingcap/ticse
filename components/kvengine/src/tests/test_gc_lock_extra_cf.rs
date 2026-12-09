@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{collections::HashMap, sync::Arc, thread, time::Duration};
 
@@ -109,6 +121,17 @@ fn test_compaction_old_data_does_not_trigger_before_safe_ts() {
     let shard = engine.get_shard(1).unwrap();
 
     assert!(!shard.check_need_gc_compaction(99, false));
+
+    // Apply publishes live-only files before the periodic shard statistics refresh.
+    let mut cf = ShardCfBuilder::new(WRITE_CF);
+    cf.add_table(
+        new_table(&engine, 103, 0, 100, 40, false, &mut Vec::new()),
+        2,
+    );
+    let mut replacement = ShardDataBuilder::new(shard.get_data());
+    replacement.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    shard.set_data(replacement.build());
+    assert!(!shard.check_need_gc_compaction(99, false));
 }
 
 #[test]
@@ -151,7 +174,7 @@ fn test_compaction_old_data_keeps_tombstone_trigger_effective() {
     install_write_cf_table(&engine, table, 2);
     let shard = engine.get_shard(1).unwrap();
 
-    assert!(shard.check_need_gc_compaction(100, false));
+    assert!(shard.check_need_gc_compaction(101, false));
 }
 
 #[test]

@@ -261,6 +261,10 @@ impl Engine {
         let mut data = shard.get_data();
         let snap = shard.try_new_snap_access()?;
         let mut mem_tbl = data.get_writable_mem_table();
+        // Publish before modifying any CF. A reader that observes a removed
+        // lock must reject an older cached snapshot or cursor even while
+        // write_sequence still describes the preceding batch.
+        mem_tbl.begin_write(snap_version);
         for cf in MEM_TABLE_APPLY_CF_ORDER {
             mem_tbl
                 .get_cf(cf)
@@ -284,10 +288,11 @@ impl Engine {
                     let prefix = v.chunk();
                     let mut del_prefixes = DeletePrefixes::new_with_keyspace_id(shard.keyspace_id);
                     del_prefixes.merge_prefix_in_place(prefix);
-                    if del_prefixes
-                        .inner_delete_bounds()
-                        .any(|bound| mem_tbl.has_data_in_bound(bound))
-                    {
+                    if del_prefixes.inner_delete_bounds().any(|bound| {
+                        mem_tbl
+                            .has_data_in_bound(bound)
+                            .expect("check delete-prefix range during committed apply")
+                    }) {
                         info!(
                             "{} kvengine::write set_switch_mem_table for del_prefixes, prefix {:?}",
                             shard.tag(),
@@ -366,7 +371,9 @@ impl Engine {
         if need_refresh_shard_states {
             self.refresh_shard_states(&shard);
         }
+        fail::fail_point!("kvengine_before_publish_write_sequence");
         store_u64(&shard.write_sequence, wb.sequence);
+        mem_tbl.finish_write(snap_version);
         let mut size = mem_tbl.size();
         let skip_list_entries = mem_tbl.skip_list_entries();
         if data.prepend_keyspace_id().is_some() {
@@ -514,7 +521,14 @@ impl Engine {
         if !shard.get_initial_flushed() {
             self.load_unloaded_tables(shard.id, shard.ver, false, IoType::Import)?;
         }
-        self.switch_mem_table(shard, snap_ver, false, write_seq);
+        // A secondary txn-file rollback may only update persistent properties.
+        // Those changes must reach shard metadata even without any KV writes.
+        let force = shard
+            .get_data()
+            .get_writable_mem_table()
+            .unpersisted_props_size()
+            != 0;
+        self.switch_mem_table(shard, snap_ver, force, write_seq);
         self.set_shard_active(shard.id, true);
         self.trigger_flush(shard)
     }

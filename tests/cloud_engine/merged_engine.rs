@@ -1,4 +1,16 @@
 // Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -65,7 +77,6 @@ fn test_merged_engine_once() {
     };
     let (_backup_key, backup_meta) = backup::backup_cluster(
         backup_config.clone(),
-        backup::BackupType::Lightweight,
         "merged_engine_restart".to_string(),
         pd_client.as_ref(),
         None,
@@ -333,14 +344,14 @@ fn kv_engine_to_ref_store(kv: &kvengine::Engine) -> RefStore {
         let shard = kv.get_shard(id_ver.id).unwrap();
         let snap_access = shard.new_snap_access();
         let mut iter = snap_access.new_iterator(WRITE_CF, false, false, None, false);
-        iter.rewind();
+        iter.rewind().unwrap();
         while iter.valid() {
             if iter.meta() == BIT_DELETE {
                 ref_store.insert(iter.key().to_vec(), None);
             } else {
-                ref_store.insert(iter.key().to_vec(), Some(iter.val().to_vec()));
+                ref_store.insert(iter.key().to_vec(), Some(iter.val().unwrap().to_vec()));
             }
-            iter.next()
+            iter.next().unwrap()
         }
     }
     ref_store

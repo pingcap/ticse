@@ -180,6 +180,7 @@ impl EngineCore {
             free_tx,
             loaded: std::sync::atomic::AtomicBool::new(false),
             file_locks,
+            retired_files: Mutex::default(),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             ks_safepoint_v2: None,
             cluster_gc_states,
@@ -285,7 +286,7 @@ impl EngineCore {
         }
         if cs.has_initial_flush() {
             let snap = cs.get_initial_flush();
-            self.collect_snap_ids(snap, &mut ids);
+            self.collect_snap_ids(snap, &mut ids)?;
             // Load schema file when prepare initial_flush
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());
@@ -319,7 +320,7 @@ impl EngineCore {
             schema_meta = Some(cs.get_update_schema_meta());
         }
         if let Some(reload_snap) = &reload_snap {
-            self.collect_snap_ids(reload_snap, &mut ids);
+            self.collect_snap_ids(reload_snap, &mut ids)?;
         }
         if cs.has_columnar_compaction() {
             let columnar_comp = cs.get_columnar_compaction();
@@ -347,7 +348,7 @@ impl EngineCore {
         }
         let mut prepare_type = prepare_type;
         if let Some(snap) = snap {
-            self.collect_snap_ids(snap, &mut ids);
+            self.collect_snap_ids(snap, &mut ids)?;
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
             encryption_state = encryption_state_from_shard_properties(
                 snap.get_properties(),
@@ -443,7 +444,15 @@ impl EngineCore {
         Ok(cs)
     }
 
-    fn collect_snap_ids(&self, snap: &kvenginepb::Snapshot, ids: &mut HashMap<u64, FileMeta>) {
+    fn collect_snap_ids(
+        &self,
+        snap: &kvenginepb::Snapshot,
+        ids: &mut HashMap<u64, FileMeta>,
+    ) -> Result<()> {
+        crate::table::blobtable::validate_blob_id_map(
+            &snap.blob_id_map,
+            snap.get_blob_creates().iter().map(|b| b.id),
+        )?;
         for blob in snap.get_blob_creates() {
             ids.insert(blob.id, FileMeta::from_blob_table(blob));
         }
@@ -473,6 +482,7 @@ impl EngineCore {
         for file in snap.get_fts_l2_files() {
             ids.insert(file.id, FileMeta::from_fts_l2_file(file));
         }
+        Ok(())
     }
 
     fn load_tables_by_ids(
@@ -878,7 +888,7 @@ impl EngineCore {
                 }
                 FileType::Blob => {
                     let blob_file = cs.blob_tables.get(&id).unwrap().clone();
-                    new_blob_tbl_map.insert(id, blob_file);
+                    new_blob_tbl_map.files.insert(id, blob_file);
                 }
                 FileType::TxnChunk | FileType::Schema => unreachable!("not supported"),
                 FileType::EncryptionDict => unreachable!("EncryptionDict not supported"),
@@ -1001,6 +1011,10 @@ impl EngineCore {
         data: Bytes,
         file_type: FileType,
     ) -> Result<()> {
+        // Schema uploads must be parseable before they can seed the local cache.
+        if file_type == FileType::Schema {
+            SchemaFile::open(Arc::new(InMemFile::new(id, data.clone())))?;
+        }
         let file_path = self.local_file_path(id, file_type);
         let _guard = self.lock_file(id);
         if !file_path.exists() {
@@ -1092,11 +1106,13 @@ impl EngineCore {
         };
         let data_dir = get_local_dir(&data_dirs, id);
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
+        // Stat the file even on a tiny-meta hit: a cached size would let the FD
+        // cache defer opening a missing file until after recovery has finished.
         let mut table_meta_file = self.open_local_file_with_file_path(
             id,
             ia_mgr.get_meta_fd_cache(),
             meta_file_path.clone(),
-            tiny_meta.meta_size(),
+            None,
         );
         if table_meta_file.is_err() {
             if let Ok(local_file) = self.open_local_file(id, fm.file_type, tiny_meta.file_size()) {

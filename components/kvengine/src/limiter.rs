@@ -1,4 +1,16 @@
 // Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     marker::PhantomData,
@@ -47,6 +59,9 @@ pub struct LimiterOptions {
 
 pub trait LimiterTypeTrait {
     const TAG: &'static str;
+
+    /// Only the Store limiter publishes pressure to the foreground controller.
+    const OBSERVE_STORE_PRESSURE: bool = false;
 }
 
 #[derive(Clone)]
@@ -54,9 +69,28 @@ pub struct StoreMemTable {}
 
 impl LimiterTypeTrait for StoreMemTable {
     const TAG: &'static str = "store-memtable";
+    const OBSERVE_STORE_PRESSURE: bool = true;
 }
 
 pub type StoreLimiter = WriteRateLimiter<StoreMemTable>;
+
+/// One coherent Store-memory observation and the legacy curve evaluated from
+/// it.
+///
+/// Memory usage is the engine's live memtable accounting, not submitted write
+/// bytes. Consumers must check `observed_at`: reading this snapshot does not
+/// refresh the underlying observation. A disabled limiter publishes an
+/// unlimited rate and does not sample the process-memory throttle callback.
+#[derive(Clone, Copy, Debug)]
+pub struct StorePressureSnapshot {
+    pub usage: u64,
+    pub soft_limit: u64,
+    pub hard_limit: u64,
+    pub min_speed_limit: u64,
+    pub speed_limit: f64,
+    pub process_memory_pressure: bool,
+    pub observed_at: Instant,
+}
 
 #[derive(Clone)]
 pub struct RegionMemTable {}
@@ -83,6 +117,7 @@ pub struct WriteRateLimiter<Ty: LimiterTypeTrait> {
     options: LimiterOptions,
     limiter: Arc<Limiter>,
     store_metrics: Option<Arc<StoreMetrics>>,
+    store_pressure: Option<Arc<Mutex<Option<StorePressureSnapshot>>>>,
     throttle_metric: IntCounter,
     _phantom: PhantomData<Ty>,
 }
@@ -90,6 +125,40 @@ pub struct WriteRateLimiter<Ty: LimiterTypeTrait> {
 impl WriteRateLimiter<StoreMemTable> {
     pub fn new_with_metric(options: LimiterOptions, speed_metric: IntGauge) -> Self {
         Self::new_impl(options, Some(speed_metric))
+    }
+
+    /// Returns the last completed memory observation, or `None` before
+    /// sampling.
+    ///
+    /// Clones share the observation; this method never changes its timestamp or
+    /// the legacy byte bucket. The rate is a feedback target, not a hard memory
+    /// reservation or a measurement of physical storage bandwidth.
+    pub fn pressure_snapshot(&self) -> Option<StorePressureSnapshot> {
+        *self.store_pressure.as_ref().unwrap().lock().unwrap()
+    }
+
+    /// Returns the remaining legacy bucket delay without charging any bytes.
+    ///
+    /// A tenant-aware handoff must check this after all legacy requests retire:
+    /// a rate decrease can leave debt beyond their previously calculated waits.
+    pub fn pending_delay(&self) -> Duration {
+        self.limiter.consume_duration(0)
+    }
+
+    /// Publishes a Store usage sample with its original monotonic sample time.
+    ///
+    /// Take `observed_at` with `Instant::now()` before scanning memtables. A
+    /// delayed older scan must not overwrite a newer observation or renew its
+    /// freshness. Sample ordering, the legacy rate and the pressure snapshot
+    /// are committed under one lock.
+    pub fn update_store_usage_at(
+        &self,
+        tag: &ShardTag,
+        usage: u64,
+        observed_at: Instant,
+        over_throttling_level: impl Fn() -> Option<(u64, u64)>,
+    ) {
+        self.update_usage_at(tag, usage, observed_at, over_throttling_level);
     }
 }
 
@@ -208,6 +277,7 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
             options,
             limiter,
             store_metrics,
+            store_pressure: Ty::OBSERVE_STORE_PRESSURE.then(|| Arc::new(Mutex::new(None))),
             throttle_metric,
             _phantom: PhantomData,
         }
@@ -255,25 +325,63 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
         usage: u64,
         over_throttling_level: impl Fn() -> Option<(u64, u64)>,
     ) {
-        if !self.options.enable {
+        self.update_usage_at(tag, usage, Instant::now(), over_throttling_level);
+    }
+
+    fn update_usage_at(
+        &self,
+        tag: &ShardTag,
+        usage: u64,
+        observed_at: Instant,
+        over_throttling_level: impl Fn() -> Option<(u64, u64)>,
+    ) {
+        // Store samples can arrive from the independent foreground sampler and
+        // the slower statistics task. Keep the ordering decision and both rate
+        // publications in one critical section; Region limiters need no lock.
+        let mut pressure = self.store_pressure.as_ref().map(|p| p.lock().unwrap());
+        if pressure.as_ref().is_some_and(|p| {
+            p.as_ref()
+                .is_some_and(|previous| observed_at <= previous.observed_at)
+        }) {
             return;
         }
-
-        let throttle = Self::calculate_throttle(
-            usage,
-            self.options.soft_limit,
-            self.options.hard_limit,
-            self.options.max_speed_limit,
-            self.options.min_speed_limit,
-            over_throttling_level,
-        );
-        if !throttle.is_infinite() {
-            debug!("{} {}: update_usage", tag, Ty::TAG;
-                "usage" => usage,
-                "throttle" => throttle,
-            );
+        // Evaluate process pressure once so classification and the rate curve
+        // cannot disagree when RSS changes between two callback invocations.
+        let process_pressure = (self.options.enable && self.options.soft_limit != 0)
+            .then(over_throttling_level)
+            .flatten();
+        let throttle = if self.options.enable {
+            Self::calculate_throttle(
+                usage,
+                self.options.soft_limit,
+                self.options.hard_limit,
+                self.options.max_speed_limit,
+                self.options.min_speed_limit,
+                || process_pressure,
+            )
+        } else {
+            f64::INFINITY
+        };
+        if self.options.enable {
+            if !throttle.is_infinite() {
+                debug!("{} {}: update_usage", tag, Ty::TAG;
+                    "usage" => usage,
+                    "throttle" => throttle,
+                );
+            }
+            self.update_speed_limit(throttle);
         }
-        self.update_speed_limit(throttle);
+        if let Some(pressure) = pressure.as_mut() {
+            **pressure = Some(StorePressureSnapshot {
+                usage,
+                soft_limit: self.options.soft_limit,
+                hard_limit: self.options.hard_limit,
+                min_speed_limit: self.options.min_speed_limit,
+                speed_limit: throttle,
+                process_memory_pressure: process_pressure.is_some(),
+                observed_at,
+            });
+        }
     }
 
     /// Calculate throttle according to current usage using a smooth exponential
@@ -667,6 +775,147 @@ mod tests {
 
     fn no_global_memory_pressure() -> Option<(u64, u64)> {
         None
+    }
+
+    #[test]
+    fn test_store_pending_delay_preserves_debt_after_rate_decrease() {
+        let limiter = StoreLimiter::new(LimiterOptions {
+            enable: true,
+            ..LimiterOptions::default()
+        });
+        limiter.set_speed_limit(0, 100.0);
+        assert!(!limiter.consume(0, 1000).is_zero());
+        limiter.set_speed_limit(0, 1.0);
+        assert!(limiter.pending_delay() > Duration::from_secs(900));
+        assert_eq!(limiter.total_bytes_consumed(0), 1000);
+
+        limiter.unconsume(0, 1000);
+        assert_eq!(limiter.pending_delay(), Duration::ZERO);
+        assert_eq!(limiter.total_bytes_consumed(0), 0);
+    }
+
+    #[test]
+    fn test_store_pressure_snapshot_uses_one_process_observation() {
+        let options = LimiterOptions {
+            enable: true,
+            soft_limit: 1000,
+            hard_limit: 2000,
+            min_speed_limit: 10,
+            max_speed_limit: 100,
+        };
+        let limiter = StoreLimiter::new(options.clone());
+        let clone = limiter.clone();
+        assert!(limiter.pressure_snapshot().is_none());
+
+        let calls = std::cell::Cell::new(0);
+        limiter.update_usage(&ShardTag::default(), 1500, || {
+            calls.set(calls.get() + 1);
+            (calls.get() == 1).then_some((100, 1000))
+        });
+        let snapshot = clone.pressure_snapshot().unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(snapshot.usage, 1500);
+        assert_eq!(snapshot.soft_limit, options.soft_limit);
+        assert_eq!(snapshot.hard_limit, options.hard_limit);
+        assert_eq!(snapshot.min_speed_limit, options.min_speed_limit);
+        assert!(snapshot.process_memory_pressure);
+        assert_eq!(snapshot.speed_limit, options.min_speed_limit as f64);
+        assert_eq!(snapshot.speed_limit, limiter.speed_limit());
+        assert_eq!(
+            snapshot.observed_at,
+            limiter.pressure_snapshot().unwrap().observed_at
+        );
+
+        limiter.update_usage(&ShardTag::default(), 0, || None);
+        let healthy = clone.pressure_snapshot().unwrap();
+        assert_eq!(healthy.usage, 0);
+        assert!(!healthy.process_memory_pressure);
+        assert!(healthy.speed_limit.is_infinite());
+        assert!(healthy.observed_at >= snapshot.observed_at);
+    }
+
+    #[test]
+    fn test_store_pressure_snapshot_does_not_enable_disabled_limiter() {
+        let limiter = StoreLimiter::new(LimiterOptions {
+            enable: false,
+            soft_limit: 1000,
+            hard_limit: 2000,
+            min_speed_limit: 10,
+            max_speed_limit: 100,
+        });
+        limiter.update_usage(&ShardTag::default(), 10_000, || {
+            panic!("disabled limiter must not sample process throttling")
+        });
+        let snapshot = limiter.pressure_snapshot().unwrap();
+        assert_eq!(snapshot.usage, 10_000);
+        assert!(!snapshot.process_memory_pressure);
+        assert!(snapshot.speed_limit.is_infinite());
+        assert!(limiter.is_unlimited(0));
+        assert!(!limiter.enabled());
+        assert_eq!(limiter.consume(0, 4096), Duration::ZERO);
+    }
+
+    #[test]
+    fn test_store_pressure_rejects_out_of_order_and_duplicate_samples() {
+        let limiter = StoreLimiter::new(LimiterOptions {
+            enable: true,
+            soft_limit: 1000,
+            hard_limit: 2000,
+            min_speed_limit: 10,
+            max_speed_limit: 100,
+        });
+        let tag = ShardTag::default();
+        let old_scan = Instant::now();
+        let new_scan = old_scan + Duration::from_millis(1);
+        limiter.update_store_usage_at(&tag, 3000, new_scan, || None);
+
+        // A slow statistics task must not relax the newer pressure, renew its
+        // timestamp, or even sample RSS after its memory data has become stale.
+        for stale_at in [old_scan, new_scan] {
+            limiter.update_store_usage_at(&tag, 0, stale_at, || {
+                panic!("stale sample must be rejected before evaluating pressure")
+            });
+            let current = limiter.pressure_snapshot().unwrap();
+            assert_eq!(current.observed_at, new_scan);
+            assert_eq!(current.usage, 3000);
+            assert_eq!(current.speed_limit, 10.0);
+            assert_eq!(limiter.speed_limit(), current.speed_limit);
+        }
+
+        let recovered_at = new_scan + Duration::from_millis(1);
+        limiter.update_store_usage_at(&tag, 0, recovered_at, || None);
+        limiter.update_store_usage_at(&tag, 3000, new_scan, || None);
+        let current = limiter.pressure_snapshot().unwrap();
+        assert_eq!(current.observed_at, recovered_at);
+        assert_eq!(current.usage, 0);
+        assert!(current.speed_limit.is_infinite());
+        assert_eq!(limiter.speed_limit(), current.speed_limit);
+    }
+
+    #[test]
+    fn test_store_pressure_serializes_curve_and_snapshot_publication() {
+        let limiter = StoreLimiter::new(LimiterOptions {
+            enable: true,
+            soft_limit: 1000,
+            hard_limit: 2000,
+            min_speed_limit: 10,
+            max_speed_limit: 100,
+        });
+        limiter.update_store_usage_at(&ShardTag::default(), 1500, Instant::now(), || {
+            // Any competing sampler must wait until both the bucket rate and
+            // snapshot have been committed, including while RSS is evaluated.
+            limiter
+                .store_pressure
+                .as_ref()
+                .unwrap()
+                .try_lock()
+                .unwrap_err();
+            Some((100, 1000))
+        });
+        let current = limiter.pressure_snapshot().unwrap();
+        assert!(current.process_memory_pressure);
+        assert_eq!(current.speed_limit, 10.0);
+        assert_eq!(limiter.speed_limit(), current.speed_limit);
     }
 
     #[test]

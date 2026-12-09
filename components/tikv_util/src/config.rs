@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    collections::HashSet,
     error::Error,
     fmt::{self, Write},
     fs,
@@ -41,6 +42,22 @@ pub enum ConfigError {
 }
 
 const SIDECAR_RESERVED_CPU_CORES: f64 = 1.0;
+
+/// Serializes a hash set as a sequence sorted by element order, without cloning
+/// elements or changing the set. Use with `#[serde(serialize_with = "...")]`;
+/// deserialization remains unchanged.
+pub fn serialize_hash_set_sorted<T, H, S>(
+    set: &HashSet<T, H>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    T: Ord + Serialize,
+    S: Serializer,
+{
+    let mut elements: Vec<_> = set.iter().collect();
+    elements.sort();
+    serializer.collect_seq(elements)
+}
 
 /// Maps TiKV's sidecar-reduced CPU quota to a nominal CPU sizing tier.
 ///
@@ -1369,7 +1386,7 @@ use crate::sys::disk::{get_capacity, get_disks_stats};
 /// TomlLine use to parse one line content of a toml file
 #[derive(Debug)]
 enum TomlLine {
-    // the `Keys` from "[`Keys`]"
+    // the `Keys` from "[`Keys`]" or "[[`Keys`]]"
     Table(String),
     // the `Keys` from "`Keys` = value"
     KvPair(String),
@@ -1393,8 +1410,13 @@ impl TomlLine {
 
     fn parse(s: &str) -> TomlLine {
         let s = s.trim();
-        // try to parse table from format of "[`Keys`]"
-        if let Some(k) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        // Table and array-of-tables headers both establish section boundaries.
+        let header = s.split('#').next().unwrap().trim_end();
+        let key = header
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+            .or_else(|| header.strip_prefix('[').and_then(|s| s.strip_suffix(']')));
+        if let Some(k) = key {
             return match TomlLine::parse_key(k) {
                 Some(k) => TomlLine::Table(k),
                 None => TomlLine::Unknown,
@@ -1785,6 +1807,47 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_serialize_hash_set_sorted_preserves_membership() {
+        #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
+        struct Sets {
+            #[serde(serialize_with = "serialize_hash_set_sorted")]
+            standard: HashSet<i32>,
+            #[serde(serialize_with = "serialize_hash_set_sorted")]
+            custom: collections::HashSet<i32>,
+        }
+
+        for (elements, expected) in [
+            (&[][..], serde_json::json!({"standard": [], "custom": []})),
+            (
+                &[3, 1, 2][..],
+                serde_json::json!({"standard": [1, 2, 3], "custom": [1, 2, 3]}),
+            ),
+        ] {
+            let mut current = Sets::default();
+            current.standard.extend(elements.iter().copied());
+            current.custom.extend(elements.iter().copied());
+            let mut candidate = Sets {
+                standard: HashSet::with_capacity(64),
+                custom: collections::HashSet::with_capacity_and_hasher(64, Default::default()),
+            };
+            candidate.standard.extend(elements.iter().rev().copied());
+            candidate.custom.extend(elements.iter().rev().copied());
+            assert_eq!(current, candidate);
+            for sets in [&current, &candidate] {
+                let json = serde_json::to_value(sets).unwrap();
+                assert_eq!(json, expected);
+                assert_eq!(serde_json::from_value::<Sets>(json).unwrap(), *sets);
+                let toml = toml::to_string(sets).unwrap();
+                assert_eq!(toml::from_str::<Sets>(&toml).unwrap(), *sets);
+            }
+            assert_eq!(
+                toml::to_string(&current).unwrap(),
+                toml::to_string(&candidate).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn test_cpu_tier_for_default_config() {
@@ -2325,6 +2388,36 @@ yyy = 100
 
 "#;
         assert_eq!(expect.as_bytes(), t.finish().as_slice());
+    }
+
+    #[test]
+    fn test_toml_writer_preserves_array_of_tables_boundaries() {
+        for header in [
+            "[[security.trusted-kms-endpoints]]",
+            "[[ security . trusted-kms-endpoints ]] # local targets",
+        ] {
+            let src = format!(
+                "[server] # server settings\n{header}\nendpoint = \"first\"\n\
+                 [[security.trusted-kms-endpoints]]\nendpoint = \"second\"\n[storage]\n"
+            );
+            let change = HashMap::from([
+                ("server.limit".to_owned(), "16".to_owned()),
+                ("storage.limit".to_owned(), "8".to_owned()),
+            ]);
+            let mut writer = TomlWriter::new();
+            writer.write_change(src, change);
+            let output = String::from_utf8(writer.finish()).unwrap();
+            assert!(output.contains(header));
+            let parsed: toml::Value = toml::from_str(&output).unwrap();
+            assert_eq!(parsed["server"]["limit"].as_integer(), Some(16));
+            assert_eq!(parsed["storage"]["limit"].as_integer(), Some(8));
+            let targets = parsed["security"]["trusted-kms-endpoints"]
+                .as_array()
+                .unwrap();
+            assert_eq!(targets.len(), 2);
+            assert_eq!(targets[0]["endpoint"].as_str(), Some("first"));
+            assert_eq!(targets[1]["endpoint"].as_str(), Some("second"));
+        }
     }
 
     #[test]

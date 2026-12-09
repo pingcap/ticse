@@ -72,7 +72,6 @@ nom = { version = "7.1.0", default-features = false, features = ["std"] }
 num_cpus = { workspace = true }
 online_config = { workspace = true }
 openssl = { workspace = true }
-overload_protector = { workspace = true }
 papaya = { workspace = true }
 paste = { workspace = true }
 pd_client = { workspace = true }
@@ -130,3 +129,9 @@ yatp = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
+
+[dev-dependencies]
+cloud_encryption = { workspace = true, features = ["testexport"] }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }

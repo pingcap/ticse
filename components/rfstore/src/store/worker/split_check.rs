@@ -28,6 +28,7 @@ use crate::RaftRouter;
 pub enum Task {
     ApproximateHalfSplit {
         region_id: u64,
+        peer_id: u64,
         region_epoch: RegionEpoch,
         start_key: Vec<u8>,
         end_key: Vec<u8>,
@@ -131,6 +132,7 @@ impl Runnable for Runner {
         match task {
             Task::ApproximateHalfSplit {
                 region_id,
+                peer_id,
                 region_epoch,
                 start_key,
                 end_key,
@@ -201,7 +203,7 @@ impl Runnable for Runner {
 
                 if self
                     .router
-                    .ask_load_split(region_id, region_epoch, split_key)
+                    .ask_load_split(region_id, peer_id, region_epoch, split_key)
                 {
                     CHECK_SPLIT_COUNTER.success.inc();
                 } else {
@@ -245,6 +247,7 @@ mod tests {
     fn new_task(region_id: u64) -> Task {
         Task::ApproximateHalfSplit {
             region_id,
+            peer_id: 1,
             region_epoch: RegionEpoch::default(),
             start_key: Vec::new(),
             end_key: Vec::new(),

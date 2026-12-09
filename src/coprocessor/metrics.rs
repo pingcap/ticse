@@ -9,7 +9,7 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, is_load_based_split_enabled, util::build_key_range};
+use raftstore::store::{ReadStats, RegionPeerId, util::build_key_range};
 use tikv_util::memory::MemoryQuota;
 
 use crate::{
@@ -177,19 +177,6 @@ lazy_static! {
         "Total bytes of response body"
     )
     .unwrap();
-    pub static ref COPR_ACQUIRE_SEMAPHORE_TYPE: CoprAcquireSemaphoreTypeCounterVec =
-        register_static_int_counter_vec!(
-            CoprAcquireSemaphoreTypeCounterVec,
-            "tikv_coprocessor_acquire_semaphore_type",
-            "The acquire type of the coprocessor semaphore",
-            &["type"],
-        )
-        .unwrap();
-    pub static ref COPR_WAITING_FOR_SEMAPHORE: IntGauge = register_int_gauge!(
-        "tikv_coprocessor_waiting_for_semaphore",
-        "The number of tasks waiting for the semaphore"
-    )
-    .unwrap();
     pub static ref COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM: Histogram = register_histogram!(
         "tikv_coprocessor_remote_dag_estimate_blocks",
         "Bucketed histogram of remote dag estimate blocks",
@@ -209,10 +196,24 @@ lazy_static! {
         &["result", "reason"],
     )
     .unwrap();
+    pub static ref COPR_REMOTE_DECISION_DURATION_HISTOGRAM: HistogramVec = register_histogram_vec!(
+        "tikv_coprocessor_remote_decision_duration_seconds",
+        "Process duration of coprocessor requests that the routing decision kept local, by reason",
+        &["reason"],
+        // 0.5ms to ~4min: random-read requests take ms, large local scans take minutes.
+        exponential_buckets(0.0005, 2.0, 20).unwrap()
+    )
+    .unwrap();
     pub static ref COPR_REMOTE_FALLBACK_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_remote_fallback_total",
         "Total number of remote coprocessor requests that fall back to local execution",
         &["reason"],
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_ANALYZE_BATCH_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_analyze_batch_total",
+        "Total number of remote Analyze batches by result and V1 fallback reason",
+        &["result", "reason"],
     )
     .unwrap();
     pub static ref COPR_REMOTE_TOPN_PAGING_REWRITE_TOTAL: IntCounter = register_int_counter!(
@@ -248,17 +249,6 @@ lazy_static! {
         auto_flush_from!(MEM_LOCK_CHECK_HISTOGRAM_VEC, MemLockCheckHistogramVec);
 }
 
-make_static_metric! {
-    pub label_enum AcquireSemaphoreType {
-        unacquired,
-        acquired,
-    }
-
-    pub struct CoprAcquireSemaphoreTypeCounterVec: IntCounter {
-        "type" => AcquireSemaphoreType,
-    }
-}
-
 pub struct CopLocalMetrics {
     local_scan_details: HashMap<ReqTag, Statistics>,
     local_read_stats: ReadStats,
@@ -269,6 +259,18 @@ impl CopLocalMetrics {
     #[cfg(test)]
     pub fn local_read_stats(&self) -> &ReadStats {
         &self.local_read_stats
+    }
+
+    #[cfg(test)]
+    pub fn local_scan_details(&self) -> &HashMap<ReqTag, Statistics> {
+        &self.local_scan_details
+    }
+
+    #[cfg(test)]
+    pub fn clear_for_test(&mut self) {
+        self.local_scan_details.clear();
+        self.local_read_stats = ReadStats::default();
+        self.read_stats_window_start = tikv_util::time::Instant::now_coarse();
     }
 }
 
@@ -354,7 +356,7 @@ pub fn tls_collect_scan_details(cmd: ReqTag, stats: &Statistics) {
 }
 
 pub fn tls_collect_read_flow(
-    region_id: u64,
+    peer: RegionPeerId,
     start: Option<&[u8]>,
     end: Option<&[u8]>,
     statistics: &Statistics,
@@ -363,7 +365,7 @@ pub fn tls_collect_read_flow(
     TLS_COP_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         m.local_read_stats.add_flow(
-            region_id,
+            peer,
             buckets,
             start,
             end,
@@ -373,16 +375,25 @@ pub fn tls_collect_read_flow(
     });
 }
 
-pub fn tls_collect_query(region_id: u64, start_key: &[u8], end_key: &[u8], reverse_scan: bool) {
+/// Records a coprocessor read query. When `load_based_split_enabled` is true,
+/// `[start_key, end_key)` (in ascending encoded key order, with empty bounds
+/// meaning unbounded) is sampled for load-based split; otherwise only the
+/// per-Region query counter is incremented.
+pub fn tls_collect_query(
+    peer: RegionPeerId,
+    start_key: &[u8],
+    end_key: &[u8],
+    load_based_split_enabled: bool,
+) {
     TLS_COP_METRICS.with(|m| {
         let mut m = m.borrow_mut();
-        if is_load_based_split_enabled() {
-            let key_range = build_key_range(start_key, end_key, reverse_scan);
+        if load_based_split_enabled {
+            let key_range = build_key_range(start_key, end_key, false);
             m.local_read_stats
-                .add_query_num(region_id, key_range, QueryKind::Coprocessor);
+                .add_query_num(peer, key_range, QueryKind::Coprocessor);
         } else {
             m.local_read_stats
-                .add_query_count(region_id, QueryKind::Coprocessor, 1);
+                .add_query_count(peer, QueryKind::Coprocessor, 1);
         }
     });
 }

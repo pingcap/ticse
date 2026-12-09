@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{panic::AssertUnwindSafe, thread, time::Duration};
 
@@ -206,7 +218,10 @@ fn test_txn_file_conflict_readers_see_concurrently_committed_extra_cf() {
                     snap.get_lock_txn_file(target_start_ts.into_inner())
                         .is_none()
                 );
-                let (live_key, live_lock) = snap.get_txn_file_conflict_lock(&prospective).unwrap();
+                let (live_key, live_lock) = snap
+                    .get_txn_file_conflict_lock(&prospective)
+                    .unwrap()
+                    .unwrap();
                 let live_lock = live_lock.left().unwrap();
                 assert_eq!(live_key, key);
                 assert_eq!(live_lock.ts, lock_start_ts);
@@ -268,21 +283,25 @@ fn test_txn_file_conflict_readers_see_concurrently_committed_extra_cf() {
                             mode,
                             resume
                         );
-                        let lock_absent = snap.get(LOCK_CF, &key, u64::MAX).value_len() == 0;
-                        let write_absent = !snap.get(WRITE_CF, &key, u64::MAX).exists();
+                        let lock_absent =
+                            snap.get(LOCK_CF, &key, u64::MAX).unwrap().value_len() == 0;
+                        let write_absent = !snap.get(WRITE_CF, &key, u64::MAX).unwrap().exists();
                         let status_key =
                             encode_extra_txn_status_key(&key, lock_start_ts.into_inner());
-                        let status = snap.get(EXTRA_CF, &status_key, u64::MAX);
+                        let status = snap.get(EXTRA_CF, &status_key, u64::MAX).unwrap();
                         let physical = if status.exists() && !status.is_deleted() {
                             let meta = UserMeta::from_slice(status.user_meta());
                             Some((meta.start_ts, meta.commit_ts))
                         } else {
                             None
                         };
-                        let lock_conflict_absent =
-                            snap.get_txn_file_conflict_lock(&prospective).is_none();
+                        let lock_conflict_absent = snap
+                            .get_txn_file_conflict_lock(&prospective)
+                            .unwrap()
+                            .is_none();
                         let conflict = snap
                             .get_txn_file_conflict_write(&prospective)
+                            .unwrap()
                             .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts));
                         println!(
                             "{mode}: hook=true same_snapshot=true lock_absent={lock_absent} write_absent={write_absent} exact_extra_key={status_key:?} physical={physical:?} lock_conflict_absent={lock_conflict_absent} write_helper={conflict:?}"

@@ -20,6 +20,7 @@ use crate::{
         ENGINE_FILE_GC_OBSOLETE_OVERLAP, ENGINE_FILE_GC_OBSOLETE_RATIO,
         ENGINE_FILE_GC_OBSOLETE_SIZE, ENGINE_OPEN_FILES,
         ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM, ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
+        flush_engine_metrics,
     },
     table::{BoundedDataSet, DataBound, InnerKey},
 };
@@ -156,7 +157,99 @@ pub(crate) struct ShardStoreUsageStats {
     pub vector_size: u64,
     pub ia: StorageClassStats,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
+    pub(crate) engine_metrics: EngineMetricsStats,
     pub obsolete_file_buckets: ObsoleteFileBuckets,
+}
+
+/// Engine metric summaries cached per shard and merged during store collection.
+/// Collector-only counters belong in `StoreUsageStats`, not every shard cache.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub(crate) struct EngineMetricsStats {
+    pub l0_tables_count: usize,
+    pub l0_tables_size: u64,
+    pub blob_tables_count: usize,
+    pub in_use_blob_size: u64,
+    pub total_blob_size: u64,
+    pub partial_l0_count: usize,
+    pub partial_blob_count: usize,
+    pub partial_ln_count: usize,
+    pub cf_level_files: [[usize; MAX_CF_STATS_LEVELS]; NUM_CFS],
+    pub index_size: u64,
+    pub filter_size: u64,
+    pub max_ts: u64,
+    pub entries: u64,
+    pub old_entries: u64,
+    pub tombstones: u64,
+    pub kv_size: u64,
+    pub columnar_level_files: [usize; COLUMNAR_LEVELS],
+    pub columnar_level_sizes: [u64; COLUMNAR_LEVELS],
+    pub vector_index_files: usize,
+    pub vector_index_size: u64,
+}
+
+impl EngineMetricsStats {
+    fn merge_cached_file_stats(&mut self, other: &Self) {
+        self.l0_tables_count += other.l0_tables_count;
+        self.l0_tables_size += other.l0_tables_size;
+        self.blob_tables_count += other.blob_tables_count;
+        self.in_use_blob_size += other.in_use_blob_size;
+        self.total_blob_size += other.total_blob_size;
+        self.partial_l0_count += other.partial_l0_count;
+        self.partial_blob_count += other.partial_blob_count;
+        self.partial_ln_count += other.partial_ln_count;
+        self.index_size += other.index_size;
+        self.filter_size += other.filter_size;
+        self.max_ts = cmp::max(self.max_ts, other.max_ts);
+        self.entries += other.entries;
+        self.old_entries += other.old_entries;
+        self.tombstones += other.tombstones;
+        self.kv_size += other.kv_size;
+        self.vector_index_files += other.vector_index_files;
+        self.vector_index_size += other.vector_index_size;
+        for cf in 0..NUM_CFS {
+            for level in 0..MAX_CF_STATS_LEVELS {
+                self.cf_level_files[cf][level] += other.cf_level_files[cf][level];
+            }
+        }
+        for level in 0..COLUMNAR_LEVELS {
+            self.columnar_level_files[level] += other.columnar_level_files[level];
+            self.columnar_level_sizes[level] += other.columnar_level_sizes[level];
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_full_engine_stats(stats: &EngineStats) -> Self {
+        let mut cached = Self {
+            l0_tables_count: stats.l0_tables_count,
+            l0_tables_size: stats.l0_tables_size,
+            blob_tables_count: stats.blob_tables_count,
+            in_use_blob_size: stats.in_use_blob_size,
+            total_blob_size: stats.total_blob_size,
+            partial_l0_count: stats.partial_l0_count,
+            partial_blob_count: stats.partial_blob_count,
+            partial_ln_count: stats.partial_ln_count,
+            index_size: stats.index_size,
+            filter_size: stats.filter_size,
+            max_ts: stats.max_ts,
+            entries: stats.entries as u64,
+            old_entries: stats.old_entries as u64,
+            tombstones: stats.tombs as u64,
+            kv_size: stats.kv_size,
+            vector_index_files: stats.vector_indexes.num_files,
+            vector_index_size: stats.vector_indexes.data_size,
+            ..Default::default()
+        };
+        for cf in 0..NUM_CFS {
+            for level in 0..CF_LEVELS[cf] {
+                cached.cf_level_files[cf][level] = stats.cf_level_files[cf][level];
+            }
+        }
+        for level in 0..COLUMNAR_LEVELS {
+            cached.columnar_level_files[level] = stats.columnar_levels[level].num_files;
+            cached.columnar_level_sizes[level] = stats.columnar_levels[level].data_size;
+        }
+        cached
+    }
 }
 
 #[derive(Default, Debug, Clone, PartialEq)]
@@ -183,6 +276,18 @@ pub struct StoreUsageStats {
     pub ia: StorageClassStats,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
+    // Live engine state sampled during collection; never cached per shard.
+    pub num_shards: usize,
+    pub num_initial_flushed_shards: usize,
+    pub num_active_shards: usize,
+    pub num_compacting_shards: usize,
+    pub num_pending_compaction_shards: usize,
+    pub num_has_del_prefixes_shards: usize,
+    pub num_inner_key_shards: usize,
+    pub mem_tables_count: usize,
+    pub open_files: i64,
+    pub txn_file_locks: usize,
+    pub(crate) engine_metrics: EngineMetricsStats,
     pub obsolete_file_buckets: ObsoleteFileBuckets,
 }
 
@@ -351,12 +456,12 @@ impl super::Engine {
         engine_stats
     }
 
-    /// Collect store-usage stats for periodic heartbeat/metrics updates without
-    /// rebuilding full per-shard file statistics.
+    /// Collect store-usage stats and refresh engine metrics without rebuilding
+    /// full per-shard file statistics.
     ///
     /// This is intentionally narrower than `get_all_shard_stats()`: it reuses
     /// cached per-shard file summaries maintained by `Shard::refresh_states()`
-    /// and only reads live memtable state on demand.
+    /// and only reads lightweight live shard state on demand.
     pub fn collect_store_usage_stats(&self) -> StoreUsageStats {
         let mut store_stats = StoreUsageStats::default();
         let max_mem_table_size = self.opts.max_mem_table_size;
@@ -370,26 +475,13 @@ impl super::Engine {
                 continue;
             };
             let data = shard.get_data();
-            let mem_table_size = data
-                .mem_tbls
-                .iter()
-                .map(|mem_tbl| mem_tbl.size())
-                .sum::<u64>();
-            let mem_table_memory_usage = data
-                .mem_tbls
-                .iter()
-                .map(|mem_tbl| mem_tbl.memory_usage())
-                .sum::<u64>();
             let cached_stats = shard.store_usage_stats.read().unwrap().clone();
-            store_stats.mem_tables_size += mem_table_size;
-            store_stats.mem_tables_memory_usage += mem_table_memory_usage;
+
+            // Merge this shard's cached file summaries into this round's totals.
+            store_stats
+                .engine_metrics
+                .merge_cached_file_stats(&cached_stats.engine_metrics);
             store_stats.row_size += cached_stats.row_size;
-            if shard.is_active() {
-                store_stats.leader_row_size += cached_stats.row_size;
-                store_stats.leader_columnar_size += cached_stats.columnar_size;
-                store_stats.leader_fts_size += cached_stats.fts_size;
-                store_stats.leader_vector_size += cached_stats.vector_size;
-            }
             store_stats.ia.merge(&cached_stats.ia);
             for cf in 0..NUM_CFS {
                 for level in 0..MAX_CF_STATS_LEVELS {
@@ -412,10 +504,58 @@ impl super::Engine {
                 *acc += c;
             }
 
-            let ready_to_destroy_range = {
+            // Sample live shard state separately from cached file metrics.
+            let mem_table_size = data
+                .mem_tbls
+                .iter()
+                .map(|mem_tbl| mem_tbl.size())
+                .sum::<u64>();
+            let mem_table_memory_usage = data
+                .mem_tbls
+                .iter()
+                .map(|mem_tbl| mem_tbl.memory_usage())
+                .sum::<u64>();
+            let active = shard.is_active();
+            store_stats.num_shards += 1;
+            store_stats.num_initial_flushed_shards += usize::from(shard.get_initial_flushed());
+            if active {
+                store_stats.num_active_shards += 1;
+                store_stats.leader_row_size += cached_stats.row_size;
+                store_stats.leader_columnar_size += cached_stats.columnar_size;
+                store_stats.leader_fts_size += cached_stats.fts_size;
+                store_stats.leader_vector_size += cached_stats.vector_size;
+            }
+            if shard.is_compacting() {
+                store_stats.num_compacting_shards += 1;
+            } else if shard
+                .compaction_priority
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|priority| priority.score() > 1.0)
+            {
+                store_stats.num_pending_compaction_shards += 1;
+            }
+            store_stats.num_inner_key_shards += usize::from(data.inner_key_off > 0);
+            store_stats.mem_tables_count += data.mem_tbls.len();
+            store_stats.mem_tables_size += mem_table_size;
+            store_stats.mem_tables_memory_usage += mem_table_memory_usage;
+            // File max_ts is already merged above; include live memtables too.
+            store_stats.engine_metrics.max_ts = cmp::max(
+                store_stats.engine_metrics.max_ts,
+                data.get_mem_table_max_ts(),
+            );
+            store_stats.txn_file_locks += data.lock_txn_files.len();
+
+            let (has_del_prefixes, ready_to_destroy_range) = {
                 let pending_ops = shard.pending_ops.read().unwrap();
-                super::Shard::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+                (
+                    !pending_ops.del_prefixes.is_empty(),
+                    super::Shard::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+                        .expect("check destroy-range readiness"),
+                )
             };
+            store_stats.num_has_del_prefixes_shards += usize::from(has_del_prefixes);
             if ready_to_destroy_range {
                 store_stats.ready_destroy_range_shards.push(shard.id_ver());
             }
@@ -454,28 +594,13 @@ impl super::Engine {
                 .with_label_values(&[label])
                 .set(obsolete.overlap[i] as i64);
         }
+        // Synchronize with removal/enqueue so a just-removed shard's charge
+        // is visible even when it was absent from the live scan above.
+        store_stats.mem_tables_memory_usage +=
+            self.retired_files.lock().unwrap().memory_usage.used();
+        store_stats.open_files = self.fd_cache.size() as i64;
+        flush_engine_metrics(&store_stats);
         store_stats
-    }
-
-    pub fn update_region_huge_table_bytes_metrics(
-        shard_stats: &Vec<ShardStats>,
-        max_mem_table_size: u64,
-    ) {
-        if max_mem_table_size == 0 {
-            return;
-        }
-        let region_huge_mem_table_bytes = ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM.local();
-        let region_huge_l0_table_bytes = ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM.local();
-        for shard in shard_stats {
-            if shard.mem_table_size > max_mem_table_size * 2 {
-                region_huge_mem_table_bytes.observe(shard.mem_table_size as f64);
-            }
-            if shard.l0_table_size > max_mem_table_size * 2 {
-                region_huge_l0_table_bytes.observe(shard.l0_table_size as f64);
-            }
-        }
-        region_huge_mem_table_bytes.flush();
-        region_huge_l0_table_bytes.flush();
     }
 
     fn append_table_prefix(prefix: &mut Vec<u8>, table_id: i64) {
@@ -950,9 +1075,11 @@ pub struct LevelStatsLite {
     pub kv_size: u64, // Total kv size including all storage classes.
     pub ia_data_size: u64,
     pub ia_kv_size: u64,
+    pub ia_num_tables: usize,
     // The followings are for WRITE_CF & level 2+ only.
     pub lv2plus_max_ts: u64,
     pub lv2plus_tombs: u64,
+    pub lv2plus_latest_tombs: u64,
     pub lv2plus_entries_write_cf: u64,
     pub lv2plus_data_size: u64,
     pub lv2plus_old_data_size: u64,
@@ -966,9 +1093,62 @@ pub struct LevelStatsLite {
     // The following is for Columnar.
     pub columnar_size: u64,
     pub columnar_kv_size: u64, // Total kv size of columnar tables.
+    pub(crate) engine_metrics: CachedFileMetrics,
+}
+
+/// File properties captured while shard state is refreshed, outside the
+/// periodic metrics path.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub(crate) struct CachedFileMetrics {
+    pub num_tables: usize,
+    pub index_size: u64,
+    pub filter_size: u64,
+    pub in_use_blob_size: u64,
+    pub max_ts: u64,
+    pub entries: u64,
+    pub old_entries: u64,
+    pub tombstones: u64,
+    pub kv_size: u64,
+    pub partial_tables: usize,
+}
+
+impl CachedFileMetrics {
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.num_tables += other.num_tables;
+        self.index_size += other.index_size;
+        self.filter_size += other.filter_size;
+        self.in_use_blob_size += other.in_use_blob_size;
+        self.max_ts = cmp::max(self.max_ts, other.max_ts);
+        self.entries += other.entries;
+        self.old_entries += other.old_entries;
+        self.tombstones += other.tombstones;
+        self.kv_size += other.kv_size;
+        self.partial_tables += other.partial_tables;
+    }
+}
+
+/// GC inputs for a single WRITE_CF L2+ layout.
+pub(crate) struct LevelGcStats {
+    pub max_ts: u64,
+    pub latest_tombs: u64,
+    pub entries: u64,
+    pub old_bytes: u64,
+    pub bytes: u64,
+    pub has_obsolete_entries: bool,
 }
 
 impl LevelStatsLite {
+    pub(crate) fn lv2plus_gc_stats(&self) -> LevelGcStats {
+        LevelGcStats {
+            max_ts: self.lv2plus_max_ts,
+            latest_tombs: self.lv2plus_latest_tombs,
+            entries: self.lv2plus_entries_write_cf,
+            old_bytes: self.lv2plus_old_data_size,
+            bytes: self.lv2plus_data_size,
+            has_obsolete_entries: self.lv2plus_tombs != 0 || self.lv2plus_old_entries != 0,
+        }
+    }
+
     pub fn add(&mut self, other: &LevelStatsLite, cf: usize) {
         self.data_size += other.data_size;
         self.blob_size += other.blob_size;
@@ -977,8 +1157,10 @@ impl LevelStatsLite {
             self.kv_size += other.kv_size;
             self.ia_data_size += other.ia_data_size;
             self.ia_kv_size += other.ia_kv_size;
+            self.ia_num_tables += other.ia_num_tables;
             self.lv2plus_max_ts = cmp::max(self.lv2plus_max_ts, other.lv2plus_max_ts);
             self.lv2plus_tombs += other.lv2plus_tombs;
+            self.lv2plus_latest_tombs += other.lv2plus_latest_tombs;
             self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
             self.lv2plus_data_size += other.lv2plus_data_size;
             self.lv2plus_old_data_size += other.lv2plus_old_data_size;
@@ -1005,6 +1187,7 @@ impl LevelStatsLite {
             }
         }
         self.max_ts = max_ts_by_cf(self.max_ts, cf, other.max_ts);
+        self.engine_metrics.merge(&other.engine_metrics);
     }
 }
 
@@ -1087,13 +1270,13 @@ impl super::Shard {
         let mut total_blob_size = 0;
         let mut in_use_blob_size = 0;
         let mut keyspace_prefix_tables = 0;
-        let blob_table_count = data.blob_tbl_map.len();
+        let blob_table_count = data.blob_tbl_map.files.len();
         // FIXME: Calculate the total size of blob files.
         let mut blob_table_size = 0;
         let mut ia_stats = StorageClassStats::default();
         let pending_ops = self.pending_ops.read().unwrap().clone();
         let shard_bound = self.data_bound();
-        for v in data.blob_tbl_map.values() {
+        for v in data.blob_tbl_map.files.values() {
             let size = if shard_bound.contains_bound(v.data_bound()) {
                 v.size()
             } else {
@@ -1315,7 +1498,8 @@ impl super::Shard {
             compaction_score,
             has_over_bound_data: data.has_over_bound_data(),
             has_del_prefixes: !pending_ops.del_prefixes.is_empty(),
-            ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data),
+            ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+                .expect("check destroy-range readiness"),
             trim_over_bound: pending_ops.trim_over_bound,
             manual_major_compaction: pending_ops.manual_major_compaction
                 != MajorCompactionType::Disable,
@@ -1433,6 +1617,13 @@ mod tests {
     };
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn test_engine_metrics_cache_size() {
+        // Collector-only counters must not inflate every shard's cache.
+        assert_eq!(std::mem::size_of::<EngineMetricsStats>(), 256);
+    }
+
+    #[test]
     fn test_max_ts_by_cf() {
         let cases = vec![
             (100, WRITE_CF, 200, 200),
@@ -1456,6 +1647,7 @@ mod tests {
             ia_data_size: 900,
             columnar_kv_size: 1000,
             ia_kv_size: 800,
+            ia_num_tables: 2,
             entries: 2000,
             lv2plus_max_ts: 50,
             lv2plus_tombs: 1000,
@@ -1467,6 +1659,7 @@ mod tests {
             lv1_min_max_extra_ts: 30,
             max_ts: 100,
             columnar_size: 30000,
+            ..Default::default()
         };
         let mut stats2 = stats1.clone();
 
@@ -1482,6 +1675,7 @@ mod tests {
                 ia_data_size: 1800,
                 columnar_kv_size: 2000,
                 ia_kv_size: 1600,
+                ia_num_tables: 4,
                 entries: 4000,
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,
@@ -1493,6 +1687,7 @@ mod tests {
                 lv1_min_max_extra_ts: 30,
                 max_ts: 110,
                 columnar_size: 60000,
+                ..Default::default()
             }
         );
 
@@ -1509,6 +1704,7 @@ mod tests {
                 ia_data_size: 1800,     // unchanged
                 columnar_kv_size: 2000, // unchanged
                 ia_kv_size: 1600,       // unchanged
+                ia_num_tables: 4,       // unchanged
                 entries: 6000,
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,            // unchanged
@@ -1520,6 +1716,7 @@ mod tests {
                 lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 110,                    // unchanged
                 columnar_size: 60000,
+                ..Default::default()
             }
         );
 
@@ -1534,6 +1731,7 @@ mod tests {
                 ia_data_size: 1800,     // unchanged
                 columnar_kv_size: 2000, // unchanged
                 ia_kv_size: 1600,       // unchanged
+                ia_num_tables: 4,       // unchanged
                 entries: 8000,
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
@@ -1545,6 +1743,7 @@ mod tests {
                 lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 130,
                 columnar_size: 60000,
+                ..Default::default()
             }
         );
 
@@ -1560,6 +1759,7 @@ mod tests {
                 ia_data_size: 1800,             // unchanged
                 columnar_kv_size: 2000,         // unchanged
                 ia_kv_size: 1600,               // unchanged
+                ia_num_tables: 4,               // unchanged
                 entries: 8000,                  // unchanged
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
@@ -1571,6 +1771,7 @@ mod tests {
                 lv1_min_max_extra_ts: 30,       // unchanged
                 max_ts: 130,                    // unchanged
                 columnar_size: 70000,
+                ..Default::default()
             }
         );
     }

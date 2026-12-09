@@ -58,9 +58,7 @@ pub struct RangesScanner<T, F> {
 
     scanned_rows_per_range: Vec<usize>,
 
-    // The following fields are only used for calculating scanned range. Scanned range is only
-    // useful in streaming mode, where the client need to know the underlying physical data range
-    // of each response slice, so that partial retry can be non-overlapping.
+    // Track the physical range covered by a page so the client can resume the scan.
     current_range: IntervalRange,
     working_range_begin_key: Vec<u8>,
     working_range_end_key: Vec<u8>,
@@ -348,11 +346,10 @@ impl<T: Storage, F: KvFormat> RangesScanner<T, F> {
                 // inspect their own context, so either capability can be
                 // active independently.
                 self.check_read_budget_after_storage_op().await;
-            } else if some_row.is_some() {
-                // Keep the legacy coroutine behavior for Tokio, remote
-                // coprocessor, fairness-disabled, and other callers without a
-                // poll-scoped context. In particular, a new range still
-                // forces the old wall-time check.
+            } else {
+                // Keep the legacy checker for callers without a poll-scoped
+                // context. Empty ranges consume the budget too, and a new
+                // range still forces the wall-time check.
                 self.rescheduler.check_reschedule(force_check).await;
             }
 
@@ -504,6 +501,71 @@ mod tests {
             (b"foo_3", b"5"),
         ];
         FixtureStorage::from(data)
+    }
+
+    #[test]
+    fn test_empty_ranges_yield() {
+        use std::{future::Future, task::Context};
+
+        use futures::{pin_mut, task::noop_waker};
+
+        // Cover both legacy and poll-scoped scheduling, point and interval
+        // ranges, and both scan directions without relying on slow storage.
+        for cooperative in [false, true] {
+            for ranges in [
+                vec![PointRange::from("a").into(), PointRange::from("c").into()],
+                vec![
+                    IntervalRange::from(("a", "b")).into(),
+                    IntervalRange::from(("c", "d")).into(),
+                ],
+            ] {
+                for scan_backward_in_range in [false, true] {
+                    let mut scanner = RangesScanner::<_, ApiV1>::new(RangesScannerOptions {
+                        storage: FixtureStorage::from(Vec::<(Vec<u8>, Vec<u8>)>::new()),
+                        ranges: ranges.clone(),
+                        scan_backward_in_range,
+                        is_key_only: false,
+                        load_commit_ts: false,
+                        reschedule: ScanRescheduleOptions {
+                            check_keys: 1,
+                            ..Default::default()
+                        },
+                    });
+                    scanner.rescheduler.prev_start =
+                        Instant::now_coarse() - Duration::from_millis(10);
+                    {
+                        let next = scanner.next();
+                        pin_mut!(next);
+                        let waker = noop_waker();
+                        let mut cx = Context::from_waker(&waker);
+                        {
+                            let _guard = cooperative.then(|| {
+                                PollRescheduleContextGuard::new(
+                                    StdInstant::now() - Duration::from_millis(10),
+                                    Duration::from_millis(1),
+                                )
+                            });
+                            assert!(next.as_mut().poll(&mut cx).is_pending());
+                        }
+                        // A resumed poll receives a fresh cooperative budget.
+                        let _guard = cooperative.then(|| {
+                            PollRescheduleContextGuard::new(
+                                StdInstant::now(),
+                                Duration::from_secs(60),
+                            )
+                        });
+                        assert!(block_on(next).unwrap().is_none());
+                    }
+                    let mut scanned_rows = Vec::new();
+                    scanner.collect_scanned_rows_per_range(&mut scanned_rows);
+                    assert_eq!(scanned_rows, vec![0, 0]);
+                    if cooperative {
+                        assert_eq!(scanner.rescheduler.prev_key_count, 0);
+                    }
+                    assert!(block_on(scanner.next()).unwrap().is_none());
+                }
+            }
+        }
     }
 
     #[test]

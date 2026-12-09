@@ -1,4 +1,16 @@
 // Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 use std::{
     fmt::Write,
@@ -187,7 +199,7 @@ pub fn must_get(
 ) {
     for _ in 1..300 {
         if let Some(snapshot) = engine.get_snap_access(region_id) {
-            let item = snapshot.get(cf, key, 0);
+            let item = snapshot.get(cf, key, 0).unwrap();
             let res = item.get_value();
             if let Some(value) = value {
                 if !res.is_empty() {
@@ -209,7 +221,7 @@ pub fn must_get(
             panic!("engine snap for {} is none.", region_id)
         }
     };
-    let item = snapshot.get(cf, key, 0);
+    let item = snapshot.get(cf, key, 0).unwrap();
     let res = item.get_value();
     if (value.is_none() && res.is_empty()) || (value.is_some() && value.unwrap() == res) {
         return;
