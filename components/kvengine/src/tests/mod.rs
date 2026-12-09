@@ -46,6 +46,32 @@ use crate::{
     *,
 };
 
+/// Selects whether a test read must complete synchronously or may fill a miss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    Sync,
+    Async,
+}
+
+impl ReadMode {
+    pub(crate) fn file(self, id: u64, bytes: Bytes) -> InMemFile {
+        match self {
+            Self::Sync => InMemFile::new(id, bytes),
+            Self::Async => InMemFile::new_async_only(id, bytes),
+        }
+    }
+
+    pub(crate) async fn read<T>(
+        self,
+        mut op: impl FnMut() -> table::Result<T>,
+    ) -> table::Result<T> {
+        match self {
+            Self::Sync => op(),
+            Self::Async => table::with_not_ready_retry(op).await,
+        }
+    }
+}
+
 const EXTRA_CF_KVENGINE_FUZZ_DURATION_ENV: &str = "CSE_EXTRA_CF_KVENGINE_FUZZ_DURATION";
 const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
 const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;

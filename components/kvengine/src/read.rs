@@ -6885,7 +6885,7 @@ mod tests {
             let file = if is_sync {
                 InMemFile::new(id, data)
             } else {
-                block_on(InMemFile::new_async(id, data))
+                InMemFile::new_async_only(id, data)
             };
             blobs.push(BlobTable::new(Arc::new(file)).unwrap());
         }
@@ -6950,14 +6950,14 @@ mod tests {
         }
         let mut sst_buf = vec![];
         sst_builder.finish(0, &mut sst_buf).unwrap();
-        let sst_file = block_on(InMemFile::new_async(sst_id, sst_buf.into()));
+        let sst_file = InMemFile::new_async_only(sst_id, sst_buf.into());
         let sst = SsTable::new(
             Arc::new(sst_file),
             new_test_cache(),
             EncryptionState::Disabled,
         )
         .unwrap();
-        let blob_file = block_on(InMemFile::new_async(blob_id, blob_builder.finish()));
+        let blob_file = InMemFile::new_async_only(blob_id, blob_builder.finish());
         let blob_table = BlobTable::new(Arc::new(blob_file)).unwrap();
         let snap = new_snap_access_with_sst_and_blobs(sst, vec![blob_table]);
 

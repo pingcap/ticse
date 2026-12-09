@@ -2570,7 +2570,7 @@ mod tests {
         let (engine, _) = crate::test_engine::new_test_engine();
         let shard = engine.get_shard(1).unwrap();
         let meta = pending_legacy_ingest_l0_meta(&shard, 100);
-        let compacted_l1 = table::sstable::test_util::build_test_table_with_kvs(&vec![
+        let compacted_l1 = table::sstable::test_util::build_test_table_with_kvs(&[
             ("1000".to_owned(), "value".to_owned()),
             ("2000".to_owned(), "value".to_owned()),
         ]);
