@@ -163,10 +163,6 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         }
     };
 
-    // Set the first service safe point for backup before starting workloads.
-    let ts = block_on(pd_client.get_tso()).unwrap();
-    backup::update_service_safe_point(pd_client.as_ref(), ts.into_inner()).unwrap();
-
     let dfs_conf = dfs_config.clone();
     let s3fs = new_dfs_from_config(dfs_conf);
 
@@ -255,6 +251,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     let mut async_handles = vec![];
     if !use_builtin_dfs {
+        backup::init_gc_barrier(pd_client.as_ref()).unwrap();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config.clone(),
             backup_delay: ReadableDuration::secs(1),
