@@ -2330,6 +2330,16 @@ mod tests {
     }
 
     #[test]
+    fn test_toml_line_parses_assignment_with_equals_in_value() {
+        let line = r#"remote-compactor-addr = "http://worker/compact?pool=blue&mode=remote""#;
+        let parsed = TomlLine::parse(line);
+        let TomlLine::KvPair(key) = parsed else {
+            panic!("expected a key-value assignment, got {:?}", parsed);
+        };
+        assert_eq!(key, "remote-compactor-addr");
+    }
+
+    #[test]
     fn test_toml_writer() {
         let cfg = r#"
 ## commet1
