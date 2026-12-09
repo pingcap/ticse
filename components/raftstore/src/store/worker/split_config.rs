@@ -160,10 +160,9 @@ impl SplitConfig {
             )
             .into());
         }
-        if self.split_balance_score > 1.0
-            || self.split_balance_score < 0.0
-            || self.split_contained_score > 1.0
-            || self.split_contained_score < 0.0
+        if self.enable_load_based_split
+            && (!(0.0..=1.0).contains(&self.split_balance_score)
+                || !(0.0..=1.0).contains(&self.split_contained_score))
         {
             return Err(
                 ("split_balance_score or split_contained_score should be between 0 and 1.").into(),
@@ -174,12 +173,11 @@ impl SplitConfig {
                 ("sample_num should be less than qps_threshold for load-base-split.").into(),
             );
         }
-        if self.grpc_thread_cpu_overload_threshold_ratio > 1.0
-            || self.grpc_thread_cpu_overload_threshold_ratio < 0.0
-            || self.unified_read_pool_thread_cpu_overload_threshold_ratio > 1.0
-            || self.unified_read_pool_thread_cpu_overload_threshold_ratio < 0.0
-            || self.region_cpu_overload_threshold_ratio > 1.0
-            || self.region_cpu_overload_threshold_ratio < 0.0
+        if self.enable_load_based_split
+            && (!(0.0..=1.0).contains(&self.grpc_thread_cpu_overload_threshold_ratio)
+                || !(0.0..=1.0)
+                    .contains(&self.unified_read_pool_thread_cpu_overload_threshold_ratio)
+                || !(0.0..=1.0).contains(&self.region_cpu_overload_threshold_ratio))
         {
             return Err(("threshold ratio should be between 0 and 1.").into());
         }
@@ -246,6 +244,26 @@ mod tests {
             is_load_based_split_enabled,
         },
     };
+
+    #[test]
+    fn test_split_config_rejects_nan_ratios_when_enabled() {
+        for set_nan in [
+            (|cfg: &mut SplitConfig| cfg.split_balance_score = f64::NAN) as fn(&mut SplitConfig),
+            |cfg| cfg.split_contained_score = f64::NAN,
+            |cfg| cfg.grpc_thread_cpu_overload_threshold_ratio = f64::NAN,
+            |cfg| cfg.unified_read_pool_thread_cpu_overload_threshold_ratio = f64::NAN,
+            |cfg| cfg.region_cpu_overload_threshold_ratio = f64::NAN,
+        ] {
+            let mut cfg = SplitConfig {
+                enable_load_based_split: true,
+                ..SplitConfig::default()
+            };
+            set_nan(&mut cfg);
+            assert!(cfg.validate().is_err());
+            cfg.enable_load_based_split = false;
+            cfg.validate().unwrap();
+        }
+    }
 
     #[test]
     fn test_static_var_after_config_change() {

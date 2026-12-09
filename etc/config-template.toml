@@ -738,6 +738,21 @@
 ## Maximum concurrent active-resolve tasks on this store.
 # concurrency = 4
 
+#[split]
+# enable-load-based-split = false
+# qps-threshold = 3000
+# split-balance-score = 0.8
+# split-contained-score = 0.5
+# detect-times = 10
+# sample-num = 20
+# sample-threshold = 100
+# byte-threshold = 31457280
+
+## CPU-based load splitting requires resource-metering.precision <= "1s".
+# grpc-thread-cpu-overload-threshold-ratio = 0.5
+# unified-read-pool-thread-cpu-overload-threshold-ratio = 0.4
+# region-cpu-overload-threshold-ratio = 0.25
+
 [coprocessor]
 ## When it is set to `true`, TiKV will try to split a Region with table prefix if that Region
 ## crosses tables.

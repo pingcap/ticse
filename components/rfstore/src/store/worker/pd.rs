@@ -76,7 +76,7 @@ use raftstore::store::{
 use rand::Rng;
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{
-    Collector, CollectorGuard, CollectorRegHandle, RawRecord, RawRecords, RegionCpuRecord, TagInfos,
+    Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord,
 };
 use slog::Level;
 use tikv_util::{
@@ -114,7 +114,7 @@ use crate::{
         encode_split_flag_encryption_keys, encode_split_flag_encryption_metas,
         msg::RaftCommandKind,
         raw_end_key, raw_start_key,
-        worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
+        worker::split_controller::{AutoSplitControllerContext, SplitInfo, SplitTarget, TOP_N},
     },
 };
 
@@ -1027,6 +1027,8 @@ where
         mut auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
         split_validator: SplitValidator,
+        store_id: u64,
+        readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
     ) -> Result<(), std::io::Error> {
         if self.collect_tick_interval
             < cmp::min(
@@ -1085,8 +1087,11 @@ where
                 // make sure the record won't be disturbed.
                 let mut collect_store_infos_thread_stats = ThreadInfoStatistics::new();
                 let mut load_base_split_thread_stats = ThreadInfoStatistics::new();
-                let mut auto_split_controller_ctx =
-                    AutoSplitControllerContext::new(STATS_CHANNEL_CAPACITY_LIMIT);
+                let mut auto_split_controller_ctx = AutoSplitControllerContext::new(
+                    STATS_CHANNEL_CAPACITY_LIMIT,
+                    store_id,
+                    readers,
+                );
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     timer_rx.recv_timeout(tick_interval)
                 {
@@ -1586,6 +1591,8 @@ impl PdRunner {
             auto_split_controller,
             collector_reg_handle,
             split_validator.clone(),
+            store_id,
+            readers.clone(),
         ) {
             error!("failed to start stats collector, error = {:?}", e);
         }
@@ -2828,58 +2835,26 @@ impl PdRunner {
     // CPU time for the write path only takes into account the lock checking,
     // which is the read load portion of the write path.
     // TODO: more accurate CPU consumption of a specified region.
-    fn handle_region_cpu_records(&mut self, mut records: Arc<RawRecords>) {
+    fn handle_region_cpu_records(&mut self, records: Arc<RawRecords>) {
         let readers = self.readers.pin();
-        let store_id = self.store_id;
-        let is_live_peer = |tag: &TagInfos| {
-            tag.store_id() == store_id
-                && readers
-                    .get(&tag.region_id())
-                    .is_some_and(|reader| reader.peer_id == tag.peer_id())
-        };
-        let region_cpu = &mut self.region_cpu_records_since_region_heartbeat;
-        let store_cpu = &mut self.region_cpu_records_since_store_heartbeat;
-        let mut accumulate_if_live = |tag: &TagInfos, record: &RawRecord| {
-            if !is_live_peer(tag) {
-                return false;
-            }
+        for (tag, record) in &records.records {
             let region_id = tag.region_id();
-            region_cpu
+            if tag.store_id() != self.store_id
+                || readers
+                    .get(&region_id)
+                    .is_none_or(|reader| reader.peer_id != tag.peer_id())
+            {
+                continue;
+            }
+            self.region_cpu_records_since_region_heartbeat
                 .entry(region_id)
                 .or_default()
                 .merge_raw_record(record);
-            store_cpu
+            self.region_cpu_records_since_store_heartbeat
                 .entry(region_id)
                 .or_default()
                 .merge_raw_record(record);
-            true
-        };
-
-        if let Some(raw_records) = Arc::get_mut(&mut records) {
-            raw_records
-                .records
-                .retain(|tag, record| accumulate_if_live(tag, record));
-        } else {
-            let mut has_stale = false;
-            for (tag, record) in &records.records {
-                if !accumulate_if_live(tag, record) {
-                    has_stale = true;
-                }
-            }
-            if has_stale && self.stats_monitor.cpu_stats_sender.is_some() {
-                records = Arc::new(RawRecords {
-                    begin_unix_time_secs: records.begin_unix_time_secs,
-                    duration: records.duration,
-                    records: records
-                        .records
-                        .iter()
-                        .filter(|(tag, _)| is_live_peer(tag))
-                        .map(|(tag, record)| (Arc::clone(tag), *record))
-                        .collect(),
-                });
-            }
         }
-        // Keep the reporting window even if all its records were filtered.
         self.stats_monitor.maybe_send_cpu_stats(records);
     }
 
@@ -3576,7 +3551,7 @@ impl Runnable for PdRunner {
 
                 let f = async move {
                     for split_info in split_infos {
-                        let peer = split_info.peer();
+                        let peer = split_info.peer;
                         let region_id = peer.region_id;
                         let dispatch_failed = if split_info.is_split_key() {
                             &LOAD_BASE_SPLIT_EVENT.split_failed
@@ -3604,14 +3579,14 @@ impl Runnable for PdRunner {
                             }
                         };
                         let region_epoch = region.get_region_epoch().clone();
-                        let dispatched = match split_info {
-                            SplitInfo::SplitKey { split_key, .. } => router.ask_load_split(
+                        let dispatched = match split_info.target {
+                            SplitTarget::Key(split_key) => router.ask_load_split(
                                 region_id,
                                 peer.peer_id,
                                 region_epoch,
                                 split_key,
                             ),
-                            SplitInfo::KeyRange { key_range, .. } => router.try_send(
+                            SplitTarget::KeyRange(key_range) => router.try_send(
                                 region_id,
                                 PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange {
                                     peer_id: peer.peer_id,
@@ -4279,7 +4254,7 @@ mod tests {
             enabled_split_config(),
         )));
         let mut controller = AutoSplitController::new(manager.clone(), 0, 0, None);
-        let mut context = AutoSplitControllerContext::new(8);
+        let mut context = AutoSplitControllerContext::new(8, 0, Arc::default());
         let (read_sender, read_receiver) = mpsc::sync_channel(8);
         let (cpu_sender, cpu_receiver) = mpsc::sync_channel(8);
         read_sender
@@ -4535,7 +4510,7 @@ mod tests {
             enabled_split_config(),
         )));
         let mut controller = AutoSplitController::new(config_manager, 0, 0, None);
-        let mut context = AutoSplitControllerContext::new(1);
+        let mut context = AutoSplitControllerContext::new(1, 0, Arc::default());
         let (read_sender, read_receiver) = mpsc::sync_channel(1);
         let (_cpu_sender, cpu_receiver) = mpsc::sync_channel(1);
         read_sender
@@ -4551,7 +4526,7 @@ mod tests {
         assert_eq!(split_infos.len(), 1);
         let split_key_candidate = split_infos.pop().unwrap();
         assert!(split_key_candidate.is_split_key());
-        let peer = split_key_candidate.peer();
+        let peer = split_key_candidate.peer;
 
         let (scheduler, receiver) = tikv_util::worker::dummy_scheduler::<PdTask>();
         let reporter = WrappedScheduler(scheduler);
@@ -4559,9 +4534,9 @@ mod tests {
 
         let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
         let dispatch_failed_before = LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get();
-        reporter.auto_split(vec![SplitInfo::KeyRange {
+        reporter.auto_split(vec![SplitInfo {
             peer,
-            key_range: Default::default(),
+            target: SplitTarget::KeyRange(Default::default()),
         }]);
         assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
         assert_eq!(
@@ -4593,7 +4568,8 @@ mod tests {
             };
             let manager = raftstore::store::SplitConfigManager(Arc::new(VersionTrack::new(config)));
             let mut controller = AutoSplitController::new(manager, 0, 0, None);
-            let mut context = AutoSplitControllerContext::new(2);
+            let mut context =
+                AutoSplitControllerContext::new(2, runner.store_id, runner.readers.clone());
             let mut thread_stats = ThreadInfoStatistics::default();
             let split_validator = runner.split_validator.clone();
             let mut detect = || {
@@ -4626,12 +4602,12 @@ mod tests {
 
             let candidates = detect();
             assert_eq!(candidates.len(), 1);
-            assert_eq!(candidates[0].peer(), original);
+            assert_eq!(candidates[0].peer, original);
 
             runner.handle_read_stats(hot_read_stats(replacement));
             let candidates = detect();
             assert_eq!(candidates.len(), 1);
-            assert_eq!(candidates[0].peer(), replacement);
+            assert_eq!(candidates[0].peer, replacement);
         });
     }
 
@@ -4646,41 +4622,54 @@ mod tests {
             let (cpu_tx, cpu_rx) = mpsc::sync_channel(1);
             runner.stats_monitor.read_stats_sender = Some(read_tx);
             runner.stats_monitor.cpu_stats_sender = Some(cpu_tx);
-            let check = |runner: &PdRunner, live: Option<RegionPeerId>| {
-                assert_eq!(runner.region_peers.contains_key(&1), live.is_some());
-                if let Some(peer) = live {
-                    let stats = &runner.region_peers[&1];
-                    assert_eq!(stats.read_bytes, 128);
-                    assert_eq!(stats.read_keys, 5);
-                    assert_eq!(stats.query_stats.0.get_get(), 1);
-                    assert_eq!(stats.query_stats.0.get_commit(), 1);
-                    assert_eq!(
-                        runner.region_buckets[&1].current_stat.stats.read_bytes,
-                        [128]
-                    );
-                    let read_stats = read_rx.try_recv().unwrap();
-                    assert_eq!(read_stats.region_infos.len(), 1);
-                    assert!(read_stats.region_infos.contains_key(&peer));
-                } else {
-                    assert!(!runner.region_buckets.contains_key(&1));
-                    assert!(matches!(read_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-                }
-                let records = cpu_rx.try_recv().unwrap();
-                assert_eq!(records.duration, Duration::from_secs(1));
-                assert_eq!(records.records.len(), usize::from(live.is_some()));
-                for map in [
-                    &runner.region_cpu_records_since_region_heartbeat,
-                    &runner.region_cpu_records_since_store_heartbeat,
-                ] {
-                    assert_eq!(map.contains_key(&1), live.is_some());
-                    if live.is_some() {
-                        let cpu = &map[&1];
-                        assert_eq!(cpu.cpu_time_ms, 41);
-                        assert_eq!(cpu.unified_read_cpu_time_ms, 11);
-                        assert_eq!(cpu.scheduler_cpu_time_ms, 13);
+            let controller = AutoSplitController::default();
+            let mut context =
+                AutoSplitControllerContext::new(1, runner.store_id, runner.readers.clone());
+            let (controller_tx, controller_rx) = mpsc::sync_channel(1);
+            let mut check =
+                |runner: &mut PdRunner, peers: &[RegionPeerId], live: Option<RegionPeerId>| {
+                    let submitted = deliver_region_stats(runner, peers);
+                    assert_eq!(runner.region_peers.contains_key(&1), live.is_some());
+                    if let Some(peer) = live {
+                        let stats = &runner.region_peers[&1];
+                        assert_eq!(stats.read_bytes, 128);
+                        assert_eq!(stats.read_keys, 5);
+                        assert_eq!(stats.query_stats.0.get_get(), 1);
+                        assert_eq!(stats.query_stats.0.get_commit(), 1);
+                        assert_eq!(
+                            runner.region_buckets[&1].current_stat.stats.read_bytes,
+                            [128]
+                        );
+                        let read_stats = read_rx.try_recv().unwrap();
+                        assert_eq!(read_stats.region_infos.len(), 1);
+                        assert!(read_stats.region_infos.contains_key(&peer));
+                    } else {
+                        assert!(!runner.region_buckets.contains_key(&1));
+                        assert!(matches!(read_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
                     }
-                }
-            };
+                    let records = cpu_rx.try_recv().unwrap();
+                    assert!(Arc::ptr_eq(&records, &submitted));
+                    assert_eq!(records.duration, Duration::from_secs(1));
+                    assert_eq!(records.records.len(), peers.len() * 2);
+                    controller_tx.send(records).unwrap();
+                    let cpu_stats = controller.collect_cpu_stats(&mut context, &controller_rx);
+                    assert_eq!(cpu_stats.len(), usize::from(live.is_some()));
+                    if let Some(peer) = live {
+                        assert_eq!(cpu_stats[&peer].0.0, 11.0 / 1000.0);
+                    }
+                    for map in [
+                        &runner.region_cpu_records_since_region_heartbeat,
+                        &runner.region_cpu_records_since_store_heartbeat,
+                    ] {
+                        assert_eq!(map.contains_key(&1), live.is_some());
+                        if live.is_some() {
+                            let cpu = &map[&1];
+                            assert_eq!(cpu.cpu_time_ms, 41);
+                            assert_eq!(cpu.unified_read_cpu_time_ms, 11);
+                            assert_eq!(cpu.scheduler_cpu_time_ms, 13);
+                        }
+                    }
+                };
 
             // A follower can serve stale reads before it sends a heartbeat.
             assert!(runner.region_map.get(1).is_none());
@@ -4688,8 +4677,7 @@ mod tests {
                 .readers
                 .pin()
                 .insert(1, Arc::new(ReadDelegate::mock(1)));
-            deliver_region_stats(runner, &[original]);
-            check(runner, Some(original));
+            check(runner, &[original], Some(original));
 
             runner.readers.pin().remove(&1);
             assert!(engines.kv.remove_shard(1));
@@ -4697,8 +4685,7 @@ mod tests {
                 region_id: 1,
                 keyspace_id: None,
             });
-            deliver_region_stats(runner, &[original]);
-            check(runner, None);
+            check(runner, &[original], None);
 
             engines
                 .kv
@@ -4707,13 +4694,15 @@ mod tests {
             let mut reader = ReadDelegate::mock(1);
             reader.peer_id = replacement.peer_id;
             runner.readers.pin().insert(1, Arc::new(reader));
-            deliver_region_stats(runner, &[original]);
-            check(runner, None);
+            check(runner, &[original], None);
 
             // One reporting window can contain both incarnations and requests
             // with no peer identity. Preserve all work in the store totals.
-            deliver_region_stats(runner, &[original, replacement, RegionPeerId::new(1, 0)]);
-            check(runner, Some(replacement));
+            check(
+                runner,
+                &[original, replacement, RegionPeerId::new(1, 0)],
+                Some(replacement),
+            );
             let store = &runner.store_stat;
             assert_eq!(store.engine_total_bytes_read, 6 * 128);
             assert_eq!(store.engine_total_keys_read, 6 * 5);
@@ -4723,7 +4712,9 @@ mod tests {
     }
 
     #[test]
-    fn test_cpu_window_filtering_preserves_metadata_and_arc_ownership() {
+    fn test_load_split_cpu_window_forwarding_preserves_the_original_arc() {
+        use resource_metering::{RawRecord, ReadCpuTag, TagInfos};
+
         use crate::store::tests::test_pd_worker::with_test_pd_runner;
 
         with_test_pd_runner(|runner, _| {
@@ -4734,10 +4725,7 @@ mod tests {
                     runner.store_id,
                     region_id,
                     peer_id,
-                    resource_metering::ReadCpuTag::Span(
-                        b"a".as_slice().into(),
-                        b"z".as_slice().into(),
-                    ),
+                    ReadCpuTag::Span(b"a".as_slice().into(), b"z".as_slice().into()),
                     Arc::default(),
                 ))
             };
@@ -4781,28 +4769,22 @@ mod tests {
                     let forwarded = rx.try_recv().unwrap();
                     assert_eq!(forwarded.begin_unix_time_secs, 1234);
                     assert_eq!(forwarded.duration, Duration::from_millis(750));
-                    assert_eq!(forwarded.records.len(), usize::from(include_live));
+                    assert_eq!(Arc::as_ptr(&forwarded), original_ptr);
+                    if let Some(held) = held {
+                        assert!(Arc::ptr_eq(&held, &forwarded));
+                    }
+                    assert_eq!(
+                        forwarded.records.len(),
+                        usize::from(include_live) + usize::from(include_stale)
+                    );
                     assert_eq!(
                         forwarded.records.get(&live),
                         include_live.then_some(&live_record)
                     );
-                    if let Some(held) = held {
-                        assert_eq!(Arc::ptr_eq(&held, &forwarded), !include_stale);
-                        assert_eq!(
-                            held.records.len(),
-                            usize::from(include_live) + usize::from(include_stale)
-                        );
-                        assert_eq!(
-                            held.records.get(&live),
-                            include_live.then_some(&live_record)
-                        );
-                        assert_eq!(
-                            held.records.get(&stale),
-                            include_stale.then_some(&stale_record)
-                        );
-                    } else {
-                        assert_eq!(Arc::as_ptr(&forwarded), original_ptr);
-                    }
+                    assert_eq!(
+                        forwarded.records.get(&stale),
+                        include_stale.then_some(&stale_record)
+                    );
 
                     for map in [
                         &mut runner.region_cpu_records_since_region_heartbeat,

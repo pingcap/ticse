@@ -1260,17 +1260,16 @@ Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
 - Read statistics carry the wall-clock interval covered by each TLS reporting
-  window. Load-based split normalizes query counts and read bytes to per-second
-  rates, while PD heartbeat accounting keeps the original cumulative counters.
+  window. Load-based split combines windows from the same TLS source before
+  normalizing rates. PD heartbeat accounting uses the cumulative counters.
 - On caller threads without a read-stats ticker, point gets whose snapshot is
   ready on its first poll collect synchronous query and flow data on the same
   execution TLS and report directly through `FlowStatsReporter`; they must not
   be merged into a read-pool TLS observation with a different reporting window.
 - When load-based split is enabled, cloud reads defer query samples until their
   final async read, next to flow accounting and without another yield, so both
-  parts enter the same read-pool TLS window. When it is disabled, producers use
-  direct count-only accounting: they do not construct the deferred guard or a
-  sampled key range, and `RegionInfo` does not retain telemetry `Peer` state.
+  parts enter the same read-pool TLS window. The reservoir materializes ranges
+  only for selected observations. Disabled producers record counts directly.
 - Point gets create the deferred guard only when their actual read task starts
   and borrow the request key until recording, so queued or in-flight reads do
   not retain another encoded point range. Request-future point gets whose
@@ -1291,11 +1290,10 @@ Flow stats reporting.
   next real heartbeat still needs a full interval.
 - The same always-on resource-metering collector feeds heartbeat observability
   and load-based split. Load split must not register or toggle a second
-  collector. Its Region and request-range calculations use unified-read CPU
-  time. A request contributes its CPU once; multiple forward raw outer-key
-  ranges are represented by their minimum start and maximum end, with an empty
-  end meaning unbounded. Disabling or semantically reconfiguring detection
-  discards queued samples and prior recorder history.
+  collector. The PD worker forwards CPU windows by reference, and the split
+  controller checks their store and live peer IDs. Point and span tags both
+  contribute unified-read CPU to the Region. Resource summaries omit those tags
+  from their identity, keeping aggregation bounded by resource group.
 - A load-split config or read-pool-size change drains observations already in
   the bounded channels, primes a new thread-CPU baseline, and skips that
   detection tick. A TLS or resource-metering window already in progress can
@@ -1305,29 +1303,22 @@ Flow stats reporting.
   peer ID as well as the Region ID. The PD worker refreshes the Region epoch
   and forwards the sampled peer ID. Both key and CPU-range candidates retain
   that identity through the peer FSM and asynchronous SST lookup. The FSM
-  checks peer identity, leadership, epoch, key range, and import mode before
-  asking PD for split IDs, and checks import mode again before proposing the
-  split.
+  checks peer identity, leadership, epoch, key range, import mode, and whether
+  auto split is disabled before asking PD for split IDs. Auto-split eligibility
+  is checked after the PD reply and again at proposal alongside import mode.
 - Candidate dispatch is store local. A hotspot observed only through follower
   reads is rejected by the local leadership check; forwarding such candidates
   to the Region leader is not implemented. Region refreshes are also performed
   sequentially within one candidate batch, so one slow PD lookup delays later
   candidates in that batch.
 - CPU-range fallback candidates are routed through the current peer FSM after
-  the PD Region refresh. Exact non-empty point ranges remain in CPU accounting,
-  but the controller excludes them from split fallback and continues with the
-  next hottest non-point range. Region CPU still sums every request; the
-  fallback span is chosen only among non-point ranges so a hotter point get
-  cannot hide a cooler scan in the same Region. The chosen scan span must
-  itself meet the Region CPU-busy ratio against Unified Read Pool usage, so a
-  10ms scan cannot consume the fallback slot when 990ms of point CPU made the
-  Region look busy. Each detect round replaces or clears the stored scan span
-  and its CPU together, so a vanished scan cannot be dispatched from a stale
-  recorder. The raw tuple cannot
-  distinguish an API v1 empty-key point from a fully unbounded scan;
-  `(empty, empty)` keeps the unbounded-scan meaning, so that point is outside
-  this fallback guarantee. The peer rejects other point ranges again, then
-  revalidates leadership and epoch, converts the recorded raw outer-key range
+  the PD Region refresh. CPU fallback selects the hottest qualifying span in
+  the current window. A point tag has no fallback bounds, and the controller and
+  peer reject single-key spans, including `[k, k || 0x00)`. Empty start and end
+  still represent an unbounded scan. The span itself must meet the Region CPU
+  threshold. Busy CPU observations can qualify before the read finishes,
+  without contributing ranges to the bounded query-sampling history. The peer
+  revalidates leadership and epoch, then converts the raw outer-key range
   to Region encoding, and intersects it with the current Region. Split keys are
   chosen in this order: a current bucket boundary strictly inside the hot span;
   otherwise `approx_split` on that span (WRITE SST start, then overlapping
@@ -1350,11 +1341,9 @@ Flow stats reporting.
   longer overlaps the current Region, or incomplete SST metadata, produces no
   in-span SST key; index-load errors are counted on
   `kv_engine_half_split_index_error` and the check still continues (later SST
-  or last-resort bucket). `tikv_load_base_split_event{type=fallback_index_error}`
-  is unused for this path. Analyze and checksum requests carry no ranges in
-  their resource-metering tags, and the load-split CPU collector ignores records
-  without ranges. Dispatch failures before current-Peer split validation are
-  counted separately from final Raft split failures.
+  or last-resort bucket). Analyze and checksum tags are excluded from load-split
+  CPU attribution. Dispatch failures before current-peer validation are counted
+  separately from final Raft split failures.
 - CPU fallback dispatch starts a cooldown of `2 * detect_times` seconds for each local peer and
   key range. A suppressed candidate yields to the next eligible candidate. Cooldowns survive
   dropped recorders and reset when load split is disabled, its configuration changes, or the
