@@ -1733,10 +1733,7 @@ impl<E: Engine> Endpoint<E> {
                     && !resp.has_locked()
                     && resp.get_other_error().is_empty()
                 {
-                    if let Some(request) = tikv_util::yatp_pool::cop_fairness::CopRequest::current()
-                    {
-                        request.complete();
-                    }
+                    Self::complete_scan();
                 }
                 let resp_size = resp.data.len() as u64;
                 COPR_RESP_SIZE.inc_by(resp_size);
@@ -2027,9 +2024,8 @@ impl<E: Engine> Endpoint<E> {
             let _envelope = envelope.flatten();
             let res = match result_of_future {
                 Err(e) => {
-                    let mut res = make_error_response(e);
+                    let mut res = MemoryTraceGuard::from(make_error_response(e));
                     let batch_res = result_of_batch.await;
-                    let mut res = MemoryTraceGuard::from(res);
                     Self::attach_batch_responses(&mut res, batch_res);
                     res
                 }
@@ -2240,66 +2236,71 @@ impl<E: Engine> Endpoint<E> {
             tracker.on_slow_down();
             tracker.on_begin_all_items();
 
-            loop {
-                let result = {
-                    tracker.on_begin_item();
-
-                    let result = handler.handle_streaming_request().await;
-
-                    let mut storage_stats = Statistics::default();
-                    handler.collect_scan_statistics(&mut storage_stats);
-                    tracker.on_finish_item(Some(storage_stats));
-
-                    result
-                };
-
-                let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
-
-                LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
-                    local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
-                });
-
-                match result {
-                    Err(e) => {
-                        let mut resp = make_error_response(e);
-                        resp.set_exec_details(exec_details);
-                        resp.set_exec_details_v2(exec_details_v2);
-                        let resp_bytes = resp.get_data().len() as u64;
-                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
-                        yield resp.into();
-                        break;
-                    },
-                    Ok((None, _)) => {
-                        if let Some(request) = tikv_util::yatp_pool::cop_fairness::CopRequest::current() {
-                            request.complete();
-                        }
-                        break;
-                    },
-                    Ok((Some(mut resp), finished)) => {
-                        let resp_size = resp.data.len() as u64;
-                        COPR_RESP_SIZE.inc_by(resp_size);
-                        record_network_out_bytes(resp_size);
-                        record_logical_read_bytes(exec_details_v2.get_scan_detail_v2().processed_versions_size);
-                        resp.set_exec_details(exec_details);
-                        resp.set_exec_details_v2(exec_details_v2);
-                        let resp_bytes = resp.get_data().len() as u64;
-                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
-                        let mut resp = MemoryTraceGuard::from(resp);
-                        Self::reserve_response(&mut resp)?;
-                        if finished {
-                            if let Some(request) = tikv_util::yatp_pool::cop_fairness::CopRequest::current() {
-                                request.complete();
-                            }
-                        }
-                        yield resp;
-                        if finished {
-                            break;
-                        }
-                    }
-                }
+            while let Some((chunk, finished)) = Self::next_stream_chunk(&mut tracker, handler.as_mut()).await? {
+                yield chunk;
+                if finished { break; }
             }
             tracker.on_finish_all_items();
         }
+    }
+
+    /// Execute and account for one chunk before handing it to the response
+    /// channel.
+    async fn next_stream_chunk(
+        tracker: &mut Tracker<E>,
+        handler: &mut dyn RequestHandler,
+    ) -> Result<Option<(MemoryTraceGuard<coppb::Response>, bool)>> {
+        let result = {
+            tracker.on_begin_item();
+
+            let result = handler.handle_streaming_request().await;
+
+            let mut storage_stats = Statistics::default();
+            handler.collect_scan_statistics(&mut storage_stats);
+            tracker.on_finish_item(Some(storage_stats));
+
+            result
+        };
+
+        let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
+
+        LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
+            local_stats.record_cpu_time(
+                tracker.req_ctx.context.keyspace_id,
+                Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns),
+            );
+        });
+
+        let (mut resp, finished) = match result {
+            Err(e) => (make_error_response(e), true),
+            Ok((None, _)) => {
+                Self::complete_scan();
+                return Ok(None);
+            }
+            Ok((Some(resp), finished)) => {
+                let bytes = resp.data.len() as u64;
+                COPR_RESP_SIZE.inc_by(bytes);
+                record_network_out_bytes(bytes);
+                record_logical_read_bytes(
+                    exec_details_v2.get_scan_detail_v2().processed_versions_size,
+                );
+                (resp, finished)
+            }
+        };
+        resp.set_exec_details(exec_details);
+        resp.set_exec_details_v2(exec_details_v2);
+        let bytes = resp.get_data().len() as u64;
+        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), bytes);
+        let mut chunk = MemoryTraceGuard::from(resp);
+        Self::reserve_response(&mut chunk)?;
+        if finished
+            && !chunk.has_region_error()
+            && !chunk.has_locked()
+            && chunk.get_other_error().is_empty()
+        {
+            Self::complete_scan();
+        }
+        Ok(Some((chunk, finished)))
     }
 
     /// Handle a stream request and run on the read pool.
@@ -2472,6 +2473,12 @@ impl<E: Engine> Endpoint<E> {
                 Ok(Err(e)) => make_error_delegate_response(e),
                 Err(e) => make_error_delegate_response(e),
             }
+        }
+    }
+
+    fn complete_scan() {
+        if let Some(request) = tikv_util::yatp_pool::cop_fairness::CopRequest::current() {
+            request.complete();
         }
     }
 

@@ -37,7 +37,10 @@ use futures::executor::block_on;
 use kvproto::kvrpcpb::CommandPri;
 use raftstore::store::{ReadStats, WriteStats};
 
-use super::{ReadPool, ReadPoolHandle, build_yatp_read_pool};
+use super::{
+    KeyspaceQueuePolicy, ReadPool, ReadPoolHandle, build_keyspace_fair_read_pool,
+    build_yatp_read_pool,
+};
 use crate::{
     config::{FairnessConfig, UnifiedReadPoolConfig},
     storage::{TestEngineBuilder, kv::FlowStatsReporter},
