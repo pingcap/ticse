@@ -398,6 +398,7 @@ pub enum PermitError {
 #[derive(Clone)]
 pub(crate) struct WorkerLimiter {
     keyspace_concurrency_factor: f64,
+    cop_concurrency: usize,
     wait_timeout: Duration,
     max_queue_size: u64,
 
@@ -431,6 +432,8 @@ impl WorkerLimiter {
         let vector_index_semaphore = Arc::new(Semaphore::new(vector_index_concurrency));
         Self {
             keyspace_concurrency_factor,
+            cop_concurrency: global_concurrency
+                .min(concurrency(cpu_cores, keyspace_concurrency_factor)),
             wait_timeout,
             max_queue_size,
             global_semaphore,
@@ -444,6 +447,20 @@ impl WorkerLimiter {
 }
 
 impl WorkerLimiter {
+    /// Admission ceilings already imposed by the HTTP limiter and its executor.
+    pub(super) fn cop_limits(
+        &self,
+        pool_limit: usize,
+        memory: u64,
+    ) -> tikv_util::yatp_pool::cop_fairness::CopLimits {
+        tikv_util::yatp_pool::cop_fairness::CopLimits {
+            inflight: pool_limit as u64,
+            waiting: self.max_queue_size.min(pool_limit as u64),
+            executing: self.cop_concurrency.min(pool_limit) as u64,
+            bytes: memory,
+        }
+    }
+
     /// Bind independent concurrency budgets to the worker's common closure.
     pub fn with_lifecycle(mut self, lifecycle: WorkerLifecycle) -> Self {
         self.lifecycle = lifecycle;

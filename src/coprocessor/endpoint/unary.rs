@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use resource_metering::ResourceMeteringTag;
+use tikv_util::yatp_pool::cop_fairness::CopRequest;
 
 use super::*;
-use crate::rpc_worker::CodecTaskMetering;
+use crate::{coprocessor::CopIdentity, rpc_worker::CodecTaskMetering};
 
 impl<E: Engine> Endpoint<E> {
     /// Handles a unary request on the read pool and materializes its response.
@@ -153,6 +154,11 @@ impl<E: Engine> Endpoint<E> {
                 }));
             }
         }
+        let _scan_slot = if is_remote {
+            None
+        } else {
+            crate::coprocessor::acquire_local_scan_slot()?
+        };
         let priority = tracker.req_ctx.context.get_priority();
         let is_low_priority_dag = !is_remote
             && read_limiter.as_ref().is_some_and(|limiter| {
@@ -348,7 +354,35 @@ impl<E: Engine> Endpoint<E> {
         handler.collect_scan_summary(&mut exec_summary);
         tracker.collect_scan_process_time(exec_summary);
         let mut storage_stats = Statistics::default();
+        let mut result = result;
         handler.collect_scan_statistics(&mut storage_stats);
+        if let Some(request) = CopRequest::current() {
+            with_tls_tracker(|t| {
+                if !t.req_info.is_remote {
+                    request.finish_scan(
+                        storage_stats.total_size as u64,
+                        storage_stats.write.total_op_count() as u64,
+                    );
+                }
+            });
+            if let Ok(output) = &mut result {
+                let capacity = output.response.data.capacity() as u64;
+                let mut bytes = request.memory();
+                if !bytes.resize(capacity) {
+                    result = Err(Error::MaxPendingTasksExceeded);
+                } else {
+                    if capacity > 0 {
+                        output.response.hold_reservation(bytes);
+                    }
+                    if !output.response.has_region_error()
+                        && !output.response.has_locked()
+                        && output.response.get_other_error().is_empty()
+                    {
+                        request.complete();
+                    }
+                }
+            }
+        }
         let total_size = storage_stats.total_size;
         tracker.collect_storage_statistics(storage_stats);
         let (exec_details, exec_details_v2) = tracker.get_exec_details();
@@ -427,6 +461,8 @@ impl<E: Engine> Endpoint<E> {
 /// priority, memory charge, and tracker.
 pub(super) struct ReadPoolSubmission {
     pool: ReadPoolHandle,
+    identity: Option<CopIdentity>,
+    memory_limit: u64,
     resource_tag: ResourceMeteringTag,
     pub(super) tracker_token: TrackerToken,
     priority: kvrpcpb::CommandPri,
@@ -458,6 +494,10 @@ impl ReadPoolSubmission {
         .unwrap_or(task_id);
         Self {
             pool: endpoint.read_pool.clone(),
+            identity: endpoint.read_pool.cop_fairness().map(|_| {
+                CopIdentity::from_context(&req_ctx.context, req_ctx.txn_start_ts.into_inner())
+            }),
+            memory_limit: endpoint.memory_quota.capacity() as u64,
             allocated_bytes: resource_tag.approximate_heap_size() + tracker.approximate_mem_size(),
             resource_tag,
             tracker_token: get_tls_tracker_token(),
@@ -497,8 +537,33 @@ impl ReadPoolSubmission {
         let priority = self.priority;
         let keyspace_id = self.keyspace_id;
         let task_id = self.task_id;
+        let identity = self.identity;
+        let memory_limit = self.memory_limit;
         // Capture the parsing tracker before the caller restores its TLS token.
         TrackedFuture::new(async move {
+            let options = if let (Some(controller), Some(identity)) =
+                (pool.cop_fairness(), identity)
+            {
+                match controller.admit(
+                    identity.keyspace,
+                    identity.digest,
+                    identity.statement,
+                    0,
+                    pool.local_cop_limits(memory_limit),
+                ) {
+                    Some(request) => {
+                        memory_quota_guard
+                            .lock()
+                            .unwrap()
+                            .attach_cop_memory(request.memory());
+                        options.with_cop_request(Some(request))
+                    }
+                    None if controller.enforcing() => return Err(Error::MaxPendingTasksExceeded),
+                    None => options,
+                }
+            } else {
+                options
+            };
             memory_quota_guard.lock().unwrap().alloc(bytes)?;
             pool.spawn_with_options(future, priority, keyspace_id, task_id, options)
                 .map_err(|_| Error::MaxPendingTasksExceeded)?;

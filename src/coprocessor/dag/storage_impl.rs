@@ -1,9 +1,12 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+use std::sync::Arc;
+
 use tidb_query_common::storage::{
     IntervalRange, OwnedKvPairEntry, PointRange, Result as QeResult, Storage,
 };
+use tikv_util::yatp_pool::cop_fairness::CopRequest;
 use txn_types::Key;
 
 use crate::{
@@ -16,15 +19,56 @@ pub struct TikvStorage<S: Store> {
     store: S,
     scanner: Option<S::Scanner>,
     cf_stats_backlog: Statistics,
+    scan_progress: Option<ScanProgress>,
     met_newer_ts_data_backlog: NewerTsCheckState,
 }
 
+struct ScanProgress {
+    request: Arc<CopRequest>,
+    entries: usize,
+    bytes: u64,
+    keys: u64,
+}
+
+impl ScanProgress {
+    fn report(&mut self, stats: &Statistics) {
+        let bytes = stats.total_size as u64;
+        let keys = stats.write.total_op_count() as u64;
+        self.request.observe_scan(
+            bytes.saturating_sub(self.bytes),
+            keys.saturating_sub(self.keys),
+        );
+        self.bytes = bytes;
+        self.keys = keys;
+    }
+}
+
 impl<S: Store> TikvStorage<S> {
+    fn observe_scan_progress(&mut self) {
+        if let Some(progress) = &mut self.scan_progress {
+            progress.entries += 1;
+            if progress.entries % 256 == 0 {
+                let mut stats = self.cf_stats_backlog.clone();
+                stats.add(&self.store.incremental_get_statistics());
+                if let Some(scanner) = &self.scanner {
+                    stats.add(&scanner.statistics());
+                }
+                progress.report(&stats);
+            }
+        }
+    }
+
     pub fn new(store: S, check_can_be_cached: bool) -> Self {
         Self {
             store,
             scanner: None,
             cf_stats_backlog: Statistics::default(),
+            scan_progress: CopRequest::current().map(|request| ScanProgress {
+                request,
+                entries: 0,
+                bytes: 0,
+                keys: 0,
+            }),
             met_newer_ts_data_backlog: if check_can_be_cached {
                 NewerTsCheckState::NotMetYet
             } else {
@@ -99,6 +143,7 @@ impl<S: Store> Storage for TikvStorage<S> {
             .next_entry()
             .await
             .map_err(Error::from)?;
+        self.observe_scan_progress();
         let entry = match entry {
             Some((key, entry)) => {
                 let key = key
@@ -143,6 +188,7 @@ impl<S: Store> Storage for TikvStorage<S> {
             .incremental_get_entry(&Key::from_raw(&key), load_commit_ts)
             .await
             .map_err(Error::from)?;
+        self.observe_scan_progress();
         Ok(entry.map(move |entry| OwnedKvPairEntry {
             key,
             value: entry.value,
@@ -172,6 +218,11 @@ impl<S: Store> Storage for TikvStorage<S> {
             .add(&self.store.incremental_get_take_statistics());
         if let Some(scanner) = &mut self.scanner {
             self.cf_stats_backlog.add(&scanner.take_statistics());
+        }
+        if let Some(progress) = &mut self.scan_progress {
+            progress.report(&self.cf_stats_backlog);
+            progress.bytes = 0;
+            progress.keys = 0;
         }
         dest.add(&self.cf_stats_backlog);
         self.cf_stats_backlog = Statistics::default();

@@ -272,6 +272,7 @@ impl MeasuredSingleResponse {
 
 /// A batch response.
 pub struct MeasuredBatchResponse {
+    reservations: Vec<Box<dyn Send + Sync>>,
     max_batch_bytes: usize,
     pub batch_resp: BatchCommandsResponse,
     pub measures: Vec<GrpcRequestDuration>,
@@ -282,6 +283,7 @@ impl MeasuredBatchResponse {
     pub fn new(resp: MeasuredSingleResponse, max_batch_bytes: usize) -> Self {
         let mut v = Self {
             max_batch_bytes,
+            reservations: Vec::new(),
             batch_resp: Default::default(),
             measures: Vec::with_capacity(GRPC_MSG_MAX_BATCH_SIZE),
             estimated_bytes: 0,
@@ -310,6 +312,7 @@ impl MeasuredBatchResponse {
             self.estimated_bytes = self.estimated_bytes.saturating_add(resp.estimated_bytes());
         }
         self.batch_resp.mut_request_ids().push(resp.id);
+        self.reservations.extend(resp.resp.take_reservation());
         self.batch_resp.mut_responses().push(resp.resp.consume());
         self.measures.push(resp.measure);
     }
@@ -325,6 +328,7 @@ impl From<BatchCommandsResponse> for MeasuredBatchResponse {
         }
         Self {
             max_batch_bytes: 0,
+            reservations: Vec::new(),
             batch_resp,
             measures: Vec::new(),
             estimated_bytes: estimated_size,

@@ -530,6 +530,25 @@ Keyspace fairness and admission:
   `KeyspaceInnerQueue` orders tasks inside the selected keyspace. The default
   policy preserves Yatp-style multilevel priority. The HTTP coprocessor worker
   selects FIFO for ready task slices, without query-history demotion.
+- `readpool.unified.keyspace-fairness.cop.mode` controls Cop isolation within
+  each selected keyspace. The startup modes are `off` (default), `observe`
+  (sample with existing scheduling), and `enforce`. Both active modes require
+  the unified keyspace-fair pool. Worker instances have a separate setting.
+  Requests enter a bounded probe class until thread CPU, scanned bytes or key
+  operations establish their cost. All heavy digests share one budget.
+- When all three classes are ready, their initial CPU weights are 22.5% normal,
+  12.5% probe and 65% heavy. Each can use idle CPU. Sustained normal queue delay
+  reduces heavy's weight to a floor of 25%. Setting `initial-heavy-cpu-percent`
+  and `min-heavy-cpu-percent` to the same value fixes its contention weight.
+  Each digest retains the local pool's
+  multilevel scheduling. Transactional reads share the normal CPU class and a
+  portion of the per-keyspace admission capacity is reserved for non-Cop work.
+- Local scanner admission follows snapshot routing. Offloaded requests retain
+  their ingress and buffer reservations while waiting on HTTP. A network
+  fallback reacquires a local execution slot. Inspect `tikv_cop_fairness_*`
+  by pool and class for reservations, CPU, queue delay and changes in membership.
+  Thresholds and caps are startup settings and require calibration per instance
+  size before rollout.
 - `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
   Virtual time is measured in microseconds and is charged by the read-pool
   execution path, not by queue pop itself.

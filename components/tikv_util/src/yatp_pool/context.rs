@@ -37,6 +37,7 @@ enum YatpDispatchTlsState {
 
 /// Optional dispatch information available before `Runner::handle` starts.
 pub(super) struct YatpDispatchPrepareContext {
+    pub(super) cop_dispatch: Option<super::cop_queue::Dispatch>,
     /// Number of task slices dispatched ahead of this task while it waited in
     /// the fair queue.
     pub fair_queue_waited_task_slices: Option<u64>,
@@ -46,6 +47,7 @@ pub(super) struct YatpDispatchPrepareContext {
 
 /// Information associated with the current task dispatch on a YATP worker.
 pub struct YatpDispatchContext {
+    cop_dispatch: Option<super::cop_queue::Dispatch>,
     /// When the task was scheduled into the YATP queue for this dispatch.
     ///
     /// This has the same semantics as `Extras::schedule_time`: it records the
@@ -89,6 +91,7 @@ impl YatpDispatchContext {
             let mut ctx = YatpDispatchContext {
                 schedule_time,
                 dispatch_start_time: Instant::now(),
+                cop_dispatch: None,
                 fair_queue_waited_task_slices: None,
                 fair_queue_group: None,
             };
@@ -96,6 +99,7 @@ impl YatpDispatchContext {
                 Some(YatpDispatchTlsState::Prepare(p)) => {
                     ctx.fair_queue_waited_task_slices = p.fair_queue_waited_task_slices;
                     ctx.fair_queue_group = p.fair_queue_group;
+                    ctx.cop_dispatch = p.cop_dispatch;
                 }
                 Some(YatpDispatchTlsState::Context(_)) => {
                     debug_assert!(false, "YATP task dispatch must not be nested");
@@ -107,6 +111,16 @@ impl YatpDispatchContext {
                 .replace(YatpDispatchTlsState::Context(ctx));
         });
         YatpDispatchContextGuard
+    }
+
+    /// Charges the existing thread CPU sample to the dispatched scheduling
+    /// entities.
+    pub fn account_cop_cpu(cpu: Duration) {
+        Self::with_tls(|ctx| {
+            if let Some(charge) = ctx.and_then(|c| c.cop_dispatch.as_ref()) {
+                charge.account(cpu);
+            }
+        });
     }
 
     /// Runs `f` with the task dispatch context installed on the current thread.
@@ -215,6 +229,7 @@ mod tests {
         YatpDispatchContext::with_tls(|ctx| assert!(ctx.is_none()));
 
         YatpDispatchContext::prepare(YatpDispatchPrepareContext {
+            cop_dispatch: None,
             fair_queue_waited_task_slices: Some(0),
             fair_queue_group: Some(KeyspaceGroupKey::Lane(3)),
         });

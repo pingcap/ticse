@@ -424,6 +424,17 @@ stage timeout and `batch_timeout`.
 
 ### Optional keyspace fair execution
 
+Set `coprocessor-fairness.cop.mode` to `observe` for classification metrics
+or `enforce` for class admission and scheduling. Both require
+`coprocessor-fairness.enabled`. The V1 receiver charges a bounded prefix before
+identifying a request. Body and response charges follow the last byte view.
+Within each keyspace, one heavy class covers every identified expensive digest.
+Admission rotates waiting digests and the YATP leaf preserves FIFO for each
+digest. Class limits protect waiting slots, executions and controllable bytes
+independently. A group-full HTTP 503 carries `x-tikv-cop-group-busy`. Updated
+TiKV DAG dispatchers allow two retries within the original deadline and then
+return ServerIsBusy. Older clients retain their existing 503 behavior.
+
 `coprocessor-fairness.enabled` is a startup-only switch, default off. When on,
 snapshot construction, IA prefetch, coprocessor execution and response encoding
 run in one request on the worker-owned `cop-worker` YATP pool. HTTP IO, initial
