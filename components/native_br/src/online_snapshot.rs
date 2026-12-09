@@ -1637,7 +1637,8 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
                     let path = crate::backup::packed_backup_prefixed(
                         &dfs.get_prefix(),
                         &format!(
-                            "online/{}/{backup_ts:020}-{attempt_id}.packed.meta",
+                            "online/{}{}/{backup_ts:020}-{attempt_id}.packed.meta",
+                            cfg.online_pack_trigger.directory_prefix(),
                             keyspace.get_id()
                         ),
                     );

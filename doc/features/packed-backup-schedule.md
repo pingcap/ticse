@@ -123,8 +123,9 @@ published backups through the packed-backup catalog below.
 need. A lower bound older than 72 hours triggers a historical DFS scan.
 
 Online packs publish one manifest per keyspace at
-`<dfs-prefix>/packed_backup/online/<keyspace_id>/<backup_ts:020>-<attempt_uuid>.packed.meta`.
-The filename contains the full PD TSO padded to 20 digits and the attempt UUID.
+`<dfs-prefix>/packed_backup/online/<manual|scheduled>/<keyspace_id>/<backup_ts:020>-<attempt_uuid>.packed.meta`.
+The trigger selects the `manual` or `scheduled` directory. The filename contains
+the full PD TSO padded to 20 digits and the attempt UUID.
 
 The scheduler starts an independent background scan of the online prefix,
 downloading only manifests whose `backup_ts` is within the last 72 hours. Catalog

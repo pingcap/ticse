@@ -437,7 +437,7 @@ flushed before publication. The resolver enforces its deadline while joining
 shard tasks and aborts and drains them on failure before engine/cache teardown;
 an in-progress synchronous operation may extend that drain past the deadline.
 Each keyspace publishes its independent manifest at
-`packed_backup/online/<keyspace_id>/<backup_ts:020>-<attempt_uuid>.packed.meta` under the DFS
+`packed_backup/online/<manual|scheduled>/<keyspace_id>/<backup_ts:020>-<attempt_uuid>.packed.meta` under the DFS
 prefix. The filename uses the full shared PD TSO, so keyspace-local listings
 sort by backup time. The attempt UUID also owns the GC leases, isolating cleanup
 and publication across concurrent attempts. Its `safe_ts` equals `backup_ts` and

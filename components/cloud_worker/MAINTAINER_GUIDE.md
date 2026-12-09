@@ -1123,7 +1123,7 @@ partially successful batch can contain the following array.
     "backup": {
       "cluster_id": 42, "backup_ts": 100, "safe_ts": 100, "resolved_ts": 100,
       "keyspace_name": "ks1", "engine_size": 4096, "keyspace_size": 4096,
-      "path": "bucket/packed_backup/online/7/00000000000000000100-392bf023-bb26-40ed-a881-b57b6438ee56.packed.meta"
+      "path": "bucket/packed_backup/online/manual/7/00000000000000000100-392bf023-bb26-40ed-a881-b57b6438ee56.packed.meta"
     }
   },
   {"status": "failed", "keyspace_name": "ks2", "error": "source keyspace metadata changed during online pack"}

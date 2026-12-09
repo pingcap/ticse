@@ -21,7 +21,7 @@ use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use kvengine::dfs::Dfs;
 use kvenginepb::PackedBackup;
-use native_br::backup::ONLINE_PACKED_BACKUP_PREFIX;
+use native_br::{backup::ONLINE_PACKED_BACKUP_PREFIX, packing::OnlinePackTrigger};
 use pd_client::PdClient;
 use protobuf::Message;
 use serde::{Deserialize, Serialize};
@@ -253,7 +253,10 @@ pub(super) async fn latest(br: &NativeBrManager, id: u32) -> Result<PackedBackup
 /// Parse published online manifest names; ignore temporary and unrelated
 /// objects.
 fn manifest_identity(relative_key: &str) -> Option<(u32, u64)> {
-    let (keyspace, filename) = relative_key.split_once('/')?;
+    let key = OnlinePackTrigger::ALL
+        .iter()
+        .find_map(|trigger| relative_key.strip_prefix(trigger.directory_prefix()))?;
+    let (keyspace, filename) = key.split_once('/')?;
     let (ts, attempt) = filename.strip_suffix(".packed.meta")?.split_once('-')?;
     uuid::Uuid::parse_str(attempt).ok()?;
     if ts.len() != 20 || !ts.bytes().all(|b| b.is_ascii_digit()) {
@@ -303,7 +306,12 @@ impl Catalog {
             vec![ONLINE_PACKED_BACKUP_PREFIX.to_owned()]
         } else {
             ids.iter()
-                .map(|id| format!("{ONLINE_PACKED_BACKUP_PREFIX}{id}/"))
+                .flat_map(|id| {
+                    OnlinePackTrigger::ALL.map(|trigger| {
+                        let dir = trigger.directory_prefix();
+                        format!("{ONLINE_PACKED_BACKUP_PREFIX}{dir}{id}/")
+                    })
+                })
                 .collect()
         };
         for scan_prefix in prefixes {
@@ -719,10 +727,16 @@ mod tests {
 
     impl CatalogDfs {
         fn publish(&self, keyspace_id: u32, backup_ts: u64) -> String {
-            self.publish_attempt(keyspace_id, backup_ts, 0)
+            self.publish_attempt("manual/", keyspace_id, backup_ts, 0)
         }
 
-        fn publish_attempt(&self, keyspace_id: u32, backup_ts: u64, attempt: u128) -> String {
+        fn publish_attempt(
+            &self,
+            dir: &str,
+            keyspace_id: u32,
+            backup_ts: u64,
+            attempt: u128,
+        ) -> String {
             let packed = PackedBackup {
                 keyspace_id,
                 backup_ts,
@@ -733,7 +747,7 @@ mod tests {
             };
             let attempt = uuid::Uuid::from_u128(attempt);
             let key = format!(
-                "catalog/{ONLINE_PACKED_BACKUP_PREFIX}{keyspace_id}/{backup_ts:020}-{attempt}.packed.meta"
+                "catalog/{ONLINE_PACKED_BACKUP_PREFIX}{dir}{keyspace_id}/{backup_ts:020}-{attempt}.packed.meta"
             );
             self.objects
                 .lock()
@@ -841,14 +855,14 @@ mod tests {
             .unwrap()
             .insert(old, Bytes::from_static(b"old corrupt manifest"));
         let boundary_key = dfs.publish(1, cutoff);
-        dfs.publish(2, recent);
+        dfs.publish_attempt("scheduled/", 2, recent, 0);
         dfs.publish(10, recent);
         for key in [
-            "1/invalid.packed.meta",
-            "1/18446744073709551615.packed.meta",
-            "1/18446744073709551615-invalid.packed.meta",
-            "1/nested/00000000000000000999.packed.meta",
-            "1/00000000000000000000.tmp",
+            "manual/1/invalid.packed.meta",
+            "manual/1/18446744073709551615.packed.meta",
+            "manual/1/18446744073709551615-invalid.packed.meta",
+            "manual/1/nested/00000000000000000999.packed.meta",
+            "manual/1/00000000000000000000.tmp",
         ] {
             dfs.objects.lock().unwrap().insert(
                 format!("catalog/{ONLINE_PACKED_BACKUP_PREFIX}{key}"),
@@ -1010,7 +1024,7 @@ mod tests {
         let old = tso(now - chrono::Duration::days(4));
         let recent = tso(now - chrono::Duration::hours(1));
         dfs.publish(1, older);
-        dfs.publish(1, old);
+        dfs.publish_attempt("scheduled/", 1, old, 0);
         dfs.publish(1, recent);
         let other = dfs.publish(2, old);
         let (mut br, _dir) = super::super::tests::new_test_br_manager("1h");
@@ -1137,11 +1151,11 @@ mod tests {
                 result = &mut scan => panic!("history scan must pause: {}", result.is_ok()),
                 () = dfs.read_started.notified() => {},
             }
-            // The scan has listed its last page. Publish two attempts for a
-            // restore point that can only be discovered through the live catalog.
+            // The scan has listed the manual directory. Publish two manual
+            // attempts that it can only discover through the live catalog.
             let live_ts = tso(now);
             record_publication(&br, &dfs, 1, live_ts).await;
-            let live_key = dfs.publish_attempt(1, live_ts, 1);
+            let live_key = dfs.publish_attempt("manual/", 1, live_ts, 1);
             let backup = load(dfs.as_ref(), live_key.clone(), (1, live_ts))
                 .await
                 .unwrap();

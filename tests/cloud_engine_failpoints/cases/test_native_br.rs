@@ -2759,7 +2759,7 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
     let broken_key = backup::packed_backup_prefixed(
         &dfs.get_prefix(),
         &format!(
-            "online/999/{broken_ts:020}-{}.packed.meta",
+            "online/manual/999/{broken_ts:020}-{}.packed.meta",
             uuid::Uuid::new_v4()
         ),
     );
@@ -2864,7 +2864,7 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
             dfs.get_storage_name(),
             native_br::backup::packed_backup_prefixed(
                 &dfs.get_prefix(),
-                &format!("online/{keyspace_id}/{:020}-", backup.backup_ts),
+                &format!("online/manual/{keyspace_id}/{:020}-", backup.backup_ts),
             ),
         );
         let suffix = backup.path.strip_prefix(&prefix).unwrap();
@@ -2957,7 +2957,7 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
         let prefix = native_br::backup::packed_backup_prefixed(
             &dfs.get_prefix(),
             &format!(
-                "online/{}/{:020}-",
+                "online/manual/{}/{:020}-",
                 manifest.keyspace_id, manifest.backup_ts
             ),
         );

@@ -2557,9 +2557,9 @@ fn test_online_pack_concurrent_attempts_keep_independent_leases_and_manifests(
                     .remove_keyspace_service_safe_point(1, "probe".to_owned()),
             )
             .unwrap();
-            assert!(
-                minimum < ts,
-                "outer attempt must retain its earlier GC protection"
+            assert_eq!(
+                minimum, ts,
+                "the outer lease must still protect the shared backup timestamp"
             );
             *self.backup.lock().unwrap() = Some(backup);
         }
@@ -2803,7 +2803,10 @@ fn test_online_pack_rejects_restore_shard_after_timestamp_selection(
     use cloud_encryption::MasterKey;
     use native_br::{
         online_snapshot::pack_backups_from_online_snapshot_with_cfg,
-        packing::{PackBackupStep, PackConfig, ReportPackBackupStepTrait, RestorePackEnv},
+        packing::{
+            OnlinePackTrigger, PackBackupStep, PackConfig, ReportPackBackupStepTrait,
+            RestorePackEnv,
+        },
     };
     use test_pd_client::TestPdControlServer;
 
@@ -2862,6 +2865,7 @@ fn test_online_pack_rejects_restore_shard_after_timestamp_selection(
     };
     let work = TempDir::new().unwrap();
     let pack_config = PackConfig {
+        online_pack_trigger: OnlinePackTrigger::Scheduled,
         dfs: dfs.cfg.clone(),
         security,
         data_dir: Some(work.path().to_owned()),
@@ -2883,7 +2887,7 @@ fn test_online_pack_rejects_restore_shard_after_timestamp_selection(
     .result
     .unwrap();
     let content_dfs = new_dfs_from_config(dfs.cfg.clone());
-    let prefix = "packed_backup/online/1/";
+    let prefix = "packed_backup/online/scheduled/1/";
     let before = content_dfs
         .list_objects("", Some(prefix), None)
         .unwrap()
