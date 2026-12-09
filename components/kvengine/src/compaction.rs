@@ -1652,22 +1652,15 @@ impl Engine {
         states.put(Arc::new(gc_states));
     }
 
-    /// Applies ordered Watch changes. The first valid response resets the
-    /// cache; readers may observe missing scopes or a partially applied
-    /// response. PD is authoritative: later changes replace earlier values even
-    /// when their safe points decrease.
-    pub fn apply_gc_states_changes(&self, reset: bool, changes: Vec<txn_types::GcStateChange>) {
+    /// Applies ordered Watch changes to the affected scopes. Readers may
+    /// observe a partially applied response. Later PD changes replace earlier
+    /// values even when their safe points decrease.
+    pub fn apply_gc_states_changes(&self, changes: Vec<txn_types::GcStateChange>) {
         use txn_types::GcStateChange::{Removed, Upsert};
 
         let GcStatesCache::Watch(states) = &self.cluster_gc_states else {
             panic!("GC state changes require Watch mode");
         };
-        if reset {
-            // Remove historical scopes but retain capacity for the immediate reload;
-            // shrinking here would force reallocation. Clear locks one shard at a time.
-            states.clear();
-            fail_point!("kvengine_gc_states_after_reset");
-        }
         for change in changes {
             match change {
                 Upsert(state) => {

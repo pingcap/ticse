@@ -388,15 +388,8 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
         b"version-20"
     );
 
-    // A reconnected stream publishes null before default's independent state.
-    engine.apply_gc_states_changes(
-        true,
-        vec![
-            Upsert(gc_state(NULL_KEYSPACE_ID, false, 90)),
-            Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 10)),
-        ],
-    );
-    engine.apply_gc_states_changes(true, vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
+    // An incremental watch can receive null before default's independent state.
+    engine.apply_gc_states_changes(vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
 
     // Execute and apply real compaction while default is still unknown.
     let compact = |sequence| {
@@ -421,10 +414,7 @@ fn test_gc_watch_default_compaction_preserves_versions_until_its_state_arrives()
     drop(snap);
 
     // Default's own safe point authorizes normal reclamation once it advances.
-    engine.apply_gc_states_changes(
-        false,
-        vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 100))],
-    );
+    engine.apply_gc_states_changes(vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 100))]);
     compact(102);
     let snap = shard.new_snap_access();
     assert!(snap.get(WRITE_CF, &key.as_ref(), 50).unwrap().is_empty());
