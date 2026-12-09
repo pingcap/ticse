@@ -218,6 +218,27 @@ impl<C: PdMocker + Send + Sync + 'static> Pd for PdMock<C> {
         })
     }
 
+    fn watch_gc_states(
+        &mut self,
+        ctx: RpcContext<'_>,
+        req: WatchGcStatesRequest,
+        mut sink: ServerStreamingSink<WatchGcStatesResponse>,
+    ) {
+        let Some(response) = self
+            .case
+            .as_ref()
+            .and_then(|case| case.watch_gc_states(&req))
+        else {
+            grpcio::unimplemented_call!(ctx, sink);
+            return;
+        };
+        ctx.spawn(async move {
+            if sink.send((response, WriteFlags::default())).await.is_ok() {
+                let _ = sink.close().await;
+            }
+        });
+    }
+
     fn get_members(
         &mut self,
         ctx: RpcContext<'_>,
