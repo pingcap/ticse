@@ -20,6 +20,8 @@ use memmap2::Mmap;
 use quick_cache::sync::GuardResult;
 use schema::schema::StorageClass;
 
+pub use super::file_retry::FileRange;
+pub(super) use super::file_retry::{FillOrigin, read, read_at};
 use crate::{
     error::IoContext,
     ia::{ia_file::IaMmapSource, types::FileSegmentIdent},
@@ -87,8 +89,24 @@ pub trait File: std::any::Any + Sync + Send {
     /// `read` reads the data at given offset.
     fn read(&self, off: u64, length: usize) -> table::Result<Bytes>;
 
+    /// `read_async` is async version of `read`.
+    async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
+        self.read(off, length)
+    }
+
     /// `read_at` reads the data to the buffer.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()>;
+
+    /// `read_at_async` is async version of `read_at`.
+    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
+        self.read_at(buf, offset)
+    }
+
+    /// Tries a local read on an async-backed file. A miss leaves remote IO to
+    /// the caller. Implementations must propagate actual local IO errors.
+    fn try_read_cached(&self, _buf: &mut [u8], _offset: u64) -> table::Result<bool> {
+        Ok(false)
+    }
 
     fn read_all(&self) -> table::Result<Bytes> {
         self.read(0, self.size() as usize)
@@ -111,16 +129,6 @@ pub trait File: std::any::Any + Sync + Send {
         self.read_table_meta(off, footer_length)
     }
 
-    /// `read_async` is async version of `read`.
-    async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
-        self.read(off, length)
-    }
-
-    /// `read_at_async` is async version of `read_at`.
-    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
-        self.read_at(buf, offset)
-    }
-
     /// `expire_open_file` closes the file if it's idle for a long time.
     ///
     /// It will be reopened and cached on next read.
@@ -133,14 +141,14 @@ pub trait File: std::any::Any + Sync + Send {
     /// Deprecated. Recommend to use mmap2 instead.
     fn mmap(&self) -> table::Result<MmapData>;
 
-    /// Create a memory-map of the whole file.
-    /// The memory-map is valid even if the file is dropped, closed or removed.
-    fn mmap2(&self) -> table::Result<Bytes>;
-
     /// TODO: Remove. We should provide this method on `IaFile` only.
     async fn mmap_async(&self) -> table::Result<MmapData> {
         self.mmap()
     }
+
+    /// Create a memory-map of the whole file.
+    /// The memory-map is valid even if the file is dropped, closed or removed.
+    fn mmap2(&self) -> table::Result<Bytes>;
 
     /// Mmaps a range of this file, returning both the `Bytes` and a guard.
     ///
@@ -426,12 +434,15 @@ impl InMemFile {
 
     #[cfg(any(test, feature = "testexport"))]
     pub async fn new_async(id: u64, data: Bytes) -> Self {
-        let size = data.len() as u64;
+        Self::new_async_only(id, data)
+    }
+
+    /// Creates a test file that only serves data reads through the async API.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn new_async_only(id: u64, data: Bytes) -> Self {
         Self {
-            id,
-            data,
-            size,
             is_sync: false,
+            ..Self::new(id, data)
         }
     }
 
@@ -474,29 +485,31 @@ impl File for InMemFile {
         self.read_inner(off, length)
     }
 
+    #[cfg(any(test, feature = "testexport"))]
+    #[inline]
+    async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
+        #[cfg(test)]
+        debug_assert!(!self.is_sync);
+        self.read_inner(off, length)
+    }
+
     #[inline]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
         debug_assert!(self.is_sync);
         self.read_at_inner(buf, offset)
     }
 
+    #[cfg(any(test, feature = "testexport"))]
+    #[inline]
+    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
+        #[cfg(test)]
+        debug_assert!(!self.is_sync);
+        self.read_at_inner(buf, offset)
+    }
+
     fn read_table_meta(&self, off: u64, length: usize) -> table::Result<Bytes> {
         // Skip the `is_sync` checking.
         self.read_inner(off, length)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
-        debug_assert!(!self.is_sync);
-        self.read_inner(off, length)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
-        debug_assert!(!self.is_sync);
-        self.read_at_inner(buf, offset)
     }
 
     fn mmap(&self) -> table::Result<MmapData> {

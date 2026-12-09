@@ -22,9 +22,9 @@ Instant backup
 
 New path:
 Ensure source keyspace Region boundaries
--> Install the source RestoreShard fence
--> Choose branch_ts and register its GC safe point
 -> Establish the attempt deadline
+-> Install the source RestoreShard fence
+-> Choose branch_ts and register it as the source service GC safe point
 -> Install source schedule=deny
 -> Snapshot operators, scan source Regions, drain relevant operators, and rescan
 -> Install target schedule=deny guard
@@ -63,12 +63,12 @@ For each one-to-one source/target Region pair, `tikv-api` attempts to place targ
 - **Target Region**: a Region that covers the corresponding range in the target keyspace.
 - **Inner range**: a key range with the API v2 keyspace prefix removed.
 - **branch_ts**: the single logical timestamp represented by a completed branch.
-- **Attempt**: one complete `tikv-api` execution from selecting `branch_ts` through successful finalization. Snapshots, the prepared Store set, the temporary engine, and range progress are not persisted as recoverable state. The deployment control plane may publish the target only after the attempt reports success.
+- **Attempt**: one complete `tikv-api` execution from source preparation through finalization. Snapshots, the prepared Store set, the temporary engine, and range progress are not persisted as recoverable state. The deployment control plane may publish the target only after the attempt reports success.
 - **Capture time**: the physical time at which one Region snapshot is created. Different Regions may have different capture times.
 - **Completeness barrier**: proof that every transaction whose final `commit_ts <= branch_ts` is represented at capture time by authoritative outcome evidence: a commit/rollback write record, or the complete async-commit lock set from which the outcome is derived. It also prevents a new outcome at or below the boundary from being established after the barrier. This design uses TiKV's existing Store-level backup-ts tracking to provide this proof.
-- **Branch deadline**: one in-memory attempt deadline created after the source
-  `RestoreShard` fence, `branch_ts`, and GC safe point, but before stable source
-  discovery and target preparation, and checked through final `RetainFiles`.
+- **Branch deadline**: one in-memory attempt deadline created after source
+  Region boundary preparation. It bounds timestamp selection and GC lease
+  acquisition and is checked through final `RetainFiles`.
   Cancellable Store requests and target split batches are capped by its
   remaining duration. Some long-running shared restore phases currently use
   cooperative phase/batch-boundary checks and can return after the deadline;
@@ -123,13 +123,13 @@ The new design uses these properties to obtain live shard state directly from so
                                 |
              ensure source keyspace Region boundaries
                                 |
+                    establish the attempt deadline
+                                |
                install the source RestoreShard fence
                                 |
                        select branch_ts T
                                 |
-               register GC safe point and branch job state
-                                |
-                    establish the attempt deadline
+              register T as the source service GC safe point
                                 |
                     install source schedule=deny
                                 |
@@ -222,14 +222,18 @@ The online branch reuses the Store-level barrier from native BR:
 
 ```text
 update_max_ts(T)
--> replace_backup_ts(T)
--> wait_old_backup_ts_released(T)
+-> replace_backup_ts(T.next())
+-> wait_old_backup_ts_released(T.next())
 -> create a stable SnapAccess
 ```
 
-Before checking its commit timestamp, a transaction obtains a reference-counted `TrackedBackupTs`. The max-ts and backup-ts checks push normal 2PC commit, async-commit, and 1PC paths to the new boundary. A transaction already allowed to commit before `T` retains the old marker until the Raft command that makes its outcome authoritative has been applied. For normal 2PC and 1PC this produces the write record; for async commit, successful prewrite applies the complete lock state whose `min_commit_ts` values determine the final commit timestamp, even if the primary write record has not been materialized yet. Waiting for every old marker to be released closes the window in which either form of outcome evidence could otherwise be missed between timestamp selection and Raft apply.
+A normal primary may commit at its marker, including when another TSO group allocates exactly `T`. Preparing with `T.next()` drains markers through `T` and makes later primary commits use a timestamp above `T`.
 
-`tikv-api` lazily prepares only the current leader Store. Before accepting a snapshot, it must install `T` on that Store, wait for old transactions to finish applying, and then create a stable `SnapAccess`. After the barrier succeeds, `tikv-api` records the Store within the attempt. If leadership transfers to another Store that was already known when the fence was acquired, it prepares that Store before retrying capture. This also covers a peer added during capture on an initially known Store and then elected leader. A newly registered Store instead triggers the conservative whole-attempt retry described below.
+Before checking its commit timestamp, a transaction obtains a reference-counted `TrackedBackupTs`. The max-ts and backup-ts checks push normal 2PC commit, async-commit, and 1PC paths to the new boundary. A transaction already allowed to commit at or below `T` retains the old marker until the Raft command that makes its outcome authoritative has been applied. For normal 2PC and 1PC this produces the write record; for async commit, successful prewrite applies the complete lock state whose `min_commit_ts` values determine the final commit timestamp, even if the primary write record has not been materialized yet. Waiting for every old marker to be released closes the window in which either form of outcome evidence could otherwise be missed between timestamp selection and Raft apply.
+
+`tikv-api` lazily prepares only the current leader Store. Before accepting a snapshot, it must install the commit lower bound `T.next()` on that Store, wait for old transactions to finish applying, and then create a stable `SnapAccess`. After the barrier succeeds, `tikv-api` records the Store within the attempt. If leadership transfers to another Store that was already known when the fence was acquired, it prepares that Store before retrying capture. This also covers a peer added during capture on an initially known Store and then elected leader. A newly registered Store instead triggers the conservative whole-attempt retry described below.
+
+A Store starting after the membership scan advances its commit lower bound with a fresh default-group TSO after PD confirms registration and before Raft starts. Online pack selects `T` from the same group before scanning Store membership, so the new lower bound exceeds `T` even if the Store registers after publication.
 
 `replace_backup_ts` advances a Store's backup-ts boundary monotonically. After a Store successfully completes the wait for `T`, a later, larger backup-ts can only strengthen the condition; it cannot invalidate the completed barrier. The prepared Store set recorded by `tikv-api` is therefore sufficient for subsequent capture.
 
@@ -430,11 +434,10 @@ backend grace-period configuration when admitting a job. The first version
 relies on the existing deletion grace and does not add a per-job DFS pin or
 lease.
 
-The deadline is created after the source `RestoreShard` fence, `branch_ts`, and
-source GC safe point are established, before source scheduling-guard
-installation, operator draining, target preparation, or the first accepted
-`SnapAccess`. It is intended to cover target
-split/placement, capture, lock resolution, flush, truncation, every
+After source Region boundary preparation, the worker establishes the attempt
+deadline. It bounds timestamp selection and GC lease acquisition and applies to
+scheduling-guard installation, operator draining, target split/placement,
+capture, lock resolution, flush, truncation, every
 `RestoreShard` retry, the second metadata-only source dump, and final
 retention. Cancellable Store requests and target split batches are bounded by
 the remaining time. Other shared restore operations currently check the

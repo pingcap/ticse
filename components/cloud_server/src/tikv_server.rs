@@ -33,7 +33,6 @@ use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
 };
 use fs2::FileExt;
-use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
@@ -144,7 +143,6 @@ const PD_WORKER_PENDING_CAPACITY: usize = 40960;
 // delayed resolve attempts.
 const TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY: usize = 64;
 
-const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 
@@ -416,28 +414,10 @@ impl TikvServer {
         let region_info_accessor = RegionInfoAccessor::new(coprocessor_host.as_mut().unwrap());
 
         // Initialize concurrency manager
-        let mut latest_ts = None;
-        for idx in 0..PD_CLIENT_RETRY_COUNT {
-            match block_on(pd_client.get_tso()) {
-                Ok(ts) => {
-                    latest_ts = Some(ts);
-                    break;
-                }
-                Err(e) => {
-                    warn!(
-                        "failed to get timestamp from PD, retry {} times, error: {}",
-                        idx + 1,
-                        e
-                    );
-                }
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        if latest_ts.is_none() {
-            panic!("failed to get timestamp from PD");
-        }
+        let latest_ts =
+            get_startup_tso(pd_client.as_ref()).expect("failed to get timestamp from PD");
         let concurrency_manager = ConcurrencyManager::new_with_config(
-            latest_ts.unwrap(),
+            latest_ts,
             (config.storage.max_ts.cache_sync_interval * LIMIT_VALID_TIME_MULTIPLIER).into(),
             config
                 .storage

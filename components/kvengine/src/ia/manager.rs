@@ -1063,6 +1063,21 @@ impl IaManagerCore {
         })
     }
 
+    /// Reads a validated range from local IA storage without starting a
+    /// download.
+    pub(super) fn try_read_cached(
+        &self,
+        ident: FileSegmentIdent,
+        read_at: &mut ReadAt<'_>,
+    ) -> Result<bool> {
+        let stats = ReadSegmentStatsCollector::new(ident);
+        let hit = self.read_segment_from_cache(ident, read_at)?.is_some();
+        if hit {
+            stats.hit();
+        }
+        Ok(hit)
+    }
+
     fn read_segment_from_cache(
         &self,
         ident: FileSegmentIdent,

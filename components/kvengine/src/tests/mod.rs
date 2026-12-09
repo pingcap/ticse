@@ -46,6 +46,32 @@ use crate::{
     *,
 };
 
+/// Selects whether a test read must complete synchronously or may fill a miss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadMode {
+    Sync,
+    Async,
+}
+
+impl ReadMode {
+    pub(crate) fn file(self, id: u64, bytes: Bytes) -> InMemFile {
+        match self {
+            Self::Sync => InMemFile::new(id, bytes),
+            Self::Async => InMemFile::new_async_only(id, bytes),
+        }
+    }
+
+    pub(crate) async fn read<T>(
+        self,
+        mut op: impl FnMut() -> table::Result<T>,
+    ) -> table::Result<T> {
+        match self {
+            Self::Sync => op(),
+            Self::Async => table::with_not_ready_retry(op).await,
+        }
+    }
+}
+
 const EXTRA_CF_KVENGINE_FUZZ_DURATION_ENV: &str = "CSE_EXTRA_CF_KVENGINE_FUZZ_DURATION";
 const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
 const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;
@@ -344,14 +370,24 @@ fn gc_state(id: u32, independent: bool, ts: u64) -> GcState {
 #[case(false)]
 #[case(true)]
 fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
-    use txn_types::{GcStateChange::Upsert, SYSTEM_KEYSPACE_ID};
+    use txn_types::{
+        GcStateChange::{Removed, Upsert},
+        SYSTEM_KEYSPACE_ID,
+    };
 
     let (engine, _) = new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
         opts.enable_watch_gc_states = watch;
     });
-    let publish = |states: Vec<GcState>| {
+    let publish = |states: Vec<GcState>, removed: &[u32]| {
         if watch {
-            engine.apply_gc_states_changes(true, states.into_iter().map(Upsert).collect());
+            engine.apply_gc_states_changes(
+                removed
+                    .iter()
+                    .copied()
+                    .map(Removed)
+                    .chain(states.into_iter().map(Upsert))
+                    .collect(),
+            );
         } else {
             engine.update_cluster_gc_states_cache(ClusterGcStates::new(
                 states
@@ -365,7 +401,7 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
     assert_eq!(engine.gc_keyspace_count(), 0);
     assert_eq!(engine.try_collect_gc_safe_points(0), Some(vec![]));
 
-    publish(vec![gc_state(NULL_KEYSPACE_ID, false, 0)]);
+    publish(vec![gc_state(NULL_KEYSPACE_ID, false, 0)], &[]);
     assert_eq!(engine.gc_keyspace_count(), 0);
     assert_eq!(engine.gc_states_cache_len(), 1);
     assert_eq!(
@@ -382,7 +418,7 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
         gc_state(SYSTEM_KEYSPACE_ID, true, 42),
         gc_state(5, true, 50),
     ];
-    publish(states.clone());
+    publish(states.clone(), &[NULL_KEYSPACE_ID]);
     assert_eq!(engine.try_collect_gc_safe_points(threshold), None);
     assert_eq!(engine.gc_keyspace_count(), 3);
     assert_eq!(engine.gc_states_cache_len(), 3);
@@ -392,7 +428,7 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
 
     // Raw metrics must not substitute the effective unified-GC boundary.
     states.push(gc_state(NULL_KEYSPACE_ID, false, 99));
-    publish(states);
+    publish(states, &[]);
     assert_eq!(engine.gc_keyspace_count(), 3);
     assert_eq!(engine.gc_states_cache_len(), 4);
     assert_eq!(
@@ -410,7 +446,10 @@ fn test_gc_safe_point_metric_reads_preserve_raw_scopes(#[case] watch: bool) {
         vec![(DEFAULT_KEYSPACE_ID, 0), (NULL_KEYSPACE_ID, 99)]
     );
 
-    publish(vec![]);
+    publish(
+        vec![],
+        &[DEFAULT_KEYSPACE_ID, SYSTEM_KEYSPACE_ID, 5, NULL_KEYSPACE_ID],
+    );
     assert_eq!(engine.gc_keyspace_count(), 0);
     assert_eq!(engine.gc_states_cache_len(), 0);
     assert_eq!(engine.try_collect_gc_safe_points(0), Some(vec![]));
@@ -439,35 +478,29 @@ fn test_gc_watch_default_requires_its_own_state() {
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         0
     );
-    engine.apply_gc_states_changes(true, vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
+    engine.apply_gc_states_changes(vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))]);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         0
     );
     assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 100);
 
-    engine.apply_gc_states_changes(
-        false,
-        vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10))],
-    );
+    engine.apply_gc_states_changes(vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10))]);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         100
     );
-    engine.apply_gc_states_changes(false, vec![Removed(DEFAULT_KEYSPACE_ID)]);
+    engine.apply_gc_states_changes(vec![Removed(DEFAULT_KEYSPACE_ID)]);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         0
     );
     // Known unified scopes retain their own value when null is absent.
-    engine.apply_gc_states_changes(
-        false,
-        vec![
-            Removed(NULL_KEYSPACE_ID),
-            Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10)),
-            Upsert(gc_state(2, false, 20)),
-        ],
-    );
+    engine.apply_gc_states_changes(vec![
+        Removed(NULL_KEYSPACE_ID),
+        Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10)),
+        Upsert(gc_state(2, false, 20)),
+    ]);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         10
@@ -477,7 +510,7 @@ fn test_gc_watch_default_requires_its_own_state() {
 }
 
 #[test]
-fn test_gc_watch_changes_preserve_order_and_reset_absent_scopes() {
+fn test_gc_watch_changes_preserve_order_and_untouched_scopes() {
     use txn_types::GcStateChange::{Removed, Upsert};
 
     let (engine, _) = new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
@@ -493,14 +526,11 @@ fn test_gc_watch_changes_preserve_order_and_reset_absent_scopes() {
             Instant::now(),
         ))
     };
-    engine.apply_gc_states_changes(
-        true,
-        vec![
-            state(1, true, 10),
-            state(NULL_KEYSPACE_ID, false, 30),
-            state(2, false, 0),
-        ],
-    );
+    engine.apply_gc_states_changes(vec![
+        state(1, true, 10),
+        state(NULL_KEYSPACE_ID, false, 30),
+        state(2, false, 0),
+    ]);
     assert_eq!(engine.get_gc_safe_point(1).into_inner(), 10);
     assert_eq!(engine.get_gc_safe_point(2).into_inner(), 30);
     assert_eq!(
@@ -510,37 +540,38 @@ fn test_gc_watch_changes_preserve_order_and_reset_absent_scopes() {
     assert_eq!(engine.get_gc_safe_point(3).into_inner(), 0);
     assert_eq!(engine.gc_safe_points_for_keyspaces([2, 3]), vec![(2, 0)]);
 
-    engine.apply_gc_states_changes(
-        false,
-        vec![state(1, true, 20), Removed(1), state(1, true, 25)],
-    );
+    engine.apply_gc_states_changes(vec![state(1, true, 20), Removed(1), state(1, true, 25)]);
     assert_eq!(engine.get_gc_safe_point(1).into_inner(), 25);
-    engine.apply_gc_states_changes(false, vec![Removed(1)]);
+    engine.apply_gc_states_changes(vec![Removed(1)]);
     assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
 
     // PD's latest received GC boundary wins, including decreases. A lower
     // transaction safe point must not suppress a later GC advance.
     for (gc, txn) in [(100, 120), (99, 130), (101, 119), (110, 140)] {
-        engine.apply_gc_states_changes(
-            false,
-            vec![Upsert(GcState::new(
-                1,
-                true,
-                gc.into(),
-                txn.into(),
-                vec![],
-                Instant::now(),
-            ))],
-        );
+        engine.apply_gc_states_changes(vec![Upsert(GcState::new(
+            1,
+            true,
+            gc.into(),
+            txn.into(),
+            vec![],
+            Instant::now(),
+        ))]);
         assert_eq!(engine.get_gc_safe_point(1).into_inner(), gc);
     }
-    // Reset discards absent scopes, and removals do not retain tombstones.
-    engine.apply_gc_states_changes(true, vec![state(4, true, 40)]);
-    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
-    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 0);
-    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 0);
+    engine.apply_gc_states_changes(vec![state(4, true, 40)]);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 110);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 30);
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 30);
     assert_eq!(engine.get_gc_safe_point(4).into_inner(), 40);
-    engine.apply_gc_states_changes(false, vec![Removed(4), state(4, true, 0)]);
+
+    // Removed scopes leave the cache. A later upsert can recreate one.
+    engine.apply_gc_states_changes(vec![
+        Removed(1),
+        Removed(2),
+        Removed(NULL_KEYSPACE_ID),
+        Removed(4),
+        state(4, true, 0),
+    ]);
     assert_eq!(engine.gc_safe_points_for_keyspaces([4, 5]), vec![(4, 0)]);
     assert_eq!(engine.gc_states_cache_len(), 1);
 }
