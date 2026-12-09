@@ -25,50 +25,18 @@ use crate::{
 /// Applies the DFS compaction route to the already-open engine.
 pub struct DfsConfigManager {
     engine: Engine,
-    require_https: bool,
 }
 
 impl DfsConfigManager {
-    /// Match online route updates to the transport selected at startup:
-    /// HTTPS with a configured CA, HTTP otherwise.
-    pub fn new(engine: Engine, require_https: bool) -> Self {
-        Self {
-            engine,
-            require_https,
-        }
+    /// Creates a manager for the running engine.
+    pub fn new(engine: Engine) -> Self {
+        Self { engine }
     }
 }
 
 impl ConfigManager for DfsConfigManager {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
         if let Some(ConfigValue::String(url)) = change.remove("remote_compactor_addr") {
-            if !url.is_empty() {
-                let uri = url.parse::<http::Uri>()?;
-                let (Some(scheme @ ("http" | "https")), Some(authority)) =
-                    (uri.scheme_str(), uri.authority())
-                else {
-                    return Err("dfs.remote-compactor-addr must be an absolute HTTP(S) URL".into());
-                };
-                if self.require_https && scheme == "http" {
-                    return Err(
-                        "dfs.remote-compactor-addr must use HTTPS when security.ca-path is set"
-                            .into(),
-                    );
-                }
-                if !self.require_https && scheme == "https" {
-                    return Err(
-                        "dfs.remote-compactor-addr must use HTTP when security.ca-path is empty"
-                            .into(),
-                    );
-                }
-                // URI parsing alone can treat an invalid port as absent. URL
-                // parsing checks the host and port, but accepts an empty port.
-                if authority.as_str().ends_with(':') {
-                    return Err("dfs.remote-compactor-addr must not specify an empty port".into());
-                }
-                url::Url::parse(&url)
-                    .map_err(|err| format!("invalid dfs.remote-compactor-addr: {err}"))?;
-            }
             self.engine.set_remote_compactor_addr(url);
         }
         Ok(())

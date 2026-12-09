@@ -2913,6 +2913,8 @@ impl TikvConfig {
             self.split.validate()?;
         }
         self.security.validate()?;
+        self.dfs
+            .validate_remote_compactor_addr(!self.security.ca_path.is_empty())?;
         self.import.validate()?;
         self.backup.validate()?;
         self.backup_stream.validate()?;

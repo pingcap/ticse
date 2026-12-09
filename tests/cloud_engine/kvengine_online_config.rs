@@ -116,6 +116,44 @@ fn test_online_compaction_route_is_applied_and_persisted() {
 }
 
 #[test]
+fn test_startup_compaction_route_matches_store_transport() {
+    let (mut cfg, dir) = TikvConfig::with_tmp().unwrap();
+    let path = dir.path().join("tikv.toml");
+    for (tls, route, valid) in [
+        (false, "", true),
+        (true, "", true),
+        (false, "http://worker:19000/compact?pool=blue", true),
+        (true, "https://worker:19000/compact", true),
+        (false, "/relative", false),
+        (false, "http://worker:70000/compact", false),
+        (false, "https://worker/compact", false),
+        (true, "http://worker/compact", false),
+    ] {
+        cfg.security = if tls {
+            test_util::new_security_cfg(None)
+        } else {
+            SecurityConfig::default()
+        };
+        cfg.dfs.remote_compactor_addr = route.to_owned();
+        cfg.write_to_file(&path).unwrap();
+        let mut loaded = TikvConfig::from_file(&path, None).unwrap();
+        let result = cloud_server::setup::normalize_and_validate_config(&mut loaded);
+        if valid {
+            result.unwrap();
+            assert_eq!(loaded.dfs.remote_compactor_addr, route);
+        } else {
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("dfs.remote-compactor-addr"),
+                "{}: {}",
+                route,
+                err
+            );
+        }
+    }
+}
+
+#[test]
 fn test_online_compaction_route_requires_https_with_ca() {
     use kvengine::{config_manager::DfsConfigManager, test_engine::new_test_engine};
     use tikv::config::{ConfigController, Module};
@@ -125,7 +163,7 @@ fn test_online_compaction_route_requires_https_with_ca() {
     cfg.security = test_util::new_security_cfg(None);
     cfg.validate().unwrap();
     let config_file = std::path::PathBuf::from(&cfg.cfg_path);
-    let manager = DfsConfigManager::new(engine.engine.clone(), !cfg.security.ca_path.is_empty());
+    let manager = DfsConfigManager::new(engine.engine.clone());
     let controller = ConfigController::new(cfg);
     controller.register(Module::Dfs, Box::new(manager));
     let key = "dfs.remote-compactor-addr";
