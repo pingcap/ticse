@@ -118,10 +118,6 @@ use crate::{
     },
 };
 
-/// Requests that need less than this amount of execution time are considered
-/// light and can finish without acquiring a concurrency permit.
-const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
-
 // Minimum interval between warning logs about additional CPU token checks.
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
 // Last warning log timestamp used to rate-limit warning log emission.
@@ -142,7 +138,6 @@ pub struct CpuThrottleMetricsContext {
 
 pub(crate) async fn run_with_cpu_token_check<T, F>(
     future: F,
-    semaphore: Option<&Semaphore>,
     runtime_check_handle: Option<Arc<CpuTokenHandle>>,
     observe_cpu: bool,
     resource_debug: bool,
@@ -177,16 +172,7 @@ where
             per_allocation_us,
         );
 
-        let (cpu_time, check_result) = if let Some(semaphore) = semaphore {
-            CpuObserveFuture::new(limit_concurrency(
-                check_future,
-                semaphore,
-                LIGHT_TASK_THRESHOLD,
-            ))
-            .await
-        } else {
-            CpuObserveFuture::new(check_future).await
-        };
+        let (cpu_time, check_result) = CpuObserveFuture::new(check_future).await;
 
         match check_result {
             Ok(inner_result) => (cpu_time, inner_result),
@@ -202,8 +188,6 @@ where
                 ));
             }
         }
-    } else if let Some(semaphore) = semaphore {
-        CpuObserveFuture::new(limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD)).await
     } else if observe_cpu {
         CpuObserveFuture::new(future).await
     } else {
@@ -509,9 +493,15 @@ pub struct Endpoint<E: Engine> {
     /// The thread pool to run Coprocessor requests.
     read_pool: ReadPoolHandle,
 
-    /// The pre-fairness global concurrency limiter for long coprocessor tasks.
-    /// It remains active on the non-fair YATP path to preserve existing
-    /// behavior, while the fair path uses its keyspace-aware task limiter.
+    /// The pre-fairness global concurrency limiter for streaming coprocessor
+    /// requests. It remains active on the non-fair YATP path to preserve
+    /// existing behavior, while the fair path uses its keyspace-aware task
+    /// limiter.
+    ///
+    /// Unary requests must not wait for this semaphore: a unary request may
+    /// already hold shared resources (e.g. an IA segment loading lock) when it
+    /// would wait for a permit, while a permit holder waits for that resource,
+    /// which deadlocks.
     semaphore: Option<Arc<Semaphore>>,
 
     /// The memory quota for coprocessor requests.
@@ -1465,7 +1455,6 @@ impl<E: Engine> Endpoint<E> {
     /// request interface of the `RequestHandler` to process the request and
     /// produce a result.
     async fn handle_unary_request_impl(
-        semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_dispatch_precharge_bytes: usize,
@@ -1648,7 +1637,6 @@ impl<E: Engine> Endpoint<E> {
         };
         let (cpu_time, deadline_res) = run_with_cpu_token_check(
             handle_request_future,
-            semaphore.as_deref(),
             runtime_check_handle,
             cpu_token_handle.is_some(),
             resource_debug,
@@ -1848,7 +1836,6 @@ impl<E: Engine> Endpoint<E> {
         let fair_global_cpu_gate_active =
             self.read_pool.uses_fair_global_cpu_gate() && poll_cpu_recorder.is_some();
         let future = Self::handle_unary_request_impl(
-            self.semaphore.clone(),
             tracker,
             r.handler_builder,
             remote_dispatch_precharge_bytes,
@@ -3361,10 +3348,12 @@ mod tests {
         fn report_write_stats(&self, _write_stats: WriteStats) {}
     }
 
+    /// Builds an endpoint over a unified YATP read pool. The returned
+    /// `ReadPool` must be kept alive while requests run on the endpoint.
     fn build_endpoint_with_unified_yatp(
         keyspace_fairness_enabled: bool,
         end_point_max_concurrency: usize,
-    ) -> Endpoint<BTreeEngine> {
+    ) -> (Endpoint<RocksEngine>, ReadPool) {
         let engine = TestEngineBuilder::new().build().unwrap();
         let read_pool_config = UnifiedReadPoolConfig {
             min_thread_count: 1,
@@ -3381,20 +3370,21 @@ mod tests {
             end_point_max_concurrency,
             ..Default::default()
         };
-        Endpoint::new(
+        let endpoint = Endpoint::new(
             &server_config,
             read_pool.handle(),
             ConcurrencyManager::new(1.into()),
             None,
             ResourceTagFactory::new_for_test(),
             Arc::new(SecurityManager::default()),
-        )
+        );
+        (endpoint, read_pool)
     }
 
     #[test]
     fn test_endpoint_uses_configured_concurrency_limit_without_fairness() {
         const MAX_CONCURRENCY: usize = 37;
-        let endpoint = build_endpoint_with_unified_yatp(false, MAX_CONCURRENCY);
+        let (endpoint, _read_pool) = build_endpoint_with_unified_yatp(false, MAX_CONCURRENCY);
         let semaphore = endpoint
             .semaphore
             .expect("non-fair YATP should retain the concurrency limiter");
@@ -3403,8 +3393,47 @@ mod tests {
 
     #[test]
     fn test_endpoint_bypasses_concurrency_limit_with_fairness() {
-        let endpoint = build_endpoint_with_unified_yatp(true, 37);
+        let (endpoint, _read_pool) = build_endpoint_with_unified_yatp(true, 37);
         assert!(endpoint.semaphore.is_none());
+    }
+
+    /// A unary request that runs past its first poll must not wait for a
+    /// concurrency permit, because it may hold resources that a permit holder
+    /// is waiting for (issue #7372).
+    #[test]
+    fn test_long_unary_request_does_not_wait_for_concurrency_permit() {
+        let (endpoint, _read_pool) = build_endpoint_with_unified_yatp(false, 1);
+        let semaphore = endpoint
+            .semaphore
+            .clone()
+            .expect("non-fair YATP should retain the concurrency limiter");
+        let permit = semaphore.try_acquire().unwrap();
+
+        let handler_builder = Box::new(|_, _: &_| {
+            Ok(
+                UnaryFixture::new_with_duration_yieldable(Ok(coppb::Response::default()), 250)
+                    .into_boxed(),
+            )
+        });
+        let resp_future = endpoint.handle_unary_request(ParseCopRequestResult {
+            req_tag: ReqTag::test,
+            req_ctx: ReqContextInner::default_for_test().into(),
+            remote_dispatch_precharge_bytes: 0,
+            handler_builder,
+        });
+        let (resp_tx, resp_rx) = mpsc::channel();
+        thread::scope(|s| {
+            s.spawn(move || resp_tx.send(block_on(resp_future)).unwrap());
+            let resp = resp_rx.recv_timeout(Duration::from_secs(10));
+            // Release the permit first so that a blocked request can finish and
+            // the scoped thread can be joined even if the assertion fails.
+            drop(permit);
+            let resp = resp
+                .expect("the unary request is blocked by the concurrency limiter")
+                .unwrap();
+            assert!(!resp.has_region_error(), "{:?}", resp);
+            assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+        });
     }
 
     fn build_endpoint_with_cpu_throttle(
@@ -3616,7 +3645,6 @@ mod tests {
                 .and_then(|limiter| limiter.get_limiter(keyspace_id))
         });
         let result = block_on(Endpoint::<E>::handle_unary_request_impl(
-            copr.semaphore.clone(),
             tracker,
             handler_builder,
             0,

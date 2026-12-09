@@ -577,10 +577,16 @@ Where it matters.
 
 ### Coprocessor concurrency compatibility
 `server.end-point-max-concurrency` retains the pre-fairness concurrency bound
-for the regular YATP read pool. Unary coprocessor work may run for up to 5ms
-without a permit; work that remains active after that must hold one of the
-configured permits. Streaming work acquires a permit before execution. The
-default permit count is the larger of the available CPU count and four.
+for streaming coprocessor work on the regular YATP read pool. Streaming work
+acquires a permit before execution. The default permit count is the larger of
+the available CPU count and four.
+
+Unary coprocessor work never waits for this semaphore. It used to acquire a
+permit only after 5ms of execution, but by then it may hold shared resources,
+such as an IA segment loading lock. If a permit holder then waits for that
+resource, neither side can progress, and the request deadline does not break
+the cycle (issue #7372). Streaming work does not have this problem because it
+acquires its permit before holding any other resource.
 
 When keyspace fairness is enabled, the endpoint does not install this
 process-global semaphore. The fair YATP path instead uses

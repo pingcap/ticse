@@ -4256,9 +4256,8 @@ impl<'a> PeerMsgHandler<'a> {
                 .inc();
         };
         let kv = &self.ctx.global.engines.kv;
-        // The wakeup hint is the min `max_ts` among files passing every static
-        // gate `find_file_gc_candidate_level` and `find_file_gc_candidate_l0`
-        // apply. `u64::MAX` means either no file qualifies, or the last
+        // The wakeup hint is the earliest safe point at which either candidate
+        // scan can find work. `u64::MAX` means either no file qualifies, or the last
         // scan parked the hint there after a stale-hint race; both mean nothing
         // to trigger. O(1) compare, no metadata walk. A refresh recomputes it
         // from the live layout.
