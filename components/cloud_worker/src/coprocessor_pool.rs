@@ -479,6 +479,8 @@ mod tests {
         assert_eq!(config.coprocessor_fairness.max_time_slice_us, 1000);
         assert!(config.coprocessor_fairness.use_wall_time);
         config.coprocessor_fairness.enabled = true;
+        config.coprocessor_fairness.cop.mode =
+            tikv_util::yatp_pool::cop_fairness::CopFairnessMode::Enforce;
         config.coprocessor_keyspace_metrics = true;
         let serialized = toml::to_string(&config).unwrap();
         assert!(serialized.contains("[coprocessor-fairness]"));

@@ -36,11 +36,33 @@ use serde::{Deserialize, Serialize};
 use crate::config::{ReadableDuration, ReadableSize};
 
 lazy_static::lazy_static! {
-    static ref EVENTS: IntCounterVec = register_int_counter_vec!("tikv_cop_fairness_events_total", "Cop admission and classification events", &["pool", "class", "event"]).unwrap();
-    static ref HELD: IntGaugeVec = register_int_gauge_vec!("tikv_cop_fairness_reserved", "Resources held by Cop requests in each class", &["pool", "class", "resource"]).unwrap();
-    static ref CPU: IntCounterVec = register_int_counter_vec!("tikv_cop_fairness_cpu_microseconds_total", "Thread CPU microseconds used by Cop requests", &["pool", "class"]).unwrap();
-    static ref QUEUE_WAIT: HistogramVec = register_histogram_vec!("tikv_cop_fairness_wait_seconds", "Time from admission to execution", &["pool","class"], prometheus::exponential_buckets(0.00001,4.0,12).unwrap()).unwrap();
-    pub(super) static ref HEAVY_SHARE: HistogramVec = register_histogram_vec!("tikv_cop_fairness_heavy_share", "Effective heavy CPU weight for active tenant control windows", &["pool"], vec![0.25,0.30,0.35,0.4,0.45,0.50,0.55,0.60,0.65]).unwrap();
+    static ref EVENTS: IntCounterVec = register_int_counter_vec!(
+        "tikv_cop_fairness_events_total",
+        "Cop admission and classification events",
+        &["pool", "class", "event"]
+    ).unwrap();
+    static ref HELD: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cop_fairness_reserved",
+        "Resources held by Cop requests in each class",
+        &["pool", "class", "resource"]
+    ).unwrap();
+    static ref CPU: IntCounterVec = register_int_counter_vec!(
+        "tikv_cop_fairness_cpu_microseconds_total",
+        "Thread CPU microseconds used by Cop requests",
+        &["pool", "class"]
+    ).unwrap();
+    static ref QUEUE_WAIT: HistogramVec = register_histogram_vec!(
+        "tikv_cop_fairness_wait_seconds",
+        "Time from admission to execution",
+        &["pool", "class"],
+        prometheus::exponential_buckets(0.00001, 4.0, 12).unwrap()
+    ).unwrap();
+    static ref HEAVY_SHARE: HistogramVec = register_histogram_vec!(
+        "tikv_cop_fairness_heavy_share",
+        "Effective heavy CPU weight for active tenant control windows",
+        &["pool"],
+        vec![0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.75, 0.87]
+    ).unwrap();
 }
 
 struct ClassMetrics {
@@ -350,9 +372,22 @@ impl History {
     }
 }
 
+#[derive(Default)]
+struct LastActivity(AtomicU64);
+impl LastActivity {
+    fn touch(&self, window: u64) {
+        self.0.fetch_max(window, Ordering::Relaxed);
+    }
+    fn expired(&self, window: u64) -> bool {
+        let last = self.0.load(Ordering::Relaxed);
+        last != 0 && window.saturating_sub(last) >= HISTORY_TTL.as_secs()
+    }
+}
+
 pub(super) struct Digest {
     pub(super) slot: u64,
     class: AtomicU8,
+    last_activity: LastActivity,
     pub(super) service: [Arc<AtomicI64>; 3],
     history: Mutex<History>,
 }
@@ -361,6 +396,7 @@ impl Digest {
         Self {
             slot,
             class: AtomicU8::new(Class::Probe as u8),
+            last_activity: Default::default(),
             service: Default::default(),
             history: Mutex::new(History::default()),
         }
@@ -397,7 +433,8 @@ impl Usage {
 }
 
 struct Tenant {
-    digests: Mutex<HashMap<SqlDigest, (Arc<Digest>, Instant)>>,
+    digests: Mutex<HashMap<SqlDigest, Arc<Digest>>>,
+    last_activity: LastActivity,
     usage: Mutex<[Usage; 3]>,
     pending: Mutex<ExecutionQueue>,
     live: AtomicU64,
@@ -408,6 +445,7 @@ impl Tenant {
     fn new() -> Self {
         Self {
             digests: Mutex::new(HashMap::new()),
+            last_activity: Default::default(),
             usage: Mutex::default(),
             pending: Mutex::default(),
             live: AtomicU64::new(0),
@@ -543,7 +581,7 @@ pub struct CopFairness {
     last_tenant_sweep: AtomicU64,
     metrics: [ClassMetrics; 3],
     next_id: AtomicU64,
-    tenants: Mutex<HashMap<u32, (Arc<Tenant>, Instant)>>,
+    tenants: Mutex<HashMap<u32, Arc<Tenant>>>,
     overflow: Arc<Tenant>,
     requests: DashMap<u64, Weak<CopRequest>>,
     prefixes: Arc<tokio::sync::Semaphore>,
@@ -552,6 +590,10 @@ pub struct CopFairness {
 const HISTORY_TTL: Duration = Duration::from_secs(120);
 
 impl CopFairness {
+    fn window(&self) -> u64 {
+        self.epoch.elapsed().as_secs().saturating_add(1)
+    }
+
     fn event(&self, class: Class, reason: &str) {
         EVENTS
             .with_label_values(&[&self.pool, class.name(), reason])
@@ -588,22 +630,20 @@ impl CopFairness {
     ) -> Option<Arc<CopRequest>> {
         let now = Instant::now();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let window = self.epoch.elapsed().as_secs().saturating_add(1);
+        let window = self.window();
         let tenant = {
             let mut tenants = self.tenants.lock();
             if !tenants.contains_key(&keyspace)
                 && tenants.len() >= self.config.max_keyspaces
                 && self.last_tenant_sweep.swap(window, Ordering::Relaxed) != window
             {
-                tenants.retain(|_, (t, at)| {
-                    Arc::strong_count(t) > 1 || now.duration_since(*at) < HISTORY_TTL
-                });
+                tenants.retain(|_, t| Arc::strong_count(t) > 1 || !t.last_activity.expired(window));
             }
             if tenants.len() < self.config.max_keyspaces || tenants.contains_key(&keyspace) {
-                let (t, at) = tenants
+                let t = tenants
                     .entry(keyspace)
-                    .or_insert_with(|| (Arc::new(Tenant::new()), now));
-                *at = now;
+                    .or_insert_with(|| Arc::new(Tenant::new()));
+                t.last_activity.touch(window);
                 Arc::clone(t)
             } else {
                 Arc::clone(&self.overflow)
@@ -618,8 +658,8 @@ impl CopFairness {
                     && entries.len() >= self.config.max_digests_per_keyspace
                     && tenant.last_digest_sweep.swap(window, Ordering::Relaxed) != window
                 {
-                    entries.retain(|_, (d, at)| {
-                        Arc::strong_count(d) > 1 || now.duration_since(*at) < HISTORY_TTL
+                    entries.retain(|_, d| {
+                        Arc::strong_count(d) > 1 || !d.last_activity.expired(window)
                     });
                 }
                 if entries.len() >= self.config.max_digests_per_keyspace
@@ -627,13 +667,13 @@ impl CopFairness {
                 {
                     return None;
                 }
-                let (d, at) = entries
+                let d = entries
                     .entry(key)
-                    .or_insert_with(|| (Arc::new(Digest::new(id)), now));
-                if now.saturating_duration_since(*at) >= HISTORY_TTL && Arc::strong_count(d) == 1 {
+                    .or_insert_with(|| Arc::new(Digest::new(id)));
+                if d.last_activity.expired(window) && Arc::strong_count(d) == 1 {
                     *d = Arc::new(Digest::new(id));
                 }
-                *at = now;
+                d.last_activity.touch(window);
                 Some(Arc::clone(d))
             });
         if digest.is_none() {
@@ -1005,6 +1045,11 @@ impl Drop for CopRequest {
         let (class, usage) = *self.reservation.get_mut();
         self.tenant.usage.lock()[class.index()].sub(usage);
         self.controller.metrics[class.index()].adjust(usage, -1);
+        let window = self.controller.window();
+        self.tenant.last_activity.touch(window);
+        if let Some(d) = &self.digest {
+            d.last_activity.touch(window);
+        }
         self.tenant.live.fetch_sub(1, Ordering::Relaxed);
         self.controller.requests.remove(&self.id);
     }
@@ -1198,15 +1243,47 @@ mod tests {
                 probe,
             ));
             assert!(c.requests.is_empty());
-            assert!(
-                c.tenants.lock()[&1]
-                    .0
-                    .usage
-                    .lock()
-                    .iter()
-                    .all(|u| u.executing + u.waiting + u.bytes + u.inflight == 0)
-            );
+            assert!(c.tenants.lock()[&1].usage.lock().iter().all(|u| u.executing
+                + u.waiting
+                + u.bytes
+                + u.inflight
+                == 0));
         }
+    }
+
+    #[test]
+    fn test_cop_fairness_idle_ttl_starts_after_last_live_owner() {
+        let mut pool = CopFairness::new(
+            CopFairnessConfig {
+                mode: CopFairnessMode::Enforce,
+                ..Default::default()
+            },
+            "idle-ttl",
+        );
+        pool.epoch -= 2 * HISTORY_TTL;
+        let c = Arc::new(pool);
+        let r = request(&c, 1);
+        r.observe_scan(0, 40_000);
+        r.digest
+            .as_ref()
+            .unwrap()
+            .last_activity
+            .0
+            .store(1, Ordering::Relaxed);
+        assert_eq!(request(&c, 1).class(), Class::Heavy);
+        r.digest
+            .as_ref()
+            .unwrap()
+            .last_activity
+            .0
+            .store(1, Ordering::Relaxed);
+        drop(r);
+        assert_eq!(request(&c, 1).class(), Class::Heavy);
+        c.tenants.lock()[&1].digests.lock()[&[1; 32]]
+            .last_activity
+            .0
+            .store(1, Ordering::Relaxed);
+        assert_eq!(request(&c, 1).class(), Class::Probe);
     }
 
     #[test]
