@@ -23,7 +23,7 @@ use collections::HashMap;
 use futures::executor::block_on;
 use kvengine::{ENCRYPTION_KEY, dfs::new_dfs_from_config};
 use kvproto::{
-    kvrpcpb::Op,
+    kvrpcpb::{CommitRequest, Context, Op},
     metapb,
     metapb::StoreState::{Offline, Tombstone, Up},
 };
@@ -44,8 +44,8 @@ use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, TryWaiter, alloc_node_id,
     alloc_node_id_vec,
     client::{
-        ClusterClientOptions, CommitAction, MutateOptions, PrewriteExt, RequestOptions,
-        TxnMutations, TxnWriteMethod,
+        ClusterClient, ClusterClientOptions, CommitAction, MutateOptions, PrewriteExt,
+        RequestOptions, TxnMutations, TxnWriteMethod,
     },
     keyspace::CreateKeyspaceOptions,
     oss::prepare_dfs,
@@ -2041,6 +2041,143 @@ fn put(k: Vec<u8>, v: Vec<u8>) -> Mutation {
     m
 }
 
+// Send a single Commit RPC because ClusterClient::kv_commit retries
+// CommitTsExpired.
+fn assert_primary_commit_expired(
+    client: &ClusterClient,
+    ctx: Context,
+    key: &[u8],
+    start_ts: TimeStamp,
+    commit_ts: TimeStamp,
+    snapshot_ts: TimeStamp,
+) {
+    let kv = client.get_kv_client(ctx.get_peer().store_id);
+    let mut req = CommitRequest::default();
+    req.set_context(ctx);
+    req.set_keys(vec![key.to_vec()].into());
+    req.set_start_version(start_ts.into_inner());
+    req.set_commit_version(commit_ts.into_inner());
+    let resp = kv.kv_commit(&req).unwrap();
+    assert!(!resp.has_region_error(), "{:?}", resp);
+    let error = resp.get_error();
+    assert!(error.has_commit_ts_expired(), "{:?}", resp);
+    assert!(error.get_commit_ts_expired().min_commit_ts > snapshot_ts.into_inner());
+}
+
+#[test]
+fn test_online_snapshot_barrier_includes_commit_at_snapshot_ts() {
+    use http::StatusCode;
+    use hyper::{Body, Client, Request};
+    use kvengine::{SnapAccess, WRITE_CF, table::InnerKey};
+    use kvproto::coprocessor::DelegateResponse;
+
+    let node = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node], |_, conf| conf.storage.check_backup_ts = true);
+    let mut client = cluster.new_client();
+    client.split_keyspace(1);
+    let in_flight = i_to_keyspace_key(1)(0);
+    let late = i_to_keyspace_key(1)(1);
+    let mutations =
+        |key: &[u8]| TxnMutations::from_normal(vec![put(key.to_vec(), b"value".to_vec())]);
+    let in_flight_start = client.get_ts();
+    let late_start = client.get_ts();
+    for (key, start_ts) in [(&in_flight, in_flight_start), (&late, late_start)] {
+        client
+            .kv_prewrite(key.clone().into(), None, mutations(key), start_ts)
+            .unwrap();
+    }
+
+    // Independent allocators can hand out the same numeric commit and snapshot
+    // timestamps.
+    let pd = cluster.get_pd_client();
+    let base = client.get_ts().into_inner();
+    pd.set_group_tso(1, base);
+    pd.set_group_tso(0, base);
+    pd.set_keyspace_tso_group(1, 1);
+    let snapshot_ts = client.get_ts();
+    pd.set_group_tso(1, snapshot_ts.prev().into_inner());
+    let commit_ts = pd.get_tso_for_keyspace(1);
+    assert_eq!(commit_ts, snapshot_ts);
+
+    let runtime = Runtime::new().unwrap();
+    let url = format!(
+        "http://{}/kvengine/online-snapshot",
+        cluster.status_addr(node)
+    );
+    let prepare = |ts| {
+        runtime.block_on(async {
+            let req = Request::post(format!("{url}/prepare?branch_ts={ts}&wait_timeout_secs=1"))
+                .body(Body::empty())
+                .unwrap();
+            Client::new().request(req).await.unwrap().status()
+        })
+    };
+    // An earlier prepare installs marker T. Let the Commit pass its check,
+    // but hold Raft apply so the authoritative write is still outstanding.
+    assert_eq!(prepare(snapshot_ts.prev()), StatusCode::OK);
+    let (checked, _guard) = cfg_notify_once("txn::commit_process_write_finish");
+    let mut writer = cluster.new_client();
+    let writes = mutations(&in_flight);
+    let writing = thread::spawn(move || {
+        writer
+            .kv_commit(writes, in_flight_start, commit_ts, false)
+            .unwrap()
+    });
+    let resume = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), checked)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    let apply = FailpointGuard::new().cfg("rfstore_on_handle_apply", "pause");
+    resume.send(()).unwrap();
+    assert_eq!(prepare(snapshot_ts), StatusCode::REQUEST_TIMEOUT);
+    drop(apply);
+    assert_eq!(writing.join().unwrap(), commit_ts);
+    assert_eq!(prepare(snapshot_ts), StatusCode::OK);
+
+    // The other primary reaches the Store after prepare and must retry above T.
+    let region = client.get_region_by_key(&late);
+    let ctx = client.new_rpc_ctx(region.id, &late).unwrap();
+    assert_primary_commit_expired(&client, ctx, &late, late_start, commit_ts, snapshot_ts);
+
+    // Restore the captured memtable and read the first primary at the inclusive
+    // boundary.
+    let engine = cluster.get_kvengine(node);
+    let tables = runtime.block_on(async {
+        let uri = format!(
+            "{url}/capture/{}?shard_ver={}&branch_ts={snapshot_ts}",
+            region.id, region.epoch.version
+        );
+        let resp = Client::new().get(uri.parse().unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = hyper::body::to_bytes(resp).await.unwrap();
+        let dump: DelegateResponse = protobuf::parse_from_bytes(&body).unwrap();
+        SnapAccess::construct_memtables(
+            region.id,
+            region.epoch.version,
+            dump.get_mem_table_data(),
+            &engine.get_txn_chunk_manager(),
+            None,
+        )
+        .await
+        .unwrap()
+    });
+    assert_eq!(tables.len(), 1);
+    let mut buf = Vec::new();
+    let value = tables[0]
+        .get_cf(WRITE_CF)
+        .get(
+            InnerKey::from_outer_key(&in_flight),
+            snapshot_ts.into_inner(),
+            &mut buf,
+        )
+        .expect("read committed primary from captured memtable");
+    assert_eq!(value.version, commit_ts.into_inner());
+    assert_eq!(value.get_value(), b"value");
+    cluster.stop();
+}
+
 #[test]
 fn test_online_pack_store_barrier_prepares_followers_before_capture() {
     run_online_pack_store_barrier(StoreBarrierChange::TransferLeader);
@@ -2168,34 +2305,9 @@ fn run_online_pack_store_barrier(change: StoreBarrierChange) {
                 .unwrap()
                 .clone();
             cluster.transfer_leader(primary_region.get_id(), peer.clone());
-            // Send the delayed request directly: the ordinary test client
-            // retries CommitTsExpired with a newer timestamp and masks the bug.
-            let mut context = kvproto::kvrpcpb::Context::default();
-            context.set_region_id(primary_region.get_id());
-            context.set_region_epoch(primary_region.get_region_epoch().clone());
-            context.set_peer(peer.clone());
-            let mut request = kvproto::kvrpcpb::CommitRequest::default();
-            request.set_context(context);
-            request.set_start_version(start_ts.into_inner());
-            request.set_commit_version(commit_ts.into_inner());
-            request.set_keys(vec![primary].into());
-            let response = client
-                .get_kv_client(peer.get_store_id())
-                .kv_commit(&request)
-                .unwrap();
-            assert!(!response.has_region_error(), "{:?}", response);
-            assert!(
-                response.get_error().has_commit_ts_expired(),
-                "{:?}",
-                response
-            );
-            assert!(
-                response
-                    .get_error()
-                    .get_commit_ts_expired()
-                    .get_min_commit_ts()
-                    > commit_ts.into_inner()
-            );
+            let mut ctx = client.new_rpc_ctx(primary_region.id, &primary).unwrap();
+            ctx.set_peer(peer);
+            assert_primary_commit_expired(&client, ctx, &primary, start_ts, commit_ts, commit_ts);
         }
         StoreBarrierChange::AddStore => {
             cluster.start_node(alloc_node_id(), |_, conf| {
@@ -2226,6 +2338,140 @@ fn run_online_pack_store_barrier(change: StoreBarrierChange) {
         assert!(
             objects.is_empty(),
             "failed captures must not publish a manifest"
+        );
+    }
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_online_snapshot_barrier_on_store_registered_after_pack() {
+    use native_br::{
+        online_snapshot::pack_backups_from_online_snapshot_with_cfg,
+        packing::{NoopReporter, PackConfig, RestorePackEnv},
+    };
+
+    let runtime = Runtime::new().unwrap();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("online_pack_late_store_");
+    let configure = |_: u16, cfg: &mut TikvConfig| {
+        cfg.dfs = dfs_config.clone();
+        cfg.rfengine.lightweight_backup = false;
+        cfg.storage.check_backup_ts = true;
+        cfg.raft_store.enable_inner_key_offset = true;
+    };
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), configure);
+    let pd = cluster.get_pd_client();
+    let control = TestPdControlServer::start(&runtime, pd.clone(), |_| None);
+    let mut client = cluster.new_client();
+    for id in [1, 2] {
+        runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+            id,
+            format!("ks{id}"),
+            &Default::default(),
+            false,
+        ));
+        client.split_keyspace(id);
+    }
+    // Keep a committed control key and an unresolved ordinary primary in the same
+    // Region.
+    client.put_kv(0..1, i_to_keyspace_key(1), |_| b"control".to_vec());
+    let key = i_to_keyspace_key(1)(1);
+    let region_id = client.get_region_id(&key);
+    let start_ts = client.get_ts();
+    let writes = TxnMutations::from_normal(vec![put(key.clone(), b"late".to_vec())]);
+    client
+        .kv_prewrite(key.clone().into(), None, writes.clone(), start_ts)
+        .unwrap();
+
+    // Pause inside PD so even a TSO fetched immediately before put_store
+    // would predate publication.
+    let (paused, _guard) = cfg_notify_once("test_pd::before_put_store");
+    let node = alloc_node_id();
+    let (old_commit_ts, manifest) = thread::scope(|scope| {
+        let pack = scope.spawn(|| {
+            let resume = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(30), paused)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+            let commit_ts = block_on(pd.get_tso()).unwrap();
+            let backup = pack_backups_from_online_snapshot_with_cfg(
+                Arc::new(NoopReporter),
+                PackConfig {
+                    dfs: dfs_config.clone(),
+                    ..Default::default()
+                },
+                &["ks1".into()],
+                RestoreConfig {
+                    pd: pd_client::Config::new(vec![control.endpoint().to_owned()]),
+                    ..RestoreConfig::default_for_test()
+                },
+                pd.clone(),
+                None,
+                |backup| backup.packed_content,
+            )
+            .unwrap()
+            .remove(0)
+            .result
+            .unwrap();
+            resume.send(()).unwrap();
+            (commit_ts, backup)
+        });
+        cluster.start_node(node, configure);
+        pack.join().unwrap()
+    });
+    let snapshot_ts = TimeStamp::new(manifest.backup_ts);
+    assert!(old_commit_ts < snapshot_ts);
+
+    // Send the delayed commit to the new leader, then retry the same transaction
+    // above T.
+    let mut peer = metapb::Peer::default();
+    peer.set_id(pd.alloc_id().unwrap());
+    peer.set_store_id(cluster.get_store_id(node));
+    pd.must_add_peer(region_id, peer.clone());
+    cluster.transfer_leader(region_id, peer.clone());
+    let mut client = cluster.new_client();
+    let ctx = client.new_rpc_ctx(region_id, &key).unwrap();
+    assert_eq!(ctx.get_peer(), &peer);
+    assert_primary_commit_expired(&client, ctx, &key, start_ts, old_commit_ts, snapshot_ts);
+    let retry_ts = client.get_ts();
+    assert!(retry_ts > snapshot_ts);
+    assert_eq!(
+        client.kv_commit(writes, start_ts, retry_ts, false).unwrap(),
+        retry_ts
+    );
+    assert_eq!(
+        client.get_key_version(&key, retry_ts.into_inner()).unwrap(),
+        Some(b"late".to_vec())
+    );
+
+    // Restore into a separate keyspace and compare both keys with the source at T.
+    let work_dir = tempfile::TempDir::new().unwrap();
+    RestorePackEnv {
+        dfs: new_dfs_from_config(dfs_config),
+        pd_client: pd,
+        pd_control: None,
+        target_keyspace: 2,
+        reporter: Arc::new(DummyStepReporter::default()),
+        restore_config: RestoreConfig::default_for_test(),
+        data_dir: work_dir.path(),
+        truncate_ts: None,
+        master_key: None,
+    }
+    .execute(manifest)
+    .unwrap();
+    let read_ts = client.get_ts().into_inner();
+    for (index, expected) in [(0, Some(b"control".to_vec())), (1, None)] {
+        let source = client
+            .get_key_version(&i_to_keyspace_key(1)(index), snapshot_ts.into_inner())
+            .unwrap();
+        assert_eq!(source, expected);
+        assert_eq!(
+            client
+                .get_key_version(&i_to_keyspace_key(2)(index), read_ts)
+                .unwrap(),
+            source
         );
     }
     cluster.stop();
