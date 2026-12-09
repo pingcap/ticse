@@ -1245,6 +1245,11 @@ Why:
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
+- Local and IA metadata share `MinMaxIndex::parse` after checksum and
+  decompressed-length validation; the directory must match its pack count.
+  It checks for paired bounds and enough trailing marks. An extra prefix is
+  accepted only for legacy NOT NULL indexes with a sparse null map: exactly
+  two `1` bytes per pack whose `has_value` mark is zero.
 - Static TIMESTAMP rough filters receive session timezone through `TableScanCtx`.
   Stored min/max stay in UTC; UTC and zero-offset sessions compare packed values
   directly. Other sessions project temporary bounds and TIMESTAMP literals to
@@ -2007,10 +2012,10 @@ Why:
   which pairs one memory observation with the existing rate curve and process
   pressure. Sampling starts before the memory scan; older samples are rejected,
   and snapshot/rate publication is serialized. Reads never renew freshness.
-  Refresh memory through
-  `Engine::refresh_store_memtable_pressure`, independently of slow disk/file
-  statistics; this is live usage, not per-tenant allocation/reclamation or an
-  estimate of unapplied writes. Disabled enforcement stays unlimited.
+  `Engine::refresh_store_memtable_pressure` combines live memtable usage with
+  GC's outstanding retirement charges. A busy retirement mutex or changed shard
+  set skips the sample. This Store-wide estimate excludes unapplied writes.
+  Disabled enforcement stays unlimited.
 
 Why:
 

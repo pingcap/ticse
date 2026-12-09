@@ -432,7 +432,7 @@ impl InMemFile {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
     pub async fn new_async(id: u64, data: Bytes) -> Self {
         Self::new_async_only(id, data)
     }
@@ -485,9 +485,10 @@ impl File for InMemFile {
         self.read_inner(off, length)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
     #[inline]
     async fn read_async(&self, off: u64, length: usize) -> table::Result<Bytes> {
+        #[cfg(test)]
         debug_assert!(!self.is_sync);
         self.read_inner(off, length)
     }
@@ -498,9 +499,10 @@ impl File for InMemFile {
         self.read_at_inner(buf, offset)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
     #[inline]
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> table::Result<()> {
+        #[cfg(test)]
         debug_assert!(!self.is_sync);
         self.read_at_inner(buf, offset)
     }
