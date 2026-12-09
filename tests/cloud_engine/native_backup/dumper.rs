@@ -84,6 +84,7 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
             work_path: work_dir.path().to_owned(),
             _temp_dir: None,
             restore_conf: Default::default(),
+            master_key: None,
             reporter: Arc::new(DummyStepReporter::default()),
         },
         backup_meta,

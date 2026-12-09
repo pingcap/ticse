@@ -870,6 +870,8 @@ backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
 records that cannot be parsed are omitted, and each backup's details reports
 their number as `skipped_keyspace_count`.
 
+Offline packing reuses the startup-resolved legacy master key from `BrContext`.
+
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
 
