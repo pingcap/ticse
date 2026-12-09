@@ -3122,10 +3122,17 @@ mod tests {
         );
     }
 
+    enum CurrentBlob {
+        Healthy,
+        Missing,
+        OutOfRange,
+    }
+
     #[rstest::rstest]
-    #[case::healthy(true)]
-    #[case::missing(false)]
-    fn test_incremental_scan_reads_current_blob(#[case] install_blob: bool) {
+    #[case::healthy(CurrentBlob::Healthy)]
+    #[case::missing(CurrentBlob::Missing)]
+    #[case::out_of_range(CurrentBlob::OutOfRange)]
+    fn test_incremental_scan_reads_current_blob(#[case] current_blob: CurrentBlob) {
         use futures::{StreamExt, executor::block_on};
         use kvengine::{
             ChangeSet,
@@ -3167,7 +3174,12 @@ mod tests {
             .mut_table_creates()
             .push(sst.to_table_create(WRITE_CF, 1));
         cs.ln_tables.insert(sst.id(), sst);
-        if install_blob {
+        if !matches!(current_blob, CurrentBlob::Missing) {
+            if matches!(current_blob, CurrentBlob::OutOfRange) {
+                // Keep the SST reference, but install a table with a shorter data section.
+                blob.reset(12);
+                blob.add_blob(key.as_ref(), 10, b"x", None).unwrap();
+            }
             let file = block_on(InMemFile::new_async(12, blob.finish()));
             let table = BlobTable::new(Arc::new(file)).unwrap();
             cs.change_set
@@ -3219,7 +3231,7 @@ mod tests {
         let CdcMsg::RegisterResult { err_opt, .. } = rx.try_recv().unwrap() else {
             panic!("expected registration result")
         };
-        if install_blob {
+        if matches!(current_blob, CurrentBlob::Healthy) {
             assert!(err_opt.is_none(), "{err_opt:?}");
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].get_type(), EventLogType::Committed);
@@ -3229,12 +3241,15 @@ mod tests {
             assert_eq!(rows[0].get_old_value(), b"previous");
             assert_eq!(rows[1].get_type(), EventLogType::Initialized);
         } else {
-            assert!(
-                err_opt
-                    .unwrap()
-                    .to_string()
-                    .contains("missing blob table 12")
-            );
+            let Some(cdc::Error::Other(err)) = err_opt else {
+                panic!("expected blob read error, got {err_opt:?}");
+            };
+            let err = err.downcast_ref::<kvengine::table::Error>().unwrap();
+            if matches!(current_blob, CurrentBlob::OutOfRange) {
+                assert!(matches!(err, kvengine::table::Error::InvalidFileSize));
+            } else {
+                assert!(err.to_string().contains("missing blob table 12"));
+            }
             assert!(rows.is_empty());
         }
     }
