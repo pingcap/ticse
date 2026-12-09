@@ -378,7 +378,9 @@ Why this design.
 ### Store start
 Once identity is established, the Raft store is started.
 `Node::start` spawns rfstore workers via `RaftBatchSystem`.
-It also registers the store to PD and loads existing store list.
+After PD registers the Store and before Raft starts, a Store with backup-ts
+checks enabled advances its minimum commit timestamp using a fresh default-group
+TSO. This covers snapshots whose membership scans preceded registration.
 
 Important invariants.
 - `Node::start` must run after store id and cluster id are set.
@@ -1307,7 +1309,7 @@ workers.
 
 Online snapshot control endpoints:
 - `POST /kvengine/online-snapshot/prepare` advances the Store backup-ts
-  boundary and returns success only after old tracked transactions drain.
+  boundary to `branch_ts.next()` and waits for markers at or below `branch_ts` to drain.
   Branch timestamps must exclude the zero and maximum sentinels.
 - `GET /kvengine/online-snapshot/capture/<region>` requires that Store prepare
   and returns V3 full-CF memtable data without entering the legacy snapshot

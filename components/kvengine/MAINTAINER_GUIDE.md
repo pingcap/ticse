@@ -624,13 +624,17 @@ Why:
   [BlockIterator](src/table/sstable/block_iterator.rs) owns the loaded body,
   parsing and cursor; table navigation uses block operations, not byte offsets.
 - ConcatIterator stitches files in a level that are already non-overlapping.
-- MergeIterator merges multiple sorted iterators into one stream. Navigation
-  returns a `Result`; discard the cursor on error because a child may have moved.
+- The [heap merge](src/table/merge_iterator.rs) combines sorted children by key
+  and descending MVCC version. Key advancement visits only subtrees matching
+  the root key. Processing the matching indices in descending order preserves
+  the remaining indices when a child moves down or is replaced by the tail.
+  Discard the cursor on navigation errors because a child may have moved.
 
 ### 9.2 Version Iteration
 
 - `next()` advances to the next key.
-- `next_version()` walks older versions of the same key.
+- `next_version()` walks older versions of the same key. Synchronous heap
+  merges emit each key/version once across their children.
 - Exhausting old versions retains the last value on that key until navigation.
 - Read path uses `seek_to_version` to find the visible version.
 - Filtering, navigation, and logical-byte accounting use `version`, `meta`, and
@@ -648,6 +652,12 @@ Why:
 - Some tables are async-backed (IA or remote).
 - Iterator traits provide sync and async variants for seek/next.
 - Call sites must respect `is_next_sync` and `is_next_version_sync`.
+- SST and Concat navigation probe resident ranges synchronously. An uncached
+  range returns `Error::NotReady`, and the async navigation entry points fill
+  and retry that primitive. Replay retains the requested ranges through the
+  operation even if IA bypasses cache admission.
+- Concat commits a child transition after positioning it. Current and
+  historical SST block read failures retain fail-stop behavior.
 - WRITE_CF delta scans group memtable and L0 iterators behind one
   `is_always_sync` merge child, then merge that child with stable-level
   iterators in the outer async merge.
@@ -1064,10 +1074,10 @@ Why:
 
 Why:
 
-- Initial Watch state may span multiple responses. The default keyspace (ID 0)
-  can use independent GC and is distinct from the null scope used for unified GC.
-  Its absence does not establish its GC mode; using null's point before its own
-  state arrives could prematurely delete versions it still needs.
+- An incremental Watch may receive null's point before default's state. The
+  default keyspace (ID 0) can use independent GC, so its own state establishes
+  its GC mode. Using null's point while default is unknown could prematurely
+  delete versions it still needs.
 - Safe partial publication relies on PD's authoritative safe points and fixed
   keyspace GC modes. Runtime GC-mode changes are unsupported.
 
@@ -1240,6 +1250,11 @@ Why:
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
+- Local and IA metadata share `MinMaxIndex::parse` after checksum and
+  decompressed-length validation; the directory must match its pack count.
+  It checks for paired bounds and enough trailing marks. An extra prefix is
+  accepted only for legacy NOT NULL indexes with a sparse null map: exactly
+  two `1` bytes per pack whose `has_value` mark is zero.
 - Static TIMESTAMP rough filters receive session timezone through `TableScanCtx`.
   Stored min/max stay in UTC; UTC and zero-offset sessions compare packed values
   directly. Other sessions project temporary bounds and TIMESTAMP literals to
@@ -2002,10 +2017,10 @@ Why:
   which pairs one memory observation with the existing rate curve and process
   pressure. Sampling starts before the memory scan; older samples are rejected,
   and snapshot/rate publication is serialized. Reads never renew freshness.
-  Refresh memory through
-  `Engine::refresh_store_memtable_pressure`, independently of slow disk/file
-  statistics; this is live usage, not per-tenant allocation/reclamation or an
-  estimate of unapplied writes. Disabled enforcement stays unlimited.
+  `Engine::refresh_store_memtable_pressure` combines live memtable usage with
+  GC's outstanding retirement charges. A busy retirement mutex or changed shard
+  set skips the sample. This Store-wide estimate excludes unapplied writes.
+  Disabled enforcement stays unlimited.
 
 Why:
 

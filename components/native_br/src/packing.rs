@@ -275,7 +275,7 @@ pub fn pack_backup_with_cfg(
         .enable_all()
         .build()
         .unwrap();
-    let mut ctx = PackContext::create_from_config(&cfg)?;
+    let mut ctx = PackContext::create_from_config(&cfg, None)?;
     ctx.set_reporter(reporter);
 
     let (path, content) = runtime.block_on(ctx.execute(&cfg.backup_name))?;
@@ -294,6 +294,8 @@ pub struct PackEnv {
     pub _temp_dir: Option<TempDir>,
 
     pub restore_conf: RestoreConfig,
+    /// A resolved process master key, if the caller already has one.
+    pub master_key: Option<MasterKey>,
     pub reporter: Arc<dyn ReportPackBackupStepTrait>,
 }
 
@@ -324,7 +326,9 @@ impl PackContext {
         )
     }
 
-    pub fn create_from_config(config: &PackConfig) -> Result<Self> {
+    /// Creates an offline packing context, resolving the master key from config
+    /// only if the caller has no cached key.
+    pub fn create_from_config(config: &PackConfig, master_key: Option<MasterKey>) -> Result<Self> {
         let dfs = new_dfs_from_config(config.dfs.clone());
         let hnd = dfs.get_runtime().handle();
 
@@ -364,6 +368,7 @@ impl PackContext {
             work_path,
             _temp_dir,
             restore_conf,
+            master_key,
             reporter: Arc::new(NoopReporter),
         };
         Self::create_from_env(env, backup_meta, archive_reader, keyspace_meta)
@@ -400,7 +405,7 @@ impl PackContext {
             load_all_tables: false,
             override_dfs: Some(Arc::clone(&overlay_fs) as Arc<dyn Dfs>),
             offline_packing: true,
-            master_key: None,
+            master_key: env.master_key,
         };
         let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
 

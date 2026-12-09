@@ -717,6 +717,8 @@ pub enum Error {
     EncryptionKeyUnavailable(String),
     #[error("memory limit exceeded for {0} bytes")]
     MemoryLimitExceeded(u64),
+    #[error("file range not ready: {0:?}")]
+    NotReady(super::file::FileRange),
     #[error("IA manager error: {0}")]
     IaMgr(String),
     #[error("compaction input streaming error: {0}")]
@@ -818,6 +820,7 @@ impl LocalAddr {
     }
 }
 
+/// Merges synchronous inputs, reusing the child when there is only one.
 pub fn new_merge_iterator<'a>(
     mut iters: Vec<Box<dyn Iterator + 'a>>,
     reverse: bool,
@@ -825,26 +828,7 @@ pub fn new_merge_iterator<'a>(
     match iters.len() {
         0 => Box::new(EmptyIterator {}),
         1 => iters.pop().unwrap(),
-        2 => {
-            let second_iter: Box<dyn Iterator + 'a> = iters.pop().unwrap();
-            let first_iter: Box<dyn Iterator + 'a> = iters.pop().unwrap();
-            let first: Box<super::MergeIteratorChild<'a>> =
-                Box::new(super::MergeIteratorChild::new(first_iter));
-            let second = Box::new(super::MergeIteratorChild::new(second_iter));
-            let merge_iter = super::MergeIterator::new(first, second, reverse);
-            Box::new(merge_iter)
-        }
-        _ => {
-            let mid = iters.len() / 2;
-            let mut second = vec![];
-            for _ in 0..mid {
-                second.push(iters.pop().unwrap())
-            }
-            second.reverse();
-            let first_it = new_merge_iterator(iters, reverse);
-            let second_it = new_merge_iterator(second, reverse);
-            new_merge_iterator(vec![first_it, second_it], reverse)
-        }
+        _ => Box::new(super::AsyncMergeIterator::new(iters, reverse, true)),
     }
 }
 
