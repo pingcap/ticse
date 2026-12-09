@@ -372,6 +372,9 @@ impl TotalCpuSubscriberData {
     fn update_config(&mut self, config: &Config) {
         self.monitor
             .set_max_staleness(config.stats_interval.0.saturating_mul(2));
+        self.monitor.set_pressure_interval(config.stats_interval.0);
+        self.monitor
+            .set_pressure_severity_threshold(SeverityThreshold::from_config(config));
     }
 
     fn on_usages(&mut self, usages: &Usages) {
@@ -405,6 +408,12 @@ impl TotalCpuSubscriber {
 impl ResourceSubscriber for TotalCpuSubscriber {
     fn on_event(&mut self, event: &ResourceEvent) {
         match event {
+            ResourceEvent::CollectProcessCpu { at, cpu_time } => self
+                .data
+                .lock()
+                .unwrap()
+                .monitor
+                .record_pressure_sample(*at, *cpu_time),
             ResourceEvent::DispatchUsages(usages) => self.data.lock().unwrap().on_usages(usages),
             ResourceEvent::UpdateConfig(config) => {
                 self.data.lock().unwrap().update_config(config);

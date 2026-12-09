@@ -26,7 +26,7 @@ use tikv_util::info;
 
 use crate::{
     AtomicDuration, Config, CpuType, GlobalInstantUsages, Metric, Resource, ResourceEvent,
-    ResourceSubscriber, ResourceType, ResourceUsage, Scope, TimeUnit, Usages,
+    ResourceSubscriber, ResourceType, ResourceUsage, Scope, Severity, TimeUnit, Usages,
     metrics::RESOURCE_CONTROL_TICKS_TOTAL,
 };
 
@@ -158,6 +158,16 @@ impl EventHubData {
 
     fn dispatch(&mut self, resource_event: &ResourceEvent) {
         match resource_event {
+            ResourceEvent::CollectProcessCpu { .. } => {
+                let resource_type = ResourceType::Cpu {
+                    cpu_type: CpuType::Total,
+                };
+                if let Some(subscribers) = self.subscribers.get_mut(&resource_type) {
+                    for subscriber in subscribers {
+                        subscriber.on_event(resource_event);
+                    }
+                }
+            }
             ResourceEvent::DispatchUsages(usages) => {
                 self.dispatch_usages(usages);
             }
@@ -284,19 +294,23 @@ impl EventHub {
     ) -> bool /* stop */ {
         match event {
             ResourceEvent::CollectMetric(metric) => {
-                // Load-aware remote coprocessor reads the total CPU even when
-                // resource control is disabled.
-                let is_total_cpu = matches!(
-                    metric.resource,
-                    Resource::Cpu {
-                        cpu_type: CpuType::Total,
-                        ..
-                    }
-                );
-                if !self.enabled.load(Relaxed) && !is_total_cpu {
+                if !self.enabled.load(Relaxed) {
                     return false;
                 }
                 metrics.push(*metric);
+            }
+            ResourceEvent::CollectProcessCpu { cpu_time, .. } => {
+                // Both pressure and the legacy ratio need total CPU even
+                // when resource control is disabled.
+                data.dispatch(event);
+                metrics.push(Metric {
+                    resource: Resource::Cpu {
+                        cpu_type: CpuType::Total,
+                        cpu_time: *cpu_time,
+                    },
+                    scope: Scope::Global,
+                    severity: Severity::Normal,
+                });
             }
             ResourceEvent::DispatchUsages(_usages) => {
                 if !self.enabled.load(Relaxed) {

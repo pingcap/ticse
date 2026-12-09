@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Instant};
 
 use tikv_util::{
     error,
@@ -136,14 +136,10 @@ impl ResourceCollector {
         }
         let mut cpu_events = Vec::with_capacity(self.cpu.len() + 1);
         if let Some(cpu_time) = self.process.collect_cpu_time() {
-            cpu_events.push(ResourceEvent::CollectMetric(Metric {
-                resource: Resource::Cpu {
-                    cpu_type: CpuType::Total,
-                    cpu_time,
-                },
-                scope: Scope::Global,
-                severity: Severity::Normal,
-            }));
+            cpu_events.push(ResourceEvent::CollectProcessCpu {
+                at: Instant::now(),
+                cpu_time,
+            });
         }
         for (&cpu_type, thread_collector) in &self.cpu {
             let cpu_time = thread_collector.collect_cpu_time();

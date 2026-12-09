@@ -106,6 +106,25 @@ impl Default for PerKeyspaceConfig {
     }
 }
 
+/// Local compaction admission configuration for the live store.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct LocalCompactionAdmissionConfig {
+    pub mode: LocalCompactionAdmissionMode,
+}
+
+/// How the live store uses the local compaction admission policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LocalCompactionAdmissionMode {
+    #[default]
+    Off,
+    /// Evaluate the policy without changing compaction dispatch or fallback.
+    DryRun,
+    /// Currently runs the policy without applying its limit to dispatch.
+    Enforce,
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -115,6 +134,11 @@ pub struct Config {
     pub max_del_range_delay: ReadableDuration,
     #[online_config(skip)]
     pub compaction_request_version: u32,
+    /// Timeout for a running local or remote compaction job, measured from
+    /// dispatch. Time in the pending queue is excluded. Currently reporting
+    /// only; requires a restart.
+    #[online_config(skip)]
+    pub compaction_running_timeout: ReadableDuration,
     /// The ratio threshold of tombstone entries to trigger compaction.
     #[online_config(skip)]
     pub compaction_tombs_ratio: f64,
@@ -294,6 +318,10 @@ pub struct Config {
     #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
+    /// Local compaction admission is opt-in and restart-only.
+    #[online_config(skip)]
+    pub local_compaction_admission: LocalCompactionAdmissionConfig,
+
     /// Local SST metadata cache for TiKV startup. Changes require a restart.
     #[online_config(skip)]
     pub meta_pack: MetaPackConfig,
@@ -322,8 +350,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            local_compaction_admission: LocalCompactionAdmissionConfig::default(),
             max_del_range_delay: ReadableDuration::secs(3600),
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
+            compaction_running_timeout: ReadableDuration::minutes(5),
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             file_gc_compaction_ratio: DEFAULT_FILE_GC_COMPACTION_RATIO,
@@ -412,6 +442,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.compaction_running_timeout.is_zero() {
+            return Err("kvengine.compaction-running-timeout must be positive".into());
+        }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
             .contains(&self.remote_coprocessor_load_aware_idle_threshold)
         {
@@ -504,6 +537,42 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_local_compaction_admission_mode_validation() {
+        let mut config = Config::default();
+        assert_eq!(
+            config.local_compaction_admission.mode,
+            LocalCompactionAdmissionMode::Off
+        );
+        config.validate().unwrap();
+        for mode in [r#""dry-run""#, r#""enforce""#] {
+            config.local_compaction_admission =
+                serde_json::from_str(&format!(r#"{{"mode":{mode}}}"#)).unwrap();
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_compaction_running_timeout_validation() {
+        assert_eq!(
+            Config::default().compaction_running_timeout,
+            ReadableDuration::minutes(5)
+        );
+        let mut config: Config =
+            serde_json::from_str(r#"{"compaction-running-timeout":"2m"}"#).unwrap();
+        assert_eq!(
+            config.compaction_running_timeout,
+            ReadableDuration::minutes(2)
+        );
+        config.validate().unwrap();
+        config.compaction_running_timeout = ReadableDuration::ZERO;
+        let err = config.validate().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("kvengine.compaction-running-timeout")
+        );
+    }
 
     #[test]
     fn test_remote_coprocessor_topn_max_pushdown_rows_default() {

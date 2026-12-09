@@ -59,6 +59,9 @@ pub struct Options {
     /// Number of compaction workers to run concurrently.
     pub num_compactors: usize,
 
+    /// Record local compaction activity for the live store's shadow policy.
+    pub observe_local_compaction: bool,
+
     pub table_builder_options: sstable::TableBuilderOptions,
 
     pub blob_table_build_options: blobtable::builder::BlobTableBuildOptions,
@@ -179,6 +182,7 @@ impl Default for Options {
             max_block_cache_size: 0,
             dfs_load_memory_limit: 0, // Set during server startup from memory ratio.
             num_compactors: 3,
+            observe_local_compaction: false,
             table_builder_options: Default::default(),
             blob_table_build_options: Default::default(),
             columnar_build_options: Default::default(),

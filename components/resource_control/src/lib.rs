@@ -62,7 +62,7 @@ pub use metrics::{
     SERVICE_LIMIT_KEYSPACE_QUOTA_US, SERVICE_LIMIT_KEYSPACE_VALUE,
     SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP,
 };
-pub use monitor::TotalCpuMonitor;
+pub use monitor::{TotalCpuMonitor, TotalCpuPressure};
 use publisher::EventPublisher;
 pub use publisher::ResourcePublisher;
 pub use resource::{CpuType, Resource, ResourceType, ResourceValue, Usage};

@@ -2920,6 +2920,7 @@ impl TikvConfig {
         self.pessimistic_txn.validate()?;
         self.gc.validate()?;
         self.resolved_ts.validate()?;
+        self.resource_control.validate()?;
         self.resource_metering.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;

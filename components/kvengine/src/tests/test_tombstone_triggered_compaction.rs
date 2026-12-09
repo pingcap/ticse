@@ -8,6 +8,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -1261,6 +1262,39 @@ fn test_compact_dispatch_size_driven_l0_moves_down_movable_split_l0() {
             .iter()
             .any(|t| t.get_id() == 8021 && t.get_level() == 1)
     );
+}
+
+#[test]
+fn test_local_compaction_admission_move_down_does_not_start_probe() {
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
+            opts.observe_local_compaction = true;
+        });
+    let movable = build_split_l0_with_tombs(&engine, 8021, 0, 200, 50, 0);
+    let shard = install_layout(&engine, vec![movable], vec![]);
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::L0 {
+        score: 2.0,
+        size_triggered: false,
+        file_candidate: None,
+    });
+
+    engine.observe_compaction_limit(1);
+    engine.trigger_compact(shard.id_ver());
+    engine.fs.as_ref().get_runtime().block_on(async {
+        let work = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let work = engine.observe_compaction().await.unwrap();
+                if work.last_activity_end_at.is_some() {
+                    break work;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the runner should report the completed move-down");
+        assert_eq!(work.active, 0);
+        assert!(work.probe_started_at.is_none());
+    });
 }
 
 #[test]

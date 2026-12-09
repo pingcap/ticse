@@ -167,6 +167,8 @@ Key interactions:
 - Applies committed writes and ChangeSets from rfstore.
 - Produces ChangeSets for flush/compaction to be replicated by Raft.
 - Supports remote compaction and schema file propagation via cloud_worker.
+- The [local compaction admission controller](doc/features/local-compaction-admission.md)
+  reports per-store headroom without taking placement ownership from kvengine.
 
 ### cloud_worker
 

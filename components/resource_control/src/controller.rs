@@ -108,8 +108,11 @@ impl ResourceController {
         let controller = self.clone();
         let mut collector = ResourceCollector::new(self.dir.clone());
         collector.for_test(self.for_test);
+        self.total_cpu_monitor
+            .set_pressure_interval(self.event_hub.get_stats_interval());
         std::thread::spawn(move || {
             loop {
+                // Give even an over-budget collection round a full pause.
                 thread::sleep(controller.event_hub.get_stats_interval());
                 if controller.event_hub.get_stopped() {
                     break;

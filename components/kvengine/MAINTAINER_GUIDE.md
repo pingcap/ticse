@@ -1098,6 +1098,13 @@ Fallback behavior:
   task, regardless of whether that task executes remotely or falls back to local
   compaction. `Clear` can make a task's result obsolete, but it must not release
   that task's running slot until the spawned future finishes.
+- The optional [shadow observer](src/compaction/observation.rs) estimates
+  demand from all runnable pending tasks. A bounded scan with unseen waiters
+  cannot certify an empty queue. `dry-run` starts the observation window when
+  it proposes a slot; `enforce` starts it when the compaction client actually
+  starts a local task in that slot. The watchdog counts runner slots occupied
+  for at least `compaction-running-timeout`, including obsolete jobs. Pending
+  time is excluded, and the count does not gate proposal growth.
 
 Why:
 

@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use api_version::ApiV2;
@@ -110,6 +110,9 @@ use crate::{
     *,
 };
 
+mod observation;
+pub use observation::CompactionObservation;
+use observation::{CompactionObserver, OBSERVED_COMPACTION, ObservedCompaction};
 pub mod prefetch;
 
 const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
@@ -366,6 +369,7 @@ pub struct CompactionClient {
     // Whether the compaction client is used during restore (trim over bound & truncate ts).
     for_restore: bool,
     columnar_meta_cache: ColumnarMetaCache,
+    observer: Option<Arc<CompactionObserver>>,
 }
 
 impl CompactionClient {
@@ -400,7 +404,15 @@ impl CompactionClient {
             local_dirs,
             for_restore,
             columnar_meta_cache,
+            observer: None,
         }
+    }
+
+    pub(crate) fn with_observation(mut self, enabled: bool) -> Self {
+        if enabled && !self.for_restore {
+            self.observer = Some(Arc::new(CompactionObserver::default()));
+        }
+        self
     }
 
     pub fn add_remote_compactor(&self, remote_url: String) {
@@ -515,7 +527,7 @@ impl CompactionClient {
         let req = &ctx.req;
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
-            local_compact(&ctx).await
+            self.execute_local(&ctx).await
         } else {
             let tag = ShardTag::from_comp_req(req.as_ref());
             let mut bo =
@@ -526,7 +538,7 @@ impl CompactionClient {
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         if self.allow_fallback_local {
                             warn!("{} fall back to local compact: {:?}", tag, e);
-                            break local_compact(&ctx).await;
+                            break self.execute_local(&ctx).await;
                         } else {
                             warn!("{} remote compactor is incompatible: {:?}", tag, e);
                             break Err(FallbackLocalCompactorDisabled);
@@ -572,7 +584,7 @@ impl CompactionClient {
 
                         if delay.is_err() || remote_compactor.remote_url.is_empty() {
                             if self.allow_fallback_local {
-                                break local_compact(&ctx).await;
+                                break self.execute_local(&ctx).await;
                             } else {
                                 warn!("{} no remote compactor available", tag);
                                 break Err(FallbackLocalCompactorDisabled);
@@ -583,6 +595,13 @@ impl CompactionClient {
                 }
             }
         }
+    }
+
+    async fn execute_local(&self, ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
+        if self.observer.is_some() {
+            let _ = OBSERVED_COMPACTION.try_with(ObservedCompaction::start_local);
+        }
+        local_compact(ctx).await
     }
 
     async fn remote_compact(
@@ -1827,8 +1846,12 @@ impl Engine {
         }
     }
 
-    pub(crate) fn run_compaction(&self, compact_rx: tikv_util::mpsc::Receiver<CompactMsg>) {
-        let mut runner = CompactRunner::new(self.clone(), compact_rx);
+    pub(crate) fn run_compaction(
+        &self,
+        compact_rx: tikv_util::mpsc::Receiver<CompactMsg>,
+        running_timeout: Duration,
+    ) {
+        let mut runner = CompactRunner::new(self.clone(), compact_rx, running_timeout);
         runner.run();
     }
 
@@ -1845,7 +1868,11 @@ impl Engine {
         fail_point!("kvengine_compact", |_| Some(Err(
             FallbackLocalCompactorDisabled
         )));
-        match shard.get_compaction_priority() {
+        let priority = shard.get_compaction_priority();
+        if self.comp_client.observer.is_some() && priority.is_some() {
+            let _ = OBSERVED_COMPACTION.try_with(ObservedCompaction::start);
+        }
+        match priority {
             Some(CompactionPriority::L0 {
                 file_candidate,
                 size_triggered,
@@ -9235,10 +9262,15 @@ pub(crate) enum CompactMsg {
     /// compactions.
     ///
     /// `seq` is the maximum log index sequence of scheduled compactions.
-    Pause { id_ver: IdVer, seq: u64 },
+    Pause {
+        id_ver: IdVer,
+        seq: u64,
+    },
 
     /// Resume compaction for previously blocked keyspace shards.
     UnblockKeyspace,
+
+    Observe(tokio::sync::oneshot::Sender<Option<CompactionObservation>>),
 
     /// Stop background compact thread.
     Stop,
@@ -9247,6 +9279,8 @@ pub(crate) enum CompactMsg {
 struct RunningCompaction {
     task_id: u64,
     obsolete: bool,
+    /// Dispatch time, recorded only when observation is enabled.
+    started_at: Option<StdInstant>,
 }
 
 pub(crate) struct CompactRunner {
@@ -9263,6 +9297,8 @@ pub(crate) struct CompactRunner {
     /// concurrency. A task can become obsolete after `Clear`, but it must keep
     /// its slot until `Finish` because the spawned future is still executing.
     running: HashMap<IdVer, RunningCompaction>,
+    /// Applies to dispatched local and remote jobs; pending time is excluded.
+    running_timeout: Duration,
     /// `notified` contains shards that have finished a compaction job and been
     /// notified to apply it.
     notified: HashSet<IdVer>,
@@ -9280,7 +9316,11 @@ pub(crate) struct CompactRunner {
 }
 
 impl CompactRunner {
-    pub(crate) fn new(engine: Engine, rx: tikv_util::mpsc::Receiver<CompactMsg>) -> Self {
+    pub(crate) fn new(
+        engine: Engine,
+        rx: tikv_util::mpsc::Receiver<CompactMsg>,
+        running_timeout: Duration,
+    ) -> Self {
         let thread_pool = tokio::runtime::Builder::new_multi_thread()
             .thread_name("compact-runner")
             .worker_threads(engine.opts.num_compactors)
@@ -9296,6 +9336,7 @@ impl CompactRunner {
             rx,
             task_id: 0,
             running: Default::default(),
+            running_timeout,
             notified: Default::default(),
             pending: Default::default(),
             paused_seq: Default::default(),
@@ -9334,6 +9375,12 @@ impl CompactRunner {
                 }
 
                 CompactMsg::UnblockKeyspace => self.schedule_unblocked_compaction(),
+
+                CompactMsg::Observe(reply) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(self.observe(StdInstant::now()));
+                    }
+                }
 
                 CompactMsg::Stop => {
                     info!(
@@ -9384,6 +9431,12 @@ impl CompactRunner {
             RunningCompaction {
                 task_id,
                 obsolete: false,
+                started_at: self
+                    .engine
+                    .comp_client
+                    .observer
+                    .as_ref()
+                    .map(|_| StdInstant::now()),
             },
         );
         self.pending.remove(&id_ver); // Remove from pending if it's there.
@@ -9391,11 +9444,20 @@ impl CompactRunner {
         self.thread_pool
             .spawn(tikv_util::init_task_local(async move {
                 tikv_util::set_current_region(id_ver.id);
-                let result = Box::new(engine.compact(shard).await);
+                let result = if let Some(observer) = &engine.comp_client.observer {
+                    OBSERVED_COMPACTION
+                        .scope(
+                            ObservedCompaction::new(observer.clone()),
+                            engine.compact(shard),
+                        )
+                        .await
+                } else {
+                    engine.compact(shard).await
+                };
                 engine.send_compact_msg(CompactMsg::Finish {
                     task_id,
                     id_ver,
-                    result,
+                    result: Box::new(result),
                 });
             }));
     }
@@ -9906,32 +9968,49 @@ mod tests {
     }
 
     #[test]
-    fn test_clear_keeps_running_slot_until_finish() {
+    fn test_overdue_compaction_keeps_its_running_slot_until_finish() {
+        let threshold = Duration::from_secs(60);
         let (engine, _) =
             crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
                 opts.num_compactors = 1;
+                opts.observe_local_compaction = true;
             });
         let (_tx, rx) = tikv_util::mpsc::unbounded();
-        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx, threshold);
         let id_ver = IdVer::new(42, 7);
+        let start = StdInstant::now();
 
         runner.running.insert(
             id_ver,
             RunningCompaction {
                 task_id: 1,
                 obsolete: false,
+                started_at: Some(start),
             },
         );
+        let overdue_at = start + threshold;
+        assert_eq!(
+            runner
+                .observe(overdue_at - Duration::from_nanos(1))
+                .unwrap()
+                .overdue_jobs,
+            0
+        );
+        let work = runner.observe(overdue_at).unwrap();
+        assert_eq!(work.waiting, 0);
+        assert_eq!(work.overdue_jobs, 1);
         assert!(runner.is_full());
 
         runner.clear(id_ver);
         assert!(runner.is_full());
         assert!(runner.running.get(&id_ver).unwrap().obsolete);
+        assert_eq!(runner.observe(overdue_at).unwrap().overdue_jobs, 1);
 
         runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
+        assert_eq!(runner.observe(overdue_at).unwrap().overdue_jobs, 0);
     }
 
     #[test]
@@ -9949,7 +10028,8 @@ mod tests {
             let shard = engine.get_shard(1).unwrap();
             let id_ver = shard.id_ver();
             let (_tx, rx) = tikv_util::mpsc::unbounded();
-            let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+            let mut runner =
+                CompactRunner::new(engine.engine.clone(), rx, Duration::from_secs(300));
             let mut result = pb::ChangeSet::new();
             result.shard_id = id_ver.id;
             result.shard_ver = id_ver.ver;
@@ -9963,9 +10043,14 @@ mod tests {
             assert_eq!(runner.columnar_sync_bytes_to_report(id_ver, &result), None);
             shard.set_active(true);
             for (task_id, obsolete) in [(1, true), (2, false)] {
-                runner
-                    .running
-                    .insert(id_ver, RunningCompaction { task_id, obsolete });
+                runner.running.insert(
+                    id_ver,
+                    RunningCompaction {
+                        task_id,
+                        obsolete,
+                        started_at: None,
+                    },
+                );
                 runner.compaction_finished(id_ver, task_id, Some(Ok(result.clone())));
                 let family = prometheus::gather().into_iter().find(|family| {
                     family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"

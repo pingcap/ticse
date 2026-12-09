@@ -215,7 +215,8 @@ impl Engine {
                 opts.local_dirs.clone(),
                 opts.for_restore,
                 columnar_meta_cache,
-            ),
+            )
+            .with_observation(opts.observe_local_compaction),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
             rate_limiter,
@@ -264,11 +265,12 @@ impl Engine {
         if !opts.for_restore {
             // Disable compaction for restore, as some tables are not loaded from DFS.
             let compact_en = en.clone();
+            let running_timeout = config.compaction_running_timeout.0;
             en.add_worker_handle(
                 thread::Builder::new()
                     .name("compaction".to_string())
                     .spawn_wrapper(move || {
-                        compact_en.run_compaction(compact_rx);
+                        compact_en.run_compaction(compact_rx, running_timeout);
                     })
                     .unwrap(),
             );

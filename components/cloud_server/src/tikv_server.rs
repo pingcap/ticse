@@ -37,6 +37,7 @@ use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
     KvEngineConfig,
+    config::LocalCompactionAdmissionMode,
     config_manager::KvEngineConfigManager,
     dfs::Dfs,
     limiter::{LimiterOptions, StoreLimiter},
@@ -549,6 +550,21 @@ impl TikvServer {
             self.run_prometheus_push();
         }
         self.resource_controller.run();
+        let admission = &self.config.kvengine.local_compaction_admission;
+        if admission.mode == LocalCompactionAdmissionMode::Enforce {
+            // TODO: Apply the proposed limit to local compaction dispatch in enforce mode.
+            warn!(
+                "kvengine.local-compaction-admission enforce mode is not implemented; the proposed limit will not be enforced"
+            );
+        }
+        if admission.mode != LocalCompactionAdmissionMode::Off {
+            crate::local_compaction_admission::spawn(
+                &self.background_worker,
+                self.raw_engines.kv.clone(),
+                self.resource_controller.total_cpu_monitor(),
+                admission.mode,
+            );
+        }
     }
 
     fn run_prometheus_push(&mut self) {
@@ -1512,6 +1528,8 @@ impl TikvServer {
             }
         }
         kv_opts.num_compactors = conf.rocksdb.max_background_jobs as usize;
+        kv_opts.observe_local_compaction =
+            conf.kvengine.local_compaction_admission.mode != LocalCompactionAdmissionMode::Off;
         kv_opts.max_mem_table_size = conf.rocksdb.writecf.write_buffer_size.0;
         kv_opts.enable_crossbeam_memtable = conf.kvengine.enable_crossbeam_memtable;
         if kv_opts.max_mem_table_size > kvengine::KV_ENGINE_MEM_TABLE_MAX_SIZE {
@@ -1926,10 +1944,12 @@ impl TikvServer {
             Box::new(read_subscriber.clone()),
         );
         // Total CPU subscriber
-        let total_cpu_subscriber = TotalCpuSubscriber::new(
-            resource_controller.total_cpu_monitor(),
-            config.resource_control.clone(),
-        );
+        let total_cpu_monitor = resource_controller.total_cpu_monitor();
+        if config.kvengine.local_compaction_admission.mode != LocalCompactionAdmissionMode::Off {
+            total_cpu_monitor.enable_pressure_history();
+        }
+        let total_cpu_subscriber =
+            TotalCpuSubscriber::new(total_cpu_monitor, config.resource_control.clone());
         resource_controller.register_subscriber(
             ResourceType::Cpu {
                 cpu_type: CpuType::Total,

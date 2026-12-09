@@ -2268,8 +2268,7 @@ mod tests {
     use cloud_server::mock_kv_engine::TestKvEngine;
     use codec::number::NumberEncoder;
     use resource_control::{
-        Config, Metric, ReadLimiter, Resource, ResourceController, ResourceEvent, ResourceType,
-        Scope, Severity, TotalCpuSubscriber,
+        Config, ReadLimiter, ResourceController, ResourceEvent, ResourceType, TotalCpuSubscriber,
     };
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
     use tidb_query_executors::interface::CoprRuntimeBudget;
@@ -3106,14 +3105,10 @@ mod tests {
 
         let publisher = resource_controller.publisher();
         let publish_total_cpu = |cpu_time: f64| {
-            publisher.publish(ResourceEvent::CollectMetric(Metric {
-                resource: Resource::Cpu {
-                    cpu_type: resource_control::CpuType::Total,
-                    cpu_time,
-                },
-                scope: Scope::Global,
-                severity: Severity::Normal,
-            }));
+            publisher.publish(ResourceEvent::CollectProcessCpu {
+                at: std::time::Instant::now(),
+                cpu_time,
+            });
         };
 
         // Keep the cumulative CPU time flat across the window to produce an idle
