@@ -21,7 +21,7 @@ use raftstore::store::{
     util::build_key_range,
 };
 use rand::seq::SliceRandom;
-use resource_metering::RawRecords;
+use resource_metering::{RawRecords, ReadCpuTag};
 use tikv_util::{
     config::Tracker,
     debug, info,
@@ -329,22 +329,6 @@ pub struct AutoSplitController {
     grpc_thread_usage_vec: Vec<ThreadUsage>,
 }
 
-fn request_key_span(raw_key_ranges: &[(Vec<u8>, Vec<u8>)]) -> Option<(&[u8], &[u8])> {
-    let (first_start, first_end) = raw_key_ranges.first()?;
-    let mut start = first_start.as_slice();
-    let mut end = first_end.as_slice();
-    for (next_start, next_end) in &raw_key_ranges[1..] {
-        if next_start.as_slice() < start {
-            start = next_start;
-        }
-        // An empty end is unbounded and therefore greater than every finite end.
-        if !end.is_empty() && (next_end.is_empty() || next_end.as_slice() > end) {
-            end = next_end;
-        }
-    }
-    Some((start, end))
-}
-
 fn is_point_span(start_key: &[u8], end_key: &[u8]) -> bool {
     !start_key.is_empty() && start_key == end_key
 }
@@ -524,7 +508,7 @@ impl AutoSplitController {
             cpu_stats
                 .records
                 .iter()
-                .filter(|(tag, _)| !tag.raw_key_ranges().is_empty())
+                .filter(|(tag, _)| !matches!(tag.read_cpu_tag(), ReadCpuTag::Excluded))
                 .for_each(|(tag, record)| {
                     let peer = RegionPeerId::new(tag.region_id(), tag.peer_id());
                     region_cpu_map
@@ -539,9 +523,10 @@ impl AutoSplitController {
                                 CpuUsage(0.0),
                             )
                         });
-                    // CPU is measured for the whole request, not for each range. Represent
-                    // a multi-range request once by the span covering all of its ranges.
-                    let raw_key_span = request_key_span(tag.raw_key_ranges()).unwrap();
+                    let ReadCpuTag::Span(start, end) = tag.read_cpu_tag() else {
+                        return;
+                    };
+                    let raw_key_span = (start.as_ref(), end.as_ref());
                     region_key_range_cpu_time_map
                         .entry((peer, raw_key_span))
                         .and_modify(|cpu_time: &mut CpuTime| {
@@ -746,11 +731,9 @@ impl AutoSplitController {
             recorder.update_cpu_usage(cpu_usage);
             recorder.update_hottest_key_range(hottest_key_range, hottest_span_cpu);
 
-            let key_ranges = sample(
-                self.cfg.sample_num,
-                region_infos,
-                RegionInfo::get_key_ranges_mut,
-            );
+            let key_ranges = sample(self.cfg.sample_num, region_infos, |info| {
+                &mut info.key_ranges
+            });
             if key_ranges.is_empty() {
                 LOAD_BASE_SPLIT_EVENT.empty_statistical_key.inc();
                 continue;
@@ -1088,13 +1071,12 @@ mod tests {
 
     fn gen_read_stats(region_id: u64, key_ranges: Vec<KeyRange>) -> ReadStats {
         let mut qps_stats = ReadStats::default();
-        for key_range in &key_ranges {
-            qps_stats.add_query_num(
-                RegionPeerId::new(region_id, region_id),
-                key_range.clone(),
-                QueryKind::Get,
-            );
-        }
+        qps_stats.add_sampled_queries(
+            RegionPeerId::new(region_id, region_id),
+            QueryKind::Get,
+            key_ranges.into_iter(),
+            std::convert::identity,
+        );
         qps_stats
     }
 
@@ -1192,7 +1174,14 @@ mod tests {
                 0,
                 region_id,
                 region_id,
-                vec![(key_range.start_key.clone(), key_range.end_key.clone())],
+                if is_point_range(key_range) {
+                    ReadCpuTag::Point
+                } else {
+                    ReadCpuTag::Span(
+                        key_range.start_key.as_slice().into(),
+                        key_range.end_key.as_slice().into(),
+                    )
+                },
                 Arc::new(vec![]),
             ));
             raw_records.records.insert(
@@ -1633,19 +1622,21 @@ mod tests {
             let mut qps_stats_vec = vec![];
 
             let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
-            qps_stats.add_query_num(
+            qps_stats.add_sampled_queries(
                 RegionPeerId::new(1, 1),
-                build_key_range(b"a", b"b", false),
                 QueryKind::Get,
+                std::iter::once(()),
+                |_| build_key_range(b"a", b"b", false),
             );
             qps_stats_vec.push(qps_stats);
 
             let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
             for _ in 0..2000 {
-                qps_stats.add_query_num(
+                qps_stats.add_sampled_queries(
                     RegionPeerId::new(1, 1),
-                    build_key_range(b"b", b"c", false),
                     QueryKind::Get,
+                    std::iter::once(()),
+                    |_| build_key_range(b"b", b"c", false),
                 );
             }
             qps_stats_vec.push(qps_stats);
@@ -1664,11 +1655,21 @@ mod tests {
         // Test the empty key ranges.
         let mut qps_stats_vec = vec![];
         let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
-        qps_stats.add_query_num(RegionPeerId::new(1, 1), KeyRange::default(), QueryKind::Get);
+        qps_stats.add_sampled_queries(
+            RegionPeerId::new(1, 1),
+            QueryKind::Get,
+            std::iter::once(()),
+            |_| KeyRange::default(),
+        );
         qps_stats_vec.push(qps_stats);
         let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
         for _ in 0..2000 {
-            qps_stats.add_query_num(RegionPeerId::new(1, 1), KeyRange::default(), QueryKind::Get);
+            qps_stats.add_sampled_queries(
+                RegionPeerId::new(1, 1),
+                QueryKind::Get,
+                std::iter::once(()),
+                |_| KeyRange::default(),
+            );
         }
         qps_stats_vec.push(qps_stats);
 
@@ -1941,9 +1942,19 @@ mod tests {
         let peer = RegionPeerId::new(1, 1);
         let mut r = ReadStats::default();
         let key_ranges = build_key_ranges(b"a", b"a", r.sample_num);
-        r.add_query_num_batch(peer, key_ranges, QueryKind::Get);
+        r.add_sampled_queries(
+            peer,
+            QueryKind::Get,
+            key_ranges.into_iter(),
+            std::convert::identity,
+        );
         let key_ranges = build_key_ranges(b"b", b"b", r.sample_num * 1000);
-        r.add_query_num_batch(peer, key_ranges, QueryKind::Get);
+        r.add_sampled_queries(
+            peer,
+            QueryKind::Get,
+            key_ranges.into_iter(),
+            std::convert::identity,
+        );
         let samples = &r.region_infos.get(&peer).unwrap().key_ranges;
         let num = samples
             .iter()
@@ -2107,27 +2118,30 @@ mod tests {
             0,
             1,
             1,
-            vec![(b"a".to_vec(), b"b".to_vec())],
+            ReadCpuTag::Span(b"a".as_slice().into(), b"b".as_slice().into()),
             Arc::new(vec![]),
         ));
         let cd_key_range_tag = Arc::new(TagInfos::new(
             0,
             1,
             1,
-            vec![(b"c".to_vec(), b"d".to_vec())],
+            ReadCpuTag::Span(b"c".as_slice().into(), b"d".as_slice().into()),
             Arc::new(vec![]),
         ));
         let multiple_key_ranges_tag = Arc::new(TagInfos::new(
             0,
             1,
             1,
-            vec![
-                (b"a".to_vec(), b"b".to_vec()),
-                (b"c".to_vec(), b"d".to_vec()),
-            ],
+            ReadCpuTag::Span(b"a".as_slice().into(), b"d".as_slice().into()),
             Arc::new(vec![]),
         ));
-        let empty_key_range_tag = Arc::new(TagInfos::new(0, 1, 1, vec![], Arc::new(vec![])));
+        let empty_key_range_tag = Arc::new(TagInfos::new(
+            0,
+            1,
+            1,
+            ReadCpuTag::Excluded,
+            Arc::new(vec![]),
+        ));
 
         // The multi-range request is represented once by its [a, d) span.
         // (ab_cpu, cd_cpu, multi_cpu, empty_cpu, expected_hottest_key_range)
@@ -2205,39 +2219,6 @@ mod tests {
                 i
             );
         }
-    }
-
-    #[test]
-    fn test_request_key_span_handles_order_and_unbounded_end() {
-        let ranges = vec![
-            (b"m".to_vec(), b"n".to_vec()),
-            (b"a".to_vec(), b"b".to_vec()),
-            (b"x".to_vec(), b"z".to_vec()),
-        ];
-        assert_eq!(
-            request_key_span(&ranges),
-            Some((b"a".as_slice(), b"z".as_slice()))
-        );
-
-        let points = vec![
-            (b"z".to_vec(), b"z".to_vec()),
-            (b"a".to_vec(), b"a".to_vec()),
-        ];
-        assert_eq!(
-            request_key_span(&points),
-            Some((b"a".as_slice(), b"z".as_slice()))
-        );
-        let (start, end) = request_key_span(&points).unwrap();
-        assert!(!is_point_range(&build_key_range(start, end, false)));
-        assert!(is_point_range(&build_key_range(b"a", b"a", false)));
-        assert!(!is_point_range(&KeyRange::default()));
-
-        let unbounded = vec![(b"m".to_vec(), Vec::new()), (b"a".to_vec(), b"b".to_vec())];
-        assert_eq!(
-            request_key_span(&unbounded),
-            Some((b"a".as_slice(), b"".as_slice()))
-        );
-        assert_eq!(request_key_span(&[]), None);
     }
 
     #[test]
@@ -2705,11 +2686,9 @@ mod tests {
         // Two point reads give the second key one read on each side.
         for key in [Key::from_raw(b"a"), split_key.clone()] {
             let encoded = key.as_encoded();
-            read_stats.add_query_num(
-                peer,
-                build_key_range(encoded, encoded, false),
-                QueryKind::Get,
-            );
+            read_stats.add_sampled_queries(peer, QueryKind::Get, std::iter::once(()), |_| {
+                build_key_range(encoded, encoded, false)
+            });
         }
 
         let split_validator = SplitValidator::new();

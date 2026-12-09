@@ -1307,7 +1307,11 @@ impl RemoteDagDispatcher {
 
     /// Decodes the worker's response body, through the RPC codec dispatcher
     /// when the endpoint shares one.
-    async fn decode_response(&self, body: Vec<u8>) -> Result<ProtobufResult<Response>> {
+    async fn decode_response(
+        &mut self,
+        RemoteResponse { body, read_flow }: RemoteResponse,
+    ) -> Result<ProtobufResult<Response>> {
+        self.read_flow = read_flow;
         match &self.remote_ctx.rpc_codec {
             Some(rpc_codec) => {
                 rpc_codec
@@ -1400,9 +1404,9 @@ impl RequestHandler for RemoteDagDispatcher {
         let met_uncacheable_lock = self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
         match ret {
-            Ok((RemoteResponse { body, read_flow }, met_newer_ts)) => {
-                let memory_size = body.capacity();
-                let mut resp = self.decode_response(body).await?.map_err(|err| {
+            Ok((response, met_newer_ts)) => {
+                let memory_size = response.body.capacity();
+                let mut resp = self.decode_response(response).await?.map_err(|err| {
                     Error::Other(format!("{}: decode response failed: {err}", self.tag))
                 })?;
                 // The worker snapshot message does not carry the origin
@@ -1420,7 +1424,6 @@ impl RequestHandler for RemoteDagDispatcher {
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
                 self.exec_details = Some(resp.get_exec_details_v2().clone());
-                self.read_flow = read_flow;
                 Ok(HandlerOutput::ready_traced(
                     MEMTRACE_ROOT.trace_guard(resp, memory_size),
                 ))
@@ -3607,7 +3610,9 @@ mod tests {
             }
         }
 
-        const KEYSPACE_ID: u32 = 7;
+        let engine = cloud_server::mock_kv_engine::TestKvEngine::new().unwrap();
+        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        let keyspace_id = snap.get_keyspace_id();
         // One read-pool thread lets the test hold back offloaded decodes.
         let read_pool = crate::read_pool::build_keyspace_fair_read_pool(
             "test-remote-cop-decode-quota",
@@ -3657,7 +3662,7 @@ mod tests {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let mut server_decode = Box::pin(rpc_pool.codec_handle().dispatch_codec(
-            Some(KEYSPACE_ID + 1),
+            Some(keyspace_id + 1),
             RpcTaskType::ServerDecode,
             None,
             None,
@@ -3670,17 +3675,49 @@ mod tests {
         assert!(server_decode.as_mut().now_or_never().is_none());
         started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
-        let small = new_codec(body.len() - 1);
-        let rejected = small
-            .decode(KEYSPACE_ID, None, deadline, body.clone())
+        let small = Arc::new(new_codec(body.len() - 1));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut remote_ctx = RemoteContext::new(
+            Arc::new(VersionTrack::new(KvEngineConfig::default())),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+        remote_ctx.rpc_codec = Some(Arc::clone(&small));
+        let mut dispatcher = RemoteDagDispatcher::new(
+            Default::default(),
+            snap,
+            vec![],
+            TsSet::Empty,
+            remote_ctx,
+            String::new(),
+            "decode-quota".to_owned(),
+            deadline,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(COP_READ_KEYS_HEADER, http::HeaderValue::from_static("6"));
+        headers.insert(COP_READ_BYTES_HEADER, http::HeaderValue::from_static("223"));
+        let rejected = dispatcher
+            .decode_response(RemoteResponse {
+                body: body.clone(),
+                read_flow: read_flow_from_headers(&headers).unwrap(),
+            })
             .now_or_never();
         assert!(matches!(rejected, Some(Err(Error::MemoryQuotaExceeded))));
+        let mut stats = Statistics::default();
+        dispatcher.collect_scan_statistics(&mut stats);
+        assert_eq!(stats.write.flow_stats.read_keys, 6);
+        assert_eq!(stats.write.flow_stats.read_bytes, 223);
         assert_eq!(skipped_for_quota(), skipped_before + 1);
         assert_eq!(small.memory_quota.in_use(), 0);
 
         // Cancel after submission. Only the queued worker can release this body.
         let large = new_codec(body.len());
-        let mut queued = Box::pin(large.decode(KEYSPACE_ID, None, deadline, body.clone()));
+        let mut queued = Box::pin(large.decode(keyspace_id, None, deadline, body.clone()));
         assert!(queued.as_mut().now_or_never().is_none());
         drop(queued);
         assert_eq!(large.memory_quota.in_use(), body.len());
@@ -3693,8 +3730,8 @@ mod tests {
         }
 
         // With execution capacity available, both inline and offloaded decodes succeed.
-        for codec in [&small, &large] {
-            let decoded = block_on(codec.decode(KEYSPACE_ID, None, deadline, body.clone()));
+        for codec in [small.as_ref(), &large] {
+            let decoded = block_on(codec.decode(keyspace_id, None, deadline, body.clone()));
             assert_eq!(decoded.unwrap().unwrap(), response);
         }
         assert_eq!(large.memory_quota.in_use(), 0);

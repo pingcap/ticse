@@ -23,7 +23,7 @@ use ::tracker::{
     get_tls_tracker_token, set_tls_tracker_token, with_tls_tracker,
 };
 use anyhow::anyhow;
-use api_version::{KvFormat, dispatch_api_version};
+use api_version::{ApiV2, KvFormat, dispatch_api_version};
 use concurrency_manager::ConcurrencyManager;
 use futures::{channel::oneshot, prelude::*, stream::FuturesUnordered};
 use futures_util::future::join_all;
@@ -51,15 +51,17 @@ use resource_control::{
     ResourcePublisher, Scope, Severity, ThrottleError,
 };
 use resource_metering::{
-    FutureExt, ResourceTagFactory, TagInfos, record_logical_read_bytes, record_network_in_bytes,
-    record_network_out_bytes,
+    FutureExt, ReadCpuTag, ResourceTagFactory, TagInfos, is_raw_point_range,
+    record_logical_read_bytes, record_network_in_bytes, record_network_out_bytes,
 };
 use security::SecurityManager;
 use tidb_query_common::{
     error::StorageError,
     execute_stats::ExecSummary,
     storage::{FindRegionResult, RegionStorageAccessor, Result as StorageResult},
+    util::is_point,
 };
+use tidb_query_datatype::codec::table::{RECORD_ROW_KEY_LEN, check_record_key};
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
@@ -123,16 +125,29 @@ fn new_cop_resource_tag(
     req_tag: ReqTag,
     load_based_split_enabled: bool,
 ) -> TagInfos {
-    let ranges = if load_based_split_enabled && is_user_read_req(req_tag) {
-        req_ctx
-            .ranges
-            .iter()
-            .map(|range| (range.get_start().to_vec(), range.get_end().to_vec()))
-            .collect()
+    let read_cpu_tag = if load_based_split_enabled && is_user_read_req(req_tag) {
+        match (req_ctx.raw_key_span(), req_ctx.ranges.as_slice()) {
+            (None, _) => ReadCpuTag::Excluded,
+            (Some((start, end)), [range])
+                if is_raw_point_range(start, end)
+                    || (req_tag == ReqTag::select && is_int_handle_point(range)) =>
+            {
+                ReadCpuTag::Point
+            }
+            (Some((start, end)), _) => ReadCpuTag::Span(start.into(), end.into()),
+        }
     } else {
-        Vec::new()
+        ReadCpuTag::Excluded
     };
-    TagInfos::from_rpc_context_with_key_ranges(&req_ctx.context, ranges)
+    TagInfos::from_rpc_context_with_read_cpu_tag(&req_ctx.context, read_cpu_tag)
+}
+
+fn is_int_handle_point(range: &coppb::KeyRange) -> bool {
+    let start = range.get_start();
+    let row_key = ApiV2::get_keyspace_prefix(start).map_or(start, |prefix| &start[prefix.len()..]);
+    row_key.len() == RECORD_ROW_KEY_LEN
+        && check_record_key(row_key).is_ok()
+        && is_point(range, true)
 }
 
 // Minimum interval between warning logs about additional CPU token checks.
@@ -8608,7 +8623,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cop_resource_tag_gates_key_ranges_on_load_based_split() {
+    fn test_cop_read_cpu_tag_classifies_user_read_spans() {
         let mut context = kvrpcpb::Context::default();
         context.set_region_id(11);
         context.set_resource_group_tag(b"rg-cop".to_vec());
@@ -8618,6 +8633,50 @@ mod tests {
             assert_eq!(new_cop_resource_tag(&req_ctx, req_tag, enabled), baseline);
         }
         let enabled = new_cop_resource_tag(&req_ctx, ReqTag::select, true);
-        assert_eq!(enabled.raw_key_ranges(), [(b"a".to_vec(), b"z".to_vec())]);
+        assert_eq!(
+            enabled.read_cpu_tag(),
+            &ReadCpuTag::Span(b"a".as_slice().into(), b"z".as_slice().into())
+        );
+        let row_42 = table::encode_row_key(1, 42);
+        let row_43 = table::encode_row_key(1, 43);
+        let row_44 = table::encode_row_key(1, 44);
+        let prefix = ApiV2::get_txn_keyspace_prefix(7);
+        let scoped_row_42 = [prefix.as_slice(), &row_42].concat();
+        let scoped_row_43 = [prefix.as_slice(), &row_43].concat();
+        for (bounds, expected) in [
+            (&[(&row_42[..], &row_43[..])][..], ReadCpuTag::Point),
+            (
+                &[(&scoped_row_42[..], &scoped_row_43[..])][..],
+                ReadCpuTag::Point,
+            ),
+            (
+                &[(&row_42[..], &row_44[..])][..],
+                ReadCpuTag::Span(row_42.as_slice().into(), row_44.as_slice().into()),
+            ),
+            (
+                &[(b"k".as_slice(), b"k\0".as_slice())][..],
+                ReadCpuTag::Point,
+            ),
+            (
+                &[(b"k".as_slice(), b"k\0".as_slice()); 2][..],
+                ReadCpuTag::Span(b"k".as_slice().into(), b"k\0".as_slice().into()),
+            ),
+            (
+                &[(b"".as_slice(), b"".as_slice())][..],
+                ReadCpuTag::Span(Box::new([]), Box::new([])),
+            ),
+            (
+                &[(b"m", b"n"), (b"a", b"b"), (b"x", b"")],
+                ReadCpuTag::Span(b"a".as_slice().into(), Box::new([])),
+            ),
+            (&[][..], ReadCpuTag::Excluded),
+        ] {
+            let req_ctx =
+                crate::coprocessor::tests::req_ctx(req_ctx.context.clone(), bounds, false);
+            assert_eq!(
+                new_cop_resource_tag(&req_ctx, ReqTag::select, true).read_cpu_tag(),
+                &expected
+            );
+        }
     }
 }
