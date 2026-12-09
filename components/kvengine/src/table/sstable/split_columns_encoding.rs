@@ -41,19 +41,12 @@ pub(super) const END_CHECKPOINT_STRIDE: usize = 64;
 // old-version counts. Integrity follows the outer SST block-checksum contract,
 // matching Block V1.
 pub(super) const ROW_RANK_ENTRY_LEN: usize = 3 * std::mem::size_of::<u32>();
-pub(super) const COLUMN_RANK_ENTRY_LEN: usize = std::mem::size_of::<u32>();
+pub(super) const COLUMN_RANK_ENTRY_LEN: usize = std::mem::size_of::<u16>();
+/// Key suffixes have a uniform length and omit the key-end stream.
+pub(super) const KEY_SUFFIX_FIXED: usize = 0;
 pub(super) const BLOB_REF_WIRE_LEN: usize = 20;
 /// Shared builder admission and reconstructed-row size bound.
 pub(super) const MAX_COLUMNIZED_INPUT_BYTES: usize = 8 * 1024 * 1024;
-// Keep common inline lengths in the token itself. Remaining non-escape tokens
-// encode small ordinals into the selected column's value array.
-pub(super) const HYBRID_INLINE_MAX_LEN: u8 = 7;
-pub(super) const HYBRID_LONG_INLINE_TOKEN: u8 = 8;
-pub(super) const HYBRID_EXTERNAL_BASE_TOKEN: u8 = 9;
-pub(super) const HYBRID_EXTERNAL_ESCAPE_TOKEN: u8 = u8::MAX;
-// This layout is retained only for test comparisons with the implicit-column
-// mixed layout. The lower bits keep the normal column-count/row-width fields.
-pub(super) const HYBRID_REFERENCED_FLAG: u32 = 1 << 31;
 
 pub(super) const HAS_COLUMNS_FLAG: u16 = 1 << 0;
 pub(super) const HAS_BLOB_REFS_FLAG: u16 = 1 << 1;
@@ -115,7 +108,7 @@ pub(super) fn append_row_rank_checkpoint(output: &mut Vec<u8>, ranks: [u32; 3]) 
 }
 
 /// Appends the number of stored values preceding a bitmap checkpoint.
-pub(super) fn append_column_rank_checkpoint(output: &mut Vec<u8>, rank: u32) {
+pub(super) fn append_column_rank_checkpoint(output: &mut Vec<u8>, rank: u16) {
     output.extend_from_slice(&rank.to_le_bytes());
 }
 
@@ -619,12 +612,6 @@ pub(super) struct CellSpan {
     pub(super) value_start: u32,
     pub(super) value_len: u32,
 }
-/// Already selected column values for the referenced Hybrid comparison layout.
-pub(super) struct HybridColumnInput<'a> {
-    pub(super) layout: ColumnEncodingLayout,
-    pub(super) values: Vec<&'a [u8]>,
-}
-
 impl CellSpan {
     /// Borrows this cell from its original row buffer.
     pub(super) fn value<'a>(&self, row: &'a [u8]) -> Result<&'a [u8]> {
@@ -666,16 +653,16 @@ impl ColumnValueLayout {
     /// word.
     pub(super) fn serialized_cost(self) -> Option<usize> {
         let values_len = u32::try_from(self.values_len).ok()?;
-        let mut cost = self.values_len + var_u32_len(values_len);
+        let mut cost = self.values_len;
+        if self.encoding != ValueEncoding::FixedWidth {
+            cost += var_u32_len(values_len);
+        }
         if self.aux != 0 {
             cost += var_u32_len(self.aux);
         }
         Some(cost)
     }
 }
-
-pub(super) const HYBRID_SHORT_EXTERNAL_ORDINALS: usize =
-    (HYBRID_EXTERNAL_ESCAPE_TOKEN - HYBRID_EXTERNAL_BASE_TOKEN) as usize;
 
 /// Owned encoded streams ready to append to the directory and column area.
 #[derive(Debug)]
@@ -696,21 +683,29 @@ pub(super) struct EncodedColumn {
 pub(super) fn encode_states(
     states: &[CellState],
 ) -> Result<(StateEncoding, Vec<u8>, Vec<u8>, u32)> {
-    let state_count = u32::try_from(states.len()).map_err(|_| Error::InvalidFileSize)?;
+    let state_count = u16::try_from(states.len()).map_err(|_| Error::InvalidFileSize)?;
     if states.iter().all(|state| *state == CellState::Value) {
-        return Ok((StateEncoding::AllValue, Vec::new(), Vec::new(), state_count));
+        return Ok((
+            StateEncoding::AllValue,
+            Vec::new(),
+            Vec::new(),
+            u32::from(state_count),
+        ));
     }
     if states.iter().all(|state| *state == CellState::Null) {
         return Ok((StateEncoding::AllNull, Vec::new(), Vec::new(), 0));
     }
     let bitmap_bytes = states.len().div_ceil(8);
     let mut state_bits = vec![0u8; bitmap_bytes * 2];
-    let checkpoint_count = states.len().div_ceil(RANK_CHECKPOINT_STRIDE);
+    let checkpoint_count = states
+        .len()
+        .div_ceil(RANK_CHECKPOINT_STRIDE)
+        .saturating_sub(1);
     let rank_capacity = checkpoint_count * COLUMN_RANK_ENTRY_LEN;
     let mut ranks = Vec::with_capacity(rank_capacity);
-    let mut value_count = 0u32;
+    let mut value_count = 0u16;
     for (row, state) in states.iter().enumerate() {
-        if row % RANK_CHECKPOINT_STRIDE == 0 {
+        if row != 0 && row % RANK_CHECKPOINT_STRIDE == 0 {
             append_column_rank_checkpoint(&mut ranks, value_count);
         }
         match state {
@@ -722,7 +717,12 @@ pub(super) fn encode_states(
             CellState::Absent => {}
         }
     }
-    Ok((StateEncoding::Bitmaps, state_bits, ranks, value_count))
+    Ok((
+        StateEncoding::Bitmaps,
+        state_bits,
+        ranks,
+        u32::from(value_count),
+    ))
 }
 
 fn packed_width_max(width: usize) -> Result<u64> {
@@ -761,6 +761,35 @@ pub(super) fn encode_byte_planes(
         return Err(Error::InvalidFileSize);
     }
     Ok(())
+}
+
+/// Derives the suffix length for a nonempty fixed-key block.
+pub(super) fn fixed_key_suffix_len(key_suffix_bytes: usize, row_count: usize) -> Result<usize> {
+    if row_count == 0 || !key_suffix_bytes.is_multiple_of(row_count) {
+        return Err(invalid("fixed key suffix area has an invalid length"));
+    }
+    Ok(key_suffix_bytes / row_count)
+}
+
+/// Fixed suffixes omit the end stream; variable suffixes retain checkpoints.
+pub(super) fn encode_key_ends_byte_planes(
+    output: &mut Vec<u8>,
+    ends: &[u32],
+    width: usize,
+) -> Result<()> {
+    match width {
+        KEY_SUFFIX_FIXED => {
+            let suffix_len = *ends.first().ok_or(Error::InvalidFileSize)? as usize;
+            for (row, &end) in ends.iter().enumerate() {
+                if (row + 1).checked_mul(suffix_len) != Some(end as usize) {
+                    return Err(invalid("fixed key suffix lengths differ"));
+                }
+            }
+            Ok(())
+        }
+        2 | 4 => encode_bounded_ends_byte_planes(output, ends, width),
+        _ => Err(invalid("key end width is invalid")),
+    }
 }
 
 /// Encodes lengths with cumulative ends at every 64th entry for bounded lookup.
@@ -1148,58 +1177,6 @@ pub(super) fn sparse_record_len(cells: &[CellSpan]) -> Result<usize> {
     Ok(len)
 }
 
-/// Sizes an inline value including its short or extended length token.
-pub(super) fn hybrid_inline_value_len(value_len: usize) -> Result<usize> {
-    let mut size = value_len.checked_add(1).ok_or(Error::InvalidFileSize)?;
-    if value_len > usize::from(HYBRID_INLINE_MAX_LEN) {
-        let len = u32::try_from(value_len).map_err(|_| Error::InvalidFileSize)?;
-        add_size(&mut size, var_u32_len(len))?;
-    }
-    Ok(size)
-}
-
-/// Sizes present cells in the referenced Hybrid comparison layout.
-pub(super) fn hybrid_inline_record_len(cells: &[CellSpan]) -> Result<usize> {
-    let count = u32::try_from(cells.len()).map_err(|_| Error::InvalidFileSize)?;
-    let mut len = var_u32_len(count);
-    let mut previous_id = 0u32;
-    for cell in cells {
-        let delta = cell
-            .id
-            .checked_sub(previous_id)
-            .filter(|delta| *delta != 0)
-            .ok_or(Error::InvalidFileSize)?;
-        let tag = (u64::from(delta) << 1) | u64::from(cell.state == CellState::Null);
-        add_size(&mut len, var_u64_len(tag))?;
-        if cell.state == CellState::Value {
-            add_size(&mut len, hybrid_inline_value_len(cell.value_len as usize)?)?;
-        }
-        previous_id = cell.id;
-    }
-    Ok(len)
-}
-
-/// Sizes row-order ordinal tokens for a bounded Hybrid block.
-pub(super) fn hybrid_external_token_len(count: usize, constant: bool) -> Result<usize> {
-    if constant {
-        return Ok(count);
-    }
-    let short_count = count.min(HYBRID_SHORT_EXTERNAL_ORDINALS);
-    let two_byte_ordinal_count = count
-        .min(1 << 14)
-        .saturating_sub(HYBRID_SHORT_EXTERNAL_ORDINALS);
-    let three_byte_ordinal_count = count.saturating_sub(1 << 14);
-    checked_sum(&[
-        short_count,
-        two_byte_ordinal_count
-            .checked_mul(3)
-            .ok_or(Error::InvalidFileSize)?,
-        three_byte_ordinal_count
-            .checked_mul(4)
-            .ok_or(Error::InvalidFileSize)?,
-    ])
-}
-
 /// Appends sorted present cells as ID deltas, NULL bits, lengths and values.
 pub(super) fn append_sparse_record(
     output: &mut Vec<u8>,
@@ -1230,62 +1207,6 @@ pub(super) fn append_sparse_record(
     Ok(())
 }
 
-/// Appends the referenced comparison layout using the caller's selected
-/// columns.
-pub(super) fn append_hybrid_record<'a>(
-    output: &mut Vec<u8>,
-    row: &'a [u8],
-    cells: &[CellSpan],
-    columns: &mut BTreeMap<u32, HybridColumnInput<'a>>,
-) -> Result<()> {
-    put_var_u32(
-        output,
-        u32::try_from(cells.len()).map_err(|_| Error::InvalidFileSize)?,
-    );
-    let mut previous_id = 0u32;
-    for cell in cells {
-        let delta = cell
-            .id
-            .checked_sub(previous_id)
-            .filter(|delta| *delta != 0)
-            .ok_or(Error::InvalidFileSize)?;
-        let tag = (u64::from(delta) << 1) | u64::from(cell.state == CellState::Null);
-        put_var_u64(output, tag);
-        if cell.state == CellState::Value {
-            let value = cell.value(row)?;
-            if let Some(column) = columns.get_mut(&cell.id) {
-                let ordinal = if column.layout.value_encoding == ValueEncoding::Constant {
-                    0
-                } else {
-                    column.values.len()
-                };
-                if ordinal < HYBRID_SHORT_EXTERNAL_ORDINALS {
-                    output.push(HYBRID_EXTERNAL_BASE_TOKEN + ordinal as u8);
-                } else {
-                    output.push(HYBRID_EXTERNAL_ESCAPE_TOKEN);
-                    put_var_u32(
-                        output,
-                        u32::try_from(ordinal).map_err(|_| Error::InvalidFileSize)?,
-                    );
-                }
-                column.values.push(value);
-            } else if value.len() <= usize::from(HYBRID_INLINE_MAX_LEN) {
-                output.push(value.len() as u8);
-                output.extend_from_slice(value);
-            } else {
-                output.push(HYBRID_LONG_INLINE_TOKEN);
-                put_var_u32(
-                    output,
-                    u32::try_from(value.len()).map_err(|_| Error::InvalidFileSize)?,
-                );
-                output.extend_from_slice(value);
-            }
-        }
-        previous_id = cell.id;
-    }
-    Ok(())
-}
-
 /// Adds to a serialized size, rejecting overflow.
 pub(super) fn add_size(size: &mut usize, amount: usize) -> Result<()> {
     *size = size.checked_add(amount).ok_or(Error::InvalidFileSize)?;
@@ -1295,7 +1216,11 @@ pub(super) fn add_size(size: &mut usize, amount: usize) -> Result<()> {
 /// Sizes column metadata and payload, excluding ID deltas and bitmap state.
 pub(super) fn column_layout_sizes(layout: ColumnEncodingLayout) -> Result<ColumnSerializedSizes> {
     let mut sizes = ColumnSerializedSizes {
-        directory: 1 + var_u32_len(layout.value_count),
+        directory: 1 + if layout.state_encoding == StateEncoding::Bitmaps {
+            var_u32_len(layout.value_count)
+        } else {
+            0
+        },
         column_area: 0,
     };
     if layout.aux != 0 {
@@ -1307,18 +1232,22 @@ pub(super) fn column_layout_sizes(layout: ColumnEncodingLayout) -> Result<Column
         add_size(&mut sizes.directory, inline_value_len)?;
     } else if layout.value_count != 0 {
         let values_len = u32::try_from(layout.values_len).map_err(|_| Error::InvalidFileSize)?;
-        add_size(&mut sizes.directory, var_u32_len(values_len))?;
+        if layout.value_encoding != ValueEncoding::FixedWidth {
+            add_size(&mut sizes.directory, var_u32_len(values_len))?;
+        }
         add_size(&mut sizes.column_area, layout.values_len)?;
     }
     Ok(sizes)
 }
-/// Sizes bitmap bytes, rank checkpoints and their directory lengths.
+/// Sizes bitmap bytes and nonzero checkpoints; both extents are derived from
+/// the block row count and do not occupy directory fields.
 pub(super) fn bitmap_state_sizes(row_count: usize) -> Result<ColumnSerializedSizes> {
+    u16::try_from(row_count).map_err(|_| Error::InvalidFileSize)?;
     let state_len = row_count.div_ceil(8) * 2;
-    let ranks_len = row_count.div_ceil(RANK_CHECKPOINT_STRIDE) * COLUMN_RANK_ENTRY_LEN;
+    let ranks_len =
+        row_count.div_ceil(RANK_CHECKPOINT_STRIDE).saturating_sub(1) * COLUMN_RANK_ENTRY_LEN;
     Ok(ColumnSerializedSizes {
-        directory: var_u32_len(u32::try_from(state_len).map_err(|_| Error::InvalidFileSize)?)
-            + var_u32_len(u32::try_from(ranks_len).map_err(|_| Error::InvalidFileSize)?),
+        directory: 0,
         column_area: state_len + ranks_len,
     })
 }
@@ -1405,21 +1334,15 @@ pub(super) fn encode_column_run(
             tag |= COLUMN_HAS_AUX;
         }
         directory.push(tag);
-        put_var_u32(directory, column.value_count);
+        if column.state_encoding == StateEncoding::Bitmaps {
+            put_var_u32(directory, column.value_count);
+        }
         if column.aux != 0 {
             put_var_u32(directory, column.aux);
         }
         if column.state_encoding == StateEncoding::Bitmaps {
             area.extend_from_slice(&column.state);
-            put_var_u32(
-                directory,
-                u32::try_from(column.state.len()).map_err(|_| Error::InvalidFileSize)?,
-            );
             area.extend_from_slice(&column.ranks);
-            put_var_u32(
-                directory,
-                u32::try_from(column.ranks.len()).map_err(|_| Error::InvalidFileSize)?,
-            );
         }
         if let Some(inline_value) = &column.inline_value {
             put_var_u32(
@@ -1429,10 +1352,12 @@ pub(super) fn encode_column_run(
             directory.extend_from_slice(inline_value);
         } else if column.value_count != 0 {
             area.extend_from_slice(&column.values);
-            put_var_u32(
-                directory,
-                u32::try_from(column.values.len()).map_err(|_| Error::InvalidFileSize)?,
-            );
+            if column.value_encoding != ValueEncoding::FixedWidth {
+                put_var_u32(
+                    directory,
+                    u32::try_from(column.values.len()).map_err(|_| Error::InvalidFileSize)?,
+                );
+            }
         }
     }
     Ok(())

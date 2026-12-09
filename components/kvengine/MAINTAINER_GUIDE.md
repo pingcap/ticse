@@ -722,6 +722,9 @@ Split representation primitives and exact serialized sizes live in
 These helpers encode supplied layouts; column placement policy belongs to the
 builder. Cumulative column offsets and checkpointed key/raw-value ends are
 distinct wire encodings and must not be interchanged.
+Equal-length key suffixes omit their end stream. Column bitmap ranks use `u16`
+counts and omit the initial zero checkpoint; row ranks remain `u32`. Directory
+fields derived from row count and value encoding are not stored separately.
 
 Why:
 

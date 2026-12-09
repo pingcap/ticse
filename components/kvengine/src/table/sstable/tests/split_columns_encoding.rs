@@ -18,7 +18,7 @@ use super::*;
 
 #[test]
 fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
-    for row_count in [2usize, 7, 8, 9, 63, 64, 65, 127, 128, 129] {
+    for row_count in [2usize, 7, 8, 9, 63, 64, 65, 127, 128, 129, 1000, 65535] {
         let states = (0..row_count)
             .map(|row| match row % 4 {
                 0 => CellState::Value,
@@ -47,11 +47,11 @@ fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
         assert_eq!(value_count as usize, expected_value_count);
         assert_eq!(
             ranks.len(),
-            row_count.div_ceil(RANK_CHECKPOINT_STRIDE) * COLUMN_RANK_ENTRY_LEN
+            row_count.div_ceil(RANK_CHECKPOINT_STRIDE).saturating_sub(1) * COLUMN_RANK_ENTRY_LEN
         );
-        for checkpoint in 0..row_count.div_ceil(RANK_CHECKPOINT_STRIDE) {
+        for checkpoint in 1..row_count.div_ceil(RANK_CHECKPOINT_STRIDE) {
             let stored =
-                LittleEndian::read_u32(&ranks[checkpoint * COLUMN_RANK_ENTRY_LEN..]) as usize;
+                LittleEndian::read_u16(&ranks[(checkpoint - 1) * COLUMN_RANK_ENTRY_LEN..]) as usize;
             let checkpoint_row = checkpoint * RANK_CHECKPOINT_STRIDE;
             let expected = states[..checkpoint_row]
                 .iter()
@@ -74,6 +74,17 @@ fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
     assert!(state.is_empty());
     assert!(ranks.is_empty());
     assert_eq!(value_count, 0);
+
+    // The last checkpoint exceeds u8 and remains representable by u16.
+    let mut states = vec![CellState::Value; u16::MAX as usize];
+    states[0] = CellState::Null;
+    let (_, _, ranks, count) = encode_states(&states).unwrap();
+    assert_eq!(ranks.len(), 2046);
+    assert_eq!(LittleEndian::read_u16(&ranks[ranks.len() - 2..]), 65471);
+    assert_eq!(count, 65534);
+    states.push(CellState::Absent);
+    encode_states(&states).unwrap_err();
+    assert!(bitmap_state_sizes(states.len()).is_err());
 }
 
 #[test]
@@ -87,7 +98,7 @@ fn test_encode_column_rejects_projected_value_count_drift() {
         value_count: 2,
         aux: 1,
         state_len: 2,
-        ranks_len: COLUMN_RANK_ENTRY_LEN,
+        ranks_len: 0,
         values_len: 2,
         inline_value_len: None,
     };
@@ -425,13 +436,38 @@ fn byte_planes_keep_cumulative_column_ends_distinct_from_checkpoints() {
 }
 
 #[test]
+fn fixed_key_suffixes_omit_ends_and_variable_suffixes_keep_checkpoints() {
+    for ends in [&[0][..], &[0, 0, 0], &[3, 6, 9], &[32768, 65536, 98304]] {
+        let mut output = vec![0xaa];
+        encode_key_ends_byte_planes(&mut output, ends, KEY_SUFFIX_FIXED).unwrap();
+        assert_eq!(output, [0xaa]);
+        let suffix_len = fixed_key_suffix_len(*ends.last().unwrap() as usize, ends.len()).unwrap();
+        assert_eq!(suffix_len, ends[0] as usize);
+        for (row, end) in ends.iter().enumerate() {
+            assert_eq!((row + 1) * suffix_len, *end as usize);
+        }
+    }
+    for ends in [&[][..], &[2, 5], &[1, 0], &[u32::MAX, 0]] {
+        encode_key_ends_byte_planes(&mut Vec::new(), ends, KEY_SUFFIX_FIXED).unwrap_err();
+    }
+    fixed_key_suffix_len(0, 0).unwrap_err();
+    fixed_key_suffix_len(7, 3).unwrap_err();
+
+    let mut output = Vec::new();
+    encode_key_ends_byte_planes(&mut output, &[1, 3, 6], 2).unwrap();
+    assert_eq!(output, [1, 2, 3, 0, 0, 0]);
+    assert_eq!(read_end_range(&output, 1, 3, 2, 64).unwrap(), (1, 3));
+    encode_key_ends_byte_planes(&mut Vec::new(), &[1], 1).unwrap_err();
+}
+
+#[test]
 fn base_values_preserve_fixed_planes_and_empty_variable_values() {
     let fixed = ColumnValueLayout {
         encoding: ValueEncoding::FixedWidth,
         aux: 2,
         values_len: 6,
     };
-    assert_eq!(fixed.serialized_cost(), Some(8));
+    assert_eq!(fixed.serialized_cost(), Some(7));
     let (_, _, encoded) = encode_base_values(&[b"ab", b"cd", b"ef"], fixed).unwrap();
     assert_eq!(encoded, b"acebdf");
     encode_base_values(&[b"ab", b"c", b"ef"], fixed).unwrap_err();
@@ -455,7 +491,7 @@ fn base_values_preserve_fixed_planes_and_empty_variable_values() {
 }
 
 #[test]
-fn inline_records_preserve_missing_null_empty_and_short_length_boundaries() {
+fn inline_records_preserve_missing_null_empty_and_lengths() {
     let row = b"1234567abcdefgh";
     // ID 2 is missing; ID 1 is NULL; ID 3 is a present empty value.
     let cells = [
@@ -488,94 +524,24 @@ fn inline_records_preserve_missing_null_empty_and_short_length_boundaries() {
         4, 3, 4, 0, 2, 7, b'1', b'2', b'3', b'4', b'5', b'6', b'7', 0x80, 2, 8, b'a', b'b', b'c',
         b'd', b'e', b'f', b'g', b'h',
     ];
-    let hybrid = [
-        4, 3, 4, 0, 2, 7, b'1', b'2', b'3', b'4', b'5', b'6', b'7', 0x80, 2, 8, 8, b'a', b'b',
-        b'c', b'd', b'e', b'f', b'g', b'h',
-    ];
     let mut encoded = Vec::new();
     append_sparse_record(&mut encoded, row, &cells).unwrap();
     assert_eq!(encoded, sparse);
     assert_eq!(sparse_record_len(&cells).unwrap(), sparse.len());
     encoded.clear();
-    append_hybrid_record(&mut encoded, row, &cells, &mut BTreeMap::new()).unwrap();
-    assert_eq!(encoded, hybrid);
-    assert_eq!(hybrid_inline_record_len(&cells).unwrap(), hybrid.len());
-    encoded.clear();
-    append_hybrid_record(&mut encoded, b"", &[], &mut BTreeMap::new()).unwrap();
+    append_sparse_record(&mut encoded, b"", &[]).unwrap();
     assert_eq!(encoded, [0]);
-    assert_eq!(hybrid_inline_record_len(&[]).unwrap(), 1);
+    assert_eq!(sparse_record_len(&[]).unwrap(), 1);
 
     let invalid_ids = [cells[1], cells[0]];
     append_sparse_record(&mut Vec::new(), row, &invalid_ids).unwrap_err();
-    append_hybrid_record(&mut Vec::new(), row, &invalid_ids, &mut BTreeMap::new()).unwrap_err();
     sparse_record_len(&invalid_ids).unwrap_err();
-    hybrid_inline_record_len(&invalid_ids).unwrap_err();
     CellSpan {
         value_start: u32::MAX,
         ..cells[2]
     }
     .value(row)
     .unwrap_err();
-}
-
-#[test]
-fn hybrid_external_tokens_preserve_ordinals_and_constant_references() {
-    let layout = ColumnEncodingLayout {
-        state_encoding: StateEncoding::AllValue,
-        value_encoding: ValueEncoding::Offset16,
-        value_count: 1,
-        aux: 0,
-        state_len: 0,
-        ranks_len: 0,
-        values_len: 3,
-        inline_value_len: None,
-    };
-    let cell = CellSpan {
-        id: 1,
-        state: CellState::Value,
-        value_start: 0,
-        value_len: 1,
-    };
-    let fixtures: &[(usize, &[u8])] = &[
-        (0, &[1, 2, 9]),
-        (245, &[1, 2, 254]),
-        (246, &[1, 2, 255, 246, 1]),
-        (16383, &[1, 2, 255, 0xff, 0x7f]),
-        (16384, &[1, 2, 255, 0x80, 0x80, 1]),
-    ];
-    for &(ordinal, expected) in fixtures {
-        let mut columns = BTreeMap::from([(
-            1,
-            HybridColumnInput {
-                layout,
-                values: vec![b"p".as_slice(); ordinal],
-            },
-        )]);
-        let mut encoded = Vec::new();
-        append_hybrid_record(&mut encoded, b"x", &[cell], &mut columns).unwrap();
-        assert_eq!(encoded, expected);
-        assert_eq!(columns[&1].values.len(), ordinal + 1);
-        assert!(
-            columns[&1].values[..ordinal]
-                .iter()
-                .all(|value| *value == b"p")
-        );
-        assert_eq!(columns[&1].values[ordinal], b"x");
-        columns.get_mut(&1).unwrap().layout.value_encoding = ValueEncoding::Constant;
-        encoded.clear();
-        append_hybrid_record(&mut encoded, b"x", &[cell], &mut columns).unwrap();
-        assert_eq!(encoded, [1, 2, 9]);
-    }
-    for (count, expected) in [
-        (0, 0),
-        (246, 246),
-        (247, 249),
-        (16384, 48660),
-        (16385, 48664),
-    ] {
-        assert_eq!(hybrid_external_token_len(count, false).unwrap(), expected);
-        assert_eq!(hybrid_external_token_len(count, true).unwrap(), count);
-    }
 }
 
 #[test]
@@ -586,7 +552,7 @@ fn column_directory_and_sizes_match_literal_wire_bytes() {
         value_count: 2,
         aux: 0,
         state_len: 2,
-        ranks_len: 4,
+        ranks_len: 0,
         values_len: 6,
         inline_value_len: None,
     };
@@ -618,8 +584,8 @@ fn column_directory_and_sizes_match_literal_wire_bytes() {
     let mut directory = Vec::new();
     let mut area = Vec::new();
     encode_column_run(&columns, &mut directory, &mut area).unwrap();
-    assert_eq!(directory, [3, 0x1a, 2, 2, 4, 6, 127, 0x30, 4, 0]);
-    assert_eq!(area, [0x0c, 2, 0, 0, 0, 0, 0, 2, 0, 0, b'a', b'b']);
+    assert_eq!(directory, [3, 0x1a, 2, 6, 127, 0x30, 0]);
+    assert_eq!(area, [0x0c, 2, 0, 2, 0, 0, b'a', b'b']);
 
     // Each ID delta occupies one byte, outside the per-column payload sizes.
     let mut sizes = ColumnSerializedSizes {
@@ -629,20 +595,20 @@ fn column_directory_and_sizes_match_literal_wire_bytes() {
     sizes.add(column_layout_sizes(variable).unwrap()).unwrap();
     sizes.add(bitmap_state_sizes(4).unwrap()).unwrap();
     sizes.add(column_layout_sizes(constant).unwrap()).unwrap();
-    assert_eq!((sizes.directory, sizes.column_area), (10, 12));
+    assert_eq!((sizes.directory, sizes.column_area), (7, 8));
     assert_eq!(
         (sizes.directory, sizes.column_area),
         (directory.len(), area.len())
     );
     let repeated = sizes.scaled(3).unwrap();
-    assert_eq!((repeated.directory, repeated.column_area), (30, 36));
+    assert_eq!((repeated.directory, repeated.column_area), (21, 24));
     sizes
         .replace(
             column_layout_sizes(variable).unwrap(),
             column_layout_sizes(constant).unwrap(),
         )
         .unwrap();
-    assert_eq!((sizes.directory, sizes.column_area), (10, 6));
+    assert_eq!((sizes.directory, sizes.column_area), (6, 2));
     assert!(
         ColumnSerializedSizes {
             directory: usize::MAX,
@@ -661,6 +627,64 @@ fn column_directory_and_sizes_match_literal_wire_bytes() {
         &mut Vec::new(),
     )
     .unwrap_err();
+}
+
+#[test]
+fn column_directory_omits_uniform_counts_and_fixed_payload_lengths() {
+    let fixed = ColumnEncodingLayout {
+        state_encoding: StateEncoding::AllValue,
+        value_encoding: ValueEncoding::FixedWidth,
+        value_count: 3,
+        aux: 2,
+        state_len: 0,
+        ranks_len: 0,
+        values_len: 6,
+        inline_value_len: None,
+    };
+    let null = ColumnEncodingLayout {
+        state_encoding: StateEncoding::AllNull,
+        value_encoding: ValueEncoding::NoValues,
+        value_count: 0,
+        aux: 0,
+        values_len: 0,
+        ..fixed
+    };
+    let mixed = ColumnEncodingLayout {
+        state_encoding: StateEncoding::Bitmaps,
+        value_count: 1,
+        aux: 1,
+        state_len: 2,
+        values_len: 1,
+        ..fixed
+    };
+    let columns = [
+        encode_column(1, &[CellState::Value; 3], &[b"ab", b"cd", b"ef"], fixed).unwrap(),
+        encode_column(2, &[CellState::Null; 3], &[], null).unwrap(),
+        encode_column(
+            130,
+            &[CellState::Value, CellState::Null, CellState::Absent],
+            &[b"x"],
+            mixed,
+        )
+        .unwrap(),
+    ];
+    let mut directory = Vec::new();
+    let mut area = Vec::new();
+    encode_column_run(&columns, &mut directory, &mut area).unwrap();
+    assert_eq!(directory, [1, 0x44, 2, 1, 1, 0x80, 1, 0x46, 1, 1]);
+    assert_eq!(area, [b'a', b'c', b'e', b'b', b'd', b'f', 1, 2, b'x']);
+    let mut sizes = ColumnSerializedSizes {
+        directory: 4, // ID deltas: 1B, 1B, 2B.
+        column_area: 0,
+    };
+    for layout in [fixed, null, mixed] {
+        sizes.add(column_layout_sizes(layout).unwrap()).unwrap();
+    }
+    sizes.add(bitmap_state_sizes(3).unwrap()).unwrap();
+    assert_eq!(
+        (sizes.directory, sizes.column_area),
+        (directory.len(), area.len())
+    );
 }
 
 #[test]
