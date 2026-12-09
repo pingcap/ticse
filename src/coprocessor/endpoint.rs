@@ -140,13 +140,7 @@ pub struct CpuThrottleMetricsContext {
 
 pub(crate) async fn run_with_cpu_token_check<T, F>(
     future: F,
-<<<<<<< HEAD
-    semaphore: Option<&Semaphore>,
     cpu_token_handle: Option<Arc<CpuTokenHandle>>,
-=======
-    runtime_check_handle: Option<Arc<CpuTokenHandle>>,
-    observe_cpu: bool,
->>>>>>> 49efe9f26f ([release-nextgen-202603] coprocessor: stop deferred admission for unary requests (#7376))
     resource_debug: bool,
     keyspace_id: u32,
     region_id: u64,
@@ -195,13 +189,6 @@ where
                 ));
             }
         }
-<<<<<<< HEAD
-    } else if let Some(semaphore) = semaphore {
-        CpuObserveFuture::new(limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD)).await
-=======
-    } else if observe_cpu {
-        CpuObserveFuture::new(future).await
->>>>>>> 49efe9f26f ([release-nextgen-202603] coprocessor: stop deferred admission for unary requests (#7376))
     } else {
         CpuObserveFuture::new(future).await
     };
@@ -3598,7 +3585,7 @@ mod tests {
     fn build_endpoint_with_unified_yatp(
         keyspace_fairness_enabled: bool,
         end_point_max_concurrency: usize,
-    ) -> (Endpoint<RocksEngine>, ReadPool) {
+    ) -> (Endpoint<BTreeEngine>, ReadPool) {
         let engine = TestEngineBuilder::new().build().unwrap();
         let read_pool_config = UnifiedReadPoolConfig {
             min_thread_count: 1,
@@ -3856,12 +3843,7 @@ mod tests {
                 .as_ref()
                 .and_then(|limiter| limiter.get_limiter(keyspace_id))
         });
-<<<<<<< HEAD
         let result = block_on(Endpoint::<BTreeEngine>::handle_unary_request_impl(
-            copr.semaphore.clone(),
-=======
-        let result = block_on(Endpoint::<E>::handle_unary_request_impl(
->>>>>>> 49efe9f26f ([release-nextgen-202603] coprocessor: stop deferred admission for unary requests (#7376))
             tracker,
             handler_builder,
             0,
