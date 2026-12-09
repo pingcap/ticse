@@ -77,22 +77,18 @@ const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
 const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;
 const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
-// NOTE: In async test, access underlying file with async methods is not
-// checked, as `load_data` can only generate tables with `LocalFile`.
-// TODO: generate sstables with `IaFile`.
-#[maybe_async::test]
-async fn test_engine() {
+#[test]
+fn test_engine() {
     ::test_util::init_log_for_test();
     for implementation in [
         MemTableImplementation::Arena,
         MemTableImplementation::Crossbeam,
     ] {
-        test_engine_with_memtable_implementation(implementation).await;
+        test_engine_with_memtable_implementation(implementation);
     }
 }
 
-#[maybe_async::both]
-async fn test_engine_with_memtable_implementation(implementation: MemTableImplementation) {
+fn test_engine_with_memtable_implementation(implementation: MemTableImplementation) {
     let (engine, applier_tx) =
         new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |options| {
             options.enable_crossbeam_memtable = implementation == MemTableImplementation::Crossbeam;
@@ -137,13 +133,12 @@ async fn test_engine_with_memtable_implementation(implementation: MemTableImplem
         true,
         None,
         engine.opts.blob_table_build_options.min_blob_size,
-    )
-    .await;
-    check_iterator(begin, end, &engine).await;
+    );
+    check_iterator(begin, end, &engine);
 }
 
-#[maybe_async::test]
-async fn test_large_value_survives_memtable_flush() {
+#[test]
+fn test_large_value_survives_memtable_flush() {
     const OLD_ARENA_LIMIT: usize = 16 * 1024 * 1024;
 
     ::test_util::init_log_for_test();
@@ -175,7 +170,7 @@ async fn test_large_value_survives_memtable_flush() {
     );
     {
         let snap = shard.new_snap_access();
-        let item = snap.get(WRITE_CF, key, u64::MAX).await.unwrap();
+        let item = snap.get(WRITE_CF, key, u64::MAX).unwrap();
         assert_eq!(item.get_value(), value);
     }
 
@@ -190,15 +185,15 @@ async fn test_large_value_survives_memtable_flush() {
     );
 
     let snap = shard.new_snap_access();
-    let item = snap.get(WRITE_CF, key, u64::MAX).await.unwrap();
+    let item = snap.get(WRITE_CF, key, u64::MAX).unwrap();
     assert_eq!(item.get_value(), value);
-    let item = snap.get(WRITE_CF, versioned_key, 1).await.unwrap();
+    let item = snap.get(WRITE_CF, versioned_key, 1).unwrap();
     assert_eq!(item.get_value(), b"version-1");
-    let item = snap.get(WRITE_CF, versioned_key, u64::MAX).await.unwrap();
+    let item = snap.get(WRITE_CF, versioned_key, u64::MAX).unwrap();
     assert_eq!(item.get_value(), b"version-2");
-    let item = snap.get(WRITE_CF, deleted_key, 1).await.unwrap();
+    let item = snap.get(WRITE_CF, deleted_key, 1).unwrap();
     assert_eq!(item.get_value(), b"before-delete");
-    let item = snap.get(WRITE_CF, deleted_key, u64::MAX).await.unwrap();
+    let item = snap.get(WRITE_CF, deleted_key, u64::MAX).unwrap();
     assert!(item.is_deleted());
 }
 
@@ -1092,8 +1087,8 @@ fn test_lost_tombstone_issue() {
 // This test case construct a three level LSM tree and with different version
 // and add tombstone with latest version. Iterator should return all versions of
 // the key, excluding the tombstoned key.
-#[maybe_async::test]
-async fn test_read_iterator_all_versions() {
+#[test]
+fn test_read_iterator_all_versions() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine();
     let shard = engine.get_shard(1).unwrap();
@@ -1108,15 +1103,15 @@ async fn test_read_iterator_all_versions() {
     // 90..100 has version 101 and 102
     // 100..150 has version 102
     cf_builder.add_table(
-        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals).await,
+        new_table(&engine, 11, 0, 100, 101, false, &mut saved_vals),
         3,
     );
     cf_builder.add_table(
-        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals).await,
+        new_table(&engine, 12, 50, 150, 102, false, &mut saved_vals),
         2,
     );
     cf_builder.add_table(
-        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals).await,
+        new_table(&engine, 13, 70, 90, 103, true, &mut saved_vals),
         1,
     );
 
@@ -1125,8 +1120,8 @@ async fn test_read_iterator_all_versions() {
     shard.set_data(builder.build());
 
     let snap = SnapAccess::new(&shard).unwrap();
-    let mut iter = snap.new_iterator(cf, false, true, None, false).await;
-    iter.seek(shard.outer_start.chunk()).await.unwrap();
+    let mut iter = snap.new_iterator(cf, false, true, None, false);
+    iter.seek(shard.outer_start.chunk()).unwrap();
 
     let mut expected_keys = Vec::with_capacity(160);
     for i in 0..50 {
@@ -1154,7 +1149,7 @@ async fn test_read_iterator_all_versions() {
             .i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
         assert_eq!(iter.key(), key.as_slice());
         assert_eq!(iter.val().unwrap(), key.repeat(2).as_slice());
-        iter.next().await.unwrap();
+        iter.next().unwrap();
     }
 }
 
@@ -3530,8 +3525,7 @@ fn i_to_key(i: i32, min_blob_size: u32) -> String {
     }
 }
 
-#[maybe_async::both]
-async fn new_table_ext<F>(
+fn new_table_ext<F>(
     engine: &TestEngine,
     id: u64,
     begin: usize,
@@ -3573,15 +3567,12 @@ where
     builder.finish(0, &mut data_buf).unwrap();
     let data = Bytes::from(data_buf);
     let opts = dfs::Options::default();
-    dfs_create_table(engine.fs.as_ref(), id, data.clone(), opts)
-        .await
-        .unwrap();
-    let file = InMemFile::new(id, data).await;
+    dfs_create_table(engine.fs.as_ref(), id, data.clone(), opts).unwrap();
+    let file = InMemFile::new(id, data);
     SsTable::new(Arc::new(file), BlockCache::None, EncryptionState::Disabled).unwrap()
 }
 
-#[maybe_async::both]
-async fn new_table(
+fn new_table(
     engine: &TestEngine,
     id: u64,
     begin: usize,
@@ -3590,7 +3581,7 @@ async fn new_table(
     del: bool,
     saved_vals: &mut Vec<Rc<Vec<u8>>>,
 ) -> SsTable {
-    new_table_ext(engine, id, begin, end, move |_| version, del, saved_vals).await
+    new_table_ext(engine, id, begin, end, move |_| version, del, saved_vals)
 }
 
 fn txn_file_extra_cf_fixture(engine: &TestEngine, bounds: std::ops::Range<usize>) -> TxnFile {
@@ -4061,15 +4052,6 @@ fn dfs_create_table(
     runtime.block_on(fs.create(file_id, data, opts))
 }
 
-async fn dfs_create_table_async(
-    dfs: &dyn dfs::Dfs,
-    file_id: u64,
-    data: Bytes,
-    opts: dfs::Options,
-) -> dfs::Result<()> {
-    dfs.create(file_id, data, opts).await
-}
-
 fn new_l0table_file(
     engine: &TestEngine,
     id: u64,
@@ -4189,8 +4171,7 @@ fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) -> u64 /* wr
     result_rx.recv().unwrap().unwrap()
 }
 
-#[maybe_async::both]
-async fn check_get(
+fn check_get(
     begin: usize,
     end: usize,
     version: u64,
@@ -4206,7 +4187,7 @@ async fn check_get(
         let snap = SnapAccess::new(&shard).unwrap();
         for &cf in cfs {
             let version = if cf == 1 { 0 } else { version };
-            let item = snap.get(cf, key.as_bytes(), version).await.unwrap();
+            let item = snap.get(cf, key.as_bytes(), version).unwrap();
             if item.is_valid() {
                 if !exist {
                     if item.is_deleted() {
@@ -4237,8 +4218,7 @@ async fn check_get(
     }
 }
 
-#[maybe_async::both]
-async fn check_iterator(begin: usize, end: usize, en: &Engine) {
+fn check_iterator(begin: usize, end: usize, en: &Engine) {
     for cf in 0..3 {
         let mut i = begin;
         // let ids = vec![2, 3, 4, 5, 1];
@@ -4246,8 +4226,8 @@ async fn check_iterator(begin: usize, end: usize, en: &Engine) {
         for id in ids {
             let shard = en.get_shard(id).unwrap();
             let snap = SnapAccess::new(&shard).unwrap();
-            let mut iter = snap.new_iterator(cf, false, false, None, true).await;
-            iter.seek(shard.outer_start.chunk()).await.unwrap();
+            let mut iter = snap.new_iterator(cf, false, false, None, true);
+            iter.seek(shard.outer_start.chunk()).unwrap();
             while iter.valid() {
                 if iter.key.chunk() >= shard.outer_end.chunk() {
                     break;
@@ -4256,7 +4236,7 @@ async fn check_iterator(begin: usize, end: usize, en: &Engine) {
                 assert_eq!(iter.key(), key.as_bytes());
                 assert_eq!(iter.val().unwrap(), key.repeat(cf + 2).as_bytes());
                 i += 1;
-                iter.next().await.unwrap();
+                iter.next().unwrap();
             }
         }
         assert_eq!(i, end);

@@ -529,8 +529,9 @@ Why:
   errors. Scans report them during positioning or advancing for eager reads,
   and from `val()` for deferred reads. The caller must stop on either error.
 - Reads may prefetch blob data to reduce tail latency. Prefetching reads
-  synchronously, so it is used only when every blob table is local; a snapshot
-  with async (IA) blob tables is async and resolves blobs with async reads.
+  synchronously, so it is used only when every blob table is local. An async
+  row scan probes IA blob records locally and awaits the same demand-fill path
+  as a missing SST block before publishing the row.
 - Metadata-only probes such as `SnapAccess::has_newer` must not resolve BlobRef
   payloads. Coprocessor cache admission only needs to know whether a newer
   version exists and must not add object-store IO or failures for an invisible
@@ -624,11 +625,9 @@ Why:
   [BlockIterator](src/table/sstable/block_iterator.rs) owns the loaded body,
   parsing and cursor; table navigation uses block operations, not byte offsets.
 - ConcatIterator stitches files in a level that are already non-overlapping.
-- The [heap merge](src/table/merge_iterator.rs) combines sorted children by key
-  and descending MVCC version. Key advancement visits only subtrees matching
-  the root key. Processing the matching indices in descending order preserves
-  the remaining indices when a child moves down or is replaced by the tail.
-  Discard the cursor on navigation errors because a child may have moved.
+- Ordinary row scans build one [heap merge](src/table/merge_iterator.rs) over
+  memtables, L0s and stable levels, including IA. Construction is synchronous.
+  The merge factory returns a single source directly and an empty cursor for no sources.
 
 ### 9.2 Version Iteration
 
@@ -647,28 +646,31 @@ Why:
 - Explicit version iteration avoids accidentally skipping MVCC data;
 - Iterators are reused across row, columnar, and vector pipelines.
 
-### 9.3 Async vs Sync Iterators
+### 9.3 Table Navigation And Cache Fills
 
-- Some tables are async-backed (IA or remote).
-- Iterator traits provide sync and async variants for seek/next.
-- Call sites must respect `is_next_sync` and `is_next_version_sync`.
-- SST and Concat navigation probe resident ranges synchronously. An uncached
-  range returns `Error::NotReady`, and the async navigation entry points fill
-  and retry that primitive. Replay retains the requested ranges through the
-  operation even if IA bypasses cache admission.
-- Concat commits a child transition after positioning it. Current and
-  historical SST block read failures retain fail-stop behavior.
-- WRITE_CF delta scans group memtable and L0 iterators behind one
-  `is_always_sync` merge child, then merge that child with stable-level
-  iterators in the outer async merge.
-
-Why:
-
-- Async is needed when reads can block on remote fetches;
-- Dual-mode traits reuse the same logic in both paths.
-- Grouping synchronous delta-scan sources keeps the outer merge heap bounded
-  by the number of stable levels plus one, instead of the number of memtables,
-  L0s, and stable levels combined.
+- Table iterator navigation is synchronous. On a cold async-backed SST it
+  returns `Error::NotReady` with the required file range.
+  [`table::with_not_ready_retry`](src/table/file_retry.rs) runs the operation
+  directly and installs a replay scope only after the first miss.
+  Synchronous SST and blob data reads can use resident IA segments,
+  including local disk. Missing ranges return to the caller for async fill.
+- A row cursor remembers an unfinished `next` across cache misses, including
+  misses resolving a blob after the merge already advanced. Calling `next`
+  again resumes the interrupted key, version, or value read in place. Seek,
+  rewind and range positioning supersede that step and count entries they
+  revisit on retry. Filled ranges live through the operation even when IA
+  bypasses cache admission.
+- Raw table consumers, including streaming compaction, can retry one primitive
+  in place. Heap merge collects root-key matches in heap-index order and advances
+  them in reverse, keeping unfinished indices across a miss. Concat commits a
+  child transition after positioning it. This keeps forward-only
+  streams from reading a previous segment during recovery. After version
+  exhaustion, retry only the key step of an all-version advance.
+- Current and historical SST fill failures retain fail-stop behavior. Blob
+  fill errors propagate to the row caller. A cancelled fill or a terminal
+  error requires discarding the cursor.
+- The WRITE_CF delta reader groups synchronous sources before
+  merging with stable levels to keep the outer heap bounded.
 
 ### 9.4 Range Reuse
 

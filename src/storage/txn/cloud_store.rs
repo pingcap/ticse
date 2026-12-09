@@ -874,7 +874,7 @@ impl CloudDeltaScanner {
         let stats = Statistics::default();
         let lock_iter = snap.new_iterator(LOCK_CF, false, false, None, false);
         let iter = if filter_by_ts {
-            snap.new_delta_iterator(false, start_ts).await
+            snap.new_delta_iterator(false, start_ts)
         } else {
             snap.new_iterator(WRITE_CF, false, true, None, false)
         };
@@ -1530,9 +1530,7 @@ impl CloudStoreScanner {
         let fair_cpu_checkpoint_entries =
             read_reschedule_options.cloud_store_fair_cpu_checkpoint_entries;
         let stats = Statistics::default();
-        let iter = snap
-            .new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
-            .await;
+        let iter = snap.new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache);
         let (lower_bound, upper_bound) = verify_range(&snap, lower_bound, upper_bound)?;
         let lock_scanner = LockScanner::new(
             &snap,

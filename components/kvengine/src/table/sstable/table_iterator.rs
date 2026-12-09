@@ -359,15 +359,6 @@ impl TableIterator {
         Ok(())
     }
 
-    /// Reports whether advancing to the next key can stay in the loaded block.
-    pub(crate) fn has_next_key_in_block(&self) -> bool {
-        if self.reversed {
-            self.bi.has_prev()
-        } else {
-            self.bi.has_next()
-        }
-    }
-
     // EOF is ordinary navigation. Only an IA suspension is replayable.
     fn check_current_block_miss(&self) -> table::Result<()> {
         if let Some(table::Error::NotReady(not_ready)) = &self.err {
@@ -384,7 +375,6 @@ impl TableIterator {
     }
 }
 
-#[maybe_async::async_trait]
 impl table::Iterator for TableIterator {
     fn next(&mut self) -> table::Result<()> {
         if !self.reversed {
@@ -470,40 +460,6 @@ impl table::Iterator for TableIterator {
             self.seek_for_prev(key);
         }
         self.check_current_block_miss()
-    }
-
-    async fn next_async(&mut self) -> crate::table::Result<()> {
-        crate::table::with_not_ready_retry(|| self.next()).await
-    }
-
-    async fn next_version_async(&mut self) -> crate::table::Result<bool> {
-        crate::table::with_not_ready_retry(|| self.next_version()).await
-    }
-
-    async fn rewind_async(&mut self) -> crate::table::Result<()> {
-        crate::table::with_not_ready_retry(|| self.rewind()).await
-    }
-
-    async fn seek_async(&mut self, key: InnerKey<'_>) -> table::Result<()> {
-        crate::table::with_not_ready_retry(|| self.seek(key)).await
-    }
-
-    fn is_next_sync(&self) -> bool {
-        self.t.is_sync() || self.has_next_key_in_block()
-    }
-
-    fn is_next_version_sync(&self) -> bool {
-        if self.t.is_sync() {
-            return true;
-        }
-        self.bi.old_version() == 0
-            || self.iter_state == IterState::OldVersioDone
-            || self.same_old_key()
-            || self.can_reuse_next_old_key()
-    }
-
-    fn is_cf_sync(&self, cf: usize) -> bool {
-        self.t.is_cf_sync(cf)
     }
 
     fn key(&self) -> InnerKey<'_> {

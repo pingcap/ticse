@@ -129,10 +129,6 @@ impl BlockIterator {
         self.is_loaded() && self.idx + 1 < self.num_entries() as i32
     }
 
-    pub(super) fn has_prev(&self) -> bool {
-        self.is_loaded() && self.idx > 0
-    }
-
     pub(super) fn copy_key_into(&self, key: &mut BytesMut) {
         key.truncate(0);
         key.extend_from_slice(self.get_common_prefix().deref());

@@ -133,6 +133,162 @@ pub(crate) async fn verify_table_by_scan(
     assert_eq!(i, end);
 }
 
+#[rstest::rstest]
+#[case::forward(false)]
+#[case::reverse(true)]
+fn test_row_iterator_resumes_across_cold_ia_blocks(
+    #[case] reversed: bool,
+    #[values(false, true)] all_versions: bool,
+) {
+    use futures::FutureExt;
+
+    use crate::{
+        EXTRA_CF, LOCK_CF, ShardCf, ShardCfBuilder, ShardDataBuilder, WRITE_CF,
+        table::{ChecksumType, NO_COMPRESSION, Value, sstable::Builder},
+    };
+
+    let (engine, _apply) = new_test_engine_opt(true, 256, "");
+    let manager = engine.new_ia_manager(
+        IaManagerOptionsBuilder::default()
+            .segment_size(512)
+            .dfs_concurrency(1, 1)
+            .sync_read(true, 1, Duration::from_secs(1))
+            .build()
+            .unwrap(),
+    );
+    let kb = engine.key_builder();
+    let mut cf = ShardCfBuilder::new(WRITE_CF);
+    // Put a local table between two IA tables. A local-to-IA transition in
+    // either direction must be allowed to suspend on the next table's rewind.
+    for (id, keys, cold, level) in [
+        (101, 0..8, true, 1),
+        (102, 8..16, false, 1),
+        (103, 16..24, true, 1),
+        (104, 0..24, true, 2),
+    ] {
+        let mut builder = Builder::new(id, 256, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
+        for i in keys {
+            let key = kb.i_to_inner_key(i);
+            // Interleave versions from two merge children. A history tombstone
+            // ends this key's visible version stream.
+            let versions: &[u64] = if level == 1 { &[30, 20, 10] } else { &[25, 15] };
+            for &version in versions {
+                let bytes = [version as u8; 180];
+                let meta = if (version == 15 && i % 5 == 0) || (version == 25 && i == 11) {
+                    crate::table::BIT_DELETE
+                } else {
+                    0
+                };
+                // One key exhausts its entire history above the read timestamp.
+                let ts = if i == 13 { version + 40 } else { version };
+                let val = Value::new_with_meta_version(meta, ts, 0, &bytes);
+                builder.add(key.as_ref(), &val, None).unwrap();
+            }
+        }
+        let mut bytes = Vec::new();
+        builder.finish(0, &mut bytes).unwrap();
+        let bytes = bytes::Bytes::from(bytes);
+        super::dfs_create_table(engine.fs.as_ref(), id, bytes.clone(), Default::default()).unwrap();
+        let local = SsTable::new(
+            Arc::new(InMemFile::new(id, bytes)),
+            BlockCache::None,
+            cloud_encryption::EncryptionState::Disabled,
+        )
+        .unwrap();
+        cf.add_table(
+            if cold {
+                convert_local_sst_to_ia(&local, manager.clone())
+            } else {
+                local
+            },
+            level,
+        );
+    }
+    let shard = engine.get_shard(1).unwrap();
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    shard.set_data(data.build());
+    let snap = shard.new_snap_access();
+
+    // A current-thread runtime also rejects the legacy blocking IA fallback.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut iter = snap.new_iterator(WRITE_CF, reversed, all_versions, Some(25), false);
+            iter.set_range_async(kb.i_to_outer_key(2).into(), kb.i_to_outer_key(22).into())
+                .await
+                .unwrap();
+            let mut keys: Vec<_> = (2..22).collect();
+            if reversed {
+                keys.reverse();
+            }
+            let mut saw_pending_fill = false;
+            for key in keys.into_iter().filter(|&key| key != 11 && key != 13) {
+                let versions: &[u64] = if !all_versions {
+                    &[25]
+                } else if key % 5 == 0 {
+                    &[25, 20]
+                } else {
+                    &[25, 20, 15, 10]
+                };
+                for &version in versions {
+                    assert!(iter.valid());
+                    assert_eq!(iter.key(), kb.i_to_outer_key(key));
+                    assert_eq!(iter.version(), version);
+                    assert_eq!(iter.val().unwrap(), &[version as u8; 180]);
+                    if saw_pending_fill {
+                        iter.next_async().await.unwrap();
+                    } else {
+                        // Hold the sole download permit. A cold next must yield
+                        // the calling thread and resume after the permit returns.
+                        let permit = manager.acquire_concurrency_permit(None).await;
+                        let mut next = std::pin::pin!(iter.next_async());
+                        let first = futures::poll!(next.as_mut());
+                        drop(permit);
+                        match first {
+                            std::task::Poll::Ready(result) => result.unwrap(),
+                            std::task::Poll::Pending => {
+                                saw_pending_fill = true;
+                                next.await.unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(saw_pending_fill);
+            assert!(!iter.valid());
+            assert!(iter.take_skipped_tombstones() > 0);
+            // Revisit the same range with the IA cache populated.
+            let permit = manager.acquire_concurrency_permit(None).await;
+            iter.seek_async(&kb.i_to_outer_key(4))
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (iter.key(), iter.version()),
+                (kb.i_to_outer_key(4).as_slice(), 25)
+            );
+            iter.next_async().now_or_never().unwrap().unwrap();
+            if all_versions {
+                assert_eq!(iter.version(), 20);
+            } else {
+                let next_key = if reversed { 3 } else { 5 };
+                assert_eq!(iter.key(), kb.i_to_outer_key(next_key));
+                assert_eq!(iter.version(), 25);
+            }
+            // A synchronous seek over warm segments must also succeed while cold
+            // sync IO is forbidden on the current-thread runtime.
+            iter.seek(&kb.i_to_outer_key(18)).unwrap();
+            assert_eq!(iter.key(), kb.i_to_outer_key(18));
+            assert_eq!(iter.version(), 25);
+            drop(permit);
+            iter.rewind_async().await.unwrap();
+            assert_eq!(iter.key(), kb.i_to_outer_key(if reversed { 21 } else { 2 }));
+        });
+}
+
 // The current SST block holds an inline value. Its history block references a
 // blob stored in IA.
 fn ia_history_blob_fixture(
@@ -140,7 +296,7 @@ fn ia_history_blob_fixture(
 ) -> (crate::test_engine::TestEngine, crate::read::Iterator) {
     let engine = ia_history_fixture(ia_sst);
     let snap = engine.get_shard(1).unwrap().new_snap_access();
-    let iter = block_on(snap.new_iterator_async(crate::WRITE_CF, false, true, None, false));
+    let iter = snap.new_iterator(crate::WRITE_CF, false, true, None, false);
     (engine, iter)
 }
 
@@ -239,6 +395,106 @@ fn test_row_iterator_missing_ia_sst_panics_on_history_block_fill() {
     assert_eq!(iter.val().unwrap(), b"current");
     block_on(engine.fs.permanently_remove(101, Default::default())).unwrap();
     let _ = block_on(iter.next_async());
+}
+
+#[test]
+fn test_row_iterator_repeated_next_resumes_at_unpublished_blob_version() {
+    // The local SST can advance to the history entry. Only its blob is cold.
+    let (engine, mut iter) = ia_history_blob_fixture(false);
+    block_on(iter.rewind_async()).unwrap();
+    assert_eq!(iter.val().unwrap(), b"current");
+
+    // Retrying before the fill must report the same unfinished operation.
+    for _ in 0..2 {
+        assert!(matches!(iter.next(), Err(crate::table::Error::NotReady(_))));
+    }
+    block_on(iter.next_async()).unwrap();
+    assert_eq!(iter.key(), engine.key_builder().i_to_outer_key(1));
+    assert_eq!(iter.version(), 10);
+    assert_eq!(iter.val().unwrap(), b"history");
+    block_on(iter.next_async()).unwrap();
+    assert!(!iter.valid());
+}
+
+#[test]
+fn test_sync_set_range_retries_partially_positioned_merge() {
+    use crate::{EXTRA_CF, LOCK_CF, ShardCf, ShardCfBuilder, ShardDataBuilder, WRITE_CF};
+
+    let (engine, _) = new_test_engine_opt(true, 256, "");
+    let manager = engine.new_ia_manager(IaManagerOptionsBuilder::default().build().unwrap());
+    let kb = engine.key_builder();
+    let mut cf = ShardCfBuilder::new(WRITE_CF);
+    let local = new_table(&engine, 101, 1, 2, 100, false, &mut vec![]);
+    let cold = new_table(&engine, 102, 4, 5, 100, false, &mut vec![]);
+    cf.add_table(local, 1);
+    cf.add_table(convert_local_sst_to_ia(&cold, manager), 1);
+    let shard = engine.get_shard(1).unwrap();
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    shard.set_data(data.build());
+    let mem = shard.get_writable_mem_table();
+    super::put_write_cf_memtable_record(&mem, &kb.i_to_outer_key(1), 199, 200);
+    super::put_write_cf_memtable_record(&mem, &kb.i_to_outer_key(4), 19, 20);
+
+    let snap = shard.new_snap_access();
+    let mut iter = snap.new_iterator(WRITE_CF, false, false, None, false);
+    let bound = |key| kb.i_to_outer_key(key).into();
+    iter.set_range(bound(1), bound(2)).unwrap();
+    assert_eq!(iter.version(), 200);
+
+    // The memtable reaches key 4 before the SST seek misses. A retry must
+    // include the SST's newer version, even though the memtable is in range.
+    assert!(matches!(
+        iter.set_range(bound(4), bound(5)),
+        Err(crate::table::Error::NotReady(_))
+    ));
+    block_on(crate::table::with_not_ready_retry(|| {
+        iter.set_range(bound(4), bound(5))
+    }))
+    .unwrap();
+    assert_eq!(iter.key(), kb.i_to_outer_key(4));
+    assert_eq!(iter.version(), 100);
+}
+
+#[rstest::rstest]
+#[case::seek(false)]
+#[case::set_range(true)]
+fn test_row_iterator_reposition_abandons_pending_next(#[case] reset_range: bool) {
+    let (engine, mut iter) = ia_history_blob_fixture(true);
+    let kb = engine.key_builder();
+    block_on(iter.set_range_async(kb.i_to_outer_key(1).into(), kb.i_to_outer_key(2).into()))
+        .unwrap();
+    assert!(matches!(iter.next(), Err(crate::table::Error::NotReady(_))));
+
+    if reset_range {
+        // Even an adjacent range must position all partially advanced children.
+        assert!(
+            block_on(
+                iter.set_range_async(kb.i_to_outer_key(2).into(), kb.i_to_outer_key(3).into())
+            )
+            .unwrap()
+        );
+    } else {
+        block_on(iter.seek_async(&kb.i_to_outer_key(2))).unwrap();
+    }
+    assert!(!iter.valid());
+    block_on(iter.next_async()).unwrap();
+    assert!(!iter.valid());
+}
+
+#[test]
+fn test_row_iterator_missing_ia_blob_returns_fill_error() {
+    let (engine, mut iter) = ia_history_blob_fixture(true);
+    block_on(engine.fs.permanently_remove(
+        102,
+        crate::dfs::Options::default().with_type(crate::dfs::FileType::Blob),
+    ))
+    .unwrap();
+    block_on(iter.rewind_async()).unwrap();
+    assert_eq!(iter.val().unwrap(), b"current");
+    let err = block_on(iter.next_async()).unwrap_err();
+    assert!(matches!(err, crate::table::Error::Io(_)), "{:?}", err);
+    assert!(!iter.valid());
 }
 
 pub(crate) fn open_ia_file_from_sst(t: &SsTable, mgr: IaManager) -> IaFile {

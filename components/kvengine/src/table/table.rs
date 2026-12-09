@@ -48,69 +48,6 @@ pub struct Row {
     pub value: Vec<u8>,
 }
 
-// Do nothing extra but just to make `maybe_async` works.
-#[macro_export]
-macro_rules! next {
-    ($expr:expr) => {{ $expr.next() }};
-    ($expr:expr, $args:expr) => {{ $expr.next_with_stats($args) }};
-}
-
-#[macro_export]
-macro_rules! next_async {
-    ($expr:expr) => {{
-        if $expr.is_next_sync() {
-            $expr.next()
-        } else {
-            $expr.next_async().await
-        }
-    }};
-    ($expr:expr, $args:expr) => {{
-        if $expr.is_next_sync() {
-            $expr.next_with_stats($args)
-        } else {
-            $expr.next_with_stats_async($args).await
-        }
-    }};
-}
-
-// Do nothing extra but just to make `maybe_async` works.
-#[macro_export]
-macro_rules! next_version {
-    ($expr:expr) => {{ $expr.next_version() }};
-    ($expr:expr, $args:expr) => {{ $expr.next_version_with_stats($args) }};
-}
-
-#[macro_export]
-macro_rules! next_version_async {
-    ($expr:expr) => {{
-        if $expr.is_next_version_sync() {
-            $expr.next_version()
-        } else {
-            $expr.next_version_async().await
-        }
-    }};
-    ($expr:expr, $args:expr) => {{
-        if $expr.is_next_version_sync() {
-            $expr.next_version_with_stats($args)
-        } else {
-            $expr.next_version_with_stats_async($args).await
-        }
-    }};
-}
-
-// Inline async `next_all_version`: the boxed trait method allocates on every
-// step.
-#[macro_export]
-macro_rules! next_all_version_async {
-    ($expr:expr) => {{
-        match $crate::next_version_async!($expr) {
-            Ok(true) => Ok(()),
-            Ok(false) => $crate::next_async!($expr),
-            Err(err) => Err(err),
-        }
-    }};
-}
-
 /// A leaf iterator's positioned key and version, without moving its cursor.
 #[cfg(any(test, feature = "testexport"))]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -121,72 +58,44 @@ pub struct SourceCursor {
     pub version: u64,
 }
 
-/// A navigation error terminates the scan. Discard the cursor after an error,
-/// as a composite iterator may already have advanced some of its children.
-#[maybe_async::async_trait]
+/// Synchronous navigation. An uncached async-backed SST returns
+/// `NotReady`. The outer driver may fill it and retry the same primitive
+/// (seek, rewind, next or next_version), or fully reposition from its published
+/// checkpoint. Discard the cursor on any other navigation error or a cancelled
+/// fill.
 pub trait Iterator: Send {
     // next returns the next entry with different key on the latest version.
     // If old version is needed, call next_version.
-    // TODO: add `async`. The method without `async` is a special case that generate
-    // stub default implementation as `unimplemented!()`.
-    #[maybe_async]
     fn next(&mut self) -> Result<()>;
 
     // The same as `next`, but also record read statistics data automatically.
-    #[maybe_async]
     fn next_with_stats(&mut self, stats: &mut IterStats) -> Result<()> {
-        self.next().await?;
+        self.next()?;
         if self.valid() {
             stats.record_kv(self.key().len(), self.value_len());
         }
         Ok(())
     }
 
-    /// `is_next_sync` indicates that sync version of `next` can be used.
-    fn is_next_sync(&self) -> bool {
-        // TODO: remove default implementation.
-        true
-    }
-
     // next_version set the current entry to an older version.
     // The iterator must be valid to call this method.
     // It returns true if there is an older version, returns false if there is no
     // older version. The iterator is still valid and on the same key.
-    #[maybe_async]
     fn next_version(&mut self) -> Result<bool>;
 
     // The same as `next_version`, but also record read statistics data
     // automatically.
-    #[maybe_async]
     fn next_version_with_stats(&mut self, stats: &mut IterStats) -> Result<bool> {
-        let res = self.next_version().await?;
+        let res = self.next_version()?;
         if res && self.valid() {
             stats.record_kv(self.key().len(), self.value_len());
         }
         Ok(res)
     }
 
-    /// `is_next_version_sync` indicates that sync version of `next_version` can
-    /// be used.
-    fn is_next_version_sync(&self) -> bool {
-        // TODO: remove default implementation.
-        true
-    }
-
+    /// Positions at the first key in scan order.
     fn rewind(&mut self) -> Result<()>;
-    async fn rewind_async(&mut self) -> Result<()> {
-        self.rewind()
-    }
-
     fn seek(&mut self, key: InnerKey<'_>) -> Result<()>;
-    async fn seek_async(&mut self, key: InnerKey<'_>) -> Result<()> {
-        self.seek(key)
-    }
-
-    fn is_cf_sync(&self, _cf: usize) -> bool {
-        true
-    }
-
     fn key(&self) -> InnerKey<'_>;
 
     fn value(&self) -> Value;
@@ -224,12 +133,11 @@ pub trait Iterator: Send {
         }));
     }
 
-    #[maybe_async]
-    async fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> Result<bool> {
+    fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> Result<bool> {
         if version >= self.version() {
             return Ok(true);
         }
-        while next_version!(self, stats).await? {
+        while self.next_version_with_stats(stats)? {
             if version >= self.version() {
                 return Ok(true);
             }
@@ -237,10 +145,12 @@ pub trait Iterator: Send {
         Ok(false)
     }
 
-    #[maybe_async]
-    async fn next_all_version(&mut self) -> Result<()> {
-        if !next_version!(self).await? {
-            next!(self).await?;
+    /// Advances to the next version or, when history is exhausted, the next
+    /// key. Use [`next_all_version_async`] to retry only the interrupted
+    /// step on [`Error::NotReady`].
+    fn next_all_version(&mut self) -> Result<()> {
+        if !self.next_version()? {
+            self.next()?;
         }
         Ok(())
     }
@@ -276,6 +186,22 @@ pub trait Iterator: Send {
     fn tag(&self) -> String {
         String::new()
     }
+}
+
+/// Advance in (key, descending version) order. Once history is exhausted,
+/// retry only the key step if that step encounters a cache miss.
+pub async fn next_all_version_async(iter: &mut dyn Iterator) -> Result<()> {
+    let mut history_exhausted = false;
+    super::with_not_ready_retry(|| {
+        if !history_exhausted {
+            if iter.next_version()? {
+                return Ok(());
+            }
+            history_exhausted = true;
+        }
+        iter.next()
+    })
+    .await
 }
 
 /// `IterStats` contains internal read-operation statistics.
@@ -820,7 +746,7 @@ impl LocalAddr {
     }
 }
 
-/// Merges synchronous inputs, reusing the child when there is only one.
+/// Merges sorted sources in key order and descending MVCC version order.
 pub fn new_merge_iterator<'a>(
     mut iters: Vec<Box<dyn Iterator + 'a>>,
     reverse: bool,
@@ -828,17 +754,8 @@ pub fn new_merge_iterator<'a>(
     match iters.len() {
         0 => Box::new(EmptyIterator {}),
         1 => iters.pop().unwrap(),
-        _ => Box::new(super::AsyncMergeIterator::new(iters, reverse, true)),
+        _ => Box::new(super::HeapMergeIterator::new(iters, reverse)),
     }
-}
-
-#[cfg(test)]
-pub async fn new_merge_iterator_async<'a>(
-    iters: Vec<Box<dyn Iterator + 'a>>,
-    reverse: bool,
-) -> Box<dyn Iterator + 'a> {
-    use crate::table::AsyncMergeIterator;
-    Box::new(AsyncMergeIterator::new(iters, reverse, false))
 }
 
 /// Used with caution. The `end_key` must be the EXCLUSIVE end key of a range.
