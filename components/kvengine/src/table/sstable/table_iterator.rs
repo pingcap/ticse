@@ -18,7 +18,7 @@ use std::{fmt, sync::Arc};
 
 use bytes::{Buf, BytesMut};
 
-use super::{BlockIterator, Index, SsTable};
+use super::{BlockIterator, DataBlockSection, Index, SsTable};
 use crate::table::{
     InnerKey, Iterator,
     table::{self, Value},
@@ -112,7 +112,8 @@ impl TableIterator {
         self.b_pos = b_pos;
         // A failed block load must stop the replica before it can serve a partial scan.
         self.t
-            .load_current_data_block(
+            .load_data_block(
+                DataBlockSection::Current,
                 &self.idx,
                 self.b_pos as usize,
                 &mut self.block_buf,
@@ -142,27 +143,23 @@ impl TableIterator {
     }
 
     #[maybe_async::both]
-    async fn set_old_block(&mut self, b_pos: i32) -> bool {
+    async fn set_old_block(&mut self, idx: &Index, b_pos: i32) -> table::Result<()> {
         self.old_b_pos = b_pos;
-        let old_block = self.get_old_idx();
-        if let Err(e) = self
-            .t
-            .load_old_data_block(
-                &old_block,
-                self.old_b_pos as usize,
+        self.t
+            .load_data_block(
+                DataBlockSection::Old,
+                idx,
+                b_pos as usize,
                 &mut self.block_buf,
                 &mut self.decryption_buf,
                 self.fill_cache,
             )
             .await
             .and_then(|block| self.old_bi.set_block(block))
-        {
-            self.err = Some(e);
-            self.old_bi.clear();
-            self.old_bi.reset_current_entry();
-            return false;
-        }
-        true
+            .inspect_err(|_| {
+                self.old_bi.clear();
+                self.old_bi.reset_current_entry();
+            })
     }
 
     #[maybe_async::both]
@@ -353,24 +350,22 @@ impl TableIterator {
     }
 
     #[maybe_async::both]
-    async fn seek_old_block(&mut self) -> Option<table::Error> {
+    async fn seek_old_block(&mut self) -> table::Result<()> {
         assert!(self.iter_state == IterState::NewVersion);
         let old_idx = self.get_old_idx();
         let mut old_b_pos = old_idx.seek_block(self.key()) as i32 - 1;
         if old_b_pos == -1 {
             old_b_pos = 0;
         }
-        if (!self.old_bi.is_loaded() || old_b_pos != self.old_b_pos)
-            && !self.set_old_block(old_b_pos).await
-        {
-            return self.err.clone().or_else(|| self.old_bi.error().clone());
+        if !self.old_bi.is_loaded() || old_b_pos != self.old_b_pos {
+            self.set_old_block(&old_idx, old_b_pos).await?;
         }
         self.old_bi
             .seek(InnerKey::from_inner_buf(self.key_buf.chunk()));
         assert!(self.old_bi.error().is_none());
         assert!(self.bi.old_version() == self.old_bi.version());
         self.iter_state = IterState::OldVersion;
-        None
+        Ok(())
     }
 
     /// Changes the direction used by subsequent navigation calls.
@@ -441,7 +436,7 @@ impl table::Iterator for TableIterator {
             self.iter_state = IterState::OldVersion;
             return Ok(true);
         }
-        self.err = self.seek_old_block().await;
+        self.err = self.seek_old_block().await.err();
         // Historical block reads follow the same fail-stop policy as current blocks.
         assert!(
             self.err.is_none(),

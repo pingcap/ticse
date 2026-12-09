@@ -479,7 +479,7 @@ impl Engine {
         );
     }
 
-    /// Refreshes the Store limiter from live memtable memory accounting.
+    /// Refreshes the Store limiter from live and GC-retained memtable usage.
     ///
     /// This deliberately avoids disk inspection and per-file statistics so a
     /// foreground controller can refresh memory pressure independently of the
@@ -504,6 +504,12 @@ impl Engine {
                 usage = usage.saturating_add(memtable.memory_usage());
             }
         }
+        // Read the retirement charge before rechecking the live set. If a
+        // scanned shard was transferred to GC, discard the overlapping sample.
+        let retired_usage = match self.retired_files.try_lock() {
+            Ok(retired) => retired.memory_usage.used(),
+            Err(_) => return,
+        };
         let shards = self.shards.pin();
         if versions.iter().any(|id_ver| {
             shards
@@ -514,7 +520,7 @@ impl Engine {
             return;
         }
         drop(shards);
-        self.update_memtables_usage(usage, observed_at);
+        self.update_memtables_usage(usage.saturating_add(retired_usage), observed_at);
     }
 
     /// Returns the hard limit of the memory usage of memtables.
@@ -2140,7 +2146,15 @@ mod tests {
         batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
         table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
         let bytes = table.memory_usage();
-        let usage = || engine.collect_store_usage_stats().mem_tables_memory_usage;
+        let usage = || {
+            engine.refresh_store_memtable_pressure();
+            let sampled = engine.store_limiter.pressure_snapshot().unwrap().usage;
+            assert_eq!(
+                sampled,
+                engine.collect_store_usage_stats().mem_tables_memory_usage
+            );
+            sampled
+        };
         assert!(bytes > 0);
         assert_eq!(usage(), bytes);
 
@@ -2274,6 +2288,24 @@ mod tests {
 
         engine.refresh_store_memtable_pressure();
         assert!(engine.store_limiter.pressure_snapshot().unwrap().usage > before.usage);
+    }
+
+    #[test]
+    fn test_refresh_store_memtable_pressure_skips_busy_retirement() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        engine.refresh_store_memtable_pressure();
+        let before = engine.store_limiter.pressure_snapshot().unwrap();
+
+        let _retiring = engine.retired_files.lock().unwrap();
+        engine.refresh_store_memtable_pressure();
+        assert_eq!(
+            engine
+                .store_limiter
+                .pressure_snapshot()
+                .unwrap()
+                .observed_at,
+            before.observed_at
+        );
     }
 
     #[test]

@@ -74,7 +74,7 @@ pub struct SsTable {
 
 /// Selects the end boundary when loading the last block in a data section.
 #[derive(Clone, Copy)]
-enum DataBlockSection {
+pub(super) enum DataBlockSection {
     Current,
     Old,
 }
@@ -670,55 +670,21 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        self.load_current_data_block(idx, pos, buf, decryption_buf, fill_cache)
-            .await?
-            .into_block_v1()
-    }
-
-    /// Loads an owning current-version block handle for a block reader.
-    #[maybe_async::both]
-    pub(super) async fn load_current_data_block(
-        &self,
-        index: &Index,
-        position: usize,
-        buf: &mut Vec<u8>,
-        decryption_buf: &mut Vec<u8>,
-        fill_cache: bool,
-    ) -> Result<DataBlockHandle> {
-        self.load_data_block_from_section(
+        self.load_data_block(
             DataBlockSection::Current,
-            index,
-            position,
+            idx,
+            pos,
             buf,
             decryption_buf,
             fill_cache,
         )
-        .await
+        .await?
+        .into_block_v1()
     }
 
-    /// Loads an owning old-version block handle for a block reader.
+    /// Loads an owning data block handle for the given version section.
     #[maybe_async::both]
-    pub(super) async fn load_old_data_block(
-        &self,
-        index: &Index,
-        position: usize,
-        buf: &mut Vec<u8>,
-        decryption_buf: &mut Vec<u8>,
-        fill_cache: bool,
-    ) -> Result<DataBlockHandle> {
-        self.load_data_block_from_section(
-            DataBlockSection::Old,
-            index,
-            position,
-            buf,
-            decryption_buf,
-            fill_cache,
-        )
-        .await
-    }
-
-    #[maybe_async::both]
-    async fn load_data_block_from_section(
+    pub(super) async fn load_data_block(
         &self,
         section: DataBlockSection,
         index: &Index,
@@ -810,47 +776,56 @@ impl SsTableCore {
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
     ) -> Result<Bytes> {
-        let compression_type = self.footer.compression_type;
-        if compression_type == NO_COMPRESSION {
-            let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
-            if let Some(encryption_key) = self.ready_encryption_key()? {
-                let timer = tikv_util::time::Instant::now_coarse();
-                let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
-                encryption_key.decrypt(
-                    raw_block.chunk(),
-                    addr.origin_fid,
-                    addr.curr_off,
-                    &mut block,
-                );
-                if !encryption_key.is_noop() {
-                    ENGINE_SST_CRYPT_DURATION_STATIC
-                        .decrypt_data_block
-                        .observe(timer.saturating_elapsed().as_secs_f64());
-                }
-                raw_block = Bytes::from(block)
-            }
-            self.validate_checksum_with_fix(raw_block.chunk())?;
-            return super::BlockIterator::validate_header(raw_block.slice(4..));
+        let offset = u64::from(addr.curr_off);
+        if self.footer.compression_type == NO_COMPRESSION {
+            let raw = self.file.read(offset, length).await?;
+            return self.decode_uncompressed_block(addr, raw);
         }
+        let key = self.ready_encryption_key()?;
         buf.resize(length, 0);
-        if let Some(encryption_key) = self.ready_encryption_key()? {
-            decryption_buf.resize(length, 0);
-            self.file
-                .read_at(decryption_buf, addr.curr_off as u64)
-                .await?;
-            let timer = tikv_util::time::Instant::now_coarse();
-            buf.truncate(0);
-            encryption_key.decrypt(decryption_buf, addr.origin_fid, addr.curr_off, buf);
-            if !encryption_key.is_noop() {
-                ENGINE_SST_CRYPT_DURATION_STATIC
-                    .decrypt_data_block
-                    .observe(timer.saturating_elapsed().as_secs_f64());
-            }
-        } else {
-            self.file.read_at(buf, addr.curr_off as u64).await?;
+        self.file.read_at(buf, offset).await?;
+        self.decode_compressed_block(addr, key.as_ref(), buf, decryption_buf)
+    }
+
+    fn decrypt_block(key: &EncryptionKey, addr: BlockAddress, raw: &[u8], out: &mut Vec<u8>) {
+        let timer = tikv_util::time::Instant::now_coarse();
+        out.clear();
+        key.decrypt(raw, addr.origin_fid, addr.curr_off, out);
+        if !key.is_noop() {
+            ENGINE_SST_CRYPT_DURATION_STATIC
+                .decrypt_data_block
+                .observe(timer.saturating_elapsed().as_secs_f64());
         }
-        self.validate_checksum_with_fix(buf)?;
-        let content = &buf[4..];
+    }
+
+    fn decode_uncompressed_block(&self, addr: BlockAddress, raw: Bytes) -> Result<Bytes> {
+        let block = if let Some(key) = self.ready_encryption_key()? {
+            let mut decrypted = Vec::with_capacity(raw.len() + key.encryption_block_size());
+            Self::decrypt_block(&key, addr, &raw, &mut decrypted);
+            Bytes::from(decrypted)
+        } else {
+            raw
+        };
+        self.validate_checksum_with_fix(&block)?;
+        super::BlockIterator::validate_header(block.slice(4..))
+    }
+
+    fn decode_compressed_block(
+        &self,
+        addr: BlockAddress,
+        key: Option<&EncryptionKey>,
+        raw: &[u8],
+        decryption_buf: &mut Vec<u8>,
+    ) -> Result<Bytes> {
+        let block = if let Some(key) = key {
+            Self::decrypt_block(key, addr, raw, decryption_buf);
+            decryption_buf.as_slice()
+        } else {
+            raw
+        };
+        self.validate_checksum_with_fix(block)?;
+        let content = &block[4..];
+        let compression_type = self.footer.compression_type;
         let body = match compression_type {
             LZ4_COMPRESSION => {
                 let mut compressed = content;
@@ -933,9 +908,16 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        self.load_old_data_block(old_idx, pos, buf, decryption_buf, fill_cache)
-            .await?
-            .into_block_v1()
+        self.load_data_block(
+            DataBlockSection::Old,
+            old_idx,
+            pos,
+            buf,
+            decryption_buf,
+            fill_cache,
+        )
+        .await?
+        .into_block_v1()
     }
 
     fn get_filter(&self) -> Result<Arc<BinaryFuse8>> {
@@ -1552,63 +1534,6 @@ impl BlockCache {
         Ok(res?
             .into_raw_block()
             .unwrap_or_else(|| unreachable!("data block cache key resolved to non-block metadata")))
-    }
-
-    pub fn try_get_with_ext(
-        &self,
-        key: BlockCacheKey,
-        init: impl FnOnce() -> Result<Bytes>,
-        fill_cache: bool,
-    ) -> Result<Bytes> {
-        if fill_cache {
-            self.try_get_with(key, init)
-        } else if let Some(block) = self.get(&key) {
-            Ok(block)
-        } else {
-            self.report_cache_miss();
-            init()
-        }
-    }
-
-    pub async fn try_get_with_async(
-        &self,
-        key: BlockCacheKey,
-        init: impl Future<Output = Result<Bytes>>,
-    ) -> Result<Bytes> {
-        let init = async {
-            self.report_cache_miss();
-            init.await
-        };
-        self.report_cache_lookup();
-        let res = match self {
-            Self::None => return init.await,
-            Self::Quick(cache) => {
-                let init = async {
-                    init.await
-                        .map(|block| CacheItem::from_raw_block(detach_from_shared_buffer(block)))
-                };
-                cache.0.get_or_insert_async(&key, init).await
-            }
-        };
-        Ok(res?
-            .into_raw_block()
-            .unwrap_or_else(|| unreachable!("data block cache key resolved to non-block metadata")))
-    }
-
-    pub async fn try_get_with_ext_async(
-        &self,
-        key: BlockCacheKey,
-        init: impl Future<Output = Result<Bytes>>,
-        fill_cache: bool,
-    ) -> Result<Bytes> {
-        if fill_cache {
-            self.try_get_with_async(key, init).await
-        } else if let Some(block) = self.get(&key) {
-            Ok(block)
-        } else {
-            self.report_cache_miss();
-            init.await
-        }
     }
 
     pub fn weighted_size(&self) -> u64 {

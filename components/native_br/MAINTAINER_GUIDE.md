@@ -401,9 +401,9 @@ Online pack and online snapshot restore allocate their timestamp with
 Boundary preparation, scheduling-guard installation, and operator drain run
 concurrently across keyspaces before selecting the shared timestamp. The final
 pre-T Region scan supplies both the version baseline and initial capture targets;
-only operator waits and uncovered-range retries require another scan. GC
-safe-point leases then protect all sources until publication completes. Lease
-validity is bounded by the acknowledged RPC start plus TTL. Renewal errors retry
+only operator waits and uncovered-range retries require another scan. Each
+source registers the shared backup timestamp as its service GC safe point
+before capture and renews it through publication. Lease validity is bounded by the acknowledged RPC start plus TTL. Renewal errors retry
 within that deadline; expiry or an unsafe safepoint is terminal even if a later
 renewal succeeds. Source scheduling guards fence capture. Keyspace and Store
 barrier preparation, initial GC-lease acquisition, topology scans, and retry
@@ -544,15 +544,12 @@ schema preparation, and encryption-config synchronization.
 
 ### Store startup and the backup timestamp
 
-`storage.check_backup_ts` must stay enabled. A Store seeds `latest_backup_ts`
-from the default PD TSO group before registering with PD and serving requests. If
-it obtains that TSO after the worker allocates `T = backup_ts`, its initial
-watermark already exceeds T. For example, a normal 2PC primary commit on that
-Store must then have `commit_ts > T`. A Store first listed after T could also
-have obtained its startup TSO before T and registered later. To assess a
-completeness risk in that case, trace whether it could become leader for a
-source Region under the scheduling guard and decide a transaction at or below
-T after the relevant capture.
+`storage.check_backup_ts` must stay enabled. The Store seeds `latest_backup_ts`
+during initialization. After PD acknowledges `put_store` and before starting
+Raft, `Node::start` advances it with a fresh default-group TSO. Online pack
+obtains `T = backup_ts` from the same group before scanning Store membership.
+A Store that registers after the scan therefore starts serving with a commit
+lower bound greater than T, including when it later becomes a Region leader.
 [TikvServer::new](../cloud_server/src/tikv_server.rs) ·
 [ConcurrencyManager::new_with_config](../concurrency_manager/src/lib.rs) ·
 [Node::start](../cloud_server/src/node.rs) ·

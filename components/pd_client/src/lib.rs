@@ -618,11 +618,9 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
-    /// Subscribes with initial loading. Errors may arrive on the first receive;
-    /// creating a stream does not establish remote capability support.
-    ///
-    /// Initial state may span multiple responses; a received batch must not be
-    /// treated as a complete snapshot.
+    /// Subscribes to live changes without loading an initial snapshot. Errors
+    /// may arrive on the first receive. The stream can remain silent until a
+    /// GC state changes.
     ///
     /// Keyspace and global GC barrier details are omitted. Empty barrier lists
     /// do not mean protection is absent. Use the effective safe points returned
