@@ -69,6 +69,12 @@ pub trait PdMocker {
         panic!("could not mock this function due to it should return a stream")
     }
 
+    /// Supplies one response and closes the stream. The default simulates an
+    /// older PD that returns Unimplemented.
+    fn watch_gc_states(&self, _: &WatchGcStatesRequest) -> Option<WatchGcStatesResponse> {
+        None
+    }
+
     fn watch_gc_safepoint_v2(&self) -> Option<Result<WatchGcSafePointV2Response>> {
         panic!("could not mock this function due to it should return a stream")
     }
