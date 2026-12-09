@@ -624,13 +624,17 @@ Why:
   [BlockIterator](src/table/sstable/block_iterator.rs) owns the loaded body,
   parsing and cursor; table navigation uses block operations, not byte offsets.
 - ConcatIterator stitches files in a level that are already non-overlapping.
-- MergeIterator merges multiple sorted iterators into one stream. Navigation
-  returns a `Result`; discard the cursor on error because a child may have moved.
+- The [heap merge](src/table/merge_iterator.rs) combines sorted children by key
+  and descending MVCC version. Key advancement visits only subtrees matching
+  the root key. Processing the matching indices in descending order preserves
+  the remaining indices when a child moves down or is replaced by the tail.
+  Discard the cursor on navigation errors because a child may have moved.
 
 ### 9.2 Version Iteration
 
 - `next()` advances to the next key.
-- `next_version()` walks older versions of the same key.
+- `next_version()` walks older versions of the same key. Synchronous heap
+  merges emit each key/version once across their children.
 - Exhausting old versions retains the last value on that key until navigation.
 - Read path uses `seek_to_version` to find the visible version.
 - Filtering, navigation, and logical-byte accounting use `version`, `meta`, and

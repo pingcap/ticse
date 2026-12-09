@@ -70,16 +70,22 @@ async fn load_test_data_block(
 ) -> DataBlockHandle {
     let mut buf = Vec::new();
     let mut decryption_buf = Vec::new();
-    if old {
-        table
-            .load_old_data_block(index, pos, &mut buf, &mut decryption_buf, fill_cache)
-            .await
+    let section = if old {
+        DataBlockSection::Old
     } else {
-        table
-            .load_current_data_block(index, pos, &mut buf, &mut decryption_buf, fill_cache)
-            .await
-    }
-    .unwrap()
+        DataBlockSection::Current
+    };
+    table
+        .load_data_block(
+            section,
+            index,
+            pos,
+            &mut buf,
+            &mut decryption_buf,
+            fill_cache,
+        )
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
