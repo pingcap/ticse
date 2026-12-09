@@ -12,75 +12,53 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use chrono::Utc;
 use cloud_worker::native_br::{test_utils::NativeBrSvcClient, v1x::TaskState};
 use pd_client::PdClient;
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use security::{RestfulClient, SecurityManager};
-use test_cloud_server::{
-    ServerClusterBuilder, TikvWorkerOptions, TryWaiter, alloc_node_id_vec, keyspace::make_row_key,
-    oss::prepare_dfs,
-};
-use test_pd_client::TestPdControlServer;
+use security::{GetSecurityManager, RestfulClient};
+use test_cloud_server::{ServerCluster, TryWaiter, keyspace::make_row_key};
 use tikv_util::info;
 use tokio::runtime::Runtime;
 
-use crate::{env_param, init_logger};
+use crate::env_param;
 
-#[test]
-fn test_random_scheduled_online_pack_restores_each_snapshot() {
-    const SOURCE: u32 = 1;
+/// Restores two scheduled packs and checks their rows against source MVCC
+/// history.
+pub(crate) fn verify_scheduled_online_pack(cluster: &ServerCluster, runtime: &Runtime) {
     const KEY_COUNT: usize = 32;
 
-    init_logger();
     let seed = env_param("SCHEDULED_PACK_SEED", rand::random::<u64>());
     let mut rng = StdRng::seed_from_u64(seed);
     info!("scheduled online pack random workload"; "seed" => seed);
 
     // Give each scheduled snapshot its own empty restore destination.
-    let runtime = Runtime::new().unwrap();
-    let _enter = runtime.enter();
-    let (_dir, _oss, dfs_config) = prepare_dfs("scheduled_online_pack_");
-    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
-        conf.dfs = dfs_config.clone();
-        conf.raft_store.enable_inner_key_offset = true;
-    })
-    .build();
-    cluster.wait_region_replicated(&[], 3);
+    let manager = cluster.keyspace_manager();
+    let [source, target_a, target_b] = std::array::from_fn(|_| manager.new_keyspace_id(1));
+    let name = |id| format!("scheduled-pack-{id}");
     let mut client = cluster.new_client();
-    for id in [SOURCE, 2, 3] {
-        runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
-            id,
-            format!("ks{id}"),
-            &Default::default(),
-            false,
-        ));
-        client.split_keyspace(id);
+    for id in [source, target_a, target_b] {
+        runtime.block_on(manager.create_single_keyspace(id, name(id), &Default::default(), false));
     }
+    client.split_keyspaces([source, target_a, target_b]);
     let key = |id, i: usize| make_row_key(id, 1, &i.to_be_bytes());
     let first_ts = client.put_kv(
         0..KEY_COUNT,
-        |i| key(SOURCE, i),
+        |i| key(source, i),
         |i| i.to_be_bytes().to_vec(),
     );
 
     // Install one recurring schedule through the worker's HTTP API.
     let pd = cluster.get_pd_client();
-    let control = TestPdControlServer::start(&runtime, pd.clone(), |name| {
-        name.strip_prefix("ks").and_then(|id| id.parse().ok())
-    });
-    cluster.start_tikv_workers(
-        alloc_node_id_vec(1),
-        TikvWorkerOptions {
-            packed_backup_schedule_enabled: true,
-            pd_control_endpoints: Some(vec![control.endpoint().to_owned()]),
-            ..Default::default()
-        },
-    );
-    let endpoints = cluster.tikv_worker_endpoints();
-    let security = Arc::new(SecurityManager::default());
+    let scheduler = cluster
+        .tikv_worker_configs()
+        .values()
+        .find(|config| config.native_br.packed_backup_schedule_enabled)
+        .expect("scheduled pack worker");
+    let endpoints = vec![scheduler.addr.clone()];
+    let security = pd.get_security_mgr();
     let api = NativeBrSvcClient::new(
         pd.get_cluster_id().unwrap(),
         endpoints.clone(),
@@ -88,7 +66,7 @@ fn test_random_scheduled_online_pack_restores_each_snapshot() {
     )
     .unwrap();
     let schedules = RestfulClient::new("schedule", endpoints, security).unwrap();
-    let config = serde_json::json!({"keyspaces": {"ks1": {
+    let config = serde_json::json!({"keyspaces": {(name(source)): {
         "start_time": Utc::now().format("%Y-%m-%dT%H:%M:00Z").to_string(),
         "interval_minutes": 1
     }}});
@@ -105,13 +83,13 @@ fn test_random_scheduled_online_pack_restores_each_snapshot() {
                 let start = rng.gen_range(1..KEY_COUNT);
                 let range = start..rng.gen_range(start + 1..=KEY_COUNT);
                 if rng.gen_bool(0.3) {
-                    client.del_kv(range, |i| key(SOURCE, i));
+                    client.del_kv(range, |i| key(source, i));
                 } else {
                     let value = rng.r#gen::<u64>().to_be_bytes();
-                    client.put_kv(range, |i| key(SOURCE, i), |_| value.to_vec());
+                    client.put_kv(range, |i| key(source, i), |_| value.to_vec());
                 }
                 let listed = runtime
-                    .block_on(api.list_packed_backups(&[SOURCE], first_ts.into_inner()))
+                    .block_on(api.list_packed_backups(&[source], first_ts.into_inner()))
                     .unwrap();
                 if listed.data.len() >= 2 {
                     Ok(listed.data)
@@ -119,21 +97,16 @@ fn test_random_scheduled_online_pack_restores_each_snapshot() {
                     Err(listed.data.len())
                 }
             },
-            || format!("expected two scheduled packs for ks1, seed {seed}, published count"),
+            || format!("expected two scheduled packs for {source}, seed {seed}, published count"),
         );
     assert!(backups[0].backup_ts < backups[1].backup_ts);
 
     // Check every possible row, including tombstones, at each pack's timestamp.
-    for (backup, target) in backups.iter().zip([2u32, 3]) {
-        assert_eq!(backup.keyspace_id, SOURCE);
-        let task_id = u64::from(target);
+    for (backup, target) in backups.iter().zip([target_a, target_b]) {
+        assert_eq!(backup.keyspace_id, source);
+        let task_id = pd.alloc_id().unwrap();
         runtime
-            .block_on(api.restore_packed_backup(
-                task_id,
-                &backup.path,
-                &format!("ks{target}"),
-                None,
-            ))
+            .block_on(api.restore_packed_backup(task_id, &backup.path, &name(target), None))
             .unwrap();
         TryWaiter::timeout(60)
             .interval_dur(Duration::from_millis(250))
@@ -152,7 +125,7 @@ fn test_random_scheduled_online_pack_restores_each_snapshot() {
         let read_ts = client.get_ts().into_inner();
         for i in 0..KEY_COUNT {
             let expected = client
-                .get_key_version(&key(SOURCE, i), backup.backup_ts)
+                .get_key_version(&key(source, i), backup.backup_ts)
                 .unwrap();
             let actual = client.get_key_version(&key(target, i), read_ts).unwrap();
             assert_eq!(
