@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use super::*;
-use crate::table::file::InMemFile;
+use crate::{table::file::InMemFile, tests::ReadMode};
 
-#[maybe_async::both]
-async fn build_block_read_table(
+fn build_block_read_table(
     compression: u8,
     encryption_key: Option<EncryptionKey>,
+    mode: ReadMode,
 ) -> (SsTable, Bytes) {
     let mut builder = Builder::new(
         42,
@@ -46,7 +46,7 @@ async fn build_block_read_table(
     let mut data = vec![0xaa; start];
     builder.finish(start as u32, &mut data).unwrap();
     let data = Bytes::from(data);
-    let file = Arc::new(InMemFile::new(42, data.clone()).await);
+    let file = Arc::new(mode.file(42, data.clone()));
     let cache = BlockCache::new(BlockCacheType::Quick, 256 * 1024 * 1024, 4096);
     let encryption_state = encryption_key.map_or(EncryptionState::Disabled, EncryptionState::Ready);
     let table = SsTable::new_l0_cf(
@@ -60,42 +60,30 @@ async fn build_block_read_table(
     (table, data)
 }
 
-#[maybe_async::both]
-async fn load_test_data_block(
+fn load_test_data_block(
     table: &SsTable,
     old: bool,
     index: &Index,
     pos: usize,
     fill_cache: bool,
-) -> DataBlockHandle {
+) -> Result<Bytes> {
     let mut buf = Vec::new();
     let mut decryption_buf = Vec::new();
-    let section = if old {
-        DataBlockSection::Old
+    if old {
+        table.load_old_block(index, pos, &mut buf, &mut decryption_buf, fill_cache)
     } else {
-        DataBlockSection::Current
-    };
-    table
-        .load_data_block(
-            section,
-            index,
-            pos,
-            &mut buf,
-            &mut decryption_buf,
-            fill_cache,
-        )
-        .await
-        .unwrap()
+        table.load_block(index, pos, &mut buf, &mut decryption_buf, fill_cache)
+    }
 }
 
-#[tokio::test]
-async fn test_remote_segment_planning_returns_index_read_error() {
-    let (table, data) = build_block_read_table(NO_COMPRESSION, None);
+#[test]
+fn test_remote_segment_planning_returns_index_read_error() {
+    let (table, data) = build_block_read_table(NO_COMPRESSION, None, ReadMode::Sync);
     let mut data = data.to_vec();
     data[table.index_offset() as usize] ^= 1;
     let len = data.len() as u64;
     let bad = SsTable::new_l0_cf(
-        Arc::new(InMemFile::new_async(table.id(), data.into()).await),
+        Arc::new(InMemFile::new_async_only(table.id(), data.into())),
         table.start_off,
         len,
         BlockCache::None,
@@ -110,7 +98,7 @@ async fn test_remote_segment_planning_returns_index_read_error() {
 
 #[test]
 fn test_lz4_block_rejects_padded_output_with_valid_checksum() {
-    let (table, bytes) = build_block_read_table(LZ4_COMPRESSION, None);
+    let (table, bytes) = build_block_read_table(LZ4_COMPRESSION, None, ReadMode::Sync);
     let index = table.try_load_index(false).unwrap();
     let (addr, len) = table
         .data_block_addr_len(DataBlockSection::Current, &index, 0)
@@ -138,9 +126,12 @@ fn test_lz4_block_rejects_padded_output_with_valid_checksum() {
     ));
 }
 
-#[maybe_async::test]
-async fn test_data_block_cache_reuse_and_ownership_after_eviction() {
-    let (table, file_data) = build_block_read_table(NO_COMPRESSION, None).await;
+#[rstest::rstest]
+#[case::local(ReadMode::Sync)]
+#[case::cold(ReadMode::Async)]
+#[tokio::test]
+async fn test_data_block_cache_reuse_and_ownership_after_eviction(#[case] mode: ReadMode) {
+    let (table, file_data) = build_block_read_table(NO_COMPRESSION, None, mode);
     let index = table.try_load_index(false).unwrap();
     let old_index = table.try_load_old_index(false).unwrap();
     let cache = table.cache.clone();
@@ -149,9 +140,9 @@ async fn test_data_block_cache_reuse_and_ownership_after_eviction() {
         let pos = index.num_blocks() - 1;
         let addr = index.get_block_addr(pos);
         let key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
-        let uncached = load_test_data_block(&table, old, index, pos, false)
+        let uncached = mode
+            .read(|| load_test_data_block(&table, old, index, pos, false))
             .await
-            .into_block_v1()
             .unwrap();
         // Cache-neutral reads retain the file slice without copying or insertion.
         assert_eq!(
@@ -160,13 +151,16 @@ async fn test_data_block_cache_reuse_and_ownership_after_eviction() {
         );
         assert!(cache.get(&key).is_none());
 
-        let held = load_test_data_block(&table, old, index, pos, true).await;
+        let held = mode
+            .read(|| load_test_data_block(&table, old, index, pos, true))
+            .await
+            .unwrap();
         let cached = cache.get(&key).unwrap();
         assert_eq!(cached, uncached);
         assert_ne!(cached.as_ptr(), uncached.as_ptr());
-        let reused = load_test_data_block(&table, old, index, pos, false)
+        let reused = mode
+            .read(|| load_test_data_block(&table, old, index, pos, false))
             .await
-            .into_block_v1()
             .unwrap();
         assert_eq!(reused.as_ptr(), cached.as_ptr());
         retained.push((held, uncached.to_vec()));
@@ -178,26 +172,30 @@ async fn test_data_block_cache_reuse_and_ownership_after_eviction() {
     }
 
     drop((table, index, old_index, cache));
-    // Cached handles must not keep the whole-file allocation alive.
+    // Retaining a cached block must not keep the whole file alive.
     assert!(file_data.is_unique());
     drop(file_data);
     for (held, expected) in retained {
-        assert_eq!(held.into_block_v1().unwrap().as_ref(), expected);
+        assert_eq!(held.as_ref(), expected);
     }
 }
 
-#[maybe_async::test]
-async fn test_current_and_old_block_sections_with_compression_and_encryption() {
-    let encryption_key = EncryptionKey::new(
+fn block_encryption_key() -> EncryptionKey {
+    EncryptionKey::new(
         vec![1; 32],
         vec![2; 32],
         cloud_encryption::KEY_TYPE_AES_256_CTR,
     )
     .with_key_id(1)
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn test_current_and_old_block_sections_with_compression_and_encryption() {
+    let encryption_key = block_encryption_key();
     for compression in [NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION] {
         for encryption_key in [None, Some(encryption_key.clone())] {
-            let (table, _) = build_block_read_table(compression, encryption_key).await;
+            let (table, _) = build_block_read_table(compression, encryption_key, ReadMode::Sync);
             for old in [false, true] {
                 let index = if old {
                     table.try_load_old_index(false).unwrap()
@@ -206,10 +204,7 @@ async fn test_current_and_old_block_sections_with_compression_and_encryption() {
                 };
                 assert_eq!(index.num_blocks(), 3);
                 for (pos, key) in b"abc".iter().enumerate() {
-                    let block = load_test_data_block(&table, old, &index, pos, false)
-                        .await
-                        .into_block_v1()
-                        .unwrap();
+                    let block = load_test_data_block(&table, old, &index, pos, false).unwrap();
                     assert_eq!(LittleEndian::read_u32(&block), BLOCK_FORMAT_V1);
                     assert_eq!(LittleEndian::read_u32(&block[4..]), 1);
                     let version = if old { 1 } else { 2 };
@@ -221,22 +216,16 @@ async fn test_current_and_old_block_sections_with_compression_and_encryption() {
 }
 
 #[tokio::test]
-async fn test_async_block_loads_route_sync_files_to_sync_reads() {
-    for compression in [NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION] {
-        let (table, _) = build_block_read_table(compression, None);
-        for old in [false, true] {
-            let index = if old {
-                table.try_load_old_index(false).unwrap()
-            } else {
-                table.try_load_index(false).unwrap()
-            };
-            // InMemFile rejects async reads when constructed as a sync file.
-            let block = load_test_data_block_async(&table, old, &index, 0, false)
-                .await
-                .into_block_v1()
-                .unwrap();
-            let version = if old { 1 } else { 2 };
-            assert!(block.ends_with(&[b'a' + version; 128]));
-        }
-    }
+async fn test_cold_compressed_old_block_decodes_after_fill() {
+    let (table, _) = build_block_read_table(
+        LZ4_COMPRESSION,
+        Some(block_encryption_key()),
+        ReadMode::Async,
+    );
+    let index = table.try_load_old_index(false).unwrap();
+    let (mut buf, mut decryption_buf) = (Vec::new(), Vec::new());
+    let mut load = || table.load_old_block(&index, 0, &mut buf, &mut decryption_buf, false);
+    assert!(matches!(load(), Err(Error::NotReady(_))));
+    let block = table::with_not_ready_retry(load).await.unwrap();
+    assert!(block.ends_with(&[b'a' + 1; 128]));
 }

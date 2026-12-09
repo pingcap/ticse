@@ -652,6 +652,12 @@ Why:
 - Some tables are async-backed (IA or remote).
 - Iterator traits provide sync and async variants for seek/next.
 - Call sites must respect `is_next_sync` and `is_next_version_sync`.
+- SST and Concat navigation probe resident ranges synchronously. An uncached
+  range returns `Error::NotReady`, and the async navigation entry points fill
+  and retry that primitive. Replay retains the requested ranges through the
+  operation even if IA bypasses cache admission.
+- Concat commits a child transition after positioning it. Current and
+  historical SST block read failures retain fail-stop behavior.
 - WRITE_CF delta scans group memtable and L0 iterators behind one
   `is_always_sync` merge child, then merge that child with stable-level
   iterators in the outer async merge.
@@ -1239,6 +1245,11 @@ Why:
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
+- Local and IA metadata share `MinMaxIndex::parse` after checksum and
+  decompressed-length validation; the directory must match its pack count.
+  It checks for paired bounds and enough trailing marks. An extra prefix is
+  accepted only for legacy NOT NULL indexes with a sparse null map: exactly
+  two `1` bytes per pack whose `has_value` mark is zero.
 - Static TIMESTAMP rough filters receive session timezone through `TableScanCtx`.
   Stored min/max stay in UTC; UTC and zero-offset sessions compare packed values
   directly. Other sessions project temporary bounds and TIMESTAMP literals to
