@@ -151,7 +151,6 @@ impl Config {
         Self::env_or_default("DFS_GCS_AUTH_MODE", &mut self.gcs_auth_mode);
         Self::env_or_default("DFS_S3_REGION", &mut self.s3_region);
         self.azure.override_from_env();
-        Self::env_or_default("DFS_REMOTE_COMPACTOR_ADDR", &mut self.remote_compactor_addr);
         Self::env_or_default(
             "DFS_ZSTD_COMPRESSION_LEVEL",
             &mut self.zstd_compression_level,

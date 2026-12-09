@@ -271,8 +271,7 @@ host and any explicit port must be valid. An empty string clears the configured
 URL in either mode.
 `GET /config` shows that setting; `GET /kvengine/compactor` also includes
 independently registered workers. Successful updates persist to the writable
-store config file. A `DFS_REMOTE_COMPACTOR_ADDR` environment override takes
-precedence on restart.
+store config file and are read from it on restart.
 
 Create `tidb-with-worker.toml`:
 

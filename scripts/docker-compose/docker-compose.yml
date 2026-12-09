@@ -23,7 +23,6 @@ x-common-env: &common-env
   DFS_S3_KEY_ID: minioadmin
   DFS_S3_SECRET_KEY: minioadmin
   DFS_S3_REGION: us-west-2
-  DFS_REMOTE_COMPACTOR_ADDR: http://tikv-worker:19000/compact
   DFS_ALLOW_FALLBACK_LOCAL: "false"
 
 x-service-limits: &service-limits

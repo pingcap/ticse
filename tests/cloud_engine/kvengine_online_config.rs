@@ -59,13 +59,13 @@ fn test_online_compaction_route_is_applied_and_persisted() {
     let key = "dfs.remote-compactor-addr";
     assert!(engine.comp_client.get_remote_compactors().is_empty());
 
-    let first = "http://worker-a:19000/compact";
+    let first = "http://worker-a:19000/compact?pool=blue";
     // Set, replace and clear the URL; an invalid write must preserve the last good
     // route.
     for expected in [
         first,
         "http://[::1]:80/compact",
-        "http://worker-b/compact",
+        "http://worker-b/compact?pool=green",
         "",
         "",
     ] {
