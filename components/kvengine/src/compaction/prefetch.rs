@@ -222,10 +222,8 @@ impl PrefetchBuffer {
         let target_index = self.segment_index_of(file_id, off)?;
         match self.cursor {
             None => {
-                // Start from the first read, not the head of the level, so a
-                // merge that begins mid-level skips the tables before it.
-                // `ConcatIterator::seek` rewinds its target table first, so
-                // that read is the table's block 0.
+                // Start from the first requested segment. A seek may skip
+                // earlier tables and blocks in the level.
                 self.cursor = Some(target_index);
                 for i in 0..self.window.len() {
                     self.spawn_fetch(target_index + i);
