@@ -6858,7 +6858,7 @@ mod tests {
 
     #[test]
     fn test_async_blob_prefetch_selects_only_overlapping_tables() {
-        let sst = build_test_table_with_kvs(&vec![("key00".to_owned(), "value".to_owned())]);
+        let sst = build_test_table_with_kvs(&[("key00".to_owned(), "value".to_owned())]);
         let first_id = TEST_ID_ALLOC.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
 
         // Three disjoint async tables and a sync table overlapping the middle.
