@@ -277,28 +277,21 @@ pub struct MemoryLimiterGuard {
 }
 
 impl MemoryLimiterGuard {
-    /// Grow to a high-water byte charge without releasing existing admission.
-    /// Failure preserves the original charge. Already-covered operations do not
-    /// touch the shared counter, even if other work has charged above capacity.
-    fn try_grow_to(&mut self, total: u64) -> Result<(), u64> {
-        if total <= self.request {
-            return Ok(());
-        }
-        let additional = self.limiter.acquire(total - self.request)?;
-        self.merge(additional);
-        Ok(())
-    }
-
     /// Resize to exactly `total` bytes without releasing existing admission
     /// needed by the target. Failed growth preserves the original charge;
     /// shrinking and unchanged targets succeed even above capacity.
     /// Payload owners must drop before reducing their charge.
     pub fn try_resize_to(&mut self, total: u64) -> Result<(), u64> {
-        if total > self.request {
-            self.try_grow_to(total)?;
-        } else if total < self.request {
-            self.limiter.release(self.request - total);
-            self.request = total;
+        match total.cmp(&self.request) {
+            std::cmp::Ordering::Greater => {
+                let additional = self.limiter.acquire(total - self.request)?;
+                self.merge(additional);
+            }
+            std::cmp::Ordering::Less => {
+                self.limiter.release(self.request - total);
+                self.request = total;
+            }
+            std::cmp::Ordering::Equal => {}
         }
         Ok(())
     }

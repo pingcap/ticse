@@ -5108,8 +5108,7 @@ mod tests {
                     remote_dispatch_precharge_bytes: 0,
                     handler_builder,
                 })
-                .unwrap()
-                .map(|x| x.map(|x| x.into()));
+                .unwrap();
             thread::spawn(move || {
                 tx.send(
                     block_on_stream(resp_future_3)
