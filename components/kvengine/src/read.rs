@@ -6874,7 +6874,7 @@ mod tests {
 
     #[test]
     fn test_async_blob_prefetch_selects_only_overlapping_tables() {
-        let sst = build_test_table_with_kvs(&vec![("key00".to_owned(), "value".to_owned())]);
+        let sst = build_test_table_with_kvs(&[("key00".to_owned(), "value".to_owned())]);
         let first_id = TEST_ID_ALLOC.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
 
         // Three disjoint async tables and a sync table overlapping the middle.
@@ -6901,7 +6901,7 @@ mod tests {
             let file = if is_sync {
                 InMemFile::new(id, data)
             } else {
-                block_on(InMemFile::new_async(id, data))
+                InMemFile::new_async_only(id, data)
             };
             blobs.push(BlobTable::new(Arc::new(file)).unwrap());
         }
@@ -6966,14 +6966,14 @@ mod tests {
         }
         let mut sst_buf = vec![];
         sst_builder.finish(0, &mut sst_buf).unwrap();
-        let sst_file = block_on(InMemFile::new_async(sst_id, sst_buf.into()));
+        let sst_file = InMemFile::new_async_only(sst_id, sst_buf.into());
         let sst = SsTable::new(
             Arc::new(sst_file),
             new_test_cache(),
             EncryptionState::Disabled,
         )
         .unwrap();
-        let blob_file = block_on(InMemFile::new_async(blob_id, blob_builder.finish()));
+        let blob_file = InMemFile::new_async_only(blob_id, blob_builder.finish());
         let blob_table = BlobTable::new(Arc::new(blob_file)).unwrap();
         let snap = new_snap_access_with_sst_and_blobs(sst, vec![blob_table]);
 
