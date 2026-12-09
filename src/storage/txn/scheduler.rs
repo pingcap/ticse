@@ -3041,7 +3041,9 @@ mod tests {
             &config,
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
