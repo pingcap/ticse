@@ -522,7 +522,10 @@ impl ConcurrencyManager {
         if current_backup_ts.get() < backup_ts {
             let old_backup_ts =
                 std::mem::replace(&mut *current_backup_ts, TrackedBackupTs::new(backup_ts));
-            self.old_backup_ts_set.insert(old_backup_ts);
+            // Once replaced, a marker with no external references cannot gain a reader.
+            if old_backup_ts.external_ref_count() > 0 {
+                self.old_backup_ts_set.insert(old_backup_ts);
+            }
             true
         } else {
             false
@@ -908,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tracked_backup_ts() {
+    fn test_unused_backup_timestamps_do_not_enter_the_wait_set() {
         let cm = ConcurrencyManager::new_with_config(
             10.into(),
             DEFAULT_LIMIT_VALID_DURATION,
@@ -919,6 +922,8 @@ mod tests {
         );
         assert!(!cm.replace_backup_ts(1.into()));
         assert!(cm.replace_backup_ts(20.into()));
+        assert!(cm.replace_backup_ts(30.into()));
+        assert!(cm.old_backup_ts_set.inner.lock().is_empty());
     }
 
     #[tokio::test]

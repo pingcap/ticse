@@ -2167,6 +2167,7 @@ impl PdClient for TestPdClient {
 
     fn put_store(&self, store: metapb::Store) -> Result<Option<ReplicationStatus>> {
         self.check_bootstrap()?;
+        fail::fail_point!("test_pd::before_put_store");
         let mut cluster = self.cluster.wl();
         cluster.put_store(store)?;
         Ok(cluster.replication_status.clone())
