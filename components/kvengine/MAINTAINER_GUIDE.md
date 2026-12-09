@@ -1239,6 +1239,11 @@ Why:
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
+- Local and IA metadata share `MinMaxIndex::parse` after checksum and
+  decompressed-length validation; the directory must match its pack count.
+  It checks for paired bounds and enough trailing marks. An extra prefix is
+  accepted only for legacy NOT NULL indexes with a sparse null map: exactly
+  two `1` bytes per pack whose `has_value` mark is zero.
 - Static TIMESTAMP rough filters receive session timezone through `TableScanCtx`.
   Stored min/max stay in UTC; UTC and zero-offset sessions compare packed values
   directly. Other sessions project temporary bounds and TIMESTAMP literals to
