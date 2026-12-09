@@ -104,6 +104,7 @@ pub struct CopIdentity {
     pub statement: Option<(u64, u64)>,
 }
 impl CopIdentity {
+    /// Decode a canonical SQL digest and a usable TiDB statement identity.
     pub fn from_context(ctx: &kvrpcpb::Context, start_ts: u64) -> Self {
         let digest = parse_sql_tag(ctx.get_resource_group_tag())
             .and_then(|tag| tag.get_sql_digest().try_into().ok());

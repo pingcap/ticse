@@ -2604,7 +2604,7 @@ mod tests {
         };
         assert!(matches!(run(), Err(Error::MaxPendingTasksExceeded)));
         drop(occupied);
-        assert!(run().is_ok());
+        run().unwrap();
     }
 
     #[test]

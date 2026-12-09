@@ -129,20 +129,28 @@ pub fn set_task_meta(extras: &mut Extras, meta: &TaskMetadata) {
     }
 }
 
-/// Attaches a process-local Cop request after the original metadata fields.
+const COP_METADATA_TAG: &[u8; 4] = b"COP1";
+const COP_TRAILER_LEN: usize = COP_METADATA_TAG.len() + size_of::<u64>();
+
+/// Attaches a tagged process-local request ID after the existing metadata.
 pub fn set_cop_request_id(extras: &mut Extras, id: u64) {
-    extras.metadata_mut().extend_from_slice(&id.to_be_bytes());
+    let metadata = extras.metadata_mut();
+    metadata.reserve(COP_TRAILER_LEN);
+    metadata.extend_from_slice(COP_METADATA_TAG);
+    metadata.extend_from_slice(&id.to_be_bytes());
 }
 
 fn split_task_metadata(metadata: &[u8]) -> (&[u8], Option<u64>) {
     let n = metadata.len();
-    if n == TASK_METADATA_KEYSPACE_ID_LEN + 8 || n == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN + 8
+    if n == TASK_METADATA_KEYSPACE_ID_LEN + COP_TRAILER_LEN
+        || n == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN + COP_TRAILER_LEN
     {
-        let (base, request) = metadata.split_at(n - 8);
-        (base, Some(u64::from_be_bytes(request.try_into().unwrap())))
-    } else {
-        (metadata, None)
+        let (base, trailer) = metadata.split_at(n - COP_TRAILER_LEN);
+        if let Some(id) = trailer.strip_prefix(COP_METADATA_TAG) {
+            return (base, Some(u64::from_be_bytes(id.try_into().unwrap())));
+        }
     }
+    (metadata, None)
 }
 
 fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
@@ -2891,6 +2899,38 @@ mod tests {
                 deadline: None,
             })
         );
+    }
+
+    #[test]
+    fn test_cop_fairness_metadata_roundtrips_and_rejects_untagged_tail() {
+        for admission in [
+            None,
+            Some(FairCpuAdmissionMetadata {
+                task_type: 1,
+                deadline: None,
+            }),
+        ] {
+            let mut extras = Extras::new_multilevel(42, None);
+            set_task_meta(
+                &mut extras,
+                &TaskMetadata {
+                    keyspace_id: 42,
+                    fair_cpu_admission: admission,
+                },
+            );
+            set_cop_request_id(&mut extras, 99);
+            let (base, id) = split_task_metadata(extras.metadata());
+            assert_eq!(id, Some(99));
+            let parsed = task_metadata_from_metadata(extras.metadata());
+            assert_eq!(parsed.keyspace_id, 42);
+            assert_eq!(parsed.fair_cpu_admission, admission);
+            let offset = base.len();
+            extras.metadata_mut()[offset] = 0;
+            assert_eq!(
+                task_keyspace_id_from_metadata(extras.metadata()),
+                DEFAULT_TASK_KEYSPACE_ID
+            );
+        }
     }
 
     #[test]

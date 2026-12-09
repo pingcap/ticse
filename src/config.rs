@@ -1170,10 +1170,6 @@ impl Default for MetricConfig {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct FairnessConfig {
-    /// Adaptive per-keyspace Cop resource isolation. Roll out separately on
-    /// TiKV and HTTP workers.
-    #[online_config(skip)]
-    pub cop: yatp_pool::cop_fairness::CopFairnessConfig,
     #[online_config(skip)]
     pub enabled: bool,
     /// Online override for the fair global CPU gate's read CPU ratio.
@@ -1209,6 +1205,10 @@ pub struct FairnessConfig {
     /// keyspaces, so scheduling cost does not grow with the keyspace count.
     #[online_config(skip)]
     pub max_active_keyspaces: usize,
+    /// Adaptive per-keyspace Cop resource isolation. Roll out separately on
+    /// TiKV and HTTP workers.
+    #[online_config(skip)]
+    pub cop: yatp_pool::cop_fairness::CopFairnessConfig,
 }
 
 impl Default for FairnessConfig {
