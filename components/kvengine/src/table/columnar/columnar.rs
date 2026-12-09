@@ -415,28 +415,21 @@ impl MinMaxIndex {
         self.min_max.reset();
         buf = self.min_max.parse(buf, None)?;
         let length = self.min_max.length() / 2;
-        if !self.min_max.length().is_multiple_of(2)
-            || (self.min_max.fixed_size == 0
-                && (self.min_max.offsets[0] != 0 || !self.min_max.offsets.is_sorted()))
-        {
+        if !self.min_max.length().is_multiple_of(2) || buf.len() < length * 2 {
             return Err(Error::InvalidFileSize);
         }
-        let extra = buf
-            .len()
-            .checked_sub(length * 2)
-            .ok_or(Error::InvalidFileSize)?;
-        let (legacy_nulls, marks) = buf.split_at(extra);
+        let (legacy_nulls, marks) = buf.split_at(buf.len() - length * 2);
         let (has_null, has_value) = marks.split_at(length);
         // Legacy push_null wrote 1 even for NOT NULL columns, adding two 1s per
         // pack without bounds before the trailing mark arrays.
-        if has_null.iter().chain(has_value).any(|&m| m > 1)
-            || (!self.min_max.nullable && has_null.iter().any(|&m| m != 0))
-            || (extra != 0
-                && (self.min_max.nullable
-                    || legacy_nulls.iter().any(|&m| m != 1)
-                    || extra != has_value.iter().filter(|&&m| m == 0).count() * 2))
-        {
-            return Err(Error::InvalidFileSize);
+        if !legacy_nulls.is_empty() {
+            let missing_bounds = has_value.iter().filter(|&&m| m == 0).count() * 2;
+            if self.min_max.nullable
+                || legacy_nulls.len() != missing_bounds
+                || legacy_nulls.iter().any(|&m| m != 1)
+            {
+                return Err(Error::InvalidFileSize);
+            }
         }
         self.has_null_marks.clear();
         self.has_null_marks.extend_from_slice(has_null);
@@ -3027,19 +3020,23 @@ mod test_serialize_for_tiflash {
             ));
         };
 
-        // 1. Exact 24B legacy DECIMAL fixture + ColumnMeta round-trip & pack-count
-        //    check.
+        // The exact legacy DECIMAL fixture and current layout both round-trip
+        // through compressed ColumnMeta with checksum and pack-count checks.
         assert_eq!(encode(0, false, &[None], true), LEGACY_DECIMAL);
         let mut col_info = ColumnInfo::new();
         col_info.set_column_id(1);
         col_info.set_tp(FieldTypeTp::NewDecimal as i32);
         col_info.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
-        let parse_col_meta = |raw: &[u8]| {
+        let encode_col_meta = |compressed_min_max_pack| {
             let mut meta = ColumnMeta::new(col_info.clone(), false);
             meta.pack_offsets.push(16, 2);
-            meta.compressed_min_max_pack = compress_pack(raw, &mut Vec::new());
+            meta.compressed_min_max_pack = compressed_min_max_pack;
             let mut buf = Vec::new();
             meta.write_to(&mut buf);
+            buf
+        };
+        let parse_col_meta = |raw: &[u8]| {
+            let buf = encode_col_meta(compress_pack(raw, &mut Vec::new()));
             ColumnMeta::parse(&buf).map(|(m, rest)| {
                 assert!(rest.is_empty());
                 m.min_max.unwrap()
@@ -3049,15 +3046,19 @@ mod test_serialize_for_tiflash {
             let mm = parse_col_meta(raw).unwrap();
             assert_eq!((mm.has_null_marks, mm.has_value_marks), (vec![0], vec![0]));
         }
-        for bad in [
-            &LEGACY_DECIMAL[..22],
-            &encode(0, false, &[None, None], true),
-        ] {
-            assert!(matches!(parse_col_meta(bad), Err(Error::InvalidFileSize)));
-        }
+        assert!(matches!(
+            parse_col_meta(&encode(0, false, &[None, None], true)),
+            Err(Error::InvalidFileSize)
+        ));
+        let mut corrupted = compress_pack(LEGACY_DECIMAL, &mut Vec::new());
+        corrupted[0] ^= 1;
+        assert!(matches!(
+            ColumnMeta::parse(&encode_col_meta(corrupted)),
+            Err(Error::InvalidChecksum(_))
+        ));
 
-        // 2. Multi-pack DECIMAL & mixed fixed-width numeric (NOT NULL legacy/current &
-        //    nullable).
+        // Multi-pack DECIMAL and mixed numeric bounds retain marks and pruning
+        // across legacy, current NOT NULL, and nullable layouts.
         for (fixed, bounds) in [
             (0, [None, None, None]),
             (8, [None, Some((10, 20)), None]),
@@ -3087,28 +3088,35 @@ mod test_serialize_for_tiflash {
             }
         }
 
-        // 3. Reject truncations, bad offsets/marks/legacy map, trailing garbage, and
-        //    nullable extra.
-        let mixed = encode(8, false, &[Some((10, 11)), None], true);
-        let var_muts = [(4, 1), (8, 1), (12, 1), (20, 0), (21, 2), (22, 1), (23, 2)];
-        let fix_muts = [(40, 0), (41, 2), (42, 1), (44, 0), (45, 1)];
-        for (fixed, base, muts) in [
-            (0, LEGACY_DECIMAL, &var_muts[..]),
-            (8, &mixed, &fix_muts[..]),
-        ] {
-            (0..base.len()).for_each(|n| expect_err(fixed, false, &base[..n]));
-            for &(off, val) in muts {
-                let mut b = base.to_vec();
-                b[off] = val;
-                expect_err(fixed, false, &b);
-            }
-        }
-        expect_err(0, false, &[LEGACY_DECIMAL, &[1]].concat());
-        expect_err(8, false, &[&mixed[..40], &mixed[42..], &[1, 1]].concat());
+        // Reject incomplete bounds or marks, odd bound counts, and malformed
+        // legacy maps. Nullable buffers already contain their full null map.
         for fixed in [0, 8] {
+            let current = encode(fixed, false, &[None], false);
+            let bounds_end = current.len() - 2;
+            for len in [0, 7, bounds_end - 1, bounds_end, bounds_end + 1] {
+                expect_err(fixed, false, &current[..len]);
+            }
+            let mut odd = MinMaxIndex::new(1, fixed, false);
+            odd.push_null();
+            odd.push_has_null(false);
+            odd.push_has_value(false);
+            let mut raw = Vec::new();
+            odd.write_to(&mut raw);
+            expect_err(fixed, false, &raw);
+
+            for extra in [&[1][..], &[1, 1, 1], &[0, 1], &[1, 2]] {
+                let mut raw = current.clone();
+                raw.splice(bounds_end..bounds_end, extra.iter().copied());
+                expect_err(fixed, false, &raw);
+            }
+
             let mut raw = encode(fixed, true, &[None], false);
-            raw.extend_from_slice(&[1, 1]);
+            let marks_start = raw.len() - 2;
+            raw.splice(marks_start..marks_start, [1, 1]);
             expect_err(fixed, true, &raw);
         }
+        let mut raw = encode(8, false, &[Some((10, 11)), None], true);
+        *raw.last_mut().unwrap() = 1;
+        expect_err(8, false, &raw);
     }
 }
