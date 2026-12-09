@@ -62,10 +62,26 @@ fn test_online_compaction_route_is_applied_and_persisted() {
     let first = "http://worker-a:19000/compact";
     // Set, replace and clear the URL; an invalid write must preserve the last good
     // route.
-    for expected in [first, "http://worker-b:19000/compact", "", ""] {
+    for expected in [
+        first,
+        "http://[::1]:80/compact",
+        "http://worker-b/compact",
+        "",
+        "",
+    ] {
         update_config(status.clone(), key, expected);
         if expected == first {
-            try_update_config(status.clone(), key, "/relative").unwrap_err();
+            for (invalid, message) in [
+                ("/relative", "must be an absolute HTTP(S) URL"),
+                ("https://worker:19000/compact", "must use HTTP when"),
+                ("http://worker:70000/compact", "invalid port"),
+                ("http://worker:abc/compact", "invalid port"),
+                ("http://worker:/compact", "empty port"),
+                ("http://:80/compact", "empty host"),
+            ] {
+                let err = try_update_config(status.clone(), key, invalid).unwrap_err();
+                assert!(err.to_string().contains(message), "{}: {}", invalid, err);
+            }
             try_update_config(status.clone(), "dfs.allow-fallback-local", "false").unwrap_err();
         }
         assert_eq!(

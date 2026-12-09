@@ -1125,7 +1125,16 @@ async fn update_compactor_registrations(
     security_mgr: &SecurityManager,
     method: Method,
 ) {
-    let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
+    if targets.is_empty() {
+        return;
+    }
+    let client = match security_mgr.http_client(hyper::Client::builder()) {
+        Ok(client) => client,
+        Err(err) => {
+            warn!("failed to create compactor registration client"; "method" => %method, "err" => ?err);
+            return;
+        }
+    };
     let method = &method;
     let client = &client;
     join_all(targets.iter().map(|(store_id, addr)| async move {
@@ -1566,6 +1575,24 @@ mod tests {
     use tikv_util::sys::SysQuota;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_compactor_deregistration_skips_missing_ca_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let security_mgr = SecurityManager::new(&SecurityConfig {
+            ca_path: dir.path().join("ca.pem").to_str().unwrap().to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let targets = [(1, "127.0.0.1:20180".to_owned())];
+        update_compactor_registrations(
+            &targets,
+            "https://worker/compact",
+            &security_mgr,
+            Method::DELETE,
+        )
+        .await;
+    }
 
     #[tokio::test]
     async fn test_compactor_shutdown_uses_last_successful_store_listing() {

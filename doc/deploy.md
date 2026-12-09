@@ -265,8 +265,10 @@ remote-coprocessor-addr = ""
 
 To change the configured compactor on a running store, send
 `{"dfs.remote-compactor-addr":"http://127.0.0.1:19000/compact"}` to its status
-server with `POST /config`. If `security.ca-path` is set, use an `https://`
-compactor URL. An empty string clears the configured URL in either mode.
+server with `POST /config`. Use an `http://` compactor URL when
+`security.ca-path` is empty and `https://` when it is set. The URL must have a
+host and any explicit port must be valid. An empty string clears the configured
+URL in either mode.
 `GET /config` shows that setting; `GET /kvengine/compactor` also includes
 independently registered workers. Successful updates persist to the writable
 store config file. A `DFS_REMOTE_COMPACTOR_ADDR` environment override takes
