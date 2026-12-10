@@ -162,11 +162,18 @@ impl BlobTable {
         Ok(BlobProperties::parse(props_data.chunk())?.max_ts)
     }
 
-    /// Reads the raw record that `blob_ref` points to. Decode it with
-    /// [`Self::decode_entry`].
+    fn checked_entry_len(&self, blob_ref: &BlobRef) -> Result<usize> {
+        let len = blob_entry_len(blob_ref);
+        if u64::from(blob_ref.offset) + len as u64 > u64::from(self.meta_offset()) {
+            return Err(Error::InvalidFileSize);
+        }
+        Ok(len)
+    }
+
+    /// Reads the raw record for [`Self::decode_entry`].
     pub fn read_entry(&self, blob_ref: &BlobRef) -> Result<Bytes> {
         self.file
-            .read(blob_ref.offset as u64, blob_entry_len(blob_ref))
+            .read(blob_ref.offset as u64, self.checked_entry_len(blob_ref)?)
     }
 
     /// Async version of [`Self::read_entry`]. Compaction reads streamed inputs
@@ -176,7 +183,7 @@ impl BlobTable {
             self.read_entry(blob_ref)
         } else {
             self.file
-                .read_async(blob_ref.offset as u64, blob_entry_len(blob_ref))
+                .read_async(blob_ref.offset as u64, self.checked_entry_len(blob_ref)?)
                 .await
         }
     }
@@ -195,8 +202,10 @@ impl BlobTable {
         decryption_buf: &'a mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<&'a [u8]> {
-        let meta_slice = &entry[..BLOB_ENTRY_META_SIZE];
-        let mut data_slice = &entry[BLOB_ENTRY_META_SIZE..];
+        if entry.len() != blob_entry_len(blob_ref) {
+            return Err(Error::InvalidFileSize);
+        }
+        let (meta_slice, mut data_slice) = entry.split_at(BLOB_ENTRY_META_SIZE);
         if let Err(err) = verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice) {
             self.remove_corrupted_local_file();
             return Err(err);
@@ -528,13 +537,14 @@ impl BlobPrefetcher {
             .tables
             .get_by_ref(blob_ref)
             .ok_or_else(|| Error::Other(format!("blob table not found, fid: {}", blob_ref.fid)))?;
-        let data_size = blob_entry_len(blob_ref);
+        let data_size = blob_table.checked_entry_len(blob_ref)?;
+        let entry_end = blob_ref.offset as u64 + data_size as u64;
         let (buffer_offset, buffer) = self
             .tbl_buffers
             .entry(blob_ref.fid)
             .or_insert_with(|| (blob_ref.offset, vec![]));
         if !(blob_ref.offset >= *buffer_offset
-            && blob_ref.offset + data_size as u32 <= *buffer_offset + buffer.len() as u32)
+            && entry_end <= u64::from(*buffer_offset) + buffer.len() as u64)
         {
             // No prefetch for IA files to avoid read excess segment boundary.
             // TODO: Support read up to segment boundary for better prefetching.
@@ -1014,6 +1024,38 @@ mod tests {
                 "compression type {}",
                 compression_type
             );
+        }
+    }
+
+    #[test]
+    fn test_blob_reads_reject_invalid_record_ranges() {
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        let reference = builder
+            .add_blob(InnerKey::from_inner_buf(b"k"), 1, b"v", None)
+            .unwrap();
+        let table = BlobTable::new(Arc::new(InMemFile::new(1, builder.finish()))).unwrap();
+        assert!(matches!(
+            table.decode_entry(
+                &reference,
+                &[],
+                true,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                None
+            ),
+            Err(Error::InvalidFileSize)
+        ));
+        let tables = Arc::new(BlobTables::from(HashMap::from([(1, table)])));
+        for reversed in [false, true] {
+            let mut prefetcher = BlobPrefetcher::new(tables.clone(), 1024, None, reversed);
+            assert!(matches!(
+                prefetcher.get(&BlobRef {
+                    offset: u32::MAX,
+                    ..reference
+                }),
+                Err(Error::InvalidFileSize)
+            ));
+            assert_eq!(prefetcher.get(&reference).unwrap(), b"v");
         }
     }
 

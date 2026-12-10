@@ -2677,12 +2677,20 @@ impl RegisterHandler {
             event_row.set_start_ts(um.start_ts);
             event_row.set_commit_ts(um.commit_ts);
             event_row.set_key(key.deref().to_vec());
-            if val.get_value().is_empty() {
+            let value = if kvengine::table::is_blob_ref(val.meta) {
+                self.snap_access
+                    .read_blob_value_async(val.get_value())
+                    .await
+                    .map_err(|e| cdc::Error::Other(Box::new(e)))?
+            } else {
+                val.get_value().to_vec()
+            };
+            if value.is_empty() {
                 event_row.set_op_type(EventRowOpType::Delete);
             } else {
                 event_row.set_op_type(EventRowOpType::Put);
             }
-            event_row.set_value(val.get_value().to_vec());
+            event_row.set_value(value);
             let mut outer_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
             outer_key.extend_from_slice(key.deref());
             let old_value = self
@@ -3112,5 +3120,137 @@ mod tests {
             batch.last_end_key,
             Some(encode_keyspace_key(keyspace_id, b"m"))
         );
+    }
+
+    enum CurrentBlob {
+        Healthy,
+        Missing,
+        OutOfRange,
+    }
+
+    #[rstest::rstest]
+    #[case::healthy(CurrentBlob::Healthy)]
+    #[case::missing(CurrentBlob::Missing)]
+    #[case::out_of_range(CurrentBlob::OutOfRange)]
+    fn test_incremental_scan_reads_current_blob(#[case] current_blob: CurrentBlob) {
+        use futures::{StreamExt, executor::block_on};
+        use kvengine::{
+            ChangeSet,
+            table::{
+                ChecksumType, LZ4_COMPRESSION, NO_COMPRESSION, Value as TableValue,
+                blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
+                file::InMemFile,
+                sstable::{BlockCache, Builder, SsTable},
+            },
+            test_engine::{new_initial_cs, new_test_engine_api_v2},
+        };
+
+        // Install one blob-backed write above the checkpoint and an inline predecessor.
+        let (engine, _applier) = new_test_engine_api_v2();
+        let key = engine.key_builder().i_to_inner_key(1);
+        let payload = b"current value".repeat(128);
+        let mut blob = BlobTableBuilder::new(12, LZ4_COMPRESSION, 0, 0, 4096, None);
+        let reference = blob.add_blob(key.as_ref(), 10, &payload, None).unwrap();
+        let mut sst = Builder::new(11, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32, None);
+        let current = TableValue::encode_buf(0, &UserMeta::new(6, 10).to_array(), 10, &[]);
+        let mut value = TableValue::decode(&current);
+        value.set_blob_ref();
+        sst.add(key.as_ref(), &value, Some(reference)).unwrap();
+        let old = TableValue::encode_buf(0, &UserMeta::new(1, 5).to_array(), 5, b"previous");
+        sst.add(key.as_ref(), &TableValue::decode(&old), None)
+            .unwrap();
+        let mut buf = Vec::new();
+        sst.finish(0, &mut buf).unwrap();
+        let sst = SsTable::new(
+            Arc::new(InMemFile::new(11, buf.into())),
+            BlockCache::None,
+            cloud_encryption::EncryptionState::Disabled,
+        )
+        .unwrap();
+        let mut cs = ChangeSet::new(new_initial_cs(true));
+        cs.change_set.set_shard_ver(2);
+        cs.change_set
+            .mut_snapshot()
+            .mut_table_creates()
+            .push(sst.to_table_create(WRITE_CF, 1));
+        cs.ln_tables.insert(sst.id(), sst);
+        if !matches!(current_blob, CurrentBlob::Missing) {
+            if matches!(current_blob, CurrentBlob::OutOfRange) {
+                // Keep the SST reference, but install a table with a shorter data section.
+                blob.reset(12);
+                blob.add_blob(key.as_ref(), 10, b"x", None).unwrap();
+            }
+            let file = block_on(InMemFile::new_async(12, blob.finish()));
+            let table = BlobTable::new(Arc::new(file)).unwrap();
+            cs.change_set
+                .mut_snapshot()
+                .mut_blob_creates()
+                .push(table.to_blob_create());
+            cs.blob_tables.insert(table.id(), table);
+        }
+        engine.ingest(cs, false).unwrap();
+
+        // Drain the production CDC channel, including the completion barrier.
+        let conn_id = ConnId::new();
+        let req = ChangeDataRequest {
+            region_id: 1,
+            request_id: 23,
+            checkpoint_ts: 5,
+            ..Default::default()
+        };
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let quota = Arc::new(tikv_util::memory::MemoryQuota::new(1 << 20));
+        let (sink, mut drain) = cdc::channel(conn_id, 8, quota.clone());
+        let mut handler = RegisterHandler::new(
+            conn_id,
+            &req,
+            engine.get_snap_access(1).unwrap(),
+            InitId::default(),
+            Default::default(),
+            Arc::new(Semaphore::new(1)),
+            tx,
+            sink,
+        );
+        let mut rows = vec![];
+        block_on(async {
+            futures::join!(
+                async move {
+                    handler.handle_register().await;
+                },
+                async {
+                    let mut events = drain.drain();
+                    while let Some((event, bytes)) = events.next().await {
+                        quota.free(bytes);
+                        if let CdcEvent::Event(mut event) = event {
+                            rows.extend(event.mut_entries().take_entries().into_vec());
+                        }
+                    }
+                }
+            );
+        });
+        let CdcMsg::RegisterResult { err_opt, .. } = rx.try_recv().unwrap() else {
+            panic!("expected registration result")
+        };
+        if matches!(current_blob, CurrentBlob::Healthy) {
+            assert!(err_opt.is_none(), "{err_opt:?}");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].get_type(), EventLogType::Committed);
+            assert_eq!(rows[0].get_op_type(), EventRowOpType::Put);
+            assert_eq!((rows[0].start_ts, rows[0].commit_ts), (6, 10));
+            assert_eq!(rows[0].get_value(), payload);
+            assert_eq!(rows[0].get_old_value(), b"previous");
+            assert_eq!(rows[1].get_type(), EventLogType::Initialized);
+        } else {
+            let Some(cdc::Error::Other(err)) = err_opt else {
+                panic!("expected blob read error, got {err_opt:?}");
+            };
+            let err = err.downcast_ref::<kvengine::table::Error>().unwrap();
+            if matches!(current_blob, CurrentBlob::OutOfRange) {
+                assert!(matches!(err, kvengine::table::Error::InvalidFileSize));
+            } else {
+                assert!(err.to_string().contains("missing blob table 12"));
+            }
+            assert!(rows.is_empty());
+        }
     }
 }
