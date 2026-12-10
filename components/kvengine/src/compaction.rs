@@ -4745,6 +4745,17 @@ pub(crate) enum CompactionPriority {
 }
 
 impl CompactionPriority {
+    // Manual row major compaction can start a fresh cycle after exhaustion.
+    fn can_replace_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::Major {
+                is_manual: true,
+                ..
+            }
+        )
+    }
+
     // Ordering compares only scores; retry state belongs to the underlying
     // operation, even when its score changes.
     fn same_operation(&self, other: &Self) -> bool {
@@ -9353,7 +9364,7 @@ pub(crate) struct CompactRunner {
     notified: HashSet<IdVer>,
     /// Pending work includes retries waiting for their retry deadline.
     pending: HashMap<IdVer, CompactionTask>,
-    /// A normal refresh cannot restart an exhausted retry cycle.
+    /// Retry cycles that ended and may require an explicit retry notification.
     exhausted: HashMap<IdVer, (CompactionPriority, StdInstant)>,
     /// Compaction waits until the shard's meta sequence reaches the paused
     /// sequence.
@@ -9480,7 +9491,8 @@ impl CompactRunner {
             return;
         };
         if let Some((exhausted, exhausted_at)) = self.exhausted.get(&id_ver) {
-            if exhausted.same_operation(&priority)
+            if !priority.can_replace_exhausted()
+                && exhausted.same_operation(&priority)
                 && observed_at.is_none_or(|observed| observed <= *exhausted_at)
             {
                 return;
@@ -10382,8 +10394,10 @@ mod tests {
         assert!(runner.pending.contains_key(&IdVer::new(2, 1)));
     }
 
-    #[test]
-    fn test_local_retry_releases_slot_and_preserves_deadline() {
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_local_retry_releases_slot_and_preserves_deadline(#[case] is_manual: bool) {
         let (engine, _) =
             crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
                 opts.num_compactors = 1;
@@ -10399,10 +10413,7 @@ mod tests {
         for (id, score) in [(1, 4.0), (2, 2.0)] {
             let shard = engine.get_shard(id).unwrap();
             store_bool(&shard.initial_flushed, true);
-            *shard.compaction_priority.wl() = Some(CompactionPriority::Major {
-                score,
-                is_manual: true,
-            });
+            *shard.compaction_priority.wl() = Some(CompactionPriority::Major { score, is_manual });
             runner.enqueue(shard.id_ver(), None);
         }
         let a = IdVer::new(1, 1);
@@ -10443,9 +10454,20 @@ mod tests {
             task.ready_at = Some(StdInstant::now());
             runner.schedule_pending_compaction();
         }
-        runner.enqueue(a, None);
         assert!(runner.exhausted.contains_key(&a));
         assert!(!runner.pending.contains_key(&a));
+        runner.enqueue(a, None);
+        if is_manual {
+            assert!(!runner.exhausted.contains_key(&a));
+            let task = &runner.pending[&a];
+            assert!(task.backoff.is_none());
+            assert!(task.ready_at.is_none());
+            runner.schedule_pending_compaction();
+            assert!(runner.running.contains_key(&a));
+        } else {
+            assert!(runner.exhausted.contains_key(&a));
+            assert!(!runner.pending.contains_key(&a));
+        }
     }
 
     #[rstest]

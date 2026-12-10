@@ -1098,7 +1098,7 @@ Fallback behavior:
 - The runner queues local and remote failures with exponential backoff and a
   shared budget of five retries per operation. With local fallback enabled,
   the fifth retry runs locally. An early fallback stays local for the remaining
-  retries.
+  retries. Manual row major compaction can start a new cycle after exhaustion.
 - Waiting retries hold no running slot. Dispatch rebuilds inputs and selects an
   eligible endpoint for remote retries. Route changes leave requests already
   sent in flight.
