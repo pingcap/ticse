@@ -1609,8 +1609,7 @@ impl TikvServer {
 
         kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
         kv_opts.set_build_columnar(conf.kvengine.build_columnar);
-        kv_opts.enable_columnar_sync_keyspace_metrics =
-            conf.kvengine.enable_columnar_sync_keyspace_metrics;
+        kv_opts.enable_columnar_sync_metering = conf.kvengine.enable_columnar_sync_metering;
         kv_opts.set_build_fts_index(conf.kvengine.build_fts_index);
         kv_opts.read_columnar = conf.kvengine.read_columnar;
         kv_opts.gc_lock_extra_cf = conf.kvengine.gc_lock_extra_cf;

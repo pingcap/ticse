@@ -573,9 +573,10 @@
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true
 
-## Export row-to-columnar sync bytes with a keyspace_id label. Enable only
+## Report row-to-columnar conversion bytes on the store heartbeat and export
+## the converted-byte metrics, including the per-keyspace series. Enable only
 ## when the number of keyspaces is small enough. Requires restart.
-# enable-columnar-sync-keyspace-metrics = false
+# enable-columnar-sync-metering = false
 
 [raftstore]
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.

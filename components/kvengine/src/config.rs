@@ -216,10 +216,12 @@ pub struct Config {
     /// Enable building columnar table. Default is false.
     #[online_config(skip)]
     pub build_columnar: bool,
-    /// Export per-keyspace row-to-columnar sync byte counters. Enable only
-    /// when the number of keyspaces is small enough. Requires restart.
+    /// Report row-to-columnar conversion bytes on the store heartbeat and
+    /// export the converted-byte metrics, including the per-keyspace series.
+    /// Enable only when the number of keyspaces is small enough. Requires
+    /// restart.
     #[online_config(skip)]
-    pub enable_columnar_sync_keyspace_metrics: bool,
+    pub enable_columnar_sync_metering: bool,
     /// Enable building fts index. Default is false.
     #[online_config(skip)]
     pub build_fts_index: bool,
@@ -374,7 +376,7 @@ impl Default for Config {
             fts_build_options: Default::default(),
             ignore_columnar_table_load: false,
             build_columnar: false,
-            enable_columnar_sync_keyspace_metrics: false,
+            enable_columnar_sync_metering: false,
             build_fts_index: false,
             read_columnar: false,
             gc_lock_extra_cf: true,

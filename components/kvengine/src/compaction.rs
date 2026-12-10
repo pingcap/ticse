@@ -9619,8 +9619,10 @@ impl CompactRunner {
                 if let Some((keyspace_id, converted_kv_bytes)) =
                     self.columnar_sync_bytes_to_report(id_ver, &resp)
                 {
-                    ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.inc_by(converted_kv_bytes);
-                    if self.engine.opts.enable_columnar_sync_keyspace_metrics {
+                    // The metering switch also gates these counters. Per-keyspace
+                    // series are exported only while billing export is on.
+                    if self.engine.opts.enable_columnar_sync_metering {
+                        ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.inc_by(converted_kv_bytes);
                         ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL
                             .with_label_values(&[&keyspace_id.to_string()])
                             .inc_by(converted_kv_bytes);
@@ -10119,15 +10121,15 @@ mod tests {
     }
 
     #[test]
-    fn test_columnar_sync_metrics_gate_keyspace_breakdown() {
+    fn test_columnar_sync_metrics_follow_metering_switch() {
         let total_before = ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get();
-        for enable_keyspace_metrics in [false, true] {
+        for enable_metering in [false, true] {
             let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
                 true,
                 4096,
                 "",
                 |opts| {
-                    opts.enable_columnar_sync_keyspace_metrics = enable_keyspace_metrics;
+                    opts.enable_columnar_sync_metering = enable_metering;
                 },
             );
             let shard = engine.get_shard(1).unwrap();
@@ -10154,7 +10156,7 @@ mod tests {
                 let family = prometheus::gather().into_iter().find(|family| {
                     family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"
                 });
-                if enable_keyspace_metrics && !obsolete {
+                if enable_metering && !obsolete {
                     let family = family.unwrap();
                     let [metric] = family.get_metric() else {
                         panic!("expected one keyspace series, got {:?}", family);
@@ -10163,12 +10165,13 @@ mod tests {
                     assert_eq!(label.get_name(), "keyspace_id");
                     assert_eq!(label.get_value(), shard.keyspace_id.to_string());
                     assert_eq!(metric.get_counter().get_value(), 123.0);
+                    assert_eq!(ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get(), total_before + 123);
                 } else {
                     assert!(family.is_none());
+                    assert_eq!(ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get(), total_before);
                 }
             }
         }
-        assert!(ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get() >= total_before + 246);
     }
 
     fn empty_compaction_request() -> CompactionRequest {
