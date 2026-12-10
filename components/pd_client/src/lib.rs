@@ -554,11 +554,15 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     }
 
     /// Sends store statistics regularly.
+    ///
+    /// `columnar_sync` is this process's monotonic row-to-columnar totals.
+    /// `None` means this heartbeat carries no totals.
     fn store_heartbeat(
         &self,
         _stats: pdpb::StoreStats,
         _report: Option<pdpb::StoreReport>,
         _status: Option<StoreDrAutoSyncStatus>,
+        _columnar_sync: Option<pdpb::ColumnarSyncReport>,
     ) -> PdFuture<pdpb::StoreHeartbeatResponse> {
         unimplemented!();
     }

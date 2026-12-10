@@ -64,7 +64,7 @@ fn test_pd_client_deadlock() {
         request!(client => block_on(get_region_by_id(0))),
         request!(client => block_on(ask_split(Region::default()))),
         request!(client => block_on(ask_batch_split(Region::default(), 1, pdpb::SplitReason::Admin))),
-        request!(client => block_on(store_heartbeat(Default::default(), None, None))),
+        request!(client => block_on(store_heartbeat(Default::default(), None, None, None))),
         request!(client => block_on(report_batch_split(vec![]))),
         request!(client => scatter_region(RegionInfo::new(Region::default(), None))),
         request!(client => block_on(get_gc_safe_point())),
@@ -295,7 +295,7 @@ fn test_retry() {
         block_on(c.ask_batch_split(Region::default(), 1, pdpb::SplitReason::Admin))
     });
     test_retry_success(&mut client, |c| {
-        block_on(c.store_heartbeat(Default::default(), None, None))
+        block_on(c.store_heartbeat(Default::default(), None, None, None))
     });
     test_retry_success(&mut client, |c| block_on(c.report_batch_split(vec![])));
     test_retry_success(&mut client, |c| {

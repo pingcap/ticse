@@ -2393,6 +2393,15 @@ impl PdRunner {
         self.store_stat.region_bytes_read.flush();
         self.store_stat.region_keys_read.flush();
 
+        // Copy totals only for a real heartbeat that will be sent. The returns
+        // above do not copy. The copy does not clear totals, and the RPC
+        // result does not either. A fake heartbeat leaves `store_info` empty.
+        let columnar_sync = if store_info.is_some() {
+            columnar_sync_report(&self.kv.core.columnar_sync_bytes)
+        } else {
+            None
+        };
+
         let mut dfs_measure = None;
 
         // If `store_info` is None, the given Task::StoreHeartbeat should be a fake
@@ -2427,7 +2436,9 @@ impl PdRunner {
 
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
-        let resp = self.pd_client.store_heartbeat(stats, optional_report, None);
+        let resp = self
+            .pd_client
+            .store_heartbeat(stats, optional_report, None, columnar_sync);
         let liveness_refresh = self.take_cold_store_liveness_refresh().map(|grace_period| {
             (
                 self.pd_client.clone(),
@@ -3220,6 +3231,25 @@ impl PdRunner {
         };
         self.router.send_store(msg);
     }
+}
+
+/// Copy this process's monotonic columnar totals into a heartbeat report.
+///
+/// An empty copy, including when metering is off, returns `None` so the
+/// request omits `columnar_sync`.
+fn columnar_sync_report(bytes: &kvengine::ColumnarSyncBytes) -> Option<pdpb::ColumnarSyncReport> {
+    let totals = bytes.snapshot();
+    if totals.is_empty() {
+        return None;
+    }
+    let mut report = pdpb::ColumnarSyncReport::default();
+    for (keyspace_id, column_write_bytes) in totals {
+        let mut stat = pdpb::ColumnarSyncStat::default();
+        stat.set_keyspace_id(keyspace_id);
+        stat.set_column_write_bytes(column_write_bytes);
+        report.mut_stats().push(stat);
+    }
+    Some(report)
 }
 
 fn mixed_batch_split_encryption_intents(
@@ -4150,6 +4180,39 @@ mod tests {
 
     use super::*;
     use crate::store::tests::GC_SAFE_POINT_METRICS_TEST_LOCK;
+
+    fn report_bytes(report: &pdpb::ColumnarSyncReport, keyspace_id: u32) -> u64 {
+        report
+            .get_stats()
+            .iter()
+            .find(|stat| stat.get_keyspace_id() == keyspace_id)
+            .map(|stat| stat.get_column_write_bytes())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn columnar_sync_report_copies_totals_without_clearing() {
+        let bytes = kvengine::ColumnarSyncBytes::new(true);
+        assert!(columnar_sync_report(&bytes).is_none());
+        bytes.record(7, 100);
+        bytes.record(9, 50);
+        bytes.record(3, 0);
+        let report = columnar_sync_report(&bytes).unwrap();
+        assert_eq!(report.get_stats().len(), 2);
+        assert_eq!(report_bytes(&report, 7), 100);
+        assert_eq!(report_bytes(&report, 9), 50);
+        assert_eq!(bytes.get(7), 100);
+
+        bytes.record(7, 20);
+        let again = columnar_sync_report(&bytes).unwrap();
+        assert_eq!(report_bytes(&again, 7), 120);
+        assert_eq!(report_bytes(&report, 7), 100);
+        assert_eq!(bytes.get(7), 120);
+
+        let disabled = kvengine::ColumnarSyncBytes::new(false);
+        disabled.record(1, 10);
+        assert!(columnar_sync_report(&disabled).is_none());
+    }
 
     #[derive(Clone, Default)]
     struct TestStatsReporter {

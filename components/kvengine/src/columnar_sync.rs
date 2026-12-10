@@ -25,20 +25,21 @@ use crate::{
     metrics::{ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL, ENGINE_COLUMNAR_SYNC_BYTES_TOTAL},
 };
 
-/// Process-wide leader-apply bytes waiting for the next store heartbeat.
+/// Leader-apply bytes since this process started.
 ///
-/// The map is swapped out with `mem::take` under one mutex so an apply that
-/// arrives during the swap lands in the new map.
+/// The map only grows. A store heartbeat copies it under the mutex and does
+/// not clear it, so an apply that arrives during the copy stays in the map
+/// for the next heartbeat.
 pub struct ColumnarSyncBytes {
     enabled: AtomicBool,
-    active: Mutex<HashMap<u32, u64>>,
+    totals: Mutex<HashMap<u32, u64>>,
 }
 
 impl ColumnarSyncBytes {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
-            active: Mutex::new(HashMap::new()),
+            totals: Mutex::new(HashMap::new()),
         }
     }
 
@@ -50,11 +51,11 @@ impl ColumnarSyncBytes {
         if bytes == 0 || !self.enabled() {
             return;
         }
-        let mut active = self.active.lock().unwrap();
-        *active.entry(keyspace_id).or_default() += bytes;
-        drop(active);
-        // Same gate and same apply as the heartbeat snapshot. Compaction
-        // acceptance does not increment these counters.
+        let mut totals = self.totals.lock().unwrap();
+        *totals.entry(keyspace_id).or_default() += bytes;
+        drop(totals);
+        // Same gate and same apply as the totals copied onto the heartbeat.
+        // Compaction acceptance does not increment these counters.
         ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.inc_by(bytes);
         ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL
             .with_label_values(&[&keyspace_id.to_string()])
@@ -75,15 +76,25 @@ impl ColumnarSyncBytes {
         }
     }
 
-    pub fn take(&self) -> HashMap<u32, u64> {
+    /// Copy every non-zero total. The map is left unchanged.
+    ///
+    /// Returns an empty map when metering is off, so a heartbeat does not
+    /// attach a report.
+    pub fn snapshot(&self) -> HashMap<u32, u64> {
         if !self.enabled() {
             return HashMap::new();
         }
-        std::mem::take(&mut *self.active.lock().unwrap())
+        self.totals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, bytes)| **bytes > 0)
+            .map(|(keyspace_id, bytes)| (*keyspace_id, *bytes))
+            .collect()
     }
 
     pub fn get(&self, keyspace_id: u32) -> u64 {
-        self.active
+        self.totals
             .lock()
             .unwrap()
             .get(&keyspace_id)
@@ -94,11 +105,20 @@ impl ColumnarSyncBytes {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard};
+
     use super::*;
     use crate::test_engine::new_test_engine;
 
+    /// `record` updates process-wide counters, so these tests must not overlap.
+    fn metric_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap()
+    }
+
     #[test]
     fn leader_records_and_follower_does_not() {
+        let _guard = metric_lock();
         let total_before = crate::metrics::ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get();
         let keyspace_before = keyspace_metric(7);
         let bytes = ColumnarSyncBytes::new(true);
@@ -134,10 +154,11 @@ mod tests {
 
     #[test]
     fn disabled_meter_drops_records() {
+        let _guard = metric_lock();
         let total_before = crate::metrics::ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get();
         let bytes = ColumnarSyncBytes::new(false);
         bytes.record(1, 10);
-        assert!(bytes.take().is_empty());
+        assert!(bytes.snapshot().is_empty());
         assert_eq!(bytes.get(1), 0);
         assert_eq!(
             crate::metrics::ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get(),
@@ -146,20 +167,25 @@ mod tests {
     }
 
     #[test]
-    fn take_leaves_later_applies_in_the_new_map() {
+    fn snapshot_keeps_totals_and_later_applies() {
+        let _guard = metric_lock();
         let bytes = ColumnarSyncBytes::new(true);
         bytes.record(7, 100);
         bytes.record(9, 50);
-        let taken = bytes.take();
+        let first = bytes.snapshot();
         bytes.record(7, 20);
-        assert_eq!(taken.get(&7), Some(&100));
-        assert_eq!(taken.get(&9), Some(&50));
-        assert_eq!(bytes.get(7), 20);
-        assert_eq!(bytes.get(9), 0);
+        let second = bytes.snapshot();
+        assert_eq!(first.get(&7), Some(&100));
+        assert_eq!(first.get(&9), Some(&50));
+        assert_eq!(second.get(&7), Some(&120));
+        assert_eq!(second.get(&9), Some(&50));
+        assert_eq!(bytes.get(7), 120);
+        assert_eq!(bytes.get(9), 50);
     }
 
     #[test]
     fn duplicated_meta_seq_is_skipped_and_not_recorded() {
+        let _guard = metric_lock();
         let (engine, _apply_tx) = new_test_engine();
         let shard = engine.get_shard(1).expect("default test shard");
         let mut cs = kvenginepb::ChangeSet::default();
