@@ -1384,11 +1384,13 @@ impl TomlLine {
 
     // parse kv pair from format of "`Keys` = value"
     fn parse_kv(s: &str) -> TomlLine {
-        let mut v: Vec<_> = s.split('=').map(|s| s.trim().to_owned()).rev().collect();
-        if v.is_empty() || v.len() > 2 || TomlLine::parse_key(v[v.len() - 1].as_str()).is_none() {
+        let Some((key, _)) = s.split_once('=') else {
             return TomlLine::Unknown;
+        };
+        match TomlLine::parse_key(key.trim()) {
+            Some(key) => TomlLine::KvPair(key),
+            None => TomlLine::Unknown,
         }
-        TomlLine::KvPair(v.pop().unwrap())
     }
 
     fn parse(s: &str) -> TomlLine {
@@ -2262,6 +2264,16 @@ mod tests {
         }
 
         assert!(trackers.iter_mut().all(|tr| tr.any_new().is_none()));
+    }
+
+    #[test]
+    fn test_toml_line_parses_assignment_with_equals_in_value() {
+        let line = r#"remote-compactor-addr = "http://worker/compact?pool=blue&mode=remote""#;
+        let parsed = TomlLine::parse(line);
+        let TomlLine::KvPair(key) = parsed else {
+            panic!("expected a key-value assignment, got {:?}", parsed);
+        };
+        assert_eq!(key, "remote-compactor-addr");
     }
 
     #[test]

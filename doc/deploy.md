@@ -217,7 +217,24 @@ TODO:
 - pin a version combination that is known to be compatible with the TiDB / PD / CSE binaries used here
 - keep this out of the minimal deployment path until it is validated
 
+<<<<<<< HEAD
 ## 7. Recommended first run
+=======
+To change the configured compactor on a running store, send
+`{"dfs.remote-compactor-addr":"http://127.0.0.1:19000/compact"}` to its status
+server with `POST /config`. Use an `http://` compactor URL when
+`security.ca-path` is empty and `https://` when it is set. The URL must have a
+host and any explicit port must be valid. An empty string clears the configured
+URL in either mode.
+Startup enforces the same URL and transport rules. Before upgrading a store
+with an invalid `[dfs] remote-compactor-addr`, correct or clear it in the
+store configuration file so the store can start.
+`GET /config` shows that setting; `GET /kvengine/compactor` also includes
+independently registered workers. Successful updates persist to the writable
+store config file and are read from it on restart.
+
+Create `tidb-with-worker.toml`:
+>>>>>>> 735f995b90 (kvengine: make dfs.remote-compactor-addr online configurable (#7356))
 
 If this is your first local deployment, keep it simple:
 
