@@ -1916,6 +1916,13 @@ Why:
 - Throttling prevents memory spikes and reduces tail latency;
 - Avoids compaction backlog explosions during heavy writes.
 
+Leader-transfer prefetch admits Regions against one Store budget before spawning
+workers. Each local file read spends at least 64 KiB of credit before issue;
+cache hits and memory-backed SSTs are free. Admitted workers wait their turn
+for credit off Raft. Waiting for credit does not consume their useful-work
+deadline. Engine shutdown wakes waiting workers. Only a single indivisible
+read may exceed a full bucket; subsequent reads repay its cost.
+
 ### 25.2 DFS Load Limiter
 
 - DFS loading is bounded by a global semaphore.

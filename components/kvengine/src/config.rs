@@ -279,10 +279,17 @@ pub struct Config {
     #[online_config(skip)]
     pub block_cache_type: BlockCacheType,
 
-    /// Maximum concurrent local point prefetches during voluntary leader
-    /// transfers. Zero disables both point sampling and prefetch.
+    /// Store-wide bytes per second for local point prefetch on leader transfer.
+    /// Zero disables both sampling and prefetch. Takes effect on restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[online_config(skip)]
-    pub leader_transfer_cache_concurrency: usize,
+    pub leader_transfer_cache_read_bandwidth: Option<ReadableSize>,
+
+    /// Legacy startup setting. A positive value opts into the shared rate.
+    #[doc(hidden)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[online_config(skip)]
+    pub leader_transfer_cache_concurrency: Option<usize>,
 
     /// Support multiple disks. files will be distributed to different dirs by
     /// hash.
@@ -361,7 +368,8 @@ impl Default for Config {
             columnar_meta_cache_capacity: AbsoluteOrPercentSize::Percent(0.2),
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Quick,
-            leader_transfer_cache_concurrency: 0,
+            leader_transfer_cache_read_bandwidth: None,
+            leader_transfer_cache_concurrency: None,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
             meta_pack: MetaPackConfig::default(),
@@ -409,8 +417,22 @@ impl Config {
         Ok(())
     }
 
+    pub(crate) fn handoff_read_bandwidth(&self) -> u64 {
+        if let Some(rate) = self.leader_transfer_cache_read_bandwidth {
+            return rate.0;
+        }
+        if self.leader_transfer_cache_concurrency.unwrap_or_default() > 0 {
+            ReadableSize::mb(50).0
+        } else {
+            0
+        }
+    }
+
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.leader_transfer_cache_concurrency > 64 {
+        if self
+            .leader_transfer_cache_concurrency
+            .is_some_and(|old| old > 64)
+        {
             return Err("leader-transfer-cache-concurrency must be at most 64".into());
         }
         if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
@@ -582,6 +604,33 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn handoff_bandwidth_replaces_legacy_concurrency() {
+        use serde_json::json;
+
+        let rate = |settings| {
+            serde_json::from_value::<Config>(settings)
+                .unwrap()
+                .handoff_read_bandwidth()
+        };
+        assert_eq!(rate(json!({})), 0);
+        assert_eq!(rate(json!({"leader-transfer-cache-concurrency": 0})), 0);
+        assert_eq!(
+            rate(json!({"leader-transfer-cache-concurrency": 2})),
+            50 << 20
+        );
+        assert_eq!(
+            rate(json!({"leader-transfer-cache-read-bandwidth": "12MiB"})),
+            12 << 20
+        );
+        assert_eq!(
+            rate(
+                json!({"leader-transfer-cache-concurrency": 2, "leader-transfer-cache-read-bandwidth": "0B"})
+            ),
+            0
+        );
     }
 
     #[test]

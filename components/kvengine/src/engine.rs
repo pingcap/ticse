@@ -200,7 +200,7 @@ impl Engine {
             fs: fs.clone(),
             cache_transfer: crate::cache_transfer::CacheTransfer::new(match &cache {
                 BlockCache::None => 0,
-                BlockCache::Quick(_) => config.leader_transfer_cache_concurrency,
+                BlockCache::Quick(_) => config.handoff_read_bandwidth(),
             }),
             cache,
             fd_cache,
@@ -459,6 +459,7 @@ impl Engine {
             Arc::strong_count(&self.core)
         );
         self.shutting_down.store(true, Ordering::Release);
+        self.cache_transfer.stop();
         if !self.opts.for_restore {
             self.compact_tx.send(CompactMsg::Stop).unwrap();
         }

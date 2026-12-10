@@ -17,6 +17,7 @@ use std::time::Duration;
 use api_version::ApiV2;
 use pd_client::PdClient;
 use test_cloud_server::alloc_node_id_vec;
+use tikv_util::config::ReadableSize;
 
 fn key(i: usize) -> Vec<u8> {
     let mut key = ApiV2::get_keyspace_prefix_by_id(42);
@@ -35,7 +36,7 @@ fn test_leader_and_lock_fence_progress_while_prefetch_is_paused() {
         cfg.security.ca_path = tls.ca_path.clone();
         cfg.security.cert_path = tls.cert_path.clone();
         cfg.security.key_path = tls.key_path.clone();
-        cfg.kvengine.leader_transfer_cache_concurrency = 1;
+        cfg.kvengine.leader_transfer_cache_read_bandwidth = Some(ReadableSize::mb(50));
         cfg.kvengine.value_cache_capacity = (1 << 20).into();
         cfg.pessimistic_txn.pipelined = true;
         cfg.pessimistic_txn.in_memory = true;
@@ -155,7 +156,7 @@ fn test_leader_and_lock_fence_progress_while_prefetch_is_paused() {
     let node = cluster.get_server_node_id(source.store_id).unwrap();
     cluster.stop_node_force(node, true);
     cluster.start_node(node, |_, cfg| {
-        cfg.kvengine.leader_transfer_cache_concurrency = 0
+        cfg.kvengine.leader_transfer_cache_read_bandwidth = Some(ReadableSize(0))
     });
     cluster.transfer_leader(region.id, source);
 }
@@ -182,7 +183,6 @@ fn race_first_get(background_readers: usize) {
     };
     use test_pd_client::PdWrapper;
     use test_raftstore::{new_admin_request, new_transfer_leader_cmd};
-    use tikv_util::config::ReadableSize;
 
     fn key(i: usize) -> Vec<u8> {
         let mut key = ApiV2::get_keyspace_prefix_by_id(42);
@@ -219,7 +219,7 @@ fn race_first_get(background_readers: usize) {
         cfg.security.ca_path = tls.ca_path.clone();
         cfg.security.cert_path = tls.cert_path.clone();
         cfg.security.key_path = tls.key_path.clone();
-        cfg.kvengine.leader_transfer_cache_concurrency = 1;
+        cfg.kvengine.leader_transfer_cache_read_bandwidth = Some(ReadableSize::mb(50));
         cfg.kvengine.value_cache_capacity = 0.into();
         cfg.rocksdb.writecf.block_size = ReadableSize(1024);
         // Force distinct files and data blocks for the point and its witness.

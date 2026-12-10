@@ -136,8 +136,7 @@ impl SsTable {
         &self,
         key: InnerKey<'_>,
         level: usize,
-        admission: &crate::cache_transfer::CacheTransfer,
-        deadline: std::time::Instant,
+        permit: &crate::cache_transfer::HandoffPermit,
     ) -> Result<()> {
         use std::{cell::LazyCell, os::unix::fs::FileExt};
 
@@ -170,14 +169,25 @@ impl SsTable {
             return Ok(());
         };
         let read = |offset: u32, size: usize| -> Result<Bytes> {
-            if !admission.admit_read(size, deadline) {
-                return Err(table::Error::Other("prefetch budget exhausted".into()));
+            if size == 0
+                || size > MAX_ITEM_BYTES
+                || permit.expired()
+                || (local_fd.is_none() && tikv_util::sys::memory_usage_reaches_high_water(&mut 0))
+            {
+                return Err(table::Error::Other("skipping speculative read".into()));
             }
+            let fd = if let Some(local) = &local_fd {
+                let fd = local.as_ref().map_err(Clone::clone)?;
+                if !permit.charge_read(size) {
+                    return Err(table::Error::Other("skipping speculative read".into()));
+                }
+                Some(fd)
+            } else {
+                None
+            };
             let mut bytes = vec![0; size];
-            if let Some(fd) = &local_fd {
-                fd.as_ref()
-                    .map_err(Clone::clone)?
-                    .read_exact_at(&mut bytes, u64::from(offset))
+            if let Some(fd) = fd {
+                fd.read_exact_at(&mut bytes, u64::from(offset))
                     .table_ctx(self.id(), "local.prefetch.read")?;
             } else {
                 file.read_at(&mut bytes, u64::from(offset))?;
@@ -185,9 +195,7 @@ impl SsTable {
             Ok(Bytes::from(bytes))
         };
         let publish = |key, item: CacheItem, kind| {
-            if std::time::Instant::now() < deadline
-                && !tikv_util::sys::memory_usage_reaches_high_water(&mut 0)
-            {
+            if !permit.expired() && !tikv_util::sys::memory_usage_reaches_high_water(&mut 0) {
                 let size = item.size();
                 if self.cache.publish_transfer(key, item) {
                     crate::metrics::LEADER_CACHE_PUBLISHED_SIZE
@@ -2870,7 +2878,7 @@ mod tests {
 
     #[test]
     fn test_local_prefetch_decodes_encrypted_blocks_without_claiming_a_cold_fd() {
-        use crate::cache_transfer::{CacheTransfer, HANDOFF_WINDOW};
+        use crate::cache_transfer::CacheTransfer;
         let state = new_test_v2_encryption_state();
         let encryption = state.resolve_ready_key().unwrap();
         let key = InnerKey::from_inner_buf(b"k");
@@ -2898,14 +2906,19 @@ mod tests {
             )
             .unwrap();
             file.expire_open_file(0);
+            // The admitted worker finishes the cold path and charges the Store.
+            let transfer = CacheTransfer::new(1 << 20);
             table
-                .prefetch_point(
-                    key,
-                    1,
-                    &CacheTransfer::new(1),
-                    std::time::Instant::now() + HANDOFF_WINDOW,
-                )
+                .prefetch_point(key, 1, &transfer.try_receive(1).unwrap())
                 .unwrap();
+            assert!(transfer.try_receive(2).is_none());
+
+            // Repeating the same lookup on the warm SST spends no file credit.
+            let warm = CacheTransfer::new(1 << 20);
+            table
+                .prefetch_point(key, 1, &warm.try_receive(1).unwrap())
+                .unwrap();
+            assert!(warm.try_receive(2).is_some());
             assert!(
                 !file.is_open(),
                 "prefetch claimed the foreground file handle"

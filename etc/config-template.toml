@@ -560,9 +560,12 @@
 # watch-keyspace-config = false
 
 [kvengine]
-## Maximum concurrent local point prefetches per Store during voluntary leader
-## transfers. Zero disables read sampling and prefetch. Requires a restart.
-# leader-transfer-cache-concurrency = 0
+## Local prefetch bandwidth per Store, in bytes per second. Set to "50MiB"
+## for 50 MiB/s and 5 MiB of burst credit. Each local file read uses at least
+## 64 KiB of credit. Admitted Regions finish at the shared rate. Zero disables
+## sampling and prefetch. A legacy positive concurrency setting selects
+## 50 MiB/s if no bandwidth is set. Requires a restart.
+# leader-transfer-cache-read-bandwidth = "0B"
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true
