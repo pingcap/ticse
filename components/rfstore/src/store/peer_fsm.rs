@@ -4072,10 +4072,9 @@ impl<'a> PeerMsgHandler<'a> {
         let Some(shard) = kv.get_shard(self.region_id()) else {
             return;
         };
-        let observed_at = StdInstant::now();
         if shard.has_failed_compaction() {
             info!("{} re-trigger failed compaction", self.peer.tag());
-            kv.retry_failed_compaction(shard.id_ver(), observed_at);
+            kv.trigger_compact(shard.id_ver());
         }
     }
 

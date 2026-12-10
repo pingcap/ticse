@@ -1598,7 +1598,7 @@ impl EngineCore {
             fail::fail_point!("before_engine_trigger_compact", |_| ());
             self.trigger_compact(shard.id_ver());
         } else if had_priority {
-            self.send_compact_msg(CompactMsg::Ineligible(shard.id_ver()));
+            self.trigger_compact(shard.id_ver());
         }
     }
 
@@ -1635,14 +1635,6 @@ impl EngineCore {
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
         self.send_compact_msg(CompactMsg::Compact(id_ver));
-    }
-
-    /// Reconsider failed compaction using the time the peer observed the shard.
-    pub fn retry_failed_compaction(&self, id_ver: IdVer, observed_at: std::time::Instant) {
-        self.send_compact_msg(CompactMsg::RetryFailed {
-            id_ver,
-            observed_at,
-        });
     }
 
     #[inline]

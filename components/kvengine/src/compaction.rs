@@ -34,6 +34,7 @@ use kvenginepb::{
 };
 use pb::{BlobCreate, TableCreate, VectorIndexFile};
 use protobuf::{Message, ProtobufEnum};
+use rand::Rng;
 use security::{HttpClientOptions, SecurityManager};
 use slog_global::{error, warn};
 use table::{
@@ -4745,17 +4746,6 @@ pub(crate) enum CompactionPriority {
 }
 
 impl CompactionPriority {
-    // Manual row major compaction can start a fresh cycle after exhaustion.
-    fn can_replace_exhausted(&self) -> bool {
-        matches!(
-            self,
-            Self::Major {
-                is_manual: true,
-                ..
-            }
-        )
-    }
-
     // Ordering compares only scores; retry state belongs to the underlying
     // operation, even when its score changes.
     fn same_operation(&self, other: &Self) -> bool {
@@ -9256,17 +9246,8 @@ async fn build_vector_index_file(
 }
 
 pub(crate) enum CompactMsg {
-    /// The shard is ready to be compacted / destroyed range / truncated ts.
+    /// Recheck the shard's current compaction eligibility.
     Compact(IdVer),
-
-    /// A refresh observed that the shard lost compaction eligibility.
-    Ineligible(IdVer),
-
-    /// The peer checked for failed compactions at this monotonic time.
-    RetryFailed {
-        id_ver: IdVer,
-        observed_at: StdInstant,
-    },
 
     /// Recheck pending work after the compaction routes change.
     RouteChanged,
@@ -9312,7 +9293,11 @@ struct RunningCompaction {
     task: CompactionTask,
 }
 
-const COMPACTION_MAX_RETRIES: usize = 5;
+const COMPACTION_FAST_RETRIES: usize = 5;
+
+fn compaction_retry_cooldown() -> Duration {
+    Duration::from_millis(rand::thread_rng().gen_range(150_000..=300_000))
+}
 
 enum RetryRoute {
     Remote { preferred: Option<RemoteCompactor> },
@@ -9341,7 +9326,7 @@ fn compaction_backoff() -> ExponentialBackoff {
     ExponentialBackoff::new(
         Duration::from_secs(1),
         Duration::from_secs(10),
-        COMPACTION_MAX_RETRIES,
+        COMPACTION_FAST_RETRIES,
     )
 }
 
@@ -9364,8 +9349,6 @@ pub(crate) struct CompactRunner {
     notified: HashSet<IdVer>,
     /// Pending work includes retries waiting for their retry deadline.
     pending: HashMap<IdVer, CompactionTask>,
-    /// Retry cycles that ended and may require an explicit retry notification.
-    exhausted: HashMap<IdVer, (CompactionPriority, StdInstant)>,
     /// Compaction waits until the shard's meta sequence reaches the paused
     /// sequence.
     paused_seq: HashMap<IdVer, u64>,
@@ -9395,7 +9378,6 @@ impl CompactRunner {
             running: Default::default(),
             notified: Default::default(),
             pending: Default::default(),
-            exhausted: Default::default(),
             paused_seq: Default::default(),
             blocked: Default::default(),
             thread_pool,
@@ -9423,16 +9405,7 @@ impl CompactRunner {
                 },
             };
             match msg {
-                CompactMsg::Compact(id_ver) => self.enqueue(id_ver, None),
-
-                CompactMsg::Ineligible(id_ver) => self.invalidate_pending(id_ver),
-
-                CompactMsg::RetryFailed {
-                    id_ver,
-                    observed_at,
-                } => {
-                    self.enqueue(id_ver, Some(observed_at));
-                }
+                CompactMsg::Compact(id_ver) => self.enqueue(id_ver),
 
                 CompactMsg::RouteChanged => {}
 
@@ -9448,7 +9421,7 @@ impl CompactRunner {
                 CompactMsg::Clear(id_ver) => self.clear(id_ver),
 
                 CompactMsg::Pause { id_ver, seq } => {
-                    self.invalidate_pending(id_ver);
+                    self.pending.remove(&id_ver);
                     let old_seq = self.paused_seq.insert(id_ver, seq);
 
                     let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
@@ -9476,7 +9449,7 @@ impl CompactRunner {
         }
     }
 
-    fn enqueue(&mut self, id_ver: IdVer, observed_at: Option<StdInstant>) {
+    fn enqueue(&mut self, id_ver: IdVer) {
         // Reactivated shards can queue while an obsolete attempt holds a slot.
         if self
             .running
@@ -9487,18 +9460,9 @@ impl CompactRunner {
             return;
         }
         let Some((_, priority)) = self.eligible_operation(id_ver) else {
-            self.invalidate_pending(id_ver);
+            self.pending.remove(&id_ver);
             return;
         };
-        if let Some((exhausted, exhausted_at)) = self.exhausted.get(&id_ver) {
-            if !priority.can_replace_exhausted()
-                && exhausted.same_operation(&priority)
-                && observed_at.is_none_or(|observed| observed <= *exhausted_at)
-            {
-                return;
-            }
-            self.exhausted.remove(&id_ver);
-        }
         match self.pending.entry(id_ver) {
             Entry::Occupied(mut entry) if entry.get().priority.same_operation(&priority) => {
                 entry.get_mut().priority = priority;
@@ -9526,7 +9490,11 @@ impl CompactRunner {
         Some((shard, priority))
     }
 
-    fn spawn_compaction(&mut self, shard: Arc<Shard>, mut task: CompactionTask) {
+    fn spawn_compaction(
+        &mut self,
+        shard: Arc<Shard>,
+        mut task: CompactionTask,
+    ) -> Option<StdInstant> {
         let id_ver = shard.id_ver();
         let destination = match &task.retry_route {
             Some(RetryRoute::Remote { preferred }) => {
@@ -9541,8 +9509,7 @@ impl CompactRunner {
                         Some(RemoteCompactor::default())
                     }
                     None => {
-                        self.end_remote_attempt(id_ver, task.priority);
-                        return;
+                        return Some(self.defer_remote_compaction(id_ver, task));
                     }
                 }
             }
@@ -9591,6 +9558,7 @@ impl CompactRunner {
                     })
                     .await;
             }));
+        None
     }
 
     fn compaction_finished(
@@ -9707,7 +9675,7 @@ impl CompactRunner {
             return;
         };
         if !task.priority.same_operation(&priority) {
-            self.enqueue(id_ver, None);
+            self.enqueue(id_ver);
             return;
         }
         task.priority = priority;
@@ -9716,18 +9684,20 @@ impl CompactRunner {
         let allow_fallback = self.engine.comp_client.allow_fallback_local;
         if incompatible && !allow_fallback {
             error!("{} remote compactor is incompatible: {}", tag, error);
-            self.end_remote_attempt(id_ver, task.priority);
+            self.defer_remote_compaction(id_ver, task);
             return;
         }
         let backoff = task.backoff.get_or_insert_with(compaction_backoff);
         let Ok(delay) = backoff.next_delay() else {
-            error!("{} compaction retries exhausted: {}", tag, error);
-            if remote.is_some() && !allow_fallback {
-                self.end_remote_attempt(id_ver, task.priority);
-            } else {
-                self.exhausted
-                    .insert(id_ver, (task.priority, StdInstant::now()));
+            let delay = compaction_retry_cooldown();
+            warn!("{} compaction attempt failed and will retry after cooldown: {}", tag, error;
+                "retry_in" => ?delay,
+                "remote_compactor" => remote.as_ref().map(|remote| remote.remote_url.as_str()));
+            if remote.is_some() {
+                task.retry_route = Some(RetryRoute::Remote { preferred: None });
             }
+            task.ready_at = Some(StdInstant::now() + delay);
+            self.pending.insert(id_ver, task);
             return;
         };
         let retry = backoff.current_attempts();
@@ -9755,7 +9725,7 @@ impl CompactRunner {
             error!("{} local compaction failed: {}", tag, error;
                 "retry" => retry, "retry_in" => ?delay);
         }
-        if incompatible || (allow_fallback && retry == COMPACTION_MAX_RETRIES) {
+        if incompatible || (allow_fallback && retry == COMPACTION_FAST_RETRIES) {
             task.retry_route = Some(RetryRoute::Local);
         }
         // Incompatible workers cannot run the request. Local fallback can start
@@ -9764,15 +9734,21 @@ impl CompactRunner {
         self.pending.insert(id_ver, task);
     }
 
-    fn end_remote_attempt(&mut self, id_ver: IdVer, priority: CompactionPriority) {
+    fn defer_remote_compaction(&mut self, id_ver: IdVer, mut task: CompactionTask) -> StdInstant {
         ENGINE_COMPACTION_RESULT_COUNTER
             .with_label_values(&["local_compaction_disabled"])
             .inc();
-        error!(
-            "{} remote attempt ended with local fallback disabled",
-            ShardTag::new(self.engine.get_engine_id(), id_ver)
+        let delay = compaction_retry_cooldown();
+        warn!(
+            "{} waiting for a remote compactor with local fallback disabled",
+            ShardTag::new(self.engine.get_engine_id(), id_ver);
+            "retry_in" => ?delay,
         );
-        self.exhausted.insert(id_ver, (priority, StdInstant::now()));
+        task.retry_route = Some(RetryRoute::Remote { preferred: None });
+        let ready_at = StdInstant::now() + delay;
+        task.ready_at = Some(ready_at);
+        self.pending.insert(id_ver, task);
+        ready_at
     }
 
     fn columnar_sync_bytes_to_report(
@@ -9805,12 +9781,7 @@ impl CompactRunner {
             running.obsolete = true;
         }
         self.notified.remove(&id_ver);
-        self.invalidate_pending(id_ver);
-    }
-
-    fn invalidate_pending(&mut self, id_ver: IdVer) {
         self.pending.remove(&id_ver);
-        self.exhausted.remove(&id_ver);
     }
 
     // The receive timeout is derived from pending work. Removing the entry
@@ -9878,7 +9849,9 @@ impl CompactRunner {
                     continue;
                 }
                 task.priority = priority;
-                self.spawn_compaction(shard, task);
+                if let Some(ready_at) = self.spawn_compaction(shard, task) {
+                    next_wakeup = Some(next_wakeup.map_or(ready_at, |next| next.min(ready_at)));
+                }
             }
         }
         if self.is_full() { None } else { next_wakeup }
@@ -9917,7 +9890,7 @@ impl CompactRunner {
         for id_ver in unblocked {
             let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
             info!("{} compaction unblocked", tag);
-            self.enqueue(id_ver, None);
+            self.enqueue(id_ver);
         }
     }
 }
@@ -10363,7 +10336,7 @@ mod tests {
                 score: id as f64,
                 is_manual: true,
             });
-            runner.enqueue(shard.id_ver(), None);
+            runner.enqueue(shard.id_ver());
         }
 
         let delayed = IdVer::new(6, 1);
@@ -10414,12 +10387,12 @@ mod tests {
             let shard = engine.get_shard(id).unwrap();
             store_bool(&shard.initial_flushed, true);
             *shard.compaction_priority.wl() = Some(CompactionPriority::Major { score, is_manual });
-            runner.enqueue(shard.id_ver(), None);
+            runner.enqueue(shard.id_ver());
         }
         let a = IdVer::new(1, 1);
         let b = IdVer::new(2, 1);
         runner.schedule_pending_compaction();
-        for attempt in 1..=6 {
+        for attempt in 1..=COMPACTION_FAST_RETRIES + 1 {
             let task_id = runner.running[&a].task_id;
             runner.compaction_finished(
                 a,
@@ -10428,13 +10401,12 @@ mod tests {
                 None,
             );
             assert!(!runner.is_full());
-            if attempt == 6 {
+            if attempt > COMPACTION_FAST_RETRIES {
                 break;
             }
             let deadline = runner.pending[&a].ready_at.unwrap();
             assert!(deadline > StdInstant::now());
-            runner.enqueue(a, None);
-            runner.enqueue(a, Some(StdInstant::now()));
+            runner.enqueue(a);
             if attempt == 1 {
                 // B gets the slot even though A still has higher priority.
                 runner.schedule_pending_compaction();
@@ -10454,26 +10426,55 @@ mod tests {
             task.ready_at = Some(StdInstant::now());
             runner.schedule_pending_compaction();
         }
-        assert!(runner.exhausted.contains_key(&a));
+        // A duplicate notification keeps the cooldown, including for a manual major.
+        let deadline = runner.pending[&a].ready_at.unwrap();
+        assert!(deadline > StdInstant::now() + Duration::from_secs(140));
+        assert!(deadline <= StdInstant::now() + Duration::from_secs(300));
+        runner.enqueue(a);
+        assert_eq!(runner.schedule_pending_compaction(), Some(deadline));
+
+        // B can use the slot while A waits. A then fails one more time and keeps
+        // retrying at the slower cadence without another compaction notification.
+        runner.enqueue(b);
+        runner.schedule_pending_compaction();
+        let task_id = runner.running[&b].task_id;
+        runner.compaction_finished(
+            b,
+            task_id,
+            Some(Err(CompactionNotRetryable("terminal".into()))),
+            None,
+        );
+        assert!(!runner.pending.contains_key(&b));
+        assert_eq!(runner.schedule_pending_compaction(), Some(deadline));
+        runner.pending.get_mut(&a).unwrap().ready_at = Some(StdInstant::now());
+        runner.schedule_pending_compaction();
+        let task_id = runner.running[&a].task_id;
+        runner.compaction_finished(
+            a,
+            task_id,
+            Some(Err(Error::DfsError(dfs::Error::NotExists(100)))),
+            None,
+        );
+        let deadline = runner.pending[&a].ready_at.unwrap();
+        assert!(deadline > StdInstant::now() + Duration::from_secs(140));
+        assert_eq!(runner.schedule_pending_compaction(), Some(deadline));
+
+        runner.pending.get_mut(&a).unwrap().ready_at = Some(StdInstant::now());
+        runner.schedule_pending_compaction();
+        let task_id = runner.running[&a].task_id;
+        let mut result = pb::ChangeSet::new();
+        result.set_shard_id(a.id);
+        result.set_shard_ver(a.ver);
+        result.set_major_compaction(pb::MajorCompaction::new());
+        runner.compaction_finished(a, task_id, Some(Ok(result)), None);
+        assert!(runner.notified.contains(&a));
         assert!(!runner.pending.contains_key(&a));
-        runner.enqueue(a, None);
-        if is_manual {
-            assert!(!runner.exhausted.contains_key(&a));
-            let task = &runner.pending[&a];
-            assert!(task.backoff.is_none());
-            assert!(task.ready_at.is_none());
-            runner.schedule_pending_compaction();
-            assert!(runner.running.contains_key(&a));
-        } else {
-            assert!(runner.exhausted.contains_key(&a));
-            assert!(!runner.pending.contains_key(&a));
-        }
     }
 
     #[rstest]
     #[case(false)]
     #[case(true)]
-    fn test_remote_retry_identity_and_peer_observation(#[case] allow_fallback: bool) {
+    fn test_remote_retry_deadline_tracks_operation_identity(#[case] allow_fallback: bool) {
         let (engine, _) =
             crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
                 opts.num_compactors = 1;
@@ -10523,7 +10524,7 @@ mod tests {
             };
             assert_eq!(runner.schedule_pending_compaction(), Some(next_send));
             set_priority(task_id as f64 + 2.0, 1);
-            runner.enqueue(id_ver, None);
+            runner.enqueue(id_ver);
             task = runner.pending.remove(&id_ver).unwrap();
             assert_eq!(task.priority.score(), task_id as f64 + 2.0);
             assert_eq!(task.ready_at, Some(next_send));
@@ -10537,20 +10538,22 @@ mod tests {
             );
         }
 
-        assert!(!runner.pending.contains_key(&id_ver));
-        let exhausted_at = runner.exhausted[&id_ver].1;
-        runner.enqueue(id_ver, None);
-        runner.enqueue(id_ver, Some(exhausted_at));
-        assert!(!runner.pending.contains_key(&id_ver));
-        runner.enqueue(id_ver, Some(exhausted_at + Duration::from_nanos(1)));
-        assert!(runner.pending[&id_ver].retry_route.is_none());
+        let retry = &runner.pending[&id_ver];
+        assert_eq!(
+            matches!(retry.retry_route, Some(RetryRoute::Local)),
+            allow_fallback,
+        );
+        let cooldown = retry.ready_at.unwrap();
+        assert!(cooldown > StdInstant::now() + Duration::from_secs(140));
+        runner.enqueue(id_ver);
+        assert_eq!(runner.schedule_pending_compaction(), Some(cooldown));
 
-        let mut task = runner.pending.remove(&id_ver).unwrap();
-        task.retry_route = Some(RetryRoute::Local);
-        runner.pending.insert(id_ver, task);
         set_priority(2.0, 2);
-        runner.enqueue(id_ver, None);
-        assert!(runner.pending[&id_ver].retry_route.is_none());
+        runner.enqueue(id_ver);
+        let replacement = &runner.pending[&id_ver];
+        assert!(replacement.retry_route.is_none());
+        assert!(replacement.backoff.is_none());
+        assert!(replacement.ready_at.is_none());
         runner.clear(id_ver);
         assert!(!runner.pending.contains_key(&id_ver));
     }
@@ -10606,10 +10609,11 @@ mod tests {
             };
             *next_send = StdInstant::now();
         }
-        assert_eq!(runner.schedule_pending_compaction(), None);
-        assert!(!runner.pending.contains_key(&id_ver));
+        let next_wakeup = runner.schedule_pending_compaction();
         assert_eq!(runner.is_full(), allow_fallback_local);
         if allow_fallback_local {
+            assert_eq!(next_wakeup, None);
+            assert!(!runner.pending.contains_key(&id_ver));
             let task_id = runner.running[&id_ver].task_id;
             assert!(matches!(
                 runner.running[&id_ver].task.retry_route,
@@ -10625,11 +10629,29 @@ mod tests {
             assert!(matches!(retry.retry_route, Some(RetryRoute::Local)));
             assert_eq!(retry.backoff.as_ref().unwrap().current_attempts(), 2);
             assert!(retry.ready_at.is_some());
+        } else {
+            let retry = runner.pending.get_mut(&id_ver).unwrap();
+            let deadline = retry.ready_at.unwrap();
+            assert!(matches!(
+                retry.retry_route,
+                Some(RetryRoute::Remote { preferred: None })
+            ));
+            assert_eq!(next_wakeup, Some(deadline));
+            assert!(deadline > StdInstant::now() + Duration::from_secs(140));
+
+            // With no eligible worker, each wakeup schedules another cooldown
+            // without launching an attempt or releasing the remote requirement.
+            retry.ready_at = Some(StdInstant::now());
+            assert_eq!(
+                runner.schedule_pending_compaction(),
+                runner.pending[&id_ver].ready_at
+            );
+            assert!(!runner.running.contains_key(&id_ver));
+            assert!(
+                runner.pending[&id_ver].ready_at.unwrap()
+                    > StdInstant::now() + Duration::from_secs(140)
+            );
         }
-        assert_eq!(
-            runner.exhausted.contains_key(&id_ver),
-            !allow_fallback_local
-        );
     }
 
     #[test]

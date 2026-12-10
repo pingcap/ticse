@@ -1096,9 +1096,11 @@ Fallback behavior:
   locally when there are no endpoints.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - The runner queues local and remote failures with exponential backoff and a
-  shared budget of five retries per operation. With local fallback enabled,
-  the fifth retry runs locally. An early fallback stays local for the remaining
-  retries. Manual row major compaction can start a new cycle after exhaustion.
+  shared budget of five fast retries per operation. With local fallback enabled,
+  the fifth retry runs locally. A fallback stays local for the remaining retries.
+  Retryable failures after the fifth retry use a jittered 150–300 second
+  cooldown, so an idle shard can recover without a peer tick. A remote retry
+  awaiting a compatible worker also uses this cooldown when fallback is disabled.
 - Waiting retries hold no running slot. Dispatch rebuilds inputs and selects an
   eligible endpoint for remote retries. Route changes leave requests already
   sent in flight.
