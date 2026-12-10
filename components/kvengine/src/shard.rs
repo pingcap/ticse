@@ -566,10 +566,8 @@ impl Shard {
             mem_tbls.push(CfTable::new());
         }
         let mut shard_prepare_type = FilePrepareType::default();
-        let snap_keyspace_id = cs
-            .has_snapshot()
-            .then(|| ApiV2::get_u32_keyspace_id_by_key(cs.get_snapshot().get_outer_start()))
-            .flatten();
+        let snap_keyspace_id = kvenginepb::get_any_snap_from_changeset(&cs)
+            .and_then(|snap| ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()));
         // IA files cache segments in the main queue of the shard's keyspace.
         let keyspace_id = snap_keyspace_id.unwrap_or_default();
         let encryption_state = if cs.has_snapshot() {

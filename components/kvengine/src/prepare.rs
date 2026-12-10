@@ -348,7 +348,7 @@ impl EngineCore {
         }
         let mut prepare_type = prepare_type;
         // IA files cache segments in the main queue of the shard's keyspace.
-        let keyspace_id = match snap.or(cs.has_initial_flush().then(|| cs.get_initial_flush())) {
+        let keyspace_id = match kvenginepb::get_any_snap_from_changeset(&cs) {
             Some(snap) => {
                 ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default()
             }
