@@ -1095,9 +1095,13 @@ Fallback behavior:
   removes only that source, even when both use the same URL. New work runs
   locally when there are no endpoints.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
-- The runner queues temporary remote failures with exponential backoff.
-  Waiting retries hold no running slot and reselect an eligible endpoint and
-  rebuild inputs at dispatch. Route changes leave requests already sent in flight.
+- The runner queues local and remote failures with exponential backoff and a
+  shared budget of five retries per operation. With local fallback enabled,
+  the fifth retry runs locally. An early fallback stays local for the remaining
+  retries.
+- Waiting retries hold no running slot. Dispatch rebuilds inputs and selects an
+  eligible endpoint for remote retries. Route changes leave requests already
+  sent in flight.
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
