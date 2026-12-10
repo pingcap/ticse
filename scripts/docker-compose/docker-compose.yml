@@ -1,0 +1,345 @@
+x-no-proxy-env: &no-proxy-env
+  HTTP_PROXY: ""
+  HTTPS_PROXY: ""
+  ALL_PROXY: ""
+  http_proxy: ""
+  https_proxy: ""
+  all_proxy: ""
+  NO_PROXY: localhost,127.0.0.1,::1,pd,minio,prometheus,grafana,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
+  no_proxy: localhost,127.0.0.1,::1,pd,minio,prometheus,grafana,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
+
+x-common-env: &common-env
+  <<: *no-proxy-env
+  AWS_ACCESS_KEY_ID: minioadmin
+  AWS_SECRET_ACCESS_KEY: minioadmin
+  AWS_REGION: us-west-2
+  AWS_DEFAULT_REGION: us-west-2
+  AWS_ENDPOINT_URL: http://minio:9000
+  AWS_EC2_METADATA_DISABLED: "true"
+  DFS_BACKEND: s3
+  DFS_PREFIX: cse
+  DFS_S3_BUCKET: tidbcloud-local-dfs
+  DFS_S3_ENDPOINT: http://minio:9000
+  DFS_S3_KEY_ID: minioadmin
+  DFS_S3_SECRET_KEY: minioadmin
+  DFS_S3_REGION: us-west-2
+  DFS_ALLOW_FALLBACK_LOCAL: "false"
+
+x-service-limits: &service-limits
+  cpus: "4.0"
+  mem_limit: 8g
+  deploy:
+    resources:
+      limits:
+        cpus: "4.0"
+        memory: 8G
+
+services:
+  minio:
+    image: hub.pingcap.net/test-infra/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      <<: *no-proxy-env
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_REGION: us-west-2
+      MINIO_REGION_NAME: us-west-2
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null || wget -q -O - http://127.0.0.1:9000/minio/health/live >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+
+  minio-init:
+    image: hub.pingcap.net/test-infra/minio:latest
+    entrypoint: ["/bin/sh"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      <<: *no-proxy-env
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_REGION: us-west-2
+      MINIO_REGION_NAME: us-west-2
+      MINIO_BUCKETS: "tidbcloud-local-dfs tidbcloud-local-global-sort tidbcloud-local-metering"
+    volumes:
+      - minio-data:/data
+      - ./bootstrap/init-minio.sh:/bootstrap/init-minio.sh:ro
+    command: ["/bootstrap/init-minio.sh"]
+    restart: "no"
+
+  pd:
+    <<: *service-limits
+    image: hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:release-nextgen-202603
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "mkdir -p /var/log/pd && exec /pd-server --config /etc/pd/pd.toml"]
+    volumes:
+      - pd-data:/var/lib/pd
+      - ./configs/pd.toml:/etc/pd/pd.toml:ro
+    environment: *no-proxy-env
+    healthcheck:
+      test: ["CMD-SHELL", "/pd-ctl -u http://127.0.0.1:2379 member >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  create-keyspace:
+    image: hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:release-nextgen-202603
+    entrypoint: ["/bin/sh"]
+    depends_on:
+      pd:
+        condition: service_healthy
+    environment:
+      <<: *no-proxy-env
+      PD_ENDPOINT: http://pd:2379
+      KEYSPACE_NAME: local_normal
+    volumes:
+      - ./bootstrap/create-keyspace.sh:/bootstrap/create-keyspace.sh:ro
+    command: ["/bootstrap/create-keyspace.sh"]
+    restart: "no"
+
+  tikv-1:
+    <<: *service-limits
+    image: ${TIKV_COMPOSE_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && exec /tikv-server --config /etc/tikv/tikv.toml"]
+    environment: *common-env
+    depends_on:
+      pd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - tikv-1-data:/var/lib/tikv
+      - tikv-1-raft:/var/lib/raft
+      - ./configs/tikv-1.toml:/etc/tikv/tikv.toml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:20180/status >/dev/null || wget -q -O - http://127.0.0.1:20180/status >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  tikv-2:
+    <<: *service-limits
+    image: ${TIKV_COMPOSE_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && exec /tikv-server --config /etc/tikv/tikv.toml"]
+    environment: *common-env
+    depends_on:
+      pd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - tikv-2-data:/var/lib/tikv
+      - tikv-2-raft:/var/lib/raft
+      - ./configs/tikv-2.toml:/etc/tikv/tikv.toml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:20180/status >/dev/null || wget -q -O - http://127.0.0.1:20180/status >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  tikv-3:
+    <<: *service-limits
+    image: ${TIKV_COMPOSE_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "mkdir -p /var/lib/tikv /var/lib/raft/data /var/log/tikv && exec /tikv-server --config /etc/tikv/tikv.toml"]
+    environment: *common-env
+    depends_on:
+      pd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - tikv-3-data:/var/lib/tikv
+      - tikv-3-raft:/var/lib/raft
+      - ./configs/tikv-3.toml:/etc/tikv/tikv.toml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:20180/status >/dev/null || wget -q -O - http://127.0.0.1:20180/status >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  tikv-worker:
+    <<: *service-limits
+    image: ${TIKV_COMPOSE_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "mkdir -p /var/lib/tikv-worker /var/log/tikv-worker && exec /tikv-worker --config /etc/tikv-worker/config.toml --log-file /var/log/tikv-worker/tikv-worker.log"]
+    environment: *common-env
+    depends_on:
+      pd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - tikv-worker-data:/var/lib/tikv-worker
+      - ./configs/tikv-worker.toml:/etc/tikv-worker/config.toml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:19000/metrics >/dev/null || wget -q -O - http://127.0.0.1:19000/metrics >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  copr-worker:
+    <<: *service-limits
+    image: ${TIKV_COMPOSE_IMAGE:-hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:release-nextgen-202603}
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "mkdir -p /var/lib/tikv-worker /var/log/tikv-worker && exec /tikv-worker --config /etc/tikv-worker/config.toml --log-file /var/log/tikv-worker/copr-worker.log"]
+    environment: *common-env
+    depends_on:
+      pd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - copr-worker-data:/var/lib/tikv-worker
+      - ./configs/copr-worker.toml:/etc/tikv-worker/config.toml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:19000/metrics >/dev/null || wget -q -O - http://127.0.0.1:19000/metrics >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  tidb-system:
+    <<: *service-limits
+    image: hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:release-nextgen-202603
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "mkdir -p /var/log/tidb /tmp/tidb_tmp && exec /tidb-server --config /etc/tidb/tidb.toml"]
+    environment: *common-env
+    depends_on:
+      pd:
+        condition: service_healthy
+      tikv-1:
+        condition: service_healthy
+      tikv-2:
+        condition: service_healthy
+      tikv-3:
+        condition: service_healthy
+      tikv-worker:
+        condition: service_healthy
+      copr-worker:
+        condition: service_healthy
+    volumes:
+      - ./configs/tidb-system.toml:/etc/tidb/tidb.toml:ro
+      - ./bootstrap/bootstrap-system.sql:/etc/tidb-bootstrap/bootstrap.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:10080/status >/dev/null || wget -q -O - http://127.0.0.1:10080/status >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 120
+
+  tidb-normal:
+    <<: *service-limits
+    image: hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:release-nextgen-202603
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "mkdir -p /var/log/auditlog /tmp/tidb_tmp && exec /tidb-server --config /etc/tidb/tidb.toml"]
+    environment: *common-env
+    depends_on:
+      create-keyspace:
+        condition: service_completed_successfully
+      tidb-system:
+        condition: service_healthy
+      tikv-1:
+        condition: service_healthy
+      tikv-2:
+        condition: service_healthy
+      tikv-3:
+        condition: service_healthy
+      tikv-worker:
+        condition: service_healthy
+      copr-worker:
+        condition: service_healthy
+    volumes:
+      - ./configs/tidb-normal.toml:/etc/tidb/tidb.toml:ro
+      - ./bootstrap/bootstrap-normal.sql:/etc/tidb-bootstrap/bootstrap.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:10080/status >/dev/null || wget -q -O - http://127.0.0.1:10080/status >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 120
+
+  prometheus:
+    image: docker.io/prom/prometheus:v3.13.1
+    environment: *no-proxy-env
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - prometheus-data:/prometheus
+      - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:9090/-/healthy >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  grafana:
+    image: docker.io/grafana/grafana:9.2.20
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        # Pin the TiDB and PD dashboard snapshot to a commit for reproducible startup.
+        # pingcap/monitoring merged this commit into master on 2026-11-17.
+        # https://github.com/pingcap/monitoring/pull/1280
+        dashboard_url=https://raw.githubusercontent.com/pingcap/monitoring/0cc7e54e91a7c0493ada30c595f1bf9e67ce59a1/monitor-snapshot/master/operator/dashboards
+        download_dir="$$(mktemp -d)"
+        trap 'rm -rf "$$download_dir"' EXIT
+        for dashboard_name in tidb.json pd.json; do
+          wget -T 30 -O "$$download_dir/$$dashboard_name" "$$dashboard_url/$$dashboard_name"
+        done
+
+        mkdir -p /tmp/grafana-dashboards
+        find /tmp/grafana-dashboards -maxdepth 1 -type f -name '*.json' -delete
+        for dashboard_source in /var/lib/grafana/dashboard-sources/tikv_details.json "$$download_dir"/*.json; do
+          dashboard_name="$$(basename "$${dashboard_source}")"
+          sed \
+            -e 's/$${DS_TEST-CLUSTER}/tidb-cluster/g' \
+            -e 's/Test-Cluster-/Local-Compose-/g' \
+            "$${dashboard_source}" > "/tmp/grafana-dashboards/$${dashboard_name}"
+        done
+        rm -rf "$$download_dir"
+        trap - EXIT
+        exec /run.sh
+    environment:
+      <<: *no-proxy-env
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /tmp/grafana-dashboards/tikv_details.json
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./configs/grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./configs/grafana/provisioning/dashboards/tidb.yml:/etc/grafana/provisioning/dashboards/tidb.yml:ro
+      - ../../metrics/grafana/tikv_details.json:/var/lib/grafana/dashboard-sources/tikv_details.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/health >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+volumes:
+  pd-data:
+  tikv-1-data:
+  tikv-2-data:
+  tikv-3-data:
+  tikv-1-raft:
+  tikv-2-raft:
+  tikv-3-raft:
+  tikv-worker-data:
+  copr-worker-data:
+  minio-data:
+  prometheus-data:
+  grafana-data:

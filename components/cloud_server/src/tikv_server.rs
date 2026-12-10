@@ -39,7 +39,7 @@ use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
     KvEngineConfig,
-    config_manager::KvEngineConfigManager,
+    config_manager::{DfsConfigManager, KvEngineConfigManager},
     dfs::Dfs,
     ia::util::IaConfig,
     limiter::{LimiterOptions, StoreLimiter},
@@ -1176,6 +1176,10 @@ impl TikvServer {
             )),
         );
         cfg_controller.register(tikv::config::Module::Kvengine, kvengine_config_manager);
+        cfg_controller.register(
+            tikv::config::Module::Dfs,
+            Box::new(DfsConfigManager::new(self.raw_engines.kv.clone())),
+        );
 
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(

@@ -2,33 +2,54 @@
 
 use std::{env, error::Error, fmt, time::Duration};
 
+use online_config::OnlineConfig;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
+    #[online_config(skip)]
     pub backend: String,
 
+    #[online_config(skip)]
     pub prefix: String,
 
+    #[online_config(skip)]
     pub s3_endpoint: String,
 
+    #[online_config(skip)]
     pub s3_key_id: String,
 
+    #[online_config(skip)]
     pub s3_secret_key: String,
 
+    #[online_config(skip)]
     pub s3_bucket: String,
 
+    #[online_config(skip)]
     pub s3_region: String,
 
+<<<<<<< HEAD
+=======
+    /// How to authenticate to GCS: "oauth" sends the caller's own Google access
+    /// token as a bearer token and signs nothing. Anything else falls back to
+    /// the default credential chain, and a static DFS_S3_KEY_ID still wins over
+    /// both.
+    #[online_config(skip)]
+    pub gcs_auth_mode: String,
+
+>>>>>>> 735f995b90 (kvengine: make dfs.remote-compactor-addr online configurable (#7356))
     pub remote_compactor_addr: String,
 
+    #[online_config(skip)]
     pub zstd_compression_level: String,
 
+    #[online_config(skip)]
     pub allow_fallback_local: bool,
 
     /// Set to true during recovery for safety.
+    #[online_config(skip)]
     pub read_only: bool,
 
     /// Read throughput limit (bytes/sec) for DFS reads.
@@ -36,10 +57,13 @@ pub struct Config {
     /// Set to 0 to disable (unlimited).
     ///
     /// NOTE: Azure backend is not supported.
+    #[online_config(skip)]
     pub max_read_throughput: ReadableSize,
 
+    #[online_config(skip)]
     pub conn_options: ConnOptions,
 
+    #[online_config(skip)]
     pub azure: AzureConfig,
 }
 
@@ -99,9 +123,40 @@ impl Config {
         config
     }
 
-    #[allow(dead_code)]
-    fn validate(&self) -> Result<(), Box<dyn Error>> {
-        // TODO(x) validate dfs config
+    /// Checks that the configured compactor URL is usable with the store's HTTP
+    /// transport.
+    pub fn validate_remote_compactor_addr(
+        &self,
+        require_https: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let url = &self.remote_compactor_addr;
+        if url.is_empty() {
+            return Ok(());
+        }
+        let uri = url
+            .parse::<http::Uri>()
+            .map_err(|err| format!("invalid dfs.remote-compactor-addr: {err}"))?;
+        let (Some(scheme @ ("http" | "https")), Some(authority)) =
+            (uri.scheme_str(), uri.authority())
+        else {
+            return Err("dfs.remote-compactor-addr must be an absolute HTTP(S) URL".into());
+        };
+        if require_https && scheme == "http" {
+            return Err(
+                "dfs.remote-compactor-addr must use HTTPS when security.ca-path is set".into(),
+            );
+        }
+        if !require_https && scheme == "https" {
+            return Err(
+                "dfs.remote-compactor-addr must use HTTP when security.ca-path is empty".into(),
+            );
+        }
+        // URI parsing alone can treat an invalid port as absent. URL parsing
+        // checks the host and port, but accepts an empty port.
+        if authority.as_str().ends_with(':') {
+            return Err("dfs.remote-compactor-addr must not specify an empty port".into());
+        }
+        url::Url::parse(url).map_err(|err| format!("invalid dfs.remote-compactor-addr: {err}"))?;
         Ok(())
     }
 
@@ -126,7 +181,6 @@ impl Config {
         Self::env_or_default("DFS_S3_SECRET_KEY", &mut self.s3_secret_key);
         Self::env_or_default("DFS_S3_REGION", &mut self.s3_region);
         self.azure.override_from_env();
-        Self::env_or_default("DFS_REMOTE_COMPACTOR_ADDR", &mut self.remote_compactor_addr);
         Self::env_or_default(
             "DFS_ZSTD_COMPRESSION_LEVEL",
             &mut self.zstd_compression_level,
