@@ -35,7 +35,9 @@ use tikv_util::{
         FairQueueAdmissionResult, FuturePool, KeyspaceFairnessLedger, KeyspaceFairnessRecorder,
         KeyspaceMetrics, KeyspaceMetricsKey, KeyspaceMetricsKeyResolver, KeyspaceQueuePolicy,
         KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime,
-        YatpDispatchContext, YatpKeyspaceFairQueue, YatpPoolBuilder, keyspace_metrics_key_resolver,
+        YatpDispatchContext, YatpKeyspaceFairQueue, YatpPoolBuilder,
+        cop_fairness::{CopFairness, CopRequest},
+        keyspace_metrics_key_resolver,
     },
 };
 use tracker::{PoolTaskMetrics, TrackedFuture, with_tls_tracker};
@@ -312,6 +314,7 @@ pub enum FairCpuTaskType {
 
 /// Optional scheduling behavior attached to one read-pool task.
 pub struct ReadPoolTaskOptions {
+    cop_request: Option<Arc<CopRequest>>,
     poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     fair_cpu_admission: Option<yatp_pool::FairCpuAdmissionMetadata>,
     poll_tracker_observer: Option<Box<dyn YatpPollEventTracker + Send>>,
@@ -323,6 +326,7 @@ pub struct ReadPoolTaskOptions {
 impl Default for ReadPoolTaskOptions {
     fn default() -> Self {
         Self {
+            cop_request: None,
             poll_cpu_recorder: None,
             fair_cpu_admission: None,
             poll_tracker_observer: None,
@@ -334,6 +338,13 @@ impl Default for ReadPoolTaskOptions {
 }
 
 impl ReadPoolTaskOptions {
+    /// Attaches the same admission owner to every enqueue and poll of a Cop
+    /// task.
+    pub fn with_cop_request(mut self, request: Option<Arc<CopRequest>>) -> Self {
+        self.cop_request = request;
+        self
+    }
+
     /// Observes CPU time consumed by each poll.
     pub fn with_poll_cpu_recorder(
         mut self,
@@ -915,6 +926,8 @@ pub struct ObserveReadPoolTaskFuture<F> {
     delegate: F,
     keyspace_id: u32,
     fairness_recorder: Option<KeyspaceFairnessRecorder>,
+    cop_request: Option<Arc<CopRequest>>,
+    cop_scheduling: bool,
     poll_cpu_recorder: Option<Arc<dyn ReadPoolTaskPollCpuRecorder>>,
     keyspace_inner_metrics: Option<KeyspaceTaskObserver>,
     req_tracker_observer: TrackerMetricsObserver,
@@ -927,6 +940,8 @@ impl<F> ObserveReadPoolTaskFuture<F> {
             delegate,
             keyspace_id,
             fairness_recorder: None,
+            cop_request: None,
+            cop_scheduling: false,
             poll_cpu_recorder: None,
             keyspace_inner_metrics: None,
             req_tracker_observer: TrackerMetricsObserver::default(),
@@ -1072,34 +1087,49 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
 
         // Measure the delegate poll once, then feed the same execution interval
         // to request diagnostics, for example, slow query.
-        Self::poll_with_profile(
-            this.delegate.as_mut(),
-            cx,
-            this.req_tracker_observer,
-            max_time_slice,
-            |req_tracker_observer, cpu_timer, wall_timer| {
-                // Capture the request's queue, wake, and poll breakdown in TLS-backed
-                // RequestMetrics for per-request diagnostics.
-                if req_tracker_observer.enabled() {
-                    let profile = YatpDispatchContext::with_tls(|ctx| {
-                        TaskDispatchProfile::new(ctx, cpu_timer, wall_timer)
-                    });
-                    req_tracker_observer.on_poll_start(&profile);
-                }
-            },
-            move |req_tracker_observer, finished, profile| {
-                if let Some(charge) = fairness_charge {
-                    charge.complete(profile.cpu_time, profile.wall_time);
-                }
-                poll_cpu_recorder.inspect(|r| r.observe_poll_cpu_time(profile.cpu_time));
-                if let Some(metrics) = keyspace_inner_metrics {
-                    metrics.on_poll_end(profile.cpu_time, profile.wall_time, finished);
-                }
-                if req_tracker_observer.enabled() {
-                    req_tracker_observer.on_poll_end(finished, &profile);
-                }
-            },
-        )
+        let cop = this.cop_request.as_ref();
+        let cop_scheduling = *this.cop_scheduling;
+        let delegate = this.delegate.as_mut();
+        let tracker = this.req_tracker_observer;
+        CopRequest::enter(cop, || {
+            Self::poll_with_profile(
+                delegate,
+                cx,
+                tracker,
+                max_time_slice,
+                |req_tracker_observer, cpu_timer, wall_timer| {
+                    // Capture the request's queue, wake, and poll breakdown in TLS-backed
+                    // RequestMetrics for per-request diagnostics.
+                    if req_tracker_observer.enabled() {
+                        let profile = YatpDispatchContext::with_tls(|ctx| {
+                            TaskDispatchProfile::new(ctx, cpu_timer, wall_timer)
+                        });
+                        req_tracker_observer.on_poll_start(&profile);
+                    }
+                },
+                move |req_tracker_observer, finished, profile| {
+                    if let Some(charge) = fairness_charge {
+                        charge.complete(profile.cpu_time, profile.wall_time);
+                    }
+                    if cop_scheduling {
+                        YatpDispatchContext::account_cop_cpu(profile.cpu_time);
+                    }
+                    if let Some(r) = cop {
+                        r.observe_cpu(profile.cpu_time);
+                        if finished {
+                            r.end_execution();
+                        }
+                    }
+                    poll_cpu_recorder.inspect(|r| r.observe_poll_cpu_time(profile.cpu_time));
+                    if let Some(metrics) = keyspace_inner_metrics {
+                        metrics.on_poll_end(profile.cpu_time, profile.wall_time, finished);
+                    }
+                    if req_tracker_observer.enabled() {
+                        req_tracker_observer.on_poll_end(finished, &profile);
+                    }
+                },
+            )
+        })
     }
 }
 
@@ -1221,6 +1251,39 @@ pub enum ReadPoolHandle {
 }
 
 impl ReadPoolHandle {
+    /// Adaptive accounting is isolated to the enabled physical executor.
+    pub fn cop_fairness(&self) -> Option<&Arc<CopFairness>> {
+        match self {
+            Self::Yatp {
+                keyspace_fair_queue: Some(queue),
+                ..
+            } => queue.cop_fairness(),
+            _ => None,
+        }
+    }
+    /// Keep part of the unified read-pool admission available to transactional
+    /// reads.
+    pub fn local_cop_limits(&self, bytes: u64) -> tikv_util::yatp_pool::cop_fairness::CopLimits {
+        let cap = self.cop_task_limit() as u64;
+        tikv_util::yatp_pool::cop_fairness::CopLimits {
+            inflight: cap.saturating_sub((cap / 8).max(1)).max(1),
+            waiting: cap,
+            executing: cap,
+            bytes,
+        }
+    }
+
+    /// Actual keyspace cap, including online changes.
+    pub fn cop_task_limit(&self) -> usize {
+        match self {
+            Self::Yatp {
+                keyspace_task_limiter: Some(limiter),
+                ..
+            } => limiter.max_tasks_per_keyspace.load(Ordering::Relaxed),
+            _ => usize::MAX,
+        }
+    }
+
     pub fn spawn<F>(
         &self,
         f: F,
@@ -1253,6 +1316,7 @@ impl ReadPoolHandle {
         F: Future<Output = ()> + Send + 'static,
     {
         let ReadPoolTaskOptions {
+            cop_request,
             poll_cpu_recorder,
             fair_cpu_admission,
             poll_tracker_observer,
@@ -1392,6 +1456,14 @@ impl ReadPoolHandle {
                     keyspace_id,
                     fair_cpu_admission,
                 );
+                if let Some(r) = &cop_request {
+                    yatp_pool::set_cop_request_id(&mut extras, r.id());
+                }
+                f.cop_request = cop_request;
+                f.cop_scheduling = keyspace_fair_queue
+                    .as_ref()
+                    .and_then(|q| q.cop_fairness())
+                    .is_some_and(|c| c.enforcing());
                 let task_cell = TaskCell::new(
                     TrackedFuture::new_with_tracking(
                         async move {
@@ -1850,6 +1922,7 @@ fn finish_yatp_read_pool<T: PoolTicker>(
         .then(|| yatp_pool::create_keyspace_metrics(pool_name, to_keyspace_name));
     builder
         .keyspace_metrics(keyspace_metrics.clone())
+        .cop_fairness(config.keyspace_fairness.cop)
         .max_active_keyspaces(config.keyspace_fairness.max_active_keyspaces);
     let (pool, keyspace_fair_queue) = if config.keyspace_fairness.enabled {
         let controller = fair_global_cpu_admission_controller

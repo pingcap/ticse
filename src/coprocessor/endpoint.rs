@@ -1541,6 +1541,11 @@ impl<E: Engine> Endpoint<E> {
                 }));
             }
         }
+        let _scan_slot = if is_remote {
+            None
+        } else {
+            super::acquire_local_scan_slot()?
+        };
         let priority = tracker.req_ctx.context.get_priority();
         let legacy_dag_admission_allowed = read_limiter
             .as_ref()
@@ -1666,6 +1671,16 @@ impl<E: Engine> Endpoint<E> {
         tracker.collect_scan_process_time(exec_summary);
         let mut storage_stats = Statistics::default();
         handler.collect_scan_statistics(&mut storage_stats);
+        if let Some(request) = tikv_util::yatp_pool::cop_fairness::CopRequest::current() {
+            with_tls_tracker(|t| {
+                if !t.req_info.is_remote {
+                    request.finish_scan(
+                        storage_stats.total_size as u64,
+                        storage_stats.write.total_op_count() as u64,
+                    );
+                }
+            });
+        }
         let total_size = storage_stats.total_size;
         tracker.collect_storage_statistics(storage_stats);
         let final_is_remote = {
@@ -1712,7 +1727,14 @@ impl<E: Engine> Endpoint<E> {
         });
 
         let mut resp = match result {
-            Ok(resp) => {
+            Ok(mut resp) => {
+                Self::reserve_response(&mut resp)?;
+                if !resp.has_region_error()
+                    && !resp.has_locked()
+                    && resp.get_other_error().is_empty()
+                {
+                    Self::complete_scan();
+                }
                 let resp_size = resp.data.len() as u64;
                 COPR_RESP_SIZE.inc_by(resp_size);
                 record_network_out_bytes(resp_size);
@@ -1761,6 +1783,9 @@ impl<E: Engine> Endpoint<E> {
     ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
         let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
         let req_ctx = r.req_ctx;
+        let identity = self.read_pool.cop_fairness().map(|_| {
+            super::CopIdentity::from_context(&req_ctx.context, req_ctx.txn_start_ts.into_inner())
+        });
         let req_tag = r.req_tag;
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.keyspace_id;
@@ -1867,6 +1892,7 @@ impl<E: Engine> Endpoint<E> {
             remote_dispatch_precharge_bytes,
             future,
             request_memory_quota_guard,
+            identity,
             priority,
             keyspace_id,
             task_id,
@@ -1937,6 +1963,37 @@ impl<E: Engine> Endpoint<E> {
                 "peer" => ?peer
             );
         }
+        let envelope = self
+            .read_pool
+            .cop_fairness()
+            .filter(|c| c.enforcing() && !req.get_tasks().is_empty())
+            .map(|c| {
+                let id = super::CopIdentity::from_context(req.get_context(), req.get_start_ts());
+                let count = req.get_tasks().len();
+                let cloned_header =
+                    req.get_context().compute_size() as u64 + req.get_data().len() as u64;
+                let bytes = u64::from(req.compute_size())
+                    .saturating_add(cloned_header.saturating_mul(count as u64));
+                c.admit(
+                    id.keyspace,
+                    id.digest,
+                    None,
+                    bytes,
+                    self.read_pool
+                        .local_cop_limits(self.memory_quota.capacity() as u64),
+                )
+                .filter(|ticket| ticket.can_expand(count))
+            });
+        if matches!(envelope, Some(None)) {
+            let mut response = make_error_response(Error::MaxPendingTasksExceeded);
+            for part in req.get_tasks() {
+                let mut child = coppb::StoreBatchTaskResponse::default();
+                child.set_task_id(part.get_task_id());
+                make_error_batch_response(&mut child, Error::MaxPendingTasksExceeded);
+                response.mut_batch_responses().push(child);
+            }
+            return future::ready(response.into()).boxed();
+        }
         let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
             req.get_context(),
             RequestType::Unknown,
@@ -1964,12 +2021,13 @@ impl<E: Engine> Endpoint<E> {
             )
             .map(|r| self.handle_unary_request(r));
         async move {
+            let _envelope = envelope.flatten();
             let res = match result_of_future {
                 Err(e) => {
-                    let mut res = make_error_response(e);
+                    let mut res = MemoryTraceGuard::from(make_error_response(e));
                     let batch_res = result_of_batch.await;
-                    res.set_batch_responses(batch_res.into());
-                    res.into()
+                    Self::attach_batch_responses(&mut res, batch_res);
+                    res
                 }
                 Ok(handle_fut) => {
                     let (handle_res, batch_res) = futures::join!(handle_fut, result_of_batch);
@@ -1979,7 +2037,7 @@ impl<E: Engine> Endpoint<E> {
                     if !client_requested_paging && res.has_range() {
                         res.set_can_be_cached(false);
                     }
-                    res.set_batch_responses(batch_res.into());
+                    Self::attach_batch_responses(&mut res, batch_res);
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         let exec_details_v2 = res.mut_exec_details_v2();
                         tracker.write_scan_detail(exec_details_v2.mut_scan_detail_v2());
@@ -1999,6 +2057,28 @@ impl<E: Engine> Endpoint<E> {
         .boxed()
     }
 
+    fn attach_batch_responses(
+        res: &mut MemoryTraceGuard<coppb::Response>,
+        batch: Vec<MemoryTraceGuard<coppb::StoreBatchTaskResponse>>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let mut reservations = Vec::new();
+        reservations.extend(res.take_reservation());
+        let responses = batch
+            .into_iter()
+            .map(|mut child| {
+                reservations.extend(child.take_reservation());
+                child.consume()
+            })
+            .collect::<Vec<_>>();
+        res.set_batch_responses(responses.into());
+        if !reservations.is_empty() {
+            res.hold_reservation(reservations);
+        }
+    }
+
     // process_batch_tasks process the input batched coprocessor tasks if any,
     // prepare all the requests and schedule them into the read pool, then
     // collect all the responses and convert them into the `StoreBatchResponse`
@@ -2007,7 +2087,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         req: &mut coppb::Request,
         peer: &Option<String>,
-    ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> {
+    ) -> impl Future<Output = Vec<MemoryTraceGuard<coppb::StoreBatchTaskResponse>>> {
         let mut batch_futs = Vec::with_capacity(req.tasks.len());
         let previous_tracker = get_tls_tracker_token();
         let mut tasks = req.take_tasks();
@@ -2031,7 +2111,7 @@ impl<E: Engine> Endpoint<E> {
                 DagPaging::Disabled,
                 self.max_resp_size.load(Ordering::Relaxed),
             );
-            let mut response = coppb::StoreBatchTaskResponse::new();
+            let mut response = MemoryTraceGuard::from(coppb::StoreBatchTaskResponse::new());
             response.set_task_id(task_id);
             match parse_result {
                 Ok(r) => {
@@ -2041,6 +2121,9 @@ impl<E: Engine> Endpoint<E> {
                         let res = fut.await;
                         match res {
                             Ok(mut resp) => {
+                                if let Some(reservation) = resp.take_reservation() {
+                                    response.hold_reservation(reservation);
+                                }
                                 response.set_data(resp.take_data());
                                 if let Some(err) = resp.region_error.take() {
                                     response.set_region_error(err);
@@ -2119,8 +2202,9 @@ impl<E: Engine> Endpoint<E> {
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_dispatch_precharge_bytes: usize,
         request_memory_quota_guard: Option<SharedOwnedAllocated>,
-    ) -> impl futures::stream::Stream<Item = Result<coppb::Response>> {
+    ) -> impl futures::stream::Stream<Item = Result<MemoryTraceGuard<coppb::Response>>> {
         try_stream! {
+            let _scan_slot = super::acquire_local_scan_slot()?;
             let _permit = if let Some(semaphore) = semaphore.as_ref() {
                 Some(semaphore.acquire().await.expect("the semaphore never be closed"))
             } else {
@@ -2152,54 +2236,71 @@ impl<E: Engine> Endpoint<E> {
             tracker.on_slow_down();
             tracker.on_begin_all_items();
 
-            loop {
-                let result = {
-                    tracker.on_begin_item();
-
-                    let result = handler.handle_streaming_request().await;
-
-                    let mut storage_stats = Statistics::default();
-                    handler.collect_scan_statistics(&mut storage_stats);
-                    tracker.on_finish_item(Some(storage_stats));
-
-                    result
-                };
-
-                let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
-
-                LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
-                    local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
-                });
-
-                match result {
-                    Err(e) => {
-                        let mut resp = make_error_response(e);
-                        resp.set_exec_details(exec_details);
-                        resp.set_exec_details_v2(exec_details_v2);
-                        let resp_bytes = resp.get_data().len() as u64;
-                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
-                        yield resp;
-                        break;
-                    },
-                    Ok((None, _)) => break,
-                    Ok((Some(mut resp), finished)) => {
-                        let resp_size = resp.data.len() as u64;
-                        COPR_RESP_SIZE.inc_by(resp_size);
-                        record_network_out_bytes(resp_size);
-                        record_logical_read_bytes(exec_details_v2.get_scan_detail_v2().processed_versions_size);
-                        resp.set_exec_details(exec_details);
-                        resp.set_exec_details_v2(exec_details_v2);
-                        let resp_bytes = resp.get_data().len() as u64;
-                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
-                        yield resp;
-                        if finished {
-                            break;
-                        }
-                    }
-                }
+            while let Some((chunk, finished)) = Self::next_stream_chunk(&mut tracker, handler.as_mut()).await? {
+                yield chunk;
+                if finished { break; }
             }
             tracker.on_finish_all_items();
         }
+    }
+
+    /// Execute and account for one chunk before handing it to the response
+    /// channel.
+    async fn next_stream_chunk(
+        tracker: &mut Tracker<E>,
+        handler: &mut dyn RequestHandler,
+    ) -> Result<Option<(MemoryTraceGuard<coppb::Response>, bool)>> {
+        let result = {
+            tracker.on_begin_item();
+
+            let result = handler.handle_streaming_request().await;
+
+            let mut storage_stats = Statistics::default();
+            handler.collect_scan_statistics(&mut storage_stats);
+            tracker.on_finish_item(Some(storage_stats));
+
+            result
+        };
+
+        let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
+
+        LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
+            local_stats.record_cpu_time(
+                tracker.req_ctx.context.keyspace_id,
+                Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns),
+            );
+        });
+
+        let (mut resp, finished) = match result {
+            Err(e) => (make_error_response(e), true),
+            Ok((None, _)) => {
+                Self::complete_scan();
+                return Ok(None);
+            }
+            Ok((Some(resp), finished)) => {
+                let bytes = resp.data.len() as u64;
+                COPR_RESP_SIZE.inc_by(bytes);
+                record_network_out_bytes(bytes);
+                record_logical_read_bytes(
+                    exec_details_v2.get_scan_detail_v2().processed_versions_size,
+                );
+                (resp, finished)
+            }
+        };
+        resp.set_exec_details(exec_details);
+        resp.set_exec_details_v2(exec_details_v2);
+        let bytes = resp.get_data().len() as u64;
+        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), bytes);
+        let mut chunk = MemoryTraceGuard::from(resp);
+        Self::reserve_response(&mut chunk)?;
+        if finished
+            && !chunk.has_region_error()
+            && !chunk.has_locked()
+            && chunk.get_other_error().is_empty()
+        {
+            Self::complete_scan();
+        }
+        Ok(Some((chunk, finished)))
     }
 
     /// Handle a stream request and run on the read pool.
@@ -2209,10 +2310,15 @@ impl<E: Engine> Endpoint<E> {
     fn handle_stream_request(
         &self,
         r: ParseCopRequestResult<E::Snap>,
-    ) -> Result<impl futures::stream::Stream<Item = Result<coppb::Response>>> {
+    ) -> Result<impl futures::stream::Stream<Item = Result<MemoryTraceGuard<coppb::Response>>>>
+    {
         let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
         let req_ctx = r.req_ctx;
-        let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
+        let identity = self.read_pool.cop_fairness().map(|_| {
+            super::CopIdentity::from_context(&req_ctx.context, req_ctx.txn_start_ts.into_inner())
+        });
+        let (tx, rx) =
+            mpsc::channel::<Result<MemoryTraceGuard<coppb::Response>>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.keyspace_id;
         let key_ranges: Vec<_> = req_ctx
@@ -2249,6 +2355,7 @@ impl<E: Engine> Endpoint<E> {
             remote_dispatch_precharge_bytes,
             future,
             request_memory_quota_guard,
+            identity,
             priority,
             keyspace_id,
             task_id,
@@ -2267,14 +2374,24 @@ impl<E: Engine> Endpoint<E> {
         req: coppb::Request,
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
+        self.parse_and_handle_guarded_stream_request(req, peer)
+            .map(|mut chunk| chunk.consume())
+    }
+
+    /// Produces stream chunks with their byte reservations for the transport.
+    pub fn parse_and_handle_guarded_stream_request(
+        &self,
+        req: coppb::Request,
+        peer: Option<String>,
+    ) -> impl futures::stream::Stream<Item = MemoryTraceGuard<coppb::Response>> {
         let result_of_stream = self
             .parse_request_and_check_memory_locks(req, peer, true, DagPaging::Enabled, u64::MAX)
             .and_then(|r| self.handle_stream_request(r)); // Result<Stream<Resp, Error>, Error>
 
         futures::stream::once(futures::future::ready(result_of_stream))
             .try_flatten()
-            .or_else(|e| futures::future::ok(make_error_response(e)))
-            .map(|item: std::result::Result<_, ()>| item.unwrap())
+            .or_else(|e| futures::future::ok(make_error_response(e).into()))
+            .map(|item: std::result::Result<MemoryTraceGuard<coppb::Response>, ()>| item.unwrap())
     }
 
     pub fn handle_delegate_request(
@@ -2359,12 +2476,33 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
+    fn complete_scan() {
+        if let Some(request) = tikv_util::yatp_pool::cop_fairness::CopRequest::current() {
+            request.complete();
+        }
+    }
+
+    fn reserve_response(resp: &mut MemoryTraceGuard<coppb::Response>) -> Result<()> {
+        if let Some(request) = tikv_util::yatp_pool::cop_fairness::CopRequest::current() {
+            let capacity = resp.data.capacity() as u64;
+            if capacity > 0 {
+                let mut reservation = request.memory();
+                if !reservation.resize(capacity) {
+                    return Err(Error::MaxPendingTasksExceeded);
+                }
+                resp.hold_reservation(reservation);
+            }
+        }
+        Ok(())
+    }
+
     fn read_pool_spawn_with_memory_quota_check<F>(
         &self,
         allocated_bytes: usize,
         remote_dispatch_precharge_bytes: usize,
         future: F,
         request_memory_quota_guard: SharedOwnedAllocated,
+        identity: Option<super::CopIdentity>,
         priority: kvrpcpb::CommandPri,
         keyspace_id: u32,
         task_id: u64,
@@ -2373,6 +2511,27 @@ impl<E: Engine> Endpoint<E> {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let mut task_options = task_options;
+        if let (Some(c), Some(id)) = (self.read_pool.cop_fairness(), identity) {
+            match c.admit(
+                id.keyspace,
+                id.digest,
+                id.statement,
+                0,
+                self.read_pool
+                    .local_cop_limits(self.memory_quota.capacity() as u64),
+            ) {
+                Some(request) => {
+                    request_memory_quota_guard
+                        .lock()
+                        .unwrap()
+                        .attach_cop_memory(request.memory());
+                    task_options = task_options.with_cop_request(Some(request));
+                }
+                None if c.enforcing() => return Err(Error::MaxPendingTasksExceeded),
+                None => {}
+            }
+        }
         let request_memory_quota_bytes =
             allocated_bytes + remote_dispatch_precharge_bytes + mem::size_of_val(&future);
         request_memory_quota_guard
@@ -2727,6 +2886,12 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
 
     let mut storage_stats = Statistics::default();
     handler.collect_scan_statistics(&mut storage_stats);
+    if let Some(r) = tikv_util::yatp_pool::cop_fairness::CopRequest::current() {
+        r.finish_scan(
+            storage_stats.total_size as u64,
+            storage_stats.write.total_op_count() as u64,
+        );
+    }
     let scan_stats = RemoteCopScanStats {
         request_kind,
         processed_keys: storage_stats.write.processed_keys as u64,
@@ -4035,6 +4200,95 @@ mod tests {
     }
 
     #[test]
+    fn test_cop_fairness_unary_stream_and_store_batch_share_local_admission() {
+        use tikv_util::yatp_pool::cop_fairness::{CopFairnessConfig, CopFairnessMode};
+        let pool = build_yatp_read_pool(
+            &UnifiedReadPoolConfig {
+                min_thread_count: 1,
+                max_thread_count: 1,
+                keyspace_fairness: FairnessConfig {
+                    enabled: true,
+                    cop: CopFairnessConfig {
+                        mode: CopFairnessMode::Enforce,
+                        max_executing: 3,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            DummyReadPoolReporter,
+            BTreeEngine::default(),
+            None,
+        );
+        let endpoint = Endpoint::<BTreeEngine>::new(
+            &Config::default(),
+            pool.handle(),
+            ConcurrencyManager::new(1.into()),
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(SecurityManager::default()),
+        );
+        let handle = pool.handle();
+        let cop = handle.cop_fairness().unwrap();
+        let ctx = |digest| {
+            let mut tag = tipb::ResourceGroupTag::default();
+            tag.set_sql_digest(vec![digest; 32]);
+            let mut ctx = kvrpcpb::Context::default();
+            ctx.set_keyspace_id(1);
+            ctx.set_resource_group_tag(tag.write_to_bytes().unwrap());
+            ReqContext::new(
+                ctx,
+                vec![],
+                Duration::from_secs(30),
+                None,
+                None,
+                1.into(),
+                None,
+                None,
+            )
+        };
+        let ticket = cop
+            .admit(1, Some([1; 32]), None, 0, handle.local_cop_limits(u64::MAX))
+            .unwrap();
+        ticket.observe_scan(0, 40000);
+        let occupied = ticket.start().unwrap();
+        let unary = |digest| {
+            let mut r = ParseCopRequestResult::default_for_test(Box::new(|_, _| {
+                Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
+            }));
+            r.req_ctx = ctx(digest);
+            block_on(endpoint.handle_unary_request(r))
+        };
+        assert!(matches!(unary(1), Err(Error::MaxPendingTasksExceeded)));
+        unary(2).unwrap();
+        let stream = || {
+            let mut r = ParseCopRequestResult::default_for_test(Box::new(|_, _| {
+                Ok(StreamFixture::new(vec![Ok(coppb::Response::default())]).into_boxed())
+            }));
+            r.req_ctx = ctx(1);
+            block_on_stream(endpoint.handle_stream_request(r).unwrap()).collect::<Result<Vec<_>>>()
+        };
+        assert!(matches!(stream(), Err(Error::MaxPendingTasksExceeded)));
+        drop(occupied);
+        assert_eq!(stream().unwrap().len(), 1);
+        let mut batch = coppb::Request::default();
+        batch.set_context(ctx(3).context.clone());
+        for id in 1..=32 {
+            let mut child = coppb::StoreBatchTask::default();
+            child.set_task_id(id);
+            batch.mut_tasks().push(child);
+        }
+        let res = block_on(endpoint.parse_and_handle_unary_request(batch, None));
+        assert!(res.get_region_error().has_server_is_busy());
+        assert_eq!(res.get_batch_responses().len(), 32);
+        for (i, child) in res.get_batch_responses().iter().enumerate() {
+            assert_eq!(child.get_task_id(), i as u64 + 1);
+            assert!(child.get_region_error().has_server_is_busy());
+        }
+    }
+
+    #[test]
     fn test_full() {
         use std::sync::Mutex;
 
@@ -4854,8 +5108,7 @@ mod tests {
                     remote_dispatch_precharge_bytes: 0,
                     handler_builder,
                 })
-                .unwrap()
-                .map(|x| x.map(|x| x.into()));
+                .unwrap();
             thread::spawn(move || {
                 tx.send(
                     block_on_stream(resp_future_3)

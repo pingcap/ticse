@@ -1458,11 +1458,16 @@ pub struct FairnessConfig {
     /// keyspaces, so scheduling cost does not grow with the keyspace count.
     #[online_config(skip)]
     pub max_active_keyspaces: usize,
+    /// Adaptive per-keyspace Cop resource isolation. Roll out separately on
+    /// TiKV and HTTP workers.
+    #[online_config(skip)]
+    pub cop: yatp_pool::cop_fairness::CopFairnessConfig,
 }
 
 impl Default for FairnessConfig {
     fn default() -> Self {
         Self {
+            cop: Default::default(),
             enabled: false,
             max_read_cpu_ratio: 0.0,
             slice_precharge_us: 0,
@@ -1478,6 +1483,14 @@ impl FairnessConfig {
     /// Validates scheduling ranges without imposing a pool sizing or CPU gate
     /// policy.
     pub fn validate_scheduling(&self, prefix: &str) -> Result<(), Box<dyn Error>> {
+        if !self.cop.is_valid()
+            || (self.cop.mode != yatp_pool::cop_fairness::CopFairnessMode::Off && !self.enabled)
+        {
+            return Err(format!(
+                "{prefix}.cop requires valid budgets and an enabled keyspace-fair pool"
+            )
+            .into());
+        }
         if self.slice_precharge_us > MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US {
             return Err(format!(
                 "{prefix}.slice-precharge-us should be <= {}",

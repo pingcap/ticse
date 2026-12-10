@@ -277,6 +277,33 @@ pub struct MemoryLimiterGuard {
 }
 
 impl MemoryLimiterGuard {
+    /// Resize to exactly `total` bytes without releasing existing admission
+    /// needed by the target. Failed growth preserves the original charge;
+    /// shrinking and unchanged targets succeed even above capacity.
+    /// Payload owners must drop before reducing their charge.
+    pub fn try_resize_to(&mut self, total: u64) -> Result<(), u64> {
+        match total.cmp(&self.request) {
+            std::cmp::Ordering::Greater => {
+                let additional = self.limiter.acquire(total - self.request)?;
+                self.merge(additional);
+            }
+            std::cmp::Ordering::Less => {
+                self.limiter.release(self.request - total);
+                self.request = total;
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+        Ok(())
+    }
+
+    /// Take ownership of another guard's charge without releasing or
+    /// reacquiring quota. Both guards must share the same usage counter.
+    pub fn merge(&mut self, mut other: Self) {
+        assert!(Arc::ptr_eq(&self.limiter.used, &other.limiter.used));
+        self.request += other.request;
+        other.request = 0;
+    }
+
     /// Transfer part of this reservation without releasing or reacquiring
     /// quota.
     pub fn split(&mut self, bytes: u64) -> Self {
@@ -316,6 +343,7 @@ pub struct MemoryQuota {
 pub struct OwnedAllocated {
     allocated: usize,
     from: Arc<MemoryQuota>,
+    cop_memory: Option<crate::yatp_pool::cop_fairness::CopMemory>,
 }
 
 impl OwnedAllocated {
@@ -323,13 +351,25 @@ impl OwnedAllocated {
         Self {
             allocated: 0,
             from: target,
+            cop_memory: None,
         }
     }
 
     pub fn alloc(&mut self, bytes: usize) -> Result<(), MemoryQuotaExceeded> {
         self.from.alloc(bytes)?;
+        let total = (self.allocated + bytes) as u64;
+        if self.cop_memory.as_mut().is_some_and(|m| !m.resize(total)) {
+            self.from.free(bytes);
+            return Err(MemoryQuotaExceeded);
+        }
         self.allocated += bytes;
         Ok(())
+    }
+
+    /// Bind a new local Cop request before its first quota allocation.
+    pub fn attach_cop_memory(&mut self, memory: crate::yatp_pool::cop_fairness::CopMemory) {
+        debug_assert_eq!(self.allocated, 0);
+        self.cop_memory = Some(memory);
     }
 
     pub fn source(&self) -> &MemoryQuota {
@@ -346,6 +386,9 @@ impl OwnedAllocated {
         );
         self.from.free(bytes);
         self.allocated -= bytes;
+        if let Some(memory) = &mut self.cop_memory {
+            memory.resize(self.allocated as u64);
+        }
     }
 }
 
