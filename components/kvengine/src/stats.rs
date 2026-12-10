@@ -168,7 +168,8 @@ pub(crate) struct ShardStoreUsageStats {
     /// This shard's share of its keyspace IA size: IA row data plus columnar,
     /// vector index and FTS files.
     pub keyspace_ia_size: u64,
-    /// The files that make up `keyspace_ia_size`.
+    /// The files that make up `keyspace_ia_size`, kept only with keyspace
+    /// isolation.
     pub keyspace_ia_files: IaFileSizes,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
     pub(crate) engine_metrics: EngineMetricsStats,

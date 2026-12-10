@@ -823,18 +823,6 @@ impl IaManagerCore {
             .map_err(|_| Error::IaMgr("keyspace cache configs are already set".into()))
     }
 
-    /// Keyspace ID of the main queue that admits a new segment of
-    /// `keyspace_id`: itself with keyspace isolation, `SHARED_MAIN_QUEUE`
-    /// otherwise.
-    #[inline]
-    fn cache_keyspace_id(&self, keyspace_id: u32) -> u32 {
-        if self.keyspace_isolation_enabled() {
-            keyspace_id
-        } else {
-            SHARED_MAIN_QUEUE
-        }
-    }
-
     /// Offset in `read_at` are absolute offsets of the file.
     ///
     /// `cache_keyspace_id` is the keyspace of the file, which owns a newly
@@ -965,7 +953,12 @@ impl IaManagerCore {
         data: FileSegmentData,
     ) -> Result<()> {
         self.segments.set_segment_data(ident, data);
-        if let Err(err) = self.fifo.admit(ident, self.cache_keyspace_id(keyspace_id)) {
+        let queue_keyspace_id = if self.keyspace_isolation_enabled() {
+            keyspace_id
+        } else {
+            SHARED_MAIN_QUEUE
+        };
+        if let Err(err) = self.fifo.admit(ident, queue_keyspace_id) {
             self.segments.remove(ident);
             return Err(err);
         }

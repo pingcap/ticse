@@ -22,9 +22,8 @@ use std::{
 use kvengine::ia::manager::{KeyspaceCacheConfigs, KeyspaceCacheGroups};
 use pd_client::keyspace_config::KeyspaceConfigProvider;
 
-/// Keyspace meta config key written by the control plane.
-pub const KEYSPACE_CONFIG_IA_CACHE_RATIO: &str = "ia_cache_ratio";
 /// Keyspace meta config keys written by the control plane.
+pub const KEYSPACE_CONFIG_IA_CACHE_RATIO: &str = "ia_cache_ratio";
 const KEYSPACE_CONFIG_CLUSTER_ID: &str = "serverless_cluster_id";
 const KEYSPACE_CONFIG_IS_BRANCH: &str = "serverless_is_branch";
 const KEYSPACE_CONFIG_MAIN_CLUSTER_ID: &str = "serverless_main_cluster_id";

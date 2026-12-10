@@ -200,10 +200,6 @@ pub struct TikvServer {
     // is Some when config.cdc.enable.
     check_leader_worker: Option<Worker>,
     background_worker: Worker,
-    /// Keyspace config synced from PD, shared by every component that reads it.
-    /// `None` when neither `pd.watch-keyspace-config` nor IA keyspace isolation
-    /// is on.
-    keyspace_config_provider: Option<Arc<KeyspaceConfigProvider>>,
     io_rate_limiter: Arc<IoRateLimiter>,
     flow_controller: Arc<FlowController>,
     resource_controller: ResourceController,
@@ -411,16 +407,23 @@ impl TikvServer {
         // keyspace config take it from here instead of watching PD themselves.
         // IA keyspace isolation reads per-keyspace cache ratios from it, so it
         // turns the watch on as well.
-        let ia_keyspace_isolation = matches!(
-            raw_engines.kv.ia_ctx(),
-            kvengine::context::IaCtx::Enabled(ia_mgr, _) if ia_mgr.keyspace_isolation_enabled()
-        );
-        let watch_keyspace_config = config.pd.watch_keyspace_config || ia_keyspace_isolation;
-        let keyspace_config_provider = watch_keyspace_config.then(|| {
+        let ia_mgr_with_keyspace_isolation = match raw_engines.kv.ia_ctx() {
+            kvengine::context::IaCtx::Enabled(ia_mgr, _) if ia_mgr.keyspace_isolation_enabled() => {
+                Some(ia_mgr)
+            }
+            _ => None,
+        };
+        if config.pd.watch_keyspace_config || ia_mgr_with_keyspace_isolation.is_some() {
             let provider = Arc::new(KeyspaceConfigProvider::default());
             background_worker.spawn_async_task(provider.clone().run(pd_client.clone()));
-            provider
-        });
+            if let Some(ia_mgr) = ia_mgr_with_keyspace_isolation {
+                let configs = Arc::new(IaKeyspaceCacheConfigs::new(provider));
+                background_worker.spawn_async_task(configs.clone().run());
+                if let Err(err) = ia_mgr.set_keyspace_cache_configs(configs) {
+                    warn!("set IA keyspace cache configs failed"; "err" => ?err);
+                }
+            }
+        }
 
         let resolver =
             resolve::new_resolver(Arc::clone(&pd_client), &background_worker, router.clone());
@@ -537,7 +540,6 @@ impl TikvServer {
             env,
             check_leader_worker,
             background_worker,
-            keyspace_config_provider,
             io_rate_limiter,
             flow_controller: Arc::new(flow_controller),
             resource_controller,
@@ -569,7 +571,6 @@ impl TikvServer {
         let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
         self.init_cgroup_monitor();
-        self.init_ia_keyspace_cache_configs();
         self.run_server(server_config.clone());
         self.run_status_server(server_config);
         spawn_auto_dump_observer(
@@ -1376,27 +1377,6 @@ impl TikvServer {
                     last_memory_limit = memory_limit;
                 }
             });
-    }
-
-    /// Hands the keyspace config provider to IA as the source of per-keyspace
-    /// cache configs when IA keyspace isolation is on.
-    fn init_ia_keyspace_cache_configs(&mut self) {
-        let kvengine::context::IaCtx::Enabled(ia_mgr, _) = self.raw_engines.kv.ia_ctx() else {
-            return;
-        };
-        if !ia_mgr.keyspace_isolation_enabled() {
-            return;
-        }
-        let provider = self
-            .keyspace_config_provider
-            .clone()
-            .expect("IA keyspace isolation starts the keyspace config provider");
-        let configs = Arc::new(IaKeyspaceCacheConfigs::new(provider));
-        self.background_worker
-            .spawn_async_task(configs.clone().run());
-        if let Err(err) = ia_mgr.set_keyspace_cache_configs(configs) {
-            warn!("set IA keyspace cache configs failed"; "err" => ?err);
-        }
     }
 
     fn run_server(&mut self, server_config: Arc<VersionTrack<ServerConfig>>) {
