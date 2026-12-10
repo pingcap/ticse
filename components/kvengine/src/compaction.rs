@@ -9784,47 +9784,58 @@ impl CompactRunner {
     // The receive timeout is derived from pending work. Removing the entry
     // also removes its wakeup, including across Clear and reactivation.
     fn schedule_pending_compaction(&mut self) -> Option<StdInstant> {
-        while !self.is_full() {
-            let now = StdInstant::now();
-            let mut next_retry: Option<StdInstant> = None;
-            let mut highest: Option<(IdVer, f64)> = None;
-            let engine = &self.engine;
-            let running = &self.running;
-            let notified = &self.notified;
-            self.pending.retain(|&id_ver, task| {
-                let Ok(shard) = engine.get_shard_with_ver(id_ver.id, id_ver.ver) else {
-                    return false;
-                };
-                if !shard.ready_to_compact() {
-                    return false;
-                }
-                let Some(priority) = shard.get_compaction_priority() else {
-                    return false;
-                };
-                if !task.priority.same_operation(&priority) {
-                    task.retry = None;
-                }
-                task.priority = priority;
-                if running.contains_key(&id_ver) || notified.contains(&id_ver) {
-                    return true;
-                }
-                match &task.retry {
-                    Some(RemoteRetry::Backoff { next_send, .. }) if *next_send > now => {
-                        next_retry =
-                            Some(next_retry.map_or(*next_send, |next| next.min(*next_send)));
-                    }
-                    _ => {
-                        let score = task.priority.score();
-                        if highest.is_none_or(|(_, best)| score > best) {
-                            highest = Some((id_ver, score));
-                        }
-                    }
-                }
-                true
-            });
-            let Some((id_ver, _)) = highest else {
-                return next_retry;
+        let slots = self
+            .engine
+            .opts
+            .num_compactors
+            .saturating_sub(self.running.len());
+        if slots == 0 || self.pending.is_empty() {
+            return None;
+        }
+        let now = StdInstant::now();
+        let mut next_wakeup: Option<StdInstant> = None;
+        let mut candidates: Vec<(IdVer, f64)> = Vec::new();
+        let engine = &self.engine;
+        let running = &self.running;
+        let notified = &self.notified;
+        self.pending.retain(|&id_ver, task| {
+            let Ok(shard) = engine.get_shard_with_ver(id_ver.id, id_ver.ver) else {
+                return false;
             };
+            if !shard.ready_to_compact() {
+                return false;
+            }
+            let Some(priority) = shard.get_compaction_priority() else {
+                return false;
+            };
+            if !task.priority.same_operation(&priority) {
+                task.retry = None;
+            }
+            task.priority = priority;
+            if running.contains_key(&id_ver) || notified.contains(&id_ver) {
+                return true;
+            }
+            match &task.retry {
+                Some(RemoteRetry::Backoff { next_send, .. }) if *next_send > now => {
+                    next_wakeup = Some(next_wakeup.map_or(*next_send, |next| next.min(*next_send)));
+                }
+                _ => {
+                    let score = task.priority.score();
+                    if candidates.len() == slots {
+                        // More ready work remains if a selected shard cannot start.
+                        next_wakeup = Some(now);
+                        if score <= candidates.last().unwrap().1 {
+                            return true;
+                        }
+                        candidates.pop();
+                    }
+                    let pos = candidates.partition_point(|&(_, other)| other >= score);
+                    candidates.insert(pos, (id_ver, score));
+                }
+            }
+            true
+        });
+        for (id_ver, _) in candidates {
             let mut task = self.pending.remove(&id_ver).unwrap();
             if let Some((shard, priority)) = self.eligible_operation(id_ver) {
                 if !task.priority.same_operation(&priority) {
@@ -9836,13 +9847,14 @@ impl CompactRunner {
                             retry: None,
                         },
                     );
+                    next_wakeup = Some(now);
                     continue;
                 }
                 task.priority = priority;
                 self.spawn_compaction(shard, task);
             }
         }
-        None
+        if self.is_full() { None } else { next_wakeup }
     }
 
     fn is_full(&self) -> bool {
@@ -10297,6 +10309,65 @@ mod tests {
         assert!(b.get_property(MANUAL_MAJOR_COMPACTION).is_none());
         assert!(engine.comp_client.get_remote_compactors().is_empty());
         server_task.abort();
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_pending_compaction_selects_highest_ready_shards(#[case] pause_highest: bool) {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.num_compactors = 2;
+            });
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+
+        // Use the shard ID as its score so dispatch order is visible in task IDs.
+        for id in 2..=6 {
+            let mut snapshot = crate::test_engine::new_initial_cs(false);
+            snapshot.set_shard_id(id);
+            snapshot.mut_snapshot().mut_properties().set_shard_id(id);
+            engine
+                .ingest(crate::apply::ChangeSet::new(snapshot), true)
+                .unwrap();
+            let shard = engine.get_shard(id).unwrap();
+            store_bool(&shard.initial_flushed, true);
+            *shard.compaction_priority.wl() = Some(CompactionPriority::Major {
+                score: id as f64,
+                is_manual: true,
+            });
+            runner.enqueue(shard.id_ver(), None);
+        }
+
+        let delayed = IdVer::new(6, 1);
+        let highest = IdVer::new(5, 1);
+        let second = IdVer::new(4, 1);
+        let third = IdVer::new(3, 1);
+        runner.pending.get_mut(&delayed).unwrap().retry = Some(RemoteRetry::Backoff {
+            next_send: StdInstant::now() + Duration::from_secs(60),
+            backoff: ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(10), 5),
+            preferred: None,
+        });
+        if pause_highest {
+            // The final eligibility check rejects this shard after selection.
+            runner.paused_seq.insert(highest, u64::MAX);
+        }
+
+        let wakeup = runner.schedule_pending_compaction();
+        if pause_highest {
+            assert!(wakeup.is_some_and(|when| when <= StdInstant::now()));
+            assert_eq!(runner.running.len(), 1);
+            assert_eq!(runner.running[&second].task_id, 1);
+            assert_eq!(runner.schedule_pending_compaction(), None);
+            assert_eq!(runner.running[&third].task_id, 2);
+        } else {
+            assert_eq!(wakeup, None);
+            assert_eq!(runner.running[&highest].task_id, 1);
+            assert_eq!(runner.running[&second].task_id, 2);
+        }
+        assert_eq!(runner.running.len(), 2);
+        assert!(runner.pending.contains_key(&delayed));
+        assert!(runner.pending.contains_key(&IdVer::new(2, 1)));
     }
 
     #[test]
