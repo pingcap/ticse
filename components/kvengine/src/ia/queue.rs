@@ -394,8 +394,8 @@ struct S3Fifo {
     /// Shared with `S3FifoHandle` so the manager can persist it.
     reconciled_keyspace_queues: Arc<Mutex<ReconciledKeyspaceQueues>>,
     keyspace_cache_configs: Arc<OnceLock<Arc<dyn KeyspaceCacheConfigs>>>,
-    /// Groups of the last reconciliation. A promoted segment joins its
-    /// group's queue.
+    /// Groups applied last, by a reconcile or an admission. A promoted
+    /// segment joins its group's queue.
     cache_groups: Arc<KeyspaceCacheGroups>,
 }
 

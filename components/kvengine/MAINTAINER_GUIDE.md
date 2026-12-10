@@ -1766,7 +1766,10 @@ Why:
   so cloud_server groups them by the cluster IDs in keyspace meta and they
   share one main queue: its `ia_size` counts each shared file once, and it
   uses the ratio of the queue keyspace (the instance while it exists), since
-  branches must not set their own. The
+  branches must not set their own. A group is keyed by the instance's cluster
+  ID, so when its queue keyspace leaves, the queue and its cap move to the
+  group's new queue; an admission applies group changes before it picks a
+  queue. The
   node target is the wanted total clamped by disk-cap. Each keyspace keeps
   `min(wanted, current cap)`; the rest of the node target goes to keyspaces
   below their wanted capacity in proportion to their shortfall, so a ratio
@@ -1788,7 +1791,9 @@ Why:
   restored segments, and `Engine::open` attributes them from shard file lists
   after `load_shards` (orphans are removed) before restore finishes.
   Reconciliation waits for that restore and the first full keyspace list.
-  The IA manifest persists the keyspace caps. Before the first split after a
+  The IA manifest persists the keyspace caps and each group queue's cluster
+  ID, so a group whose queue keyspace left while the store was down still
+  takes its queue and cap. Before the first split after a
   restart, each keyspace queue is reset to its persisted cap, or to its cached
   bytes without one, so the 256-segment startup floor never counts as a kept
   share and a restart does not move shares between keyspaces.
