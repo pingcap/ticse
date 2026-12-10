@@ -13,7 +13,7 @@ concurrency:
 jobs:
   dev:
     name: Run random tests
-    runs-on: [self-hosted, cse, ci]
+    runs-on: [self-hosted, Linux]
     env:
       RUSTFLAGS: -Dwarnings
       FAIL_POINT: "1"

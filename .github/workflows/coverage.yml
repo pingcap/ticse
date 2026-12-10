@@ -13,7 +13,7 @@ concurrency:
 jobs:
   coverage-report:
     name: Generate Coverage Report
-    runs-on: [amd64, ci]
+    runs-on: [self-hosted, Linux]
     env:
       COVERAGE_BUCKET: ${{ vars.MINIO_COVERAGE_BUCKET }}
       COVERAGE_OBJECT_PREFIX: cse
