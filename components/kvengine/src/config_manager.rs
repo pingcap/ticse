@@ -12,6 +12,7 @@ use tikv_util::{
 };
 
 use crate::{
+    Engine,
     config::Config as KvEngineConfig,
     context::IaCtx,
     ia::{
@@ -20,6 +21,39 @@ use crate::{
     },
     options::Options,
 };
+
+/// Applies the DFS compaction route to the already-open engine.
+pub struct DfsConfigManager {
+    engine: Engine,
+}
+
+impl DfsConfigManager {
+    const REMOTE_COMPACTOR_ADDR: &str = "remote_compactor_addr";
+
+    /// Creates a manager for the running engine.
+    pub fn new(engine: Engine) -> Self {
+        Self { engine }
+    }
+}
+
+impl ConfigManager for DfsConfigManager {
+    fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
+        if let Some(ConfigValue::String(url)) = change.remove(Self::REMOTE_COMPACTOR_ADDR) {
+            self.engine.set_remote_compactor_addr(url);
+        }
+        Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        let mut accepted = ConfigChange::new();
+        if let Some((key, url @ ConfigValue::String(_))) =
+            change.get_key_value(Self::REMOTE_COMPACTOR_ADDR)
+        {
+            accepted.insert(key.clone(), url.clone());
+        }
+        accepted
+    }
+}
 
 pub struct KvEngineConfigManager {
     config: Arc<VersionTrack<KvEngineConfig>>,
