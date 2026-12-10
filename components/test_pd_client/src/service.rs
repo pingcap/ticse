@@ -1,6 +1,6 @@
 // Copyright 2023 PingCAP, Inc.
 
-use std::sync::Arc;
+use std::{convert::TryFrom, sync::Arc, time::Duration};
 
 use futures::executor::block_on;
 use kvproto::pdpb::*;
@@ -378,6 +378,85 @@ impl PdMocker for Service {
         Some(Ok(resp))
     }
 
+    fn set_global_gc_barrier(
+        &self,
+        req: &SetGlobalGcBarrierRequest,
+    ) -> Option<Result<SetGlobalGcBarrierResponse>> {
+        let mut resp = SetGlobalGcBarrierResponse::default();
+        resp.set_header(self.header());
+        let ttl = Duration::from_secs(u64::try_from(req.get_ttl_seconds()).unwrap_or_default());
+        match block_on(self.inner.set_global_gc_barrier(
+            req.get_barrier_id().to_owned(),
+            req.get_barrier_ts().into(),
+            ttl,
+        )) {
+            Ok(ts) => {
+                let barrier = resp.mut_new_barrier_info();
+                barrier.set_barrier_id(req.get_barrier_id().to_owned());
+                barrier.set_barrier_ts(ts.into_inner());
+                barrier.set_ttl_seconds(req.get_ttl_seconds());
+            }
+            Err(ClientError::Incompatible) => return None,
+            Err(e @ ClientError::ClusterNotBootstrapped(_)) => {
+                set_error_header(resp.mut_header(), &e, ErrorType::NotBootstrapped);
+            }
+            Err(e) => set_error_header(resp.mut_header(), &e, ErrorType::Unknown),
+        }
+        Some(Ok(resp))
+    }
+
+    fn update_service_gc_safe_point(
+        &self,
+        req: &UpdateServiceGcSafePointRequest,
+    ) -> Option<Result<UpdateServiceGcSafePointResponse>> {
+        let mut resp = UpdateServiceGcSafePointResponse::default();
+        resp.set_header(self.header());
+        if !self.inner.is_cluster_bootstrapped().unwrap() {
+            let err = ClientError::ClusterNotBootstrapped(resp.get_header().get_cluster_id());
+            set_error_header(resp.mut_header(), &err, ErrorType::NotBootstrapped);
+            return Some(Ok(resp));
+        }
+        let service_id = match std::str::from_utf8(req.get_service_id()) {
+            Ok(id) => id.to_owned(),
+            Err(err) => {
+                set_error_header(
+                    resp.mut_header(),
+                    &tikv_util::box_err!(err),
+                    ErrorType::InvalidValue,
+                );
+                return Some(Ok(resp));
+            }
+        };
+        let ttl = Duration::from_secs(u64::try_from(req.get_ttl()).unwrap_or_default());
+        match self
+            .inner
+            .update_service_gc_safe_point(service_id, req.get_safe_point().into(), ttl)
+        {
+            Ok(min_safe_point) => resp.set_min_safe_point(min_safe_point),
+            Err(ClientError::UnsafeServiceGcSafePoint {
+                current_minimal, ..
+            }) => resp.set_min_safe_point(current_minimal.into_inner()),
+            Err(e) => return Some(Err(e.to_string())),
+        }
+        let service_id = if req.get_service_id() == b"native_br"
+            && self.inner.global_gc_barrier("native_br").is_some()
+        {
+            b"gc_worker".to_vec()
+        } else {
+            self.inner
+                .get_gc_service_safe_points()
+                .into_iter()
+                .min_by_key(|point| point.safe_point)
+                .map_or_else(
+                    || req.get_service_id().to_vec(),
+                    |point| point.service.into_bytes(),
+                )
+        };
+        resp.set_service_id(service_id);
+        resp.set_ttl(req.get_ttl());
+        Some(Ok(resp))
+    }
+
     fn get_operator(&self, req: &GetOperatorRequest) -> Option<Result<GetOperatorResponse>> {
         let resp = match self.inner.get_operator(req.get_region_id()) {
             Ok(mut resp) => {
@@ -392,5 +471,67 @@ impl PdMocker for Service {
             }
         };
         Some(Ok(resp))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_update_service_gc_safe_point_checks_bootstrap_and_reports_minimum_service() {
+        let pd = Arc::new(TestPdClient::new(1, false));
+        let service = Service::new(pd.clone());
+        let mut req = UpdateServiceGcSafePointRequest::default();
+        req.set_service_id(b"native_br".to_vec());
+        req.set_safe_point(60);
+        req.set_ttl(60);
+
+        let resp = service.update_service_gc_safe_point(&req).unwrap().unwrap();
+        assert_eq!(
+            resp.get_header().get_error().get_type(),
+            ErrorType::NotBootstrapped
+        );
+        assert!(
+            pd.get_gc_service_safe_points()
+                .iter()
+                .all(|point| point.service != "native_br")
+        );
+
+        pd.set_bootstrap(true);
+        pd.set_gc_safe_point(50).unwrap();
+
+        // On legacy Starter PD (without SetGlobalGCBarrier), legacy native_br updates
+        // the legacy service safe point table.
+        pd.set_global_gc_barrier_unimplemented(true);
+        let resp = service.update_service_gc_safe_point(&req).unwrap().unwrap();
+        assert!(!resp.get_header().has_error());
+        assert_eq!(resp.get_min_safe_point(), 50);
+        assert_eq!(resp.get_service_id(), b"gc_worker");
+
+        req.set_service_id(b"other".to_vec());
+        req.set_safe_point(40);
+        let resp = service.update_service_gc_safe_point(&req).unwrap().unwrap();
+        assert!(!resp.get_header().has_error());
+        assert_eq!(resp.get_min_safe_point(), 50);
+        assert_eq!(resp.get_service_id(), b"gc_worker");
+
+        // On Nextgen PD, legacy native_br shares admission with the global GC barrier.
+        pd.set_global_gc_barrier_unimplemented(false);
+        pd.set_tso_window_floor(Some(70));
+        req.set_service_id(b"native_br".to_vec());
+        req.set_safe_point(60);
+        let resp = service.update_service_gc_safe_point(&req).unwrap().unwrap();
+        assert!(!resp.get_header().has_error());
+        assert_eq!(resp.get_min_safe_point(), 70);
+        assert_eq!(resp.get_service_id(), b"gc_worker");
+        assert!(pd.global_gc_barrier("native_br").is_none());
+
+        req.set_safe_point(80);
+        let resp = service.update_service_gc_safe_point(&req).unwrap().unwrap();
+        assert!(!resp.get_header().has_error());
+        assert_eq!(resp.get_min_safe_point(), 80);
+        assert_eq!(resp.get_service_id(), b"gc_worker");
+        assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, 80);
     }
 }

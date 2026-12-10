@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    convert::TryInto,
+    convert::{TryFrom, TryInto},
     fmt,
     sync::{
         Arc,
@@ -60,15 +60,60 @@ pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
 const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
 
-fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
-    match err {
-        grpcio::Error::RpcFailure(status)
-            if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED =>
-        {
-            Error::Incompatible
-        }
-        err => Error::Grpc(err),
+fn ttl_to_seconds_ceil(ttl: Duration) -> i64 {
+    let secs = ttl
+        .as_secs()
+        .saturating_add(u64::from(ttl.subsec_nanos() != 0));
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+fn map_unimplemented_grpc_error(err: grpcio::Error) -> Error {
+    let err = Error::Grpc(err);
+    if grpc_error_is_unimplemented(&err) {
+        Error::Incompatible
+    } else {
+        err
     }
+}
+
+fn decode_set_global_gc_barrier_response(
+    resp: &pdpb::SetGlobalGcBarrierResponse,
+    expected_barrier_id: &str,
+    requested: TimeStamp,
+) -> Result<TimeStamp> {
+    let header = resp.get_header();
+    let err = header.get_error();
+    if header.has_error() && err.get_type() == ErrorType::Unknown {
+        let message = err.get_message();
+        if message.contains("[PD:gc:ErrGlobalGCBarrierTSUnsafe]") {
+            return Err(Error::UnsafeGlobalGcBarrier {
+                requested,
+                message: message.to_owned(),
+            });
+        }
+        if message.contains("[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint]") {
+            return Err(Error::GlobalGcBarrierBehindTxnSafePoint {
+                requested,
+                message: message.to_owned(),
+            });
+        }
+    }
+
+    check_resp_header(header)?;
+    if !resp.has_new_barrier_info() {
+        return Err(box_err!(
+            "set_global_gc_barrier response lacks new_barrier_info"
+        ));
+    }
+    let info = resp.get_new_barrier_info();
+    if info.get_barrier_id() != expected_barrier_id {
+        return Err(box_err!(
+            "set_global_gc_barrier response barrier_id mismatch: expected {:?}, got {:?}",
+            expected_barrier_id,
+            info.get_barrier_id()
+        ));
+    }
+    Ok(TimeStamp::from(info.get_barrier_ts()))
 }
 
 /// Owns cancellation as well as transport decoding. Dropping a pending
@@ -93,7 +138,7 @@ impl futures::Stream for GcStatesReceiver {
         match std::pin::Pin::new(&mut self.0).poll_next(cx) {
             Poll::Ready(Some(Ok(response))) => Poll::Ready(Some(decode_gc_states(response))),
             Poll::Ready(Some(Err(error))) => {
-                Poll::Ready(Some(Err(map_get_all_keyspaces_gc_states_error(error))))
+                Poll::Ready(Some(Err(map_unimplemented_grpc_error(error))))
             }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
@@ -124,17 +169,6 @@ fn decode_gc_states(
             }
         })
         .collect()
-}
-
-fn map_load_keyspace_by_id_error(err: grpcio::Error) -> Error {
-    match err {
-        grpcio::Error::RpcFailure(status)
-            if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED =>
-        {
-            Error::Incompatible
-        }
-        err => Error::Grpc(err),
-    }
 }
 
 fn should_fallback_to_get_all_keyspaces(err: &Error) -> bool {
@@ -417,7 +451,7 @@ impl RpcClient {
                 let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
                 keyspace_client.load_keyspace_by_id_opt(&req, option)
             },
-            map_load_keyspace_by_id_error,
+            map_unimplemented_grpc_error,
         )?;
         if resp.get_header().has_error()
             && resp.get_header().get_error().get_type() == ErrorType::EntryNotFound
@@ -1336,7 +1370,7 @@ impl PdClient for RpcClient {
                 inner
                     .client_stub
                     .watch_gc_states_opt(&req, inner.target_info().call_option())
-                    .map_err(map_get_all_keyspaces_gc_states_error)?
+                    .map_err(map_unimplemented_grpc_error)?
             };
             Ok(Box::pin(GcStatesReceiver(receiver)) as crate::GcStatesStream)
         })
@@ -1364,9 +1398,7 @@ impl PdClient for RpcClient {
                     })
             };
             Box::pin(async move {
-                let resp = handler
-                    .await
-                    .map_err(map_get_all_keyspaces_gc_states_error)?;
+                let resp = handler.await.map_err(map_unimplemented_grpc_error)?;
                 PD_REQUEST_HISTOGRAM_VEC
                     .with_label_values(&["get_all_keyspaces_gc_states"])
                     .observe(duration_to_sec(start_time.saturating_elapsed()));
@@ -1467,6 +1499,38 @@ impl PdClient for RpcClient {
             }) as PdFuture<_>
         };
 
+        self.pd_client
+            .request(req, executor, LEADER_CHANGE_RETRY)
+            .execute()
+    }
+
+    fn set_global_gc_barrier(
+        &self,
+        barrier_id: String,
+        barrier_ts: TimeStamp,
+        ttl: Duration,
+    ) -> PdFuture<TimeStamp> {
+        let begin = Instant::now();
+        let mut req = pdpb::SetGlobalGcBarrierRequest::default();
+        req.set_header(self.header());
+        req.set_barrier_id(barrier_id);
+        req.set_barrier_ts(barrier_ts.into_inner());
+        req.set_ttl_seconds(ttl_to_seconds_ceil(ttl));
+        let executor = move |client: &Client, req: pdpb::SetGlobalGcBarrierRequest| {
+            let handler = {
+                let inner = client.inner.rl();
+                inner
+                    .client_stub
+                    .set_global_gc_barrier_async_opt(&req, call_option_inner(&inner))
+            };
+            Box::pin(async move {
+                let resp = handler?.await.map_err(map_unimplemented_grpc_error)?;
+                PD_REQUEST_HISTOGRAM_VEC
+                    .with_label_values(&["set_global_gc_barrier"])
+                    .observe(duration_to_sec(begin.saturating_elapsed()));
+                decode_set_global_gc_barrier_response(&resp, req.get_barrier_id(), barrier_ts)
+            }) as PdFuture<_>
+        };
         self.pd_client
             .request(req, executor, LEADER_CHANGE_RETRY)
             .execute()
@@ -2010,9 +2074,142 @@ impl PdClient for RpcClient {
 
 #[cfg(test)]
 mod tests {
+    use error_code::ErrorCodeExt;
     use grpcio::{Error as GrpcError, RpcStatus, RpcStatusCode};
 
     use super::*;
+
+    #[test]
+    fn test_global_gc_barrier_ttl_rounds_up_and_saturates() {
+        for (ttl, expected) in [
+            (Duration::ZERO, 0),
+            (Duration::from_millis(1), 1),
+            (Duration::new(1, 1), 2),
+            (Duration::from_secs(12 * 60 * 60), 43200),
+            (Duration::MAX, i64::MAX),
+        ] {
+            assert_eq!(ttl_to_seconds_ceil(ttl), expected);
+        }
+    }
+
+    #[test]
+    fn test_map_unimplemented_grpc_error() {
+        let status = |code| GrpcError::RpcFailure(RpcStatus::new(code));
+        let err = map_unimplemented_grpc_error(status(RpcStatusCode::UNIMPLEMENTED));
+        assert!(matches!(err, Error::Incompatible));
+        assert!(!err.retryable());
+        assert_eq!(err.error_code(), error_code::pd::INCOMPATIBLE);
+
+        for code in [RpcStatusCode::UNAVAILABLE, RpcStatusCode::UNKNOWN] {
+            let err = map_unimplemented_grpc_error(status(code));
+            assert!(matches!(&err, Error::Grpc(GrpcError::RpcFailure(s)) if s.code() == code));
+            assert!(err.retryable());
+        }
+    }
+
+    #[test]
+    fn test_global_gc_barrier_decodes_header_before_payload() {
+        let requested = TimeStamp::from(42);
+        let mut resp = pdpb::SetGlobalGcBarrierResponse::default();
+        resp.mut_header().set_cluster_id(11);
+
+        resp.mut_header()
+            .mut_error()
+            .set_type(ErrorType::NotBootstrapped);
+        assert!(matches!(
+            decode_set_global_gc_barrier_response(&resp, "native_br", requested),
+            Err(Error::ClusterNotBootstrapped(11))
+        ));
+        resp.mut_header()
+            .mut_error()
+            .set_message("[PD:gc:ErrGlobalGCBarrierTSUnsafe]".to_owned());
+        resp.mut_header()
+            .mut_error()
+            .set_type(ErrorType::IncompatibleVersion);
+        assert!(matches!(
+            decode_set_global_gc_barrier_response(&resp, "native_br", requested),
+            Err(Error::Incompatible)
+        ));
+
+        resp.mut_header().mut_error().set_type(ErrorType::Unknown);
+        let unsafe_message = "[PD:gc:ErrGlobalGCBarrierTSUnsafe] unsafe timestamp";
+        resp.mut_header()
+            .mut_error()
+            .set_message(unsafe_message.to_owned());
+        let err = decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap_err();
+        match &err {
+            Error::UnsafeGlobalGcBarrier {
+                requested: ts,
+                message,
+            } => {
+                assert_eq!(*ts, requested);
+                assert_eq!(message, unsafe_message);
+            }
+            _ => panic!("unexpected error: {:?}", err),
+        }
+        assert!(!err.retryable());
+        assert_eq!(
+            err.error_code(),
+            error_code::pd::STALE_SERVICE_GC_SAFE_POINT
+        );
+
+        let behind_message = "[PD:gc:ErrGlobalGCBarrierTSBehindTxnSafePoint] behind txn safe point";
+        resp.mut_header()
+            .mut_error()
+            .set_message(behind_message.to_owned());
+        let err = decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap_err();
+        assert!(matches!(
+            &err,
+            Error::GlobalGcBarrierBehindTxnSafePoint { requested: ts, message }
+                if *ts == requested && message == behind_message
+        ));
+        assert!(!err.retryable());
+        assert_eq!(
+            err.error_code(),
+            error_code::pd::STALE_SERVICE_GC_SAFE_POINT
+        );
+
+        resp.mut_header()
+            .mut_error()
+            .set_message("unknown".to_owned());
+        let err = decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap_err();
+        assert!(matches!(err, Error::Other(_)));
+        assert!(!err.retryable());
+        assert!(err.to_string().contains("unknown"));
+
+        resp.mut_header().clear_error();
+        let err = decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap_err();
+        assert!(err.to_string().contains("lacks new_barrier_info"));
+        let info = resp.mut_new_barrier_info();
+        info.set_barrier_id("native_br".to_owned());
+        info.set_barrier_ts(43);
+        assert_eq!(
+            decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap(),
+            TimeStamp::from(43)
+        );
+    }
+
+    #[test]
+    fn test_global_gc_barrier_requires_matching_id_for_zero_timestamp() {
+        let mut resp = pdpb::SetGlobalGcBarrierResponse::default();
+        resp.set_new_barrier_info(pdpb::GlobalGcBarrierInfo::default());
+        let requested = TimeStamp::zero();
+
+        for wrong_id in ["", "other"] {
+            resp.mut_new_barrier_info()
+                .set_barrier_id(wrong_id.to_owned());
+            let err =
+                decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap_err();
+            assert!(err.to_string().contains("response barrier_id mismatch"));
+        }
+
+        resp.mut_new_barrier_info()
+            .set_barrier_id("native_br".to_owned());
+        assert_eq!(
+            decode_set_global_gc_barrier_response(&resp, "native_br", requested).unwrap(),
+            TimeStamp::zero()
+        );
+    }
 
     #[test]
     fn test_gc_watch_decodes_order_and_rejects_response_errors() {
@@ -2070,62 +2267,6 @@ mod tests {
             },
         );
         assert_eq!(req.get_approximate_ia_kv_size(), 100);
-    }
-
-    #[test]
-    fn test_get_all_keyspaces_gc_states_unimplemented_is_incompatible() {
-        let err = GrpcError::RpcFailure(RpcStatus::with_message(
-            RpcStatusCode::UNIMPLEMENTED,
-            "unknown method GetAllKeyspacesGCStates".to_owned(),
-        ));
-
-        assert!(matches!(
-            map_get_all_keyspaces_gc_states_error(err),
-            Error::Incompatible
-        ));
-    }
-
-    #[test]
-    fn test_get_all_keyspaces_gc_states_keeps_other_grpc_errors() {
-        let err = GrpcError::RpcFailure(RpcStatus::with_message(
-            RpcStatusCode::UNAVAILABLE,
-            "temporary unavailable".to_owned(),
-        ));
-
-        match map_get_all_keyspaces_gc_states_error(err) {
-            Error::Grpc(GrpcError::RpcFailure(status)) => {
-                assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
-            }
-            err => panic!("unexpected error: {:?}", err),
-        }
-    }
-
-    #[test]
-    fn test_load_keyspace_by_id_unimplemented_is_incompatible() {
-        let err = GrpcError::RpcFailure(RpcStatus::with_message(
-            RpcStatusCode::UNIMPLEMENTED,
-            "unknown method LoadKeyspaceByID".to_owned(),
-        ));
-
-        assert!(matches!(
-            map_load_keyspace_by_id_error(err),
-            Error::Incompatible
-        ));
-    }
-
-    #[test]
-    fn test_load_keyspace_by_id_keeps_other_grpc_errors() {
-        let err = GrpcError::RpcFailure(RpcStatus::with_message(
-            RpcStatusCode::UNAVAILABLE,
-            "temporary unavailable".to_owned(),
-        ));
-
-        match map_load_keyspace_by_id_error(err) {
-            Error::Grpc(GrpcError::RpcFailure(status)) => {
-                assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
-            }
-            err => panic!("unexpected error: {:?}", err),
-        }
     }
 
     #[test]
