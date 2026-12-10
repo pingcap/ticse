@@ -742,14 +742,25 @@ impl S3Fifo {
         target_total: i64,
         shrink_step: i64,
     ) {
-        // A restored queue's cap is its cached bytes raised to the startup
-        // floor. Before the first split after a restart, reset it to the
-        // persisted cap, or to the cached bytes without one, so the floor
-        // never counts as a kept share.
-        if self.queue_state.keyspace_targets.is_none() {
-            let persisted_caps = self.reconciled_keyspace_caps.lock().unwrap().clone();
+        let first_reconcile = self.queue_state.keyspace_targets.is_none();
+        let mut persisted_caps = HashMap::new();
+        if first_reconcile {
+            persisted_caps = self.reconciled_keyspace_caps.lock().unwrap().clone();
             for &keyspace_id in persisted_caps.keys() {
                 self.queue_state.ensure_keyspace_queue(keyspace_id, 0);
+            }
+        }
+        let merges = self.regroup_keyspace_queues(groups);
+        // A restored queue's cap is its cached bytes raised to the startup
+        // floor. Before the first split after a restart, reset it to the
+        // persisted caps of the queues merged into it, or to the cached bytes
+        // without any, so the floor never counts as a kept share.
+        if first_reconcile {
+            for (from, to) in merges {
+                if let Some(cap) = persisted_caps.remove(&from) {
+                    let to_cap = persisted_caps.entry(to).or_default();
+                    *to_cap = to_cap.saturating_add(cap);
+                }
             }
             for (keyspace_id, queue) in &self.queue_state.main_queues {
                 if *keyspace_id == SHARED_MAIN_QUEUE {
@@ -762,16 +773,15 @@ impl S3Fifo {
                 queue.cap.store(cap, Ordering::Relaxed);
             }
         }
-        // Regroup after the reset, so a merged queue brings its reset cap.
-        self.regroup_keyspace_queues(groups);
         let targets = split_keyspace_caps(&self.keyspace_caps(), wanted, target_total);
         self.set_keyspace_targets(&targets, shrink_step);
     }
 
     /// Merges each keyspace queue into the queue its group uses now, without
     /// eviction. Restored segments join the queue of their shard's keyspace,
-    /// and a group's queue ID changes when its queue keyspace leaves.
-    fn regroup_keyspace_queues(&mut self, groups: Arc<KeyspaceCacheGroups>) {
+    /// and a group's queue ID changes when its queue keyspace leaves. Returns
+    /// the merged `(from, to)` queue IDs.
+    fn regroup_keyspace_queues(&mut self, groups: Arc<KeyspaceCacheGroups>) -> Vec<(u32, u32)> {
         let previous_groups = std::mem::replace(&mut self.cache_groups, groups);
         let merges: Vec<(u32, u32)> = self
             .queue_state
@@ -783,13 +793,14 @@ impl S3Fifo {
                 (target != queue_id).then_some((queue_id, target))
             })
             .collect();
-        for (from, to) in merges {
+        for &(from, to) in &merges {
             info!("merge IA keyspace queue into its cache group"; "from" => from, "to" => to);
             self.queue_state.merge_main_queue(from, to);
             let label = from.to_string();
             let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE.remove_label_values(&[&label]);
             let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY.remove_label_values(&[&label]);
         }
+        merges
     }
 
     /// Queue that the segments of queue `queue_id` belong to now. A former
@@ -2485,6 +2496,28 @@ mod tests {
         fifo.reconcile_keyspace_caps(groups, &wanted, 1001, 50);
         assert_eq!(fifo.keyspace_caps(), HashMap::from([(1, 900), (3, 101)]));
         assert!(fifo.queue_state.main_queues[&1].get(restored).is_some());
+    }
+
+    #[test]
+    fn test_restart_keeps_group_share_when_branch_queue_has_no_persisted_cap() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
+        // Branch 2 cached into group queue 1, so only queue 1 has a persisted
+        // cap. After the restart the branch's own files come back to queue 2.
+        *fifo.reconciled_keyspace_caps.lock().unwrap() = HashMap::from([(1, 800), (3, 200)]);
+        let restored = [keyspace_ident(1, 0), keyspace_ident(2, 0)];
+        for ident in restored {
+            ctx.set_segment_data_for_test(ident, FileSegmentData::InStore);
+        }
+        fifo.restore_keyspaces(vec![(restored[0], Some(1)), (restored[1], Some(2))]);
+
+        // The branch's bytes are already in the group's cap, so keyspace 3
+        // keeps its share on a full node.
+        let groups = cache_groups(&[(1, 1), (2, 1)], &[(1, "100")]);
+        let wanted = HashMap::from([(1, 1100), (3, 200)]);
+        fifo.reconcile_keyspace_caps(groups, &wanted, 1000, 50);
+        assert_eq!(fifo.keyspace_caps(), HashMap::from([(1, 800), (3, 200)]));
     }
 
     #[test]
