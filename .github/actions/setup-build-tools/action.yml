@@ -24,7 +24,7 @@ runs:
           sudo -n apt-get update
           sudo -n --preserve-env=DEBIAN_FRONTEND apt-get install -y --no-install-recommends \
             build-essential cmake gcc-12 g++-12 libclang-dev libssl-dev lld \
-            pkg-config protobuf-compiler python3-venv
+            pkg-config protobuf-compiler
           cc=gcc-12
           cxx=g++-12
         fi
@@ -36,6 +36,9 @@ runs:
     - name: Configure Lindera cache
       shell: bash
       run: |
-        cache_dir="$RUNNER_TEMP/lindera-cache"
-        mkdir -p "$cache_dir"
+        cache_dir="${LINDERA_CACHE:-/opt/lindera-cache}"
+        if [[ ! -d "$cache_dir" || ! -w "$cache_dir" || ! -x "$cache_dir" ]]; then
+          cache_dir="$RUNNER_TEMP/lindera-cache"
+          mkdir -p "$cache_dir"
+        fi
         printf 'LINDERA_CACHE=%s\n' "$cache_dir" >> "$GITHUB_ENV"
