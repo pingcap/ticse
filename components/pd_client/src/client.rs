@@ -1196,9 +1196,19 @@ impl PdClient for RpcClient {
 
     fn store_heartbeat(
         &self,
+        stats: pdpb::StoreStats,
+        store_report: Option<pdpb::StoreReport>,
+        dr_autosync_status: Option<StoreDrAutoSyncStatus>,
+    ) -> PdFuture<pdpb::StoreHeartbeatResponse> {
+        self.store_heartbeat_with_columnar(stats, store_report, dr_autosync_status, None)
+    }
+
+    fn store_heartbeat_with_columnar(
+        &self,
         mut stats: pdpb::StoreStats,
         store_report: Option<pdpb::StoreReport>,
         dr_autosync_status: Option<StoreDrAutoSyncStatus>,
+        columnar_sync: Option<pdpb::ColumnarSyncReport>,
     ) -> PdFuture<pdpb::StoreHeartbeatResponse> {
         let timer = Instant::now();
 
@@ -1213,6 +1223,9 @@ impl PdClient for RpcClient {
         }
         if let Some(status) = dr_autosync_status {
             req.set_dr_autosync_status(status);
+        }
+        if let Some(columnar_sync) = columnar_sync {
+            req.set_columnar_sync(columnar_sync);
         }
         let executor = move |client: &Client, req: pdpb::StoreHeartbeatRequest| {
             let feature_gate = client.feature_gate.clone();

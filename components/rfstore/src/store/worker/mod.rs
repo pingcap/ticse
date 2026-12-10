@@ -2,6 +2,7 @@
 // Modifications Copyright 2025 PingCAP, Inc.
 
 mod check_leader;
+mod columnar_sync;
 mod disk_checker;
 mod gc;
 mod gc_states;

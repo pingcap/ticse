@@ -180,6 +180,12 @@ pub enum PdTask {
         store_info: StoreInfo,
         send_detailed_report: bool,
     },
+    /// The store heartbeat RPC that carried `report_id` finished.
+    /// `None` means that heartbeat did not include a columnar snapshot.
+    ColumnarSyncRpcDone {
+        report_id: Option<[u8; 16]>,
+        ok: bool,
+    },
     ReportBatchSplit {
         regions: Vec<metapb::Region>,
     },
@@ -677,6 +683,9 @@ impl Display for PdTask {
             ),
             PdTask::StoreHeartbeat { ref stats, .. } => {
                 write!(f, "store heartbeat stats: {:?}", stats)
+            }
+            PdTask::ColumnarSyncRpcDone { report_id, ok } => {
+                write!(f, "columnar sync rpc done ok={} id={:?}", ok, report_id)
             }
             PdTask::ReportBatchSplit { ref regions } => write!(f, "report split {:?}", regions),
             PdTask::ValidatePeer {
@@ -1287,6 +1296,7 @@ pub struct PdRunner {
     _health_controller: HealthController,
 
     split_validator: SplitValidator,
+    columnar_outbox: super::columnar_sync::ColumnarSyncOutbox,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -1635,6 +1645,7 @@ impl PdRunner {
             _health_controller: health_controller,
 
             split_validator,
+            columnar_outbox: super::columnar_sync::ColumnarSyncOutbox::default(),
         }
     }
 
@@ -2268,6 +2279,9 @@ impl PdRunner {
         store_info: Option<StoreInfo>,
         _send_detailed_report: bool,
     ) {
+        // Fake heartbeats pass `store_info = None` and still reach the RPC.
+        // They must not take or clear a columnar snapshot.
+        let real_heartbeat = store_info.is_some();
         let now = UnixSecs::now();
         // If `store_info` is None, the given store heartbeat is fake. Keep
         // peer deltas and CPU records untouched so the next real heartbeat
@@ -2427,7 +2441,24 @@ impl PdRunner {
 
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
-        let resp = self.pd_client.store_heartbeat(stats, optional_report, None);
+        // After the capacity == 0 and engine-size early returns above. A return
+        // before this point must not take the active map.
+        let columnar_sync = if real_heartbeat {
+            self.columnar_outbox
+                .attach(&self.kv.core.columnar_sync_bytes)
+        } else {
+            None
+        };
+        let sent_report_id = columnar_sync
+            .as_ref()
+            .and_then(super::columnar_sync::report_id_bytes);
+        let resp = self.pd_client.store_heartbeat_with_columnar(
+            stats,
+            optional_report,
+            None,
+            columnar_sync,
+        );
+        let columnar_scheduler = self.scheduler.clone();
         let liveness_refresh = self.take_cold_store_liveness_refresh().map(|grace_period| {
             (
                 self.pd_client.clone(),
@@ -2440,7 +2471,7 @@ impl PdRunner {
             .as_ref()
             .map(|_| self.cold_store_liveness_refreshing.clone());
         let f = async move {
-            match resp.await {
+            let ok = match resp.await {
                 Ok(_resp) => {
                     if let Some(dfs_measure) = dfs_measure {
                         dfs_measure.acknowledge();
@@ -2466,10 +2497,21 @@ impl PdRunner {
                             ),
                         }
                     }
+                    true
                 }
                 Err(e) => {
                     error!("store heartbeat failed"; "err" => ?e);
+                    false
                 }
+            };
+            if columnar_scheduler
+                .schedule(PdTask::ColumnarSyncRpcDone {
+                    report_id: sent_report_id,
+                    ok,
+                })
+                .is_err()
+            {
+                warn!("failed to deliver columnar sync heartbeat result");
             }
             if let Some(refreshing) = liveness_refreshing {
                 refreshing.store(false, Ordering::Release);
@@ -3682,6 +3724,9 @@ impl Runnable for PdRunner {
                 store_info,
                 send_detailed_report,
             } => self.handle_store_heartbeat(stats, Some(store_info), send_detailed_report),
+            PdTask::ColumnarSyncRpcDone { report_id, ok } => {
+                self.columnar_outbox.on_rpc_done(report_id, ok);
+            }
             PdTask::ReportBatchSplit { regions } => self.handle_report_batch_split(regions),
             PdTask::ValidatePeer { region, peer } => self.handle_validate_peer(region, peer),
             PdTask::ReadStats { read_stats } => self.handle_read_stats(read_stats),
