@@ -816,6 +816,14 @@ impl S3Fifo {
             let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE.remove_label_values(&[&label]);
             let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY.remove_label_values(&[&label]);
         }
+        // Small-queue entries move along too, or a later promotion would follow
+        // a stale ID into the queue of a keyspace that reuses it.
+        let moved_to: HashMap<u32, u32> = merges.iter().copied().collect();
+        for meta in self.queue_state.small_queue.items.values_mut() {
+            if let Some(&to) = moved_to.get(&meta.keyspace_id) {
+                meta.keyspace_id = to;
+            }
+        }
         merges
     }
 
@@ -2429,6 +2437,32 @@ mod tests {
         admit_keyspace_segment(&mut fifo, &ctx, 8, keyspace_ident(8, 0));
         assert!(fifo.queue_state.main_queues[&7].get(hot).is_some());
         assert!(!fifo.queue_state.main_queues.contains_key(&8));
+    }
+
+    #[test]
+    fn test_small_queue_segment_follows_its_group_when_its_keyspace_id_is_reused() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 1);
+        fifo.restore_keyspaces(Vec::new());
+        let groups = cache_groups(&[(1, 1), (2, 1)], &[(1, "100")]);
+        fifo.reconcile_keyspace_caps(groups, &HashMap::from([(1, 10)]), 10, i64::MAX);
+        let hot = keyspace_ident(1, 0);
+        admit_keyspace_segment(&mut fifo, &ctx, 1, hot);
+        assert_eq!(fifo.get_item(hot).unwrap().pos, QueueItemPos::Small);
+
+        // Instance 1 is gone, its group moves to queue 2, and a new ungrouped
+        // keyspace reuses ID 1 while the branch keeps the segment hot.
+        let groups = cache_groups(&[(2, 2)], &[(2, "100")]);
+        let wanted = HashMap::from([(1, 10), (2, 10)]);
+        fifo.reconcile_keyspace_caps(groups, &wanted, 20, i64::MAX);
+        fifo.read(hot, 2, false, false);
+        fifo.read(hot, 2, false, false);
+
+        // The next admission overflows small and promotes the hot segment.
+        admit_keyspace_segment(&mut fifo, &ctx, 2, keyspace_ident(2, 0));
+        assert!(fifo.queue_state.main_queues[&2].get(hot).is_some());
+        assert!(fifo.queue_state.main_queues[&1].get(hot).is_none());
     }
 
     fn cache_groups(
