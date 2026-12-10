@@ -2023,7 +2023,8 @@ impl TestPdClient {
         }
     }
 
-    /// Forces equal GetMinTS responses for tests of overlapping requests.
+    /// Makes GetMinTS return the given timestamp until this method is called
+    /// again.
     pub fn set_fixed_min_tso(&self, ts: TimeStamp) {
         *self.fixed_min_tso.wl() = Some(ts);
     }
