@@ -163,11 +163,13 @@ impl EngineCore {
         );
 
         let cluster_gc_states = crate::engine::GcStatesCache::new(opts.enable_watch_gc_states);
+        let columnar_sync_bytes = ColumnarSyncBytes::new(opts.enable_columnar_sync_metering);
         Self {
             engine_id: AtomicU64::new(1),
             shards: papaya::HashMap::new(),
             keyspace_shards: DashMap::new(),
             opts,
+            columnar_sync_bytes,
             per_keyspace_configs: Arc::new(HashMap::new()),
             flush_tx,
             compact_tx,

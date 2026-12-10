@@ -489,8 +489,23 @@ pub(crate) fn estimate_tables_size_from_snapshot(
     tables_size
 }
 
+/// Outcome of applying one change set.
+///
+/// `Skipped` is a successful no-op, including a duplicated `meta_seq`.
+/// Callers that only need success or failure can ignore the variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeSetApply {
+    Applied {
+        keyspace_id: u32,
+        /// Uncompressed SST KV bytes converted to columnar. Zero when this
+        /// change set is not a row-to-columnar conversion.
+        converted_kv_bytes: u64,
+    },
+    Skipped,
+}
+
 impl EngineCore {
-    pub fn apply_change_set(&self, cs: &ChangeSet) -> Result<()> {
+    pub fn apply_change_set(&self, cs: &ChangeSet) -> Result<ChangeSetApply> {
         let shard = self.get_shard(cs.shard_id);
         if shard.is_none() {
             return Err(Error::ShardNotFound);
@@ -520,8 +535,14 @@ impl EngineCore {
                 seq,
                 cs.sequence
             );
-            return Ok(());
+            return Ok(ChangeSetApply::Skipped);
         }
+        let keyspace_id = shard.keyspace_id;
+        let converted_kv_bytes = if cs.has_columnar_compaction() {
+            cs.get_columnar_compaction().get_converted_kv_bytes()
+        } else {
+            0
+        };
         defer! {
             // Untrack pending files after change set applied.
             self.cleanup_unapplied_pending_files(&shard, cs.sequence, PendingFileType::ChangeSet)
@@ -595,7 +616,10 @@ impl EngineCore {
             store_u64(&shard.meta_seq, cs.sequence);
         }
 
-        Ok(())
+        Ok(ChangeSetApply::Applied {
+            keyspace_id,
+            converted_kv_bytes,
+        })
     }
 
     fn apply_flush(&self, shard: &Shard, cs: &ChangeSet) {
