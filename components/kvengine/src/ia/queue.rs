@@ -2717,23 +2717,23 @@ mod tests {
     }
 
     #[test]
-    fn test_restart_moves_overlapping_group_caps_independently() {
+    fn test_restart_moves_swapped_group_caps_independently() {
         let runtime = Runtime::new().unwrap();
         let worker_pool = WorkerPool::from(runtime.handle().clone());
         let (mut fifo, _ctx) = new_keyspace_fifo(&worker_pool, 0);
         // Before the restart group 100 cached in queue 1 and group 200 in
-        // queue 2. While the store was down, group 200 moved to queue 3 and
-        // group 100 moved to queue 2, a reused ID.
+        // queue 2. While the store was down, both IDs were reused and the
+        // groups swapped queues.
         *fifo.reconciled_keyspace_queues.lock().unwrap() = ReconciledKeyspaceQueues {
             caps: HashMap::from([(1, 600), (2, 300)]),
             group_keys: HashMap::from([(1, 100), (2, 200)]),
         };
 
         // Each group keeps its own persisted cap on a full node.
-        let groups = cache_groups(&[(2, 2), (3, 3)], &[(2, 100), (3, 200)]);
-        let wanted = HashMap::from([(2, 1000), (3, 1000)]);
+        let groups = cache_groups(&[(1, 1), (2, 2)], &[(2, 100), (1, 200)]);
+        let wanted = HashMap::from([(1, 1000), (2, 1000)]);
         fifo.reconcile_keyspace_caps(groups, &wanted, 900, 50);
-        assert_eq!(fifo.keyspace_caps(), HashMap::from([(2, 600), (3, 300)]));
+        assert_eq!(fifo.keyspace_caps(), HashMap::from([(1, 300), (2, 600)]));
     }
 
     #[test]
