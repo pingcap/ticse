@@ -20,11 +20,11 @@ use std::{
 };
 
 use kvengine::ia::manager::{KeyspaceCacheConfigs, KeyspaceCacheGroups};
-use pd_client::{
-    keyspace_config::KeyspaceConfigProvider, pd_control::KEYSPACE_CONFIG_IA_CACHE_RATIO,
-};
+use pd_client::keyspace_config::KeyspaceConfigProvider;
 use tokio::sync::watch;
 
+/// Keyspace meta config key written by the control plane.
+pub const KEYSPACE_CONFIG_IA_CACHE_RATIO: &str = "ia_cache_ratio";
 /// Keyspace meta config keys written by the control plane.
 const KEYSPACE_CONFIG_CLUSTER_ID: &str = "serverless_cluster_id";
 const KEYSPACE_CONFIG_IS_BRANCH: &str = "serverless_is_branch";
@@ -83,7 +83,9 @@ impl KeyspaceCacheConfigs for IaKeyspaceCacheConfigs {
 /// Groups an instance with its branches, which read the same files. The
 /// group key is the instance's cluster ID, which a branch records as its main
 /// cluster ID. The queue is the instance's keyspace, or the smallest member
-/// keyspace once the instance is gone. A lone instance stays ungrouped.
+/// keyspace once the instance is gone. A lone instance stays ungrouped. A
+/// group caches at the ratio of its queue keyspace, so branches must not set
+/// their own ratio.
 fn build_cache_groups(configs: &HashMap<u32, HashMap<String, String>>) -> KeyspaceCacheGroups {
     // Group key -> (instance keyspace, member keyspaces).
     let mut members_by_key: HashMap<&str, (Option<u32>, Vec<u32>)> = HashMap::new();
@@ -112,7 +114,14 @@ fn build_cache_groups(configs: &HashMap<u32, HashMap<String, String>>) -> Keyspa
         }
         // Safe: every entry has at least one member.
         let queue_id = instance.unwrap_or_else(|| *members.iter().min().unwrap());
+        let queue_ratio = configs[&queue_id].get(KEYSPACE_CONFIG_IA_CACHE_RATIO);
         for member in members {
+            let member_ratio = configs[&member].get(KEYSPACE_CONFIG_IA_CACHE_RATIO);
+            if member_ratio.is_some() && member_ratio != queue_ratio {
+                warn!("ignore IA cache ratio of a keyspace in a cache group";
+                    "keyspace_id" => member, "ia_cache_ratio" => ?member_ratio,
+                    "queue_keyspace_id" => queue_id, "queue_ia_cache_ratio" => ?queue_ratio);
+            }
             groups.queue_ids.insert(member, queue_id);
         }
         groups.group_keys.insert(queue_id, key.to_owned());

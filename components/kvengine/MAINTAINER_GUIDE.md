@@ -1762,7 +1762,11 @@ Why:
   plus columnar, vector index and FTS files (always IA files), and the ratio is `ia_cache_ratio` in
   PD keyspace meta (0 to 1; other values count as unset; kept in sync by cloud_server through `WatchKeyspaces`,
   which keyspace isolation starts itself; TiKV panics if PD does not support
-  it) or the global ratio. The
+  it) or the global ratio. An instance and its branches read the same files,
+  so cloud_server groups them by the cluster IDs in keyspace meta and they
+  share one main queue: its `ia_size` counts each shared file once, and it
+  uses the ratio of the queue keyspace (the instance while it exists), since
+  branches must not set their own. The
   node target is the wanted total clamped by disk-cap. Each keyspace keeps
   `min(wanted, current cap)`; the rest of the node target goes to keyspaces
   below their wanted capacity in proportion to their shortfall, so a ratio

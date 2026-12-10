@@ -609,7 +609,8 @@ impl S3Fifo {
             return false;
         };
         let item = self.queue_state.small_queue.get(ident).unwrap();
-        let (main_size, main_capacity) = self.queue_state.main_queue_usage(item.keyspace_id);
+        let queue_id = self.cache_groups.queue_id(item.keyspace_id);
+        let (main_size, main_capacity) = self.queue_state.main_queue_usage(queue_id);
         let main_capacity = main_capacity as u64;
         if item.freq() > 1
             && ident.size() <= main_capacity
@@ -756,11 +757,13 @@ impl S3Fifo {
         // persisted caps of the queues merged into it, or to the cached bytes
         // without any, so the floor never counts as a kept share.
         if first_reconcile {
-            for (from, to) in merges {
-                if let Some(cap) = persisted_caps.remove(&from) {
-                    let to_cap = persisted_caps.entry(to).or_default();
-                    *to_cap = to_cap.saturating_add(cap);
-                }
+            let moved_caps: Vec<(u32, i64)> = merges
+                .iter()
+                .filter_map(|&(from, to)| Some((to, persisted_caps.remove(&from)?)))
+                .collect();
+            for (to, cap) in moved_caps {
+                let to_cap = persisted_caps.entry(to).or_default();
+                *to_cap = to_cap.saturating_add(cap);
             }
             for (keyspace_id, queue) in &self.queue_state.main_queues {
                 if *keyspace_id == SHARED_MAIN_QUEUE {
@@ -793,9 +796,22 @@ impl S3Fifo {
                 (target != queue_id).then_some((queue_id, target))
             })
             .collect();
-        for &(from, to) in &merges {
+        // Remove every source first, so a queue ID that is both a source and a
+        // target never carries another group's segments. Safe to unwrap: each
+        // source was taken from `main_queues` above.
+        let sources: Vec<(u32, Queue, u32)> = merges
+            .iter()
+            .map(|&(from, to)| {
+                (
+                    from,
+                    self.queue_state.main_queues.remove(&from).unwrap(),
+                    to,
+                )
+            })
+            .collect();
+        for (from, queue, to) in sources {
             info!("merge IA keyspace queue into its cache group"; "from" => from, "to" => to);
-            self.queue_state.merge_main_queue(from, to);
+            self.queue_state.merge_main_queue(queue, to);
             let label = from.to_string();
             let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE.remove_label_values(&[&label]);
             let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY.remove_label_values(&[&label]);
@@ -1478,19 +1494,16 @@ impl QueueState {
         }
     }
 
-    /// Moves the items of queue `from` to the tail of queue `to`, in order,
-    /// and adds the capacity of `from` to `to`.
-    fn merge_main_queue(&mut self, from: u32, to: u32) {
-        let Some(Queue {
+    /// Moves the items of a removed main queue to the tail of queue `to`, in
+    /// order, and adds its capacity to `to`.
+    fn merge_main_queue(&mut self, from: Queue, to: u32) {
+        let Queue {
             mut items,
             queue,
             cap,
             total_size,
             ..
-        }) = self.main_queues.remove(&from)
-        else {
-            return;
-        };
+        } = from;
         self.ensure_keyspace_queue(to, 0);
         // Safe: the queue was inserted above if it was missing.
         let to_queue = self.main_queues.get_mut(&to).unwrap();
@@ -2518,6 +2531,34 @@ mod tests {
         let wanted = HashMap::from([(1, 1100), (3, 200)]);
         fifo.reconcile_keyspace_caps(groups, &wanted, 1000, 50);
         assert_eq!(fifo.keyspace_caps(), HashMap::from([(1, 800), (3, 200)]));
+    }
+
+    #[test]
+    fn test_reconcile_keeps_groups_apart_when_queue_ids_swap() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
+        fifo.restore_keyspaces(Vec::new());
+        let groups = cache_groups(&[(1, 1), (3, 1), (2, 2), (4, 2)], &[(1, "a"), (2, "b")]);
+        let wanted = HashMap::from([(1, 10), (2, 10)]);
+        fifo.reconcile_keyspace_caps(groups, &wanted, 20, i64::MAX);
+        admit_keyspace_segment(&mut fifo, &ctx, 3, keyspace_ident(3, 0));
+        admit_keyspace_segment(&mut fifo, &ctx, 4, keyspace_ident(4, 0));
+
+        // Group "a" moves to queue 3 while group "b" moves to the reused ID 1.
+        let groups = cache_groups(&[(3, 3), (1, 1), (4, 1)], &[(3, "a"), (1, "b")]);
+        let wanted = HashMap::from([(3, 10), (1, 10)]);
+        fifo.reconcile_keyspace_caps(groups, &wanted, 20, i64::MAX);
+        let queues = &fifo.queue_state.main_queues;
+        assert_eq!(
+            queues[&3].queue.iter().copied().collect::<Vec<_>>(),
+            vec![keyspace_ident(3, 0)]
+        );
+        assert_eq!(
+            queues[&1].queue.iter().copied().collect::<Vec<_>>(),
+            vec![keyspace_ident(4, 0)]
+        );
+        assert!(!queues.contains_key(&2));
     }
 
     #[test]

@@ -354,8 +354,9 @@ pub trait KeyspaceCacheConfigs: Send + Sync {
 }
 
 /// Keyspaces that share one main queue. A grouped keyspace caches its
-/// segments in the queue of its group, and the group's cap counts each file
-/// once. Keyspaces not in a group use their own queues.
+/// segments in the queue of its group. The group's cap counts each file once,
+/// at the ratio of the queue keyspace. Keyspaces not in a group use their own
+/// queues.
 #[derive(Debug, Default)]
 pub struct KeyspaceCacheGroups {
     /// Main queue ID of each grouped keyspace. It is the keyspace ID of one
@@ -374,13 +375,6 @@ impl KeyspaceCacheGroups {
             .copied()
             .unwrap_or(keyspace_id)
     }
-}
-
-/// IA usage of a cache group on this store.
-struct CacheGroupUsage {
-    /// IA data size, counting each file once at its largest member size.
-    data_size: u64,
-    wanted_cache_bytes: i64,
 }
 
 impl IaManagerOptions {
@@ -1531,25 +1525,22 @@ impl IaManagerCore {
             self.opts
                 .main_queue_max_cap(total, available, Some(cache_size))?;
         let groups = configs.cache_groups();
-        let global_ratio = self.opts.cache_cap_to_total_data_size_ratio.load();
-        let ratio_of = |keyspace_id| configs.cache_ratio(keyspace_id).unwrap_or(global_ratio);
-        let group_usages = Self::cache_group_usages(&groups, keyspace_files, ratio_of);
-        let wanted = Self::wanted_keyspace_caps(data_sizes, &groups, &group_usages, ratio_of);
+        let queue_sizes = Self::queue_data_sizes(data_sizes, &groups, keyspace_files);
+        let wanted = Self::wanted_keyspace_caps(
+            &queue_sizes,
+            |queue_id| configs.cache_ratio(queue_id),
+            self.opts.cache_cap_to_total_data_size_ratio.load(),
+        );
         let wanted_total = wanted
             .values()
             .fold(0_i64, |sum, &cap| sum.saturating_add(cap));
         // Size the shared small queue from all keyspaces' IA data and the
         // global ratio, so one keyspace's ratio never changes another's hit rate.
-        let ungrouped_sizes = data_sizes
-            .iter()
-            .filter(|&(keyspace_id, _)| !groups.queue_ids.contains_key(keyspace_id))
-            .map(|(_, &size)| size);
-        let group_sizes = group_usages.values().map(|usage| usage.data_size);
         let small_queue_basis = Self::desired_main_queue_cap(
-            ungrouped_sizes
-                .chain(group_sizes)
-                .fold(0_u64, |sum, size| sum.saturating_add(size)),
-            global_ratio,
+            queue_sizes
+                .values()
+                .fold(0_u64, |sum, &size| sum.saturating_add(size)),
+            self.opts.cache_cap_to_total_data_size_ratio.load(),
         );
         let target_total = self.apply_keyspace_isolation_capacity(
             wanted_total,
@@ -1563,79 +1554,56 @@ impl IaManagerCore {
         Ok(())
     }
 
-    /// Returns the wanted cap of each main queue: `size * ratio` of each
-    /// keyspace outside groups, and the cap `cache_group_usages` gives each
-    /// group. There is no floor, so a queue never exceeds what its ratios pay
-    /// for.
+    /// Returns `size * ratio` of each main queue. A queue whose keyspace has no
+    /// ratio of its own uses `global_ratio`. There is no floor, so a queue's
+    /// cache never exceeds what its ratio pays for.
     fn wanted_keyspace_caps(
         data_sizes: &HashMap<u32, u64>,
-        groups: &KeyspaceCacheGroups,
-        group_usages: &HashMap<u32, CacheGroupUsage>,
-        ratio_of: impl Fn(u32) -> f64,
+        ratio_of: impl Fn(u32) -> Option<f64>,
+        global_ratio: f64,
     ) -> HashMap<u32, i64> {
-        let ungrouped = data_sizes
+        data_sizes
             .iter()
-            .filter(|&(keyspace_id, _)| !groups.queue_ids.contains_key(keyspace_id))
             .map(|(&keyspace_id, &size)| {
-                (
-                    keyspace_id,
-                    Self::desired_cache_bytes(size, ratio_of(keyspace_id)),
-                )
-            });
-        let grouped = group_usages
-            .iter()
-            .map(|(&queue_id, usage)| (queue_id, usage.wanted_cache_bytes));
-        ungrouped.chain(grouped).collect()
+                let ratio = ratio_of(keyspace_id).unwrap_or(global_ratio);
+                (keyspace_id, Self::desired_cache_bytes(size, ratio))
+            })
+            .collect()
     }
 
-    /// Returns the IA data size and wanted cap of each cache group by queue ID.
-    /// A member's size of a file sums its shards' shares. Each file counts
-    /// once, at the largest `size * ratio` among the members that use it, so a
-    /// single-member group wants what the keyspace alone would.
-    fn cache_group_usages(
+    /// Returns the IA data size of each main queue. A keyspace outside groups
+    /// keeps its size. A group counts each file once, at the largest size of
+    /// its members, where a member's size of a file sums its shards' shares.
+    fn queue_data_sizes(
+        data_sizes: &HashMap<u32, u64>,
         groups: &KeyspaceCacheGroups,
         keyspace_files: &HashMap<u32, Vec<IaFileSizes>>,
-        ratio_of: impl Fn(u32) -> f64,
-    ) -> HashMap<u32, CacheGroupUsage> {
-        // File ID -> (largest member size, largest member size * ratio units).
-        let mut group_files: HashMap<u32, HashMap<u64, (u64, u128)>> = HashMap::new();
-        let mut member_files: HashMap<u64, u64> = HashMap::new();
+    ) -> HashMap<u32, u64> {
+        let mut queue_sizes: HashMap<u32, u64> = data_sizes
+            .iter()
+            .filter(|&(keyspace_id, _)| !groups.queue_ids.contains_key(keyspace_id))
+            .map(|(&keyspace_id, &size)| (keyspace_id, size))
+            .collect();
+        // Queue ID -> file ID -> largest member size.
+        let mut group_files: HashMap<u32, HashMap<u64, u64>> = HashMap::new();
         for (&keyspace_id, shard_files) in keyspace_files {
             let Some(&queue_id) = groups.queue_ids.get(&keyspace_id) else {
                 continue;
             };
-            member_files.clear();
+            let mut member_files: HashMap<u64, u64> = HashMap::new();
             for &(file_id, size) in shard_files.iter().flat_map(|files| files.iter()) {
                 *member_files.entry(file_id).or_default() += size;
             }
-            let ratio_units = Self::cache_ratio_units(ratio_of(keyspace_id));
             let files = group_files.entry(queue_id).or_default();
-            for (&file_id, &size) in &member_files {
-                let (max_size, max_units) = files.entry(file_id).or_default();
+            for (file_id, size) in member_files {
+                let max_size = files.entry(file_id).or_default();
                 *max_size = (*max_size).max(size);
-                *max_units = (*max_units).max(u128::from(size).saturating_mul(ratio_units));
             }
         }
-        group_files
-            .into_iter()
-            .map(|(queue_id, files)| {
-                let (data_size, units) = files.values().fold(
-                    (0_u64, 0_u128),
-                    |(size_sum, units_sum), &(size, units)| {
-                        (
-                            size_sum.saturating_add(size),
-                            units_sum.saturating_add(units),
-                        )
-                    },
-                );
-                let wanted = (units / CACHE_CAPACITY_RATIO_SCALE).min(i64::MAX as u128) as i64;
-                let usage = CacheGroupUsage {
-                    data_size,
-                    wanted_cache_bytes: wanted,
-                };
-                (queue_id, usage)
-            })
-            .collect()
+        for (queue_id, files) in group_files {
+            queue_sizes.insert(queue_id, files.values().sum());
+        }
+        queue_sizes
     }
 
     /// Publish IA cache queue capacity limits for the next data-size report.
@@ -1718,13 +1686,10 @@ impl IaManagerCore {
     }
 
     fn desired_cache_bytes(total_data_size: u64, ratio: f64) -> i64 {
-        let bytes = u128::from(total_data_size).saturating_mul(Self::cache_ratio_units(ratio))
-            / CACHE_CAPACITY_RATIO_SCALE;
+        let ratio_units = (ratio * CACHE_CAPACITY_RATIO_SCALE as f64).floor() as u128;
+        let bytes =
+            u128::from(total_data_size).saturating_mul(ratio_units) / CACHE_CAPACITY_RATIO_SCALE;
         bytes.min(i64::MAX as u128) as i64
-    }
-
-    fn cache_ratio_units(ratio: f64) -> u128 {
-        (ratio * CACHE_CAPACITY_RATIO_SCALE as f64).floor() as u128
     }
 
     fn cache_cap_to_i64(name: &str, cap: u64) -> Result<i64> {
@@ -5731,12 +5696,7 @@ pub mod tests {
     #[test]
     fn test_keyspace_caps_preserve_sub_gib_ratio() {
         let sizes = HashMap::from([(1, 4 * GIB), (2, GIB / 2), (3, 1)]);
-        let wanted = IaManagerCore::wanted_keyspace_caps(
-            &sizes,
-            &KeyspaceCacheGroups::default(),
-            &HashMap::new(),
-            |_| 0.2,
-        );
+        let wanted = IaManagerCore::wanted_keyspace_caps(&sizes, |_| Some(0.2), 0.1);
         assert_eq!(wanted[&1], (4 * GIB / 5) as i64);
         assert_eq!(wanted[&2], (GIB / 10) as i64);
         assert_eq!(wanted[&3], 0);
@@ -5748,12 +5708,8 @@ pub mod tests {
         let sizes = HashMap::from([(1, 800 * GIB), (2, 100 * GIB), (3, 10 * GIB)]);
         let ratios = HashMap::from([(1, 0.5), (2, 0.2)]);
         // Keyspace 3 uses the global ratio.
-        let wanted = IaManagerCore::wanted_keyspace_caps(
-            &sizes,
-            &KeyspaceCacheGroups::default(),
-            &HashMap::new(),
-            |id| ratios.get(&id).copied().unwrap_or(0.1),
-        );
+        let wanted =
+            IaManagerCore::wanted_keyspace_caps(&sizes, |id| ratios.get(&id).copied(), 0.1);
         assert_eq!(
             wanted,
             HashMap::from([(1, 400 * gib), (2, 20 * gib), (3, gib)])
@@ -5761,8 +5717,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_cache_group_counts_shared_files_once_at_largest_ratio() {
-        let gib = GIB as i64;
+    fn test_cache_group_counts_shared_files_once() {
         // Instance 1 and branch 2 share file 10, which instance 1 splits into
         // two shards. Keyspace 3 is not grouped.
         let groups = KeyspaceCacheGroups {
@@ -5783,18 +5738,9 @@ pub mod tests {
         ]);
         let sizes = HashMap::from([(1, 140 * GIB), (2, 160 * GIB), (3, 10 * GIB)]);
 
-        // With one ratio, the group wants 20% of its 200 GiB of distinct files.
-        let usages = IaManagerCore::cache_group_usages(&groups, &keyspace_files, |_| 0.2);
-        assert_eq!(usages.len(), 1);
-        assert_eq!(usages[&1].data_size, 200 * GIB);
-        let wanted = IaManagerCore::wanted_keyspace_caps(&sizes, &groups, &usages, |_| 0.2);
-        assert_eq!(wanted, HashMap::from([(1, 40 * gib), (3, 2 * gib)]));
-
-        // With branch 2 at 50%, file 10 counts at 50%: 50 + 8 + 30 GiB.
-        let ratio_of = |id| if id == 2 { 0.5 } else { 0.2 };
-        let usages = IaManagerCore::cache_group_usages(&groups, &keyspace_files, ratio_of);
-        let wanted = IaManagerCore::wanted_keyspace_caps(&sizes, &groups, &usages, ratio_of);
-        assert_eq!(wanted, HashMap::from([(1, 88 * gib), (3, 2 * gib)]));
+        // Queue 1 holds the 200 GiB of distinct files of the group.
+        let queue_sizes = IaManagerCore::queue_data_sizes(&sizes, &groups, &keyspace_files);
+        assert_eq!(queue_sizes, HashMap::from([(1, 200 * GIB), (3, 10 * GIB)]));
     }
 
     #[test]
