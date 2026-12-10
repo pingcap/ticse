@@ -456,7 +456,7 @@ fn test_mapped_blob_refs_survive_snapshot_reload_and_major_compaction() {
                 physical_id
             );
         }
-        let mut iter = block_on(snap.new_iterator_async(WRITE_CF, false, false, None, false));
+        let mut iter = snap.new_iterator(WRITE_CF, false, false, None, false);
         block_on(iter.seek_async(&engine.key_builder.i_to_outer_key(0))).unwrap();
         for i in 0..75 {
             assert!(iter.valid());

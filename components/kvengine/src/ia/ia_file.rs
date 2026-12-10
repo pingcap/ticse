@@ -159,12 +159,12 @@ impl File for IaFileInner {
         Err(self.unsupported_operation("mmap"))
     }
 
-    fn mmap2(&self) -> Result<Bytes> {
-        Err(self.unsupported_operation("mmap2"))
-    }
-
     async fn mmap_async(&self) -> Result<MmapData> {
         Err(self.unsupported_operation("mmap_async"))
+    }
+
+    fn mmap2(&self) -> Result<Bytes> {
+        Err(self.unsupported_operation("mmap2"))
     }
 
     async fn mmap_range(&self, _offset: u64, _length: usize) -> Result<(Bytes, FileMmapGuard)> {
@@ -848,16 +848,6 @@ impl File for IaFile {
         res
     }
 
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        let data = self.read(offset, buf.len())?;
-        buf.copy_from_slice(&data);
-        Ok(())
-    }
-
-    fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
-        self.inner.read_table_meta(off, length)
-    }
-
     async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
         if off >= self.table_meta_off {
             return self.read_table_meta(off, length);
@@ -868,6 +858,12 @@ impl File for IaFile {
         self.read_segment(segment, &mut ReadAt::new(&mut buf, off, false))
             .await?;
         Ok(buf.freeze())
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let data = self.read(offset, buf.len())?;
+        buf.copy_from_slice(&data);
+        Ok(())
     }
 
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
@@ -882,16 +878,23 @@ impl File for IaFile {
             .await
     }
 
+    fn try_read_cached(&self, buf: &mut [u8], offset: u64) -> Result<bool> {
+        if offset >= self.table_meta_off {
+            buf.copy_from_slice(&self.read_table_meta(offset, buf.len())?);
+            return Ok(true);
+        }
+        let ident = self.data_segment(offset, buf.len())?;
+        self.mgr
+            .try_read_cached(ident, &mut ReadAt::new(buf, offset, false))
+    }
+
+    fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
+        self.inner.read_table_meta(off, length)
+    }
+
     fn mmap(&self) -> Result<MmapData> {
         Err(Error::IaMgr(format!(
             "{} synchronous IA mmap is unsupported",
-            self.id
-        )))
-    }
-
-    fn mmap2(&self) -> Result<Bytes> {
-        Err(Error::IaMgr(format!(
-            "{} synchronous IA mmap2 is unsupported",
             self.id
         )))
     }
@@ -915,6 +918,13 @@ impl File for IaFile {
 
         let file = segment_handle.into_inner();
         Ok(file.mmap()?.to_aligned())
+    }
+
+    fn mmap2(&self) -> Result<Bytes> {
+        Err(Error::IaMgr(format!(
+            "{} synchronous IA mmap2 is unsupported",
+            self.id
+        )))
     }
 
     async fn mmap_range(&self, offset: u64, length: usize) -> Result<(Bytes, FileMmapGuard)> {

@@ -187,8 +187,11 @@ impl BlobTable {
 
     /// Reads the raw record for [`Self::decode_entry`].
     pub fn read_entry(&self, blob_ref: &BlobRef) -> Result<Bytes> {
-        self.file
-            .read(blob_ref.offset as u64, self.checked_entry_len(blob_ref)?)
+        crate::table::file::read(
+            &self.file,
+            blob_ref.offset as u64,
+            self.checked_entry_len(blob_ref)?,
+        )
     }
 
     /// Async version of [`Self::read_entry`]. Compaction reads streamed inputs
@@ -579,7 +582,8 @@ impl BlobPrefetcher {
             if len != buffer.len() {
                 buffer.resize(len, 0);
             }
-            if let Err(err) = blob_table.file.read_at(buffer, read_off as u64) {
+            if let Err(err) = crate::table::file::read_at(&blob_table.file, buffer, read_off as u64)
+            {
                 // read_at may have overwritten part of the previous window.
                 buffer.clear();
                 return Err(err);
