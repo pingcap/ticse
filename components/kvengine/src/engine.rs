@@ -988,6 +988,8 @@ impl EngineCore {
         if was_empty {
             retired.notify();
         }
+        drop(retired);
+        self.send_compact_msg(CompactMsg::Clear(shard.id_ver()));
         Some(shard)
     }
 
@@ -1046,7 +1048,7 @@ impl EngineCore {
         self.insert_shard(shard.clone());
         // Trigger compact after insert. Otherwise, compaction may fail to get the new
         // shard.
-        self.try_trigger_compact(&shard);
+        self.notify_compaction_runner(&shard, false);
     }
 
     // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
@@ -1585,15 +1587,18 @@ impl EngineCore {
     }
 
     pub fn refresh_shard_states(&self, shard: &Shard) {
+        let had_priority = shard.has_compaction_priority();
         shard.refresh_states();
         self.schedule_blob_inline_compaction(shard);
-        self.try_trigger_compact(shard);
+        self.notify_compaction_runner(shard, had_priority);
     }
 
-    fn try_trigger_compact(&self, shard: &Shard) {
-        fail::fail_point!("before_engine_trigger_compact", |_| ());
-        if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
+    fn notify_compaction_runner(&self, shard: &Shard, had_priority: bool) {
+        if shard.ready_to_compact() && shard.has_compaction_priority() {
+            fail::fail_point!("before_engine_trigger_compact", |_| ());
             self.trigger_compact(shard.id_ver());
+        } else if had_priority {
+            self.send_compact_msg(CompactMsg::Ineligible(shard.id_ver()));
         }
     }
 
@@ -1608,6 +1613,14 @@ impl EngineCore {
 
     pub fn trigger_compact(&self, id_ver: IdVer) {
         self.send_compact_msg(CompactMsg::Compact(id_ver));
+    }
+
+    /// Reconsider failed compaction using the time the peer observed the shard.
+    pub fn retry_failed_compaction(&self, id_ver: IdVer, observed_at: std::time::Instant) {
+        self.send_compact_msg(CompactMsg::RetryFailed {
+            id_ver,
+            observed_at,
+        });
     }
 
     #[inline]
