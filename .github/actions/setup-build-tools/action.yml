@@ -8,21 +8,34 @@ runs:
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
-        sudo -n apt-get update
-        sudo -n --preserve-env=DEBIAN_FRONTEND apt-get install -y --no-install-recommends \
-          build-essential cmake gcc-12 g++-12 libclang-dev libssl-dev lld \
-          pkg-config protobuf-compiler python3-venv
+        cc=gcc
+        cxx=g++
+        if command -v gcc-12 >/dev/null && command -v g++-12 >/dev/null; then
+          cc=gcc-12
+          cxx=g++-12
+        fi
+
+        # GCC 13 no longer includes headers implicitly that the bundled Abseil uses.
+        if ! command -v "$cc" >/dev/null || ! command -v "$cxx" >/dev/null ||
+           [[ ! "$("$cxx" -dumpversion)" =~ ^(11|12)(\.|$) ]] ||
+           ! command -v make >/dev/null || ! command -v cmake >/dev/null ||
+           ! command -v protoc >/dev/null || ! command -v pkg-config >/dev/null ||
+           ! pkg-config --exists openssl; then
+          sudo -n apt-get update
+          sudo -n --preserve-env=DEBIAN_FRONTEND apt-get install -y --no-install-recommends \
+            build-essential cmake gcc-12 g++-12 libclang-dev libssl-dev lld \
+            pkg-config protobuf-compiler python3-venv
+          cc=gcc-12
+          cxx=g++-12
+        fi
+
         cmake --version
         protoc --version
-        g++-12 --version
-    - name: Configure build environment
+        "$cxx" --version
+        printf 'CC=%s\nCXX=%s\n' "$(command -v "$cc")" "$(command -v "$cxx")" >> "$GITHUB_ENV"
+    - name: Configure Lindera cache
       shell: bash
       run: |
         cache_dir="$RUNNER_TEMP/lindera-cache"
         mkdir -p "$cache_dir"
-        {
-          # The bundled Abseil relies on C++ headers that GCC 13 no longer includes implicitly.
-          echo 'CC=/usr/bin/gcc-12'
-          echo 'CXX=/usr/bin/g++-12'
-          printf 'LINDERA_CACHE=%s\n' "$cache_dir"
-        } >> "$GITHUB_ENV"
+        printf 'LINDERA_CACHE=%s\n' "$cache_dir" >> "$GITHUB_ENV"
