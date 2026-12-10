@@ -6,7 +6,7 @@ use std::{
     cmp::Ordering as CmpOrdering,
     collections::{HashMap, HashSet, hash_map::Entry},
     hash::Hash,
-    ops::{Deref, Sub},
+    ops::Deref,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -56,6 +56,7 @@ use tikv_util::{
 use tokio::sync::mpsc;
 use txn_types::{ClusterGcStates, TimeStamp};
 
+pub use crate::compactor::{RemoteCompactor, RemoteCompactors};
 use crate::{
     EXTRA_CF,
     Error::{
@@ -316,43 +317,6 @@ fn tracked_index_layouts_from_request_or_legacy_schema(
         .collect()
 }
 
-static RETRY_INTERVAL: Duration = Duration::from_secs(600);
-
-#[derive(Default, Eq, PartialEq, Hash, Clone)]
-pub struct RemoteCompactor {
-    remote_url: String,
-    permanent: bool,
-}
-
-impl RemoteCompactor {
-    pub fn new(remote_url: String, permanent: bool) -> Self {
-        Self {
-            remote_url,
-            permanent,
-        }
-    }
-}
-
-pub struct RemoteCompactors {
-    remote_urls: Vec<RemoteCompactor>,
-    index: usize,
-    last_failure: Instant,
-}
-
-impl RemoteCompactors {
-    pub fn new(remote_url: String) -> Self {
-        let mut remote_urls = Vec::new();
-        if !remote_url.is_empty() {
-            remote_urls.push(RemoteCompactor::new(remote_url, true));
-        }
-        Self {
-            remote_urls,
-            index: 0,
-            last_failure: Instant::now().sub(RETRY_INTERVAL),
-        }
-    }
-}
-
 struct CompactionExecution {
     priority: CompactionPriority,
     // None selects a route on first use. An empty URL explicitly selects local.
@@ -417,83 +381,32 @@ impl CompactionClient {
         }
     }
 
-    pub fn add_remote_compactor(&self, remote_url: String) {
-        if !remote_url.is_empty() {
-            let mut remote_compactors = self.remote_compactors.lock().unwrap();
-            remote_compactors.last_failure = Instant::now().sub(RETRY_INTERVAL);
-            if remote_compactors
-                .remote_urls
-                .iter()
-                .any(|x| x.remote_url == remote_url.clone())
-            {
-                return;
-            }
-            remote_compactors
-                .remote_urls
-                .push(RemoteCompactor::new(remote_url.clone(), false));
-            info!(
-                "add remote compactor {}, total {}",
-                remote_url,
-                remote_compactors.remote_urls.len()
-            );
-        };
+    pub fn add_remote_compactor(&self, remote_url: String) -> bool {
+        self.remote_compactors.lock().unwrap().register(remote_url)
     }
 
-    pub fn delete_remote_compactor(&self, remote_compactor: &RemoteCompactor) {
-        let mut remote_compactors = self.remote_compactors.lock().unwrap();
-        if !remote_compactor.permanent {
-            remote_compactors
-                .remote_urls
-                .retain(|x| x.remote_url != remote_compactor.remote_url);
-            info!(
-                "delete remote compactor {}, total {}",
-                remote_compactor.remote_url,
-                remote_compactors.remote_urls.len()
-            );
-        } else if remote_compactors.remote_urls.len() == 1 {
-            remote_compactors.last_failure = Instant::now();
-        }
+    pub(crate) fn set_configured_compactor(&self, url: String) -> bool {
+        self.remote_compactors.lock().unwrap().set_configured(url)
+    }
+
+    /// Removes the worker's registration without changing the configured URL.
+    pub fn remove_registered_compactor(&self, url: &str) -> bool {
+        self.remote_compactors.lock().unwrap().deregister(url)
     }
 
     pub fn get_remote_compactors(&self) -> Vec<String> {
-        self.remote_compactors
-            .lock()
-            .unwrap()
-            .remote_urls
-            .clone()
-            .into_iter()
-            .map(|r| r.remote_url)
-            .collect()
+        self.remote_compactors.lock().unwrap().urls()
     }
 
     pub fn get_remote_compactor(&self) -> RemoteCompactor {
-        self.select_remote_compactor(None)
+        self.select_remote_compactor(None).unwrap_or_default()
     }
 
-    fn select_remote_compactor(&self, preferred: Option<&RemoteCompactor>) -> RemoteCompactor {
-        let mut remote_compactors = self.remote_compactors.lock().unwrap();
-        // `last_failure` is updated when there has only 1 compactor. We ignore the
-        // compactor when the compactor is not permanent and the last failure is
-        // less than the retry interval.
-        if remote_compactors.remote_urls.is_empty()
-            || (remote_compactors
-                .last_failure
-                .saturating_elapsed()
-                .le(&RETRY_INTERVAL)
-                && !remote_compactors.remote_urls[0].permanent)
-        {
-            RemoteCompactor::default()
-        } else if let Some(preferred) =
-            preferred.filter(|remote| remote_compactors.remote_urls.contains(remote))
-        {
-            preferred.clone()
-        } else {
-            remote_compactors.index += 1;
-            if remote_compactors.index >= remote_compactors.remote_urls.len() {
-                remote_compactors.index = 0;
-            }
-            remote_compactors.remote_urls[remote_compactors.index].clone()
-        }
+    fn select_remote_compactor(
+        &self,
+        preferred: Option<&RemoteCompactor>,
+    ) -> Option<RemoteCompactor> {
+        self.remote_compactors.lock().unwrap().select(preferred)
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
@@ -9344,6 +9257,9 @@ pub(crate) enum CompactMsg {
         observed_at: StdInstant,
     },
 
+    /// Recheck pending work after the compaction routes change.
+    RouteChanged,
+
     /// Compaction finished.
     Finish {
         task_id: u64,
@@ -9489,6 +9405,8 @@ impl CompactRunner {
                     self.enqueue(id_ver, Some(observed_at));
                 }
 
+                CompactMsg::RouteChanged => {}
+
                 CompactMsg::Finish {
                     task_id,
                     id_ver,
@@ -9592,11 +9510,11 @@ impl CompactRunner {
                     .engine
                     .comp_client
                     .select_remote_compactor(preferred.as_ref());
-                if remote.remote_url.is_empty() && !self.engine.comp_client.allow_fallback_local {
+                if remote.is_none() && !self.engine.comp_client.allow_fallback_local {
                     self.end_remote_attempt(id_ver, priority);
                     return;
                 }
-                (Some(remote), Some(backoff))
+                (Some(remote.unwrap_or_default()), Some(backoff))
             }
             Some(RemoteRetry::LocalFallback) => (Some(RemoteCompactor::default()), None),
             None => (None, None),
@@ -9786,7 +9704,9 @@ impl CompactRunner {
             let preferred = if busy {
                 None
             } else if !remote.permanent && backoff.current_attempts().is_multiple_of(3) {
-                self.engine.comp_client.delete_remote_compactor(&remote);
+                self.engine
+                    .comp_client
+                    .remove_registered_compactor(&remote.remote_url);
                 None
             } else {
                 Some(remote)
@@ -10302,8 +10222,7 @@ mod tests {
                 opts.allow_fallback_local = false;
                 opts.compaction_request_version = MAJOR_COMPACTION_MIN_REQUEST_VERSION;
             });
-        let original = format!("http://{addr}/compact");
-        engine.comp_client.add_remote_compactor(original.clone());
+        engine.set_remote_compactor_addr(format!("http://{addr}/compact"));
         let a = engine.get_shard(1).unwrap();
         crate::test_engine::install_lock_cf_test_table(&engine, 100, &[(0, vec![1])]);
         let mut snapshot = crate::test_engine::new_initial_cs(false);
@@ -10334,8 +10253,8 @@ mod tests {
         reply
             .send(
                 Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .body(Body::from("busy"))
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from("temporary failure"))
                     .unwrap(),
             )
             .unwrap();
@@ -10349,12 +10268,7 @@ mod tests {
             cs.set_major_compaction(pb::MajorCompaction::new());
             Response::new(Body::from(cs.write_to_bytes().unwrap()))
         };
-        engine
-            .comp_client
-            .delete_remote_compactor(&RemoteCompactor::new(original, false));
-        engine
-            .comp_client
-            .add_remote_compactor(format!("http://{addr}/replacement"));
+        engine.set_remote_compactor_addr(format!("http://{addr}/replacement"));
         reply.send(finish(&other)).unwrap();
 
         let (route, retried, reply) = receive();
@@ -10368,6 +10282,8 @@ mod tests {
                 .iter()
                 .all(|id| !first.file_ids.contains(id))
         );
+        // Clearing the configured route leaves the accepted retry in flight.
+        engine.set_remote_compactor_addr(String::new());
         reply.send(finish(&retried)).unwrap();
         let until = StdInstant::now() + Duration::from_secs(10);
         while a.is_compacting() || b.is_compacting() {
@@ -10379,6 +10295,7 @@ mod tests {
         }
         assert!(a.get_property(MANUAL_MAJOR_COMPACTION).is_none());
         assert!(b.get_property(MANUAL_MAJOR_COMPACTION).is_none());
+        assert!(engine.comp_client.get_remote_compactors().is_empty());
         server_task.abort();
     }
 
