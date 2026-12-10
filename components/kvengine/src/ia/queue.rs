@@ -797,16 +797,25 @@ impl S3Fifo {
         let mut persisted_caps = HashMap::new();
         if first_reconcile {
             let persisted = self.reconciled_keyspace_queues.lock().unwrap().clone();
-            for &keyspace_id in persisted.caps.keys() {
+            persisted_caps = persisted.caps;
+            // A group whose queue ID changed while the store was down takes
+            // its persisted cap. Its segments need no move: restore put them
+            // in their shards' keyspace queues, which follow the new groups.
+            for (old_queue_id, group_key) in persisted.group_keys {
+                let Some(new_queue_id) = groups.group_queue_id(group_key) else {
+                    continue;
+                };
+                if new_queue_id == old_queue_id {
+                    continue;
+                }
+                if let Some(cap) = persisted_caps.remove(&old_queue_id) {
+                    let new_cap = persisted_caps.entry(new_queue_id).or_default();
+                    *new_cap = new_cap.saturating_add(cap);
+                }
+            }
+            for &keyspace_id in persisted_caps.keys() {
                 self.queue_state.ensure_keyspace_queue(keyspace_id, 0);
             }
-            // Regroup from the groups before the restart, so a group whose
-            // queue ID changed while the store was down takes its queue.
-            self.cache_groups = Arc::new(KeyspaceCacheGroups {
-                queue_ids: HashMap::new(),
-                group_keys: persisted.group_keys,
-            });
-            persisted_caps = persisted.caps;
         }
         let merges = self.regroup_keyspace_queues(groups);
         // A restored queue's cap is its cached bytes raised to the startup
@@ -894,6 +903,9 @@ impl S3Fifo {
             .map(|queue_id| (queue_id, self.regrouped_queue_id(previous_groups, queue_id)))
             .filter(|&(from, to)| from != to)
             .collect();
+        if moved_to.is_empty() {
+            return;
+        }
         for meta in self.queue_state.small_queue.items.values_mut() {
             if let Some(&to) = moved_to.get(&meta.keyspace_id) {
                 meta.keyspace_id = to;
@@ -908,11 +920,7 @@ impl S3Fifo {
         let groups = &self.cache_groups;
         if let Some(group_key) = previous_groups.group_keys.get(&queue_id) {
             if groups.group_keys.get(&queue_id) != Some(group_key) {
-                let new_queue_id = groups
-                    .group_keys
-                    .iter()
-                    .find_map(|(&id, key)| (key == group_key).then_some(id));
-                if let Some(new_queue_id) = new_queue_id {
+                if let Some(new_queue_id) = groups.group_queue_id(*group_key) {
                     return new_queue_id;
                 }
             }
@@ -2668,26 +2676,46 @@ mod tests {
     }
 
     #[test]
-    fn test_restart_moves_group_queue_whose_keyspace_id_changed_while_down() {
+    fn test_restart_moves_group_cap_whose_queue_id_changed_while_down() {
         let runtime = Runtime::new().unwrap();
         let worker_pool = WorkerPool::from(runtime.handle().clone());
         let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
         // Before the restart group 100 cached in queue 1. While the store was
-        // down, instance 1 was gone and the group moved to branch 2's queue.
+        // down, instance 1 was gone, the group moved to branch 2's queue, and
+        // a new instance reused ID 1.
         *fifo.reconciled_keyspace_queues.lock().unwrap() = ReconciledKeyspaceQueues {
             caps: HashMap::from([(1, 800), (3, 200)]),
             group_keys: HashMap::from([(1, 100)]),
         };
-        let restored = keyspace_ident(2, 0);
-        ctx.set_segment_data_for_test(restored, FileSegmentData::InStore);
-        fifo.restore_keyspaces(vec![(restored, Some(2))]);
+        let branch_segment = keyspace_ident(2, 0);
+        let new_instance_segment = keyspace_ident(1, 0);
+        for ident in [branch_segment, new_instance_segment] {
+            ctx.set_segment_data_for_test(ident, FileSegmentData::InStore);
+        }
+        fifo.restore_keyspaces(vec![
+            (branch_segment, Some(2)),
+            (new_instance_segment, Some(1)),
+        ]);
 
-        // The group keeps its persisted cap on a full node.
+        // The group keeps its persisted cap on a full node, and the new
+        // instance's segment stays in its own queue.
         let groups = cache_groups(&[(2, 2)], &[(2, 100)]);
-        let wanted = HashMap::from([(2, 1000), (3, 200)]);
-        fifo.reconcile_keyspace_caps(groups, &wanted, 1000, 50);
-        assert!(!fifo.queue_state.main_queues.contains_key(&1));
-        assert_eq!(fifo.keyspace_caps(), HashMap::from([(2, 800), (3, 200)]));
+        let wanted = HashMap::from([(1, 1), (2, 1000), (3, 200)]);
+        fifo.reconcile_keyspace_caps(groups, &wanted, 1001, 50);
+        assert_eq!(
+            fifo.keyspace_caps(),
+            HashMap::from([(1, 1), (2, 800), (3, 200)])
+        );
+        assert!(
+            fifo.queue_state.main_queues[&1]
+                .get(new_instance_segment)
+                .is_some()
+        );
+        assert!(
+            fifo.queue_state.main_queues[&2]
+                .get(branch_segment)
+                .is_some()
+        );
         let persisted = fifo.reconciled_keyspace_queues.lock().unwrap().clone();
         assert_eq!(persisted.group_keys, HashMap::from([(2, 100)]));
     }

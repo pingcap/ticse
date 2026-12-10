@@ -53,9 +53,11 @@ impl IaKeyspaceCacheConfigs {
         loop {
             if self.provider.is_synced() {
                 let groups = build_cache_groups(&self.provider.get_map());
-                let mut current = self.groups.lock().unwrap();
+                // Compare outside the lock that IA admissions take. This task
+                // is the only writer.
+                let current = self.groups.lock().unwrap().clone();
                 if current.as_deref() != Some(&groups) {
-                    *current = Some(Arc::new(groups));
+                    *self.groups.lock().unwrap() = Some(Arc::new(groups));
                 }
             }
             if changes.changed().await.is_err() {

@@ -375,6 +375,13 @@ impl KeyspaceCacheGroups {
             .copied()
             .unwrap_or(keyspace_id)
     }
+
+    /// Queue ID of the group with `group_key`, if the group exists.
+    pub(crate) fn group_queue_id(&self, group_key: u64) -> Option<u32> {
+        self.group_keys
+            .iter()
+            .find_map(|(&queue_id, &key)| (key == group_key).then_some(queue_id))
+    }
 }
 
 impl IaManagerOptions {
