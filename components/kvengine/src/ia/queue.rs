@@ -16,7 +16,7 @@
 use std::{
     cell::Cell,
     cmp,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     sync::{
         Arc, Mutex,
@@ -500,7 +500,8 @@ impl S3Fifo {
                 pos
             }
             QueueReadResult::InsertSmall => {
-                self.queue_state.insert_small(ident, keyspace_id);
+                let queue_id = self.cache_groups.queue_id(keyspace_id);
+                self.queue_state.insert_small(ident, queue_id);
                 self.trim_small_queue();
                 QueueItemPos::Small
             }
@@ -816,15 +817,32 @@ impl S3Fifo {
             let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_SIZE.remove_label_values(&[&label]);
             let _ = ENGINE_IA_KEYSPACE_MAIN_QUEUE_CAPACITY.remove_label_values(&[&label]);
         }
-        // Small-queue entries move along too, or a later promotion would follow
-        // a stale ID into the queue of a keyspace that reuses it.
-        let moved_to: HashMap<u32, u32> = merges.iter().copied().collect();
+        if !Arc::ptr_eq(&previous_groups, &self.cache_groups) {
+            self.regroup_small_queue_items(&previous_groups);
+        }
+        merges
+    }
+
+    /// Moves small-queue entries to their group's new queue, or a later
+    /// promotion would follow a stale ID into a keyspace that reuses it.
+    fn regroup_small_queue_items(&mut self, previous_groups: &KeyspaceCacheGroups) {
+        let queue_ids: HashSet<u32> = self
+            .queue_state
+            .small_queue
+            .items
+            .values()
+            .map(|meta| meta.keyspace_id)
+            .collect();
+        let moved_to: HashMap<u32, u32> = queue_ids
+            .into_iter()
+            .map(|queue_id| (queue_id, self.regrouped_queue_id(previous_groups, queue_id)))
+            .filter(|&(from, to)| from != to)
+            .collect();
         for meta in self.queue_state.small_queue.items.values_mut() {
             if let Some(&to) = moved_to.get(&meta.keyspace_id) {
                 meta.keyspace_id = to;
             }
         }
-        merges
     }
 
     /// Queue that the segments of queue `queue_id` belong to now. A former
@@ -1122,8 +1140,8 @@ fn split_keyspace_caps(
 pub struct QueueItemMeta {
     freq: Cell<u8>,
     access_time: Cell<u64>,
-    /// Keyspace whose main queue holds the item, or receives it on
-    /// promotion. `SHARED_MAIN_QUEUE` without keyspace isolation.
+    /// Main queue that holds the item, or receives it on promotion.
+    /// `SHARED_MAIN_QUEUE` without keyspace isolation.
     keyspace_id: u32,
 }
 
@@ -2463,6 +2481,32 @@ mod tests {
         admit_keyspace_segment(&mut fifo, &ctx, 2, keyspace_ident(2, 0));
         assert!(fifo.queue_state.main_queues[&2].get(hot).is_some());
         assert!(fifo.queue_state.main_queues[&1].get(hot).is_none());
+    }
+
+    #[test]
+    fn test_small_queue_segment_stays_in_group_when_its_branch_id_is_reused() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 1);
+        fifo.restore_keyspaces(Vec::new());
+        let groups = cache_groups(&[(1, 1), (2, 1), (3, 1)], &[(1, "100")]);
+        fifo.reconcile_keyspace_caps(groups, &HashMap::from([(1, 10)]), 10, i64::MAX);
+        let hot = keyspace_ident(1, 0);
+        admit_keyspace_segment(&mut fifo, &ctx, 2, hot);
+        assert_eq!(fifo.get_item(hot).unwrap().pos, QueueItemPos::Small);
+
+        // Branch 2 is gone and a new ungrouped keyspace reuses ID 2 while
+        // branch 3 keeps the segment hot.
+        let groups = cache_groups(&[(1, 1), (3, 1)], &[(1, "100")]);
+        let wanted = HashMap::from([(1, 10), (2, 10)]);
+        fifo.reconcile_keyspace_caps(groups, &wanted, 20, i64::MAX);
+        fifo.read(hot, 3, false, false);
+        fifo.read(hot, 3, false, false);
+
+        // The next admission overflows small and promotes the hot segment.
+        admit_keyspace_segment(&mut fifo, &ctx, 3, keyspace_ident(3, 0));
+        assert!(fifo.queue_state.main_queues[&1].get(hot).is_some());
+        assert!(fifo.queue_state.main_queues[&2].get(hot).is_none());
     }
 
     fn cache_groups(
