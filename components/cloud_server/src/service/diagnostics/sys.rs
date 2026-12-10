@@ -684,24 +684,8 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn test_memory() {
-        let mut mem_total_kb: u64 = 0;
-        {
-            use std::io::BufRead;
-
-            let f = std::fs::File::open("/proc/meminfo").unwrap();
-            let reader = std::io::BufReader::new(f);
-            for line in reader.lines() {
-                let l = line.unwrap();
-                let mut parts = l.split_whitespace();
-                if parts.next().unwrap() != "MemTotal:" {
-                    continue;
-                }
-                mem_total_kb = parts.next().unwrap().parse().unwrap();
-                let unit = parts.next().unwrap();
-                assert_eq!(unit, "kB");
-            }
-        }
-        assert!(mem_total_kb > 0);
+        let capacity = SysQuota::memory_limit_in_bytes();
+        assert!(capacity > 0);
 
         let mut collector = vec![];
         hardware_info(&mut collector);
@@ -716,7 +700,7 @@ mod tests {
                 if pair.get_key() != "capacity" {
                     continue;
                 }
-                assert_eq!(pair.get_value(), (mem_total_kb * 1024).to_string());
+                assert_eq!(pair.get_value(), capacity.to_string());
                 memory_checked = true;
                 break 'outer;
             }

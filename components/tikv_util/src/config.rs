@@ -1167,11 +1167,10 @@ securityfs /sys/kernel/security securityfs rw,nosuid,nodev,noexec,relatime 0 0
             ::std::fs::create_dir(&data_path).unwrap();
             let fs_info = get_fs_info(&data_path, "/proc/mounts").unwrap();
 
-            // data_path may not mounted on a normal device on container
-            // /proc/mounts may contain host's device, which is not accessible in container.
-            if Path::new("/.dockerenv").exists()
-                && (!fs_info.fsname.starts_with("/dev") || !Path::new(&fs_info.fsname).exists())
-            {
+            // Some mount namespaces expose an overlay or a host device that is
+            // inaccessible from the test process.
+            let device = Path::new(&fs_info.fsname);
+            if !device.starts_with("/dev") || !device.exists() {
                 return;
             }
 
@@ -1183,10 +1182,6 @@ securityfs /sys/kernel/security securityfs rw,nosuid,nodev,noexec,relatime 0 0
             let expect = get_rotational_info(&fs_info.fsname).unwrap();
             // ln -s fs_info.fsname tmp_device
             let tmp_device = format!("{}/tmp_device", tmp_dir.path().display());
-            // /dev/xxx may not exists in container.
-            if !Path::new(&fs_info.fsname).exists() {
-                return;
-            }
             symlink(&fs_info.fsname, &tmp_device).unwrap();
             // mount info: data_path=>tmp_device
             let mninfo = format!(

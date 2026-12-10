@@ -429,63 +429,50 @@ mod tests {
         assert!(cgroup_sys.cpuset_cores().is_empty());
     }
 
+    fn cgroup_v2_fixture(dir: &Path, mountinfo: &str) -> CGroupSys {
+        std::fs::copy("/proc/self/stat", dir.join("stat")).unwrap();
+        std::fs::write(dir.join("mountinfo"), mountinfo).unwrap();
+        let mut infos = Process::new_with_root(dir.to_owned())
+            .and_then(|process| process.mountinfo())
+            .unwrap();
+        for info in &mut infos {
+            info.mount_point = dir.join(info.mount_point.strip_prefix("/").unwrap());
+        }
+        CGroupSys {
+            cgroups: parse_proc_cgroup_v2("0::/\n"),
+            mount_points: parse_mountinfos_v2(infos),
+            is_v2: true,
+        }
+    }
+
     #[test]
     fn test_mountinfo_with_relative_path() {
         let temp = tempfile::TempDir::new().unwrap();
-        let dir = temp.path().to_str().unwrap();
-        std::fs::copy("/proc/self/stat", format!("{}/stat", dir)).unwrap();
-
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(format!("{}/mountinfo", dir))
-            .unwrap();
-        f.write_all(b"1663 1661 0:27 /../../../../../.. /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw\n").unwrap();
-
-        let cgroups = parse_proc_cgroup_v2("0::/\n");
-        let mount_points = {
-            let infos = Process::new_with_root(PathBuf::from(dir))
-                .and_then(|x| x.mountinfo())
-                .unwrap();
-            parse_mountinfos_v2(infos)
-        };
-        let cgroup_sys = CGroupSys {
-            cgroups,
-            mount_points,
-            is_v2: true,
-        };
-
-        assert_eq!(cgroup_sys.memory_limit_in_bytes(), None);
+        let mount_point = temp.path().join("cgroup");
+        std::fs::create_dir(&mount_point).unwrap();
+        std::fs::write(mount_point.join("memory.max"), "536870912\n").unwrap();
+        let cgroup_sys = cgroup_v2_fixture(
+            temp.path(),
+            "1663 1661 0:27 /../../../../../.. /cgroup rw - cgroup2 cgroup2 rw\n",
+        );
+        assert_eq!(cgroup_sys.memory_limit_in_bytes(), Some(536870912));
     }
 
     #[test]
     fn test_conflicting_mountinfo() {
         let temp = tempfile::TempDir::new().unwrap();
-        let dir = temp.path().to_str().unwrap();
-        std::fs::copy("/proc/self/stat", format!("{}/stat", dir)).unwrap();
-
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(format!("{}/mountinfo", dir))
-            .unwrap();
-        f.write_all(b"1663 1661 0:27 /../../../../../.. /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw
-        1663 1661 0:27 /../../../../../.. /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw").unwrap();
-
-        let cgroups = parse_proc_cgroup_v2("0::/\n");
-        let mount_points = {
-            let infos = Process::new_with_root(PathBuf::from(dir))
-                .and_then(|x| x.mountinfo())
-                .unwrap();
-            parse_mountinfos_v2(infos)
-        };
-        let cgroup_sys = CGroupSys {
-            cgroups,
-            mount_points,
-            is_v2: true,
-        };
-
-        assert_eq!(cgroup_sys.memory_limit_in_bytes(), None);
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(first.join("memory.max"), "536870912\n").unwrap();
+        std::fs::write(second.join("memory.max"), "1073741824\n").unwrap();
+        let cgroup_sys = cgroup_v2_fixture(
+            temp.path(),
+            "1663 1661 0:27 / /first rw - cgroup2 cgroup2 rw\n\
+             1664 1661 0:27 / /second rw - cgroup2 cgroup2 rw\n",
+        );
+        assert_eq!(cgroup_sys.memory_limit_in_bytes(), Some(1073741824));
     }
 
     #[test]

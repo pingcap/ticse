@@ -190,7 +190,6 @@ mod softlimit_test {
 
     use futures::Future;
     use rand::Rng;
-    use tikv_util::sys::SysQuota;
     use tokio::{sync::mpsc::channel as async_channel, time};
 
     use super::{CpuStatistics, SoftLimit, SoftLimitByCpu};
@@ -204,27 +203,20 @@ mod softlimit_test {
         type Container = Vec<(String, u64)>;
 
         fn get_cpu_usages(&mut self) -> Self::Container {
-            let mut remain = self.used * 100;
-            let mut result = vec![];
-            // randomly make some threads, used the cpu of self.used%.
-            for idx in 0.. {
-                let thread_usage = rand::thread_rng().gen_range(50..100).min(remain);
-                remain -= thread_usage;
-                result.push((format!("worker-{}", idx), thread_usage));
-                if remain == 0 {
-                    break;
-                }
-            }
-            result
+            (0..self.used * 2)
+                .map(|idx| (format!("worker-{}", idx), 50))
+                .collect()
         }
     }
 
     impl TestCpuEnv {
+        const CPU_COUNT: usize = 4;
+
         fn mock_busy(n: usize) -> SoftLimitByCpu<Self> {
             let env = Self { used: n as u64 };
             SoftLimitByCpu {
                 metrics: env,
-                total_time: SysQuota::cpu_cores_quota(),
+                total_time: Self::CPU_COUNT as f64,
                 keep_remain: 0,
             }
         }
@@ -336,7 +328,7 @@ mod softlimit_test {
     #[tokio::test]
     async fn test_cpu_limit() {
         let mut cpu_limit = TestCpuEnv::mock_busy(2);
-        let cpu_count = SysQuota::cpu_cores_quota() as usize;
+        let cpu_count = TestCpuEnv::CPU_COUNT;
         let limit = SoftLimit::new(cpu_count);
         cpu_limit.exec_over(&limit).await.unwrap();
         assert_eq!(
@@ -354,7 +346,7 @@ mod softlimit_test {
     async fn test_cpu_limit_remain() {
         let mut cpu_limit = TestCpuEnv::mock_busy(1);
         cpu_limit.set_remain(1);
-        let cpu_count = SysQuota::cpu_cores_quota() as usize;
+        let cpu_count = TestCpuEnv::CPU_COUNT;
         let limit = SoftLimit::new(cpu_count);
         cpu_limit.exec_over(&limit).await.unwrap();
         assert_eq!(limit.current_cap(), cpu_count - 2);
