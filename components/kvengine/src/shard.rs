@@ -959,9 +959,10 @@ impl Shard {
         };
         let shard_bound = data.data_bound();
         let mut ia_blob_size = 0;
+        let mut keyspace_ia_files = Vec::new();
         // Collect blob metrics and IA usage in one pass over physical files.
         // Preserve split-boundary estimates and the IA overlap check.
-        for blob_table in data.blob_tbl_map.files.values() {
+        for (&blob_id, blob_table) in &data.blob_tbl_map.files {
             engine_metrics.blob_tables_count += 1;
             let size = if shard_bound.contains_bound(blob_table.data_bound()) {
                 blob_table.size()
@@ -974,6 +975,7 @@ impl Shard {
                 && shard_bound.overlap_bound(blob_table.data_bound())
             {
                 ia_blob_size += size;
+                keyspace_ia_files.push((blob_id, size));
             }
         }
         let mut store_usage_stats = ShardStoreUsageStats {
@@ -989,6 +991,9 @@ impl Shard {
                 level_stats.engine_metrics.partial_tables;
             lv_stats.add(&level_stats, cf);
             store_usage_stats.cf_level_sizes[cf][l.level - 1] = level_stats.data_size;
+            if cf == WRITE_CF {
+                data.collect_level_ia_files(l, &sc_spec, &mut keyspace_ia_files);
+            }
             false
         });
 
@@ -1002,7 +1007,9 @@ impl Shard {
                 level_stats.columnar_size;
             lv_stats.add(&level_stats, WRITE_CF);
             for file in &cl.files {
-                non_row_ia_size += data.size_within_shard_bound(file, file.size());
+                let size = data.size_within_shard_bound(file, file.size());
+                non_row_ia_size += size;
+                keyspace_ia_files.push((file.id(), size));
             }
             false
         });
@@ -1012,23 +1019,31 @@ impl Shard {
             store_usage_stats.engine_metrics.vector_index_files += vi.files.len();
             for file in &vi.files {
                 vector_index_size += file.file_size();
-                non_row_ia_size += data.size_within_shard_bound(file, file.file_size());
+                let size = data.size_within_shard_bound(file, file.file_size());
+                non_row_ia_size += size;
+                keyspace_ia_files.push((file.file_id(), size));
             }
         }
 
         let mut fts_size = 0;
         for file in data.fts_levels.l0() {
             fts_size += file.file().size();
-            non_row_ia_size += data.size_within_shard_bound(file, file.file().size());
+            let size = data.size_within_shard_bound(file, file.file().size());
+            non_row_ia_size += size;
+            keyspace_ia_files.push((file.id(), size));
         }
         for file in data.fts_levels.l1() {
             fts_size += file.file().size();
-            non_row_ia_size += data.size_within_shard_bound(file, file.file().size());
+            let size = data.size_within_shard_bound(file, file.file().size());
+            non_row_ia_size += size;
+            keyspace_ia_files.push((file.id(), size));
         }
         for files in data.fts_levels.l2().values() {
             for file in files {
                 fts_size += file.file().size();
-                non_row_ia_size += data.size_within_shard_bound(file, file.file().size());
+                let size = data.size_within_shard_bound(file, file.file().size());
+                non_row_ia_size += size;
+                keyspace_ia_files.push((file.id(), size));
             }
         }
 
@@ -1068,6 +1083,11 @@ impl Shard {
         store_usage_stats.vector_size = vector_index_size;
         store_usage_stats.ia.data_size = lv_stats.ia_data_size + ia_blob_size;
         store_usage_stats.keyspace_ia_size = store_usage_stats.ia.data_size + non_row_ia_size;
+        debug_assert_eq!(
+            keyspace_ia_files.iter().map(|&(_, size)| size).sum::<u64>(),
+            store_usage_stats.keyspace_ia_size
+        );
+        store_usage_stats.keyspace_ia_files = keyspace_ia_files.into();
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_tables = lv_stats.ia_num_tables;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
@@ -4544,6 +4564,30 @@ impl ShardDataCore {
             stats.columnar_kv_size += tbl.get_estimated_kv_size() as u64;
         });
         stats
+    }
+
+    /// Collects the IA tables of a write-CF level with their sizes within this
+    /// shard, counted as `calc_storage_class_stats_for_level` counts them.
+    fn collect_level_ia_files(
+        &self,
+        level: &LevelHandler,
+        sc_spec: &StorageClassSpec,
+        files: &mut Vec<(u64, u64)>,
+    ) {
+        if !sc_spec.can_be_ia() {
+            return;
+        }
+        for (i, tbl) in level.tables.iter().enumerate() {
+            if !sc_spec.must_be_ia() && !tbl.is_storage_class_ia() {
+                continue;
+            }
+            let size = if self.is_over_bound_table(level, i, tbl) {
+                tbl.size() / 2
+            } else {
+                tbl.size()
+            };
+            files.push((tbl.id(), size));
+        }
     }
 
     /// `size` of a file, or half of it when the file crosses the shard bound

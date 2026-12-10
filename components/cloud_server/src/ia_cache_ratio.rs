@@ -12,27 +12,52 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Reads per-keyspace IA cache ratios from keyspace config synced from PD.
+//! Reads per-keyspace IA cache configs from keyspace config synced from PD.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
-use kvengine::ia::manager::KeyspaceCacheRatios;
-use pd_client::keyspace_config::KeyspaceConfigProvider;
+use kvengine::ia::manager::{KeyspaceCacheConfigs, KeyspaceCacheGroups};
+use pd_client::{
+    keyspace_config::KeyspaceConfigProvider, pd_control::KEYSPACE_CONFIG_IA_CACHE_RATIO,
+};
+use tokio::sync::watch;
 
-/// Keyspace meta config key written by the control plane.
-pub const KEYSPACE_CONFIG_IA_CACHE_RATIO: &str = "ia_cache_ratio";
+/// Keyspace meta config keys written by the control plane.
+const KEYSPACE_CONFIG_CLUSTER_ID: &str = "serverless_cluster_id";
+const KEYSPACE_CONFIG_IS_BRANCH: &str = "serverless_is_branch";
+const KEYSPACE_CONFIG_MAIN_CLUSTER_ID: &str = "serverless_main_cluster_id";
 
-/// IA cache ratios read from the `ia_cache_ratio` keyspace config.
-pub struct KeyspaceConfigCacheRatios(pub Arc<KeyspaceConfigProvider>);
+/// IA cache configs read from keyspace config: the `ia_cache_ratio` of each
+/// keyspace, and cache groups of instances and their branches.
+pub struct IaKeyspaceCacheConfigs {
+    provider: Arc<KeyspaceConfigProvider>,
+    /// Groups built at the last config change seen, rebuilt lazily.
+    groups: Mutex<(watch::Receiver<()>, Option<Arc<KeyspaceCacheGroups>>)>,
+}
 
-impl KeyspaceCacheRatios for KeyspaceConfigCacheRatios {
+impl IaKeyspaceCacheConfigs {
+    pub fn new(provider: Arc<KeyspaceConfigProvider>) -> Self {
+        let changes = provider.subscribe();
+        Self {
+            provider,
+            groups: Mutex::new((changes, None)),
+        }
+    }
+}
+
+impl KeyspaceCacheConfigs for IaKeyspaceCacheConfigs {
     fn is_synced(&self) -> bool {
-        self.0.is_synced()
+        self.provider.is_synced()
     }
 
     /// An invalid value is logged and treated as unset.
     fn cache_ratio(&self, keyspace_id: u32) -> Option<f64> {
-        let value = self.0.get(keyspace_id, KEYSPACE_CONFIG_IA_CACHE_RATIO)?;
+        let value = self
+            .provider
+            .get(keyspace_id, KEYSPACE_CONFIG_IA_CACHE_RATIO)?;
         match parse_ratio(&value) {
             Ok(ratio) => Some(ratio),
             Err(err) => {
@@ -42,6 +67,57 @@ impl KeyspaceCacheRatios for KeyspaceConfigCacheRatios {
             }
         }
     }
+
+    fn cache_groups(&self) -> Arc<KeyspaceCacheGroups> {
+        let mut guard = self.groups.lock().unwrap();
+        let (changes, groups) = &mut *guard;
+        if changes.has_changed().unwrap_or(false) || groups.is_none() {
+            changes.borrow_and_update();
+            *groups = Some(Arc::new(build_cache_groups(&self.provider.get_map())));
+        }
+        // Safe: `groups` is set above when missing.
+        groups.clone().unwrap()
+    }
+}
+
+/// Groups an instance with its branches, which read the same files. The
+/// group key is the instance's cluster ID, which a branch records as its main
+/// cluster ID. The queue is the instance's keyspace, or the smallest member
+/// keyspace once the instance is gone. A lone instance stays ungrouped.
+fn build_cache_groups(configs: &HashMap<u32, HashMap<String, String>>) -> KeyspaceCacheGroups {
+    // Group key -> (instance keyspace, member keyspaces).
+    let mut members_by_key: HashMap<&str, (Option<u32>, Vec<u32>)> = HashMap::new();
+    for (&keyspace_id, config) in configs {
+        let is_branch = config
+            .get(KEYSPACE_CONFIG_IS_BRANCH)
+            .is_some_and(|value| value == "True");
+        let key_name = if is_branch {
+            KEYSPACE_CONFIG_MAIN_CLUSTER_ID
+        } else {
+            KEYSPACE_CONFIG_CLUSTER_ID
+        };
+        let Some(key) = config.get(key_name).filter(|key| !key.is_empty()) else {
+            continue;
+        };
+        let (instance, members) = members_by_key.entry(key.as_str()).or_default();
+        members.push(keyspace_id);
+        if !is_branch {
+            *instance = Some(instance.map_or(keyspace_id, |id| id.min(keyspace_id)));
+        }
+    }
+    let mut groups = KeyspaceCacheGroups::default();
+    for (key, (instance, members)) in members_by_key {
+        if instance.is_some() && members.len() == 1 {
+            continue;
+        }
+        // Safe: every entry has at least one member.
+        let queue_id = instance.unwrap_or_else(|| *members.iter().min().unwrap());
+        for member in members {
+            groups.queue_ids.insert(member, queue_id);
+        }
+        groups.group_keys.insert(queue_id, key.to_owned());
+    }
+    groups
 }
 
 /// A keyspace's share of the node cache grows with its ratio, so a ratio above
@@ -60,6 +136,54 @@ fn parse_ratio(value: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn keyspace_config(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn test_build_cache_groups_groups_instance_with_branches() {
+        let instance = |cluster_id| keyspace_config(&[(KEYSPACE_CONFIG_CLUSTER_ID, cluster_id)]);
+        let branch = |cluster_id, main_cluster_id| {
+            keyspace_config(&[
+                (KEYSPACE_CONFIG_CLUSTER_ID, cluster_id),
+                (KEYSPACE_CONFIG_IS_BRANCH, "True"),
+                (KEYSPACE_CONFIG_MAIN_CLUSTER_ID, main_cluster_id),
+            ])
+        };
+        let configs = HashMap::from([
+            // Instance 10 with branches 5 and 20.
+            (10, instance("100")),
+            (5, branch("101", "100")),
+            (20, branch("102", "100")),
+            // A lone instance and a keyspace without cluster config.
+            (30, instance("300")),
+            (
+                31,
+                keyspace_config(&[(KEYSPACE_CONFIG_IA_CACHE_RATIO, "0.1")]),
+            ),
+            // Branches 41 and 40 whose instance is gone.
+            (41, branch("401", "400")),
+            (40, branch("402", "400")),
+            // A lone branch whose instance is gone.
+            (50, branch("501", "500")),
+        ]);
+
+        let groups = build_cache_groups(&configs);
+
+        let expected_queue_ids =
+            HashMap::from([(10, 10), (5, 10), (20, 10), (41, 40), (40, 40), (50, 50)]);
+        assert_eq!(groups.queue_ids, expected_queue_ids);
+        let expected_group_keys = HashMap::from([
+            (10, "100".to_owned()),
+            (40, "400".to_owned()),
+            (50, "500".to_owned()),
+        ]);
+        assert_eq!(groups.group_keys, expected_group_keys);
+    }
 
     #[test]
     fn test_parse_ratio_rejects_invalid_values() {

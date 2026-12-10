@@ -5,6 +5,7 @@ use std::{
     cmp,
     collections::{HashMap, HashSet},
     convert::TryFrom,
+    sync::Arc,
 };
 
 use api_version;
@@ -148,6 +149,10 @@ pub struct ObsoleteFileBuckets {
     pub overlap: [u64; 7],
 }
 
+/// IA files of a shard, each with the share of its size that counts toward
+/// the shard's keyspace IA size.
+pub type IaFileSizes = Arc<[(u64 /* file_id */, u64 /* size */)]>;
+
 #[derive(Default, Debug, Clone, PartialEq)]
 pub(crate) struct ShardStoreUsageStats {
     pub l0_table_size: u64,
@@ -163,6 +168,8 @@ pub(crate) struct ShardStoreUsageStats {
     /// This shard's share of its keyspace IA size: IA row data plus columnar,
     /// vector index and FTS files.
     pub keyspace_ia_size: u64,
+    /// The files that make up `keyspace_ia_size`.
+    pub keyspace_ia_files: IaFileSizes,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
     pub(crate) engine_metrics: EngineMetricsStats,
     pub obsolete_file_buckets: ObsoleteFileBuckets,
@@ -284,6 +291,8 @@ pub struct StoreUsageStats {
     /// IA-backed data size of every keyspace on this store: IA row data plus
     /// columnar, vector index and FTS files.
     pub ia_data_size_by_keyspace: HashMap<u32, u64>,
+    /// IA files of every keyspace on this store, one list per shard.
+    pub ia_files_by_keyspace: HashMap<u32, Vec<IaFileSizes>>,
     pub ready_destroy_range_shards: Vec<IdVer>,
     pub cf_level_sizes: [[u64; MAX_CF_STATS_LEVELS]; NUM_CFS],
     // Live engine state sampled during collection; never cached per shard.
@@ -498,6 +507,11 @@ impl super::Engine {
                     .ia_data_size_by_keyspace
                     .entry(shard.keyspace_id)
                     .or_default() += cached_stats.keyspace_ia_size;
+                store_stats
+                    .ia_files_by_keyspace
+                    .entry(shard.keyspace_id)
+                    .or_default()
+                    .push(cached_stats.keyspace_ia_files.clone());
             }
             for cf in 0..NUM_CFS {
                 for level in 0..MAX_CF_STATS_LEVELS {

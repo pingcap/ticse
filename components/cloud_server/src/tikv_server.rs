@@ -116,7 +116,7 @@ use tokio::runtime::Builder;
 
 use crate::{
     config_reload,
-    ia_cache_ratio::KeyspaceConfigCacheRatios,
+    ia_cache_ratio::IaKeyspaceCacheConfigs,
     memory::MemoryTraceManager,
     node::*,
     raftkv::*,
@@ -569,7 +569,7 @@ impl TikvServer {
         let fetcher = self.init_io_utility();
         self.init_metrics_flusher(fetcher);
         self.init_cgroup_monitor();
-        self.init_ia_keyspace_cache_ratios();
+        self.init_ia_keyspace_cache_configs();
         self.run_server(server_config.clone());
         self.run_status_server(server_config);
         spawn_auto_dump_observer(
@@ -1379,8 +1379,8 @@ impl TikvServer {
     }
 
     /// Hands the keyspace config provider to IA as the source of per-keyspace
-    /// cache ratios when IA keyspace isolation is on.
-    fn init_ia_keyspace_cache_ratios(&mut self) {
+    /// cache configs when IA keyspace isolation is on.
+    fn init_ia_keyspace_cache_configs(&mut self) {
         let kvengine::context::IaCtx::Enabled(ia_mgr, _) = self.raw_engines.kv.ia_ctx() else {
             return;
         };
@@ -1391,9 +1391,9 @@ impl TikvServer {
             .keyspace_config_provider
             .clone()
             .expect("IA keyspace isolation starts the keyspace config provider");
-        let ratios = KeyspaceConfigCacheRatios(provider);
-        if let Err(err) = ia_mgr.set_keyspace_cache_ratios(Box::new(ratios)) {
-            warn!("set IA keyspace cache ratios failed"; "err" => ?err);
+        let configs = IaKeyspaceCacheConfigs::new(provider);
+        if let Err(err) = ia_mgr.set_keyspace_cache_configs(Box::new(configs)) {
+            warn!("set IA keyspace cache configs failed"; "err" => ?err);
         }
     }
 

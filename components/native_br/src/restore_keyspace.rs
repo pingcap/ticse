@@ -66,7 +66,10 @@ use kvproto::{metapb, metapb::PeerRole, pdpb, raft_serverpb::MergeState};
 use pb::{PackedBackup, VectorIndex};
 use pd_client::{
     PdClient,
-    pd_control::{KEYSPACE_CONFIG_ENCRYPTION_KEY, PdControl, TransferRegionPeerRole},
+    pd_control::{
+        KEYSPACE_CONFIG_ENCRYPTION_KEY, KEYSPACE_CONFIG_IA_CACHE_RATIO, PdControl,
+        TransferRegionPeerRole,
+    },
     util::get_all_stores_except_tiflash,
 };
 use protobuf::Message;
@@ -816,6 +819,38 @@ fn sync_target_keyspace_encryption_config(
     Ok(())
 }
 
+/// A cross-keyspace restore in the same cluster, such as creating a branch,
+/// copies the source's IA cache ratio, so the target caches the files it
+/// shares with the source at the same ratio.
+fn copy_keyspace_ia_cache_ratio(
+    runtime: &Runtime,
+    pd_client: &dyn PdClient,
+    source_keyspace_id: u32,
+    target_keyspace_id: u32,
+) -> Result<()> {
+    let source = match pd_client.load_keyspace_by_id(source_keyspace_id) {
+        Ok(source) => source,
+        // A deleted source has no ratio to copy.
+        Err(err) if err.is_keyspace_not_found() => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    let Some(ratio) = source.get_config().get(KEYSPACE_CONFIG_IA_CACHE_RATIO) else {
+        return Ok(());
+    };
+    let config = std::collections::HashMap::from([(
+        KEYSPACE_CONFIG_IA_CACHE_RATIO.to_owned(),
+        Some(ratio.clone()),
+    )]);
+    runtime.block_on(pd_client.patch_keyspace_config(target_keyspace_id, config, None))?;
+    info!(
+        "copied source keyspace IA cache ratio";
+        "source_keyspace_id" => source_keyspace_id,
+        "target_keyspace_id" => target_keyspace_id,
+        "ia_cache_ratio" => ratio,
+    );
+    Ok(())
+}
+
 /// Input to the common restore entry point.
 pub enum RestoreSource {
     /// A cluster backup metadata key, with archive fallback.
@@ -1387,6 +1422,16 @@ fn prepare_and_restore_cluster_with_schedule_guard(
     check_restore_deadline(deadline, "file retention completion")?;
 
     sync_target_keyspace_encryption_config(runtime, cluster.pd_client.clone(), cluster)?;
+    let is_cross_keyspace = cluster.source_cluster_id == cluster.pd_client.get_cluster_id()?
+        && cluster.keyspace_id != cluster.target_keyspace_id;
+    if is_cross_keyspace {
+        copy_keyspace_ia_cache_ratio(
+            runtime,
+            cluster.pd_client.as_ref(),
+            cluster.keyspace_id,
+            cluster.target_keyspace_id,
+        )?;
+    }
 
     let restore_ret = RestoredKeyspace {
         keyspace_id: cluster.keyspace_id,
@@ -6627,6 +6672,62 @@ mod tests {
     impl PdClient for MockPdClient {}
 
     impl GetSecurityManager for MockPdClient {}
+
+    /// Keyspace configs by ID, recording config patches.
+    struct KeyspaceConfigPdClient(Mutex<std::collections::HashMap<u32, Vec<(String, String)>>>);
+
+    impl PdClient for KeyspaceConfigPdClient {
+        fn load_keyspace_by_id(
+            &self,
+            keyspace_id: u32,
+        ) -> pd_client::Result<kvproto::keyspacepb::KeyspaceMeta> {
+            let configs = self.0.lock().unwrap();
+            let config = configs
+                .get(&keyspace_id)
+                .ok_or(pd_client::Error::KeyspaceNotFound(keyspace_id))?;
+            let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
+            meta.set_id(keyspace_id);
+            meta.set_config(config.iter().cloned().collect());
+            Ok(meta)
+        }
+
+        fn patch_keyspace_config(
+            &self,
+            keyspace_id: u32,
+            config: std::collections::HashMap<String, Option<String>>,
+            _preconditions: Option<std::collections::HashMap<String, Option<String>>>,
+        ) -> pd_client::PdFuture<()> {
+            let mut configs = self.0.lock().unwrap();
+            let target = configs.get_mut(&keyspace_id).unwrap();
+            for (key, value) in config {
+                target.push((key, value.unwrap()));
+            }
+            Box::pin(futures::future::ok(()))
+        }
+    }
+
+    impl GetSecurityManager for KeyspaceConfigPdClient {}
+
+    #[test]
+    fn test_copy_keyspace_ia_cache_ratio_copies_only_a_set_ratio() {
+        let runtime = Runtime::new().unwrap();
+        let ratio = (KEYSPACE_CONFIG_IA_CACHE_RATIO.to_owned(), "0.3".to_owned());
+        let pd_client = KeyspaceConfigPdClient(Mutex::new(std::collections::HashMap::from([
+            (1, vec![ratio.clone()]),
+            (2, vec![]),
+            (3, vec![]),
+            (4, vec![]),
+        ])));
+
+        copy_keyspace_ia_cache_ratio(&runtime, &pd_client, 1, 2).unwrap();
+        // Neither a source without a ratio nor a deleted source patches.
+        copy_keyspace_ia_cache_ratio(&runtime, &pd_client, 3, 4).unwrap();
+        copy_keyspace_ia_cache_ratio(&runtime, &pd_client, 5, 4).unwrap();
+
+        let configs = pd_client.0.lock().unwrap();
+        assert_eq!(configs[&2], vec![ratio]);
+        assert!(configs[&4].is_empty());
+    }
 
     struct SlowSplitPdClient {
         calls: Arc<AtomicUsize>,

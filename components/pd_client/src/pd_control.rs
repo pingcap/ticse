@@ -691,6 +691,8 @@ impl CreateKeyspaceParams {
 }
 
 pub const KEYSPACE_CONFIG_ENCRYPTION_KEY: &str = "encryption";
+/// The IA cache ratio of a keyspace, written by the control plane.
+pub const KEYSPACE_CONFIG_IA_CACHE_RATIO: &str = "ia_cache_ratio";
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
