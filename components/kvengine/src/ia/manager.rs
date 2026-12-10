@@ -138,8 +138,10 @@ impl<'a> ReadAt<'a> {
         self.offset
     }
 
-    pub(crate) fn end_off(&self) -> u64 {
-        self.offset + self.buf.len() as u64
+    pub(crate) fn end_off(&self) -> Result<u64> {
+        self.offset
+            .checked_add(self.buf.len() as u64)
+            .ok_or(Error::InvalidFileSize)
     }
 
     fn read_from_segment_bytes(
@@ -151,10 +153,6 @@ impl<'a> ReadAt<'a> {
         if let Some(reservation) = self.prefetch_reservation.take() {
             self.prefetched_segment = Some(reservation.finish(ident, seg_data));
         }
-        let (start_off, end_off) = (self.start_off(), self.end_off());
-        debug_assert!(
-            start_off <= end_off && ident.start_off <= start_off && end_off <= ident.end_off
-        );
         if self.need_segment_handle {
             let data = match memory_budget {
                 Some(budget) => budget.retain(ident, seg_data),
@@ -164,10 +162,11 @@ impl<'a> ReadAt<'a> {
             self.set_handle(handle);
         }
         if !self.buf.is_empty() {
-            let seg_slice = seg_data.slice(
-                (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
-            );
-            self.buf.copy_from_slice(&seg_slice);
+            // read_segment validates the requested range and checks the full
+            // segment length before admitting downloaded bytes to the cache.
+            let offset = (self.offset - ident.start_off) as usize;
+            self.buf
+                .copy_from_slice(&seg_data[offset..offset + self.buf.len()]);
         }
     }
 
@@ -705,13 +704,8 @@ impl IaManagerCore {
         dfs: Option<&dyn Dfs>,
         charge_ia_remote_read: bool,
     ) -> Result<()> {
-        let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
-        if start_off > end_off || start_off < ident.start_off || ident.end_off < end_off {
-            debug_assert!(
-                false,
-                "invalid range, segment {:?}, range: {}-{}",
-                ident, start_off, end_off
-            );
+        let (start_off, end_off) = (read_at.start_off(), read_at.end_off()?);
+        if start_off < ident.start_off || ident.end_off < end_off {
             return Err(Error::IaMgr(format!(
                 "invalid range, ident: {:?}, range: {}-{}",
                 ident, start_off, end_off
@@ -764,11 +758,11 @@ impl IaManagerCore {
                 }
                 result => result?,
             };
+            if data.len() as u64 != ident.size() {
+                return Err(Error::InvalidFileSize);
+            }
             let data = match reservation {
                 RemoteSegmentReservation::Memory(mut reservation) => {
-                    if data.len() as u64 != ident.size() {
-                        return Err(Error::InvalidFileSize);
-                    }
                     reservation.cached &= !self.memory_pressure();
                     let cached = reservation.cached;
                     let data = reservation.into_bytes(data);
@@ -1050,6 +1044,21 @@ impl IaManagerCore {
         })
     }
 
+    /// Reads a validated range from local IA storage without starting a
+    /// download.
+    pub(super) fn try_read_cached(
+        &self,
+        ident: FileSegmentIdent,
+        read_at: &mut ReadAt<'_>,
+    ) -> Result<bool> {
+        let stats = ReadSegmentStatsCollector::new(ident);
+        let hit = self.read_segment_from_cache(ident, read_at)?.is_some();
+        if hit {
+            stats.hit();
+        }
+        Ok(hit)
+    }
+
     fn read_segment_from_cache(
         &self,
         ident: FileSegmentIdent,
@@ -1205,7 +1214,9 @@ impl IaManagerCore {
             charge_ia_remote_read,
         )
         .await?;
-        let handle = read_at.segment_handle.unwrap();
+        let handle = read_at
+            .segment_handle
+            .ok_or_else(|| Error::IaMgr(format!("no handle returned for segment {ident}")))?;
         debug!("get segment handle"; "ident" => ?ident, "ftype" => ?ftype, "handle" => ?handle);
         Ok(handle)
     }
@@ -2153,19 +2164,21 @@ pub mod tests {
                         mgr.fifo.get_item(hot).await.unwrap().unwrap().pos,
                         QueueItemPos::Main
                     );
-                    let file = crate::ia::ia_file::IaFile {
-                        id: 1,
-                        size: 1,
-                        ftype: FileType::Sst,
-                        table_meta_off: 1,
-                        segment_offsets: vec![0, 1],
-                        table_meta_file: Arc::new(crate::table::file::InMemFile::new(
-                            1,
-                            Bytes::new(),
-                        )),
-                        mgr: mgr.clone(),
-                        from_ia_region: true,
-                    };
+                    let file = crate::ia::ia_file::IaFile::from_inner(
+                        Arc::new(crate::ia::ia_file::IaFileInner {
+                            id: 1,
+                            size: 1,
+                            ftype: FileType::Sst,
+                            table_meta_off: 1,
+                            segment_offsets: vec![0, 1],
+                            table_meta_file: Arc::new(crate::table::file::InMemFile::new(
+                                1,
+                                Bytes::new(),
+                            )),
+                            mgr: mgr.clone(),
+                        }),
+                        true,
+                    );
                     let (data, guard) = file.mmap_range(0, 1).await.unwrap();
                     assert_eq!(&data[..], b"x");
                     assert!(guard.is_valid());

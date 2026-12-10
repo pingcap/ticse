@@ -47,7 +47,7 @@ use kvengine::{
             ColumnarMetaCache, filter::TableScanCtx, new_int_handle_column_info,
             new_version_column_info,
         },
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         schema_file::{Schema, SchemaBuf, build_schema_file},
         sstable::{BlockCache, BlockCacheType},
     },
@@ -781,6 +781,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),
         fts_delta_cache: FtsDeltaCache::disabled(),
+        fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx: IaCtx::Disabled(kvengine.transition_limiter()),
@@ -809,12 +810,12 @@ fn test_get_snapshot_from_leader_by_status_api() {
     assert!(schema_files.contains_key(&schema_file_id));
 
     let mut iter = snap_access.new_iterator(WRITE_CF, false, true, Some(start_ts), false);
-    iter.rewind();
+    iter.rewind().unwrap();
     let mut i = 0;
     while iter.valid() {
         assert_eq!(iter.key(), &gen_row_key(keyspace_id, table_id, i));
-        assert_eq!(iter.val(), &gen_row_val(&eval_ctx, i));
-        iter.next();
+        assert_eq!(iter.val().unwrap(), &gen_row_val(&eval_ctx, i));
+        iter.next().unwrap();
         i += 1;
     }
     assert_eq!(i, 200);
@@ -1677,6 +1678,7 @@ fn test_columnar_ia_file() {
         columnar_file_cache: None,
         fts_cache: FtsCache::disabled(),
         fts_delta_cache: FtsDeltaCache::disabled(),
+        fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx,

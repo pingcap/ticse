@@ -41,10 +41,11 @@ pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
 /// old_entries)` that triggers a file-level GC compaction.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_RATIO: f64 = 0.3;
+pub(crate) const DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO: f64 = 0.3;
 // Each level is 10x the size of the one above, so with uniformly distributed
 // keys an upper-level file overlaps about 10x its size in the level below.
 // That 10x is the write amplification a normal size-triggered compaction
-// already pays. We cap file-GC compaction at 15x, slightly above that
+// already pays. We cap file-GC byte overlap at 15x, slightly above that
 // baseline, to keep reclaim work conservative and avoid high write
 // amplification from thin-spread reclaimable data.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO: f64 = 15.0;
@@ -126,10 +127,16 @@ pub struct Config {
     /// `compaction_old_data_ratio`; more sensitive since any single file at
     /// this ratio triggers.
     pub file_gc_compaction_ratio: f64,
+    /// Above its byte-overlap budget, an L1 merge qualifies when mature L1
+    /// deletions and eligible history strictly exceed this fraction of all
+    /// L1+L2 input records.
+    pub file_gc_l1_input_reclaim_ratio: f64,
     /// Skip a file-level GC candidate when its lower-level overlap exceeds this
     /// multiple of its own size: thin-spread reclaimable data helps scans
     /// little while the merge pulls in all that lower data. Set very large
     /// to disable.
+    /// L1 inputs above this limit can qualify via
+    /// `file_gc_l1_input_reclaim_ratio`.
     pub file_gc_compaction_max_overlap_ratio: f64,
     /// The ratio threshold of old-version data bytes to trigger compaction.
     pub compaction_old_data_ratio: f64,
@@ -158,6 +165,10 @@ pub struct Config {
     /// value.
     pub remote_coprocessor_num_ranges: usize,
 
+    /// Enable range-count-based offload. Otherwise, multi-range requests stay
+    /// local.
+    pub remote_coprocessor_num_ranges_enable: bool,
+
     /// The minimum duration for a coprocessor request to be run on remote.
     /// Currently, it is used by DAG that matches lazy remote pattern and
     /// dynamically determines whether to run on remote or local.
@@ -172,31 +183,21 @@ pub struct Config {
     /// signal is low, even if they match the existing remote offload rules.
     /// The current implementation depends on CPU signals collected through
     /// resource_control.
-    ///
-    /// TODO: Support online config for these load-aware knobs after #4964 is
-    /// merged. That follow-up needs to wire the remote-decision path to read
-    /// them dynamically from live kvengine config and preserve the coupled
-    /// threshold validations during updates.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware: bool,
 
     /// TiKV prefers local execution when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is below this threshold.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_idle_threshold: f64,
 
     /// TiKV allows remote offload when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is above this threshold.
-    #[online_config(skip)]
     pub remote_coprocessor_load_aware_busy_threshold: f64,
 
-    /// Requests whose estimated blocks size exceeds this threshold still
-    /// offload even when the local CPU is currently idle.
+    /// Deprecated and ignored: an idle CPU keeps every request local.
     #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_blocks_size: usize,
 
-    /// Requests whose range count exceeds this higher threshold still offload
-    /// even when the local CPU is currently idle.
+    /// Deprecated and ignored: an idle CPU keeps every request local.
     #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_num_ranges: usize,
 
@@ -215,6 +216,10 @@ pub struct Config {
     /// Enable building columnar table. Default is false.
     #[online_config(skip)]
     pub build_columnar: bool,
+    /// Export per-keyspace row-to-columnar sync byte counters. Enable only
+    /// when the number of keyspaces is small enough. Requires restart.
+    #[online_config(skip)]
+    pub enable_columnar_sync_keyspace_metrics: bool,
     /// Enable building fts index. Default is false.
     #[online_config(skip)]
     pub build_fts_index: bool,
@@ -322,6 +327,7 @@ impl Default for Config {
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             file_gc_compaction_ratio: DEFAULT_FILE_GC_COMPACTION_RATIO,
+            file_gc_l1_input_reclaim_ratio: DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO,
             file_gc_compaction_max_overlap_ratio: DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
             compaction_old_data_ratio: DEFAULT_COMPACTION_OLD_DATA_RATIO,
             compaction_old_data_size: DEFAULT_COMPACTION_OLD_DATA_SIZE,
@@ -334,11 +340,12 @@ impl Default for Config {
             remote_worker_addr: "".to_string(),
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
-            remote_coprocessor_num_ranges: 2048,
-            remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
+            remote_coprocessor_num_ranges: 8192,
+            remote_coprocessor_num_ranges_enable: true,
+            remote_coprocessor_min_process_duration: ReadableDuration::millis(200),
             remote_coprocessor_topn_max_pushdown_rows:
                 DEFAULT_REMOTE_COPROCESSOR_TOPN_MAX_PUSHDOWN_ROWS,
-            remote_coprocessor_load_aware: false,
+            remote_coprocessor_load_aware: true,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
             remote_coprocessor_load_aware_force_blocks_size: 128 * 1024 * 1024,
@@ -367,6 +374,7 @@ impl Default for Config {
             fts_build_options: Default::default(),
             ignore_columnar_table_load: false,
             build_columnar: false,
+            enable_columnar_sync_keyspace_metrics: false,
             build_fts_index: false,
             read_columnar: false,
             gc_lock_extra_cf: true,
@@ -428,23 +436,6 @@ impl Config {
                     .into(),
             );
         }
-        if self.remote_coprocessor_load_aware_force_blocks_size
-            < self.remote_coprocessor_min_blocks_size
-        {
-            return Err(
-                "remote-coprocessor-load-aware-force-blocks-size must be greater than or equal to \
-                 remote-coprocessor-min-blocks-size"
-                    .into(),
-            );
-        }
-        if self.remote_coprocessor_load_aware_force_num_ranges < self.remote_coprocessor_num_ranges
-        {
-            return Err(
-                "remote-coprocessor-load-aware-force-num-ranges must be greater than or equal to \
-                 remote-coprocessor-num-ranges"
-                    .into(),
-            );
-        }
         self.validate_blob_table_build_options()?;
         let mut keyspace_set = HashSet::new();
         for cfg in &self.per_keyspace_configs {
@@ -483,11 +474,12 @@ impl Config {
         }
         // Reject values that turn the trigger into a runaway (`0.0`, `NaN`)
         // or a silent no-op (`> 1.0`, infinity).
-        if !self.file_gc_compaction_ratio.is_finite()
-            || self.file_gc_compaction_ratio <= 0.0
-            || self.file_gc_compaction_ratio > 1.0
-        {
+        let valid_ratio = |ratio: f64| ratio > 0.0 && ratio <= 1.0;
+        if !valid_ratio(self.file_gc_compaction_ratio) {
             return Err("file-gc-compaction-ratio must be finite and in (0.0, 1.0]".into());
+        }
+        if !valid_ratio(self.file_gc_l1_input_reclaim_ratio) {
+            return Err("file-gc-l1-input-reclaim-ratio must be finite and in (0.0, 1.0]".into());
         }
         // `0.0` would skip every candidate with any lower overlap; `NaN` /
         // infinity would break the guard. No upper bound: very large
@@ -538,22 +530,6 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_remote_coprocessor_force_offload_threshold() {
-        let mut config = Config::default();
-        config.remote_coprocessor_load_aware_force_blocks_size =
-            config.remote_coprocessor_min_blocks_size - 1;
-        assert!(config.validate().is_err());
-
-        config.remote_coprocessor_load_aware_force_blocks_size =
-            config.remote_coprocessor_min_blocks_size;
-        config.validate().unwrap();
-
-        config.remote_coprocessor_load_aware_force_num_ranges =
-            config.remote_coprocessor_num_ranges - 1;
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
     fn test_crossbeam_memtable_is_enabled_and_startup_only() {
         let cfg = Config::default();
         assert!(cfg.enable_crossbeam_memtable);
@@ -573,13 +549,18 @@ mod tests {
         new_cfg.remote_coprocessor_addr = "x".to_string();
         new_cfg.remote_coprocessor_min_blocks_size = cfg.remote_coprocessor_min_blocks_size + 1;
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
+        new_cfg.remote_coprocessor_num_ranges_enable = !cfg.remote_coprocessor_num_ranges_enable;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
         new_cfg.remote_coprocessor_topn_max_pushdown_rows =
             cfg.remote_coprocessor_topn_max_pushdown_rows + 1;
+        new_cfg.remote_coprocessor_load_aware = !cfg.remote_coprocessor_load_aware;
+        new_cfg.remote_coprocessor_load_aware_idle_threshold = 0.2;
+        new_cfg.remote_coprocessor_load_aware_busy_threshold = 0.6;
         new_cfg.compaction_old_data_ratio = 0.5;
         new_cfg.compaction_old_data_size = ReadableSize::mb(128);
         new_cfg.file_gc_compaction_ratio = 0.5;
+        new_cfg.file_gc_l1_input_reclaim_ratio = 0.4;
         new_cfg.file_gc_compaction_max_overlap_ratio = 10.0;
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
@@ -587,11 +568,16 @@ mod tests {
             "remote_coprocessor_addr",
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
+            "remote_coprocessor_num_ranges_enable",
             "remote_coprocessor_min_process_duration",
             "remote_coprocessor_topn_max_pushdown_rows",
+            "remote_coprocessor_load_aware",
+            "remote_coprocessor_load_aware_idle_threshold",
+            "remote_coprocessor_load_aware_busy_threshold",
             "compaction_old_data_ratio",
             "compaction_old_data_size",
             "file_gc_compaction_ratio",
+            "file_gc_l1_input_reclaim_ratio",
             "file_gc_compaction_max_overlap_ratio",
         ]
         .iter()
@@ -707,11 +693,16 @@ mod tests {
                 invalid_ratio,
                 err
             );
+            cfg.file_gc_compaction_ratio = DEFAULT_FILE_GC_COMPACTION_RATIO;
+            cfg.file_gc_l1_input_reclaim_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("file-gc-l1-input-reclaim-ratio"));
         }
 
         for valid_ratio in [f64::MIN_POSITIVE, 0.3, 1.0] {
             let mut cfg = Config::default();
             cfg.file_gc_compaction_ratio = valid_ratio;
+            cfg.file_gc_l1_input_reclaim_ratio = valid_ratio;
             cfg.validate().unwrap();
         }
     }

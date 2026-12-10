@@ -156,7 +156,7 @@ fn marked_mvcc_bytes(unit: &PersistUnit) -> u64 {
         .raft_logs()
         .filter(|log| {
             log.e_type == EntryType::EntryNormal as u8
-                && ProposalContext::allows_independent_peer_persist(&[log.context])
+                && ProposalContext::is_independent_mvcc(&[log.context])
         })
         .map(|log| log.data.len() as u64)
         .sum()
@@ -258,12 +258,10 @@ impl KeyspaceWriteMetrics {
     }
 
     pub(super) fn observe(&mut self, unit: &PersistUnit, wait: Option<Duration>) {
-        let (Some(keyspace_id), Some(peer_id)) = (unit.keyspace_id, unit.peer_id) else {
+        let Some(keyspace_id) = unit.keyspace_id else {
             return;
         };
-        let mut entries = 0;
-        unit.raft_wb
-            .read_peer_logs(peer_id, |logs| entries = logs.len() as u64);
+        let entries = unit.mvcc_entries;
         if entries == 0 {
             return;
         }
@@ -340,11 +338,15 @@ impl KeyspaceWriteMetrics {
 /// carries an ordinary marked log for the Ready's peer.
 pub(super) fn marked_ready_keyspaces(unit: &PersistUnit) -> impl Iterator<Item = u32> + '_ {
     unit.readies.iter().filter_map(move |ready| {
+        if let Some(peer_id) = unit.peer_id {
+            return (peer_id == ready.peer_id && unit.mvcc_entries != 0)
+                .then_some(ready.keyspace_id);
+        }
         let mut marked = false;
         unit.raft_wb.read_peer_logs(ready.peer_id, |logs| {
             marked = logs.iter().any(|log| {
                 log.e_type == EntryType::EntryNormal as u8
-                    && ProposalContext::allows_independent_peer_persist(&[log.context])
+                    && ProposalContext::is_independent_mvcc(&[log.context])
             });
         });
         marked.then_some(ready.keyspace_id)
@@ -444,12 +446,14 @@ mod tests {
             barrier_reason: Some(BarrierReason::Flush),
             keyspace_id: None,
             peer_id: None,
+            mvcc_entries: 0,
             readies: (1..=3)
                 .map(|peer| PersistReady {
                     region_id: peer + 10,
                     peer_id: peer,
                     keyspace_id: peer as u32 + 20,
                     ready_number: 1,
+                    check_merge_after_persist: false,
                     _commit_idx: 1,
                     raft_messages: vec![],
                 })
@@ -487,6 +491,7 @@ mod tests {
             barrier_reason: Some(BarrierReason::Flush),
             keyspace_id: None,
             peer_id: None,
+            mvcc_entries: 0,
             readies: vec![],
             raft_wb: Default::default(),
             remove_dependents: vec![],

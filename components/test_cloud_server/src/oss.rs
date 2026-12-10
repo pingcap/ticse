@@ -47,12 +47,21 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tikv_util::{debug, error, info, time::Instant};
-use tokio::{runtime::Runtime, sync::oneshot, task::JoinHandle};
+use tokio::{
+    runtime::Runtime,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use url::form_urlencoded;
 
 type Result<T> = std::result::Result<T, anyhow::Error>;
 type HttpResult = std::result::Result<Response<Body>, hyper::Error>;
 type DelayRules = Arc<DashMap<String /* path keyword */, u64 /* delay ms */>>;
+
+struct PutResponseGate {
+    suffix: String,
+    arrivals: mpsc::UnboundedSender<oneshot::Sender<()>>,
+}
 
 #[derive(Debug, Clone)]
 struct MultipartUpload {
@@ -103,6 +112,7 @@ struct ServiceContext {
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
     put_failure_keywords: Arc<DashSet<String>>,
+    put_response_gate: Arc<Mutex<Option<PutResponseGate>>>,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
     write_limiter: Arc<IoRateLimiter>,
@@ -231,6 +241,22 @@ impl ServiceContext {
         }
     }
 
+    async fn wait_for_put_response_release(&self, path: &str) {
+        let arrivals = self
+            .put_response_gate
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|gate| path.ends_with(&gate.suffix))
+            .map(|gate| gate.arrivals.clone());
+        if let Some(arrivals) = arrivals {
+            let (release, wait) = oneshot::channel();
+            if arrivals.send(release).is_ok() {
+                let _ = wait.await;
+            }
+        }
+    }
+
     fn maybe_override_mtime(&self, file_path: &Path) -> Result<()> {
         if let Some(as_if_date) = *self.as_if_date.lock().unwrap() {
             let file_time = FileTime::from_system_time(as_if_date.into());
@@ -274,6 +300,7 @@ pub struct ObjectStorageService {
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
     put_failure_keywords: Arc<DashSet<String>>,
+    put_response_gate: Arc<Mutex<Option<PutResponseGate>>>,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
     write_limiter: Arc<IoRateLimiter>,
@@ -302,6 +329,7 @@ impl ObjectStorageService {
             delay_ms: Default::default(),
             put_delay_rules: Default::default(),
             put_failure_keywords: Default::default(),
+            put_response_gate: Default::default(),
             as_if_date: Arc::new(Mutex::new(None)),
             read_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
             write_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
@@ -323,6 +351,18 @@ impl ObjectStorageService {
     pub fn set_put_delay(&self, keyword: &str, delay: Duration) {
         self.put_delay_rules
             .insert(keyword.to_string(), delay.as_millis() as u64);
+    }
+
+    /// Hold successful PUT responses for paths ending in `suffix`. Each
+    /// arrival gives the test a sender it can send or drop to release the
+    /// response. Dropping the receiver lets unclaimed and future PUTs proceed.
+    pub fn gate_put_responses(&self, suffix: &str) -> mpsc::UnboundedReceiver<oneshot::Sender<()>> {
+        let (arrivals, arrived) = mpsc::unbounded_channel();
+        *self.put_response_gate.lock().unwrap() = Some(PutResponseGate {
+            suffix: suffix.to_owned(),
+            arrivals,
+        });
+        arrived
     }
 
     /// Return HTTP 500 for PUT requests whose object path contains `keyword`.
@@ -511,6 +551,7 @@ impl ObjectStorageService {
         drop(file);
         fs::rename(&tmp_file_path, &file_path).context("rename")?;
         ctx.maybe_override_mtime(&file_path)?;
+        ctx.wait_for_put_response_release(parts.uri.path()).await;
 
         info!(
             "handle_put_object: object save succeed, local file: {}, len: {}, takes: {:?}",
@@ -612,6 +653,7 @@ impl ObjectStorageService {
         let res = if let Ok(mut file) = File::open(&file_path) {
             // Allow cancellation tests to hold a real DFS response in flight.
             fail::fail_point!("mock_s3_before_get_object");
+            fail::fail_point!("mock_s3_get_object_not_found", |_| Ok(Self::not_found()));
             ctx.do_delay().await;
 
             let file_len = file.metadata().context("metadata")?.len();
@@ -1244,6 +1286,7 @@ impl ObjectStorageService {
             delay_ms: self.delay_ms.clone(),
             put_delay_rules: self.put_delay_rules.clone(),
             put_failure_keywords: self.put_failure_keywords.clone(),
+            put_response_gate: self.put_response_gate.clone(),
             as_if_date: self.as_if_date.clone(),
             read_limiter: self.read_limiter.clone(),
             write_limiter: self.write_limiter.clone(),
@@ -1394,8 +1437,8 @@ mod tests {
     #[test]
     fn test_oss_basic() {
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-        oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
-        oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
+        oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT * 2);
+        oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT * 2);
         let s3fs = new_dfs_from_config(dfs_config);
 
         let runtime = s3fs.get_runtime();
@@ -1771,8 +1814,8 @@ mod tests {
         const OBJECT_SIZE: usize = 64 * 1024;
 
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
-        oss.set_max_read_bytes_per_sec(48 * 1024);
-        oss.set_max_write_bytes_per_sec(16 * 1024);
+        oss.set_max_read_bytes_per_sec(512 * 1024);
+        oss.set_max_write_bytes_per_sec(256 * 1024);
         let s3fs = new_dfs_from_config(dfs_config);
 
         let mut data = vec![0u8; OBJECT_SIZE];

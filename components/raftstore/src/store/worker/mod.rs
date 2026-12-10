@@ -12,5 +12,5 @@ pub use self::{
         REGION_CPU_OVERLOAD_THRESHOLD_RATIO, SplitConfig, SplitConfigManager, get_sample_num,
         is_load_based_split_enabled,
     },
-    split_controller::{ReadStats, RegionInfo, SplitConfigChange, WriteStats},
+    split_controller::{ReadStats, RegionInfo, RegionPeerId, SplitConfigChange, WriteStats},
 };

@@ -21,11 +21,10 @@ use tikv_util::memory::MemoryQuota;
 
 use crate::{
     dfs,
-    ia::{manager::IaManager, transition::TransitionLimiter, util::IaConfig},
+    ia::{ia_file::IaFileInner, manager::IaManager, transition::TransitionLimiter, util::IaConfig},
     table::{
         columnar::{ColumnarFileCache, ColumnarMetaCache},
-        file::File,
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         schema_file::SchemaFile,
         sstable::BlockCache,
         vector_index::VectorIndexCache,
@@ -42,6 +41,9 @@ pub struct SnapCtx {
     pub columnar_file_cache: Option<ColumnarFileCache>,
     pub fts_cache: FtsCache,
     pub fts_delta_cache: FtsDeltaCache,
+    /// Shared across reconstructed FTS snapshots; disabled unless explicitly
+    /// configured.
+    pub fts_prepared_doc_cache: FtsPreparedDocCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
@@ -50,7 +52,7 @@ pub struct SnapCtx {
     /// Poll file preparation on the caller so its CPU work stays in that task's
     /// scheduler. The caller must retain preparation until its IO has drained.
     pub prepare_on_caller: bool,
-    pub meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
+    pub meta_file_cache: Arc<Cache<u64, Arc<IaFileInner>, MetaFileCacheWeighter>>,
     pub columnar_meta_cache: ColumnarMetaCache,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     pub strict_file_memory_quota: Arc<MemoryQuota>,
@@ -59,7 +61,9 @@ pub struct SnapCtx {
 
 const ESTIMATED_META_FILE_SIZE: u64 = 64 * 1024; // 64KB
 
-pub fn new_meta_file_cache(capacity: u64) -> Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>> {
+pub fn new_meta_file_cache(
+    capacity: u64,
+) -> Arc<Cache<u64, Arc<IaFileInner>, MetaFileCacheWeighter>> {
     let estimated_items = (capacity / ESTIMATED_META_FILE_SIZE).max(64);
     Arc::new(Cache::with_weighter(
         estimated_items as usize,
@@ -71,8 +75,8 @@ pub fn new_meta_file_cache(capacity: u64) -> Arc<Cache<u64, Arc<dyn File>, MetaF
 #[derive(Clone)]
 pub struct MetaFileCacheWeighter;
 
-impl quick_cache::Weighter<u64, Arc<dyn File>> for MetaFileCacheWeighter {
-    fn weight(&self, _: &u64, value: &Arc<dyn File>) -> u64 {
+impl quick_cache::Weighter<u64, Arc<IaFileInner>> for MetaFileCacheWeighter {
+    fn weight(&self, _: &u64, value: &Arc<IaFileInner>) -> u64 {
         value.mem_size() + 8 // 8 bytes for the key
     }
 }

@@ -794,6 +794,15 @@ pub struct Config {
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
 
+    /// Apply `skip-storage-size-metrics-threshold` to GC safe point metrics
+    /// only when the known GC keyspace count, excluding NULL, is
+    /// greater than this threshold. SYSTEM is always exempt from size
+    /// filtering. Zero filters any nonempty keyspace population. This
+    /// switches reporting modes; it is not a metric-series cap. Changing it
+    /// requires a restart.
+    #[online_config(skip)]
+    pub gc_safe_point_metrics_keyspace_count_threshold: usize,
+
     #[online_config(submodule)]
     pub cold_region: ColdRegionConfig,
 
@@ -958,6 +967,7 @@ impl Default for Config {
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             skip_storage_size_metrics_threshold: ReadableSize::mb(50),
+            gc_safe_point_metrics_keyspace_count_threshold: 256,
         }
     }
 }
@@ -989,6 +999,13 @@ impl Config {
 
     pub fn raft_heartbeat_interval(&self) -> Duration {
         self.raft_base_tick_interval.0 * self.raft_heartbeat_ticks as u32
+    }
+
+    /// Returns the heartbeat interval, or `None` if the tick count does not fit
+    /// in `u32` or multiplying it by the base tick interval overflows.
+    pub fn checked_raft_heartbeat_interval(&self) -> Option<Duration> {
+        let ticks = u32::try_from(self.raft_heartbeat_ticks).ok()?;
+        self.raft_base_tick_interval.0.checked_mul(ticks)
     }
 
     pub fn raft_election_timeout(&self) -> Duration {
@@ -1526,6 +1543,29 @@ mod tests {
                 .diff(&configured)
                 .contains_key("enable_watch_gc_states")
         );
+    }
+
+    #[test]
+    fn test_gc_safe_point_metrics_count_threshold_is_startup_only() {
+        let default_cfg = Config::default();
+        let omitted: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            omitted.gc_safe_point_metrics_keyspace_count_threshold,
+            default_cfg.gc_safe_point_metrics_keyspace_count_threshold
+        );
+
+        let [zero_cfg, nonzero_cfg] = [0, 7].map(|threshold| {
+            let cfg: Config = toml::from_str(&format!(
+                "gc-safe-point-metrics-keyspace-count-threshold = {threshold}"
+            ))
+            .unwrap();
+            assert_eq!(
+                cfg.gc_safe_point_metrics_keyspace_count_threshold,
+                threshold
+            );
+            cfg
+        });
+        assert!(zero_cfg.diff(&nonzero_cfg).is_empty());
     }
 
     #[test]

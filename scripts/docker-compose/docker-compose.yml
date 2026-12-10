@@ -5,8 +5,8 @@ x-no-proxy-env: &no-proxy-env
   http_proxy: ""
   https_proxy: ""
   all_proxy: ""
-  NO_PROXY: localhost,127.0.0.1,::1,pd,minio,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
-  no_proxy: localhost,127.0.0.1,::1,pd,minio,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
+  NO_PROXY: localhost,127.0.0.1,::1,pd,minio,prometheus,grafana,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
+  no_proxy: localhost,127.0.0.1,::1,pd,minio,prometheus,grafana,tikv-1,tikv-2,tikv-3,tikv-worker,copr-worker,tidb-system,tidb-normal
 
 x-common-env: &common-env
   <<: *no-proxy-env
@@ -264,6 +264,73 @@ services:
       timeout: 5s
       retries: 120
 
+  prometheus:
+    image: docker.io/prom/prometheus:v3.13.1
+    environment: *no-proxy-env
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - prometheus-data:/prometheus
+      - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:9090/-/healthy >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  grafana:
+    image: docker.io/grafana/grafana:9.2.20
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        # Pin the TiDB and PD dashboard snapshot to a commit for reproducible startup.
+        # pingcap/monitoring merged this commit into master on 2026-11-17.
+        # https://github.com/pingcap/monitoring/pull/1280
+        dashboard_url=https://raw.githubusercontent.com/pingcap/monitoring/0cc7e54e91a7c0493ada30c595f1bf9e67ce59a1/monitor-snapshot/master/operator/dashboards
+        download_dir="$$(mktemp -d)"
+        trap 'rm -rf "$$download_dir"' EXIT
+        for dashboard_name in tidb.json pd.json; do
+          wget -T 30 -O "$$download_dir/$$dashboard_name" "$$dashboard_url/$$dashboard_name"
+        done
+
+        mkdir -p /tmp/grafana-dashboards
+        find /tmp/grafana-dashboards -maxdepth 1 -type f -name '*.json' -delete
+        for dashboard_source in /var/lib/grafana/dashboard-sources/tikv_details.json "$$download_dir"/*.json; do
+          dashboard_name="$$(basename "$${dashboard_source}")"
+          sed \
+            -e 's/$${DS_TEST-CLUSTER}/tidb-cluster/g' \
+            -e 's/Test-Cluster-/Local-Compose-/g' \
+            "$${dashboard_source}" > "/tmp/grafana-dashboards/$${dashboard_name}"
+        done
+        rm -rf "$$download_dir"
+        trap - EXIT
+        exec /run.sh
+    environment:
+      <<: *no-proxy-env
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /tmp/grafana-dashboards/tikv_details.json
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./configs/grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./configs/grafana/provisioning/dashboards/tidb.yml:/etc/grafana/provisioning/dashboards/tidb.yml:ro
+      - ../../metrics/grafana/tikv_details.json:/var/lib/grafana/dashboard-sources/tikv_details.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/health >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
 volumes:
   pd-data:
   tikv-1-data:
@@ -275,3 +342,5 @@ volumes:
   tikv-worker-data:
   copr-worker-data:
   minio-data:
+  prometheus-data:
+  grafana-data:

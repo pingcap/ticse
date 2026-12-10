@@ -5,7 +5,6 @@ use std::{
     cmp::Ordering,
     convert::TryFrom,
     fmt,
-    future::Future,
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
@@ -20,14 +19,18 @@ use schema::schema::StorageClass;
 use tikv_util::sys::SysQuota;
 use xorf::{BinaryFuse8, Filter};
 
-use super::{builder::*, iterator::TableIterator};
+use super::{
+    TableIterator,
+    builder::*,
+    cache_item::{CacheItem, DataBlockHandle},
+};
 use crate::{
     IoContext, WRITE_CF,
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
     metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
-    next_version, next_version_async,
     table::{
-        file::File,
+        self,
+        file::{self, File},
         table::{Iterator, Result},
         tiny_meta::SstTinyMeta,
         *,
@@ -66,6 +69,13 @@ const SMALL_VALUE_SIZE: u64 = 96;
 #[derive(Clone)]
 pub struct SsTable {
     core: Arc<SsTableCore>,
+}
+
+/// Selects the end boundary when loading the last block in a data section.
+#[derive(Clone, Copy)]
+pub(super) enum DataBlockSection {
+    Current,
+    Old,
 }
 
 impl Deref for SsTable {
@@ -138,41 +148,52 @@ impl SsTable {
     // It is caller's responsibility to maintain the lifetime of the returned value.
     // Value will be filled in out_val_owner , while the returned value is a parsed
     // slice of it.
-    #[maybe_async::both]
-    pub async fn get(
+    pub fn get(
         &self,
         key: InnerKey<'_>,
         version: u64,
         mut key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
-    ) -> table::Value {
+    ) -> Result<table::Value> {
         // For small value on level 3, load the filter is not cost-effective.
         // TODO: avoid build filter on level 3 small value table.
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
         self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
-            let filter = self.get_filter();
+            let filter = self.get_filter().expect("load filter");
             if !filter.contains(&key_hash) {
-                return table::Value::new();
+                return Ok(table::Value::new());
             }
         }
         let mut it = self.new_iterator(false, true);
-        it.seek(key).await;
+        it.seek(key)?;
         if !it.valid() || key != it.key() {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         while it.value().version > version {
-            if !next_version!(it).await {
-                return table::Value::new();
+            if !it.next_version()? {
+                return Ok(table::Value::new());
             }
         }
         // Reconstruct the value to avoid the lifetime issue.
         let val = it.value();
         out_val_owner.resize(val.encoded_size(), 0);
         val.encode(out_val_owner.as_mut_slice());
-        Value::decode(out_val_owner.as_slice())
+        Ok(Value::decode(out_val_owner.as_slice()))
+    }
+
+    /// Reads the visible version, filling cold data blocks as needed.
+    pub async fn get_async(
+        &self,
+        key: InnerKey<'_>,
+        version: u64,
+        key_hash: u64,
+        out_val_owner: &mut Vec<u8>,
+        level: usize,
+    ) -> Result<Value> {
+        table::with_not_ready_retry(|| self.get(key, version, key_hash, out_val_owner, level)).await
     }
 
     fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
@@ -183,65 +204,79 @@ impl SsTable {
         }
     }
 
-    #[maybe_async::both]
-    async fn check_overlap_by_seek(&self, data_bound: DataBound<'_>) -> bool {
+    fn check_overlap_by_seek(&self, data_bound: DataBound<'_>) -> Result<bool> {
         let mut it = self.new_iterator(false, true);
-        it.seek(data_bound.lower_bound).await;
+        it.seek(data_bound.lower_bound)?;
         if !it.valid() {
-            return it.error().is_some();
+            return Ok(it.error().is_some());
         }
-        !data_bound.less_than_key(it.key())
+        Ok(!data_bound.less_than_key(it.key()))
     }
 
-    #[maybe_async::both]
-    pub async fn has_overlap(&self, data_bound: DataBound<'_>) -> bool {
+    /// Returns whether the table contains a key within the bound.
+    pub fn has_overlap(&self, data_bound: DataBound<'_>) -> Result<bool> {
         if !self.data_bound().overlap_bound(data_bound) {
-            return false;
+            return Ok(false);
         }
-        self.check_overlap_by_seek(data_bound).await
+        self.check_overlap_by_seek(data_bound)
+    }
+
+    /// Retries the overlap probe after filling a missing SST block.
+    pub async fn has_overlap_async(&self, data_bound: DataBound<'_>) -> Result<bool> {
+        table::with_not_ready_retry(|| self.has_overlap(data_bound)).await
     }
 
     /// Used when seek on async tables is expensive and strictly overlapped is
     /// not necessary.
-    pub fn has_overlap_loose(&self, data_bound: DataBound<'_>) -> bool {
+    pub fn has_overlap_loose(&self, data_bound: DataBound<'_>) -> Result<bool> {
         if !self.data_bound().overlap_bound(data_bound) {
-            return false;
+            return Ok(false);
         }
-        !self.is_sync() || self.check_overlap_by_seek(data_bound)
+        Ok(!self.is_sync() || self.check_overlap_by_seek(data_bound)?)
     }
 
-    #[maybe_async::both]
-    pub async fn has_any_overlap<'a>(
+    /// Returns at the first matching bound, filling cold blocks as needed.
+    pub async fn has_any_overlap_async<'a>(
         &self,
         bounds: impl std::iter::Iterator<Item = DataBound<'a>>,
-    ) -> bool {
+    ) -> Result<bool> {
         for bound in bounds {
-            if self.has_overlap(bound).await {
-                return true;
+            if self.has_overlap_async(bound).await? {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
-    #[maybe_async::both]
-    pub async fn get_newer(
+    pub fn get_newer(
         &self,
         key: InnerKey<'_>,
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
-    ) -> table::Value {
+    ) -> Result<table::Value> {
         if self.max_ts <= version {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
-        let val = self
-            .get(key, u64::MAX, key_hash, out_val_owner, level)
-            .await;
+        let val = self.get(key, u64::MAX, key_hash, out_val_owner, level)?;
         if val.version > version {
-            return val;
+            return Ok(val);
         }
-        table::Value::new()
+        Ok(table::Value::new())
+    }
+
+    /// Reads a newer version, filling its data block if needed.
+    pub async fn get_newer_async(
+        &self,
+        key: InnerKey<'_>,
+        version: u64,
+        key_hash: u64,
+        out_val_owner: &mut Vec<u8>,
+        level: usize,
+    ) -> Result<Value> {
+        table::with_not_ready_retry(|| self.get_newer(key, version, key_hash, out_val_owner, level))
+            .await
     }
 
     pub(crate) fn clone_smallest(&self) -> Bytes {
@@ -274,7 +309,10 @@ impl SsTable {
             return Ok((vec![], 0));
         }
 
-        let idx = self.load_index(true);
+        let idx = self.try_load_index(true)?;
+        if idx.num_blocks() == 0 {
+            return Ok((vec![], 0));
+        }
         let (first_block, exclusive_last_block) = idx.seek_overlap_blocks(data_bound);
         let start_off = idx.get_block_addr(first_block).curr_off as u64;
         let end_off = if exclusive_last_block < idx.num_blocks() {
@@ -327,6 +365,8 @@ pub struct SsTableCore {
     pub entries: u32,
     pub old_entries: u32,
     pub tombs: u32,
+    /// Lower bound on deletions in the main (latest-version) records.
+    pub(crate) latest_tombs: u32,
     pub kv_size: u64,
     pub in_use_total_blob_size: u64,
     /// The bytes of inline values at least `min_blob_size` long, or `None` for
@@ -388,7 +428,8 @@ impl SsTableCore {
         let mut max_lock_ts = 0;
         let mut entries = 0;
         let mut old_entries = 0;
-        let mut tombs = 0;
+        let mut tombs: u32 = 0;
+        let mut latest_only_tombs = false;
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
         let mut blob_eligible_inline_size = None;
@@ -411,6 +452,9 @@ impl SsTableCore {
                 old_entries = parse_u32_property(val)?;
             } else if key == PROP_KEY_TOMBS {
                 tombs = parse_u32_property(val)?;
+            } else if key == PROP_KEY_OLD_KV_SIZE {
+                // This property postdates #5410, which excluded historical deletes from tombs.
+                latest_only_tombs = true;
             } else if key == PROP_KEY_KV_SIZE {
                 kv_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
@@ -424,6 +468,11 @@ impl SsTableCore {
             }
         }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
+        let latest_tombs = if latest_only_tombs {
+            tombs
+        } else {
+            tombs.saturating_sub(old_entries)
+        };
         let core = Self {
             file,
             cache,
@@ -437,6 +486,11 @@ impl SsTableCore {
             entries,
             old_entries,
             tombs,
+            latest_tombs: if latest_tombs <= entries {
+                latest_tombs
+            } else {
+                0
+            },
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
             blob_eligible_inline_size,
@@ -569,7 +623,16 @@ impl SsTableCore {
         } else {
             Bytes::copy_from_slice(idx_data.chunk())
         };
-        Index::new(idx_data)
+        let index = Index::new(idx_data)?;
+        let data_len = if offset == self.footer.index_offset {
+            self.footer.data_len()
+        } else {
+            self.footer.old_data_len()
+        };
+        if index.num_blocks() == 0 && data_len != 0 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        Ok(index)
     }
 
     /// Loads the current-version block index.
@@ -596,22 +659,19 @@ impl SsTableCore {
         }
     }
 
-    pub fn load_index(&self, fill_cache: bool) -> Arc<Index> {
-        self.try_load_index(fill_cache).expect("load index")
-    }
-
-    pub fn load_old_index(&self, fill_cache: bool) -> Arc<Index> {
+    /// Loads the historical-version index using the same cache policy as the
+    /// current index.
+    pub fn try_load_old_index(&self, fill_cache: bool) -> Result<Arc<Index>> {
         let key = self.old_index_cache_key();
         let (offset, length) = (self.footer.old_index_offset, self.footer.old_index_len());
         if fill_cache {
             self.cache
                 .try_get_index_with(key, || self.init_index(offset, length))
-                .expect("load old index")
         } else if let Some(index) = self.cache.get_cached_index(&key) {
-            index
+            Ok(index)
         } else {
             self.cache.report_cache_miss();
-            Arc::new(self.init_index(offset, length).expect("load old index"))
+            self.init_index(offset, length).map(Arc::new)
         }
     }
 
@@ -622,119 +682,168 @@ impl SsTableCore {
         // per-table TTL policy.
     }
 
-    #[maybe_async::both]
-    pub async fn load_block(
+    /// Loads a current-version data block.
+    pub fn load_block(
         &self,
-        idx: &Index,
-        pos: usize,
+        index: &Index,
+        position: usize,
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        let addr = idx.get_block_addr(pos);
-        let length = if pos + 1 < idx.num_blocks() {
-            let next_addr = idx.get_block_addr(pos + 1);
-            (next_addr.curr_off - addr.curr_off) as usize
-        } else {
-            self.start_off as usize + self.footer.data_len() - addr.curr_off as usize
-        };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
-            .await
-    }
-
-    fn load_block_by_addr_len(
-        &self,
-        addr: BlockAddress,
-        length: usize,
-        buf: &mut Vec<u8>,
-        decryption_buf: &mut Vec<u8>,
-        fill_cache: bool,
-    ) -> Result<Bytes> {
-        let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
-        self.cache.try_get_with_ext(
-            cache_key,
-            || self.read_block_from_file(addr, length, buf, decryption_buf),
+        self.load_data_block(
+            DataBlockSection::Current,
+            index,
+            position,
+            buf,
+            decryption_buf,
             fill_cache,
-        )
+        )?
+        .into_block_v1()
     }
 
-    async fn load_block_by_addr_len_async(
+    /// Loads a historical-version data block.
+    pub fn load_old_block(
         &self,
-        addr: BlockAddress,
-        length: usize,
+        index: &Index,
+        position: usize,
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        // A sync-backed table must never reach `File::read_async`. Routing it
-        // here lets one async iterator walk mixed inputs — a streamed L1
-        // beside a whole-file L0 — which async seek and rewind need.
-        if self.file.is_sync() {
-            return self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache);
+        self.load_data_block(
+            DataBlockSection::Old,
+            index,
+            position,
+            buf,
+            decryption_buf,
+            fill_cache,
+        )?
+        .into_block_v1()
+    }
+
+    fn data_block_addr_len(
+        &self,
+        section: DataBlockSection,
+        index: &Index,
+        position: usize,
+    ) -> Result<(BlockAddress, usize)> {
+        if position >= index.num_blocks() {
+            return Err(table::Error::InvalidFileSize);
         }
+        let address = index.get_block_addr(position);
+        let main_end = self.start_off + self.footer.data_len() as u64;
+        let (section_start, section_end) = match section {
+            DataBlockSection::Current => (self.start_off, main_end),
+            DataBlockSection::Old => (
+                main_end,
+                self.start_off + u64::from(self.footer.index_offset),
+            ),
+        };
+        let end = if position + 1 < index.num_blocks() {
+            u64::from(index.get_block_addr(position + 1).curr_off)
+        } else {
+            section_end
+        };
+        let start = u64::from(address.curr_off);
+        if start < section_start || end > section_end || end < start + size_of::<u32>() as u64 {
+            return Err(table::Error::InvalidFileSize);
+        }
+        let length = (end - start) as usize;
+        Ok((address, length))
+    }
+
+    /// Loads an owning block handle for the table iterator.
+    pub(super) fn load_data_block(
+        &self,
+        section: DataBlockSection,
+        index: &Index,
+        position: usize,
+        buf: &mut Vec<u8>,
+        decryption_buf: &mut Vec<u8>,
+        fill_cache: bool,
+    ) -> Result<DataBlockHandle> {
+        let (addr, length) = self.data_block_addr_len(section, index, position)?;
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
         self.cache
-            .try_get_with_ext_async(
-                cache_key,
-                self.read_block_from_file_async(addr, length, buf, decryption_buf),
-                fill_cache,
-            )
-            .await
+            .get_or_load_data_block(cache_key, fill_cache, || {
+                self.read_block_from_file(addr, length, buf, decryption_buf)
+            })
     }
 
-    #[maybe_async::both]
-    async fn read_block_from_file(
+    fn read_block_from_file(
         &self,
         addr: BlockAddress,
         length: usize,
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
     ) -> Result<Bytes> {
-        let compression_type = self.footer.compression_type;
-        if compression_type == NO_COMPRESSION {
-            let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
-            if let Some(encryption_key) = self.ready_encryption_key()? {
-                let timer = tikv_util::time::Instant::now_coarse();
-                let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
-                encryption_key.decrypt(
-                    raw_block.chunk(),
-                    addr.origin_fid,
-                    addr.curr_off,
-                    &mut block,
-                );
-                if !encryption_key.is_noop() {
-                    ENGINE_SST_CRYPT_DURATION_STATIC
-                        .decrypt_data_block
-                        .observe(timer.saturating_elapsed().as_secs_f64());
-                }
-                raw_block = Bytes::from(block)
-            }
-            self.validate_checksum_with_fix(raw_block.chunk())?;
-            return Ok(raw_block.slice(4..));
+        let offset = u64::from(addr.curr_off);
+        if self.footer.compression_type == NO_COMPRESSION {
+            let raw = file::read(&self.file, offset, length)?;
+            return self.decode_uncompressed_block(addr, raw);
         }
+        let key = self.ready_encryption_key()?;
         buf.resize(length, 0);
-        if let Some(encryption_key) = self.ready_encryption_key()? {
-            decryption_buf.resize(length, 0);
-            self.file
-                .read_at(decryption_buf, addr.curr_off as u64)
-                .await?;
-            let timer = tikv_util::time::Instant::now_coarse();
-            buf.truncate(0);
-            encryption_key.decrypt(decryption_buf, addr.origin_fid, addr.curr_off, buf);
-            if !encryption_key.is_noop() {
-                ENGINE_SST_CRYPT_DURATION_STATIC
-                    .decrypt_data_block
-                    .observe(timer.saturating_elapsed().as_secs_f64());
-            }
-        } else {
-            self.file.read_at(buf, addr.curr_off as u64).await?;
+        file::read_at(&self.file, buf, offset)?;
+        self.decode_compressed_block(addr, key.as_ref(), buf, decryption_buf)
+    }
+
+    fn decrypt_block(key: &EncryptionKey, addr: BlockAddress, raw: &[u8], out: &mut Vec<u8>) {
+        let timer = tikv_util::time::Instant::now_coarse();
+        out.clear();
+        key.decrypt(raw, addr.origin_fid, addr.curr_off, out);
+        if !key.is_noop() {
+            ENGINE_SST_CRYPT_DURATION_STATIC
+                .decrypt_data_block
+                .observe(timer.saturating_elapsed().as_secs_f64());
         }
-        self.validate_checksum_with_fix(buf)?;
-        let content = &buf[4..];
-        match compression_type {
+    }
+
+    fn decode_uncompressed_block(&self, addr: BlockAddress, raw: Bytes) -> Result<Bytes> {
+        let block = if let Some(key) = self.ready_encryption_key()? {
+            let mut decrypted = Vec::with_capacity(raw.len() + key.encryption_block_size());
+            Self::decrypt_block(&key, addr, &raw, &mut decrypted);
+            Bytes::from(decrypted)
+        } else {
+            raw
+        };
+        self.validate_checksum_with_fix(&block)?;
+        super::BlockIterator::validate_header(block.slice(4..))
+    }
+
+    fn decode_compressed_block(
+        &self,
+        addr: BlockAddress,
+        key: Option<&EncryptionKey>,
+        raw: &[u8],
+        decryption_buf: &mut Vec<u8>,
+    ) -> Result<Bytes> {
+        let block = if let Some(key) = key {
+            Self::decrypt_block(key, addr, raw, decryption_buf);
+            decryption_buf.as_slice()
+        } else {
+            raw
+        };
+        self.validate_checksum_with_fix(block)?;
+        let content = &block[4..];
+        let compression_type = self.footer.compression_type;
+        let body = match compression_type {
             LZ4_COMPRESSION => {
-                let block = lz4::block::decompress(content, None)
+                let mut compressed = content;
+                let len = compressed
+                    .try_get_i32_le()
+                    .map_err(|_| table::Error::InvalidFileSize)?;
+                // A match-length extension encodes at most 255 output bytes per byte.
+                if len < 0 || len as usize > compressed.len().saturating_mul(255) {
+                    return Err(table::Error::InvalidFileSize);
+                }
+                let mut block = vec![0; len as usize];
+                let written = lz4::block::decompress_to_buffer(compressed, Some(len), &mut block)
                     .table_ctx(self.file.id(), "sst.read_block.lz4_decompress")?;
+                if written != block.len() {
+                    return Err(table::Error::InvalidFileSize);
+                }
                 Ok(Bytes::from(block))
             }
             ZSTD_COMPRESSION => {
@@ -744,7 +853,15 @@ impl SsTableCore {
                         content.len(),
                     ) as usize
                 };
-                let mut block = Vec::<u8>::with_capacity(capacity);
+                let mut block = Vec::<u8>::new();
+                // Invalid frames and frames without a content size return
+                // sentinel sizes that cannot be allocated.
+                block.try_reserve_exact(capacity).map_err(|err| {
+                    table::Error::Other(format!(
+                        "sst {} invalid zstd frame size {capacity}: {err}",
+                        self.file.id()
+                    ))
+                })?;
                 unsafe {
                     let result = zstd_sys::ZSTD_decompress(
                         block.as_mut_ptr() as *mut libc::c_void,
@@ -752,13 +869,22 @@ impl SsTableCore {
                         content.as_ptr() as *const libc::c_void,
                         content.len(),
                     );
-                    assert_eq!(zstd_sys::ZSTD_isError(result), 0u32);
-                    block.set_len(capacity);
+                    if zstd_sys::ZSTD_isError(result) != 0 || result != capacity {
+                        return Err(table::Error::Other(format!(
+                            "sst {} zstd decompression failed: result {result}, expected {capacity}",
+                            self.file.id()
+                        )));
+                    }
+                    block.set_len(result);
                 }
                 Ok(Bytes::from(block))
             }
-            _ => panic!("unknown compression type {}", compression_type),
-        }
+            _ => Err(table::Error::Other(format!(
+                "sst {} unknown compression type {compression_type}",
+                self.file.id()
+            ))),
+        }?;
+        super::BlockIterator::validate_header(body)
     }
 
     fn ready_encryption_key(&self) -> Result<Option<EncryptionKey>> {
@@ -775,43 +901,21 @@ impl SsTableCore {
             })
     }
 
-    #[maybe_async::both]
-    pub async fn load_old_block(
-        &self,
-        old_idx: &Index,
-        pos: usize,
-        buf: &mut Vec<u8>,
-        decryption_buf: &mut Vec<u8>,
-        fill_cache: bool,
-    ) -> Result<Bytes> {
-        let addr = old_idx.get_block_addr(pos);
-        let length = if pos + 1 < old_idx.num_blocks() {
-            let next_addr = old_idx.get_block_addr(pos + 1);
-            (next_addr.curr_off - addr.curr_off) as usize
-        } else {
-            self.start_off as usize + self.footer.index_offset as usize - addr.curr_off as usize
-        };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
-            .await
-    }
-
-    fn get_filter(&self) -> Arc<BinaryFuse8> {
-        self.cache
-            .try_get_filter_with(self.filter_cache_key(), || {
-                let filter_data = self.read_filter_data_from_file()?;
-                // decode_filter (try_from_bytes) shares filter_data zero-copy,
-                // so copy first when it slices into a larger shared buffer (an
-                // InMemFile whole-file load) to keep the cached filter from
-                // pinning that file. A standalone allocation (a LocalFile pread)
-                // is already unique and pins nothing, so keep it as-is.
-                let filter_data = if filter_data.is_unique() {
-                    filter_data
-                } else {
-                    Bytes::copy_from_slice(filter_data.chunk())
-                };
-                self.decode_filter(&filter_data)
-            })
-            .expect("load filter")
+    fn get_filter(&self) -> Result<Arc<BinaryFuse8>> {
+        self.cache.try_get_filter_with(self.filter_cache_key(), || {
+            let filter_data = self.read_filter_data_from_file()?;
+            // decode_filter (try_from_bytes) shares filter_data zero-copy,
+            // so copy first when it slices into a larger shared buffer (an
+            // InMemFile whole-file load) to keep the cached filter from
+            // pinning that file. A standalone allocation (a LocalFile pread)
+            // is already unique and pins nothing, so keep it as-is.
+            let filter_data = if filter_data.is_unique() {
+                filter_data
+            } else {
+                Bytes::copy_from_slice(filter_data.chunk())
+            };
+            self.decode_filter(&filter_data)
+        })
     }
 
     fn filter_cache_key(&self) -> BlockCacheKey {
@@ -826,10 +930,21 @@ impl SsTableCore {
             .file
             .read_table_meta(self.filter_offset() as u64, self.filter_size() as usize)?;
         self.validate_checksum_with_fix(data.chunk())?;
-        data.get_u32_le();
-        assert_eq!(data.get_u32_le(), AUX_INDEX_BINARY_FUSE8);
-        let len = data.get_u32_le();
-        assert_eq!(len as usize, data.len());
+        data.advance(4); // checksum verified above
+        Self::parse_filter_payload(data)
+    }
+
+    fn parse_filter_payload(mut data: Bytes) -> Result<Bytes> {
+        let format = data.try_get_u32_le().map_err(|_| Error::InvalidFileSize)?;
+        if format != AUX_INDEX_BINARY_FUSE8 {
+            return Err(Error::Other(format!(
+                "unsupported SST filter format {format}"
+            )));
+        }
+        let len = data.try_get_u32_le().map_err(|_| Error::InvalidFileSize)? as usize;
+        if len != data.len() {
+            return Err(Error::InvalidFileSize);
+        }
         Ok(data)
     }
 
@@ -1144,7 +1259,7 @@ impl Index {
         OwnedInnerKey::new(buf.freeze())
     }
 
-    fn size(&self) -> usize {
+    pub(super) fn size(&self) -> usize {
         // The four `Bytes` fields are slices of one encoded index block and
         // keep that whole allocation alive. Count the encoded block once, and
         // let the caller add `size_of::<Index>()` for the slice handles.
@@ -1175,7 +1290,7 @@ const BLOCK_CACHE_VALUE_SIZE: usize = std::mem::size_of::<CacheItem>();
 
 #[inline]
 fn block_weight(_k: &BlockCacheKey, v: &CacheItem) -> usize {
-    BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + v.size()
+    BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + v.payload_size()
 }
 
 #[repr(u8)]
@@ -1188,22 +1303,19 @@ pub enum BlockCacheType {
     None = 2,
 }
 
-#[derive(Clone)]
-enum CacheItem {
-    Block(Bytes),
-    Filter(Arc<BinaryFuse8>),
-    Index(Arc<Index>),
-}
-
-impl CacheItem {
-    fn size(&self) -> usize {
-        match self {
-            CacheItem::Block(bytes) => bytes.len(),
-            CacheItem::Filter(filter) => {
-                std::mem::size_of::<BinaryFuse8>() + filter.fingerprints.len()
-            }
-            CacheItem::Index(index) => std::mem::size_of::<Index>() + index.size(),
-        }
+/// Returns a block that shares its buffer with no other holder, so caching it
+/// cannot pin a larger buffer.
+///
+/// An uncompressed, unencrypted block read from an `InMemFile` is a slice of
+/// the whole-file buffer. Caching that slice would keep the whole file alive
+/// while the cache charges only the block length. A standalone allocation (e.g.
+/// a `LocalFile` pread or a decompressed block) is already unique and is kept
+/// as-is. A shared slice is never unique, so the pinning case always copies.
+fn detach_from_shared_buffer(block: Bytes) -> Bytes {
+    if block.is_unique() {
+        block
+    } else {
+        Bytes::copy_from_slice(block.chunk())
     }
 }
 
@@ -1255,12 +1367,51 @@ impl BlockCache {
     pub fn get(&self, key: &BlockCacheKey) -> Option<Bytes> {
         self.report_cache_lookup();
         match self {
-            Self::Quick(cache) => match cache.0.get(key) {
-                Some(CacheItem::Block(bytes)) => Some(bytes),
-                _ => None,
-            },
+            Self::Quick(cache) => cache.0.get(key).and_then(CacheItem::into_raw_block),
             Self::None => None,
         }
+    }
+
+    fn get_or_load_data_block(
+        &self,
+        key: BlockCacheKey,
+        fill_cache: bool,
+        load: impl FnOnce() -> Result<Bytes>,
+    ) -> Result<DataBlockHandle> {
+        self.report_cache_lookup();
+        let load_with_metrics = || -> Result<Bytes> {
+            let block = load()?;
+            self.report_cache_miss();
+            Ok(block)
+        };
+        let item = match self {
+            Self::Quick(cache) if fill_cache => {
+                use quick_cache::sync::GuardResult;
+
+                // On contention, load our own immutable block and let the
+                // holder populate the cache.
+                let guard = match cache
+                    .0
+                    .get_value_or_guard(&key, Some(std::time::Duration::ZERO))
+                {
+                    GuardResult::Value(item) => return Ok(DataBlockHandle::from_cache_item(item)),
+                    GuardResult::Guard(guard) => Some(guard),
+                    GuardResult::Timeout => None,
+                };
+                let item =
+                    CacheItem::from_raw_block(detach_from_shared_buffer(load_with_metrics()?));
+                if let Some(guard) = guard {
+                    let _ = guard.insert(item.clone());
+                }
+                item
+            }
+            Self::Quick(cache) => match cache.0.get(&key) {
+                Some(item) => item,
+                None => CacheItem::from_raw_block(load_with_metrics()?),
+            },
+            Self::None => CacheItem::from_raw_block(load_with_metrics()?),
+        };
+        Ok(DataBlockHandle::from_cache_item(item))
     }
 
     /// Returns a cached index without inserting on miss. Used by cache-neutral
@@ -1268,10 +1419,7 @@ impl BlockCache {
     fn get_cached_index(&self, key: &BlockCacheKey) -> Option<Arc<Index>> {
         self.report_cache_lookup();
         match self {
-            Self::Quick(cache) => match cache.0.get(key) {
-                Some(CacheItem::Index(index)) => Some(index),
-                _ => None,
-            },
+            Self::Quick(cache) => cache.0.get(key).and_then(CacheItem::into_index),
             Self::None => None,
         }
     }
@@ -1279,7 +1427,7 @@ impl BlockCache {
     #[cfg(test)]
     fn contains_filter(&self, key: &BlockCacheKey) -> bool {
         match self {
-            Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Filter(_))),
+            Self::Quick(cache) => cache.0.peek(key).and_then(CacheItem::into_filter).is_some(),
             Self::None => false,
         }
     }
@@ -1291,23 +1439,22 @@ impl BlockCache {
     ) -> Result<Arc<BinaryFuse8>> {
         let init = || {
             self.report_cache_miss();
-            init().map(|filter| CacheItem::Filter(Arc::new(filter)))
+            init().map(CacheItem::from_filter)
         };
         self.report_cache_lookup();
         let res = match self {
             Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
             Self::None => init(),
         };
-        match res? {
-            CacheItem::Filter(filter) => Ok(filter),
-            _ => unreachable!(),
-        }
+        Ok(res?
+            .into_filter()
+            .unwrap_or_else(|| unreachable!("filter cache key resolved to another item type")))
     }
 
     #[cfg(test)]
     fn contains_index(&self, key: &BlockCacheKey) -> bool {
         match self {
-            Self::Quick(cache) => matches!(cache.0.peek(key), Some(CacheItem::Index(_))),
+            Self::Quick(cache) => cache.0.peek(key).and_then(CacheItem::into_index).is_some(),
             Self::None => false,
         }
     }
@@ -1319,17 +1466,16 @@ impl BlockCache {
     ) -> Result<Arc<Index>> {
         let init = || {
             self.report_cache_miss();
-            init().map(|index| CacheItem::Index(Arc::new(index)))
+            init().map(CacheItem::from_index)
         };
         self.report_cache_lookup();
         let res = match self {
             Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
             Self::None => init(),
         };
-        match res? {
-            CacheItem::Index(index) => Ok(index),
-            _ => unreachable!(),
-        }
+        Ok(res?
+            .into_index()
+            .unwrap_or_else(|| unreachable!("index cache key resolved to another item type")))
     }
 
     pub fn try_get_with(
@@ -1339,69 +1485,18 @@ impl BlockCache {
     ) -> Result<Bytes> {
         let init = || {
             self.report_cache_miss();
-            init().map(CacheItem::Block)
-        };
-        self.report_cache_lookup();
-        let res = match self {
-            Self::Quick(cache) => cache.0.get_or_insert_with(&key, init),
-            Self::None => init(),
-        };
-        match res? {
-            CacheItem::Block(bytes) => Ok(bytes),
-            _ => unreachable!(),
-        }
-    }
-
-    pub fn try_get_with_ext(
-        &self,
-        key: BlockCacheKey,
-        init: impl FnOnce() -> Result<Bytes>,
-        fill_cache: bool,
-    ) -> Result<Bytes> {
-        if fill_cache {
-            self.try_get_with(key, init)
-        } else if let Some(block) = self.get(&key) {
-            Ok(block)
-        } else {
-            self.report_cache_miss();
             init()
-        }
-    }
-
-    pub async fn try_get_with_async(
-        &self,
-        key: BlockCacheKey,
-        init: impl Future<Output = Result<Bytes>>,
-    ) -> Result<Bytes> {
-        let init = async {
-            self.report_cache_miss();
-            init.await.map(CacheItem::Block)
         };
         self.report_cache_lookup();
         let res = match self {
-            Self::None => init.await,
-            Self::Quick(cache) => cache.0.get_or_insert_async(&key, init).await,
+            Self::Quick(cache) => cache.0.get_or_insert_with(&key, || {
+                init().map(|block| CacheItem::from_raw_block(detach_from_shared_buffer(block)))
+            }),
+            Self::None => return init(),
         };
-        match res? {
-            CacheItem::Block(bytes) => Ok(bytes),
-            _ => unreachable!(),
-        }
-    }
-
-    pub async fn try_get_with_ext_async(
-        &self,
-        key: BlockCacheKey,
-        init: impl Future<Output = Result<Bytes>>,
-        fill_cache: bool,
-    ) -> Result<Bytes> {
-        if fill_cache {
-            self.try_get_with_async(key, init).await
-        } else if let Some(block) = self.get(&key) {
-            Ok(block)
-        } else {
-            self.report_cache_miss();
-            init.await
-        }
+        Ok(res?
+            .into_raw_block()
+            .unwrap_or_else(|| unreachable!("data block cache key resolved to non-block metadata")))
     }
 
     pub fn weighted_size(&self) -> u64 {
@@ -1616,14 +1711,14 @@ pub fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     Ok((key, val, remained))
 }
 
-fn parse_u32_property(val: &[u8]) -> Result<u32> {
+pub(crate) fn parse_u32_property(val: &[u8]) -> Result<u32> {
     if val.len() != std::mem::size_of::<u32>() {
         return Err(table::Error::InvalidFileSize);
     }
     Ok(LittleEndian::read_u32(val))
 }
 
-fn parse_u64_property(val: &[u8]) -> Result<u64> {
+pub(crate) fn parse_u64_property(val: &[u8]) -> Result<u64> {
     if val.len() != std::mem::size_of::<u64>() {
         return Err(table::Error::InvalidFileSize);
     }
@@ -1660,15 +1755,22 @@ impl NewSsTableCtx {
 }
 
 #[cfg(test)]
+#[path = "tests/block_read.rs"]
+mod block_read_tests;
+
+#[cfg(test)]
 pub(crate) mod test_util {
     use std::sync::Arc;
 
     use cloud_encryption::EncryptionState;
     use rand::Rng;
 
-    use crate::table::{
-        ChecksumType, InnerKey, NO_COMPRESSION, Value, file,
-        sstable::{BlockCache, BlockCacheType, Builder, SsTable},
+    use crate::{
+        table::{
+            ChecksumType, InnerKey, NO_COMPRESSION, Value, file,
+            sstable::{BlockCache, BlockCacheType, Builder, SsTable},
+        },
+        tests::ReadMode,
     };
 
     pub(crate) static TEST_ID_ALLOC: std::sync::atomic::AtomicU64 =
@@ -1689,14 +1791,14 @@ pub(crate) mod test_util {
         results
     }
 
-    #[maybe_async::both]
-    pub(crate) async fn build_test_table_with_kvs(kvs: &Vec<(String, String)>) -> SsTable {
+    pub(crate) fn build_test_table_file(
+        kvs: &[(String, String)],
+        mode: ReadMode,
+    ) -> Arc<file::InMemFile> {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
-        let meta = 0u8;
-
         for (k, v) in kvs {
-            let value_buf = Value::encode_buf(meta, &[0], 0, v.as_bytes());
+            let value_buf = Value::encode_buf(0, &[0], 0, v.as_bytes());
             let value = &mut Value::decode(value_buf.as_slice());
             sst_builder
                 .add(InnerKey::from_inner_buf(k.as_bytes()), value, None)
@@ -1705,10 +1807,12 @@ pub(crate) mod test_util {
 
         let mut buf = Vec::with_capacity(sst_builder.estimated_size());
         sst_builder.finish(0, &mut buf).unwrap();
-        let sst_file = file::InMemFile::new(sst_fid, buf.into()).await;
+        Arc::new(mode.file(sst_fid, buf.into()))
+    }
 
+    pub(crate) fn build_test_table_with_kvs(kvs: &[(String, String)]) -> SsTable {
         SsTable::new(
-            Arc::new(sst_file),
+            build_test_table_file(kvs, ReadMode::Sync),
             new_test_cache(),
             EncryptionState::Disabled,
         )
@@ -1726,15 +1830,6 @@ pub(crate) mod test_util {
         )
     }
 
-    #[maybe_async::both]
-    pub(crate) async fn build_test_table_with_prefix(
-        prefix: &str,
-        n: usize,
-    ) -> (SsTable, Vec<(String, String)>) {
-        let kvs = generate_key_values(prefix, n);
-        (build_test_table_with_kvs(&kvs).await, kvs)
-    }
-
     pub(crate) fn new_test_cache() -> BlockCache {
         BlockCache::new(BlockCacheType::Quick, 1024, 16)
     }
@@ -1743,18 +1838,28 @@ pub(crate) mod test_util {
         format!("{}{:04}", prefix, i)
     }
 
-    #[maybe_async::both]
-    pub(crate) async fn create_sst_table(
+    pub(crate) fn create_sst_table(
         prefix: &str,
         n: usize,
+        mode: ReadMode,
     ) -> (SsTable, Vec<(String, String)>) {
         let kvs = generate_key_values(prefix, n);
-        (build_test_table_with_kvs(&kvs).await, kvs)
+        (
+            SsTable::new(
+                build_test_table_file(&kvs, mode),
+                new_test_cache(),
+                EncryptionState::Disabled,
+            )
+            .unwrap(),
+            kvs,
+        )
     }
 
     // `kvs` must be sorted by key.
-    #[maybe_async::both]
-    pub(crate) async fn create_multi_version_sst(kvs: &[(String, String)]) -> (SsTable, usize) {
+    pub(crate) fn create_multi_version_sst(
+        kvs: &[(String, String)],
+        mode: ReadMode,
+    ) -> (SsTable, usize) {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
         let mut all_cnt = kvs.len();
@@ -1787,7 +1892,7 @@ pub(crate) mod test_util {
         }
         let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
         sst_builder.finish(0, &mut sst_buf).unwrap();
-        let sst_file = Arc::new(file::InMemFile::new(sst_fid, sst_buf.into()).await);
+        let sst_file = Arc::new(mode.file(sst_fid, sst_buf.into()));
         (
             SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap(),
             all_cnt,
@@ -1805,7 +1910,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{test_util::*, *};
-    use crate::{Iterator, next, next_async};
+    use crate::{Iterator, tests::ReadMode};
 
     fn new_test_filter() -> BinaryFuse8 {
         let hashes: Vec<u64> = (0..100).collect();
@@ -1961,6 +2066,24 @@ mod tests {
     }
 
     #[test]
+    fn test_filter_rejects_invalid_framing() {
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(Bytes::new()),
+            Err(Error::InvalidFileSize)
+        ));
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(Bytes::from_static(&[255; 8])),
+            Err(Error::Other(_))
+        ));
+        let mut data = AUX_INDEX_BINARY_FUSE8.to_le_bytes().to_vec();
+        data.extend_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            SsTableCore::parse_filter_payload(data.into()),
+            Err(Error::InvalidFileSize)
+        ));
+    }
+
+    #[test]
     fn test_index_rejects_malformed_encoding() {
         assert!(matches!(
             Index::new(Bytes::new()),
@@ -1983,8 +2106,8 @@ mod tests {
         ));
     }
 
-    #[maybe_async::test]
-    async fn test_sstable_rejects_malformed_properties_with_valid_checksum() {
+    #[test]
+    fn test_sstable_rejects_malformed_properties_with_valid_checksum() {
         let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut builder = new_table_builder_for_test(file_id);
         let value_buf = Value::encode_buf(0, &[0], 1, b"value");
@@ -2030,14 +2153,14 @@ mod tests {
 
         for malformed in malformed_for_both_readers {
             let data = build_sst_with_properties(&malformed);
-            let file = Arc::new(file::InMemFile::new(file_id, data.clone().into()).await);
+            let file = Arc::new(file::InMemFile::new(file_id, data.clone().into()));
             assert!(matches!(
                 SsTable::new(file, BlockCache::None, EncryptionState::Disabled),
                 Err(crate::table::Error::InvalidFileSize)
             ));
 
             let table_meta = SsTable::get_meta_data(&data).unwrap();
-            let meta_file = file::InMemFile::new(file_id, table_meta).await;
+            let meta_file = file::InMemFile::new(file_id, table_meta);
             assert!(matches!(
                 SsTableCore::extract_property_from_table_meta_file(&meta_file, PROP_KEY_MAX_TS),
                 Err(crate::table::Error::InvalidFileSize)
@@ -2049,15 +2172,15 @@ mod tests {
         // SST parser.
         let malformed_entries = encode_test_property(PROP_KEY_ENTRIES, &[0; 3]);
         let data = build_sst_with_properties(&malformed_entries);
-        let file = Arc::new(file::InMemFile::new(file_id, data.into()).await);
+        let file = Arc::new(file::InMemFile::new(file_id, data.into()));
         assert!(matches!(
             SsTable::new(file, BlockCache::None, EncryptionState::Disabled),
             Err(crate::table::Error::InvalidFileSize)
         ));
     }
 
-    #[maybe_async::test]
-    async fn test_sstable_index_requires_strictly_increasing_block_keys() {
+    #[test]
+    fn test_sstable_index_requires_strictly_increasing_block_keys() {
         let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut builder =
             Builder::new(file_id, 1, NO_COMPRESSION, 0, ChecksumType::default(), None);
@@ -2101,7 +2224,7 @@ mod tests {
             [0, 0, 1]
         );
 
-        let valid_file = Arc::new(file::InMemFile::new(file_id, valid_data.clone().into()).await);
+        let valid_file = Arc::new(file::InMemFile::new(file_id, valid_data.clone().into()));
         let valid_table =
             SsTable::new(valid_file, BlockCache::None, EncryptionState::Disabled).unwrap();
         assert_eq!(valid_table.try_load_index(false).unwrap().num_blocks(), 3);
@@ -2116,7 +2239,7 @@ mod tests {
             rewrite_test_checksum(&mut data, index_start, index_end, footer.checksum_type);
             validate_checksum(file_id, &data[index_start..index_end], &footer).unwrap();
 
-            let file = Arc::new(file::InMemFile::new(file_id, data.into()).await);
+            let file = Arc::new(file::InMemFile::new(file_id, data.into()));
             let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
             assert!(matches!(
                 table.try_load_index(false),
@@ -2125,34 +2248,13 @@ mod tests {
         }
     }
 
-    #[maybe_async::both]
-    async fn build_test_table_with_cache(
-        kvs: &Vec<(String, String)>,
-        cache: BlockCache,
-    ) -> SsTable {
+    fn build_test_table_with_cache(kvs: &[(String, String)], cache: BlockCache) -> SsTable {
         SsTable::new(
-            build_test_table_file(kvs).await,
+            build_test_table_file(kvs, ReadMode::Sync),
             cache,
             EncryptionState::Disabled,
         )
         .unwrap()
-    }
-
-    #[maybe_async::both]
-    async fn build_test_table_file(kvs: &Vec<(String, String)>) -> Arc<file::InMemFile> {
-        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let mut sst_builder = new_table_builder_for_test(sst_fid);
-        for (k, v) in kvs {
-            let value_buf = Value::encode_buf(0, &[0], 0, v.as_bytes());
-            let value = &mut Value::decode(value_buf.as_slice());
-            sst_builder
-                .add(InnerKey::from_inner_buf(k.as_bytes()), value, None)
-                .unwrap();
-        }
-
-        let mut buf = Vec::with_capacity(sst_builder.estimated_size());
-        sst_builder.finish(0, &mut buf).unwrap();
-        Arc::new(file::InMemFile::new(sst_fid, buf.into()).await)
     }
 
     fn new_test_v2_encryption_state() -> EncryptionState {
@@ -2170,8 +2272,7 @@ mod tests {
         )
     }
 
-    #[maybe_async::both]
-    async fn build_test_multi_version_table_file(prefix: &str, n: usize) -> Arc<file::InMemFile> {
+    fn build_test_multi_version_table_file(prefix: &str, n: usize) -> Arc<file::InMemFile> {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
         for i in 0..n {
@@ -2191,7 +2292,7 @@ mod tests {
 
         let mut buf = Vec::with_capacity(sst_builder.estimated_size());
         sst_builder.finish(0, &mut buf).unwrap();
-        Arc::new(file::InMemFile::new(sst_fid, buf.into()).await)
+        Arc::new(file::InMemFile::new(sst_fid, buf.into()))
     }
 
     #[test]
@@ -2213,10 +2314,37 @@ mod tests {
     }
 
     #[test]
+    fn test_block_load_can_finish_while_another_fill_is_pending() {
+        let cache = new_test_cache();
+        let BlockCache::Quick(inner) = &cache else {
+            unreachable!()
+        };
+        let key = BlockCacheKey::new(1, 2);
+        let Err(guard) = block_on(inner.0.get_value_or_guard_async(&key)) else {
+            panic!("expected a vacant cache entry");
+        };
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // Release the reservation even if the reader regresses to waiting.
+                let completed = finished.recv_timeout(std::time::Duration::from_secs(5));
+                drop(guard);
+                completed.unwrap();
+            });
+            let bytes = Bytes::from_static(b"block");
+            let block = cache
+                .get_or_load_data_block(key, true, || Ok(bytes.clone()))
+                .unwrap();
+            assert_eq!(block.into_block_v1().unwrap(), bytes);
+            done.send(()).unwrap();
+        });
+    }
+
+    #[test]
     fn test_block_weight_counts_bytes_handle() {
         let key = BlockCacheKey::new(1, 2);
-        let value = CacheItem::Block(Bytes::from_static(b"cached-block"));
-        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.size();
+        let value = CacheItem::from_raw_block(Bytes::from_static(b"cached-block"));
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.payload_size();
 
         assert_eq!(block_weight(&key, &value), expected);
         assert_eq!(
@@ -2228,8 +2356,8 @@ mod tests {
     #[test]
     fn test_block_weight_counts_filter_payload() {
         let key = BlockCacheKey::new(1, 2);
-        let value = CacheItem::Filter(Arc::new(new_test_filter()));
-        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.size();
+        let value = CacheItem::from_filter(new_test_filter());
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.payload_size();
 
         assert_eq!(block_weight(&key, &value), expected);
         assert_eq!(
@@ -2242,10 +2370,13 @@ mod tests {
     fn test_block_weight_counts_index_payload() {
         let encoded_len = 128;
         let key = BlockCacheKey::new(1, 2);
-        let value = CacheItem::Index(Arc::new(new_test_index(encoded_len)));
-        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.size();
+        let value = CacheItem::from_index(new_test_index(encoded_len));
+        let expected = BLOCK_CACHE_KEY_SIZE + BLOCK_CACHE_VALUE_SIZE + value.payload_size();
 
-        assert_eq!(value.size(), std::mem::size_of::<Index>() + encoded_len);
+        assert_eq!(
+            value.payload_size(),
+            std::mem::size_of::<Index>() + encoded_len
+        );
         assert_eq!(block_weight(&key, &value), expected);
         assert_eq!(
             quick_cache::Weighter::weight(&BlockWeighter, &key, &value),
@@ -2317,75 +2448,100 @@ mod tests {
         assert!(!Arc::ptr_eq(&first_index, &second_index));
     }
 
-    #[maybe_async::test]
-    async fn test_sstable_filter_is_cached_in_block_cache() {
+    #[test]
+    fn test_sstable_filter_is_cached_in_block_cache() {
         let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
-        let sst_file = build_test_table_file(&generate_key_values("key", 200)).await;
+        let sst_file = build_test_table_file(&generate_key_values("key", 200), ReadMode::Sync);
         let table =
             SsTable::new(sst_file.clone(), cache.clone(), EncryptionState::Disabled).unwrap();
 
-        let filter = table.get_filter();
+        let filter = table.get_filter().unwrap();
 
         let reopened = SsTable::new(sst_file, cache, EncryptionState::Disabled).unwrap();
-        let reopened_filter = reopened.get_filter();
+        let reopened_filter = reopened.get_filter().unwrap();
         assert!(Arc::ptr_eq(&filter, &reopened_filter));
     }
 
-    #[maybe_async::test]
-    async fn test_sstable_filter_is_not_retained_without_block_cache() {
+    #[test]
+    fn test_sstable_filter_is_not_retained_without_block_cache() {
         let table = build_test_table_with_cache(
             &generate_key_values("key", 200),
             BlockCache::new(BlockCacheType::None, 1024 * 1024, 16),
-        )
-        .await;
+        );
 
-        let first_filter = table.get_filter();
-        let second_filter = table.get_filter();
+        let first_filter = table.get_filter().unwrap();
+        let second_filter = table.get_filter().unwrap();
 
         assert!(!Arc::ptr_eq(&first_filter, &second_filter));
         assert!(first_filter.contains(&farmhash::fingerprint64(b"key0000")));
     }
 
-    #[maybe_async::test]
-    async fn test_sstable_indexes_are_cached_in_block_cache() {
+    #[test]
+    fn test_cached_block_does_not_retain_in_mem_file() {
+        // Large enough that one shard admits a whole data block.
+        let cache = BlockCache::new(BlockCacheType::Quick, 256 * 1024 * 1024, 4096);
+        let sst_file = build_test_table_file(&generate_key_values("key", 200), ReadMode::Sync);
+        // A handle on the whole-file buffer, used to observe who else shares it.
+        let file_data = sst_file
+            .read_table_meta(0, sst_file.size() as usize)
+            .unwrap();
+        let table = SsTable::new(sst_file, cache.clone(), EncryptionState::Disabled).unwrap();
+
+        // Load one data block through the block cache.
+        let idx = table.try_load_index(true).unwrap();
+        let addr = idx.get_block_addr(0);
+        let block = table
+            .load_block(&idx, 0, &mut vec![], &mut vec![], true)
+            .unwrap();
+        let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
+        assert_eq!(cache.get(&cache_key).unwrap(), block);
+
+        // Release every reader of the table. Only the cache still holds the block.
+        drop((table, idx, block));
+        assert!(cache.get(&cache_key).is_some());
+        assert!(file_data.is_unique());
+    }
+
+    #[test]
+    fn test_sstable_indexes_are_cached_in_block_cache() {
         let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
-        let sst_file = build_test_multi_version_table_file("key", 200).await;
+        let sst_file = build_test_multi_version_table_file("key", 200);
         let table =
             SsTable::new(sst_file.clone(), cache.clone(), EncryptionState::Disabled).unwrap();
 
-        let index = table.load_index(true);
-        let old_index = table.load_old_index(true);
+        let index = table.try_load_index(true).unwrap();
+        let old_index = table.try_load_old_index(true).unwrap();
         assert!(old_index.num_blocks() > 0);
 
         let reopened = SsTable::new(sst_file, cache, EncryptionState::Disabled).unwrap();
-        let reopened_index = reopened.load_index(true);
-        let reopened_old_index = reopened.load_old_index(true);
+        let reopened_index = reopened.try_load_index(true).unwrap();
+        let reopened_old_index = reopened.try_load_old_index(true).unwrap();
         assert!(Arc::ptr_eq(&index, &reopened_index));
         assert!(Arc::ptr_eq(&old_index, &reopened_old_index));
     }
 
-    #[maybe_async::test]
-    async fn test_sstable_indexes_are_not_retained_without_block_cache() {
+    #[test]
+    fn test_sstable_indexes_are_not_retained_without_block_cache() {
         let table = SsTable::new(
-            build_test_multi_version_table_file("key", 200).await,
+            build_test_multi_version_table_file("key", 200),
             BlockCache::new(BlockCacheType::None, 1024 * 1024, 16),
             EncryptionState::Disabled,
         )
         .unwrap();
 
-        let first_index = table.load_index(true);
-        let second_index = table.load_index(true);
+        let first_index = table.try_load_index(true).unwrap();
+        let second_index = table.try_load_index(true).unwrap();
         assert!(!Arc::ptr_eq(&first_index, &second_index));
 
-        let first_old_index = table.load_old_index(true);
-        let second_old_index = table.load_old_index(true);
+        let first_old_index = table.try_load_old_index(true).unwrap();
+        let second_old_index = table.try_load_old_index(true).unwrap();
         assert!(!Arc::ptr_eq(&first_old_index, &second_old_index));
     }
 
-    #[maybe_async::test]
-    async fn test_sstable_index_not_cached_when_fill_cache_false() {
+    #[test]
+    fn test_sstable_index_not_cached_when_fill_cache_false() {
         let table = SsTable::new(
-            build_test_multi_version_table_file("key", 200).await,
+            build_test_multi_version_table_file("key", 200),
             BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16),
             EncryptionState::Disabled,
         )
@@ -2400,44 +2556,42 @@ mod tests {
 
         // fill_cache=true caches it; a later fill_cache=false reuses the cached
         // entry instead of inserting a new one.
-        let cached = table.load_index(true);
+        let cached = table.try_load_index(true).unwrap();
         let reused = table.try_load_index(false).unwrap();
         assert!(Arc::ptr_eq(&cached, &reused));
     }
 
-    #[maybe_async::test]
-    async fn test_try_load_index_returns_checksum_error() {
-        let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let mut builder = new_table_builder_for_test(file_id);
-        for (key, value) in generate_key_values("key", 200) {
-            let value_buf = Value::encode_buf(0, &[0], 0, value.as_bytes());
-            builder
-                .add(
-                    InnerKey::from_inner_buf(key.as_bytes()),
-                    &Value::decode(&value_buf),
-                    None,
-                )
-                .unwrap();
+    #[test]
+    fn test_sst_metadata_loaders_return_checksum_errors() {
+        let file = build_test_multi_version_table_file("key", 200);
+        let table =
+            SsTable::new(file.clone(), BlockCache::None, EncryptionState::Disabled).unwrap();
+        let mut bytes = file.mmap2().unwrap().to_vec();
+        for offset in [
+            table.index_offset(),
+            table.old_index_offset(),
+            table.filter_offset(),
+        ] {
+            bytes[offset as usize] ^= 1;
         }
-        let mut file_data = Vec::with_capacity(builder.estimated_size());
-        builder.finish(0, &mut file_data).unwrap();
 
-        let clean_file = Arc::new(file::InMemFile::new(file_id, file_data.clone().into()).await);
-        let clean_table =
-            SsTable::new(clean_file, BlockCache::None, EncryptionState::Disabled).unwrap();
-        file_data[clean_table.index_offset() as usize] ^= 1;
-
-        let corrupted_file = Arc::new(file::InMemFile::new(file_id, file_data.into()).await);
-        let corrupted_table =
-            SsTable::new(corrupted_file, BlockCache::None, EncryptionState::Disabled).unwrap();
-        assert!(matches!(
-            corrupted_table.try_load_index(false),
-            Err(crate::table::Error::InvalidChecksum(_))
-        ));
+        let corrupt = Arc::new(file::InMemFile::new(file.id(), bytes.into()));
+        let table = SsTable::new(corrupt, new_test_cache(), EncryptionState::Disabled).unwrap();
+        for fill_cache in [false, true] {
+            assert!(matches!(
+                table.try_load_index(fill_cache),
+                Err(Error::InvalidChecksum(_))
+            ));
+            assert!(matches!(
+                table.try_load_old_index(fill_cache),
+                Err(Error::InvalidChecksum(_))
+            ));
+        }
+        assert!(matches!(table.get_filter(), Err(Error::InvalidChecksum(_))));
     }
 
-    #[maybe_async::test]
-    async fn test_sstable_rejects_reversed_index_offsets() {
+    #[test]
+    fn test_sstable_rejects_reversed_index_offsets() {
         let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut builder = new_table_builder_for_test(file_id);
         for (key, value) in generate_key_values("key", 200) {
@@ -2462,15 +2616,15 @@ mod tests {
         footer.marshal(&mut footer_data);
         file_data[footer_offset..].copy_from_slice(&footer_data);
 
-        let file = Arc::new(file::InMemFile::new(file_id, file_data.into()).await);
+        let file = Arc::new(file::InMemFile::new(file_id, file_data.into()));
         assert!(matches!(
             SsTable::new(file, BlockCache::None, EncryptionState::Disabled),
             Err(crate::table::Error::InvalidFileSize)
         ));
     }
 
-    #[maybe_async::test]
-    async fn test_extract_property_rejects_invalid_footer_offsets() {
+    #[test]
+    fn test_extract_property_rejects_invalid_footer_offsets() {
         let file_id = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut builder = new_table_builder_for_test(file_id);
         for (key, value) in generate_key_values("key", 200) {
@@ -2506,7 +2660,7 @@ mod tests {
             let mut footer_data = Vec::with_capacity(FOOTER_SIZE);
             invalid_footer.marshal(&mut footer_data);
             corrupted_meta[footer_offset..].copy_from_slice(&footer_data);
-            let file = file::InMemFile::new(file_id, corrupted_meta.into()).await;
+            let file = file::InMemFile::new(file_id, corrupted_meta.into());
 
             assert!(matches!(
                 SsTableCore::extract_property_from_table_meta_file(&file, PROP_KEY_MAX_TS),
@@ -2515,8 +2669,8 @@ mod tests {
         }
     }
 
-    #[maybe_async::test]
-    async fn test_compaction_old_data_sstable_old_data_size_counts_old_version_blocks() {
+    #[test]
+    fn test_compaction_old_data_sstable_old_data_size_counts_old_version_blocks() {
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
         let key = InnerKey::from_inner_buf(b"same-key");
@@ -2528,7 +2682,7 @@ mod tests {
         }
         let mut sst_buf = Vec::with_capacity(sst_builder.estimated_size());
         sst_builder.finish(0, &mut sst_buf).unwrap();
-        let sst_file = Arc::new(file::InMemFile::new(sst_fid, sst_buf.into()).await);
+        let sst_file = Arc::new(file::InMemFile::new(sst_fid, sst_buf.into()));
 
         let table = SsTable::new(sst_file, new_test_cache(), EncryptionState::Disabled).unwrap();
 
@@ -2537,27 +2691,27 @@ mod tests {
         assert_eq!(table.old_data_size(), table.footer().old_data_len() as u64);
     }
 
-    #[maybe_async::test]
-    async fn test_table_iterator() {
+    #[test]
+    fn test_table_iterator() {
         for n in 99..=101 {
-            let (t, _) = create_sst_table("key", n).await;
+            let (t, _) = create_sst_table("key", n, ReadMode::Sync);
             let mut it = t.new_iterator(false, true);
             let mut count = 0;
-            it.rewind().await;
+            it.rewind().unwrap();
             while it.valid() {
                 let k = it.key();
                 assert_eq!(k.deref(), get_test_key("key", count).as_bytes());
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(count).as_bytes());
                 count += 1;
-                next!(it).await;
+                it.next().unwrap();
             }
         }
     }
 
-    #[maybe_async::test]
-    async fn test_point_get() {
-        let (t, _) = create_sst_table("key", 8000).await;
+    #[test]
+    fn test_point_get() {
+        let (t, _) = create_sst_table("key", 8000, ReadMode::Sync);
         for i in 0..8000 {
             let k = get_test_key("key", i);
             let k_h = farmhash::fingerprint64(k.as_bytes());
@@ -2570,7 +2724,7 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .unwrap();
             assert!(!v.is_empty())
         }
         for i in 8000..10000 {
@@ -2585,19 +2739,19 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .unwrap();
             assert!(v.is_empty())
         }
     }
 
-    #[maybe_async::test]
-    async fn test_v2_key_reads_legacy_unencrypted_sst_header_zero_as_noop() {
+    #[test]
+    fn test_v2_key_reads_legacy_unencrypted_sst_header_zero_as_noop() {
         // Keep this compatibility test: enabling CMEK for API v2 must not make
         // older unencrypted SSTs unreadable. A zero encryption header still
         // means plaintext/noop even when the shard has a ready encryption key.
         let kvs = generate_key_values("key", 8);
         let table = SsTable::new(
-            build_test_table_file(&kvs).await,
+            build_test_table_file(&kvs, ReadMode::Sync),
             BlockCache::None,
             new_test_v2_encryption_state(),
         )
@@ -2615,23 +2769,24 @@ mod tests {
                     &mut owned_value,
                     1,
                 )
-                .await;
+                .unwrap();
             assert_eq!(got.get_value(), value.as_bytes());
         }
     }
 
-    #[maybe_async::test]
-    async fn test_seek_to_first() {
+    #[test]
+    fn test_seek_to_first() {
         let nums = &[99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
-            let (t, _) = create_sst_table("key", *n).await;
+            let (t, _) = create_sst_table("key", *n, ReadMode::Sync);
             let mut it = t.new_iterator(false, true);
             // Seek to the first element, if the iterator is not in reversed mode.
-            it.rewind().await;
+            it.rewind().unwrap();
             assert!(it.valid());
             let v = it.value();
             assert_eq!(v.get_value(), get_test_value(0).as_bytes());
             assert_eq!(v.user_meta(), &[0u8]);
+            assert!(!it.next_version().unwrap());
         }
     }
 
@@ -2650,19 +2805,19 @@ mod tests {
         }
     }
 
-    #[maybe_async::test]
-    async fn test_seek_to_last() {
+    #[test]
+    fn test_seek_to_last() {
         let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
-            let (t, _) = create_sst_table("key", n).await;
+            let (t, _) = create_sst_table("key", n, ReadMode::Sync);
             let mut it = t.new_iterator(true, true);
-            it.rewind().await;
+            it.rewind().unwrap();
             assert!(it.valid());
             let v = it.value();
             assert_eq!(v.get_value(), get_test_value(n - 1).as_bytes());
             assert!(!v.is_blob_ref());
             assert_eq!(v.user_meta(), &[0u8]);
-            next!(it).await;
+            it.next().unwrap();
             assert!(it.valid());
             let v = it.value();
             assert_eq!(v.get_value(), get_test_value(n - 2).as_bytes());
@@ -2671,8 +2826,8 @@ mod tests {
         }
     }
 
-    #[maybe_async::test]
-    async fn test_seek_basic() {
+    #[test]
+    fn test_seek_basic() {
         let test_datas: Vec<TestData> = vec![
             TestData::new("abc", true, "k0000"),
             TestData::new("k0100", true, "k0100"),
@@ -2682,10 +2837,11 @@ mod tests {
             TestData::new("k9999", true, "k9999"),
             TestData::new("z", false, ""),
         ];
-        let (t, _) = create_sst_table("k", 10000).await;
+        let (t, _) = create_sst_table("k", 10000, ReadMode::Sync);
         let mut it = t.new_iterator(false, true);
         for td in test_datas {
-            it.seek(InnerKey::from_inner_buf(td.input.as_bytes())).await;
+            it.seek(InnerKey::from_inner_buf(td.input.as_bytes()))
+                .unwrap();
             if !td.valid {
                 assert!(!it.valid());
                 continue;
@@ -2695,8 +2851,8 @@ mod tests {
         }
     }
 
-    #[maybe_async::test]
-    async fn test_seek_for_prev() {
+    #[test]
+    fn test_seek_for_prev() {
         let test_datas: Vec<TestData> = vec![
             TestData::new("abc", false, ""),
             TestData::new("k0100", true, "k0100"),
@@ -2706,10 +2862,11 @@ mod tests {
             TestData::new("k9999", true, "k9999"),
             TestData::new("z", true, "k9999"),
         ];
-        let (t, _) = create_sst_table("k", 10000).await;
+        let (t, _) = create_sst_table("k", 10000, ReadMode::Sync);
         let mut it = t.new_iterator(true, true);
         for td in test_datas {
-            it.seek(InnerKey::from_inner_buf(td.input.as_bytes())).await;
+            it.seek(InnerKey::from_inner_buf(td.input.as_bytes()))
+                .unwrap();
             if !td.valid {
                 assert!(!it.valid());
                 continue;
@@ -2719,14 +2876,14 @@ mod tests {
         }
     }
 
-    #[maybe_async::test]
-    async fn test_iterate_from_start() {
+    #[test]
+    fn test_iterate_from_start() {
         let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
-            let (t, _) = create_sst_table("key", n).await;
+            let (t, _) = create_sst_table("key", n, ReadMode::Sync);
             let mut it = t.new_iterator(false, true);
             let mut count = 0;
-            it.rewind().await;
+            it.rewind().unwrap();
             assert!(it.valid());
             while it.valid() {
                 let k = it.key();
@@ -2735,105 +2892,106 @@ mod tests {
                 assert_eq!(v.get_value(), get_test_value(count).as_bytes());
                 assert!(!v.is_blob_ref());
                 count += 1;
-                next!(it).await
+                it.next().unwrap()
             }
         }
     }
 
-    #[maybe_async::test]
-    async fn test_iterate_from_end() {
+    #[test]
+    fn test_iterate_from_end() {
         let nums = vec![99, 100, 101, 199, 200, 250, 9999, 10000];
         for n in nums {
-            let (t, _) = create_sst_table("key", n).await;
+            let (t, _) = create_sst_table("key", n, ReadMode::Sync);
             let mut it = t.new_iterator(true, true);
-            it.seek(InnerKey::from_inner_buf("zzzzzz".as_bytes())).await; // Seek to end, an invalid element.
+            it.seek(InnerKey::from_inner_buf("zzzzzz".as_bytes()))
+                .unwrap(); // Seek to end, an invalid element.
             assert!(it.valid());
-            it.rewind().await;
+            it.rewind().unwrap();
             for i in (0..n).rev() {
                 assert!(it.valid());
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(i).as_bytes());
                 assert!(!v.is_blob_ref());
-                next!(it).await;
+                it.next().unwrap();
             }
-            next!(it).await;
+            it.next().unwrap();
             assert!(!it.valid());
         }
     }
 
-    #[maybe_async::test]
-    async fn test_table() {
-        let (t, _) = create_sst_table("key", 10000).await;
+    #[test]
+    fn test_table() {
+        let (t, _) = create_sst_table("key", 10000, ReadMode::Sync);
         let mut it = t.new_iterator(false, true);
         let mut kid = 1010_usize;
         let seek = get_test_key("key", kid);
-        it.seek(InnerKey::from_inner_buf(seek.as_bytes())).await;
+        it.seek(InnerKey::from_inner_buf(seek.as_bytes())).unwrap();
         while it.valid() {
             assert_eq!(it.key().deref(), get_test_key("key", kid).as_bytes());
             kid += 1;
-            next!(it).await;
+            it.next().unwrap();
         }
         assert_eq!(kid, 10000);
 
         it.seek(InnerKey::from_inner_buf(
             get_test_key("key", 99999).as_bytes(),
         ))
-        .await;
+        .unwrap();
         assert!(!it.valid());
 
         it.seek(InnerKey::from_inner_buf(get_test_key("kex", 0).as_bytes()))
-            .await;
+            .unwrap();
         assert!(it.valid());
         assert_eq!(it.key().deref(), get_test_key("key", 0).as_bytes());
     }
 
-    #[maybe_async::test]
-    async fn test_iterate_back_and_forth() {
-        let (t, _) = create_sst_table("key", 10000).await;
+    #[test]
+    fn test_iterate_back_and_forth() {
+        let (t, _) = create_sst_table("key", 10000, ReadMode::Sync);
         let seek = get_test_key("key", 1010);
         let mut it = t.new_iterator(false, true);
-        it.seek(InnerKey::from_inner_buf(seek.as_bytes())).await;
+        it.seek(InnerKey::from_inner_buf(seek.as_bytes())).unwrap();
         assert!(it.valid());
         assert_eq!(it.key().deref(), seek.as_bytes());
 
         it.set_reversed(true);
-        next!(it).await;
-        next!(it).await;
+        it.next().unwrap();
+        it.next().unwrap();
         assert!(it.valid());
         assert_eq!(it.key().deref(), get_test_key("key", 1008).as_bytes());
 
         it.set_reversed(false);
-        next!(it).await;
-        next!(it).await;
+        it.next().unwrap();
+        it.next().unwrap();
         assert_eq!(it.valid(), true);
         assert_eq!(it.key().deref(), get_test_key("key", 1010).as_bytes());
 
         it.seek(InnerKey::from_inner_buf(
             get_test_key("key", 2000).as_bytes(),
         ))
-        .await;
+        .unwrap();
         assert_eq!(it.valid(), true);
         assert_eq!(it.key().deref(), get_test_key("key", 2000).as_bytes());
 
         it.set_reversed(true);
-        next!(it).await;
+        it.next().unwrap();
         assert_eq!(it.valid(), true);
         assert_eq!(it.key().deref(), get_test_key("key", 1999).as_bytes());
 
         it.set_reversed(false);
-        it.rewind().await;
+        it.rewind().unwrap();
         assert_eq!(it.key().deref(), get_test_key("key", 0).as_bytes());
     }
 
-    #[maybe_async::test]
-    async fn test_iterate_multi_version() {
+    #[test]
+    fn test_iterate_multi_version() {
         let num = 4000;
         let kvs = generate_key_values("key", num);
-        let (t, all_cnt) = create_multi_version_sst(&kvs).await;
+        let (t, all_cnt) = create_multi_version_sst(&kvs, ReadMode::Sync);
         let mut it = t.new_iterator(false, true);
         let mut it_cnt = 0;
         let mut last_key = BytesMut::new();
-        it.rewind().await;
+        it.rewind().unwrap();
         while it.valid() {
             if !last_key.is_empty() {
                 assert!(last_key < it.key().deref());
@@ -2841,10 +2999,10 @@ mod tests {
             last_key.truncate(0);
             last_key.extend_from_slice(it.key().deref());
             it_cnt += 1;
-            while next_version!(it).await {
+            while it.next_version().unwrap() {
                 it_cnt += 1;
             }
-            next!(it).await;
+            it.next().unwrap();
         }
         assert_eq!(it_cnt, all_cnt);
         let mut r = rand::thread_rng();
@@ -2861,26 +3019,26 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .unwrap();
             if !val.is_empty() {
                 assert!(val.version <= ver);
             }
         }
         let mut rev_it = t.new_iterator(true, true);
         last_key.truncate(0);
-        rev_it.rewind().await;
+        rev_it.rewind().unwrap();
         while rev_it.valid() {
             if !last_key.is_empty() {
                 assert!(last_key > rev_it.key().deref());
             }
             last_key.truncate(0);
             last_key.extend_from_slice(rev_it.key().deref());
-            next!(rev_it).await;
+            rev_it.next().unwrap();
         }
         for _ in 0..1000 {
             let k = get_test_key("key", r.gen_range(0..num));
             // reverse iterator never seek to the same key with smaller version.
-            rev_it.seek(InnerKey::from_inner_buf(k.as_bytes())).await;
+            rev_it.seek(InnerKey::from_inner_buf(k.as_bytes())).unwrap();
             if !rev_it.valid() {
                 continue;
             }
@@ -2889,32 +3047,151 @@ mod tests {
         }
     }
 
-    #[maybe_async::test]
-    async fn test_uni_iterator() {
-        let (t, _) = create_sst_table("key", 10000).await;
+    #[test]
+    fn test_next_version_exhaustion_keeps_last_value() {
+        use crate::table::{BIT_DELETE, BIT_HAS_OLD_VERSION};
+
+        let entries: &[(&[u8], u64, u8, &[u8])] = &[
+            (b"a", 30, 0, b"latest-a"),
+            (b"a", 20, 0, b"older-a"),
+            (b"a", 10, 0, b"oldest-a"),
+            (b"b", 30, 0, b"latest-b"),
+            (b"b", 20, 0, b"older-b"),
+            (b"b", 10, BIT_DELETE, b""),
+        ];
+        let assert_entry = |iter: &TableIterator, index: usize| {
+            let (key, version, meta, payload) = entries[index];
+            let meta = meta
+                | if version == 30 {
+                    BIT_HAS_OLD_VERSION
+                } else {
+                    0
+                };
+            assert!(iter.valid());
+            assert_eq!(iter.key().deref(), key);
+            assert_eq!(iter.version(), version);
+            assert_eq!(iter.meta(), meta);
+            assert_eq!(iter.value_len(), payload.len());
+            let value = iter.value();
+            assert_eq!(value.version, version);
+            assert_eq!(value.meta, meta);
+            assert_eq!(value.user_meta(), &[key[0], version as u8]);
+            assert_eq!(value.get_value(), payload);
+        };
+
+        // Exercise adjacent keys in one old block and at an old-block boundary.
+        for block_size in [1, 4096] {
+            let mut builder = Builder::new(
+                1,
+                block_size,
+                NO_COMPRESSION,
+                0,
+                ChecksumType::default(),
+                None,
+            );
+            for &(key, version, meta, payload) in entries {
+                let encoded = Value::encode_buf(meta, &[key[0], version as u8], version, payload);
+                builder
+                    .add(
+                        InnerKey::from_inner_buf(key),
+                        &Value::decode(&encoded),
+                        None,
+                    )
+                    .unwrap();
+            }
+            let mut data = Vec::new();
+            builder.finish(0, &mut data).unwrap();
+            let table = SsTable::new(
+                Arc::new(file::InMemFile::new(1, data.into())),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap();
+            assert_eq!(
+                table.try_load_old_index(false).unwrap().num_blocks(),
+                if block_size == 1 { 2 } else { 1 }
+            );
+
+            for reversed in [false, true] {
+                let mut iter = table.new_iterator(reversed, false);
+                iter.rewind().unwrap();
+                for first in if reversed { [3, 0] } else { [0, 3] } {
+                    assert_entry(&iter, first);
+                    for index in first + 1..=first + 2 {
+                        let has_version = iter.next_version().unwrap();
+                        assert!(has_version);
+                        assert_entry(&iter, index);
+                    }
+                    // Repeated exhaustion must retain both the key and its last value.
+                    for _ in 0..2 {
+                        let has_version = iter.next_version().unwrap();
+                        assert!(!has_version);
+                        assert_entry(&iter, first + 2);
+                    }
+                    iter.next().unwrap();
+                }
+                assert!(!iter.valid());
+
+                // Seeking after exhaustion restarts at the latest version.
+                iter.seek(InnerKey::from_inner_buf(b"a")).unwrap();
+                assert_entry(&iter, 0);
+                let has_version = iter.next_version().unwrap();
+                assert!(has_version);
+                assert_entry(&iter, 1);
+            }
+
+            // Returning to a key restarts its history, even if the old cursor
+            // was left on a later version before changing scan direction.
+            for exhaust_history in [false, true] {
+                let mut iter = table.new_iterator(false, false);
+                iter.rewind().unwrap();
+                for index in 1..=2 {
+                    let has_version = iter.next_version().unwrap();
+                    assert!(has_version);
+                    assert_entry(&iter, index);
+                }
+                if exhaust_history {
+                    let has_version = iter.next_version().unwrap();
+                    assert!(!has_version);
+                }
+                iter.next().unwrap();
+                assert_entry(&iter, 3);
+                iter.set_reversed(true);
+                iter.next().unwrap();
+                assert_entry(&iter, 0);
+                let has_version = iter.next_version().unwrap();
+                assert!(has_version);
+                assert_entry(&iter, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn test_uni_iterator() {
+        let (t, _) = create_sst_table("key", 10000, ReadMode::Sync);
         {
             let mut it = t.new_iterator(false, true);
             let mut cnt = 0;
-            it.rewind().await;
+            it.rewind().unwrap();
             while it.valid() {
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(cnt).as_bytes());
                 assert!(!v.is_blob_ref());
                 cnt += 1;
-                next!(it).await;
+                it.next().unwrap();
             }
             assert_eq!(cnt, 10000);
         }
         {
             let mut it = t.new_iterator(true, true);
             let mut cnt = 0;
-            it.rewind().await;
+            it.rewind().unwrap();
             while it.valid() {
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(10000 - 1 - cnt).as_bytes());
                 assert!(!v.is_blob_ref());
                 cnt += 1;
-                next!(it).await;
+                it.next().unwrap();
             }
         }
     }
@@ -2926,66 +3203,37 @@ mod tests {
     #[case::n1(1)]
     #[case::n10(10)]
     fn test_reset_old_block_iter(#[case] n: usize) {
-        test_reset_old_block_iter_impl(n);
-        block_on(test_reset_old_block_iter_impl_async(n));
-    }
-
-    #[maybe_async::both]
-    async fn test_reset_old_block_iter_impl(n: usize) {
         let kvs = generate_key_values("key", n);
-        let (t, _) = create_multi_version_sst(&kvs).await;
+        let (t, _) = create_multi_version_sst(&kvs, ReadMode::Sync);
         let mut it = t.new_iterator(false, true);
 
         for (k, _) in kvs {
-            it.seek(InnerKey::from_inner_buf(k.as_bytes())).await;
+            it.seek(InnerKey::from_inner_buf(k.as_bytes())).unwrap();
             assert!(it.valid());
-            next_version!(it).await;
-            next_version!(it).await; // Reach the second version in old block.
+            it.next_version().unwrap();
+            it.next_version().unwrap(); // Reach the second version in old block.
 
-            it.seek(InnerKey::from_inner_buf(k.as_bytes())).await;
+            it.seek(InnerKey::from_inner_buf(k.as_bytes())).unwrap();
             assert!(it.valid());
             // If old block iterator is not reset, it will point to the second version and
             // panic for version not match.
-            next_version!(it).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn test_is_next_version_sync_on_not_valid() {
-        // No old version.
-        {
-            let (t, _) = create_sst_table_async("key", 10).await;
-            let mut it = t.new_iterator(false, true);
-            it.rewind_async().await;
-            assert!(it.is_next_version_sync());
-            assert!(!next_version_async!(it));
-        }
-
-        // No more version.
-        {
-            let kvs = generate_key_values("key", 10);
-            let (t, _) = create_multi_version_sst_async(&kvs).await;
-            let mut it = t.new_iterator(false, true);
-            it.rewind_async().await;
-            while next_version_async!(it) {}
-            assert!(it.is_next_version_sync());
-            assert!(!next_version_async!(it));
+            it.next_version().unwrap();
         }
     }
 
     #[bench]
     fn bench_decode_filter(b: &mut test::Bencher) {
-        let (t, _) = create_sst_table("key", 10000);
+        let (t, _) = create_sst_table("key", 10000, ReadMode::Sync);
         let data = t.read_filter_data_from_file().unwrap();
         b.iter(|| {
             test::black_box(t.decode_filter(&data).unwrap());
         });
     }
 
-    #[maybe_async::test]
-    async fn test_has_overlap() {
+    #[test]
+    fn test_has_overlap() {
         // k0000 ~ k0009
-        let (t, _) = create_sst_table("k", 10).await;
+        let (t, _) = create_sst_table("k", 10, ReadMode::Sync);
 
         // lower_bound, upper_bound, upper_inclusive, expected
         let cases: Vec<(&'static str, &'static str, bool, bool)> = vec![
@@ -3009,7 +3257,7 @@ mod tests {
                 upper_bound,
                 upper_inclusive,
             };
-            let has_overlap = t.has_overlap(data_bound).await;
+            let has_overlap = t.has_overlap(data_bound).unwrap();
             assert_eq!(
                 has_overlap, expected,
                 "case: {} {} {} {}",
@@ -3019,10 +3267,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_has_overlap_loose() {
+    async fn test_has_overlap_fills_cold_block() {
+        let (t, _) = create_sst_table("k", 10, ReadMode::Async);
+        let bound = DataBound::new(
+            InnerKey::from_inner_buf(b"k0005"),
+            InnerKey::from_inner_buf(b"k0006"),
+            false,
+        );
+        assert!(matches!(
+            t.has_overlap(bound),
+            Err(table::Error::NotReady(_))
+        ));
+        assert!(t.has_overlap_async(bound).await.unwrap());
+    }
+
+    #[test]
+    fn test_has_overlap_loose() {
         // k0000 ~ k0009
-        let (t_sync, _) = create_sst_table("k", 10);
-        let (t_async, _) = create_sst_table_async("k", 10).await;
+        let (t_sync, _) = create_sst_table("k", 10, ReadMode::Sync);
+        let (t_async, _) = create_sst_table("k", 10, ReadMode::Async);
 
         // lower_bound, upper_bound, upper_inclusive, sync_expected, async_expected
         let cases: Vec<(&'static str, &'static str, bool, bool, bool)> = vec![
@@ -3047,14 +3310,14 @@ mod tests {
                 upper_inclusive,
             };
 
-            let has_overlap = t_sync.has_overlap_loose(data_bound);
+            let has_overlap = t_sync.has_overlap_loose(data_bound).unwrap();
             assert_eq!(
                 has_overlap, sync_expected,
                 "sync case: {} {} {} {}",
                 lower, upper, upper_inclusive, sync_expected
             );
 
-            let has_overlap = t_async.has_overlap_loose(data_bound);
+            let has_overlap = t_async.has_overlap_loose(data_bound).unwrap();
             assert_eq!(
                 has_overlap, async_expected,
                 "async case: {} {} {} {}",

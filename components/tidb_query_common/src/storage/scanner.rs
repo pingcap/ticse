@@ -59,9 +59,7 @@ pub struct RangesScanner<T, F> {
 
     scanned_rows_per_range: Vec<usize>,
 
-    // The following fields are only used for calculating scanned range. Scanned range is only
-    // useful in streaming mode, where the client need to know the underlying physical data range
-    // of each response slice, so that partial retry can be non-overlapping.
+    // Track the physical range covered by a page so the client can resume the scan.
     current_range: IntervalRange,
     working_range_begin_key: Vec<u8>,
     working_range_end_key: Vec<u8>,

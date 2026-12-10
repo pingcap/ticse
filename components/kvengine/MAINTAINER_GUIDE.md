@@ -352,6 +352,22 @@ Why:
   forces a memtable switch to isolate old data.
 - Destroy range compaction consumes delete prefixes and materializes deletions
   by removing/compacting affected files.
+- For permanently retired keyspaces, compaction marks DestroyRange when its
+  recorded `DEL_PREFIXES_KEY` prefixes fully cover the shard. Preprocessing
+  and apply require both the marker and full coverage to drop remaining file
+  references, encryption state and storage class. Unmarked entries keep their
+  original range-compaction semantics.
+  Retirement assumes no pending transaction-file references in metadata-only
+  memtables. rfstore checkpoints the empty state at the cleanup index and term,
+  replacing the metadata base and diffs together. Normal DeletePrefix memtable
+  switching and live memtable flush versions are preserved.
+  Cleanup runs during preprocessing and is persisted only as a full checkpoint;
+  replaying historical metadata diffs retains their original deletion semantics.
+  Callers must permanently retire the keyspace, with no later writes or restore
+  use. Whole-keyspace `UnsafeDestroyRange` calls must be paused and existing
+  asynchronous deletions drained before rolling upgrades or downgrades; resume
+  only after all replicas and metadata replay readers use the same semantics.
+  Retry historical whole-keyspace deletions to clear residual metadata.
 
 Why:
 
@@ -420,6 +436,8 @@ Memtable storage invariants:
 - Split and merge require a forced memtable switch, even if empty.
 - Ensures the new shard owns a clean data boundary.
 - Initial flush uses a dedicated ChangeSet type and sets shard metadata.
+- Restore also forces a switch for pending persistent properties, even with
+  zero KV bytes; txn-file secondary rollback may change only `TXN_FILE_REF`.
 
 ### 7.3 Flush Scheduling
 
@@ -442,6 +460,8 @@ Why:
 
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
+- Row point reads and range probes carry misses, empty ranges and absent
+  conflicts in the successful `Result` value.
 - Sample the published write sequence around `ShardData` acquisition and retry
   if it changes. Otherwise a concurrent switch can pair an old sequence with a
   new empty writable generation, whose zero watermark cannot reveal that write.
@@ -505,7 +525,9 @@ Why:
 ### 8.5 Blob Reference Resolution
 
 - Values may be stored as BlobRef in the main LSM.
-- Resolve BlobRef via (file id, offset).
+- Resolve BlobRef via (file id, offset). Point and batch reads propagate blob
+  errors. Scans report them during positioning or advancing for eager reads,
+  and from `val()` for deferred reads. The caller must stop on either error.
 - Reads may prefetch blob data to reduce tail latency. Prefetching reads
   synchronously, so it is used only when every blob table is local; a snapshot
   with async (IA) blob tables is async and resolves blobs with async reads.
@@ -597,15 +619,28 @@ Why:
 
 ### 9.1 Iterator Hierarchy
 
-- TableIterator scans one SSTable (or L0 sub-table).
+- [TableIterator](src/table/sstable/table_iterator.rs) owns SST/L0 block
+  switching, indexes and MVCC state. Its
+  [BlockIterator](src/table/sstable/block_iterator.rs) owns the loaded body,
+  parsing and cursor; table navigation uses block operations, not byte offsets.
 - ConcatIterator stitches files in a level that are already non-overlapping.
-- MergeIterator merges multiple sorted iterators into one stream.
+- The [heap merge](src/table/merge_iterator.rs) combines sorted children by key
+  and descending MVCC version. Key advancement visits only subtrees matching
+  the root key. Processing the matching indices in descending order preserves
+  the remaining indices when a child moves down or is replaced by the tail.
+  Discard the cursor on navigation errors because a child may have moved.
 
 ### 9.2 Version Iteration
 
 - `next()` advances to the next key.
-- `next_version()` walks older versions of the same key.
+- `next_version()` walks older versions of the same key. Synchronous heap
+  merges emit each key/version once across their children.
+- Exhausting old versions retains the last value on that key until navigation.
 - Read path uses `seek_to_version` to find the visible version.
+- Filtering, navigation, and logical-byte accounting use `version`, `meta`, and
+  `value_len`; forwarding iterators must delegate all three to their child.
+  `value()` is reserved for callers that need the payload, since an encoded-row
+  implementation may reconstruct that payload on demand.
 - Skip-scan probes count distinct keys before resolving MVCC versions or blobs.
   A visible-row budget could read an arbitrarily long run of skipped keys.
 
@@ -619,6 +654,12 @@ Why:
 - Some tables are async-backed (IA or remote).
 - Iterator traits provide sync and async variants for seek/next.
 - Call sites must respect `is_next_sync` and `is_next_version_sync`.
+- SST and Concat navigation probe resident ranges synchronously. An uncached
+  range returns `Error::NotReady`, and the async navigation entry points fill
+  and retry that primitive. Replay retains the requested ranges through the
+  operation even if IA bypasses cache admission.
+- Concat commits a child transition after positioning it. Current and
+  historical SST block read failures retain fail-stop behavior.
 - WRITE_CF delta scans group memtable and L0 iterators behind one
   `is_always_sync` merge child, then merge that child with stable-level
   iterators in the outer async merge.
@@ -682,6 +723,15 @@ Each SSTable contains:
 - Index blocks for data and old data.
 - BinaryFuse8 filter for key existence checks.
 - Properties and footer with offsets and magic number.
+- [BlockV1Builder](src/table/sstable/blockv1_builder.rs) implements the internal
+  block-encoding contract. `BlockWriter<B>` owns compression, checksums and
+  indexes; `BuilderImpl<B>` assembles the SST's current/old sections and metadata.
+  The public `Builder` selects BlockV1. Dispatch is static and buffers are reused.
+- BlockV1 rotates before the next distinct key only when its accumulated entry
+  estimate exceeds the target. Late old-version links affect encoded offsets but
+  not this estimate. Versions of one key stay together; the separate uncompressed
+  old-block limit bounds their growth. Do not substitute full serialized size for
+  the historical rotation estimate.
 - `entries` and `tombs` properties describe only latest-version data-block
   entries; old-version data is accounted separately through `old_entries` and
   old data block bytes.
@@ -1026,10 +1076,10 @@ Why:
 
 Why:
 
-- Initial Watch state may span multiple responses. The default keyspace (ID 0)
-  can use independent GC and is distinct from the null scope used for unified GC.
-  Its absence does not establish its GC mode; using null's point before its own
-  state arrives could prematurely delete versions it still needs.
+- An incremental Watch may receive null's point before default's state. The
+  default keyspace (ID 0) can use independent GC, so its own state establishes
+  its GC mode. Using null's point while default is unknown could prematurely
+  delete versions it still needs.
 - Safe partial publication relies on PD's authoritative safe points and fixed
   keyspace GC modes. Runtime GC-mode changes are unsupported.
 
@@ -1076,6 +1126,11 @@ Why:
 - L1+ files are non-overlapping per level.
 - Compaction selects a level and merges with overlapping next level files.
 - Base size and level ratios determine pressure.
+- File GC can admit a shard-owned L1 SST above its usual byte limit when
+  latest L1 deletions and mature history exceed the configured fraction of
+  all input records. L1 deletions count once the safe point passes L1 `max_ts`,
+  even when deeper overlap requires retaining their markers in L2. L2 history
+  counts in mature, shard-owned SSTs. Only the evaluated files are merged.
 
 Why:
 
@@ -1090,13 +1145,15 @@ Why:
 ### 16.4 GC Major Compaction Triggers
 
 - Major compaction may trigger from tombstones or old-version data.
-- Both trigger families use WRITE_CF level 2+ stats and require L2+ `max_ts`
-  to be at or below the GC safe point.
 - rfstore skips automatic GC compaction when kvengine available disk space is
   below 5% of capacity, because compaction can create replacement local files
   before local file GC removes obsolete ones.
-- Tombstone GC uses tombstone count and tombstone ratio thresholds.
-- Old-version-data GC uses compressed old data block bytes from the SST footer.
+- Once WRITE_CF L2+ `max_ts` is below the GC safe point, tombstone GC applies
+  its count and ratio thresholds to L2+ and all L1 SSTs with `max_ts` below
+  that point. Both use confirmed latest deletions from the SST footer. Shared
+  L1 files contribute only to the entry count.
+- Old-version-data GC uses compressed old data block bytes from the SST footer
+  when L2+ `max_ts` is at or below the GC safe point.
   It requires both `kvengine.compaction-old-data-size` and
   `kvengine.compaction-old-data-ratio` to pass.
 - `kvengine.compaction-old-data-size = 0B` disables the old-data trigger.
@@ -1190,6 +1247,11 @@ Why:
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
+- Local and IA metadata share `MinMaxIndex::parse` after checksum and
+  decompressed-length validation; the directory must match its pack count.
+  It checks for paired bounds and enough trailing marks. An extra prefix is
+  accepted only for legacy NOT NULL indexes with a sparse null map: exactly
+  two `1` bytes per pack whose `has_value` mark is zero.
 - Static TIMESTAMP rough filters receive session timezone through `TableScanCtx`.
   Stored min/max stay in UTC; UTC and zero-offset sessions compare packed values
   directly. Other sessions project temporary bounds and TIMESTAMP literals to
@@ -1322,6 +1384,24 @@ Why:
 
 - Vector index includes versions and nulls bitmap to represent deletions.
 - SnapVersion tracks the visibility horizon for the index.
+- Vector hit projection selects the newest version of each handle at or before `read_ts`,
+  retaining delete markers for outer MVCC filtering. L0/L1 files beyond the
+  index SnapVersion are excluded; L2 files remain snapshot-pinned.
+- ANN selection retains its existing top-k policy; filter its selected hits
+  against the owning snapshot's half-open inner row-key range before projection.
+  A split can retain a shared index while dropping the other child's base files.
+  Columnar GC can also remove the last physical row for an indexed handle.
+  Projection skips exact misses and keeps ANN values aligned with matched rows.
+- Sorted hits prune files by inclusive key bounds, then append selected physical
+  rows directly from per-file column packs, coalescing contiguous runs. Only
+  files with selected rows acquire accessors. Accessors retain their pack across
+  batches while the file can supply later hits.
+  Exhausted files release buffers immediately after their final selected run,
+  including when winners from overlapping files interleave. A single synchronous
+  source reuses its full table reader with exact handle checks. Column IO runs on
+  the caller's executor with bounded concurrency.
+- Pack segment-cache refills invalidate the old cache range before awaiting IO,
+  so partial writes cannot publish modified bytes under the previous identity.
 
 Why:
 
@@ -1454,6 +1534,17 @@ Invariants:
   single-document preparer. The prepared document supplies both evaluator input
   and per-field token/term statistics, so the read path must not tokenize the
   source text independently.
+- Conditional fallback can reuse bounded, process-local prepared documents
+  through the optional cache in SnapCtx. Lookup occurs after MVCC and only for
+  NULL-score rows. Keys include keyspace/shard incarnation, table/index,
+  schema/restore generation, full physical analyzer/decode layout, required
+  fields, and exact handle/row version; snapshot write sequence and query text
+  are deliberately excluded. Query evaluators and BM25 state remain reader-local.
+  Entries own native Tantivy prepared documents and charge Tantivy's heap-usage
+  estimate without copying terms or positions. Charges survive eviction until the
+  last reader releases the entry; pressure bypasses retention without preparing
+  twice. Whole-table fallback does not populate this cache. See
+  [prepared cache](src/table/fts/prepared_doc_cache.rs).
 - When indexed shard statistics have been prepared, fallback rows use those
   aggregate BM25 statistics and remain score-compatible with indexed hits.
   Otherwise, the single-document evaluator uses valid empty BM25 statistics;
@@ -1492,6 +1583,11 @@ Invariants:
   finalization checks actual encoded section lengths and cumulative footer
   offsets before appending output. An accepted entry does not guarantee that
   the completed chunk fits. Discard the builder on error; no file is published.
+- Memory admission belongs to the upload caller, not the encoder, and is
+  independent of format limits. See the cloud worker's
+  [Transaction Chunk Builder](../cloud_worker/MAINTAINER_GUIDE.md#transaction-chunk-builder)
+  section for the authoritative upload memory-accounting lifecycle and its
+  heuristic limits.
 
 ### 21.3 TxnChunkManager
 
@@ -1741,7 +1837,7 @@ Why:
   while reads already holding loading locks and full quota finish; later reads
   do not extend that batch. After a final reclaim, exhaustion aborts at the handler
   boundary, releasing request guards and returning a retryable quota error
-  instead of returning an error into infallible SST iterators. Legacy synchronous
+  before SST block navigation. Legacy synchronous
   reads retain their quota wait. RSS pressure rejects new worker requests and
   bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
 - SST request prefetch reserves the whole missing batch before IO. Prefetch, handles
@@ -1786,6 +1882,9 @@ Why:
 
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
+- A storage name is not an account identity: Azure containers can share names
+  across accounts. Copy-source routes must prove equivalence to ordinary reads
+  before consumers reuse source files without copying.
 - S3-backed DFS supports storage class operations.
 - Each S3 runtime sizes its worker pool at construction as
   `max(2, floor(available CPU cores / 5))`, using `SysQuota` so CPU affinity,
@@ -1852,14 +1951,44 @@ Why:
 - Per-dir progress avoids letting writes on one mounted disk mask a hang on a
   different kvengine-mounted disk.
 
+Shard removal captures an Arc-backed `ShardData` snapshot and retirement time
+under the same mutex as registry removal. A linked queue avoids reallocating a
+backlog on the Raft worker. Empty-to-nonempty notification wakes the existing GC
+worker. It takes the queue with `mem::take`, then enumerates files and drops each
+snapshot outside the mutex. Each queued snapshot owns a `MemoryLimiterGuard`
+charged with its enqueue-time memtable estimate. Store usage adds these charges
+until enumeration or iterator cancellation releases the snapshot and token.
+Txn file size sums are cached when attached, keeping retirement proportional to
+memtable generations, without walking files. Shared memtables can be counted
+conservatively more than once; this tracks GC retention, not all reader lifetimes.
+The worker retains only boxed ID batches after enumeration; expiry and skip-set
+construction also happen outside the mutex. Full GC collects live references
+before draining retirements, protecting concurrent removals through either path.
+Repeated IDs stay protected until their latest retirement expires. Full GC cadence
+is unchanged; notifications enumerate and release snapshots, with no mtime updates
+or retries.
+Readers must finish within `local_file_gc_timeout` after retirement. A blocked
+worker can accumulate snapshots and IDs; there is no hard backlog memory cap.
+Temporary writers and independent IA eviction need separate protection. See
+[`take_retired_file_ids`](src/engine.rs).
+
 ### 24.3 File Caches
 
 - BlockCache caches data blocks, index blocks, and BinaryFuse8 filters for SST
   and L0 tables.
+- SST readers receive an owning `DataBlockHandle`; eviction cannot invalidate
+  an active reader. [CacheItem](src/table/sstable/cache_item.rs) owns the cached
+  representation and its payload accounting. BlockV1 retains `Bytes` without
+  another allocation or reference-counting layer. Shared file slices are
+  detached on cache insertion so a block cannot pin an entire SST; cache-bypass
+  reads retain the original backing. Current and old-version blocks use the
+  same loading path with their respective section boundaries.
 - FdCache caches open file descriptors.
 - ColumnarMetaCache caches columnar metadata sections.
 - Vector and FTS caches reduce repeated IO for derived index reads.
-- Meta file cache reduces repeated reads of table metadata.
+- Remote snapshot metadata caches share immutable `IaFileInner` by file ID.
+  Each snapshot binds its remote-read policy when constructing the `IaFile`
+  handle from the cached metadata.
 
 Why:
 
@@ -1881,6 +2010,14 @@ Why:
 - Submitted memtable size and estimated live memory usage are separate stats;
   store/region memory limiters and the memtable-memory gauge use live usage.
 - Throttling uses soft and hard limits with a dynamic speed limit.
+- Foreground tenant-aware control consumes `StoreLimiter::pressure_snapshot`,
+  which pairs one memory observation with the existing rate curve and process
+  pressure. Sampling starts before the memory scan; older samples are rejected,
+  and snapshot/rate publication is serialized. Reads never renew freshness.
+  `Engine::refresh_store_memtable_pressure` combines live memtable usage with
+  GC's outstanding retirement charges. A busy retirement mutex or changed shard
+  set skips the sample. This Store-wide estimate excludes unapplied writes.
+  Disabled enforcement stays unlimited.
 
 Why:
 

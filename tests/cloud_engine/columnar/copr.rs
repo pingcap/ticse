@@ -65,6 +65,7 @@ fn test_coprocessor() {
             .pack_max_row_count = 9;
         conf.kvengine.build_columnar = true;
         conf.kvengine.read_columnar = true;
+        conf.server.cop_max_resp_size = tikv_util::config::ReadableSize(1);
     });
     let dfs = cluster.get_dfs().unwrap();
     let (keyspace_id, table_ids) = dfs
@@ -285,6 +286,7 @@ fn test_coprocessor() {
         }
 
         let cop_resp = client.simple_cop_request(req.clone());
+        assert!(!cop_resp.has_range());
         let mut resp = tipb::SelectResponse::default();
         resp.merge_from_bytes(cop_resp.get_data()).unwrap();
         let chunk_splitter = DagChunkSpliter::new(resp.take_chunks().into(), dag_columns.len());

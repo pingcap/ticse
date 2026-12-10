@@ -20,7 +20,6 @@ mod worker;
 pub use self::{
     config::Config,
     memory::*,
-    metrics::RAFT_ENTRY_FETCHES_VEC,
     msg::{
         Callback, CasualMessage, ExtCallback, InspectedRaftMessage, MergeResultKind, PeerMsg,
         PeerTick, RaftCmdExtraOpts, RaftCommand, ReadCallback, ReadResponse, SignificantMsg,
@@ -34,7 +33,8 @@ pub use self::{
     util::{RegionReadProgress, RegionReadProgressRegistry},
     worker::{
         FlowStatistics, FlowStatsReporter, REGION_CPU_OVERLOAD_THRESHOLD_RATIO, ReadStats,
-        RegionInfo, SplitConfig, SplitConfigChange, SplitConfigManager, WriteStats, get_sample_num,
-        is_load_based_split_enabled, metrics as worker_metrics, metrics::TLS_LOCAL_READ_METRICS,
+        RegionInfo, RegionPeerId, SplitConfig, SplitConfigChange, SplitConfigManager, WriteStats,
+        get_sample_num, is_load_based_split_enabled, metrics as worker_metrics,
+        metrics::TLS_LOCAL_READ_METRICS,
     },
 };
