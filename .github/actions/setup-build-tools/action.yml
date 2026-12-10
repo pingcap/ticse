@@ -10,12 +10,19 @@ runs:
       run: |
         sudo -n apt-get update
         sudo -n --preserve-env=DEBIAN_FRONTEND apt-get install -y --no-install-recommends \
-          build-essential cmake libclang-dev libssl-dev lld pkg-config protobuf-compiler python3-venv
+          build-essential cmake gcc-12 g++-12 libclang-dev libssl-dev lld \
+          pkg-config protobuf-compiler python3-venv
         cmake --version
         protoc --version
-    - name: Set Lindera cache directory
+        g++-12 --version
+    - name: Configure build environment
       shell: bash
       run: |
         cache_dir="$RUNNER_TEMP/lindera-cache"
         mkdir -p "$cache_dir"
-        printf 'LINDERA_CACHE=%s\n' "$cache_dir" >> "$GITHUB_ENV"
+        {
+          # The bundled Abseil relies on C++ headers that GCC 13 no longer includes implicitly.
+          echo 'CC=/usr/bin/gcc-12'
+          echo 'CXX=/usr/bin/g++-12'
+          printf 'LINDERA_CACHE=%s\n' "$cache_dir"
+        } >> "$GITHUB_ENV"
