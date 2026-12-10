@@ -797,21 +797,17 @@ impl S3Fifo {
         let mut persisted_caps = HashMap::new();
         if first_reconcile {
             let persisted = self.reconciled_keyspace_queues.lock().unwrap().clone();
-            persisted_caps = persisted.caps;
             // A group whose queue ID changed while the store was down takes
             // its persisted cap. Its segments need no move: restore put them
             // in their shards' keyspace queues, which follow the new groups.
-            for (old_queue_id, group_key) in persisted.group_keys {
-                let Some(new_queue_id) = groups.group_queue_id(group_key) else {
-                    continue;
-                };
-                if new_queue_id == old_queue_id {
-                    continue;
-                }
-                if let Some(cap) = persisted_caps.remove(&old_queue_id) {
-                    let new_cap = persisted_caps.entry(new_queue_id).or_default();
-                    *new_cap = new_cap.saturating_add(cap);
-                }
+            for (queue_id, cap) in persisted.caps {
+                let new_queue_id = persisted
+                    .group_keys
+                    .get(&queue_id)
+                    .and_then(|&group_key| groups.group_queue_id(group_key))
+                    .unwrap_or(queue_id);
+                let new_cap = persisted_caps.entry(new_queue_id).or_default();
+                *new_cap = i64::saturating_add(*new_cap, cap);
             }
             for &keyspace_id in persisted_caps.keys() {
                 self.queue_state.ensure_keyspace_queue(keyspace_id, 0);
@@ -2718,6 +2714,26 @@ mod tests {
         );
         let persisted = fifo.reconciled_keyspace_queues.lock().unwrap().clone();
         assert_eq!(persisted.group_keys, HashMap::from([(2, 100)]));
+    }
+
+    #[test]
+    fn test_restart_moves_overlapping_group_caps_independently() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, _ctx) = new_keyspace_fifo(&worker_pool, 0);
+        // Before the restart group 100 cached in queue 1 and group 200 in
+        // queue 2. While the store was down, group 200 moved to queue 3 and
+        // group 100 moved to queue 2, a reused ID.
+        *fifo.reconciled_keyspace_queues.lock().unwrap() = ReconciledKeyspaceQueues {
+            caps: HashMap::from([(1, 600), (2, 300)]),
+            group_keys: HashMap::from([(1, 100), (2, 200)]),
+        };
+
+        // Each group keeps its own persisted cap on a full node.
+        let groups = cache_groups(&[(2, 2), (3, 3)], &[(2, 100), (3, 200)]);
+        let wanted = HashMap::from([(2, 1000), (3, 1000)]);
+        fifo.reconcile_keyspace_caps(groups, &wanted, 900, 50);
+        assert_eq!(fifo.keyspace_caps(), HashMap::from([(2, 600), (3, 300)]));
     }
 
     #[test]

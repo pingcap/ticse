@@ -1087,7 +1087,11 @@ impl Shard {
             keyspace_ia_files.iter().map(|&(_, size)| size).sum::<u64>(),
             store_usage_stats.keyspace_ia_size
         );
-        store_usage_stats.keyspace_ia_files = keyspace_ia_files.into();
+        // Only per-keyspace queues dedup files shared with branches; a shared
+        // queue needs just the IA sizes.
+        if self.opt.ia.keyspace_isolation && self.opt.ia.dynamic_capacity {
+            store_usage_stats.keyspace_ia_files = keyspace_ia_files.into();
+        }
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_tables = lv_stats.ia_num_tables;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
