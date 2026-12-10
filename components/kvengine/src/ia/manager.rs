@@ -20,7 +20,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
@@ -31,7 +31,7 @@ use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
 use prometheus::{IntCounterVec, core::Collector};
 use tikv_util::{
-    codec::number::{I64_SIZE, U8_SIZE, U32_SIZE},
+    codec::number::{I64_SIZE, U8_SIZE, U32_SIZE, U64_SIZE},
     config::{AbsoluteOrPercentSize, GIB, ReadableSize},
     deadline::Deadline,
     memory::{MemoryLimiter, MemoryLimiterGuard},
@@ -49,7 +49,7 @@ use crate::{
     ia::{
         flow_control::IaIoRateLimiter,
         memory::{SegmentMemoryBudget, SegmentReadReservation},
-        queue::{S3FifoHandle, SHARED_MAIN_QUEUE},
+        queue::{ReconciledKeyspaceQueues, S3FifoHandle, SHARED_MAIN_QUEUE},
         transition::TransitionLimiter,
         types::{
             FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, LocalSegmentMap,
@@ -357,14 +357,14 @@ pub trait KeyspaceCacheConfigs: Send + Sync {
 /// segments in the queue of its group. The group's cap counts each file once,
 /// at the ratio of the queue keyspace. Keyspaces not in a group use their own
 /// queues.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub struct KeyspaceCacheGroups {
     /// Main queue ID of each grouped keyspace. It is the keyspace ID of one
     /// member, which may change when members leave.
     pub queue_ids: HashMap<u32, u32>,
-    /// Key of each group by its queue ID. It never changes, so it identifies
-    /// a group across queue ID changes.
-    pub group_keys: HashMap<u32, String>,
+    /// Key of each group by its queue ID: the instance's cluster ID. It never
+    /// changes, so it identifies a group across queue ID changes.
+    pub group_keys: HashMap<u32, u64>,
 }
 
 impl KeyspaceCacheGroups {
@@ -606,7 +606,6 @@ impl IaManager {
             transition_limiter,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
             sync_read_counter: Arc::new(()),
-            keyspace_cache_configs: OnceLock::new(),
             restored_segments: Mutex::new(Vec::new()),
         });
 
@@ -685,9 +684,6 @@ pub struct IaManagerCore {
 
     sync_read_counter: Arc<()>,
 
-    /// Source of keyspace cache configs. Keyspace queues are not reconciled
-    /// until it is set and synced.
-    keyspace_cache_configs: OnceLock<Box<dyn KeyspaceCacheConfigs>>,
     /// Restored main-store segments waiting for keyspace attribution.
     restored_segments: Mutex<Vec<FileSegmentIdent>>,
 }
@@ -758,7 +754,7 @@ impl IaManagerCore {
         }
         if self.keyspace_isolation_enabled() {
             self.fifo
-                .set_reconciled_keyspace_caps(manifest.keyspace_caps.clone());
+                .set_reconciled_keyspace_queues(manifest.keyspace_queues.clone());
         }
     }
 
@@ -813,8 +809,9 @@ impl IaManagerCore {
 
     /// Set the source of keyspace cache configs. Keyspace capacities are
     /// reconciled only after it is synced. It can be set once.
-    pub fn set_keyspace_cache_configs(&self, configs: Box<dyn KeyspaceCacheConfigs>) -> Result<()> {
-        self.keyspace_cache_configs
+    pub fn set_keyspace_cache_configs(&self, configs: Arc<dyn KeyspaceCacheConfigs>) -> Result<()> {
+        self.fifo
+            .keyspace_cache_configs
             .set(configs)
             .map_err(|_| Error::IaMgr("keyspace cache configs are already set".into()))
     }
@@ -1518,7 +1515,12 @@ impl IaManagerCore {
         let Some(cache_size) = self.fifo.main_queue_size() else {
             return Ok(());
         };
-        let Some(configs) = self.keyspace_cache_configs.get().filter(|c| c.is_synced()) else {
+        let Some(configs) = self
+            .fifo
+            .keyspace_cache_configs
+            .get()
+            .filter(|c| c.is_synced())
+        else {
             return Ok(());
         };
         let main_queue_max_cap =
@@ -1899,7 +1901,7 @@ impl IaManagerCore {
         let main_queue_cap = self.main_queue_cap.load(Ordering::Relaxed);
         let manifest = Manifest {
             main_queue_cap,
-            keyspace_caps: self.fifo.reconciled_keyspace_caps(),
+            keyspace_queues: self.fifo.reconciled_keyspace_queues(),
         };
         if let Err(err) = manifest.persist_to_path(path) {
             warn!("persist manifest failed"; "err" => ?err);
@@ -2051,15 +2053,17 @@ impl SegmentDataContext {
 
 const MANIFEST_FORMAT_VER: u8 = 1;
 const MANIFEST_FILE_NAME: &str = "manifest";
+/// Queue ID, cap, and group key of one keyspace main queue.
+const MANIFEST_KEYSPACE_QUEUE_SIZE: usize = U32_SIZE + I64_SIZE + U64_SIZE;
 
 #[derive(Debug, PartialEq)]
 struct Manifest {
     main_queue_cap: i64,
-    /// Keyspace main-queue capacities with keyspace isolation. They follow
+    /// Keyspace main queues with keyspace isolation. They follow
     /// `main_queue_cap` only when non-empty, so the format stays unchanged
     /// without isolation and older versions, which ignore trailing bytes, can
     /// still read it.
-    keyspace_caps: HashMap<u32, i64>,
+    keyspace_queues: ReconciledKeyspaceQueues,
     // TODO: main queue snapshot
 }
 
@@ -2069,15 +2073,18 @@ impl Manifest {
             U8_SIZE /* ver */
                 + I64_SIZE /* main_queue_cap */
                 + U32_SIZE /* keyspace count */
-                + self.keyspace_caps.len() * (U32_SIZE + I64_SIZE),
+                + self.keyspace_queues.caps.len() * MANIFEST_KEYSPACE_QUEUE_SIZE,
         );
         buf.put_u8(MANIFEST_FORMAT_VER);
         buf.put_i64_le(self.main_queue_cap);
-        if !self.keyspace_caps.is_empty() {
-            buf.put_u32_le(self.keyspace_caps.len() as u32);
-            for (&keyspace_id, &cap) in &self.keyspace_caps {
-                buf.put_u32_le(keyspace_id);
+        let queues = &self.keyspace_queues;
+        if !queues.caps.is_empty() {
+            buf.put_u32_le(queues.caps.len() as u32);
+            for (&queue_id, &cap) in &queues.caps {
+                buf.put_u32_le(queue_id);
                 buf.put_i64_le(cap);
+                // A cluster ID is never 0, so 0 marks a queue of no group.
+                buf.put_u64_le(queues.group_keys.get(&queue_id).copied().unwrap_or(0));
             }
         }
         buf
@@ -2094,24 +2101,31 @@ impl Manifest {
         }
 
         let main_queue_cap = data.get_i64_le();
-        let mut keyspace_caps = HashMap::new();
+        let mut keyspace_queues = ReconciledKeyspaceQueues::default();
         if data.has_remaining() {
             if data.len() < U32_SIZE {
-                return Err(Error::IaMgr("manifest keyspace caps too small".to_string()));
+                return Err(Error::IaMgr(
+                    "manifest keyspace queues too small".to_string(),
+                ));
             }
             let count = data.get_u32_le() as usize;
-            if data.len() != count * (U32_SIZE + I64_SIZE) {
+            if data.len() != count * MANIFEST_KEYSPACE_QUEUE_SIZE {
                 return Err(Error::IaMgr(
-                    "manifest keyspace caps size mismatch".to_string(),
+                    "manifest keyspace queues size mismatch".to_string(),
                 ));
             }
             for _ in 0..count {
-                keyspace_caps.insert(data.get_u32_le(), data.get_i64_le());
+                let queue_id = data.get_u32_le();
+                keyspace_queues.caps.insert(queue_id, data.get_i64_le());
+                let group_key = data.get_u64_le();
+                if group_key != 0 {
+                    keyspace_queues.group_keys.insert(queue_id, group_key);
+                }
             }
         }
         Ok(Self {
             main_queue_cap,
-            keyspace_caps,
+            keyspace_queues,
         })
     }
 
@@ -3316,7 +3330,7 @@ pub mod tests {
 
         let manifest = Manifest {
             main_queue_cap: 1024,
-            keyspace_caps: HashMap::new(),
+            keyspace_queues: ReconciledKeyspaceQueues::default(),
         };
         manifest
             .persist_to_path(dir.path())
@@ -3327,15 +3341,23 @@ pub mod tests {
         // Without keyspace caps the bytes match the format before they existed.
         assert_eq!(manifest.marshal().len(), U8_SIZE + I64_SIZE);
 
+        // Queue 1 is the queue of group 100; queue 2 is in no group.
         let manifest = Manifest {
             main_queue_cap: 1024,
-            keyspace_caps: HashMap::from([(1, 768), (2, 256)]),
+            keyspace_queues: ReconciledKeyspaceQueues {
+                caps: HashMap::from([(1, 768), (2, 256)]),
+                group_keys: HashMap::from([(1, 100)]),
+            },
         };
         manifest
             .persist_to_path(dir.path())
             .expect("persist manifest");
         let manifest1 = Manifest::read_from_path(dir.path()).unwrap().unwrap();
         assert_eq!(manifest1, manifest);
+        assert_eq!(
+            manifest.marshal().len(),
+            U8_SIZE + I64_SIZE + U32_SIZE + 2 * MANIFEST_KEYSPACE_QUEUE_SIZE
+        );
     }
 
     #[test]
@@ -3349,7 +3371,7 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         Manifest {
             main_queue_cap: 256,
-            keyspace_caps: HashMap::new(),
+            keyspace_queues: ReconciledKeyspaceQueues::default(),
         }
         .persist_to_path(dir.path())
         .unwrap();
@@ -3382,7 +3404,7 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         Manifest {
             main_queue_cap: 500,
-            keyspace_caps: HashMap::new(),
+            keyspace_queues: ReconciledKeyspaceQueues::default(),
         }
         .persist_to_path(dir.path())
         .unwrap();
@@ -4630,7 +4652,7 @@ pub mod tests {
             let dir = tempfile::tempdir().unwrap();
             Manifest {
                 main_queue_cap: GIB as i64,
-                keyspace_caps: HashMap::new(),
+                keyspace_queues: ReconciledKeyspaceQueues::default(),
             }
             .persist_to_path(dir.path())
             .unwrap();
@@ -5387,9 +5409,10 @@ pub mod tests {
     struct TestCacheConfigs {
         synced: AtomicBool,
         ratios: Mutex<HashMap<u32, f64>>,
+        groups: Arc<KeyspaceCacheGroups>,
     }
 
-    impl KeyspaceCacheConfigs for Arc<TestCacheConfigs> {
+    impl KeyspaceCacheConfigs for TestCacheConfigs {
         fn is_synced(&self) -> bool {
             self.synced.load(Ordering::Relaxed)
         }
@@ -5399,7 +5422,7 @@ pub mod tests {
         }
 
         fn cache_groups(&self) -> Arc<KeyspaceCacheGroups> {
-            Arc::default()
+            self.groups.clone()
         }
     }
 
@@ -5543,7 +5566,7 @@ pub mod tests {
         assert_eq!(mgr.fifo.main_queue_size(), None);
         let ratios = Arc::new(TestCacheConfigs::default());
         ratios.synced.store(true, Ordering::Relaxed);
-        mgr.set_keyspace_cache_configs(Box::new(ratios)).unwrap();
+        mgr.set_keyspace_cache_configs(ratios).unwrap();
         let caps = mgr.cache_queue_capacities();
         mgr.notify_keyspace_data_sizes(&HashMap::from([(301, GIB)]), &HashMap::new(), 0, 0)
             .unwrap();
@@ -5585,8 +5608,7 @@ pub mod tests {
             .unwrap();
         assert_eq!(mgr.cache_queue_capacities(), caps);
         let ratios = Arc::new(TestCacheConfigs::default());
-        mgr.set_keyspace_cache_configs(Box::new(ratios.clone()))
-            .unwrap();
+        mgr.set_keyspace_cache_configs(ratios.clone()).unwrap();
         mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
             .unwrap();
         assert_eq!(mgr.cache_queue_capacities(), caps);
@@ -5606,7 +5628,7 @@ pub mod tests {
             .unwrap();
         flush_fifo(&mgr);
         assert_eq!(mgr.cache_queue_capacities().1, (210 * GIB) as i64);
-        assert!(mgr.set_keyspace_cache_configs(Box::new(ratios)).is_err());
+        assert!(mgr.set_keyspace_cache_configs(ratios).is_err());
     }
 
     #[test]
@@ -5630,8 +5652,7 @@ pub mod tests {
             let mgr = new_keyspace_isolation_test_manager(dir.path(), (200 * GIB).into(), true);
             mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
             flush_fifo(&mgr);
-            mgr.set_keyspace_cache_configs(Box::new(ratios.clone()))
-                .unwrap();
+            mgr.set_keyspace_cache_configs(ratios.clone()).unwrap();
             mgr.notify_keyspace_data_sizes(
                 &HashMap::from([(501, 500 * GIB)]),
                 &HashMap::new(),
@@ -5659,7 +5680,7 @@ pub mod tests {
         let mgr = new_keyspace_isolation_test_manager(dir.path(), (200 * GIB).into(), true);
         mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
         flush_fifo(&mgr);
-        mgr.set_keyspace_cache_configs(Box::new(ratios)).unwrap();
+        mgr.set_keyspace_cache_configs(ratios).unwrap();
         mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
             .unwrap();
         flush_fifo(&mgr);
@@ -5675,8 +5696,7 @@ pub mod tests {
         let ratios = Arc::new(TestCacheConfigs::default());
         *ratios.ratios.lock().unwrap() = HashMap::from([(401, 0.5), (402, 0.2)]);
         ratios.synced.store(true, Ordering::Relaxed);
-        mgr.set_keyspace_cache_configs(Box::new(ratios.clone()))
-            .unwrap();
+        mgr.set_keyspace_cache_configs(ratios.clone()).unwrap();
         let sizes = HashMap::from([(401, 800 * GIB), (402, 100 * GIB)]);
         // The small queue moves toward its target one bounded step per round.
         for _ in 0..100 {
@@ -5722,7 +5742,7 @@ pub mod tests {
         // two shards. Keyspace 3 is not grouped.
         let groups = KeyspaceCacheGroups {
             queue_ids: HashMap::from([(1, 1), (2, 1)]),
-            group_keys: HashMap::from([(1, "100".to_owned())]),
+            group_keys: HashMap::from([(1, 100)]),
         };
         let files = |list: &[(u64, u64)]| -> IaFileSizes { list.to_vec().into() };
         let keyspace_files = HashMap::from([

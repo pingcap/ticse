@@ -21,7 +21,6 @@ use std::{
 
 use kvengine::ia::manager::{KeyspaceCacheConfigs, KeyspaceCacheGroups};
 use pd_client::keyspace_config::KeyspaceConfigProvider;
-use tokio::sync::watch;
 
 /// Keyspace meta config key written by the control plane.
 pub const KEYSPACE_CONFIG_IA_CACHE_RATIO: &str = "ia_cache_ratio";
@@ -34,23 +33,43 @@ const KEYSPACE_CONFIG_MAIN_CLUSTER_ID: &str = "serverless_main_cluster_id";
 /// keyspace, and cache groups of instances and their branches.
 pub struct IaKeyspaceCacheConfigs {
     provider: Arc<KeyspaceConfigProvider>,
-    /// Groups built at the last config change seen, rebuilt lazily.
-    groups: Mutex<(watch::Receiver<()>, Option<Arc<KeyspaceCacheGroups>>)>,
+    /// Groups built by `run` from the synced configs, `None` before that.
+    groups: Mutex<Option<Arc<KeyspaceCacheGroups>>>,
 }
 
 impl IaKeyspaceCacheConfigs {
     pub fn new(provider: Arc<KeyspaceConfigProvider>) -> Self {
-        let changes = provider.subscribe();
         Self {
             provider,
-            groups: Mutex::new((changes, None)),
+            groups: Mutex::default(),
+        }
+    }
+
+    /// Rebuilds the cache groups on each config change. IA reads them on every
+    /// admission, so the rebuild, which scans all keyspaces, stays off the IA
+    /// cache thread. Unchanged groups keep their `Arc`, which IA compares.
+    pub async fn run(self: Arc<Self>) {
+        let mut changes = self.provider.subscribe();
+        loop {
+            if self.provider.is_synced() {
+                let groups = build_cache_groups(&self.provider.get_map());
+                let mut current = self.groups.lock().unwrap();
+                if current.as_deref() != Some(&groups) {
+                    *current = Some(Arc::new(groups));
+                }
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
         }
     }
 }
 
 impl KeyspaceCacheConfigs for IaKeyspaceCacheConfigs {
+    /// Synced once the groups are built from the synced configs, so IA never
+    /// reconciles with the groups of a partial view.
     fn is_synced(&self) -> bool {
-        self.provider.is_synced()
+        self.groups.lock().unwrap().is_some()
     }
 
     /// An invalid value is logged and treated as unset.
@@ -69,26 +88,20 @@ impl KeyspaceCacheConfigs for IaKeyspaceCacheConfigs {
     }
 
     fn cache_groups(&self) -> Arc<KeyspaceCacheGroups> {
-        let mut guard = self.groups.lock().unwrap();
-        let (changes, groups) = &mut *guard;
-        if changes.has_changed().unwrap_or(false) || groups.is_none() {
-            changes.borrow_and_update();
-            *groups = Some(Arc::new(build_cache_groups(&self.provider.get_map())));
-        }
-        // Safe: `groups` is set above when missing.
-        groups.clone().unwrap()
+        self.groups.lock().unwrap().clone().unwrap_or_default()
     }
 }
 
 /// Groups an instance with its branches, which read the same files. The
 /// group key is the instance's cluster ID, which a branch records as its main
-/// cluster ID. The queue is the instance's keyspace, or the smallest member
+/// cluster ID. A keyspace whose cluster ID is not a non-zero u64 stays
+/// ungrouped. The queue is the instance's keyspace, or the smallest member
 /// keyspace once the instance is gone. A lone instance stays ungrouped. A
 /// group caches at the ratio of its queue keyspace, so branches must not set
 /// their own ratio.
 fn build_cache_groups(configs: &HashMap<u32, HashMap<String, String>>) -> KeyspaceCacheGroups {
     // Group key -> (instance keyspace, member keyspaces).
-    let mut members_by_key: HashMap<&str, (Option<u32>, Vec<u32>)> = HashMap::new();
+    let mut members_by_key: HashMap<u64, (Option<u32>, Vec<u32>)> = HashMap::new();
     for (&keyspace_id, config) in configs {
         let is_branch = config
             .get(KEYSPACE_CONFIG_IS_BRANCH)
@@ -98,10 +111,15 @@ fn build_cache_groups(configs: &HashMap<u32, HashMap<String, String>>) -> Keyspa
         } else {
             KEYSPACE_CONFIG_CLUSTER_ID
         };
-        let Some(key) = config.get(key_name).filter(|key| !key.is_empty()) else {
+        let Some(value) = config.get(key_name).filter(|value| !value.is_empty()) else {
             continue;
         };
-        let (instance, members) = members_by_key.entry(key.as_str()).or_default();
+        let Some(key) = value.parse::<u64>().ok().filter(|&key| key != 0) else {
+            warn!("ignore IA cache group of a keyspace with an invalid cluster ID";
+                "keyspace_id" => keyspace_id, "cluster_id" => value);
+            continue;
+        };
+        let (instance, members) = members_by_key.entry(key).or_default();
         members.push(keyspace_id);
         if !is_branch {
             *instance = Some(instance.map_or(keyspace_id, |id| id.min(keyspace_id)));
@@ -124,7 +142,7 @@ fn build_cache_groups(configs: &HashMap<u32, HashMap<String, String>>) -> Keyspa
             }
             groups.queue_ids.insert(member, queue_id);
         }
-        groups.group_keys.insert(queue_id, key.to_owned());
+        groups.group_keys.insert(queue_id, key);
     }
     groups
 }
@@ -179,6 +197,9 @@ mod tests {
             (40, branch("402", "400")),
             // A lone branch whose instance is gone.
             (50, branch("501", "500")),
+            // Keyspaces whose cluster IDs are not u64 values.
+            (60, instance("bran-xwxd7l3o6nhcfgsdxfphhshkni")),
+            (61, branch("602", "0")),
         ]);
 
         let groups = build_cache_groups(&configs);
@@ -186,11 +207,7 @@ mod tests {
         let expected_queue_ids =
             HashMap::from([(10, 10), (5, 10), (20, 10), (41, 40), (40, 40), (50, 50)]);
         assert_eq!(groups.queue_ids, expected_queue_ids);
-        let expected_group_keys = HashMap::from([
-            (10, "100".to_owned()),
-            (40, "400".to_owned()),
-            (50, "500".to_owned()),
-        ]);
+        let expected_group_keys = HashMap::from([(10, 100), (40, 400), (50, 500)]);
         assert_eq!(groups.group_keys, expected_group_keys);
     }
 

@@ -1391,8 +1391,10 @@ impl TikvServer {
             .keyspace_config_provider
             .clone()
             .expect("IA keyspace isolation starts the keyspace config provider");
-        let configs = IaKeyspaceCacheConfigs::new(provider);
-        if let Err(err) = ia_mgr.set_keyspace_cache_configs(Box::new(configs)) {
+        let configs = Arc::new(IaKeyspaceCacheConfigs::new(provider));
+        self.background_worker
+            .spawn_async_task(configs.clone().run());
+        if let Err(err) = ia_mgr.set_keyspace_cache_configs(configs) {
             warn!("set IA keyspace cache configs failed"; "err" => ?err);
         }
     }
