@@ -841,7 +841,14 @@ fn copy_keyspace_ia_cache_ratio(
         KEYSPACE_CONFIG_IA_CACHE_RATIO.to_owned(),
         Some(ratio.clone()),
     )]);
-    runtime.block_on(pd_client.patch_keyspace_config(target_keyspace_id, config, None))?;
+    // Keep a ratio the control plane already set on the target.
+    let preconditions =
+        std::collections::HashMap::from([(KEYSPACE_CONFIG_IA_CACHE_RATIO.to_owned(), None)]);
+    runtime.block_on(pd_client.patch_keyspace_config(
+        target_keyspace_id,
+        config,
+        Some(preconditions),
+    ))?;
     info!(
         "copied source keyspace IA cache ratio";
         "source_keyspace_id" => source_keyspace_id,
@@ -1425,12 +1432,21 @@ fn prepare_and_restore_cluster_with_schedule_guard(
     let is_cross_keyspace = cluster.source_cluster_id == cluster.pd_client.get_cluster_id()?
         && cluster.keyspace_id != cluster.target_keyspace_id;
     if is_cross_keyspace {
-        copy_keyspace_ia_cache_ratio(
+        // Only the cache share depends on the ratio, so its failure does not
+        // fail the restore.
+        if let Err(err) = copy_keyspace_ia_cache_ratio(
             runtime,
             cluster.pd_client.as_ref(),
             cluster.keyspace_id,
             cluster.target_keyspace_id,
-        )?;
+        ) {
+            warn!(
+                "copy source keyspace IA cache ratio failed";
+                "source_keyspace_id" => cluster.keyspace_id,
+                "target_keyspace_id" => cluster.target_keyspace_id,
+                "err" => ?err,
+            );
+        }
     }
 
     let restore_ret = RestoredKeyspace {

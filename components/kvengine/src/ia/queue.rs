@@ -625,7 +625,7 @@ impl S3Fifo {
         *remaining -= 1;
         match action {
             SmallQueueAction::PromoteToMain(ident, keyspace_id) => {
-                self.insert_main(ident, keyspace_id);
+                self.insert_main(ident, self.cache_groups.queue_id(keyspace_id));
             }
             SmallQueueAction::Evict(ident) => {
                 self.segment_data_ctx.remove_segment_data(ident);
@@ -742,21 +742,15 @@ impl S3Fifo {
         target_total: i64,
         shrink_step: i64,
     ) {
-        let first_reconcile = self.queue_state.keyspace_targets.is_none();
-        let persisted_caps = if first_reconcile {
-            self.reconciled_keyspace_caps.lock().unwrap().clone()
-        } else {
-            HashMap::new()
-        };
-        for &keyspace_id in persisted_caps.keys() {
-            self.queue_state.ensure_keyspace_queue(keyspace_id, 0);
-        }
-        self.regroup_keyspace_queues(groups);
         // A restored queue's cap is its cached bytes raised to the startup
         // floor. Before the first split after a restart, reset it to the
         // persisted cap, or to the cached bytes without one, so the floor
         // never counts as a kept share.
-        if first_reconcile {
+        if self.queue_state.keyspace_targets.is_none() {
+            let persisted_caps = self.reconciled_keyspace_caps.lock().unwrap().clone();
+            for &keyspace_id in persisted_caps.keys() {
+                self.queue_state.ensure_keyspace_queue(keyspace_id, 0);
+            }
             for (keyspace_id, queue) in &self.queue_state.main_queues {
                 if *keyspace_id == SHARED_MAIN_QUEUE {
                     continue;
@@ -768,6 +762,8 @@ impl S3Fifo {
                 queue.cap.store(cap, Ordering::Relaxed);
             }
         }
+        // Regroup after the reset, so a merged queue brings its reset cap.
+        self.regroup_keyspace_queues(groups);
         let targets = split_keyspace_caps(&self.keyspace_caps(), wanted, target_total);
         self.set_keyspace_targets(&targets, shrink_step);
     }
@@ -2467,6 +2463,28 @@ mod tests {
                 .is_some()
         );
         assert!(!fifo.queue_state.main_queues.contains_key(&2));
+    }
+
+    #[test]
+    fn test_restart_merges_persisted_cap_of_branch_queue_into_group() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let (mut fifo, ctx) = new_keyspace_fifo(&worker_pool, 0);
+        // Before the restart branch 2 had its own queue. After the restart it
+        // joins the group of instance 1, and keyspace 3 wants more room.
+        *fifo.reconciled_keyspace_caps.lock().unwrap() =
+            HashMap::from([(1, 800), (2, 100), (3, 100)]);
+        let restored = keyspace_ident(2, 0);
+        ctx.set_segment_data_for_test(restored, FileSegmentData::InStore);
+        fifo.restore_keyspaces(vec![(restored, Some(2))]);
+
+        // The group queue keeps both persisted caps, so only the one free
+        // byte goes to keyspace 3.
+        let groups = cache_groups(&[(1, 1), (2, 1)], &[(1, "100")]);
+        let wanted = HashMap::from([(1, 900), (3, 300)]);
+        fifo.reconcile_keyspace_caps(groups, &wanted, 1001, 50);
+        assert_eq!(fifo.keyspace_caps(), HashMap::from([(1, 900), (3, 101)]));
+        assert!(fifo.queue_state.main_queues[&1].get(restored).is_some());
     }
 
     #[test]
