@@ -17,16 +17,18 @@ jobs:
     env:
       COVERAGE_BUCKET: ${{ vars.MINIO_COVERAGE_BUCKET }}
       COVERAGE_OBJECT_PREFIX: cse
-      LINDERA_CACHE: /opt/lindera-cache
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-build-tools
       - name: Install AWS CLI
         run: |
           set -euo pipefail
 
-          python3 -m pip install --user awscli
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          venv="$RUNNER_TEMP/coverage-awscli"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install awscli
+          echo "$venv/bin" >> "$GITHUB_PATH"
       - name: Prepare Coverage Run Metadata
         run: ./scripts/coverage/prepare_run.sh
       - name: Check Scheduled Duplicate
@@ -38,6 +40,12 @@ jobs:
           AWS_EC2_METADATA_DISABLED: true
           MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
         run: ./scripts/coverage/check_duplicate.sh
+      - name: Install Rust toolchain
+        if: steps.check-duplicate.outputs.run != 'false'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-01-30
+          components: llvm-tools-preview
       - name: Prepare Coverage Tooling
         if: steps.check-duplicate.outputs.run != 'false'
         run: make prepare-coverage-tooling

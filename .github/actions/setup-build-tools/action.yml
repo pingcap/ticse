@@ -1,0 +1,21 @@
+name: Set up Linux build tools
+description: Install native build dependencies and configure a writable Lindera cache.
+runs:
+  using: composite
+  steps:
+    - name: Install build dependencies
+      shell: bash
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo -n apt-get update
+        sudo -n --preserve-env=DEBIAN_FRONTEND apt-get install -y --no-install-recommends \
+          build-essential cmake libclang-dev libssl-dev lld pkg-config protobuf-compiler python3-venv
+        cmake --version
+        protoc --version
+    - name: Set Lindera cache directory
+      shell: bash
+      run: |
+        cache_dir="$RUNNER_TEMP/lindera-cache"
+        mkdir -p "$cache_dir"
+        printf 'LINDERA_CACHE=%s\n' "$cache_dir" >> "$GITHUB_ENV"
