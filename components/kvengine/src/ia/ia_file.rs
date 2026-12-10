@@ -884,8 +884,11 @@ impl File for IaFile {
             return Ok(true);
         }
         let ident = self.data_segment(offset, buf.len())?;
-        self.mgr
-            .try_read_cached(ident, &mut ReadAt::new(buf, offset, false))
+        self.mgr.try_read_cached(
+            ident,
+            self.keyspace_id,
+            &mut ReadAt::new(buf, offset, false),
+        )
     }
 
     fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {

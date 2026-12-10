@@ -1206,10 +1206,17 @@ impl IaManagerCore {
     pub(super) fn try_read_cached(
         &self,
         ident: FileSegmentIdent,
+        cache_keyspace_id: u32,
         read_at: &mut ReadAt<'_>,
     ) -> Result<bool> {
-        let stats = ReadSegmentStatsCollector::new(ident);
-        let hit = self.read_segment_from_cache(ident, read_at)?.is_some();
+        let stats = ReadSegmentStatsCollector::new(
+            ident,
+            self.keyspace_isolation_enabled()
+                .then_some(cache_keyspace_id),
+        );
+        let hit = self
+            .read_segment_from_cache(ident, cache_keyspace_id, read_at)?
+            .is_some();
         if hit {
             stats.hit();
         }

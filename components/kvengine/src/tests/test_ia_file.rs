@@ -183,6 +183,7 @@ fn ia_history_fixture(ia_sst: bool) -> crate::test_engine::TestEngine {
         Arc::new(InMemFile::new(102, blob_meta)),
         manager.clone(),
         true,
+        0,
     )
     .unwrap();
     let blob_table = BlobTable::new(Arc::new(ia_blob)).unwrap();
