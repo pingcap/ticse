@@ -1107,7 +1107,9 @@ Fallback behavior:
   in flight.
 - Restore compactions use the local executor, including when the restore engine
   has a remote URL and local fallback is disabled.
-- Non-permanent remote endpoints can be removed after repeated failures.
+- A registered worker can be removed after three ordinary failures on the same
+  operation. Local errors, busy responses, and incompatible responses do not
+  count toward eviction.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
   compaction. `Clear` can make a task's result obsolete, but it must not release

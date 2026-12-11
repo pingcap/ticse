@@ -9347,6 +9347,7 @@ struct RunningCompaction {
 }
 
 const COMPACTION_FAST_RETRIES: usize = 5;
+const REMOTE_COMPACTOR_FAILURE_LIMIT: u8 = 3;
 
 fn compaction_retry_cooldown() -> Duration {
     Duration::from_millis(rand::thread_rng().gen_range(150_000..=300_000))
@@ -9361,6 +9362,7 @@ enum RetryRoute {
 struct CompactionTask {
     priority: CompactionPriority,
     retry_route: Option<RetryRoute>,
+    remote_failures: Option<(RemoteCompactor, u8)>,
     backoff: Option<ExponentialBackoff>,
     ready_at: Option<StdInstant>,
 }
@@ -9370,8 +9372,39 @@ impl CompactionTask {
         Self {
             priority,
             retry_route: None,
+            remote_failures: None,
             backoff: None,
             ready_at: None,
+        }
+    }
+
+    // Returns whether this operation reached the eviction threshold for this
+    // worker.
+    fn record_remote_failure(&mut self, remote: &RemoteCompactor, error: &Error) -> bool {
+        if self
+            .remote_failures
+            .as_ref()
+            .is_some_and(|(previous, _)| previous != remote)
+        {
+            self.remote_failures = None;
+        }
+        if remote.permanent
+            || matches!(
+                error,
+                RemoteCompactorIsBusy(_) | IncompatibleRemoteCompactor { .. }
+            )
+        {
+            return false;
+        }
+        let (_, count) = self
+            .remote_failures
+            .get_or_insert_with(|| (remote.clone(), 0));
+        *count += 1;
+        if *count == REMOTE_COMPACTOR_FAILURE_LIMIT {
+            self.remote_failures = None;
+            true
+        } else {
+            false
         }
     }
 }
@@ -9771,6 +9804,16 @@ impl CompactRunner {
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
         let incompatible = remote.is_some() && matches!(error, IncompatibleRemoteCompactor { .. });
         let allow_fallback = self.engine.comp_client.allow_fallback_local;
+        let evict = remote.as_ref().is_some_and(|remote| {
+            if task.record_remote_failure(remote, &error) {
+                self.engine
+                    .comp_client
+                    .remove_registered_compactor(&remote.remote_url);
+                true
+            } else {
+                false
+            }
+        });
         if incompatible && !allow_fallback {
             error!("{} remote compactor is incompatible: {}", tag, error);
             self.defer_remote_compaction(id_ver, task);
@@ -9799,16 +9842,7 @@ impl CompactRunner {
                 error!("{} remote compaction failed: {}", tag, error;
                     "retry" => retry, "remote_compactor" => &remote.remote_url);
             }
-            let preferred = if busy || incompatible {
-                None
-            } else if !remote.permanent && retry.is_multiple_of(3) {
-                self.engine
-                    .comp_client
-                    .remove_registered_compactor(&remote.remote_url);
-                None
-            } else {
-                Some(remote)
-            };
+            let preferred = (!busy && !incompatible && !evict).then_some(remote);
             task.retry_route = Some(RetryRoute::Remote { preferred });
         } else {
             error!("{} local compaction failed: {}", tag, error;
@@ -10853,6 +10887,80 @@ mod tests {
         assert!(replacement.ready_at.is_none());
         runner.clear(id_ver);
         assert!(!runner.pending.contains_key(&id_ver));
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_remote_retry_evicts_only_after_worker_failures(#[case] switch_worker: bool) {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.allow_fallback_local = false;
+            });
+        let shard = engine.get_shard(1).unwrap();
+        store_bool(&shard.initial_flushed, true);
+        let id_ver = shard.id_ver();
+        let priority = CompactionPriority::Major {
+            score: 2.0,
+            is_manual: true,
+        };
+        *shard.compaction_priority.wl() = Some(priority.clone());
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let a = RemoteCompactor::new("http://a/compact".into(), false);
+        let b = RemoteCompactor::new("http://b/compact".into(), false);
+        engine
+            .comp_client
+            .add_remote_compactor(a.remote_url.clone());
+        engine
+            .comp_client
+            .add_remote_compactor(b.remote_url.clone());
+
+        let busy_worker = if switch_worker { &b } else { &a };
+        let eviction_attempt = if switch_worker { 8 } else { 6 };
+        let mut task = CompactionTask::new(priority);
+        for (index, (worker, busy)) in [
+            (None, false),
+            (None, false),
+            (Some(&a), false),
+            (Some(&a), false),
+            (Some(busy_worker), true),
+            (Some(&a), false),
+            (Some(&a), false),
+            (Some(&a), false),
+        ]
+        .iter()
+        .copied()
+        .take(eviction_attempt)
+        .enumerate()
+        {
+            let task_id = index as u64 + 1;
+            runner.running.insert(
+                id_ver,
+                RunningCompaction {
+                    task_id,
+                    obsolete: false,
+                    task,
+                },
+            );
+            let error = match worker {
+                None => Error::DfsError(dfs::Error::NotExists(100)),
+                Some(_) if busy => RemoteCompactorIsBusy("busy".into()),
+                Some(_) => RemoteCompaction("temporary failure".into()),
+            };
+            runner.compaction_finished(
+                id_ver,
+                task_id,
+                Some(Err(error)),
+                worker.cloned().map(CompactionRouteOutcome::RemoteFailure),
+            );
+            task = runner.pending.remove(&id_ver).unwrap();
+            let urls = engine.comp_client.get_remote_compactors();
+            assert!(urls.contains(&b.remote_url));
+            assert_eq!(urls.contains(&a.remote_url), index + 1 < eviction_attempt);
+        }
+        assert!(task.remote_failures.is_none());
+        assert!(task.ready_at.unwrap() > StdInstant::now() + Duration::from_secs(140));
     }
 
     #[rstest]
