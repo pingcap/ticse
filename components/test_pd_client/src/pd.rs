@@ -419,6 +419,10 @@ struct PdCluster {
 
     gc_safe_point: u64,
     gc_service_safe_points: HashMap<String, GcServiceSafePoint>,
+    global_gc_barriers: HashMap<String, (u64, Option<StdInstant>)>,
+    global_gc_barrier_clock_offset: Duration,
+    tso_window_floor: Option<u64>,
+    global_gc_barrier_unimplemented: bool,
     keyspace_service_safe_points: HashMap<u32, HashMap<String, GcServiceSafePoint>>,
     min_resolved_ts: u64,
     keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>,
@@ -466,6 +470,10 @@ impl PdCluster {
 
             gc_safe_point: 0,
             gc_service_safe_points: HashMap::default(),
+            global_gc_barriers: HashMap::default(),
+            global_gc_barrier_clock_offset: Duration::ZERO,
+            tso_window_floor: Some(0),
+            global_gc_barrier_unimplemented: false,
             keyspace_service_safe_points: HashMap::default(),
             keyspace_info_provider: None,
             keyspace_gc_states: HashMap::default(),
@@ -920,6 +928,78 @@ impl PdCluster {
         self.gc_safe_point
     }
 
+    fn global_gc_barrier_now(&self) -> StdInstant {
+        StdInstant::now() + self.global_gc_barrier_clock_offset
+    }
+
+    fn min_active_global_gc_barrier(&self, now: StdInstant) -> Option<u64> {
+        self.global_gc_barriers
+            .values()
+            .filter_map(|&(ts, expires_at)| expires_at.is_none_or(|exp| now <= exp).then_some(ts))
+            .min()
+    }
+
+    fn global_gc_barrier_floor(&self, now: StdInstant) -> Result<u64> {
+        if let Some(ts) = self.min_active_global_gc_barrier(now) {
+            return Ok(ts);
+        }
+        let window = self
+            .tso_window_floor
+            .ok_or_else(|| -> Error { box_err!("missing persisted TSO window") })?;
+        let unified_txn_safe_point = self
+            .keyspace_gc_states
+            .get(&NULL_KEYSPACE_ID)
+            .map_or(0, |state| state.txn_safe_point.into_inner());
+        Ok(window.max(unified_txn_safe_point).max(self.gc_safe_point))
+    }
+
+    fn set_global_gc_barrier(
+        &mut self,
+        barrier_id: String,
+        requested: TimeStamp,
+        ttl: Duration,
+    ) -> Result<TimeStamp> {
+        if self.global_gc_barrier_unimplemented {
+            return Err(Error::Incompatible);
+        }
+        if !self.is_bootstraped {
+            return Err(Error::ClusterNotBootstrapped(self.meta.get_id()));
+        }
+        if barrier_id.is_empty() || ttl.is_zero() {
+            return Err(box_err!(
+                "global GC barrier requires a nonempty ID and positive TTL"
+            ));
+        }
+
+        let now = self.global_gc_barrier_now();
+        let floor = self.global_gc_barrier_floor(now)?;
+        let ts = if requested.is_zero() {
+            floor
+        } else {
+            let ts = requested.into_inner();
+            if ts < floor {
+                return Err(Error::UnsafeGlobalGcBarrier {
+                    requested,
+                    message: format!(
+                        "[PD:gc:ErrGlobalGCBarrierTSUnsafe] barrier timestamp is below floor {}",
+                        floor
+                    ),
+                });
+            }
+            ts
+        };
+        let secs = ttl
+            .as_secs()
+            .saturating_add(u64::from(ttl.subsec_nanos() != 0));
+        let expires_at = if secs >= i64::MAX as u64 {
+            None
+        } else {
+            now.checked_add(Duration::from_secs(secs))
+        };
+        self.global_gc_barriers.insert(barrier_id, (ts, expires_at));
+        Ok(ts.into())
+    }
+
     fn set_keyspace_info_provider(
         &mut self,
         keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>,
@@ -988,17 +1068,18 @@ impl PdCluster {
         keyspace_id: u32,
         target: TimeStamp,
     ) -> Result<(TimeStamp, TimeStamp)> {
-        // TODO: Check GC barriers which is not yet implement here.
+        let barrier = self.min_active_global_gc_barrier(self.global_gc_barrier_now());
         let state = self.mut_gc_state(keyspace_id)?;
-        let (old_txn_safe_point, new_txn_safe_point) = (state.txn_safe_point, target);
-        if target < state.txn_safe_point {
+        let old_txn_safe_point = state.txn_safe_point;
+        if target < old_txn_safe_point {
             return Err(Error::Other("decreasing txn safe point".into()));
         }
+        let new_txn_safe_point = barrier
+            .map_or(target, |ts| target.min(ts.into()))
+            .max(old_txn_safe_point);
         state.txn_safe_point = new_txn_safe_point;
-        let changed = state.clone();
-        if old_txn_safe_point != new_txn_safe_point {
-            self.publish_gc_state(changed);
-        }
+        let state = state.clone();
+        self.publish_gc_state(state);
         Ok((old_txn_safe_point, new_txn_safe_point))
     }
 
@@ -1009,7 +1090,7 @@ impl PdCluster {
     ) -> Result<(TimeStamp, TimeStamp)> {
         let state = self.mut_gc_state(keyspace_id)?;
 
-        let (old_gc_safe_point, new_gc_safe_point) = (state.gc_safe_point, target);
+        let old_gc_safe_point = state.gc_safe_point;
         if target < old_gc_safe_point {
             return Err(Error::Other("decreasing gc safe point".into()));
         }
@@ -1017,15 +1098,13 @@ impl PdCluster {
             return Err(Error::Other("gc safe point exceeds txn safe point".into()));
         }
         state.gc_safe_point = target;
-        let changed = state.clone();
-        if old_gc_safe_point != new_gc_safe_point {
-            self.publish_gc_state(changed);
-        }
-        Ok((old_gc_safe_point, new_gc_safe_point))
+        let state = state.clone();
+        self.publish_gc_state(state);
+        Ok((old_gc_safe_point, target))
     }
 
-    // Match PD's current event sources: only effective safe point changes,
-    // never synthetic keyspace creation/deletion or mode-change events.
+    // PD publishes the full state on every successful advance, so a new
+    // subscriber can learn the current safe points even from a same-target retry.
     fn publish_gc_state(&mut self, state: GcState) {
         self.gc_state_watchers.retain_mut(|watcher| {
             watcher
@@ -1144,12 +1223,17 @@ impl PdCluster {
     }
 
     fn refresh_gc_safe_point(&mut self) -> u64 {
-        self.gc_safe_point = self
+        let service_safe_point = self
             .gc_service_safe_points
             .values()
             .map(|x| x.safe_point)
             .min()
             .unwrap_or(0);
+        self.gc_safe_point = self
+            .min_active_global_gc_barrier(self.global_gc_barrier_now())
+            .map_or(service_safe_point, |ts| {
+                service_safe_point.min(ts).max(self.gc_safe_point)
+            });
         self.gc_safe_point
     }
 
@@ -1753,6 +1837,17 @@ impl TestPdClient {
         self.cluster.wl().set_bootstrap(is_bootstraped);
     }
 
+    /// Returns the number of open GC state subscriptions for test
+    /// synchronization.
+    pub fn gc_state_watch_count(&self) -> usize {
+        self.cluster
+            .rl()
+            .gc_state_watchers
+            .iter()
+            .filter(|watcher| !watcher.is_closed())
+            .count()
+    }
+
     pub fn configure_dr_auto_sync(&self, label_key: &str) {
         let mut status = ReplicationStatus::default();
         status.set_mode(ReplicationMode::DrAutoSync);
@@ -1817,6 +1912,74 @@ impl TestPdClient {
 
     pub fn get_gc_service_safe_points(&self) -> Vec<GcServiceSafePoint> {
         self.cluster.rl().get_gc_service_safe_points()
+    }
+
+    /// Set the persisted TSO window floor used when no global barrier is
+    /// active.
+    pub fn set_tso_window_floor(&self, floor: Option<u64>) {
+        self.cluster.wl().tso_window_floor = floor;
+    }
+
+    /// Toggle support for the native barrier RPC.
+    pub fn set_global_gc_barrier_unimplemented(&self, unimplemented: bool) {
+        self.cluster.wl().global_gc_barrier_unimplemented = unimplemented;
+    }
+
+    /// Advance the clock used to check global barrier expiration.
+    pub fn advance_global_gc_barrier_clock(&self, offset: Duration) {
+        self.cluster.wl().global_gc_barrier_clock_offset += offset;
+    }
+
+    /// Inspect a stored barrier. A permanent barrier has no expiration.
+    pub fn global_gc_barrier(&self, id: &str) -> Option<(u64, Option<StdInstant>)> {
+        self.cluster.rl().global_gc_barriers.get(id).copied()
+    }
+
+    pub(crate) fn update_service_gc_safe_point(
+        &self,
+        name: String,
+        safe_point: TimeStamp,
+        ttl: Duration,
+    ) -> Result<u64> {
+        let mut cluster = self.cluster.wl();
+        if !cluster.global_gc_barrier_unimplemented && name == "native_br" {
+            if !cluster.is_bootstraped {
+                return Err(Error::ClusterNotBootstrapped(cluster.meta.get_id()));
+            }
+            if ttl.is_zero() {
+                cluster.global_gc_barriers.remove(&name);
+                cluster.refresh_gc_safe_point();
+                return Ok(0);
+            }
+            return match cluster.set_global_gc_barrier(name, safe_point, ttl) {
+                Ok(ts) => {
+                    if ts > safe_point {
+                        Err(Error::UnsafeServiceGcSafePoint {
+                            requested: safe_point,
+                            current_minimal: ts,
+                        })
+                    } else {
+                        Ok(ts.into_inner())
+                    }
+                }
+                Err(Error::UnsafeGlobalGcBarrier { requested, .. }) => {
+                    let floor = cluster.global_gc_barrier_floor(cluster.global_gc_barrier_now())?;
+                    Err(Error::UnsafeServiceGcSafePoint {
+                        requested,
+                        current_minimal: floor.into(),
+                    })
+                }
+                Err(err) => Err(err),
+            };
+        }
+        if ttl.is_zero() {
+            cluster.remove_gc_service_safe_point(&name);
+            return Ok(cluster.gc_safe_point);
+        }
+        cluster.update_gc_service_safe_point(GcServiceSafePoint {
+            service: name,
+            safe_point: safe_point.into_inner(),
+        })
     }
 
     pub fn get_min_resolved_ts(&self) -> u64 {
@@ -2022,6 +2185,7 @@ impl PdClient for TestPdClient {
 
     fn put_store(&self, store: metapb::Store) -> Result<Option<ReplicationStatus>> {
         self.check_bootstrap()?;
+        fail::fail_point!("test_pd::before_put_store");
         let mut cluster = self.cluster.wl();
         cluster.put_store(store)?;
         Ok(cluster.replication_status.clone())
@@ -2488,21 +2652,9 @@ impl PdClient for TestPdClient {
         if let Err(error) = self.check_bootstrap() {
             return Box::pin(err(error));
         }
-        // Register and capture initial state under the same lock as live changes.
-        let mut cluster = self.cluster.wl();
-        let initial = cluster
-            .get_all_keyspace_gc_states()
-            .into_values()
-            .map(txn_types::GcStateChange::Upsert)
-            .collect::<Vec<_>>();
         let (sender, receiver) = mpsc::channel(128);
-        cluster.gc_state_watchers.push(sender);
-        let initial = initial
-            .chunks(2)
-            .map(|batch| Ok(batch.to_vec()))
-            .collect::<Vec<_>>();
-        let stream = stream::iter(initial).chain(receiver);
-        Box::pin(ok(Box::pin(stream) as pd_client::GcStatesStream))
+        self.cluster.wl().gc_state_watchers.push(sender);
+        Box::pin(ok(Box::pin(receiver) as pd_client::GcStatesStream))
     }
 
     fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {
@@ -2639,26 +2791,29 @@ impl PdClient for TestPdClient {
         }
     }
 
+    fn set_global_gc_barrier(
+        &self,
+        barrier_id: String,
+        barrier_ts: TimeStamp,
+        ttl: Duration,
+    ) -> PdFuture<TimeStamp> {
+        Box::pin(ready(
+            self.cluster
+                .wl()
+                .set_global_gc_barrier(barrier_id, barrier_ts, ttl),
+        ))
+    }
+
     fn update_service_safe_point(
         &self,
         name: String,
         safe_point: TimeStamp,
         ttl: Duration,
     ) -> PdFuture<()> {
-        if ttl.is_zero() {
-            self.cluster.wl().remove_gc_service_safe_point(&name);
-            return Box::pin(ok(()));
-        }
-        match self
-            .cluster
-            .wl()
-            .update_gc_service_safe_point(GcServiceSafePoint {
-                service: name,
-                safe_point: safe_point.into_inner(),
-            }) {
-            Ok(_) => Box::pin(ok(())),
-            Err(e) => Box::pin(err(e)),
-        }
+        Box::pin(ready(
+            self.update_service_gc_safe_point(name, safe_point, ttl)
+                .map(|_| ()),
+        ))
     }
 
     fn update_keyspace_service_safe_point(
@@ -3180,6 +3335,196 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_global_gc_barrier_limits_gc_until_expiration() {
+        let pd = TestPdClient::new(1, false);
+        pd.set_bootstrap(true);
+        let ttl = Duration::from_secs(60);
+        pd.set_tso_window_floor(Some(30));
+        assert_eq!(
+            pd.set_global_gc_barrier("backup".to_owned(), TimeStamp::zero(), ttl)
+                .await
+                .unwrap(),
+            30.into()
+        );
+
+        assert_eq!(pd.set_gc_safe_point(50).unwrap(), 30);
+        assert_eq!(pd.get_gc_safe_point().await.unwrap(), 30);
+        assert_eq!(
+            pd.advance_txn_safe_point(NULL_KEYSPACE_ID, 50.into())
+                .await
+                .unwrap(),
+            (0.into(), 30.into())
+        );
+        pd.advance_gc_safe_point(NULL_KEYSPACE_ID, 31.into())
+            .await
+            .unwrap_err();
+        pd.advance_gc_safe_point(NULL_KEYSPACE_ID, 30.into())
+            .await
+            .unwrap();
+
+        pd.advance_global_gc_barrier_clock(ttl + Duration::from_nanos(1));
+        assert_eq!(pd.set_gc_safe_point(51).unwrap(), 51);
+        assert_eq!(
+            pd.advance_txn_safe_point(NULL_KEYSPACE_ID, 51.into())
+                .await
+                .unwrap(),
+            (30.into(), 51.into())
+        );
+        pd.advance_gc_safe_point(NULL_KEYSPACE_ID, 51.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            pd.set_global_gc_barrier("backup".to_owned(), TimeStamp::zero(), ttl)
+                .await
+                .unwrap(),
+            51.into()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_global_gc_barrier_floor_includes_legacy_gc_safe_point() {
+        let pd = TestPdClient::new(1, false);
+        pd.set_bootstrap(true);
+        assert_eq!(pd.set_gc_safe_point(50).unwrap(), 50);
+        let ttl = Duration::from_secs(60);
+
+        assert!(matches!(
+            pd.set_global_gc_barrier("backup".to_owned(), 40.into(), ttl)
+                .await,
+            Err(Error::UnsafeGlobalGcBarrier { requested, .. }) if requested.into_inner() == 40
+        ));
+        let selected = pd
+            .set_global_gc_barrier("backup".to_owned(), TimeStamp::zero(), ttl)
+            .await
+            .unwrap();
+        assert_eq!(selected.into_inner(), 50);
+    }
+
+    #[tokio::test]
+    async fn test_global_gc_barrier_floor_uses_window_without_scanning_keyspaces() {
+        let pd = TestPdClient::new(1, false);
+        pd.set_bootstrap(true);
+        let keyspace_id = 1;
+        let keyspace = KeyspaceInfo {
+            id: keyspace_id,
+            name: "k1".to_owned(),
+            keyspace_level_gc_enabled: true,
+            is_active: true,
+        };
+        pd.set_keyspace_info_provider(Some(Arc::new(MockKeyspaceInfoProvider(
+            HashMap::from_iter([(keyspace_id, keyspace)]),
+        ))));
+        assert_eq!(
+            pd.advance_txn_safe_point(keyspace_id, 60.into())
+                .await
+                .unwrap(),
+            (0.into(), 60.into())
+        );
+        let ttl = Duration::from_secs(60);
+
+        // Admission does not scan keyspace-level txn safe points; it relies on
+        // the persisted TSO window and the unified GC scope.
+        pd.set_tso_window_floor(Some(45));
+        assert!(matches!(
+            pd.set_global_gc_barrier("backup".to_owned(), 40.into(), ttl)
+                .await,
+            Err(Error::UnsafeGlobalGcBarrier { requested, .. }) if requested.into_inner() == 40
+        ));
+        let selected = pd
+            .set_global_gc_barrier("backup".to_owned(), TimeStamp::zero(), ttl)
+            .await
+            .unwrap();
+        assert_eq!(selected.into_inner(), 45);
+    }
+
+    #[tokio::test]
+    async fn test_legacy_native_br_routes_to_global_gc_barrier_when_native_is_enabled() {
+        let pd = TestPdClient::new(1, false);
+        pd.set_bootstrap(true);
+        let ttl = Duration::from_secs(60);
+        pd.set_tso_window_floor(Some(50));
+
+        assert!(matches!(
+            pd.update_service_safe_point("native_br".to_owned(), 40.into(), ttl)
+                .await,
+            Err(Error::UnsafeServiceGcSafePoint {
+                requested,
+                current_minimal,
+            }) if requested.into_inner() == 40 && current_minimal.into_inner() == 50
+        ));
+        assert!(pd.global_gc_barrier("native_br").is_none());
+
+        pd.update_service_safe_point("native_br".to_owned(), 60.into(), ttl)
+            .await
+            .unwrap();
+        assert_eq!(pd.global_gc_barrier("native_br").unwrap().0, 60);
+
+        pd.update_service_safe_point("native_br".to_owned(), TimeStamp::zero(), Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(pd.global_gc_barrier("native_br").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_global_gc_barrier_rounds_ttl_up_and_includes_expiration_instant() {
+        let pd = TestPdClient::new(1, false);
+        pd.set_bootstrap(true);
+        let before = StdInstant::now();
+        pd.set_global_gc_barrier("backup".to_owned(), 30.into(), Duration::from_millis(1))
+            .await
+            .unwrap();
+        let after = StdInstant::now();
+        let expires_at = pd.global_gc_barrier("backup").unwrap().1.unwrap();
+        assert!(expires_at >= before + Duration::from_secs(1));
+        assert!(expires_at <= after + Duration::from_secs(1));
+
+        let cluster = pd.cluster.rl();
+        let start = expires_at - Duration::from_secs(1);
+        assert_eq!(
+            cluster.min_active_global_gc_barrier(start + Duration::from_millis(10)),
+            Some(30)
+        );
+        assert_eq!(cluster.min_active_global_gc_barrier(expires_at), Some(30));
+        assert_eq!(
+            cluster.min_active_global_gc_barrier(expires_at + Duration::from_nanos(1)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_global_gc_barrier_with_max_ttl_is_permanent() {
+        let pd = TestPdClient::new(1, false);
+        pd.set_bootstrap(true);
+        pd.set_global_gc_barrier("backup".to_owned(), 30.into(), Duration::MAX)
+            .await
+            .unwrap();
+
+        assert_eq!(pd.global_gc_barrier("backup"), Some((30, None)));
+        pd.advance_global_gc_barrier_clock(Duration::from_secs(365 * 24 * 3600));
+        assert_eq!(pd.set_gc_safe_point(50).unwrap(), 30);
+    }
+
+    #[tokio::test]
+    async fn test_global_gc_barrier_validates_bootstrap_and_request() {
+        let pd = TestPdClient::new(1, false);
+        let ttl = Duration::from_secs(60);
+        assert!(matches!(
+            pd.set_global_gc_barrier("backup".to_owned(), 30.into(), ttl)
+                .await,
+            Err(Error::ClusterNotBootstrapped(1))
+        ));
+        pd.set_bootstrap(true);
+        pd.set_global_gc_barrier(String::new(), 30.into(), ttl)
+            .await
+            .unwrap_err();
+        pd.set_global_gc_barrier("backup".to_owned(), 30.into(), Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(pd.global_gc_barrier("backup").is_none());
+        assert!(pd.global_gc_barrier("").is_none());
+    }
+
+    #[tokio::test]
     async fn test_gc_states() {
         let keyspaces = MockKeyspaceInfoProvider(
             vec![
@@ -3385,7 +3730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_watch_gc_states_reloads_latest_snapshot_after_disconnect() {
+    async fn test_watch_gc_states_delivers_only_live_changes_after_subscribing() {
         let pd_client = TestPdClient::new(1, false);
         pd_client.set_bootstrap(true);
         pd_client.set_keyspace_info_provider(Some(Arc::new(MockKeyspaceInfoProvider(
@@ -3404,27 +3749,30 @@ mod tests {
             .await
             .unwrap();
 
-        // Drop each subscription before the next advance, so its replacement must
-        // recover the latest state from initial loading without another live event.
-        for gc_safe_point in [20u64, 35] {
+        for (before_subscribe, after_subscribe) in [(10u64, 20u64), (30, 30)] {
             pd_client
-                .advance_gc_safe_point(1, gc_safe_point.into())
+                .advance_gc_safe_point(1, before_subscribe.into())
                 .await
                 .unwrap();
             let mut stream = pd_client.watch_gc_states().await.unwrap();
+            assert!(stream.next().now_or_never().is_none());
+            pd_client
+                .advance_gc_safe_point(1, after_subscribe.into())
+                .await
+                .unwrap();
+
             let changes = tokio::time::timeout(Duration::from_secs(5), stream.next())
                 .await
-                .expect("initial GC state timed out")
-                .expect("GC state stream ended before initial loading")
+                .expect("live GC update timed out")
+                .expect("GC state stream ended")
                 .unwrap();
             let [txn_types::GcStateChange::Upsert(state)] = changes.as_slice() else {
-                panic!("expected initial state for keyspace 1, got {:?}", changes);
+                panic!("expected an upsert for keyspace 1, got {:?}", changes);
             };
             assert_eq!(state.keyspace_id, 1);
             assert!(state.is_keyspace_level_gc);
             assert_eq!(state.txn_safe_point, 40.into());
-            assert_eq!(state.gc_safe_point, gc_safe_point.into());
-            drop(stream);
+            assert_eq!(state.gc_safe_point, after_subscribe.into());
         }
     }
 
