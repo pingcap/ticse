@@ -63,10 +63,49 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
         kvengine.set_block_cache_capacity(capacity.0)?;
         Ok(())
     }
+
+    /// Returns an error if `dispatch` can not apply `change`. The values that
+    /// `dispatch` parses are checked by `TikvConfig::validate` beforehand.
+    fn check_change(&self, change: &ConfigChange) -> CfgResult<()> {
+        let resizes_block_cache = matches!(
+            change.get("block_cache"),
+            Some(ConfigValue::Module(block_cache)) if block_cache.contains_key("capacity")
+        );
+        let has_block_cache = || {
+            self.engine
+                .lock()
+                .unwrap()
+                .get_kvengine()
+                .and_then(|engine| engine.block_cache_capacity())
+                .is_some()
+        };
+        if resizes_block_cache && !has_block_cache() {
+            return Err(
+                "storage.block-cache.capacity can not be changed online without a block cache"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
+<<<<<<< HEAD
+=======
+        self.check_change(&change)?;
+        let committed = change
+            .remove("committed_locks_allowed_origins")
+            .map(String::from);
+        let resolved = change
+            .remove("resolved_locks_allowed_origins")
+            .map(String::from);
+        if committed.is_some() || resolved.is_some() {
+            self.runtime_config
+                .lock_hints()
+                .update(committed.as_deref(), resolved.as_deref())?;
+        }
+>>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
         if let Some(ConfigValue::Module(mut block_cache)) = change.remove("block_cache") {
             if let Some(capacity) = block_cache.remove("capacity") {
                 self.set_block_cache_capacity(capacity)?;
@@ -153,6 +192,14 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
         }
 
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // `dispatch` applies every change that passes these checks.
+        if self.check_change(change).is_err() {
+            return ConfigChange::new();
+        }
+        change.clone()
     }
 }
 

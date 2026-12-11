@@ -153,6 +153,7 @@ impl ServiceWorker {
         compacted_epoch: Arc<AtomicU32>,
         lightweight_backup: Option<(LightweightBackupConfig, Arc<dyn Dfs>, bool)>,
         lightweight: Arc<AtomicBool>,
+        dfs_worker_exited: Arc<AtomicBool>,
         healthy: Healthy,
         compact_rate_limiter: Option<Arc<IoRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] compact_force_stop: Arc<AtomicBool>,
@@ -239,7 +240,10 @@ impl ServiceWorker {
             );
             let handle = std::thread::Builder::new()
                 .name(DFS_WORKER_THREAD_NAME.to_string())
-                .spawn_wrapper(move || dfs_worker.run())
+                .spawn_wrapper(move || {
+                    dfs_worker.run();
+                    dfs_worker_exited.store(true, Ordering::SeqCst);
+                })
                 .unwrap();
             Some(ObjectStorageWorkerHandle {
                 task_sender: dfs_worker_tx,

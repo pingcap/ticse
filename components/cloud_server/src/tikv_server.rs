@@ -977,6 +977,7 @@ impl TikvServer {
             Box::new(cfg_manager),
         );
 
+<<<<<<< HEAD
         if let Some(manager) = self.legacy_admission.overload_config_manager(&self.config) {
             cfg_controller.register(tikv::config::Module::Overload, Box::new(manager));
         }
@@ -987,6 +988,13 @@ impl TikvServer {
                 self.config.resource_control.clone(),
                 !self.config.readpool.unified.keyspace_fairness.enabled,
             );
+=======
+        let resource_control_cfg_manager = resource_control::ConfigManager::new(
+            self.resource_controller.publisher(),
+            self.config.resource_control.clone(),
+            self.resource_controller.get_read_limiter(),
+        );
+>>>>>>> 550c0a1b59 (config: pre-check hot reload changes with a config manager dry run (#7011))
         cfg_controller.register(
             tikv::config::Module::ResourceControl,
             Box::new(resource_control_cfg_manager),
