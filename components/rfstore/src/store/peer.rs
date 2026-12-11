@@ -2303,7 +2303,13 @@ impl Peer {
         } else {
             self.collect_down_peers(ctx.cfg.max_peer_down_duration.0)
         };
+        let can_be_ia = self
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .is_some_and(|meta| meta.get_storage_class_spec().can_be_ia());
         let task = PdTask::Heartbeat(HeartbeatTask {
+            can_be_ia,
             term: self.term(),
             region: self.region().clone(),
             peer: self.peer.clone(),
