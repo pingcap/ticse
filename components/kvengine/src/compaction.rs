@@ -9405,7 +9405,10 @@ impl CompactRunner {
                 },
             };
             match msg {
-                CompactMsg::Compact(id_ver) => self.enqueue(id_ver),
+                CompactMsg::Compact(id_ver) => {
+                    next_retry = self.schedule_after_notification(id_ver, next_retry);
+                    continue;
+                }
 
                 CompactMsg::RouteChanged => {}
 
@@ -9449,7 +9452,22 @@ impl CompactRunner {
         }
     }
 
-    fn enqueue(&mut self, id_ver: IdVer) {
+    fn schedule_after_notification(
+        &mut self,
+        id_ver: IdVer,
+        next_retry: Option<StdInstant>,
+    ) -> Option<StdInstant> {
+        // A busy inbox can keep recv_timeout from reporting an overdue retry.
+        if self.enqueue(id_ver) || next_retry.is_some_and(|deadline| deadline <= StdInstant::now())
+        {
+            self.schedule_pending_compaction()
+        } else {
+            next_retry
+        }
+    }
+
+    // Report whether this notification changed the pending queue or its ordering.
+    fn enqueue(&mut self, id_ver: IdVer) -> bool {
         // Reactivated shards can queue while an obsolete attempt holds a slot.
         if self
             .running
@@ -9457,18 +9475,21 @@ impl CompactRunner {
             .is_some_and(|running| !running.obsolete)
             || self.notified.contains(&id_ver)
         {
-            return;
+            return false;
         }
         let Some((_, priority)) = self.eligible_operation(id_ver) else {
-            self.pending.remove(&id_ver);
-            return;
+            return self.pending.remove(&id_ver).is_some();
         };
         match self.pending.entry(id_ver) {
             Entry::Occupied(mut entry) if entry.get().priority.same_operation(&priority) => {
-                entry.get_mut().priority = priority;
+                let task = entry.get_mut();
+                let score_changed = task.priority.score() != priority.score();
+                task.priority = priority;
+                score_changed
             }
             entry => {
                 entry.insert_entry(CompactionTask::new(priority));
+                true
             }
         }
     }
@@ -10367,6 +10388,65 @@ mod tests {
         assert!(runner.pending.contains_key(&IdVer::new(2, 1)));
     }
 
+    #[test]
+    fn test_duplicate_compaction_notifications_skip_scans_until_retry_is_due() {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.num_compactors = 1;
+            });
+        let mut snapshot = crate::test_engine::new_initial_cs(false);
+        snapshot.set_shard_id(2);
+        snapshot.mut_snapshot().mut_properties().set_shard_id(2);
+        engine
+            .ingest(crate::apply::ChangeSet::new(snapshot), true)
+            .unwrap();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let retrying = engine.get_shard(1).unwrap();
+        let retrying_id = retrying.id_ver();
+        let duplicate = engine.get_shard(2).unwrap();
+        let duplicate_id = duplicate.id_ver();
+        let deadline = StdInstant::now() + Duration::from_secs(150);
+        for (shard, ready_at) in [
+            (&retrying, deadline),
+            (&duplicate, deadline + Duration::from_secs(1)),
+        ] {
+            store_bool(&shard.initial_flushed, true);
+            *shard.compaction_priority.wl() = Some(CompactionPriority::Major {
+                score: 2.0,
+                is_manual: true,
+            });
+            assert!(runner.enqueue(shard.id_ver()));
+            runner.pending.get_mut(&shard.id_ver()).unwrap().ready_at = Some(ready_at);
+        }
+        let mut next_retry = runner.schedule_pending_compaction();
+        assert_eq!(next_retry, Some(deadline));
+
+        // Change another shard's cached score to detect a full scan.
+        *retrying.compaction_priority.wl() = Some(CompactionPriority::Major {
+            score: 3.0,
+            is_manual: true,
+        });
+        for _ in 0..3 {
+            next_retry = runner.schedule_after_notification(duplicate_id, next_retry);
+            assert_eq!(next_retry, Some(deadline));
+            assert_eq!(runner.pending[&retrying_id].priority.score(), 2.0);
+            assert_eq!(
+                runner.pending[&duplicate_id].ready_at,
+                Some(deadline + Duration::from_secs(1))
+            );
+        }
+
+        let due = StdInstant::now();
+        runner.pending.get_mut(&retrying_id).unwrap().ready_at = Some(due);
+        assert_eq!(
+            runner.schedule_after_notification(duplicate_id, Some(due)),
+            None
+        );
+        assert_eq!(runner.running[&retrying_id].task.priority.score(), 3.0);
+        assert!(runner.pending.contains_key(&duplicate_id));
+    }
+
     #[rstest]
     #[case(false)]
     #[case(true)]
@@ -10524,7 +10604,7 @@ mod tests {
             };
             assert_eq!(runner.schedule_pending_compaction(), Some(next_send));
             set_priority(task_id as f64 + 2.0, 1);
-            runner.enqueue(id_ver);
+            assert!(runner.enqueue(id_ver));
             task = runner.pending.remove(&id_ver).unwrap();
             assert_eq!(task.priority.score(), task_id as f64 + 2.0);
             assert_eq!(task.ready_at, Some(next_send));
@@ -10544,12 +10624,13 @@ mod tests {
             allow_fallback,
         );
         let cooldown = retry.ready_at.unwrap();
+        let score = retry.priority.score();
         assert!(cooldown > StdInstant::now() + Duration::from_secs(140));
-        runner.enqueue(id_ver);
+        assert!(!runner.enqueue(id_ver));
         assert_eq!(runner.schedule_pending_compaction(), Some(cooldown));
 
-        set_priority(2.0, 2);
-        runner.enqueue(id_ver);
+        set_priority(score, 2);
+        assert!(runner.enqueue(id_ver));
         let replacement = &runner.pending[&id_ver];
         assert!(replacement.retry_route.is_none());
         assert!(replacement.backoff.is_none());
