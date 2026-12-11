@@ -1723,6 +1723,8 @@ impl Engine {
             return None;
         }
         let priority = shard.get_compaction_priority();
+        // The route and retry state belong to the operation selected at spawn.
+        // Skip the attempt if that operation is no longer current.
         if BACKGROUND_COMPACTION
             .try_with(|execution| {
                 priority
@@ -9242,9 +9244,6 @@ async fn build_vector_index_file(
 
 pub(crate) enum CompactMsg {
     /// Recheck the shard's current cached compaction priority.
-    Recheck(IdVer),
-
-    /// Discover eligible work on a priority cache miss.
     Trigger(IdVer),
 
     /// Recheck pending work after the compaction routes change.
@@ -9385,7 +9384,7 @@ pub(crate) struct CompactRunner {
     paused_seq: HashMap<IdVer, u64>,
 
     /// blocked contains the keyspace shards that are blocked for compaction.
-    blocked: HashMap<u32, HashMap<IdVer, bool>>,
+    blocked: HashMap<u32, HashSet<IdVer>>,
 
     thread_pool: tokio::runtime::Runtime,
 }
@@ -9436,9 +9435,8 @@ impl CompactRunner {
                 },
             };
             match msg {
-                CompactMsg::Recheck(id_ver) | CompactMsg::Trigger(id_ver) => {
-                    let discover = matches!(msg, CompactMsg::Trigger(_));
-                    next_retry = self.schedule_after_notification(id_ver, next_retry, discover);
+                CompactMsg::Trigger(id_ver) => {
+                    next_retry = self.schedule_after_notification(id_ver, next_retry);
                     continue;
                 }
 
@@ -9488,11 +9486,9 @@ impl CompactRunner {
         &mut self,
         id_ver: IdVer,
         next_retry: Option<StdInstant>,
-        discover: bool,
     ) -> Option<StdInstant> {
         // A busy inbox can keep recv_timeout from reporting an overdue retry.
-        if self.enqueue(id_ver, discover)
-            || next_retry.is_some_and(|deadline| deadline <= StdInstant::now())
+        if self.enqueue(id_ver) || next_retry.is_some_and(|deadline| deadline <= StdInstant::now())
         {
             self.schedule_pending_compaction()
         } else {
@@ -9501,7 +9497,7 @@ impl CompactRunner {
     }
 
     // Report whether this notification changed the pending queue or its ordering.
-    fn enqueue(&mut self, id_ver: IdVer, discover: bool) -> bool {
+    fn enqueue(&mut self, id_ver: IdVer) -> bool {
         // Reactivated shards can queue while an obsolete attempt holds a slot.
         if self
             .running
@@ -9511,7 +9507,7 @@ impl CompactRunner {
         {
             return false;
         }
-        let Some((_, priority)) = self.eligible_operation(id_ver, discover) else {
+        let Some((_, priority)) = self.eligible_operation(id_ver) else {
             return self.pending.remove(&id_ver).is_some();
         };
         match self.pending.entry(id_ver) {
@@ -9528,11 +9524,7 @@ impl CompactRunner {
         }
     }
 
-    fn eligible_operation(
-        &mut self,
-        id_ver: IdVer,
-        discover: bool,
-    ) -> Option<(Arc<Shard>, CompactionPriority)> {
+    fn eligible_operation(&mut self, id_ver: IdVer) -> Option<(Arc<Shard>, CompactionPriority)> {
         let shard = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
         if !shard.ready_to_compact() || self.is_paused(id_ver, shard.get_meta_sequence()) {
             return None;
@@ -9541,19 +9533,11 @@ impl CompactRunner {
             self.blocked
                 .entry(shard.keyspace_id)
                 .or_default()
-                .entry(id_ver)
-                .and_modify(|pending_discovery| *pending_discovery |= discover)
-                .or_insert(discover);
+                .insert(id_ver);
             info!("{} compaction blocked", shard.tag());
             return None;
         }
-        let priority = match shard.get_compaction_priority() {
-            None if discover => {
-                shard.refresh_compaction_priority();
-                shard.get_compaction_priority()
-            }
-            priority => priority,
-        }?;
+        let priority = shard.get_compaction_priority()?;
         Some((shard, priority))
     }
 
@@ -9733,11 +9717,11 @@ impl CompactRunner {
         remote: Option<RemoteCompactor>,
         error: Error,
     ) {
-        let Some((_, priority)) = self.eligible_operation(id_ver, false) else {
+        let Some((_, priority)) = self.eligible_operation(id_ver) else {
             return;
         };
         if !task.priority.same_operation(&priority) {
-            self.enqueue(id_ver, false);
+            self.enqueue(id_ver);
             return;
         }
         task.priority = priority;
@@ -9904,7 +9888,7 @@ impl CompactRunner {
         });
         for (id_ver, _) in candidates {
             let mut task = self.pending.remove(&id_ver).unwrap();
-            if let Some((shard, priority)) = self.eligible_operation(id_ver, false) {
+            if let Some((shard, priority)) = self.eligible_operation(id_ver) {
                 if !task.priority.same_operation(&priority) {
                     // A replacement must compete at its own priority.
                     self.pending.insert(id_ver, CompactionTask::new(priority));
@@ -9950,10 +9934,10 @@ impl CompactRunner {
             .extract_if(|keyspace_id, _| !is_compaction_blocked(*keyspace_id))
             .flat_map(|(_, shards)| shards)
             .collect();
-        for (id_ver, discover) in unblocked {
+        for id_ver in unblocked {
             let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
             info!("{} compaction unblocked", tag);
-            self.enqueue(id_ver, discover);
+            self.enqueue(id_ver);
         }
     }
 }
@@ -10472,7 +10456,7 @@ mod tests {
                 score: id as f64,
                 is_manual: true,
             });
-            runner.enqueue(shard.id_ver(), false);
+            runner.enqueue(shard.id_ver());
         }
 
         let delayed = IdVer::new(6, 1);
@@ -10504,7 +10488,7 @@ mod tests {
     }
 
     #[test]
-    fn test_explicit_compaction_trigger_refreshes_only_on_cache_miss() {
+    fn test_compaction_trigger_uses_cached_priority() {
         let (engine, _) = crate::test_engine::new_test_engine();
         let (_tx, rx) = tikv_util::mpsc::unbounded();
         let mut runner = CompactRunner::new(engine.engine.clone(), rx);
@@ -10514,22 +10498,17 @@ mod tests {
         shard.pending_ops.wl().trim_over_bound = true;
 
         assert!(shard.try_set_file_gc_triggered_l1_plus_priority(1, 0.5));
-        assert!(runner.enqueue(id_ver, true));
+        assert!(runner.enqueue(id_ver));
         assert!(matches!(
             runner.pending[&id_ver].priority,
             CompactionPriority::L1Plus { file_gc: true, .. }
         ));
 
         *shard.compaction_priority.wl() = None;
-        assert!(runner.enqueue(id_ver, false));
+        assert!(runner.enqueue(id_ver));
         assert!(!runner.pending.contains_key(&id_ver));
+        assert!(!runner.enqueue(id_ver));
         assert!(!shard.has_compaction_priority());
-
-        assert!(runner.enqueue(id_ver, true));
-        assert!(matches!(
-            runner.pending[&id_ver].priority,
-            CompactionPriority::TrimOverBound
-        ));
     }
 
     #[test]
@@ -10560,7 +10539,7 @@ mod tests {
                 score: 2.0,
                 is_manual: true,
             });
-            assert!(runner.enqueue(shard.id_ver(), false));
+            assert!(runner.enqueue(shard.id_ver()));
             runner.pending.get_mut(&shard.id_ver()).unwrap().ready_at = Some(ready_at);
         }
         let mut next_retry = runner.schedule_pending_compaction();
@@ -10572,7 +10551,7 @@ mod tests {
             is_manual: true,
         });
         for _ in 0..3 {
-            next_retry = runner.schedule_after_notification(duplicate_id, next_retry, false);
+            next_retry = runner.schedule_after_notification(duplicate_id, next_retry);
             assert_eq!(next_retry, Some(deadline));
             assert_eq!(runner.pending[&retrying_id].priority.score(), 2.0);
             assert_eq!(
@@ -10584,7 +10563,7 @@ mod tests {
         let due = StdInstant::now();
         runner.pending.get_mut(&retrying_id).unwrap().ready_at = Some(due);
         assert_eq!(
-            runner.schedule_after_notification(duplicate_id, Some(due), false),
+            runner.schedule_after_notification(duplicate_id, Some(due)),
             None
         );
         assert_eq!(runner.running[&retrying_id].task.priority.score(), 3.0);
@@ -10611,7 +10590,7 @@ mod tests {
             let shard = engine.get_shard(id).unwrap();
             store_bool(&shard.initial_flushed, true);
             *shard.compaction_priority.wl() = Some(CompactionPriority::Major { score, is_manual });
-            runner.enqueue(shard.id_ver(), false);
+            runner.enqueue(shard.id_ver());
         }
         let a = IdVer::new(1, 1);
         let b = IdVer::new(2, 1);
@@ -10630,7 +10609,7 @@ mod tests {
             }
             let deadline = runner.pending[&a].ready_at.unwrap();
             assert!(deadline > StdInstant::now());
-            runner.enqueue(a, false);
+            runner.enqueue(a);
             if attempt == 1 {
                 // B gets the slot even though A still has higher priority.
                 runner.schedule_pending_compaction();
@@ -10654,12 +10633,12 @@ mod tests {
         let deadline = runner.pending[&a].ready_at.unwrap();
         assert!(deadline > StdInstant::now() + Duration::from_secs(140));
         assert!(deadline <= StdInstant::now() + Duration::from_secs(300));
-        runner.enqueue(a, false);
+        runner.enqueue(a);
         assert_eq!(runner.schedule_pending_compaction(), Some(deadline));
 
         // B can use the slot while A waits. A then fails one more time and keeps
         // retrying at the slower cadence without another compaction notification.
-        runner.enqueue(b, false);
+        runner.enqueue(b);
         runner.schedule_pending_compaction();
         let task_id = runner.running[&b].task_id;
         runner.compaction_finished(
@@ -10748,7 +10727,7 @@ mod tests {
             };
             assert_eq!(runner.schedule_pending_compaction(), Some(next_send));
             set_priority(task_id as f64 + 2.0, 1);
-            assert!(runner.enqueue(id_ver, false));
+            assert!(runner.enqueue(id_ver));
             task = runner.pending.remove(&id_ver).unwrap();
             assert_eq!(task.priority.score(), task_id as f64 + 2.0);
             assert_eq!(task.ready_at, Some(next_send));
@@ -10770,11 +10749,11 @@ mod tests {
         let cooldown = retry.ready_at.unwrap();
         let score = retry.priority.score();
         assert!(cooldown > StdInstant::now() + Duration::from_secs(140));
-        assert!(!runner.enqueue(id_ver, false));
+        assert!(!runner.enqueue(id_ver));
         assert_eq!(runner.schedule_pending_compaction(), Some(cooldown));
 
         set_priority(score, 2);
-        assert!(runner.enqueue(id_ver, false));
+        assert!(runner.enqueue(id_ver));
         let replacement = &runner.pending[&id_ver];
         assert!(replacement.retry_route.is_none());
         assert!(replacement.backoff.is_none());

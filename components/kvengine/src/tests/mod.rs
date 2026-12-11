@@ -248,7 +248,7 @@ fn test_destroy_range() {
                 break;
             }
             if Shard::ready_to_destroy_range(&del_prefixes, &data).unwrap() {
-                engine.trigger_compact(shard.id_ver());
+                engine.refresh_shard_states(&shard);
             }
             thread::sleep(Duration::from_millis(100));
         }

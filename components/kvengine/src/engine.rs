@@ -1596,10 +1596,10 @@ impl EngineCore {
     fn notify_compaction_runner(&self, shard: &Shard, had_priority: bool) {
         if shard.ready_to_compact() && shard.has_compaction_priority() {
             fail::fail_point!("before_engine_trigger_compact", |_| ());
-            self.send_compact_msg(CompactMsg::Recheck(shard.id_ver()));
-        } else if had_priority {
-            self.send_compact_msg(CompactMsg::Recheck(shard.id_ver()));
+        } else if !had_priority {
+            return;
         }
+        self.trigger_compact(shard.id_ver());
     }
 
     /// Replace the configured route used for subsequent compaction attempts.
@@ -1633,8 +1633,7 @@ impl EngineCore {
             .map(|shard| load_bool(&shard.compacting))
     }
 
-    /// Ask the runner to schedule the shard, discovering work on a priority
-    /// cache miss.
+    /// Update the runner's pending work using the shard's cached priority.
     pub fn trigger_compact(&self, id_ver: IdVer) {
         self.send_compact_msg(CompactMsg::Trigger(id_ver));
     }

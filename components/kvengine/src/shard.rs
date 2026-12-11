@@ -1782,7 +1782,7 @@ impl Shard {
         }
     }
 
-    pub(crate) fn refresh_compaction_priority(&self) {
+    fn refresh_compaction_priority(&self) {
         let data = self.get_data();
 
         // unconverted L0 to columnar has the highest priority. In merging state, only

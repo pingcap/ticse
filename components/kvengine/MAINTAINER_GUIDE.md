@@ -1027,9 +1027,8 @@ Why:
 ### 15.1 Compaction Runner
 
 - Compaction is driven by a background runner consuming CompactMsg.
-- Refresh notifications recheck cached priority. Explicit triggers can discover
-  work on a cache miss.
-- Compaction priority is tracked in shard state.
+- The runner schedules from the shard's cached priority. Callers that need to
+  discover newly eligible work refresh shard state before scheduling.
 
 Why:
 

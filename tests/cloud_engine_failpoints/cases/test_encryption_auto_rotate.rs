@@ -205,7 +205,7 @@ fn test_destroy_range_clears_encrypted_keyspace_before_consecutive_merges() {
                 let Some(shard) = engine.get_shard(region) else {
                     return false;
                 };
-                engine.trigger_compact(shard.id_ver());
+                engine.refresh_shard_states(&shard);
                 shard.get_del_prefixes().is_empty()
                     && !shard.is_encrypted()
                     && [
@@ -361,7 +361,7 @@ fn test_destroy_range_recovers_past_old_encrypted_switch_memtable() {
     destroy_keyspace_range(&client, cluster.get_store_id(node), &start, &end);
     assert!(try_wait(
         || {
-            engine.trigger_compact(shard.id_ver());
+            engine.refresh_shard_states(&shard);
             !shard.is_encrypted() && shard.get_del_prefixes().is_empty()
         },
         30,
