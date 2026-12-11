@@ -105,10 +105,18 @@ impl FilledReads {
 /// file range and retries. The operation must resume or safely repeat its
 /// last step. Other operation errors propagate immediately.
 pub async fn with_not_ready_retry<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
-    let mut not_ready = match operation() {
-        Err(Error::NotReady(not_ready)) => not_ready,
-        result => return result,
-    };
+    match operation() {
+        Err(Error::NotReady(not_ready)) => retry_not_ready(not_ready, operation).await,
+        result => result,
+    }
+}
+
+/// Fills a range from an operation that already returned a miss, then retries
+/// the interrupted step.
+pub(crate) async fn retry_not_ready<T>(
+    mut not_ready: FileRange,
+    mut operation: impl FnMut() -> Result<T>,
+) -> Result<T> {
     let mut reads = FilledReads::default();
     loop {
         reads.load_range(not_ready).await?;

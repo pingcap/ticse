@@ -657,9 +657,9 @@ Why:
 - A row cursor remembers an unfinished `next` across cache misses, including
   misses resolving a blob after the merge already advanced. Calling `next`
   again resumes the interrupted key, version, or value read in place. Seek,
-  rewind and range positioning supersede that step and count entries they
-  revisit on retry. Filled ranges live through the operation even when IA
-  bypasses cache admission.
+  rewind and range positioning supersede that step. Async row navigation
+  releases replay data after each table navigation or value read, even when
+  the visibility scan crosses many blocks without finding a visible row.
 - Raw table consumers, including streaming compaction, can retry one primitive
   in place. Heap merge collects root-key matches in heap-index order and advances
   them in reverse, keeping unfinished indices across a miss. Concat commits a
@@ -674,10 +674,10 @@ Why:
 
 ### 9.4 Range Reuse
 
-- A monotonic `set_range` reuses cursors only when the captured memtable's
-  started version is no newer than the iterator's completed-write checkpoint.
-  Otherwise every source is sought again, including sources at EOF. No
-  separate writable-memtable probe is needed.
+- A monotonic `set_range` reuses cursors only after completed positioning
+  and when the captured memtable's started version is no newer than the
+  iterator's completed-write checkpoint. Otherwise every source is sought
+  again, including sources at EOF.
 - Sample completion **before** each full seek/rewind, and only advance the
   checkpoint when all sources are repositioned. Sampling start, or sampling
   completion after seeking, can certify an in-flight batch whose later writes

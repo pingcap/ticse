@@ -721,6 +721,7 @@ impl SnapAccessCore {
             val: table::Value::new(),
             skipped_tombstones: 0,
             pending_next: None,
+            range_reusable: false,
             inner: self.new_table_iterator(cf, reversed, fill_cache, None),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -756,6 +757,7 @@ impl SnapAccessCore {
             val: table::Value::new(),
             skipped_tombstones: 0,
             pending_next: None,
+            range_reusable: false,
             inner: self.new_table_iterator(cf, reversed, fill_cache, None),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -788,6 +790,7 @@ impl SnapAccessCore {
             val: table::Value::new(),
             skipped_tombstones: 0,
             pending_next: None,
+            range_reusable: false,
             inner: self.new_mem_table_iterator(cf, reversed),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -833,6 +836,7 @@ impl SnapAccessCore {
             val: table::Value::new(),
             skipped_tombstones: 0,
             pending_next: None,
+            range_reusable: false,
             inner: self.new_delta_write_iterator(since_ts),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -1797,6 +1801,7 @@ impl SnapAccessCore {
             val: table::Value::new(),
             skipped_tombstones: 0,
             pending_next: None,
+            range_reusable: false,
             inner: merge_iter,
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -3408,6 +3413,8 @@ pub struct Iterator {
     val: table::Value,
     skipped_tombstones: usize,
     pending_next: Option<PendingNext>,
+    // A partial seek or rewind can leave different sources at different keys.
+    range_reusable: bool,
     pub(crate) inner: Box<dyn table::Iterator>,
     is_blob_value_record: bool,
     iter_stats: IterStats,
@@ -3492,45 +3499,74 @@ impl Iterator {
     /// Advances to the next visible entry, resuming in place after a cache
     /// miss.
     pub fn next(&mut self) -> table::Result<()> {
-        let mut pending = if let Some(pending) = self.pending_next.take() {
-            pending
-        } else {
-            if !self.valid() {
+        self.advance_next(false)
+    }
+
+    /// Fills missing ranges one navigation step at a time.
+    pub async fn next_async(&mut self) -> table::Result<()> {
+        loop {
+            let not_ready = match self.next() {
+                Err(table::Error::NotReady(not_ready)) => not_ready,
+                result => return result,
+            };
+            table::retry_not_ready(not_ready, || self.advance_next(true))
+                .await
+                .inspect_err(|_| {
+                    self.pending_next = None;
+                    self.range_reusable = false;
+                })?;
+            if self.pending_next.is_none() {
                 return Ok(());
             }
-            self.val = table::Value::new();
-            let step = if self.all_versions {
-                NextStep::OlderVersion
-            } else {
-                NextStep::NextKey
-            };
-            PendingNext {
-                step,
-                started: Some(Instant::now()),
-            }
+        }
+    }
+
+    fn advance_next(&mut self, single_step: bool) -> table::Result<()> {
+        let Some(mut progress) = self.begin_next() else {
+            return Ok(());
         };
 
-        let result = self.advance_to_visible(&mut pending);
-        if matches!(result, Err(table::Error::NotReady(_))) {
-            self.pending_next = Some(pending);
-            return result;
-        }
-        result?;
-        if let Some(started) = pending.started {
-            ENGINE_SEEK_DURATION_STATIC
-                .next
-                .observe(duration_to_sec(started.saturating_elapsed()));
+        let result = if single_step {
+            self.advance_to_visible_step(&mut progress)
+        } else {
+            self.advance_to_visible(&mut progress).map(|()| true)
+        };
+        match result {
+            Ok(true) => {
+                if let Some(started) = progress.started {
+                    ENGINE_SEEK_DURATION_STATIC
+                        .next
+                        .observe(duration_to_sec(started.saturating_elapsed()));
+                }
+            }
+            Ok(false) => self.pending_next = Some(progress),
+            Err(err) => {
+                if matches!(err, table::Error::NotReady(_)) {
+                    self.pending_next = Some(progress);
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
 
-    /// Fills missing ranges until the next visible entry or end of scan.
-    pub async fn next_async(&mut self) -> table::Result<()> {
-        table::with_not_ready_retry(|| self.next())
-            .await
-            .inspect_err(|_| {
-                self.pending_next = None;
-            })
+    fn begin_next(&mut self) -> Option<PendingNext> {
+        if let Some(progress) = self.pending_next.take() {
+            return Some(progress);
+        }
+        if !self.valid() {
+            return None;
+        }
+        self.val = table::Value::new();
+        let step = if self.all_versions {
+            NextStep::OlderVersion
+        } else {
+            NextStep::NextKey
+        };
+        Some(PendingNext {
+            step,
+            started: Some(Instant::now()),
+        })
     }
 
     fn update_item(&mut self) -> table::Result<()> {
@@ -3576,76 +3612,155 @@ impl Iterator {
         })
     }
 
-    fn advance_to_visible(&mut self, progress: &mut PendingNext) -> table::Result<()> {
+    async fn parse_item_async(&mut self) -> table::Result<()> {
+        let mut progress = PendingNext {
+            step: NextStep::CheckVisibility,
+            started: None,
+        };
         loop {
-            progress.step = match progress.step {
-                NextStep::OlderVersion => {
-                    if self.inner.next_version_with_stats(&mut self.iter_stats)?
-                        && !table::is_deleted(self.inner.meta())
-                    {
-                        progress.started = None;
-                        NextStep::ReadValue
-                    } else {
-                        NextStep::NextKey
-                    }
-                }
-                NextStep::NextKey => {
-                    self.inner.next_with_stats(&mut self.iter_stats)?;
-                    NextStep::CheckVisibility
-                }
-                NextStep::CheckVisibility => {
-                    if self.is_inner_key_over_bound() {
-                        self.owned_blob = None;
-                        self.val = table::Value::new();
-                        return Ok(());
-                    }
-                    if self.inner.version() > self.read_ts {
-                        self.met_newer_ts = true;
-                        NextStep::FindVisibleVersion
-                    } else if table::is_deleted(self.inner.meta()) {
-                        self.skipped_tombstones += 1;
-                        NextStep::NextKey
-                    } else {
-                        NextStep::ReadValue
-                    }
-                }
-                NextStep::FindVisibleVersion => loop {
-                    if !self.inner.next_version_with_stats(&mut self.iter_stats)? {
-                        break NextStep::NextKey;
-                    }
-                    if self.inner.version() <= self.read_ts {
-                        break NextStep::CheckVisibility;
-                    }
-                },
-                NextStep::ReadValue => return self.update_item(),
+            let not_ready = match self.advance_to_visible(&mut progress) {
+                Err(table::Error::NotReady(not_ready)) => not_ready,
+                result => return result,
             };
+            if table::retry_not_ready(not_ready, || self.advance_to_visible_step(&mut progress))
+                .await?
+            {
+                return Ok(());
+            }
         }
+    }
+
+    fn advance_to_visible(&mut self, progress: &mut PendingNext) -> table::Result<()> {
+        while !self.advance_to_visible_step(progress)? {}
+        Ok(())
+    }
+
+    // A completed step no longer needs the reads replayed to finish it. Even
+    // when finding a visible version, yield after each table navigation call.
+    fn advance_to_visible_step(&mut self, progress: &mut PendingNext) -> table::Result<bool> {
+        progress.step = match progress.step {
+            NextStep::OlderVersion => {
+                if self.inner.next_version_with_stats(&mut self.iter_stats)?
+                    && !table::is_deleted(self.inner.meta())
+                {
+                    progress.started = None;
+                    NextStep::ReadValue
+                } else {
+                    NextStep::NextKey
+                }
+            }
+            NextStep::NextKey => {
+                self.inner.next_with_stats(&mut self.iter_stats)?;
+                NextStep::CheckVisibility
+            }
+            NextStep::CheckVisibility => {
+                if self.is_inner_key_over_bound() {
+                    self.owned_blob = None;
+                    self.val = table::Value::new();
+                    return Ok(true);
+                }
+                if self.inner.version() > self.read_ts {
+                    self.met_newer_ts = true;
+                    NextStep::FindVisibleVersion
+                } else if table::is_deleted(self.inner.meta()) {
+                    self.skipped_tombstones += 1;
+                    NextStep::NextKey
+                } else {
+                    NextStep::ReadValue
+                }
+            }
+            NextStep::FindVisibleVersion => {
+                if !self.inner.next_version_with_stats(&mut self.iter_stats)? {
+                    NextStep::NextKey
+                } else if self.inner.version() <= self.read_ts {
+                    NextStep::CheckVisibility
+                } else {
+                    NextStep::FindVisibleVersion
+                }
+            }
+            NextStep::ReadValue => {
+                self.update_item()?;
+                return Ok(true);
+            }
+        };
+        Ok(false)
+    }
+
+    fn begin_position(&mut self) {
+        self.pending_next = None;
+        self.val = table::Value::new();
+        // Keep the bounds for seek and rewind while invalidating range reuse.
+        self.range_reusable = false;
     }
 
     fn position_at(&mut self, key: Option<&[u8]>) -> table::Result<()> {
         let timer = Instant::now();
-        self.pending_next = None;
-        self.val = table::Value::new();
+        self.begin_position();
         let completed_version = self
             .data
             .get_writable_mem_table()
             .get_write_completed_version();
 
-        let (inner_lower_bound, inner_upper_bound) = self.current_inner_range_owned();
-        if let Some(key) = key.filter(|key| key.len() > self.data.inner_key_off) {
-            self.inner.seek(InnerKey::from_outer_key(key))?;
-        } else {
-            self.inner.rewind()?;
+        let (lower, upper) = self.current_inner_range_owned();
+        self.position_inner(self.seek_target(key))?;
+        self.skip_upper_bound(upper.as_ref())?;
+        if let Some(target) = self.range_seek_target(lower.as_ref(), upper.as_ref()) {
+            self.position_inner(Some(target))?;
+            if self.reversed {
+                self.skip_upper_bound(upper.as_ref())?;
+            }
+        }
+        self.parse_item()?;
+        self.finish_seek(completed_version, timer);
+        Ok(())
+    }
+
+    async fn position_at_async(&mut self, key: Option<&[u8]>) -> table::Result<()> {
+        let timer = Instant::now();
+        self.begin_position();
+        let completed_version = self
+            .data
+            .get_writable_mem_table()
+            .get_write_completed_version();
+
+        let (lower, upper) = self.current_inner_range_owned();
+        self.position_inner_async(self.seek_target(key)).await?;
+        self.skip_upper_bound_async(upper.as_ref()).await?;
+        if let Some(target) = self.range_seek_target(lower.as_ref(), upper.as_ref()) {
+            self.position_inner_async(Some(target)).await?;
+            if self.reversed {
+                self.skip_upper_bound_async(upper.as_ref()).await?;
+            }
+        }
+        self.parse_item_async().await?;
+        self.finish_seek(completed_version, timer);
+        Ok(())
+    }
+
+    fn seek_target<'a>(&self, key: Option<&'a [u8]>) -> Option<InnerKey<'a>> {
+        key.filter(|key| key.len() > self.data.inner_key_off)
+            .map(InnerKey::from_outer_key)
+    }
+
+    fn position_inner(&mut self, key: Option<InnerKey<'_>>) -> table::Result<()> {
+        match key {
+            Some(key) => self.inner.seek(key)?,
+            None => self.inner.rewind()?,
         }
         self.record_inner_kv();
-        self.clamp_cursor_to_bounds(inner_lower_bound.as_ref(), inner_upper_bound.as_ref())?;
-        self.parse_item()?;
-        self.seek_version = completed_version;
+        Ok(())
+    }
 
+    async fn position_inner_async(&mut self, key: Option<InnerKey<'_>>) -> table::Result<()> {
+        table::with_not_ready_retry(|| self.position_inner(key)).await
+    }
+
+    fn finish_seek(&mut self, completed_version: SnapVersion, timer: Instant) {
+        self.seek_version = completed_version;
+        self.range_reusable = true;
         ENGINE_SEEK_DURATION_STATIC
             .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
-        Ok(())
     }
 
     fn current_inner_range(&self) -> (InnerKey<'_>, InnerKey<'_>) {
@@ -3664,31 +3779,36 @@ impl Iterator {
         }
     }
 
-    fn clamp_cursor_to_bounds(
-        &mut self,
-        inner_lower_bound: InnerKey<'_>,
-        inner_upper_bound: InnerKey<'_>,
-    ) -> crate::table::Result<()> {
-        // The upper bound is exclusive.
-        if self.inner.valid() && self.inner.key() == inner_upper_bound {
+    fn skip_upper_bound(&mut self, upper: InnerKey<'_>) -> table::Result<()> {
+        if self.inner.valid() && self.inner.key() == upper {
             self.inner.next_with_stats(&mut self.iter_stats)?;
         }
-        if !self.inner.valid() {
-            return Ok(());
-        }
-        if self.reversed {
-            if self.inner.key() >= inner_upper_bound {
-                self.inner.seek(inner_upper_bound)?;
-                self.record_inner_kv();
-                if self.inner.valid() && self.inner.key() == inner_upper_bound {
-                    self.inner.next_with_stats(&mut self.iter_stats)?;
-                }
-            }
-        } else if self.inner.key() < inner_lower_bound {
-            self.inner.seek(inner_lower_bound)?;
-            self.record_inner_kv();
+        Ok(())
+    }
+
+    async fn skip_upper_bound_async(&mut self, upper: InnerKey<'_>) -> table::Result<()> {
+        // After a partial next, keep advancing even if a child now reports
+        // a different key. The bound check must run only before the step.
+        if self.inner.valid() && self.inner.key() == upper {
+            table::with_not_ready_retry(|| self.inner.next_with_stats(&mut self.iter_stats))
+                .await?;
         }
         Ok(())
+    }
+
+    fn range_seek_target<'a>(
+        &self,
+        lower: InnerKey<'a>,
+        upper: InnerKey<'a>,
+    ) -> Option<InnerKey<'a>> {
+        if !self.inner.valid() {
+            return None;
+        }
+        if self.reversed {
+            (self.inner.key() > upper).then_some(upper)
+        } else {
+            (self.inner.key() < lower).then_some(lower)
+        }
     }
 
     pub fn set_all_versions(&mut self, all_versions: bool) {
@@ -3705,94 +3825,71 @@ impl Iterator {
         outer_lower_bound_include: Bytes,
         outer_upper_bound_exclude: Bytes,
     ) -> crate::table::Result<bool> {
-        // A partially advanced merge cannot be reused for a monotonic range.
-        if self.pending_next.take().is_some() {
-            self.range = None;
+        let range =
+            self.clamped_inner_range(&outer_lower_bound_include, &outer_upper_bound_exclude);
+        let target = self.prepare_range(range.0.as_ref(), range.1.as_ref());
+        let seeked = target.is_some();
+        if let Some((key, completed_version)) = target {
+            self.position_inner(Some(key))?;
+            self.seek_version = completed_version;
         }
-        self.val = table::Value::new();
-        // Restrict the iterator range to the snapshot bounds, it's important to
-        // ensure the iterator is within the snapshot range.
-        // Own the clamped bounds before mutating the iterator, avoiding reference
-        // count contention on the snapshot's shared outer bounds.
-        let range = (
-            OwnedInnerKey::from(std::cmp::max(
-                self.data.inner_start(),
-                InnerKey::from_outer_key(&outer_lower_bound_include),
-            )),
-            OwnedInnerKey::from(std::cmp::min(
-                self.data.inner_end(),
-                InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
-            )),
-        );
-        self.position_in_range(range).inspect_err(|err| {
-            // A miss can leave only some children positioned. Force a full seek
-            // on the next range, including when its bounds are monotonic.
-            if matches!(err, table::Error::NotReady(_)) {
-                self.range = None;
-            }
-        })
+        if self.reversed {
+            self.skip_upper_bound(range.1.as_ref())?;
+        }
+        self.range = Some(range);
+        self.parse_item()?;
+        self.range_reusable = true;
+        Ok(seeked)
     }
 
-    /// A retried range must reposition all sources, even for monotonic bounds.
+    /// Positions in the half-open range, filling missing data for each step.
     pub async fn set_range_async(&mut self, lower: Bytes, upper: Bytes) -> table::Result<bool> {
-        table::with_not_ready_retry(|| self.set_range(lower.clone(), upper.clone())).await
+        let range = self.clamped_inner_range(&lower, &upper);
+        let target = self.prepare_range(range.0.as_ref(), range.1.as_ref());
+        let seeked = target.is_some();
+        if let Some((key, completed_version)) = target {
+            self.position_inner_async(Some(key)).await?;
+            self.seek_version = completed_version;
+        }
+        if self.reversed {
+            self.skip_upper_bound_async(range.1.as_ref()).await?;
+        }
+        self.range = Some(range);
+        self.parse_item_async().await?;
+        self.range_reusable = true;
+        Ok(seeked)
     }
 
-    #[allow(clippy::collapsible_else_if)]
-    fn position_in_range(&mut self, range: (OwnedInnerKey, OwnedInnerKey)) -> table::Result<bool> {
-        let (inner_lower_bound, inner_upper_bound) = (range.0.as_ref(), range.1.as_ref());
-        let mut seeked = false;
+    fn clamped_inner_range(&self, lower: &[u8], upper: &[u8]) -> (OwnedInnerKey, OwnedInnerKey) {
+        // Own the bounds without contending on the snapshot's shared bounds.
+        (
+            std::cmp::max(self.data.inner_start(), InnerKey::from_outer_key(lower)).into(),
+            std::cmp::min(self.data.inner_end(), InnerKey::from_outer_end_key(upper)).into(),
+        )
+    }
+
+    fn prepare_range<'a>(
+        &mut self,
+        lower: InnerKey<'a>,
+        upper: InnerKey<'a>,
+    ) -> Option<(InnerKey<'a>, SnapVersion)> {
         // Sample completion before positioning any source. A batch that is still
         // applying must not become a reusable cursor checkpoint.
         let memtable = self.data.get_writable_mem_table();
         let completed_version = memtable.get_write_completed_version();
         let has_newer_write = memtable.has_write_started_after(self.seek_version);
-        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound) && !has_newer_write {
-            // With no newer write, EOF remains final and positioned children
-            // can be reused subject to the new bounds.
-            if self.inner.valid() {
-                if self.reversed {
-                    // If the new inner_upper_bound is greater than the current key, we can
-                    // continue to use the current key to iterate backward, avoid the seek.
-                    if self.inner.key() > inner_upper_bound {
-                        self.inner.seek(inner_upper_bound)?;
-                        self.record_inner_kv();
-                        seeked = true;
-                    }
-                    // the upper bound is exclusive, so we need to skip the current key.
-                    if self.inner.key() == inner_upper_bound {
-                        self.inner.next_with_stats(&mut self.iter_stats)?;
-                    }
-                } else {
-                    // If the new inner_lower_bound is greater than or equal to the current key,
-                    // we can continue to use the current key to iterate forward, avoid the seek.
-                    if self.inner.key() < inner_lower_bound {
-                        self.inner.seek(inner_lower_bound)?;
-                        self.record_inner_kv();
-                        seeked = true;
-                    }
-                }
-            }
+        let can_reuse = self.range_reusable
+            && self.pending_next.is_none()
+            && self.is_reset_monotonic_range(lower, upper)
+            && !has_newer_write;
+        let target = if can_reuse {
+            // With no newer write, EOF remains final.
+            self.range_seek_target(lower, upper)
         } else {
-            // always seek if not reset monotonic range.
-            if self.reversed {
-                self.inner.seek(inner_upper_bound)?;
-                self.record_inner_kv();
-                if self.inner.valid() && self.inner.key() == inner_upper_bound {
-                    self.inner.next_with_stats(&mut self.iter_stats)?;
-                }
-            } else {
-                self.inner.seek(inner_lower_bound)?;
-                self.record_inner_kv();
-            }
-            seeked = true;
-        }
-        if seeked {
-            self.seek_version = completed_version;
-        }
-        self.range = Some(range);
-        self.parse_item()?;
-        Ok(seeked)
+            Some(if self.reversed { upper } else { lower })
+        };
+        self.begin_position();
+        target.map(|key| (key, completed_version))
     }
 
     /// Positions at the given key or the next visible key in scan order.
@@ -3800,9 +3897,9 @@ impl Iterator {
         self.position_at(Some(key))
     }
 
-    /// Replays the original seek target after filling a missing file range.
+    /// Positions at the given key or next visible key, filling missing data.
     pub async fn seek_async(&mut self, key: &[u8]) -> table::Result<()> {
-        table::with_not_ready_retry(|| self.seek(key)).await
+        self.position_at_async(Some(key)).await
     }
 
     /// Positions at the first visible entry in the current range and direction.
@@ -3810,9 +3907,9 @@ impl Iterator {
         self.position_at(None)
     }
 
-    /// Replays positioning at the start of the range after a cache miss.
+    /// Positions at the start of the current range, filling missing data.
     pub async fn rewind_async(&mut self) -> table::Result<()> {
-        table::with_not_ready_retry(|| self.rewind()).await
+        self.position_at_async(None).await
     }
 
     fn is_reset_monotonic_range(

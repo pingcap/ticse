@@ -416,8 +416,10 @@ fn test_row_iterator_repeated_next_resumes_at_unpublished_blob_version() {
     assert!(!iter.valid());
 }
 
-#[test]
-fn test_sync_set_range_retries_partially_positioned_merge() {
+#[rstest::rstest]
+#[case::set_range(false)]
+#[case::seek(true)]
+fn test_new_range_repositions_after_not_ready(#[case] seek: bool) {
     use crate::{EXTRA_CF, LOCK_CF, ShardCf, ShardCfBuilder, ShardDataBuilder, WRITE_CF};
 
     let (engine, _) = new_test_engine_opt(true, 256, "");
@@ -442,16 +444,17 @@ fn test_sync_set_range_retries_partially_positioned_merge() {
     iter.set_range(bound(1), bound(2)).unwrap();
     assert_eq!(iter.version(), 200);
 
-    // The memtable reaches key 4 before the SST seek misses. A retry must
-    // include the SST's newer version, even though the memtable is in range.
-    assert!(matches!(
-        iter.set_range(bound(4), bound(5)),
-        Err(crate::table::Error::NotReady(_))
-    ));
-    block_on(crate::table::with_not_ready_retry(|| {
-        iter.set_range(bound(4), bound(5))
-    }))
-    .unwrap();
+    // The memtable reaches key 4 before the SST seek misses. The range
+    // change must include the SST's newer version.
+    let result = if seek {
+        iter.seek(&kb.i_to_outer_key(4))
+    } else {
+        iter.set_range(bound(4), bound(5)).map(|_| ())
+    };
+    assert!(matches!(result, Err(crate::table::Error::NotReady(_))));
+    assert!(!iter.valid());
+
+    assert!(block_on(iter.set_range_async(bound(4), bound(5))).unwrap());
     assert_eq!(iter.key(), kb.i_to_outer_key(4));
     assert_eq!(iter.version(), 100);
 }
@@ -495,6 +498,174 @@ fn test_row_iterator_missing_ia_blob_returns_fill_error() {
     let err = block_on(iter.next_async()).unwrap_err();
     assert!(matches!(err, crate::table::Error::Io(_)), "{:?}", err);
     assert!(!iter.valid());
+}
+
+#[rstest::rstest]
+#[case::forward(false)]
+#[case::reverse(true)]
+fn test_row_iterator_releases_completed_cold_block_fills(#[case] reversed: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use bytes::Bytes;
+
+    use crate::{
+        EXTRA_CF, LOCK_CF, ShardCf, ShardCfBuilder, ShardDataBuilder, WRITE_CF,
+        table::{
+            BIT_DELETE, ChecksumType, LZ4_COMPRESSION, Result, Value,
+            file::{FileMmapGuard, MmapData},
+            sstable::Builder,
+        },
+    };
+
+    struct ColdFile {
+        inner: InMemFile,
+        live_fills: Arc<AtomicUsize>,
+        fills: AtomicUsize,
+    }
+
+    struct Fill {
+        data: Bytes,
+        live_fills: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for Fill {
+        fn as_ref(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for Fill {
+        fn drop(&mut self) {
+            self.live_fills.fetch_sub(1, Relaxed);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl File for ColdFile {
+        fn id(&self) -> u64 {
+            self.inner.id()
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        fn is_sync(&self) -> bool {
+            false
+        }
+
+        fn read(&self, off: u64, len: usize) -> Result<Bytes> {
+            self.inner.read(off, len)
+        }
+
+        async fn read_async(&self, off: u64, len: usize) -> Result<Bytes> {
+            let data = self.inner.read_async(off, len).await?;
+            // Decompression owns its output independently. No previous raw
+            // fill should still be live when loading the next block.
+            assert_eq!(self.live_fills.fetch_add(1, Relaxed), 0);
+            self.fills.fetch_add(1, Relaxed);
+            Ok(Bytes::from_owner(Fill {
+                data,
+                live_fills: self.live_fills.clone(),
+            }))
+        }
+
+        fn read_at(&self, buf: &mut [u8], off: u64) -> Result<()> {
+            self.inner.read_at(buf, off)
+        }
+
+        fn read_table_meta(&self, off: u64, len: usize) -> Result<Bytes> {
+            self.inner.read_table_meta(off, len)
+        }
+
+        fn mmap(&self) -> Result<MmapData> {
+            self.inner.mmap()
+        }
+
+        fn mmap2(&self) -> Result<Bytes> {
+            self.inner.mmap2()
+        }
+
+        async fn mmap_range(&self, off: u64, len: usize) -> Result<(Bytes, FileMmapGuard)> {
+            self.inner.mmap_range(off, len).await
+        }
+
+        fn storage_class(&self) -> schema::schema::StorageClass {
+            self.inner.storage_class()
+        }
+
+        fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+            self
+        }
+    }
+
+    let (engine, _) = new_test_engine_opt(true, 256, "");
+    let kb = engine.key_builder();
+    let mut builder = Builder::new(101, 256, LZ4_COMPRESSION, 0, ChecksumType::Crc32, None);
+    for i in 0..=22 {
+        let key = kb.i_to_inner_key(i);
+        let meta = if (1..=10).contains(&i) || (12..=21).contains(&i) {
+            BIT_DELETE
+        } else {
+            0
+        };
+        let payload = [i as u8; 180];
+        let val = Value::new_with_meta_version(meta, 10, 0, &payload);
+        builder.add(key.as_ref(), &val, None).unwrap();
+    }
+    let mut bytes = Vec::new();
+    builder.finish(0, &mut bytes).unwrap();
+    let file = Arc::new(ColdFile {
+        inner: InMemFile::new_async_only(101, Bytes::from(bytes)),
+        live_fills: Arc::new(AtomicUsize::new(0)),
+        fills: AtomicUsize::new(0),
+    });
+    let cold = SsTable::new(
+        file.clone(),
+        BlockCache::None,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap();
+    let mut cf = ShardCfBuilder::new(WRITE_CF);
+    cf.add_table(cold, 1);
+    let shard = engine.get_shard(1).unwrap();
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    shard.set_data(data.build());
+    let snap = shard.new_snap_access();
+    let mut iter = snap.new_iterator(WRITE_CF, reversed, false, Some(20), false);
+
+    block_on(async {
+        let first_tombstone = if reversed { 21 } else { 1 };
+        let last = if reversed { 0 } else { 22 };
+        let check_scan = |iter: &mut crate::read::Iterator, key, max_keys| {
+            assert!(iter.valid());
+            assert_eq!(iter.key(), kb.i_to_outer_key(key));
+            assert_eq!(iter.take_skipped_tombstones(), 10);
+            assert!(iter.take_iter_stats().keys <= max_keys);
+            assert_eq!(file.live_fills.load(Relaxed), 0);
+            assert!(file.fills.swap(0, Relaxed) > 1);
+        };
+
+        iter.seek_async(&kb.i_to_outer_key(first_tombstone))
+            .await
+            .unwrap();
+        check_scan(&mut iter, 11, 11);
+        iter.next_async().await.unwrap();
+        check_scan(&mut iter, last, 11);
+
+        let (lower, upper) = if reversed { (11, 22) } else { (1, 12) };
+        iter.set_range_async(
+            kb.i_to_outer_key(lower).into(),
+            kb.i_to_outer_key(upper).into(),
+        )
+        .await
+        .unwrap();
+        check_scan(&mut iter, 11, 12);
+        iter.rewind_async().await.unwrap();
+        // Rewind may touch a block outside the range before clamping.
+        check_scan(&mut iter, 11, 13);
+    });
 }
 
 pub(crate) fn open_ia_file_from_sst(t: &SsTable, mgr: IaManager) -> IaFile {
