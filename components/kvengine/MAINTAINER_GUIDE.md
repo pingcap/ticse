@@ -674,10 +674,10 @@ Why:
 
 ### 9.4 Range Reuse
 
-- A monotonic `set_range` reuses cursors only after completed positioning
-  and when the captured memtable's started version is no newer than the
-  iterator's completed-write checkpoint. Otherwise every source is sought
-  again, including sources at EOF.
+- Only the `Positioned` row cursor state permits reuse. A monotonic
+  `set_range` can reuse it when the memtable's started version is no newer
+  than the iterator's completed-write checkpoint. Otherwise every source
+  is sought again, including sources at EOF.
 - Sample completion **before** each full seek/rewind, and only advance the
   checkpoint when all sources are repositioned. Sampling start, or sampling
   completion after seeking, can certify an in-flight batch whose later writes

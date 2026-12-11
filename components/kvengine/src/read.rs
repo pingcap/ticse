@@ -720,8 +720,7 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
-            pending_next: None,
-            range_reusable: false,
+            cursor_state: CursorState::NeedsPosition,
             inner: self.new_table_iterator(cf, reversed, fill_cache, None),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -756,8 +755,7 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
-            pending_next: None,
-            range_reusable: false,
+            cursor_state: CursorState::NeedsPosition,
             inner: self.new_table_iterator(cf, reversed, fill_cache, None),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -789,8 +787,7 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
-            pending_next: None,
-            range_reusable: false,
+            cursor_state: CursorState::NeedsPosition,
             inner: self.new_mem_table_iterator(cf, reversed),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -835,8 +832,7 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
-            pending_next: None,
-            range_reusable: false,
+            cursor_state: CursorState::NeedsPosition,
             inner: self.new_delta_write_iterator(since_ts),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -1800,8 +1796,7 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
-            pending_next: None,
-            range_reusable: false,
+            cursor_state: CursorState::NeedsPosition,
             inner: merge_iter,
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -3399,6 +3394,14 @@ struct PendingNext {
     started: Option<Instant>,
 }
 
+enum CursorState {
+    // The sources need positioning before they can be reused for a new range.
+    NeedsPosition,
+    // The child cursors are positioned consistently, including at EOF.
+    Positioned,
+    Advancing(PendingNext),
+}
+
 /// MVCC scan cursor. A cache miss from `next` can be retried by calling
 /// `next` again. Discard the cursor on a terminal read or fill error.
 pub struct Iterator {
@@ -3412,9 +3415,7 @@ pub struct Iterator {
     pub(crate) key: BytesMut,
     val: table::Value,
     skipped_tombstones: usize,
-    pending_next: Option<PendingNext>,
-    // A partial seek or rewind can leave different sources at different keys.
-    range_reusable: bool,
+    cursor_state: CursorState,
     pub(crate) inner: Box<dyn table::Iterator>,
     is_blob_value_record: bool,
     iter_stats: IterStats,
@@ -3511,11 +3512,8 @@ impl Iterator {
             };
             table::retry_not_ready(not_ready, || self.advance_next(true))
                 .await
-                .inspect_err(|_| {
-                    self.pending_next = None;
-                    self.range_reusable = false;
-                })?;
-            if self.pending_next.is_none() {
+                .inspect_err(|_| self.invalidate_position())?;
+            if !matches!(self.cursor_state, CursorState::Advancing(_)) {
                 return Ok(());
             }
         }
@@ -3531,42 +3529,44 @@ impl Iterator {
         } else {
             self.advance_to_visible(&mut progress).map(|()| true)
         };
-        match result {
+        match &result {
             Ok(true) => {
+                self.finish_position(None);
                 if let Some(started) = progress.started {
                     ENGINE_SEEK_DURATION_STATIC
                         .next
                         .observe(duration_to_sec(started.saturating_elapsed()));
                 }
             }
-            Ok(false) => self.pending_next = Some(progress),
-            Err(err) => {
-                if matches!(err, table::Error::NotReady(_)) {
-                    self.pending_next = Some(progress);
-                }
-                return Err(err);
+            Ok(false) | Err(table::Error::NotReady(_)) => {
+                self.cursor_state = CursorState::Advancing(progress);
             }
+            Err(_) => self.invalidate_position(),
         }
-        Ok(())
+        result.map(|_| ())
     }
 
     fn begin_next(&mut self) -> Option<PendingNext> {
-        if let Some(progress) = self.pending_next.take() {
-            return Some(progress);
+        match std::mem::replace(&mut self.cursor_state, CursorState::NeedsPosition) {
+            CursorState::Advancing(progress) => Some(progress),
+            CursorState::Positioned if self.valid() => {
+                self.val = table::Value::new();
+                let step = if self.all_versions {
+                    NextStep::OlderVersion
+                } else {
+                    NextStep::NextKey
+                };
+                Some(PendingNext {
+                    step,
+                    started: Some(Instant::now()),
+                })
+            }
+            state => {
+                // A no-op at EOF keeps the cursor eligible for range reuse.
+                self.cursor_state = state;
+                None
+            }
         }
-        if !self.valid() {
-            return None;
-        }
-        self.val = table::Value::new();
-        let step = if self.all_versions {
-            NextStep::OlderVersion
-        } else {
-            NextStep::NextKey
-        };
-        Some(PendingNext {
-            step,
-            started: Some(Instant::now()),
-        })
     }
 
     fn update_item(&mut self) -> table::Result<()> {
@@ -3686,16 +3686,22 @@ impl Iterator {
         Ok(false)
     }
 
-    fn begin_position(&mut self) {
-        self.pending_next = None;
+    fn invalidate_position(&mut self) {
         self.val = table::Value::new();
         // Keep the bounds for seek and rewind while invalidating range reuse.
-        self.range_reusable = false;
+        self.cursor_state = CursorState::NeedsPosition;
+    }
+
+    fn finish_position(&mut self, seek_version: Option<SnapVersion>) {
+        if let Some(seek_version) = seek_version {
+            self.seek_version = seek_version;
+        }
+        self.cursor_state = CursorState::Positioned;
     }
 
     fn position_at(&mut self, key: Option<&[u8]>) -> table::Result<()> {
         let timer = Instant::now();
-        self.begin_position();
+        self.invalidate_position();
         let completed_version = self
             .data
             .get_writable_mem_table()
@@ -3717,7 +3723,7 @@ impl Iterator {
 
     async fn position_at_async(&mut self, key: Option<&[u8]>) -> table::Result<()> {
         let timer = Instant::now();
-        self.begin_position();
+        self.invalidate_position();
         let completed_version = self
             .data
             .get_writable_mem_table()
@@ -3756,8 +3762,7 @@ impl Iterator {
     }
 
     fn finish_seek(&mut self, completed_version: SnapVersion, timer: Instant) {
-        self.seek_version = completed_version;
-        self.range_reusable = true;
+        self.finish_position(Some(completed_version));
         ENGINE_SEEK_DURATION_STATIC
             .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
@@ -3827,37 +3832,41 @@ impl Iterator {
     ) -> crate::table::Result<bool> {
         let range =
             self.clamped_inner_range(&outer_lower_bound_include, &outer_upper_bound_exclude);
-        let target = self.prepare_range(range.0.as_ref(), range.1.as_ref());
-        let seeked = target.is_some();
-        if let Some((key, completed_version)) = target {
+        let seek_version = if let Some((key, completed_version)) =
+            self.prepare_range(range.0.as_ref(), range.1.as_ref())
+        {
             self.position_inner(Some(key))?;
-            self.seek_version = completed_version;
-        }
+            Some(completed_version)
+        } else {
+            None
+        };
         if self.reversed {
             self.skip_upper_bound(range.1.as_ref())?;
         }
         self.range = Some(range);
         self.parse_item()?;
-        self.range_reusable = true;
-        Ok(seeked)
+        self.finish_position(seek_version);
+        Ok(seek_version.is_some())
     }
 
     /// Positions in the half-open range, filling missing data for each step.
     pub async fn set_range_async(&mut self, lower: Bytes, upper: Bytes) -> table::Result<bool> {
         let range = self.clamped_inner_range(&lower, &upper);
-        let target = self.prepare_range(range.0.as_ref(), range.1.as_ref());
-        let seeked = target.is_some();
-        if let Some((key, completed_version)) = target {
+        let seek_version = if let Some((key, completed_version)) =
+            self.prepare_range(range.0.as_ref(), range.1.as_ref())
+        {
             self.position_inner_async(Some(key)).await?;
-            self.seek_version = completed_version;
-        }
+            Some(completed_version)
+        } else {
+            None
+        };
         if self.reversed {
             self.skip_upper_bound_async(range.1.as_ref()).await?;
         }
         self.range = Some(range);
         self.parse_item_async().await?;
-        self.range_reusable = true;
-        Ok(seeked)
+        self.finish_position(seek_version);
+        Ok(seek_version.is_some())
     }
 
     fn clamped_inner_range(&self, lower: &[u8], upper: &[u8]) -> (OwnedInnerKey, OwnedInnerKey) {
@@ -3878,8 +3887,7 @@ impl Iterator {
         let memtable = self.data.get_writable_mem_table();
         let completed_version = memtable.get_write_completed_version();
         let has_newer_write = memtable.has_write_started_after(self.seek_version);
-        let can_reuse = self.range_reusable
-            && self.pending_next.is_none()
+        let can_reuse = matches!(self.cursor_state, CursorState::Positioned)
             && self.is_reset_monotonic_range(lower, upper)
             && !has_newer_write;
         let target = if can_reuse {
@@ -3888,7 +3896,7 @@ impl Iterator {
         } else {
             Some(if self.reversed { upper } else { lower })
         };
-        self.begin_position();
+        self.invalidate_position();
         target.map(|key| (key, completed_version))
     }
 

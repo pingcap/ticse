@@ -493,10 +493,16 @@ fn test_row_iterator_missing_ia_blob_returns_fill_error() {
         crate::dfs::Options::default().with_type(crate::dfs::FileType::Blob),
     ))
     .unwrap();
-    block_on(iter.rewind_async()).unwrap();
+    let kb = engine.key_builder();
+    let bound = |key| kb.i_to_outer_key(key).into();
+    block_on(iter.set_range_async(bound(1), bound(2))).unwrap();
     assert_eq!(iter.val().unwrap(), b"current");
     let err = block_on(iter.next_async()).unwrap_err();
     assert!(matches!(err, crate::table::Error::Io(_)), "{:?}", err);
+    assert!(!iter.valid());
+
+    // A terminal fill error abandons next and requires full repositioning.
+    assert!(block_on(iter.set_range_async(bound(2), bound(3))).unwrap());
     assert!(!iter.valid());
 }
 
