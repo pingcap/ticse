@@ -62,7 +62,7 @@ use crate::{
     EXTRA_CF,
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
-        NoRemoteCompactorAvailable, RemoteCompaction, RemoteCompactorIsBusy, TableError,
+        RemoteCompaction, RemoteCompactorIsBusy, TableError,
     },
     Iterator, LOCK_CF, WRITE_CF,
     compaction::prefetch::StreamedInputs,
@@ -320,13 +320,9 @@ fn tracked_index_layouts_from_request_or_legacy_schema(
 
 struct CompactionExecution {
     priority: CompactionPriority,
-    retry_route: Option<RetryRoute>,
-    outcome: Cell<Option<CompactionRouteOutcome>>,
-}
-
-pub(crate) enum CompactionRouteOutcome {
-    RemoteFailure(RemoteCompactor),
-    LocalFallback,
+    // Assigned by CompactRunner before the attempt starts. None means local.
+    destination: Option<RemoteCompactor>,
+    failed_remote: Cell<Option<RemoteCompactor>>,
 }
 
 tokio::task_local! {
@@ -417,28 +413,20 @@ impl CompactionClient {
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
         #[cfg(debug_assertions)]
         req.debug_assert_input_files_match_inputs();
-        let route = BACKGROUND_COMPACTION
-            .try_with(|execution| execution.retry_route.clone())
-            .ok()
-            .filter(|route| !self.for_restore && !matches!(route, Some(RetryRoute::Local)));
-        if let Some(route) = route {
-            let preferred = match &route {
-                Some(RetryRoute::Remote { preferred }) => preferred.as_ref(),
-                _ => None,
-            };
-            if let Some(result) = self.remote_compact(&req, preferred).await {
-                return result;
+        let remote = if self.for_restore {
+            None
+        } else {
+            BACKGROUND_COMPACTION
+                .try_with(|execution| execution.destination.clone())
+                .ok()
+                .flatten()
+        };
+        if let Some(remote) = remote {
+            let result = self.remote_compact(&req, &remote.remote_url).await;
+            if result.is_err() {
+                BACKGROUND_COMPACTION.with(|execution| execution.failed_remote.set(Some(remote)));
             }
-            if route.is_some() {
-                if !self.allow_fallback_local {
-                    return Err(NoRemoteCompactorAvailable);
-                }
-                BACKGROUND_COMPACTION.with(|execution| {
-                    execution
-                        .outcome
-                        .set(Some(CompactionRouteOutcome::LocalFallback));
-                });
-            }
+            return result;
         }
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
             Some(
@@ -478,77 +466,34 @@ impl CompactionClient {
         local_compact(&ctx).await
     }
 
-    fn has_remote_compactor(&self) -> bool {
-        self.remote_compactors.lock().unwrap().has_eligible()
-    }
-
     async fn remote_compact(
         &self,
         comp_req: &CompactionRequest,
-        preferred: Option<&RemoteCompactor>,
-    ) -> Option<Result<pb::ChangeSet>> {
-        if !self.has_remote_compactor() {
-            return None;
-        }
-        let mut body = Some(serde_json::to_string(comp_req).unwrap());
-        let start_time = Instant::now_coarse();
+        remote_url: &str,
+    ) -> Result<pb::ChangeSet> {
+        let body_str = serde_json::to_string(&comp_req).unwrap();
+        let req = hyper::Request::builder()
+            .method(hyper::Method::POST)
+            .uri(remote_url)
+            .header("content-type", "application/json")
+            .body(hyper::Body::from(body_str))?;
         let tag = ShardTag::from_comp_req(comp_req);
-        // HttpClient's request future submits on first poll. Hold the registry
-        // lock through that poll so a route change cannot slip between selection
-        // and submission.
-        let submission = std::future::poll_fn(|cx| {
-            use std::task::Poll;
-
-            let mut routes = self.remote_compactors.lock().unwrap();
-            let Some(remote) = routes.select(preferred) else {
-                return Poll::Ready(None);
-            };
-            let request = match hyper::Request::builder()
-                .method(hyper::Method::POST)
-                .uri(remote.remote_url.as_str())
-                .header("content-type", "application/json")
-                .body(hyper::Body::from(body.take().unwrap()))
-            {
-                Ok(request) => request,
-                Err(error) => return Poll::Ready(Some(Err(error.into()))),
-            };
-            let mut response = self.client.as_ref().unwrap().request(request);
-            Poll::Ready(Some(Ok((remote, response.as_mut().poll(cx), response))))
-        })
-        .await?;
-        let (remote, submitted, response) = match submission {
-            Ok(submission) => submission,
-            Err(error) => return Some(Err(error)),
-        };
-        let remote_url = &remote.remote_url;
         debug!("{} send request to remote compactor", tag);
-        let result = async {
-            let response = match submitted {
-                std::task::Poll::Ready(response) => response,
-                std::task::Poll::Pending => response.await,
-            }?;
-            let status = response.status();
-            info!("{} got response from remote compactor", tag;
-                "status" => ?status, "takes" => ?start_time.saturating_elapsed(), "url" => ?remote_url);
-            let body = hyper::body::to_bytes(response.into_body()).await?;
-            if !status.is_success() {
-                let err_msg = String::from_utf8_lossy(body.chunk()).to_string();
-                return Err(decode_remote_compaction_error(status, err_msg, remote_url));
-            }
-            let mut cs = pb::ChangeSet::new();
-            cs.merge_from_bytes(&body)
-                .map_err(|err| RemoteCompaction(err.to_string()))?;
-            Ok(cs)
+        let start_time = Instant::now_coarse();
+        let response = self.client.as_ref().unwrap().request(req).await?;
+        let status = response.status();
+        info!("{} got response from remote compactor", tag;
+            "status" => ?status, "takes" => ?start_time.saturating_elapsed(), "url" => ?remote_url);
+        let body = hyper::body::to_bytes(response.into_body()).await?;
+        if !status.is_success() {
+            let err_msg = String::from_utf8_lossy(body.chunk()).to_string();
+            return Err(decode_remote_compaction_error(status, err_msg, remote_url));
         }
-        .await;
-        if result.is_err() {
-            BACKGROUND_COMPACTION.with(|execution| {
-                execution
-                    .outcome
-                    .set(Some(CompactionRouteOutcome::RemoteFailure(remote)));
-            });
+        let mut cs = pb::ChangeSet::new();
+        if let Err(err) = cs.merge_from_bytes(&body) {
+            return Err(RemoteCompaction(err.to_string()));
         }
-        Some(result)
+        Ok(cs)
     }
 }
 
@@ -9311,7 +9256,7 @@ pub(crate) enum CompactMsg {
         id_ver: IdVer,
         // This variant is too large(256 bytes). Box it to reduce size.
         result: Box<Option<Result<pb::ChangeSet>>>,
-        outcome: Option<CompactionRouteOutcome>,
+        failed_remote: Option<RemoteCompactor>,
     },
 
     /// The compaction change set is applied to the engine, so the shard is
@@ -9353,7 +9298,6 @@ fn compaction_retry_cooldown() -> Duration {
     Duration::from_millis(rand::thread_rng().gen_range(150_000..=300_000))
 }
 
-#[derive(Clone)]
 enum RetryRoute {
     Remote { preferred: Option<RemoteCompactor> },
     Local,
@@ -9504,8 +9448,8 @@ impl CompactRunner {
                     task_id,
                     id_ver,
                     result,
-                    outcome,
-                } => self.compaction_finished(id_ver, task_id, *result, outcome),
+                    failed_remote,
+                } => self.compaction_finished(id_ver, task_id, *result, failed_remote),
 
                 CompactMsg::Applied(id_ver) => self.compaction_applied(id_ver),
 
@@ -9610,15 +9554,27 @@ impl CompactRunner {
         Some((shard, priority))
     }
 
-    fn spawn_compaction(&mut self, shard: Arc<Shard>, task: CompactionTask) -> Option<StdInstant> {
+    fn spawn_compaction(
+        &mut self,
+        shard: Arc<Shard>,
+        mut task: CompactionTask,
+    ) -> Option<StdInstant> {
         let id_ver = shard.id_ver();
-        if matches!(&task.retry_route, Some(RetryRoute::Remote { .. }))
-            && !self.engine.comp_client.allow_fallback_local
-            && !self.engine.comp_client.has_remote_compactor()
-        {
-            return Some(self.defer_remote_compaction(id_ver, task));
-        }
-        let retry_route = task.retry_route.clone();
+        let client = &self.engine.comp_client;
+        let destination = match &task.retry_route {
+            None => client.select_remote_compactor(None),
+            Some(RetryRoute::Local) => None,
+            Some(RetryRoute::Remote { preferred }) => {
+                match client.select_remote_compactor(preferred.as_ref()) {
+                    Some(remote) => Some(remote),
+                    None if client.allow_fallback_local => {
+                        task.retry_route = Some(RetryRoute::Local);
+                        None
+                    }
+                    None => return Some(self.defer_remote_compaction(id_ver, task)),
+                }
+            }
+        };
         let priority = task.priority.clone();
         self.task_id += 1;
         let task_id = self.task_id;
@@ -9636,8 +9592,8 @@ impl CompactRunner {
                 tikv_util::set_current_region(id_ver.id);
                 let execution = CompactionExecution {
                     priority,
-                    retry_route,
-                    outcome: Cell::new(None),
+                    destination,
+                    failed_remote: Cell::new(None),
                 };
                 BACKGROUND_COMPACTION
                     .scope(execution, async {
@@ -9650,13 +9606,13 @@ impl CompactRunner {
                         } else {
                             None
                         };
-                        let outcome =
-                            BACKGROUND_COMPACTION.with(|execution| execution.outcome.take());
+                        let failed_remote =
+                            BACKGROUND_COMPACTION.with(|execution| execution.failed_remote.take());
                         engine.send_compact_msg(CompactMsg::Finish {
                             task_id,
                             id_ver,
                             result: Box::new(result),
-                            outcome,
+                            failed_remote,
                         });
                     })
                     .await;
@@ -9669,7 +9625,7 @@ impl CompactRunner {
         id_ver: IdVer,
         task_id: u64,
         result: Option<Result<pb::ChangeSet>>,
-        outcome: Option<CompactionRouteOutcome>,
+        failed_remote: Option<RemoteCompactor>,
     ) {
         let tag = ShardTag::new(self.engine.get_engine_id(), id_ver);
         let Entry::Occupied(entry) = self.running.entry(id_ver) else {
@@ -9682,7 +9638,7 @@ impl CompactRunner {
             );
             return;
         }
-        let mut running = entry.remove();
+        let running = entry.remove();
         if running.obsolete {
             info!(
                 "shard {} discard obsolete compaction result {:?}",
@@ -9691,14 +9647,6 @@ impl CompactRunner {
             return;
         }
 
-        let failed_remote = match outcome {
-            Some(CompactionRouteOutcome::RemoteFailure(remote)) => Some(remote),
-            Some(CompactionRouteOutcome::LocalFallback) => {
-                running.task.retry_route = Some(RetryRoute::Local);
-                None
-            }
-            None => None,
-        };
         let need_reset_compacting = match (result, failed_remote) {
             (Some(Ok(resp)), _) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
@@ -9717,17 +9665,6 @@ impl CompactRunner {
                 self.engine.handle_compact_response(resp);
                 self.notified.insert(id_ver);
                 false
-            }
-            (Some(Err(NoRemoteCompactorAvailable)), _) => {
-                if let Some((_, priority)) = self.eligible_operation(id_ver, false) {
-                    if running.task.priority.same_operation(&priority) {
-                        running.task.priority = priority;
-                        self.defer_remote_compaction(id_ver, running.task);
-                    } else {
-                        self.enqueue(id_ver, false);
-                    }
-                }
-                true
             }
             (Some(Err(FallbackLocalCompactorDisabled)), _) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
@@ -10434,8 +10371,10 @@ mod tests {
         server_task.abort();
     }
 
-    #[test]
-    fn test_dispatched_remote_retry_uses_replacement_route() {
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_spawned_attempt_keeps_assigned_remote_route(#[case] is_retry: bool) {
         use hyper::{
             Body, Response, Server,
             service::{make_service_fn, service_fn},
@@ -10487,9 +10426,11 @@ mod tests {
         });
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
         let mut task = CompactionTask::new(priority);
-        task.retry_route = Some(RetryRoute::Remote {
-            preferred: Some(RemoteCompactor::new(retired, true)),
-        });
+        if is_retry {
+            task.retry_route = Some(RetryRoute::Remote {
+                preferred: Some(RemoteCompactor::new(retired, true)),
+            });
+        }
         assert_eq!(runner.spawn_compaction(shard, task), None);
         assert!(runner.is_full());
         engine
@@ -10498,83 +10439,9 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(
             requests.recv_timeout(Duration::from_secs(10)).unwrap(),
-            "/replacement"
+            "/retired"
         );
         server.abort();
-    }
-
-    #[rstest]
-    #[case(false)]
-    #[case(true)]
-    fn test_remote_retry_route_removed_during_preparation(#[case] allow_fallback_local: bool) {
-        let (engine, _) =
-            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
-                opts.num_compactors = 1;
-                opts.allow_fallback_local = allow_fallback_local;
-            });
-        let shard = engine.get_shard(1).unwrap();
-        store_bool(&shard.initial_flushed, true);
-        let id_ver = shard.id_ver();
-        let priority = CompactionPriority::Major {
-            score: 2.0,
-            is_manual: true,
-        };
-        *shard.compaction_priority.wl() = Some(priority.clone());
-        let mut task = CompactionTask::new(priority.clone());
-        let url = "http://retired/compact";
-        engine.comp_client.add_remote_compactor(url.into());
-        task.retry_route = Some(RetryRoute::Remote {
-            preferred: Some(RemoteCompactor::new(url.into(), false)),
-        });
-        let mut backoff = compaction_backoff();
-        backoff.next_delay().unwrap();
-        task.backoff = Some(backoff);
-
-        let (_tx, rx) = tikv_util::mpsc::unbounded();
-        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
-        let retry_route = task.retry_route.clone();
-        runner.running.insert(
-            id_ver,
-            RunningCompaction {
-                task_id: 1,
-                obsolete: false,
-                task,
-            },
-        );
-        assert!(engine.comp_client.remove_registered_compactor(url));
-
-        let mut req = empty_compaction_request();
-        req.compaction_tp = CompactionType::Major(MajorCompaction::default());
-        let (result, outcome) = engine
-            .fs
-            .get_runtime()
-            .block_on(BACKGROUND_COMPACTION.scope(
-                CompactionExecution {
-                    priority,
-                    retry_route,
-                    outcome: Cell::new(None),
-                },
-                async {
-                    let result = engine.comp_client.compact(req).await;
-                    let outcome = BACKGROUND_COMPACTION.with(|execution| execution.outcome.take());
-                    (result, outcome)
-                },
-            ));
-        if allow_fallback_local {
-            assert!(matches!(
-                outcome,
-                Some(CompactionRouteOutcome::LocalFallback)
-            ));
-            assert!(result.unwrap().has_major_compaction());
-            return;
-        }
-        assert!(outcome.is_none());
-        assert!(matches!(result, Err(NoRemoteCompactorAvailable)));
-        runner.compaction_finished(id_ver, 1, Some(result), outcome);
-        assert!(!runner.is_full());
-        let task = &runner.pending[&id_ver];
-        assert_eq!(task.backoff.as_ref().unwrap().current_attempts(), 1);
-        assert!(task.ready_at.unwrap() > StdInstant::now() + Duration::from_secs(140));
     }
 
     #[rstest]
@@ -10839,12 +10706,7 @@ mod tests {
             } else {
                 (RemoteCompactorIsBusy("busy".into()), Some(remote.clone()))
             };
-            runner.compaction_finished(
-                id_ver,
-                task_id,
-                Some(Err(error)),
-                failed_remote.map(CompactionRouteOutcome::RemoteFailure),
-            );
+            runner.compaction_finished(id_ver, task_id, Some(Err(error)), failed_remote);
             assert!(!runner.is_full());
             if task_id == 6 {
                 break;
@@ -10948,12 +10810,7 @@ mod tests {
                 Some(_) if busy => RemoteCompactorIsBusy("busy".into()),
                 Some(_) => RemoteCompaction("temporary failure".into()),
             };
-            runner.compaction_finished(
-                id_ver,
-                task_id,
-                Some(Err(error)),
-                worker.cloned().map(CompactionRouteOutcome::RemoteFailure),
-            );
+            runner.compaction_finished(id_ver, task_id, Some(Err(error)), worker.cloned());
             task = runner.pending.remove(&id_ver).unwrap();
             let urls = engine.comp_client.get_remote_compactors();
             assert!(urls.contains(&b.remote_url));
@@ -10988,13 +10845,16 @@ mod tests {
         let (_tx, rx) = tikv_util::mpsc::unbounded();
         let mut runner = CompactRunner::new(engine.engine.clone(), rx);
         let remote = RemoteCompactor::new("http://worker/compact".into(), false);
+        engine
+            .comp_client
+            .add_remote_compactor(remote.remote_url.clone());
         let error = if incompatible {
             IncompatibleRemoteCompactor {
                 url: remote.remote_url.clone(),
                 msg: "unsupported".into(),
             }
         } else {
-            RemoteCompactorIsBusy("busy".into())
+            RemoteCompaction("worker unavailable".into())
         };
         runner.running.insert(
             id_ver,
@@ -11005,12 +10865,12 @@ mod tests {
             },
         );
         runner.task_id = 1;
-        runner.compaction_finished(
-            id_ver,
-            1,
-            Some(Err(error)),
-            Some(CompactionRouteOutcome::RemoteFailure(remote)),
+        assert!(
+            engine
+                .comp_client
+                .remove_registered_compactor(&remote.remote_url)
         );
+        runner.compaction_finished(id_ver, 1, Some(Err(error)), Some(remote));
         assert!(!runner.is_full());
         if !incompatible {
             // No eligible worker remains at the retry deadline.
@@ -11025,17 +10885,15 @@ mod tests {
             assert_eq!(next_wakeup, None);
             assert!(!runner.pending.contains_key(&id_ver));
             let task_id = runner.running[&id_ver].task_id;
-            assert!(
-                matches!(
-                    runner.running[&id_ver].task.retry_route,
-                    Some(RetryRoute::Local)
-                ) == incompatible
-            );
+            assert!(matches!(
+                runner.running[&id_ver].task.retry_route,
+                Some(RetryRoute::Local)
+            ));
             runner.compaction_finished(
                 id_ver,
                 task_id,
                 Some(Err(Error::DfsError(dfs::Error::NotExists(100)))),
-                (!incompatible).then_some(CompactionRouteOutcome::LocalFallback),
+                None,
             );
             let retry = &runner.pending[&id_ver];
             assert!(matches!(retry.retry_route, Some(RetryRoute::Local)));

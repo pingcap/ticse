@@ -1102,9 +1102,10 @@ Fallback behavior:
   Retryable failures after the fifth retry use a jittered 150–300 second
   cooldown, so an idle shard can recover without a peer tick. A remote retry
   awaiting a compatible worker also uses this cooldown when fallback is disabled.
-- Waiting retries hold no running slot. Dispatch rebuilds inputs and selects an
-  eligible endpoint at HTTP submission. Route changes leave submitted requests
-  in flight.
+- Waiting retries hold no running slot. The runner chooses local execution or
+  an eligible endpoint when it spawns each attempt. Request preparation and
+  submission use that destination. If a worker scales in after spawn, a
+  retryable failure returns to the runner for a new placement decision.
 - Restore compactions use the local executor, including when the restore engine
   has a remote URL and local fallback is disabled.
 - A registered worker can be removed after three ordinary failures on the same
