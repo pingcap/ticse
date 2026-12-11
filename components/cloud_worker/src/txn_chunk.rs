@@ -20,7 +20,7 @@ use crate::{
     error::Result,
     metrics::UPLOAD_REJECTIONS_COUNTER_VEC,
     server::Context,
-    worker_limiter::{Permit, WorkerLimiter},
+    worker_limiter::{Permit, PermitError, WorkerLimiter},
 };
 pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
 
@@ -131,8 +131,9 @@ async fn acquire_permit(
         match tokio::time::timeout(limiter.wait_timeout(), limiter.acquire_permit(keyspace_id))
             .await
         {
-            Ok(Some(permit)) => return Ok(permit),
-            Ok(None) => "queue_full",
+            Ok(Ok(permit)) => return Ok(permit),
+            Ok(Err(PermitError::Closed)) => "draining",
+            Ok(Err(PermitError::QueueFull)) => "queue_full",
             Err(_) => "wait_timeout",
         };
     UPLOAD_REJECTIONS_COUNTER_VEC
@@ -332,8 +333,8 @@ mod tests {
             limiter
                 .acquire_permit(keyspace_id)
                 .now_or_never()
-                .flatten()
                 .expect("configured capacity must be immediately available")
+                .unwrap()
         };
         let first = acquire(1);
         let second = acquire(1);
@@ -351,7 +352,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(6)).await;
         drop(first);
         let global_holder = match futures::poll!(&mut global_waiter) {
-            Poll::Ready(Some(permit)) => permit,
+            Poll::Ready(Ok(permit)) => permit,
             _ => panic!("the earlier global waiter must receive the released slot"),
         };
         assert!(futures::poll!(&mut waiter).is_pending());
@@ -375,7 +376,7 @@ mod tests {
         for keyspace_id in [1, 1, 3, 3] {
             let mut acquire = Box::pin(limiter.acquire_permit(keyspace_id));
             match futures::poll!(&mut acquire) {
-                Poll::Ready(Some(permit)) => recovered.push(permit),
+                Poll::Ready(Ok(permit)) => recovered.push(permit),
                 _ => panic!("timeout must return every partially acquired permit"),
             }
         }

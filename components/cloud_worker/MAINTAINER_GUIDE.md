@@ -106,7 +106,7 @@ Main steps (rough order):
    - One for heavy worker tasks (`worker-server`).
    - One for HTTP serving (`hyper-server`).
    - The split prevents hyper from being blocked by long tasks.
-2. Create a `RunningController` to manage shutdown.
+2. Create one `WorkerLifecycle` for admission, drain, and maintenance shutdown.
 3. Initialize DFS client (`S3Fs`) from config.
 4. Initialize caches and helpers.
    - block cache, columnar meta cache, meta file cache.
@@ -138,10 +138,26 @@ Design rationale:
   or to keep background loops simple.
 
 Shutdown behavior:
-- A oneshot is used to break the hyper loop.
-- `RunningController` stops background loops.
-- Replication worker is stopped and joined.
-- Shutdown can be forced in tests (random). 
+- Normal termination irreversibly closes common admission before stopping
+  services: `Accepting -> Draining -> Drained`. `/readyz` then returns 503;
+  HTTP dispatch rejects requests after authorization, except `/healthz`,
+  `/metrics`, `/debug`, and `/debug/*`. `/healthz` remains 200 for liveness
+  compatibility. Permit waiters and pre-admission coprocessor, compaction, and
+  load-data uploads wake and reject. Compactor registration stops.
+- Drain counts execution ownership, not connections or semaphore occupancy:
+  detached snapshot preparation and compaction retain their guards, and
+  accepted txn-chunk uploads retain theirs while reading the body.
+  HTTP keep-alive and gRPC delegate requests cannot bypass closure.
+- Keep transports, fair-executor owner, IO runtimes, memory owners and resource
+  metering alive until accepted work drains, then gracefully finish HTTP
+  responses before stopping services. Dropping the fair owner earlier cancels
+  accepted requests. Drain has no timeout; forced termination needs recovery.
+- The same lifecycle closes native BR maintenance, local GC, and compactor
+  registration; their interval waits wake on closure without counting idle
+  maintenance as accepted work. An owner-only guard closes the lifecycle on
+  drop or startup unwind; dropping shared handles does not close it.
+  Replication worker is stopped and joined. The test-only force path may
+  interrupt work instead of draining.
 
 --------------------------------------------------------------------------
 ## Configuration Model (Conceptual)
@@ -266,7 +282,8 @@ Design rationale:
 Design rationale:
 - Keyspace fairness is required for multi-tenant environments.
 - Vector-index compaction is CPU heavy and must not queue long.
-- Use semaphores instead of queues to keep timeouts simple.
+- Use semaphores instead of queues to keep timeouts simple. Permit waits rejected
+  by drain report `draining`, not `queue_full`.
 
 ### Thread pools and runtime separation
 
@@ -365,8 +382,10 @@ OFF retains its existing stage-specific timeout responses and starts tracker
 accounting after snapshot construction. ON includes caller-polled snapshot work
 in request accounting.
 
-The service owner closes admission, cancels and drains tasks, stops the periodic
-maintenance thread, and joins YATP before Tokio and resource metering shut down.
+Normal worker shutdown drains common execution ownership before dropping the
+service owner. Its destructor closes pool admission, cancels any remaining tasks
+(including on forced shutdown), stops maintenance, and joins YATP before Tokio
+and resource metering shut down.
 Idle maintenance uses the existing shared queue/metric cleanup intervals without
 TiKV's automatic scaling manager. Request handles cannot submit after owner
 shutdown. Snapshot draining has no hard time bound: neither per-chunk S3 timeouts
@@ -455,7 +474,8 @@ Key metrics:
 - `tikv_worker_remote_cop_prefetch_duration_seconds`
 - `tikv_worker_remote_cop_request_duration_seconds`
 - Request and failure metrics use bounded top-level request types and
-  stage-oriented reasons; pre-admission classification only reads `Request::tp`.
+  stage-oriented reasons. Whole HTTP coprocessor requests rejected by drain
+  before decoding count once as `unknown`/`failure` with reason `draining`.
 - Fair-execution cancellation uses failure reason `cancelled`, separate from
   `process_error`. Execution and HTTP cancellation share one atomic decision
   for the terminal outcome and failure reason. The first recorded result wins,
@@ -510,6 +530,12 @@ which then proxies a request back to TiKV.
 6. Worker constructs snapshot using those deltas.
 7. Worker executes coprocessor locally.
 8. Worker returns gRPC response.
+
+The gRPC path retains its completion-queue execution policy. A common lifecycle
+guard spans delegate execution and response bookkeeping; requests arriving after
+closure are rejected with `UNAVAILABLE` while accepted work drains.
+Synchronous store lookup or execution can still delay rejection on a busy
+completion queue.
 
 ### Why this path exists
 
@@ -1192,7 +1218,7 @@ when IA (segment cache) is enabled.
 Behavior:
 - Runs in a dedicated thread.
 - Periodically invokes IA GC runner.
-- Stops when `RunningController` is stopped.
+- Stops when the worker lifecycle closes, including during its interval wait.
 
 Why a dedicated thread:
 - IA GC is independent from request handling.
@@ -1280,8 +1306,8 @@ Why these are local:
 
 The worker relies on `SecurityManager` for:
 - TLS settings; client certificates are optional during the HTTP handshake,
-  but presented certificates must be trusted. Only `GET /healthz` and
-  `GET /metrics` allow anonymous requests. Other routes, including profiling,
+  but presented certificates must be trusted. Only `GET /healthz`, `GET /readyz`
+  and `GET /metrics` allow anonymous requests. Other routes, including profiling,
   require a trusted client certificate and, when `cert_allowed_cn` is nonempty,
   an exact subject CN match. Authorization runs per request before dispatch.
 - Building HTTPS URIs for store status endpoints.
@@ -1550,7 +1576,7 @@ When touching this component, keep these principles in mind:
 - Keep request handlers thin and push heavy work to runtimes.
 - Preserve error mappings (500 vs 503) for client behavior.
 - Treat the meta file as authoritative for schema sync.
-- Keep long loops interruptible via `RunningController`.
+- Keep maintenance interval waits interruptible via `WorkerLifecycle` closure.
 
 If you need to add new subsystems:
 - Create a clear boundary in `server.rs`.
