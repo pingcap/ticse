@@ -9548,7 +9548,10 @@ impl CompactRunner {
             return None;
         }
         let priority = match shard.get_compaction_priority() {
-            None if discover => shard.discover_compaction_priority(),
+            None if discover => {
+                shard.refresh_compaction_priority();
+                shard.get_compaction_priority()
+            }
             priority => priority,
         }?;
         Some((shard, priority))
@@ -10498,6 +10501,35 @@ mod tests {
         assert_eq!(runner.running.len(), 2);
         assert!(runner.pending.contains_key(&delayed));
         assert!(runner.pending.contains_key(&IdVer::new(2, 1)));
+    }
+
+    #[test]
+    fn test_explicit_compaction_trigger_refreshes_only_on_cache_miss() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+        store_bool(&shard.initial_flushed, true);
+        shard.pending_ops.wl().trim_over_bound = true;
+
+        assert!(shard.try_set_file_gc_triggered_l1_plus_priority(1, 0.5));
+        assert!(runner.enqueue(id_ver, true));
+        assert!(matches!(
+            runner.pending[&id_ver].priority,
+            CompactionPriority::L1Plus { file_gc: true, .. }
+        ));
+
+        *shard.compaction_priority.wl() = None;
+        assert!(runner.enqueue(id_ver, false));
+        assert!(!runner.pending.contains_key(&id_ver));
+        assert!(!shard.has_compaction_priority());
+
+        assert!(runner.enqueue(id_ver, true));
+        assert!(matches!(
+            runner.pending[&id_ver].priority,
+            CompactionPriority::TrimOverBound
+        ));
     }
 
     #[test]

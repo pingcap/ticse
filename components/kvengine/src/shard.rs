@@ -1782,43 +1782,14 @@ impl Shard {
         }
     }
 
-    fn refresh_compaction_priority(&self) {
-        self.compute_compaction_priority(|priority| {
-            *self.compaction_priority.write().unwrap() = priority;
-        });
-    }
-
-    /// Discover work on a cache miss while preserving a concurrently installed
-    /// priority.
-    pub(crate) fn discover_compaction_priority(&self) -> Option<CompactionPriority> {
-        self.compute_compaction_priority(|candidate| {
-            self.cache_compaction_priority_if_missing(candidate)
-        })
-    }
-
-    fn cache_compaction_priority_if_missing(
-        &self,
-        candidate: Option<CompactionPriority>,
-    ) -> Option<CompactionPriority> {
-        let mut priority = self.compaction_priority.write().unwrap();
-        if priority.is_none() {
-            *priority = candidate;
-        }
-        priority.clone()
-    }
-
-    // Publish under the same pending-operations read lock used to choose the
-    // priority.
-    fn compute_compaction_priority<T>(
-        &self,
-        publish: impl FnOnce(Option<CompactionPriority>) -> T,
-    ) -> T {
+    pub(crate) fn refresh_compaction_priority(&self) {
         let data = self.get_data();
 
         // unconverted L0 to columnar has the highest priority. In merging state, only
         // L0 to columnar compaction is allowed.
         if let Some(l0_to_columnar) = self.check_l0_to_columnar_priority(&data) {
-            return publish(Some(l0_to_columnar));
+            *self.compaction_priority.write().unwrap() = Some(l0_to_columnar);
+            return;
         }
 
         let pending_ops = self.pending_ops.read().unwrap();
@@ -1836,10 +1807,11 @@ impl Shard {
                 //
                 // Prefer completing FTS incremental indexing first, then run major compaction.
                 if let Some(priority) = self.get_fts_incremental_update_priority(&data) {
-                    return publish(Some(priority));
+                    *self.compaction_priority.write().unwrap() = Some(priority);
+                    return;
                 }
             }
-            return publish(if !is_columnar {
+            *self.compaction_priority.write().unwrap() = if !is_columnar {
                 Some(CompactionPriority::Major {
                     score: 2.0,
                     is_manual: true,
@@ -1851,18 +1823,24 @@ impl Shard {
                     is_manual: true,
                     schema_version: data.schema_file.as_ref().unwrap().get_version(),
                 })
-            });
+            };
+            return;
         } else if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
             .expect("check destroy-range readiness")
         {
-            return publish(Some(CompactionPriority::DestroyRange));
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
+            return;
         } else if Self::ready_to_truncate_ts(&pending_ops.truncate_ts, &data) {
-            return publish(Some(CompactionPriority::TruncateTs));
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TruncateTs);
+            return;
         } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
-            return publish(Some(CompactionPriority::TrimOverBound));
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
+            return;
         }
         if let Some(priority) = self.get_col_or_vec_idx_compaction_high_priority(&data) {
-            return publish(Some(priority));
+            let mut lock = self.compaction_priority.write().unwrap();
+            *lock = Some(priority);
+            return;
         }
 
         let mut score = 0.0;
@@ -1878,11 +1856,13 @@ impl Shard {
             if !shard_bound.contains_bound(l0.data_bound()) {
                 // set highest priority for newly split L0.
                 score += 2.0;
-                return publish(Some(CompactionPriority::L0 {
+                let mut lock = self.compaction_priority.write().unwrap();
+                *lock = Some(CompactionPriority::L0 {
                     score,
                     size_triggered: false,
                     file_candidate: None,
-                }));
+                });
+                return;
             }
         }
         for cf in 0..NUM_CFS {
@@ -1942,7 +1922,9 @@ impl Shard {
             };
             handle_priority_none()
         });
-        publish(priority)
+
+        let mut lock = self.compaction_priority.write().unwrap();
+        *lock = priority;
     }
 
     fn check_l0_to_columnar_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
@@ -5884,23 +5866,6 @@ mod tests {
         shard.set_data(builder.build());
         shard.refresh_states();
         shard
-    }
-
-    #[test]
-    fn test_compaction_discovery_preserves_file_gc_priority() {
-        let (engine, _) = crate::test_engine::new_test_engine();
-        let shard = engine.get_shard(1).unwrap();
-        assert!(!shard.has_compaction_priority());
-
-        // File GC publishes after discovery reads the empty cache but before
-        // discovery can publish its own result.
-        assert!(shard.try_set_file_gc_triggered_l1_plus_priority(1, 0.5));
-        let priority =
-            shard.cache_compaction_priority_if_missing(Some(CompactionPriority::DestroyRange));
-        assert!(matches!(
-            priority,
-            Some(CompactionPriority::L1Plus { file_gc: true, .. })
-        ));
     }
 
     #[test]
