@@ -2281,6 +2281,11 @@ impl ConfigManager for ReadPoolConfigManager {
         );
         Ok(())
     }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // The config worker applies every change.
+        change.clone()
+    }
 }
 
 #[derive(Debug, Error)]

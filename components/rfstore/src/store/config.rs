@@ -576,6 +576,8 @@ pub struct Config {
     pub leader_transfer_max_log_lag: u64,
 
     // The lease provided by a successfully proposed and applied entry.
+    // Restart-only: each peer captures it in its `Lease` when created.
+    #[online_config(skip)]
     pub raft_store_max_leader_lease: ReadableDuration,
     // Check if leader lease will expire at `current_time + renew_leader_lease_advance_duration`.
     // It will be set to raft_store_max_leader_lease/4 by default.
@@ -755,6 +757,8 @@ pub struct Config {
     /// `0.0` disables discounting and preserves separate IA reporting; any
     /// non-zero value keeps the legacy discounted single-bucket accounting.
     // TODO: Deprecate this when metering no longer relies on it.
+    // Restart-only: the PD worker copies it at startup.
+    #[online_config(skip)]
     pub ia_kv_size_discount: f64,
 
     // Enable kv engine meta persist by diff. Default is false.
@@ -765,6 +769,8 @@ pub struct Config {
     pub kv_engine_meta_diff_rewrite_percent: usize,
 
     // When the storage size of a whole keyspace is smaller than this value, skip reporting.
+    // Restart-only: the PD worker copies it at startup.
+    #[online_config(skip)]
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
 
