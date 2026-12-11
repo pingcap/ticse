@@ -1537,7 +1537,9 @@ Key rfstore specific metrics.
 - Region heartbeats update region-level `tikv_store_size_bytes` and maintain
   the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
   exported storage-size samples.
-- IA storage-size samples always report the full IA KV size. The deprecated
+- PD heartbeats use a one-byte floor for IA and total KV size when the shard
+  storage class allows IA, so PD can identify those regions before they have
+  IA data. Local storage-size samples use the measured estimates. The deprecated
   `raftstore.ia-kv-size-discount` key remains parseable for configuration
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
