@@ -64,10 +64,35 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
         kvengine.set_block_cache_capacity(capacity.as_memory_size())?;
         Ok(())
     }
+
+    /// Returns an error if `dispatch` can not apply `change`. The values that
+    /// `dispatch` parses are checked by `TikvConfig::validate` beforehand.
+    fn check_change(&self, change: &ConfigChange) -> CfgResult<()> {
+        let resizes_block_cache = matches!(
+            change.get("block_cache"),
+            Some(ConfigValue::Module(block_cache)) if block_cache.contains_key("capacity")
+        );
+        let has_block_cache = || {
+            self.engine
+                .lock()
+                .unwrap()
+                .get_kvengine()
+                .and_then(|engine| engine.block_cache_capacity())
+                .is_some()
+        };
+        if resizes_block_cache && !has_block_cache() {
+            return Err(
+                "storage.block-cache.capacity can not be changed online without a block cache"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
+        self.check_change(&change)?;
         let committed = change
             .remove("committed_locks_allowed_origins")
             .map(String::from);
@@ -179,6 +204,14 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
         }
 
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // `dispatch` applies every change that passes these checks.
+        if self.check_change(change).is_err() {
+            return ConfigChange::new();
+        }
+        change.clone()
     }
 }
 
