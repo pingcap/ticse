@@ -89,6 +89,10 @@ impl RemoteCompactors {
             .collect()
     }
 
+    pub(crate) fn has_eligible(&self) -> bool {
+        !self.configured.remote_url.is_empty() || !self.registered.is_empty()
+    }
+
     /// Uses the preferred endpoint if it is still eligible, or rotates.
     pub(crate) fn select(
         &mut self,

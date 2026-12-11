@@ -1027,7 +1027,8 @@ Why:
 ### 15.1 Compaction Runner
 
 - Compaction is driven by a background runner consuming CompactMsg.
-- Messages include: Compact, Finish, Applied, Clear, Pause, UnblockKeyspace.
+- Refresh notifications recheck cached priority. Explicit triggers can discover
+  work on a cache miss.
 - Compaction priority is tracked in shard state.
 
 Why:
@@ -1102,8 +1103,10 @@ Fallback behavior:
   cooldown, so an idle shard can recover without a peer tick. A remote retry
   awaiting a compatible worker also uses this cooldown when fallback is disabled.
 - Waiting retries hold no running slot. Dispatch rebuilds inputs and selects an
-  eligible endpoint for remote retries. Route changes leave requests already
-  sent in flight.
+  eligible endpoint at HTTP submission. Route changes leave submitted requests
+  in flight.
+- Restore compactions use the local executor, including when the restore engine
+  has a remote URL and local fallback is disabled.
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
