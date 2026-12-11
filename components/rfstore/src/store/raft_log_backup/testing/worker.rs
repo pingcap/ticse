@@ -22,13 +22,14 @@ use tikv_util::worker::Worker;
 use crate::{
     RaftRouterReceiver,
     store::{
-        CasualMessage, PeerMsg, RaftState, RegionIdVer,
+        PeerMsg, RaftState, RegionIdVer,
         peer_storage::{write_engine_meta, write_peer_state, write_raft_state},
         raft_log_backup::{
             exporting::worker::{Scheduler, Task},
             format::{SegmentMeta, decode_region_block},
         },
         raw_end_key, raw_start_key,
+        rlog::{self, CustomRaftLogType},
     },
 };
 
@@ -89,16 +90,20 @@ impl Exporter {
         let mut updates = Vec::new();
         for _ in 0..expected_updates {
             let (region_id, message) = self.peers.recv_timeout(Duration::from_secs(3)).unwrap();
-            let PeerMsg::CasualMessage(CasualMessage::ProposeRaftLogBackupRegionState {
-                peer_id,
-                update,
-                callback,
-            }) = *message
-            else {
+            let PeerMsg::RaftCommand(command) = *message else {
                 panic!("expected export update")
             };
+            let peer_id = command.request.get_header().get_peer().id;
+            let log = rlog::get_custom_log(&command.request).unwrap();
+            assert_eq!(
+                log.get_type(),
+                CustomRaftLogType::UpdateRaftLogBackupRegionState
+            );
+            let update = log.get_raft_log_backup_state_update().unwrap();
             assert!(completed.try_recv().unwrap().is_none());
-            callback.invoke_with_response(RaftCmdResponse::default());
+            command
+                .callback
+                .invoke_with_response(RaftCmdResponse::default());
             updates.push((region_id, peer_id, update));
         }
         let results = self.dfs.get_runtime().block_on(async {

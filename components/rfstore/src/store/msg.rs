@@ -827,11 +827,6 @@ pub enum CasualMessage {
         current_size: u64,
         callback: Callback,
     },
-    ProposeRaftLogBackupRegionState {
-        peer_id: u64,
-        update: rfenginepb::RaftLogBackupStateUpdate,
-        callback: Callback,
-    },
 }
 
 impl fmt::Debug for CasualMessage {
@@ -900,9 +895,6 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::ForceSwitchMemTable { .. } => {
                 write!(fmt, "manual flush")
-            }
-            CasualMessage::ProposeRaftLogBackupRegionState { peer_id, .. } => {
-                write!(fmt, "update raft log export state for peer {peer_id}")
             }
         }
     }

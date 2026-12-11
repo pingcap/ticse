@@ -607,9 +607,10 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   the snapshot's Raft index. The worker waits for the progress commands to
   apply before accepting the next flush or estimating the backlog again.
 - Every proposed export state is complete and independently recoverable from
-  already published objects. The Peer validates leadership when proposing the
-  progress command. A committed command is processed on all replicas
-  independently of local backup policy.
+  already published objects. Once the objects are published, the worker submits
+  the progress command through the normal Raft proposal path even if the backup
+  policy changed. All replicas process committed commands independently of local
+  backup policy.
 - A progress command immediately after known coverage certifies its own index
   as a replay no-op. `exported_index` remains the capture boundary and
   `nop_after_index` records the archive boundary. Equal indexes indicate an

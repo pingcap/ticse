@@ -11,6 +11,7 @@ use kvengine::{
 };
 use kvproto::{
     metapb::Region,
+    raft_cmdpb::RaftCmdRequest,
     raft_serverpb::{PeerState, RegionLocalState},
 };
 use pd_client::PdClient;
@@ -22,16 +23,17 @@ use rfengine::{
     RAFT_TRUNCATED_STATE_KEY, raft_state_key, region_state_key,
 };
 use rfenginepb::{
-    FileDependency, InitialSnapshot, RaftLogBackupRegionState, RaftLogSegmentMeta,
-    RaftLogSegmentRef, SnapshotPosition,
+    FileDependency, InitialSnapshot, RaftLogBackupRegionState, RaftLogBackupStateUpdate,
+    RaftLogSegmentMeta, RaftLogSegmentRef, SnapshotPosition,
 };
 use tikv_util::{
     box_err,
     codec::bytes::encode_bytes_maybe_empty,
     error, info,
-    store::find_peer,
+    store::{find_peer, new_peer},
     worker::{Runnable, RunnableWithTimer, Scheduler as WorkerScheduler},
 };
+use trace_event::types::TraceContext;
 
 use super::{
     super::format::{SegmentMeta, SegmentWriter},
@@ -40,7 +42,7 @@ use super::{
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
     store::{
-        Callback, CasualMessage, Config, RaftState, RaftTruncatedState, RegionIdVer,
+        Callback, Config, RaftState, RaftTruncatedState, RegionIdVer,
         metrics::{
             NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER,
             NATIVE_BR_RAFT_LOG_EXPORT_OBJECT_UPLOAD_BYTES,
@@ -247,7 +249,7 @@ impl Publication {
     }
 
     /// Returns each new archive state once its progress command is applied.
-    async fn apply_updates(mut self, router: &RaftRouter) -> FlushResults {
+    async fn apply_updates(mut self, router: &RaftRouter, store_id: u64) -> FlushResults {
         let mut pending = Vec::with_capacity(self.updates.len());
         for RegionUpdate {
             region,
@@ -256,20 +258,26 @@ impl Publication {
             previous_revision,
         } in self.updates
         {
+            let mut builder = rlog::CustomBuilder::new();
+            builder.set_raft_log_backup_state_update(&RaftLogBackupStateUpdate {
+                previous_revision,
+                state: Some(state.clone()).into(),
+                ..Default::default()
+            });
+            let mut request = RaftCmdRequest::default();
+            let header = request.mut_header();
+            header.set_region_id(region.id);
+            header.set_region_epoch(region.get_region_epoch().clone());
+            header.set_peer(new_peer(store_id, peer_id));
+            request.set_custom_request(builder.build());
+
             let (callback, applied) = oneshot::channel();
-            router.send_casual_msg(
-                region.id,
-                CasualMessage::ProposeRaftLogBackupRegionState {
-                    peer_id,
-                    update: rfenginepb::RaftLogBackupStateUpdate {
-                        previous_revision,
-                        state: Some(state.clone()).into(),
-                        ..Default::default()
-                    },
-                    callback: Callback::write(Box::new(move |response| {
-                        let _ = callback.send(response.response);
-                    })),
-                },
+            router.send_command(
+                request,
+                TraceContext::default(),
+                Callback::write(Box::new(move |response| {
+                    let _ = callback.send(response.response);
+                })),
             );
             pending.push(async move {
                 let region_id = region.id;
@@ -684,7 +692,7 @@ impl Runner {
             );
             return results;
         }
-        publication.apply_updates(&self.router).await
+        publication.apply_updates(&self.router, self.store_id).await
     }
 
     /// Publishes the data objects before the metadata that refers to them.

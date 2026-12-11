@@ -939,47 +939,6 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
-            CasualMessage::ProposeRaftLogBackupRegionState {
-                peer_id,
-                update,
-                callback,
-            } => {
-                let state = update.get_state();
-                let peer = &self.fsm.peer;
-                let epoch = peer.get_preprocessed_region().get_region_epoch();
-                let is_leader = peer.is_leader();
-                if peer_id != self.fsm.peer_id()
-                    || !is_leader
-                    || !peer.export_enabled(&self.ctx.global.backup_policy)
-                    || state.epoch_version != epoch.version
-                {
-                    warn!(
-                        "skipping raft log backup state proposal";
-                        "region_id" => self.region_id(),
-                        "peer_id" => self.fsm.peer_id(),
-                        "update_peer_id" => peer_id,
-                        "epoch_version" => epoch.version,
-                        "update_epoch_version" => state.epoch_version,
-                        "exported_index" => state.exported_index,
-                        "is_leader" => is_leader,
-                        "export_enabled" => peer.export_enabled(&self.ctx.global.backup_policy),
-                    );
-                    callback.invoke_with_response(new_error(Error::ExportNotReady {
-                        region_id: self.region_id(),
-                        peer_id,
-                        message: "peer no longer admits raft log publication".to_owned(),
-                    }));
-                    return;
-                }
-                let mut builder = CustomBuilder::new();
-                builder.set_raft_log_backup_state_update(&update);
-                let mut request = RaftCmdRequest::default();
-                request.mut_header().set_region_id(self.region_id());
-                request.mut_header().set_region_epoch(epoch.clone());
-                request.mut_header().set_peer(peer.peer.clone());
-                request.set_custom_request(builder.build());
-                self.propose_raft_command(request, TraceContext::default(), callback, None);
-            }
         }
     }
 
