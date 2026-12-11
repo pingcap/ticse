@@ -11,28 +11,40 @@ use tikv_util::{
     warn,
 };
 
-use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WAIT_TIME};
+use crate::{
+    ReadLimiter, ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WAIT_TIME,
+};
 
+/// CPU throttle settings. Fields marked `#[online_config(skip)]` are read only
+/// when the CPU throttle manager or the PD service-limit fetcher is created at
+/// startup, so changing them requires a restart.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct CpuThrottleSettings {
+    /// Whether the CPU throttle manager is created at startup.
+    #[online_config(skip)]
     pub enabled: bool,
     pub keyspace_cpu_quotas: String,
     pub tenant_max_cpu_ratio: f64,
     pub tenant_cap_idle_ttl: ReadableDuration,
+    #[online_config(skip)]
     pub estimated_cpu_per_request_us: u64,
     pub low_priority_dag_global_enabled: bool,
     pub low_priority_dag_global_ratio: f64,
+    #[online_config(skip)]
     pub keyspace_estimated_cpu_per_request_us: String,
+    #[online_config(skip)]
     pub enable_adaptive_estimated_cpu_per_request_us: bool,
     /// Token refill cadence. This controls how frequently new CPU budget
     /// becomes available, independently of bucket capacity.
+    #[online_config(skip)]
     pub refill_interval: ReadableDuration,
     /// Maximum duration of CPU tokens retained by a bucket. The 100ms default
     /// preserves the effective bucket capacity from before refill cadence and
     /// capacity were decoupled; increasing it permits proportionally larger
     /// bursts.
+    #[online_config(skip)]
     pub burst_window: ReadableDuration,
     /// Enable dynamic refill-rate adjustment for the legacy admission path.
     /// The keyspace-fair global CPU gate disables this to avoid applying a
@@ -47,16 +59,23 @@ pub struct CpuThrottleSettings {
     pub enable_burst: bool,
     pub burst_threshold: f64,
     pub keyspace_burst_enabled: String,
+    #[online_config(skip)]
     pub enable_runtime_token_management: bool,
+    #[online_config(skip)]
     pub runtime_check_interval_us: u64,
+    #[online_config(skip)]
     pub additional_allocation_threshold: f64,
+    #[online_config(skip)]
     pub per_allocation_us: u64,
     pub enforce_global_limit: bool,
     pub enable_pd_service_limit: bool,
     pub pd_service_limit_fetch_interval: ReadableDuration,
     pub pd_service_limit_request_timeout: ReadableDuration,
+    #[online_config(skip)]
     pub pd_service_limit_ttl: ReadableDuration,
+    #[online_config(skip)]
     pub pd_service_limit_consecutive_404: u64,
+    #[online_config(skip)]
     pub pd_service_limit_update_threshold: f64,
     pub pd_override_config: bool,
 }
@@ -136,7 +155,7 @@ pub struct Config {
     /// The legacy read limiter can update this ratio online while keyspace
     /// fairness is disabled, matching the pre-fairness behavior. With
     /// keyspace fairness enabled, the ratio sizes the startup global token
-    /// bucket and online changes are deferred until restart. The keyspace-fair
+    /// bucket and online changes are rejected. The keyspace-fair
     /// read pool has a separate online override at
     /// `readpool.unified.keyspace-fairness.max-read-cpu-ratio`.
     pub max_read_cpu_ratio: Option<f64>,
@@ -475,52 +494,106 @@ impl Config {
 pub struct ConfigManager {
     pub(crate) event_publisher: Arc<dyn ResourcePublisher>,
     pub(crate) current_config: Config,
-    legacy_read_limiter_allowed: bool,
+    /// Tells which changes need something that is fixed at startup: the CPU
+    /// throttle manager, the PD service-limit fetcher, and the choice between
+    /// the legacy read limiter and read-pool keyspace fairness.
+    read_limiter: Option<ReadLimiter>,
 }
 
 impl ConfigManager {
-    pub fn new(event_publisher: Arc<dyn ResourcePublisher>, config: Config) -> Self {
-        Self::new_with_legacy_read_limiter(event_publisher, config, true)
-    }
-
-    pub fn new_with_legacy_read_limiter(
+    pub fn new(
         event_publisher: Arc<dyn ResourcePublisher>,
         config: Config,
-        legacy_read_limiter_allowed: bool,
+        read_limiter: Option<ReadLimiter>,
     ) -> Self {
-        info!(
-            "new config manager for resource control {:?}",
-            config;
-            "legacy_read_limiter_allowed" => legacy_read_limiter_allowed,
-        );
+        info!("new config manager for resource control {:?}", config);
         Self {
             event_publisher,
             current_config: config,
-            legacy_read_limiter_allowed,
+            read_limiter,
         }
+    }
+
+    /// Returns the config after `change`, or an error if `dispatch` can not
+    /// apply `change`. The CPU throttle manager and the PD service-limit
+    /// fetcher are created only at startup, so a change that needs one that
+    /// startup did not create requires a restart.
+    fn check_change(&self, change: &ConfigChange) -> online_config::Result<Config> {
+        let mut new_config = self.current_config.clone();
+        new_config.update(change.clone())?;
+        new_config.validate()?;
+        let turns_on_cpu_throttle = new_config.get_cpu_throttle_enabled()
+            && !self.current_config.get_cpu_throttle_enabled();
+        if turns_on_cpu_throttle
+            && !self
+                .read_limiter
+                .as_ref()
+                .is_some_and(ReadLimiter::is_cpu_throttle_enabled)
+        {
+            return Err(
+                "resource-control.enabled can not start CPU throttling online, restart required"
+                    .into(),
+            );
+        }
+        let turns_on_pd_service_limit = new_config.cpu_throttle.enable_pd_service_limit
+            && !self.current_config.cpu_throttle.enable_pd_service_limit;
+        if turns_on_pd_service_limit
+            && self
+                .read_limiter
+                .as_ref()
+                .is_some_and(ReadLimiter::pd_service_limit_needs_restart)
+        {
+            return Err(
+                "resource-control.cpu-throttle.enable-pd-service-limit can not be \
+                        turned on online without a PD service limit fetcher, restart required"
+                    .into(),
+            );
+        }
+        let changes_max_read_cpu_ratio =
+            new_config.max_read_cpu_ratio() != self.current_config.max_read_cpu_ratio();
+        if changes_max_read_cpu_ratio
+            && self
+                .read_limiter
+                .as_ref()
+                .is_some_and(|limiter| !limiter.is_legacy_read_limiter_allowed())
+        {
+            return Err(
+                "resource-control.max-read-cpu-ratio can not be changed online while \
+                        keyspace fairness is enabled, restart required"
+                    .into(),
+            );
+        }
+        Ok(new_config)
     }
 }
 
 impl online_config::ConfigManager for ConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
         info!("resource control config change {:?}", change);
-        let mut new_config = self.current_config.clone();
-        new_config.update(change)?;
-        new_config.validate()?;
-        if new_config.max_read_cpu_ratio != self.current_config.max_read_cpu_ratio
-            && !self.legacy_read_limiter_allowed
-        {
-            warn!(
-                "resource-control.max-read-cpu-ratio is not applied online while keyspace fairness is enabled; restart is required";
-                "current" => self.current_config.max_read_cpu_ratio(),
-                "requested" => new_config.max_read_cpu_ratio(),
-            );
-            new_config.max_read_cpu_ratio = self.current_config.max_read_cpu_ratio;
-        }
+        let new_config = self.check_change(&change)?;
         self.event_publisher
             .publish(ResourceEvent::UpdateConfig(new_config.clone()));
         self.current_config = new_config;
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // `dispatch` publishes every change that passes these checks.
+        if self.check_change(change).is_err() {
+            return ConfigChange::new();
+        }
+        let mut accepted = change.clone();
+        // With CPU throttling, `dispatch` moves only the budget of the legacy
+        // read limiter. The global CPU bucket keeps its startup size, so the
+        // ratio is fully applied only by a restart.
+        if self
+            .read_limiter
+            .as_ref()
+            .is_some_and(ReadLimiter::is_cpu_throttle_enabled)
+        {
+            accepted.remove("max_read_cpu_ratio");
+        }
+        accepted
     }
 }
 
@@ -567,63 +640,44 @@ mod tests {
     }
 
     #[test]
-    fn test_online_update_allows_max_read_cpu_ratio_without_fairness() {
-        let current = Config {
+    fn test_online_max_read_cpu_ratio_follows_fairness_and_cpu_throttle() {
+        let base = Config {
             enabled: true,
             read_enabled: true,
-            cpu_throttle: CpuThrottleSettings {
-                enabled: true,
-                ..Default::default()
-            },
             ..Config::default()
         };
-        let mut changed = current.clone();
-        changed.max_read_cpu_ratio = Some(0.9);
-        let change = current.diff(&changed);
-        let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current);
+        // `applies`: `dispatch` updates the ratio. `accepted`: the update is
+        // equivalent to a restart, so the dry run accepts it.
+        for (fairness, cpu_throttle, applies, accepted) in [
+            (false, false, true, true),
+            // The global CPU bucket keeps its startup size.
+            (false, true, true, false),
+            (true, false, false, false),
+            (true, true, false, false),
+        ] {
+            let mut current = base.clone();
+            current.cpu_throttle.enabled = cpu_throttle;
+            let read_limiter =
+                ReadLimiter::new_with_legacy_read_limiter(current.clone(), !fairness);
+            if cpu_throttle {
+                let throttle_config = current.to_cpu_throttle_config();
+                read_limiter.set_cpu_throttle_manager(Arc::new(crate::CpuThrottleManager::new(
+                    throttle_config.clone(),
+                    200_000,
+                    throttle_config.keyspace_cpu_us(),
+                )));
+            }
+            let mut manager =
+                ConfigManager::new(Arc::new(NoopPublisher), current.clone(), Some(read_limiter));
+            let mut changed = current.clone();
+            changed.max_read_cpu_ratio = Some(0.9);
+            let change = current.diff(&changed);
 
-        manager.dispatch(change).unwrap();
-        assert_eq!(manager.current_config.max_read_cpu_ratio(), 0.9);
-    }
-
-    #[test]
-    fn test_online_update_defers_max_read_cpu_ratio_with_fairness() {
-        let current = Config {
-            enabled: true,
-            cpu_throttle: CpuThrottleSettings {
-                enabled: true,
-                ..Default::default()
-            },
-            ..Config::default()
-        };
-        let mut changed = current.clone();
-        changed.max_read_cpu_ratio = Some(0.9);
-        changed.dry_run = true;
-        let change = current.diff(&changed);
-        let mut manager =
-            ConfigManager::new_with_legacy_read_limiter(Arc::new(NoopPublisher), current, false);
-
-        manager.dispatch(change).unwrap();
-        assert_eq!(manager.current_config.max_read_cpu_ratio(), 0.6);
-        assert!(manager.current_config.dry_run);
-    }
-
-    #[test]
-    fn test_online_update_defers_ratio_when_enabling_cpu_throttle_with_fairness() {
-        let current = Config {
-            enabled: true,
-            ..Config::default()
-        };
-        let mut changed = current.clone();
-        changed.max_read_cpu_ratio = Some(0.9);
-        changed.cpu_throttle.enabled = true;
-        let change = current.diff(&changed);
-        let mut manager =
-            ConfigManager::new_with_legacy_read_limiter(Arc::new(NoopPublisher), current, false);
-
-        manager.dispatch(change).unwrap();
-        assert_eq!(manager.current_config.max_read_cpu_ratio(), 0.6);
-        assert!(manager.current_config.cpu_throttle.enabled);
+            assert_eq!(!manager.dry_run(&change).is_empty(), accepted);
+            assert_eq!(manager.dispatch(change).is_ok(), applies);
+            let expected = if applies { &changed } else { &current };
+            assert_eq!(&manager.current_config, expected);
+        }
     }
 
     #[test]
@@ -709,16 +763,19 @@ mod tests {
     fn test_online_update_accepts_legacy_read_limiter_with_cpu_throttle() {
         let current = Config {
             enabled: true,
-            read_enabled: true,
+            cpu_throttle: CpuThrottleSettings {
+                enabled: true,
+                ..CpuThrottleSettings::default()
+            },
             ..Config::default()
         };
         let mut changed = current.clone();
-        changed.cpu_throttle.enabled = true;
+        changed.read_enabled = true;
         let change = current.diff(&changed);
-        let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current);
+        let mut manager = ConfigManager::new(Arc::new(NoopPublisher), current, None);
 
         manager.dispatch(change).unwrap();
-        assert!(manager.current_config.cpu_throttle.enabled);
+        assert!(manager.current_config.read_enabled);
     }
 
     #[test]
@@ -753,5 +810,46 @@ mod tests {
 
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("0us quota"));
+    }
+
+    #[test]
+    fn test_turning_on_what_startup_did_not_create_requires_restart() {
+        use crate::{CpuThrottleManager, publisher::EventPublisher};
+
+        let mut config = Config::default();
+        config.enabled = true;
+        config.cpu_throttle.enabled = true;
+        config.cpu_throttle.enable_pd_service_limit = false;
+        let mut resource_control_off = config.clone();
+        resource_control_off.enabled = false;
+        let mut pd_service_limit_on = config.clone();
+        pd_service_limit_on.cpu_throttle.enable_pd_service_limit = true;
+        let (sender, _receiver) = tikv_util::mpsc::unbounded();
+        let publisher = Arc::new(EventPublisher::new(sender));
+
+        // No PD service-limit fetcher is created in any case.
+        for (current, candidate, has_throttle_manager, accepted) in [
+            // CPU throttling starts only with a manager created at startup.
+            (&resource_control_off, &config, false, false),
+            (&resource_control_off, &config, true, true),
+            // PD service limits need the fetcher only while CPU throttling runs.
+            (&config, &pd_service_limit_on, true, false),
+            (&config, &pd_service_limit_on, false, true),
+        ] {
+            let read_limiter = ReadLimiter::new(current.clone());
+            if has_throttle_manager {
+                let throttle_config = current.to_cpu_throttle_config();
+                read_limiter.set_cpu_throttle_manager(Arc::new(CpuThrottleManager::new(
+                    throttle_config.clone(),
+                    200_000,
+                    throttle_config.keyspace_cpu_us(),
+                )));
+            }
+            let mut manager =
+                ConfigManager::new(publisher.clone(), current.clone(), Some(read_limiter));
+            let change = current.diff(candidate);
+            assert_eq!(manager.dry_run(&change) == change, accepted);
+            assert_eq!(manager.dispatch(change).is_ok(), accepted);
+        }
     }
 }

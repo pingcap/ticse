@@ -992,12 +992,11 @@ impl TikvServer {
             cfg_controller.register(tikv::config::Module::Overload, Box::new(manager));
         }
 
-        let resource_control_cfg_manager =
-            resource_control::ConfigManager::new_with_legacy_read_limiter(
-                self.resource_controller.publisher(),
-                self.config.resource_control.clone(),
-                !self.config.readpool.unified.keyspace_fairness.enabled,
-            );
+        let resource_control_cfg_manager = resource_control::ConfigManager::new(
+            self.resource_controller.publisher(),
+            self.config.resource_control.clone(),
+            self.resource_controller.get_read_limiter(),
+        );
         cfg_controller.register(
             tikv::config::Module::ResourceControl,
             Box::new(resource_control_cfg_manager),
