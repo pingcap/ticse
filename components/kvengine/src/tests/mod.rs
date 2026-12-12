@@ -1302,6 +1302,37 @@ fn test_new_delta_write_iterator_filters_mixed_tables() {
     assert_eq!(expected, 25);
 }
 
+#[rstest]
+#[case::forward(false)]
+#[case::reverse(true)]
+fn test_iterator_seek_past_range_repositions_for_adjacent_range(
+    #[case] reversed: bool,
+    #[values(false, true)] has_later_key: bool,
+) {
+    let (engine, _) = new_test_engine_api_v2();
+    let shard = engine.get_shard(1).unwrap();
+    let mem = shard.get_writable_mem_table();
+    let key = |i| engine.key_builder.i_to_outer_key(i);
+    let bound = |i| Bytes::from(key(i));
+    let (start, first, target) = if reversed { (4, 3, 1) } else { (0, 1, 3) };
+    put_write_cf_memtable_record(&mem, &key(first), 9, 10);
+    if has_later_key {
+        put_write_cf_memtable_record(&mem, &key(target), 9, 10);
+    }
+
+    let snap = shard.new_snap_access();
+    let mut iter = snap.new_iterator(WRITE_CF, reversed, false, None, false);
+    iter.set_range(bound(start), bound(start + 1)).unwrap();
+    // This seek skips the first key of [1, 4), landing on a later key or EOF.
+    iter.seek(&key(target)).unwrap();
+    assert!(!iter.valid());
+
+    let seeked = iter.set_range(bound(1), bound(4)).unwrap();
+    assert!(iter.valid());
+    assert_eq!(iter.key(), key(first));
+    assert!(seeked);
+}
+
 #[test]
 fn test_iterator_range_clamped_to_snapshot_bounds() {
     ::test_util::init_log_for_test();

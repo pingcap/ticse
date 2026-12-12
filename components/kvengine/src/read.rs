@@ -3938,8 +3938,18 @@ impl Iterator {
 
     /// Positions at the given key or the next visible key in scan order.
     pub fn seek(&mut self, key: &[u8]) -> table::Result<()> {
-        self.position(SeekTarget::Key(Cow::Borrowed(key)))
-            .map(|_| ())
+        self.position(SeekTarget::Key(Cow::Borrowed(key)))?;
+        // An explicit seek past the scan boundary can jump over keys in the
+        // next range, even when it lands at EOF. Seeking exactly to the
+        // boundary leaves the adjacent range's first key available.
+        if !self.valid() && key.len() > self.data.inner_key_off {
+            let key = InnerKey::from_outer_key(key);
+            let (lower, upper) = self.inner_range(None);
+            if (self.reversed && key < lower) || (!self.reversed && key > upper) {
+                self.invalidate_position();
+            }
+        }
+        Ok(())
     }
 
     /// Positions at the given key or next visible key, filling missing data.

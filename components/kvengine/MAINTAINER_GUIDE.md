@@ -679,7 +679,9 @@ Why:
   `set_range` can reuse it when the memtable's started version is no newer
   than the iterator's completed-write checkpoint. Otherwise every source
   is sought again, including sources at EOF. A forward scan leaves the
-  exclusive upper bound available for the next adjacent range.
+  exclusive upper bound available for the next adjacent range. An explicit
+  seek past the scan boundary can skip keys in the next range and disables
+  reuse in either direction.
 - Sample completion **before** each full seek/rewind, and only advance the
   checkpoint when all sources are repositioned. Sampling start, or sampling
   completion after seeking, can certify an in-flight batch whose later writes
