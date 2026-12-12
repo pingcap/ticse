@@ -77,12 +77,7 @@ use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 use uuid::Uuid;
 
-use super::{
-    recovery_status::RegionSize,
-    witness_drain::{DrainPhase, DrainReady},
-    witness_pressure::WitnessPressure,
-    *,
-};
+use super::{recovery_status::RegionSize, witness_pressure::WitnessPressure, *};
 use crate::{
     RaftRouter, RaftStoreRouter,
     errors::*,
@@ -1685,32 +1680,11 @@ impl Peer {
                     .report_snapshot(msg.get_to(), SnapshotStatus::Failure);
                 continue;
             }
-            let snapshot_owner = if msg.get_msg_type() == MessageType::MsgSnapshot {
-                let record = ctx
-                    .global
-                    .witness_drain_owner
-                    .as_ref()
-                    .and_then(|owner| owner.record());
-                if record.as_ref().is_some_and(|record| {
-                    (record.region_id(), record.peer_id()) != (self.region_id, self.peer_id())
-                }) {
-                    warn!(
-                        "delay recovery snapshot while another Region owns the Store window";
-                        "tag" => self.tag(),
-                        "to" => msg.get_to(),
-                    );
-                    continue;
-                }
-                record.map(|record| record.id())
-            } else {
-                None
-            };
             if super::file_refs::plan_recovery_snapshot_message(
                 &ctx.global.engines.raft,
                 &mut ctx.raft_wb,
                 self.get_preprocessed_region(),
                 &msg,
-                snapshot_owner,
             )
             .expect("cannot pin outgoing recovery snapshot")
                 == super::file_refs::RecoverySnapshotPlan::Blocked
@@ -1769,7 +1743,6 @@ impl Peer {
             && message.get_to_peer().get_is_witness()
             && matches!(kind, MessageType::MsgAppend | MessageType::MsgHeartbeat)
         {
-            self.maybe_install_witness_drain_plan(ctx, message.get_to_peer().get_id());
             let state = self.witness_pressure.get_or_insert_with(Default::default);
             message.set_witness_log_pressure(state.request(term, &epoch));
         } else if self.is_witness()
@@ -1778,84 +1751,15 @@ impl Peer {
                 MessageType::MsgAppendResponse | MessageType::MsgHeartbeatResponse
             )
         {
-            let active_owner = ctx
-                .global
-                .witness_drain_owner
-                .as_ref()
-                .and_then(|owner| owner.record())
-                .filter(|record| {
-                    record.region_id() == self.region_id && record.peer_id() == self.peer_id()
-                })
-                .map(|record| record.id());
             let persisted = self.raft_group.raft.raft_log.persisted;
             let progress = self.get_store().witness_pressure_progress();
-            if let Some(report) = self.witness_pressure.as_mut().and_then(|state| {
-                state.retain_drain_owner(active_owner);
-                state.response(term, &epoch, persisted, progress, &ctx.cfg)
-            }) {
+            if let Some(report) = self
+                .witness_pressure
+                .as_mut()
+                .and_then(|state| state.response(term, &epoch, persisted, progress, &ctx.cfg))
+            {
                 message.set_witness_log_pressure(report);
             }
-        }
-    }
-
-    /// Attach a physical drain plan only after the Full frontier is closed and
-    /// every accepted entry is durable and applied. Critical pressure already
-    /// blocks new business proposals, so a later heartbeat can retry until the
-    /// coherent flush ledger becomes available without widening the frontier.
-    fn maybe_install_witness_drain_plan(&mut self, ctx: &RaftContext, witness_peer_id: u64) {
-        if !self.is_data_leader()
-            || self
-                .witness_pressure
-                .as_ref()
-                .is_none_or(|pressure| !pressure.needs_checkpoint(witness_peer_id))
-            || !self.get_store().region_match_preprocessed()
-            || self.get_store().is_applying_snapshot()
-        {
-            return;
-        }
-        let raft_log = &self.raft_group.raft.raft_log;
-        let frontier = super::witness_drain_plan::WitnessDrainFrontier {
-            applied_index: self.get_store().applied_index(),
-            commit_index: raft_log.committed,
-            last_index: raft_log.last_index(),
-        };
-        if frontier.applied_index != frontier.commit_index
-            || frontier.commit_index != frontier.last_index
-            || raft_log.persisted != frontier.last_index
-            || self
-                .raft_group
-                .raft
-                .prs()
-                .get(witness_peer_id)
-                .is_none_or(|progress| progress.matched < frontier.last_index)
-            || self.witness_pressure.as_ref().is_none_or(|pressure| {
-                !pressure.has_durable_drain_source(witness_peer_id, frontier.last_index)
-            })
-        {
-            return;
-        }
-        let region = self.region();
-        let kvengine::CapturedFlushEvidence::Known(evidence) = ctx
-            .global
-            .engines
-            .kv
-            .captured_flush_evidence(region.get_id(), region.get_region_epoch().get_version())
-        else {
-            return;
-        };
-        let term = self.term();
-        let epoch = region.get_region_epoch().clone();
-        if let Err(error) = self
-            .witness_pressure
-            .as_mut()
-            .unwrap()
-            .ensure_drain_plan(term, &epoch, frontier, &evidence)
-        {
-            debug!(
-                "{} cannot build sealed witness drain plan: {}",
-                self.tag(),
-                error
-            );
         }
     }
 
@@ -1871,10 +1775,6 @@ impl Peer {
                 .any(|peer| peer == message.get_from_peer())
         {
             // Local disk evidence must not wait for a missing ConfChange.
-            // Otherwise a recovery owner can clear, immediately reselect on
-            // unknown pressure, and block the very configuration catch-up
-            // needed to accept this Full's pressure request. This read grants
-            // no plan/session acknowledgement under the stale epoch.
             if self.is_witness()
                 && self.follows_known_full_voter()
                 && message.get_message().get_msg_type() == MessageType::MsgHeartbeat
@@ -1934,14 +1834,6 @@ impl Peer {
         {
             let state = self.witness_pressure.get_or_insert_with(Default::default);
             state.receive_request(term, &epoch, report);
-            state.account_received_bytes(
-                message
-                    .get_message()
-                    .get_entries()
-                    .iter()
-                    .map(|entry| u64::from(entry.compute_size()).saturating_add(32))
-                    .sum(),
-            );
             // An idle Region has no persist callback to renew an expired or
             // failed sample. Valid leader probes also drive the rate-limited
             // sampler, retaining the durable-only Append accounting baseline.
@@ -1991,8 +1883,6 @@ impl Peer {
     /// Observe the Full voter leader of this follower without requiring that
     /// its committed membership changes have already reached local apply.
     /// Current Region metadata takes precedence over an incoming peer hint.
-    /// The cache fallback is only for state-free heartbeat ACKs and recovery
-    /// owner handoff; it does not prove membership for GC or leader transfer.
     pub(crate) fn follows_known_full_voter(&self) -> bool {
         let leader_id = self.leader_id();
         if self.get_role() != raft::StateRole::Follower || leader_id == raft::INVALID_ID {
@@ -2011,87 +1901,6 @@ impl Peer {
         self.get_peer_from_cache(leader_id)
             .as_ref()
             .is_some_and(is_full)
-    }
-
-    /// Prepare a heartbeat while Store admission is frozen. A same-term ACK
-    /// to the known Full voter leader proves activity, not log persistence.
-    /// Postpone commit advancement until the funded IO window reopens. The
-    /// caller must still validate the outer peer/epoch/incarnation fence.
-    pub(crate) fn prepare_frozen_witness_heartbeat(&self, message: &mut eraftpb::Message) -> bool {
-        if !self.follows_known_full_voter()
-            || message.get_msg_type() != MessageType::MsgHeartbeat
-            || !message.get_entries().is_empty()
-            || message.has_snapshot()
-            || message.get_from() != self.leader_id()
-            || message.get_term() != self.term()
-        {
-            return false;
-        }
-        message.set_commit(cmp::min(
-            message.get_commit(),
-            self.raft_group.raft.raft_log.committed,
-        ));
-        true
-    }
-
-    /// Bind the exact parked drain plan to the Store owner before Raft sees the
-    /// leader packet. Messages without a plan remain ordinary heartbeats. Once
-    /// bound, a retry cannot replace the plan or owner identity for this drain
-    /// episode. While physical reclamation freezes the owner, cap a known
-    /// Full leader's heartbeat at the local commit to preserve quorum without
-    /// generating an unfunded persistent Ready.
-    pub(crate) fn bind_witness_drain_owner(
-        &mut self,
-        ctx: &RaftContext,
-        message: &mut RaftMessage,
-    ) -> bool {
-        let matching_owner = ctx
-            .global
-            .witness_drain_owner
-            .as_ref()
-            .and_then(|owner| owner.record().map(|record| (owner, record)))
-            .filter(|(_, record)| {
-                record.region_id() == self.region_id && record.peer_id() == self.peer_id()
-            });
-        if let Some((owner, record)) = &matching_owner {
-            if owner.phase(record.id()) != Some(DrainPhase::Active) {
-                return self.prepare_frozen_witness_heartbeat(message.mut_message());
-            }
-        }
-        if !message.has_witness_log_pressure()
-            || message.get_witness_log_pressure().get_response()
-            || !message.get_witness_log_pressure().has_drain_plan()
-        {
-            return true;
-        }
-        let Some((_, record)) = matching_owner else {
-            return true;
-        };
-        if record.is_recovery_only() {
-            // A local election has no sealed Full flush evidence. Keep the
-            // owner pressure fence, but never acknowledge this incoming plan
-            // as funded by its recovery-only physical ticket.
-            if let Some(pressure) = self.witness_pressure.as_mut() {
-                pressure.retain_drain_owner(Some(record.id()));
-            }
-            return true;
-        }
-        let Ok(plan) = super::witness_drain_plan::validate_witness_drain_plan(
-            message.get_witness_log_pressure().get_drain_plan(),
-        ) else {
-            return false;
-        };
-        self.witness_pressure.as_mut().is_some_and(|pressure| {
-            // A newly selected Store owner must not inherit an earlier
-            // owner's in-memory plan acknowledgement after durable clear.
-            pressure.retain_drain_owner(Some(record.id()));
-            pressure.record_drain_owner(
-                message.get_message().get_term(),
-                message.get_region_epoch(),
-                plan.id,
-                record.id(),
-            )
-        })
     }
 
     /// Recover a W's old committed backlog from an existing DFS checkpoint.
@@ -2231,6 +2040,7 @@ impl Peer {
 
     /// Full availability must satisfy both voter sets of a joint configuration.
     /// A metadata role alone is not evidence that this replica can form quorum.
+    #[cfg(test)]
     pub fn full_voter_quorum_available(&self, cfg: &Config) -> bool {
         let full_voters = self
             .region()
@@ -2301,7 +2111,7 @@ impl Peer {
                                 && progress.matched >= committed
                         })
                     && self.witness_pressure.as_ref().is_some_and(|pressure| {
-                        pressure.has_current_normal_report(peer_id, self.term(), epoch, cfg)
+                        pressure.has_current_writable_report(peer_id, self.term(), epoch, cfg)
                     });
                 (self.full_voter_available(peer_id, cfg) || witness_ready).then_some(peer_id)
             })
@@ -2366,8 +2176,8 @@ impl Peer {
         }
     }
 
-    /// No timeout or role change releases remote critical pressure. Only a
-    /// trusted report or removal of that exact witness peer does so.
+    /// Count only caught-up, responsive voters. A critical W cannot contribute
+    /// to the admission quorum, but two healthy Full voters can still write.
     pub fn witness_blocks_business(&mut self, cfg: &Config, request: &RaftCmdRequest) -> bool {
         if !self.is_data_leader() || !super::witness_pressure::needs_resource_admission(request) {
             return false;
@@ -2378,14 +2188,11 @@ impl Peer {
         let peers = self.raft_group.store().region().get_peers();
         if let Some(state) = self.witness_pressure.as_mut() {
             state.retain_peers(peers);
-            if state.blocks_business() {
-                return true;
-            }
         }
         if self.get_store().applied_index_term() != self.term() {
             return true;
         }
-        if !self.full_voter_quorum_available(cfg) && !self.pressure_quorum_available(cfg) {
+        if !self.pressure_quorum_available(cfg) {
             return true;
         }
         // Tiny entries can each require an aligned Ready/WAL frame. Keep a
@@ -2516,48 +2323,13 @@ impl Peer {
                 .get(from)
                 .is_some_and(|p| p.matched >= index)
             {
-                let store_owner = ctx
-                    .global
-                    .witness_drain_owner
-                    .as_ref()
-                    .and_then(|owner| owner.record().map(|record| (owner.clone(), record)));
-                if let Some((owner, record)) = store_owner.as_ref().filter(|(_, record)| {
-                    record.region_id() == self.region_id && record.peer_id() == self.peer_id()
-                }) {
-                    ctx.flush_before_owner_state(self.region_id, self.peer_id());
-                    let mut batch = rfengine::WriteBatch::new();
-                    // Owner state-only writes retain one Region image beside
-                    // Store-owned roots and the fixed owner marker.
-                    self.get_store().write_witness_apply_state(&mut batch);
-                    if super::file_refs::plan_recovery_snapshot_release(
-                        &self.get_store().engines.raft,
-                        &mut batch,
-                        self.region_id,
-                        from,
-                        index,
-                    )? {
-                        let token = owner.prepare_state_write(record.id(), &mut batch)?;
-                        ctx.publish_owner_state(batch, token);
-                    }
-                } else if store_owner.is_none() {
-                    super::file_refs::plan_recovery_snapshot_release(
-                        &self.get_store().engines.raft,
-                        &mut ctx.raft_wb,
-                        self.region_id,
-                        from,
-                        index,
-                    )?;
-                } else {
-                    // Retaining an acknowledged root is safe. Another owner
-                    // cannot spend its finite ticket on this Region; a later
-                    // retry or bounded retirement can remove the stale root.
-                    warn!(
-                        "retain recovery snapshot root while another Region owns the Store window";
-                        "tag" => self.tag(),
-                        "from" => from,
-                        "index" => index,
-                    );
-                }
+                super::file_refs::plan_recovery_snapshot_release(
+                    &self.get_store().engines.raft,
+                    &mut ctx.raft_wb,
+                    self.region_id,
+                    from,
+                    index,
+                )?;
             }
         }
         self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
@@ -3391,34 +3163,6 @@ impl Peer {
                 return;
             }
         }
-        let matching_owner = ctx
-            .global
-            .witness_drain_owner
-            .as_ref()
-            .and_then(|owner| owner.record().map(|record| (owner.clone(), record)))
-            .filter(|(_, record)| {
-                record.region_id() == self.region_id && record.peer_id() == self.peer_id()
-            });
-        let owner_ready = matching_owner
-            .as_ref()
-            .filter(|(owner, record)| owner.phase(record.id()) == Some(DrainPhase::Active))
-            .cloned();
-        let frozen_owner = matching_owner.is_some() && owner_ready.is_none();
-        if matching_owner.is_some() {
-            assert!(self.is_witness());
-        }
-        if owner_ready.is_some() {
-            // Earlier Store tasks are applied to rfengine before capturing the
-            // empty pending frontier. Keep the Store-wide admission guard
-            // through projection, the online pass, and isolated publication.
-            ctx.flush_before_owner_state(self.region_id, self.peer_id());
-        }
-        let owner_admission = owner_ready
-            .as_ref()
-            .map(|_| ctx.global.witness_metadata_admission.clone());
-        let owner_frontier = owner_admission
-            .as_ref()
-            .map(|admission| admission.capture(|_| {}));
         if self.reported_leader_id != self.raft_group.raft.leader_id {
             self.reported_leader_id = self.raft_group.raft.leader_id;
             ctx.global.coprocessor_host.on_region_changed(
@@ -3428,110 +3172,6 @@ impl Peer {
             );
         }
         let mut ready = self.raft_group.ready();
-        assert!(
-            !frozen_owner
-                || (ready.entries().is_empty()
-                    && ready.committed_entries().is_empty()
-                    && ready.snapshot().is_empty()
-                    && ready.hs().is_none()),
-            "frozen witness owner generated a persistent Ready"
-        );
-        let recovery_control_ready = ready
-            .entries()
-            .iter()
-            .any(witness_pressure::is_witness_recovery_noop)
-            || ready
-                .entries()
-                .iter()
-                .chain(ready.committed_entries())
-                .all(witness_pressure::is_witness_recovery_noop);
-        enum OwnerReadyAdmission {
-            None,
-            Empty(witness_admission::WitnessReadyProjection),
-            Funded(witness_drain::FundedWitnessReady),
-        }
-        let owner_ready_admission =
-            owner_ready
-                .as_ref()
-                .map_or(Some(OwnerReadyAdmission::None), |(owner, record)| {
-                    let projection = match witness_admission::project_witness_ready(
-                        self,
-                        &ctx.global.engines.raft,
-                        &ctx.cfg,
-                        &ctx.global.destroying,
-                        owner_frontier.as_ref().unwrap(),
-                        &ready,
-                        Some(record.id()),
-                    ) {
-                        Ok(projection) => projection,
-                        // This peer cannot interpret the committed control
-                        // entries in front of it. Do not fund, publish or
-                        // retire its owner on the strength of a Ready whose
-                        // effects are unknown; leave the Ready unconsumed so
-                        // this Region makes no progress while other Regions
-                        // keep using the Store.
-                        Err(err @ Error::UninterpretableControl { .. }) => {
-                            error!(
-                                "blocks a witness owner Ready it cannot interpret";
-                                "tag" => self.tag(),
-                                "err" => %err,
-                            );
-                            if let Error::UninterpretableControl { index, term, .. } = err {
-                                self.blocked_index = Some((index, term));
-                                // Retire the same prepaid window without
-                                // claiming this Region progressed. The IO worker
-                                // still seals and clears it physically.
-                                match owner.freeze_for_quarantine(
-                                    record.id(),
-                                    self.get_store().applied_index(),
-                                    index,
-                                ) {
-                                    Ok(true) => {}
-                                    Ok(false) => warn!(
-                                        "witness owner quarantine did not start";
-                                        "tag" => self.tag(),
-                                        "index" => index,
-                                    ),
-                                    Err(err) => warn!(
-                                        "witness owner quarantine failed";
-                                        "tag" => self.tag(),
-                                        "err" => %err,
-                                    ),
-                                }
-                            }
-                            return None;
-                        }
-                        Err(err) => panic!("cannot project active witness owner Ready: {:?}", err),
-                    };
-                    // The first Ready must publish the selected owner marker even
-                    // if it is state/message-only. Later no-write Readies retain
-                    // their ordinary persistence callback without spending IO.
-                    Some(
-                        if record.io_used().ready_batches != 0 && !projection.has_persistent_work()
-                        {
-                            OwnerReadyAdmission::Empty(projection)
-                        } else {
-                            OwnerReadyAdmission::Funded(
-                                owner
-                                    .prepare_projected_ready(
-                                        record.id(),
-                                        DrainReady {
-                                            number: ready.number(),
-                                            term: self.term(),
-                                            epoch: self.region().get_region_epoch(),
-                                            entries: ready.entries(),
-                                            recovery_control: recovery_control_ready,
-                                        },
-                                        projection,
-                                    )
-                                    .expect("cannot fund active witness owner Ready"),
-                            )
-                        },
-                    )
-                });
-        let Some(owner_ready_admission) = owner_ready_admission else {
-            return;
-        };
         let ready_stats = ReadyStats::new(&ready);
         self.on_role_changed(ctx, &ready);
         self.add_ready_metric(&ready, &mut ctx.raft_metrics);
@@ -3624,10 +3264,6 @@ impl Peer {
                 self.peer = peer;
             };
             if !self.update_store_meta_for_snap(snap_res, store_meta.unwrap()) {
-                assert!(
-                    matches!(owner_ready_admission, OwnerReadyAdmission::None),
-                    "active witness owner snapshot cannot abandon an admitted Ready"
-                );
                 return;
             }
         }
@@ -3648,74 +3284,6 @@ impl Peer {
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
         }
-        if frozen_owner {
-            // The frozen owner is already durable, and this Ready cannot
-            // advance its HardState or logs. Send only its same-term heartbeat
-            // ACKs before the slow physical seal, so Full retains quorum.
-            // Keep the empty PersistReady below in the ordinary callback order.
-            ctx.raft_wb.iterate_peers(|peer_id, _, _| {
-                assert_ne!(
-                    peer_id,
-                    self.peer_id(),
-                    "frozen witness owner generated metadata writes"
-                );
-            });
-            assert!(
-                persist_messages.iter().all(|message| {
-                    let message = message.get_message();
-                    message.get_msg_type() == MessageType::MsgHeartbeatResponse
-                        && message.get_from() == self.peer_id()
-                        && message.get_to() == self.leader_id()
-                        && message.get_term() == self.term()
-                }),
-                "frozen witness owner generated a non-heartbeat response"
-            );
-            self.send_raft_messages(ctx, std::mem::take(&mut persist_messages));
-        }
-        let funded_parts = match owner_ready_admission {
-            OwnerReadyAdmission::None => None,
-            OwnerReadyAdmission::Empty(projection) => {
-                witness_admission::canonicalize_witness_ready_metadata(
-                    &mut ctx.raft_wb,
-                    &mut ctx.dfs_file_adoptions,
-                )
-                .expect("cannot canonicalize active witness owner Ready");
-                let actual_effects = witness_admission::WitnessReadyEffects {
-                    dfs_file_adoptions: ctx.dfs_file_adoptions.clone(),
-                    add_dependents: ctx.add_dependents.borrow().clone(),
-                    remove_dependents: ctx.remove_dependents.clone(),
-                };
-                let (owner, record) = owner_ready.as_ref().unwrap();
-                owner
-                    .validate_empty_projected_ready(
-                        record.id(),
-                        &projection,
-                        &ctx.raft_wb,
-                        &actual_effects,
-                    )
-                    .expect("active witness owner empty Ready differs from its projection");
-                None
-            }
-            OwnerReadyAdmission::Funded(funded) => {
-                witness_admission::canonicalize_witness_ready_metadata(
-                    &mut ctx.raft_wb,
-                    &mut ctx.dfs_file_adoptions,
-                )
-                .expect("cannot canonicalize active witness owner Ready");
-                let actual_effects = witness_admission::WitnessReadyEffects {
-                    dfs_file_adoptions: ctx.dfs_file_adoptions.clone(),
-                    add_dependents: ctx.add_dependents.borrow().clone(),
-                    remove_dependents: ctx.remove_dependents.clone(),
-                };
-                owner_ready
-                    .as_ref()
-                    .unwrap()
-                    .0
-                    .validate_projected_ready(&funded, &mut ctx.raft_wb, &actual_effects)
-                    .expect("active witness owner Ready differs from its projection");
-                Some(funded.into_parts())
-            }
-        };
         ctx.persist_readies.push(PersistReady {
             region_id: self.region_id,
             ready_number: ready.number(),
@@ -3724,9 +3292,6 @@ impl Peer {
             raft_messages: persist_messages,
         });
         self.raft_group.advance_append_async(ready);
-        if let Some((batch, effects, token)) = funded_parts {
-            ctx.publish_owner_ready(batch, effects, token);
-        }
         let handle_end = tikv_util::time::Instant::now_coarse();
         let handle_duration = handle_end.saturating_duration_since(handle_start);
         if handle_duration > SLOW_LOG_DURATION {
@@ -4009,15 +3574,6 @@ pub enum PreprocessScene<'a> {
     Online {
         kv: &'a kvengine::Engine,
         router: &'a RaftRouter,
-        /// Optional exact effect recorder for owner Ready validation. The
-        /// dependency is still installed immediately as a conservative GC pin.
-        add_dependents: Option<&'a std::cell::RefCell<Vec<(u64, u64)>>>,
-    },
-    /// Pure metadata projection before accepting witness IO. Its output must
-    /// remain in a private WriteBatch; it cannot resolve keys, prepare files,
-    /// publish dependencies, or dispatch apply messages.
-    Admission {
-        add_dependents: &'a std::cell::RefCell<Vec<(u64, u64)>>,
     },
     /// Offline preprocessing for native BR keyspace restore.
     ///
@@ -4194,7 +3750,7 @@ impl PreprocessRef<'_> {
                 "version" => cs.get_shard_ver(),
             );
         } else if shard_meta.is_duplicated_change_set(&mut cs) {
-            if self.is_leader && !matches!(ctx.scene, PreprocessScene::Admission { .. }) {
+            if self.is_leader {
                 ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
             }
             rejected = Some(PreprocessResult::Rejected {
@@ -4321,7 +3877,7 @@ impl PreprocessRef<'_> {
                         "log_term" => entry.term,
                     );
                 }
-                PreprocessScene::Online { .. } | PreprocessScene::Admission { .. } => {}
+                PreprocessScene::Online { .. } => {}
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
@@ -4514,12 +4070,10 @@ impl PreprocessRef<'_> {
             // Keep this path side-effect free. Periodic split-check ticks may
             // schedule background active resolve, but preprocess is
             // replay-sensitive and remains the final safety gate.
-            if !matches!(ctx.scene, PreprocessScene::Admission { .. }) {
-                record_txn_file_split_denied(
-                    "preprocess_pending_splits",
-                    shard_meta.txn_file_locks().len(),
-                );
-            }
+            record_txn_file_split_denied(
+                "preprocess_pending_splits",
+                shard_meta.txn_file_locks().len(),
+            );
             warn!("{} preprocess_pending_splits denied, shard has txn file locks", tag;
                 "txn_file_locks" => %self.shard_meta().txn_file_locks(),
             );
@@ -4636,7 +4190,8 @@ impl PreprocessRef<'_> {
                     );
                 }
             }
-            ctx.add_dependent(self.region_id(), new_region.get_id());
+            ctx.raft
+                .add_dependent(self.region_id(), new_region.get_id());
         }
         ctx.apply_msgs
             .msgs
@@ -4914,13 +4469,9 @@ impl PreprocessRef<'_> {
             &changes,
             self.peer_id(),
             self.tag(),
-            !matches!(ctx.scene, PreprocessScene::Admission { .. }),
         ) {
             if region_has_peer(&region, self.peer_id()) {
-                if matches!(
-                    ctx.scene,
-                    PreprocessScene::Online { .. } | PreprocessScene::Admission { .. }
-                ) {
+                if matches!(ctx.scene, PreprocessScene::Online { .. }) {
                     super::file_refs::plan_removed_recovery_snapshot_targets(
                         ctx.raft,
                         ctx.raft_wb,
@@ -5052,45 +4603,6 @@ impl Peer {
             }
         }
         let applied_index = apply_state.applied_index;
-        // A witness owner may already have a durable Ready when this apply
-        // result arrives. Its new control cursor must invalidate that proof
-        // before the in-memory applied index can be used for reclamation.
-        // Owner issuance must also cover Store FSM topology results that run
-        // before post_apply and the separate witness GC state-only producer.
-        let owner_state_write = ctx
-            .global
-            .witness_drain_owner
-            .as_ref()
-            .and_then(|owner| owner.record().map(|record| (owner.clone(), record)))
-            .filter(|(_, record)| {
-                record.region_id() == self.region_id && record.peer_id() == self.peer_id()
-            })
-            .map(|(owner, record)| {
-                // Removing a witness needs its own owner lifecycle transition.
-                // The ordinary witness-budget tombstone is not part of this
-                // prepaid control-cursor image.
-                assert!(self.is_witness() && !self.pending_remove);
-                assert!(
-                    self.region()
-                        .get_peers()
-                        .iter()
-                        .any(|peer| peer.get_id() == self.peer_id() && peer.get_is_witness())
-                );
-                assert!(
-                    self.get_preprocessed_region()
-                        .get_peers()
-                        .iter()
-                        .any(|peer| peer.get_id() == self.peer_id() && peer.get_is_witness())
-                );
-                ctx.flush_before_owner_state(self.region_id, self.peer_id());
-                let mut batch = rfengine::WriteBatch::new();
-                self.get_store()
-                    .write_witness_apply_state_for(&mut batch, &apply_state);
-                let token = owner
-                    .prepare_state_write(record.id(), &mut batch)
-                    .expect("cannot fund witness owner control cursor");
-                (batch, token)
-            });
         self.update_encryption_pause_from_apply_result(
             apply_result.encryption_paused_index,
             applied_index,
@@ -5103,12 +4615,7 @@ impl Peer {
             }
         }
 
-        // Owner truncation uses the separate witness GC publication path.
-        // Keep this Full-only write out of the prepaid control-cursor batch.
-        if owner_state_write.is_none() {
-            self.truncate_pending_raft_log(ctx, applied_index);
-        }
-
+        self.truncate_pending_raft_log(ctx, applied_index);
         self.cmd_epoch_checker.advance_apply(
             applied_index,
             self.term(),
@@ -5117,16 +4624,10 @@ impl Peer {
 
         let progress_to_be_updated = self.mut_store().applied_index_term() != applied_index_term;
         self.mut_store().set_applied_state(apply_state);
-        if let Some((batch, token)) = owner_state_write {
-            // Nothing after preparation may enter the Store-wide batch before
-            // this exact funded task is published to the IO worker.
-            ctx.publish_owner_state(batch, token);
-        } else {
-            self.mut_store()
-                .maybe_clear_witness_budget(&mut ctx.raft_wb);
-            if self.is_witness() {
-                self.get_store().write_witness_apply_state(&mut ctx.raft_wb);
-            }
+        self.mut_store()
+            .maybe_clear_witness_budget(&mut ctx.raft_wb);
+        if self.is_witness() {
+            self.get_store().write_witness_apply_state(&mut ctx.raft_wb);
         }
         self.peer_stat.written_keys += apply_result.metrics.written_keys;
         self.peer_stat.written_bytes += apply_result.metrics.written_bytes;
@@ -7738,7 +7239,6 @@ impl<'a> PreprocessContext<'a> {
             scene: PreprocessScene::Online {
                 kv: &raft_ctx.global.engines.kv,
                 router: &raft_ctx.global.router,
-                add_dependents: Some(&raft_ctx.add_dependents),
             },
         }
     }
@@ -7747,9 +7247,7 @@ impl<'a> PreprocessContext<'a> {
     pub fn kv(&self) -> Option<&'a kvengine::Engine> {
         match &self.scene {
             PreprocessScene::Online { kv, .. } => Some(*kv),
-            PreprocessScene::Restore
-            | PreprocessScene::MergedEngine { .. }
-            | PreprocessScene::Admission { .. } => None,
+            PreprocessScene::Restore | PreprocessScene::MergedEngine { .. } => None,
         }
     }
 
@@ -7757,27 +7255,8 @@ impl<'a> PreprocessContext<'a> {
     pub fn router(&self) -> Option<&'a RaftRouter> {
         match &self.scene {
             PreprocessScene::Online { router, .. } => Some(*router),
-            PreprocessScene::Restore | PreprocessScene::Admission { .. } => None,
+            PreprocessScene::Restore => None,
             PreprocessScene::MergedEngine { router } => *router,
-        }
-    }
-
-    /// Publish split dependencies only for a real preprocessing pass. An
-    /// admission projection owns neither the engine graph nor its GC pins.
-    pub fn add_dependent(&mut self, parent_id: u64, dependent_id: u64) {
-        match self.scene {
-            PreprocessScene::Admission { add_dependents } => {
-                add_dependents.borrow_mut().push((parent_id, dependent_id));
-            }
-            PreprocessScene::Online { add_dependents, .. } => {
-                if let Some(add_dependents) = add_dependents {
-                    add_dependents.borrow_mut().push((parent_id, dependent_id));
-                }
-                self.raft.add_dependent(parent_id, dependent_id);
-            }
-            PreprocessScene::Restore | PreprocessScene::MergedEngine { .. } => {
-                self.raft.add_dependent(parent_id, dependent_id);
-            }
         }
     }
 

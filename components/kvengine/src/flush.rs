@@ -6,7 +6,6 @@ use std::{
     iter::Iterator as StdIterator,
     mem,
     ops::Deref,
-    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -24,8 +23,6 @@ use tikv_util::{
 use tokio::sync::mpsc::{UnboundedSender as Sender, unbounded_channel};
 
 use crate::{
-    flush_debt::InitialFlushDebt,
-    flush_obligation::InitialFlushObligation,
     table::{
         BoundedDataSet, InnerKey, NO_COMPRESSION, SnapVersion, memtable, memtable::CfTable,
         sstable, sstable::Builder,
@@ -45,12 +42,10 @@ const ENCRYPTION_KEY_UNAVAILABLE_FLUSH_RETRY_INTERVAL: Duration = Duration::from
 #[derive(Clone)]
 pub(crate) struct FlushTask {
     pub(crate) id_ver: IdVer,
-    pub(crate) shard_incarnation: u64,
     pub(crate) range: ShardRange,
     pub(crate) normal: Option<memtable::CfTable>,
     pub(crate) initial: Option<InitialFlush>,
     pub(crate) encryption_state: EncryptionState,
-    pub(crate) flush_obligation: Option<Arc<Mutex<Option<FlushObligation>>>>,
 }
 
 impl FlushTask {
@@ -59,17 +54,13 @@ impl FlushTask {
         normal: Option<memtable::CfTable>,
         initial: Option<InitialFlush>,
         encryption_state: EncryptionState,
-        flush_obligation: Option<FlushObligation>,
     ) -> Self {
         Self {
             id_ver: IdVer::new(shard.id, shard.ver),
-            shard_incarnation: shard.flush_incarnation(),
             range: shard.range.clone(),
             normal,
             initial,
             encryption_state,
-            flush_obligation: flush_obligation
-                .map(|obligation| Arc::new(Mutex::new(Some(obligation)))),
         }
     }
 
@@ -81,72 +72,12 @@ impl FlushTask {
         self.range.inner_end()
     }
 
-    pub(crate) fn new_normal(
-        shard: &Shard,
-        mem_tbl: memtable::CfTable,
-        obligation: NormalFlushObligation,
-    ) -> Self {
-        Self::new(
-            shard,
-            Some(mem_tbl),
-            None,
-            shard.get_encryption_state(),
-            Some(FlushObligation::normal(obligation)),
-        )
+    pub(crate) fn new_normal(shard: &Shard, mem_tbl: memtable::CfTable) -> Self {
+        Self::new(shard, Some(mem_tbl), None, shard.get_encryption_state())
     }
 
-    pub(crate) fn new_initial(
-        shard: &Shard,
-        initial: InitialFlush,
-        obligation: InitialFlushObligation,
-    ) -> Self {
-        Self::new(
-            shard,
-            None,
-            Some(initial),
-            shard.get_encryption_state(),
-            Some(FlushObligation::initial(obligation)),
-        )
-    }
-
-    fn take_flush_obligation(&self) -> Option<FlushObligation> {
-        self.flush_obligation
-            .as_ref()
-            .and_then(|obligation| obligation.lock().unwrap().take())
-    }
-
-    fn rearm_flush_obligation(&self) {
-        if let Some(obligation) = self.take_flush_obligation() {
-            obligation.retry();
-        }
-    }
-
-    fn quote_initial_obligation(&self, ignore_columnar_table_load: bool) {
-        if self.initial.is_none() {
-            return;
-        }
-        let debt = InitialFlushDebt::capture(self, ignore_columnar_table_load).ok();
-        if let Some(obligation) = self.flush_obligation.as_ref() {
-            if let Some(obligation) = obligation.lock().unwrap().as_ref() {
-                obligation.quote_initial(debt);
-            }
-        }
-    }
-
-    fn mark_flush_worker_started(&self) {
-        if let Some(obligation) = self.flush_obligation.as_ref() {
-            if let Some(obligation) = obligation.lock().unwrap().as_ref() {
-                obligation.worker_started();
-            }
-        }
-    }
-
-    fn record_flush_result(&self, change: &pb::ChangeSet) {
-        if let Some(obligation) = self.flush_obligation.as_ref() {
-            if let Some(obligation) = obligation.lock().unwrap().as_ref() {
-                obligation.result_ready(change);
-            }
-        }
+    pub(crate) fn new_initial(shard: &Shard, initial: InitialFlush) -> Self {
+        Self::new(shard, None, Some(initial), shard.get_encryption_state())
     }
 
     pub(crate) fn table_double_overbound(
@@ -209,214 +140,6 @@ impl InitialFlush {
     }
 }
 
-fn filter_initial_flush_properties(
-    properties: &kvenginepb::Properties,
-    version: SnapVersion,
-) -> Result<kvenginepb::Properties> {
-    if properties.keys.len() != properties.values.len() {
-        return Err(tikv_util::box_err!(
-            "initial flush properties have mismatched key/value counts"
-        ));
-    }
-    let mut filtered = kvenginepb::Properties::default();
-    for (key, value) in properties.keys.iter().zip(&properties.values) {
-        if !is_property_need_initial_flush(key) {
-            continue;
-        }
-        let value = if key == TXN_FILE_REF {
-            let mut refs =
-                TxnFileRefPropertyHelper::from_property(Some(Bytes::copy_from_slice(value)))?;
-            refs.clear_finished_txn_file_lock(version);
-            refs.marshall()
-        } else {
-            value.clone()
-        };
-        filtered.mut_keys().push(key.clone());
-        filtered.mut_values().push(value);
-    }
-    Ok(filtered)
-}
-
-/// Assemble the inherited initial-flush metadata without DFS or table IO.
-/// The exclusion sets contain range exclusions already proven by the caller.
-/// Empty sets conservatively include every inherited row file.
-pub(crate) fn build_initial_flush_metadata(
-    task: &FlushTask,
-    flush: &InitialFlush,
-    excluded_l0_positions: &HashSet<usize>,
-    excluded_level_positions: &HashSet<(usize, usize, usize)>,
-    ignore_columnar_table_load: bool,
-) -> Result<pb::ChangeSet> {
-    let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
-    let initial_flush = cs.mut_initial_flush();
-    initial_flush.set_outer_start(task.range.outer_start.to_vec());
-    initial_flush.set_outer_end(task.range.outer_end.to_vec());
-    initial_flush.set_inner_key_off(flush.shard_data.inner_key_off as u32);
-    initial_flush.set_base_version(flush.base_version);
-    initial_flush.set_data_sequence(flush.data_sequence);
-    initial_flush.set_max_ts(flush.max_ts);
-    if let Some(props) = &flush.properties {
-        initial_flush.set_properties(filter_initial_flush_properties(
-            props,
-            flush.snap_version(),
-        )?);
-    }
-    let mut l0_ids = HashSet::new();
-    for (l0_position, l0) in flush.shard_data.l0_tbls.iter().enumerate() {
-        if excluded_l0_positions.contains(&l0_position) {
-            continue;
-        }
-        l0_ids.insert(l0.id());
-        initial_flush.mut_l0_creates().push(l0.to_l0_create());
-    }
-    for cf in 0..NUM_CFS {
-        let scf = flush.shard_data.get_cf(cf);
-        for (level_position, lvl) in scf.levels.iter().enumerate() {
-            for (table_position, tbl) in lvl.tables.iter().enumerate() {
-                if excluded_level_positions.contains(&(cf, level_position, table_position)) {
-                    continue;
-                }
-                initial_flush
-                    .mut_table_creates()
-                    .push(tbl.to_table_create(cf, lvl.level));
-            }
-        }
-    }
-
-    for blob in flush.shard_data.blob_tbl_map.values() {
-        initial_flush.mut_blob_creates().push(blob.to_blob_create());
-    }
-    if let Some(schema_file) = &flush.shard_data.schema_file {
-        // After split, the schema file may not overlap the schema file anymore.
-        if schema_file.overlap(
-            &task.range.outer_start,
-            &task.range.outer_end,
-            task.range.keyspace_id,
-        ) {
-            initial_flush.set_schema_meta(schema_file.to_schema_meta());
-
-            if !ignore_columnar_table_load {
-                // Filter out the unconverted_l0s not in the l0s created in this flush.
-                let unconverted_l0s = flush
-                    .shard_data
-                    .col_levels
-                    .unconverted_l0s
-                    .iter()
-                    .filter_map(|l0| {
-                        if l0_ids.contains(&l0.id()) {
-                            Some(l0.id())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                initial_flush.set_unconverted_l0s(unconverted_l0s);
-
-                flush.shard_data.for_each_columnar_level(|cl| {
-                    for col_file in cl.files.iter() {
-                        // TODO: check col_file has_overlap with task.range to avoid useless
-                        // flush.
-                        initial_flush
-                            .mut_columnar_creates()
-                            .push(col_file.to_columnar_create(cl.level));
-                    }
-                    false
-                });
-                if flush.shard_data.col_levels.l2_snap_version.is_not_zero() {
-                    initial_flush.set_columnar_l2_snap_version(
-                        flush.shard_data.col_levels.l2_snap_version.into_inner(),
-                    );
-                }
-
-                initial_flush.set_columnar_table_ids(flush.columnar_table_ids.clone());
-                for vec_idx in flush.shard_data.vector_indexes.get_all() {
-                    initial_flush
-                        .mut_vector_indexes()
-                        .push(vec_idx.to_vector_index_pb());
-                }
-
-                initial_flush.set_fts_indexes(
-                    flush
-                        .shard_data
-                        .fts_levels
-                        .iter_tracked_indexes()
-                        .flat_map(|(table_id, index_metas)| {
-                            index_metas
-                                .keys()
-                                .map(|index_id| {
-                                    let mut tbl_idx_id = kvenginepb::fts::TableIndexId::new();
-                                    tbl_idx_id.set_table_id(*table_id);
-                                    tbl_idx_id.set_index_id(*index_id);
-                                    tbl_idx_id
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .collect::<Vec<_>>()
-                        .into(),
-                );
-                initial_flush.set_fts_index_metas(
-                    flush
-                        .shard_data
-                        .fts_levels
-                        .iter_tracked_index_metas()
-                        .map(|(_, _, meta)| meta.clone())
-                        .collect::<Vec<_>>()
-                        .into(),
-                );
-                initial_flush.set_fts_pending_l0_ids(
-                    flush
-                        .shard_data
-                        .fts_levels
-                        .pending_columnar_l0_ids()
-                        .to_vec(),
-                );
-                initial_flush.set_fts_l0_snap_version(
-                    flush.shard_data.fts_levels.l0_snap_version.into_inner(),
-                );
-                initial_flush.set_fts_l0_files(
-                    flush
-                        .shard_data
-                        .fts_levels
-                        .l0()
-                        .iter()
-                        .map(|file| file.build_info())
-                        .collect::<Vec<_>>()
-                        .into(),
-                );
-                initial_flush.set_fts_l1_files(
-                    flush
-                        .shard_data
-                        .fts_levels
-                        .l1()
-                        .iter()
-                        .map(|file| file.build_info())
-                        .collect::<Vec<_>>()
-                        .into(),
-                );
-                initial_flush.set_fts_l2_files(
-                    flush
-                        .shard_data
-                        .fts_levels
-                        .l2()
-                        .values()
-                        .flat_map(|files| files.iter())
-                        .map(|file| file.build_info())
-                        .collect::<Vec<_>>()
-                        .into(),
-                );
-            }
-        }
-    }
-
-    // If the shard is restored, we need to retain the restore version.
-    if flush.shard_data.restore_version > 0 {
-        let schema_meta = initial_flush.mut_schema_meta();
-        schema_meta.set_restore_version(flush.shard_data.restore_version);
-    }
-
-    Ok(cs)
-}
-
 impl Engine {
     pub(crate) fn run_flush_worker(&self, rx: mpsc::Receiver<FlushMsg>) {
         let concurrency = (SysQuota::cpu_cores_quota() as usize / 3).max(2);
@@ -461,10 +184,18 @@ impl Engine {
         flush.set_version(snap_version.into_inner());
         flush.set_max_ts(max_ts);
         if let Some(props) = m.get_properties() {
-            flush.set_properties(crate::flush_debt::filter_normal_flush_properties(
-                props,
-                snap_version,
-            )?);
+            let mut filtered_props = kvenginepb::Properties::default();
+            debug_assert_eq!(props.get_keys().len(), props.get_values().len());
+            for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
+                if is_property_need_flush(&key) {
+                    if key == TXN_FILE_REF {
+                        val = clear_finished_txn_files(&tag, val, snap_version);
+                    }
+                    filtered_props.mut_keys().push(key);
+                    filtered_props.mut_values().push(val);
+                }
+            }
+            flush.set_properties(filtered_props);
         }
         let results = self.build_l0_tables(m, &task).await?;
         if results.is_empty() {
@@ -509,36 +240,188 @@ impl Engine {
             flush.data_sequence,
             flush.columnar_table_ids
         );
-        // Preserve all overlap checks before the pure metadata assembly.
-        let mut excluded_l0_positions = HashSet::new();
-        for (l0_position, l0) in flush.shard_data.l0_tbls.iter().enumerate() {
+        let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
+        let initial_flush = cs.mut_initial_flush();
+        initial_flush.set_outer_start(task.range.outer_start.to_vec());
+        initial_flush.set_outer_end(task.range.outer_end.to_vec());
+        initial_flush.set_inner_key_off(flush.shard_data.inner_key_off as u32);
+        initial_flush.set_base_version(flush.base_version);
+        initial_flush.set_data_sequence(flush.data_sequence);
+        initial_flush.set_max_ts(flush.max_ts);
+        if let Some(props) = flush.properties {
+            let flush_version = SnapVersion::new(flush.base_version, flush.data_sequence);
+            let mut filtered_props = kvenginepb::Properties::default();
+            debug_assert_eq!(props.get_keys().len(), props.get_values().len());
+            for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
+                if is_property_need_initial_flush(&key) {
+                    if key == TXN_FILE_REF {
+                        val = clear_finished_txn_files(&tag, val, flush_version);
+                    }
+                    filtered_props.mut_keys().push(key);
+                    filtered_props.mut_values().push(val);
+                }
+            }
+            initial_flush.set_properties(filtered_props);
+        }
+        let mut l0_ids = HashSet::new();
+        for l0 in &flush.shard_data.l0_tbls {
             if task.table_double_overbound(l0.smallest(), l0.biggest())
                 && !l0.has_data_in_bound(task.range.data_bound())
             {
-                // Only double-overbound tables may not have data in this range.
-                excluded_l0_positions.insert(l0_position);
+                // only double overbound tables may not have any data in the shard range.
+                continue;
             }
+            l0_ids.insert(l0.id());
+            initial_flush.mut_l0_creates().push(l0.to_l0_create());
         }
-        let mut excluded_level_positions = HashSet::new();
         for cf in 0..NUM_CFS {
-            for (level_position, lvl) in flush.shard_data.get_cf(cf).levels.iter().enumerate() {
-                for (table_position, tbl) in lvl.tables.iter().enumerate() {
+            let scf = flush.shard_data.get_cf(cf);
+            for lvl in &scf.levels {
+                for tbl in lvl.tables.iter() {
                     if task.table_double_overbound(tbl.smallest(), tbl.biggest())
                         && !tbl.has_overlap_async(task.range.data_bound()).await
                     {
-                        excluded_level_positions.insert((cf, level_position, table_position));
+                        // only double overbound tables may not have any data in the shard range.
+                        continue;
                     }
+                    initial_flush
+                        .mut_table_creates()
+                        .push(tbl.to_table_create(cf, lvl.level));
                 }
             }
         }
-        let mut cs = build_initial_flush_metadata(
-            &task,
-            &flush,
-            &excluded_l0_positions,
-            &excluded_level_positions,
-            self.opts.ignore_columnar_table_load,
-        )?;
-        let initial_flush = cs.mut_initial_flush();
+
+        for blob in flush.shard_data.blob_tbl_map.values() {
+            initial_flush.mut_blob_creates().push(blob.to_blob_create());
+        }
+        if let Some(schema_file) = &flush.shard_data.schema_file {
+            // After split, the schema file may not overlap the schema file anymore.
+            if schema_file.overlap(
+                &task.range.outer_start,
+                &task.range.outer_end,
+                task.range.keyspace_id,
+            ) {
+                initial_flush.set_schema_meta(schema_file.to_schema_meta());
+
+                if !self.opts.ignore_columnar_table_load {
+                    // Filter out the unconverted_l0s not in the l0s created in this flush.
+                    let unconverted_l0s = flush
+                        .shard_data
+                        .col_levels
+                        .unconverted_l0s
+                        .iter()
+                        .filter_map(|l0| {
+                            if l0_ids.contains(&l0.id()) {
+                                Some(l0.id())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    initial_flush.set_unconverted_l0s(unconverted_l0s);
+
+                    flush.shard_data.for_each_columnar_level(|cl| {
+                        for col_file in cl.files.iter() {
+                            // TODO: check col_file has_overlap with task.range to avoid useless
+                            // flush.
+                            initial_flush
+                                .mut_columnar_creates()
+                                .push(col_file.to_columnar_create(cl.level));
+                        }
+                        false
+                    });
+                    if flush.shard_data.col_levels.l2_snap_version.is_not_zero() {
+                        initial_flush.set_columnar_l2_snap_version(
+                            flush.shard_data.col_levels.l2_snap_version.into_inner(),
+                        );
+                    }
+
+                    initial_flush.set_columnar_table_ids(flush.columnar_table_ids.clone());
+                    for vec_idx in flush.shard_data.vector_indexes.get_all() {
+                        initial_flush
+                            .mut_vector_indexes()
+                            .push(vec_idx.to_vector_index_pb());
+                    }
+
+                    initial_flush.set_fts_indexes(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .iter_tracked_indexes()
+                            .flat_map(|(table_id, index_metas)| {
+                                index_metas
+                                    .keys()
+                                    .map(|index_id| {
+                                        let mut tbl_idx_id = kvenginepb::fts::TableIndexId::new();
+                                        tbl_idx_id.set_table_id(*table_id);
+                                        tbl_idx_id.set_index_id(*index_id);
+                                        tbl_idx_id
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush.set_fts_index_metas(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .iter_tracked_index_metas()
+                            .map(|(_, _, meta)| meta.clone())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush.set_fts_pending_l0_ids(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .pending_columnar_l0_ids()
+                            .to_vec(),
+                    );
+                    initial_flush.set_fts_l0_snap_version(
+                        flush.shard_data.fts_levels.l0_snap_version.into_inner(),
+                    );
+                    initial_flush.set_fts_l0_files(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .l0()
+                            .iter()
+                            .map(|file| file.build_info())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush.set_fts_l1_files(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .l1()
+                            .iter()
+                            .map(|file| file.build_info())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                    initial_flush.set_fts_l2_files(
+                        flush
+                            .shard_data
+                            .fts_levels
+                            .l2()
+                            .values()
+                            .flat_map(|files| files.iter())
+                            .map(|file| file.build_info())
+                            .collect::<Vec<_>>()
+                            .into(),
+                    );
+                }
+            }
+        }
+
+        // If the shard is restored, we need to retain the restore version.
+        if flush.shard_data.restore_version > 0 {
+            let schema_meta = initial_flush.mut_schema_meta();
+            schema_meta.set_restore_version(flush.shard_data.restore_version);
+        }
+
         let (tx, mut rx) = unbounded_channel();
         let mut send_cnt = 0;
         for m in &flush.mem_tbls {
@@ -742,12 +625,6 @@ pub(crate) enum FlushMsg {
     /// This simplifies the logic, avoid race condition.
     Clear(u64),
 
-    /// Discards previous tasks, rearms their pre-proposal obligations, and
-    /// triggers the currently installed shard from the flush-worker thread.
-    /// Keeping reset and retrigger in one ordered message prevents callers
-    /// from trying to claim an obligation that an in-flight task still owns.
-    ClearAndMaybeFlush(u64),
-
     /// Stop background flush thread.
     Stop,
 }
@@ -761,24 +638,12 @@ pub(crate) struct FlushWorker {
     pool: tokio::runtime::Runtime,
 }
 
-fn is_current_flush_work(shard: &Shard, id_ver: IdVer, shard_incarnation: u64) -> bool {
-    shard.is_active() && shard.id_ver() == id_ver && shard.flush_incarnation() == shard_incarnation
-}
-
 impl FlushWorker {
     fn run(&mut self) {
         while let Ok(msg) = self.receiver.recv() {
             match msg {
                 FlushMsg::Tasks(tasks) => {
                     for task in tasks {
-                        let task_is_current =
-                            self.engine.get_shard(task.id_ver.id).is_some_and(|shard| {
-                                is_current_flush_work(&shard, task.id_ver, task.shard_incarnation)
-                            });
-                        if !task_is_current {
-                            task.rearm_flush_obligation();
-                            continue;
-                        }
                         let task_manager = self.get_shard_task_manager(task.id_ver.id);
                         if task_manager.enqueue_task(&task) {
                             let term = task_manager.term;
@@ -787,15 +652,6 @@ impl FlushWorker {
                     }
                 }
                 FlushMsg::Result(res) => {
-                    let result_is_current =
-                        self.engine.get_shard(res.id_ver.id).is_some_and(|shard| {
-                            is_current_flush_work(&shard, res.id_ver, res.shard_incarnation)
-                        });
-                    if !result_is_current {
-                        fail_point!("kvengine_flush_discard_stale_result");
-                        self.reset_shard(res.id_ver.id);
-                        continue;
-                    }
                     let tag = ShardTag::new(self.engine.get_engine_id(), res.id_ver);
                     let task_manager = self.get_shard_task_manager(res.id_ver.id);
                     match task_manager.handle_flush_result(tag, res) {
@@ -817,10 +673,7 @@ impl FlushWorker {
                     }
                 }
                 FlushMsg::Clear(shard_id) => {
-                    self.clear_shard(shard_id);
-                }
-                FlushMsg::ClearAndMaybeFlush(shard_id) => {
-                    self.reset_shard(shard_id);
+                    self.shards.remove(&shard_id);
                 }
                 FlushMsg::Stop => {
                     info!(
@@ -839,34 +692,12 @@ impl FlushWorker {
             .or_insert_with(|| ShardTaskManager::new())
     }
 
-    fn clear_shard(&mut self, shard_id: u64) {
-        if let Some(task_manager) = self.shards.remove(&shard_id) {
-            task_manager.rearm_pending_obligations();
-        }
-    }
-
-    fn reset_shard(&mut self, shard_id: u64) {
-        self.clear_shard(shard_id);
-        if let Some(shard) = self.engine.get_shard(shard_id) {
-            if let Err(err) = self.engine.trigger_flush(&shard) {
-                warn!(
-                    "{} trigger flush after clear failed: {:?}",
-                    shard.tag(),
-                    err
-                );
-            }
-        }
-    }
-
     fn spawn_flush_task(&mut self, mut task: FlushTask, term: u64) {
         let engine = self.engine.clone();
         self.pool.spawn(tikv_util::init_task_local(async move {
             let snap_version = task.snap_version();
             let id_ver = task.id_ver;
-            let shard_incarnation = task.shard_incarnation;
             tikv_util::set_current_region(id_ver.id);
-            task.mark_flush_worker_started();
-            task.quote_initial_obligation(engine.opts.ignore_columnar_table_load);
             let res = match task.resolve_encryption_key() {
                 Ok(()) if task.normal.is_some() => engine.flush_normal(task).await,
                 Ok(()) => engine.flush_initial(task).await,
@@ -880,7 +711,6 @@ impl FlushWorker {
             };
             engine.send_flush_msg(FlushMsg::Result(FlushResult {
                 id_ver,
-                shard_incarnation,
                 snap_version,
                 term,
                 res,
@@ -944,37 +774,18 @@ impl ShardTaskManager {
         }
     }
 
-    /// Rearms only obligations still owned by queued flush tasks. A task that
-    /// has already notified the metadata listener has moved its obligation
-    /// into `EngineMetaChange` and is deliberately absent from this queue.
-    /// Every task clone shares one slot, so taking it here also disarms an
-    /// in-flight DFS task whose obsolete result may arrive later.
-    fn rearm_pending_obligations(&self) {
-        for task in &self.task_queue {
-            task.rearm_flush_obligation();
-        }
-    }
-
     fn handle_flush_result(
         &mut self,
         tag: ShardTag,
         res: FlushResult,
-    ) -> Either<Option<EngineMetaChange>, FlushTask> {
+    ) -> Either<Option<kvenginepb::ChangeSet>, FlushTask> {
         if self.term != res.term {
-            fail_point!("kvengine_flush_discard_stale_result");
             info!("{} discard old term flush result {:?}", tag, res.res);
             return Either::Left(None);
         }
         let snap_version = res.snap_version;
         match res.res {
             Ok(cs) => {
-                if let Some(task) = self
-                    .task_queue
-                    .iter()
-                    .find(|task| task.snap_version() == snap_version)
-                {
-                    task.record_flush_result(&cs);
-                }
                 self.finished.insert(snap_version, cs);
                 Either::Left(
                     self.notified
@@ -999,7 +810,7 @@ impl ShardTaskManager {
         }
     }
 
-    fn handle_committed(&mut self, snap_version: SnapVersion) -> Option<EngineMetaChange> {
+    fn handle_committed(&mut self, snap_version: SnapVersion) -> Option<kvenginepb::ChangeSet> {
         if self.committed_snap_version < snap_version {
             self.committed_snap_version = snap_version;
         }
@@ -1013,17 +824,13 @@ impl ShardTaskManager {
         None
     }
 
-    fn take_finished_task_for_notify(&mut self) -> Option<EngineMetaChange> {
+    fn take_finished_task_for_notify(&mut self) -> Option<kvenginepb::ChangeSet> {
         if let Some(task) = self.task_queue.front() {
             if let Some(cs) = self.finished.remove(&task.snap_version()) {
-                let obligation = task.take_flush_obligation();
                 self.task_queue.pop_front();
                 self.release_idle_buffers();
                 self.notified = Some(Box::new(cs.clone()));
-                return Some(match obligation {
-                    Some(obligation) => EngineMetaChange::flush(cs, obligation),
-                    None => EngineMetaChange::new(cs),
-                });
+                return Some(cs);
             }
         }
         None
@@ -1052,9 +859,19 @@ pub(crate) fn change_set_snap_version(cs: &kvenginepb::ChangeSet) -> SnapVersion
     unreachable!("unexpected change set {:?}", cs);
 }
 
+pub(crate) fn clear_finished_txn_files(
+    tag: &ShardTag,
+    v: Vec<u8>,
+    version: SnapVersion,
+) -> Vec<u8> {
+    let mut prop = TxnFileRefPropertyHelper::from_property(Some(Bytes::from(v))).unwrap();
+    prop.clear_finished_txn_file_lock(version);
+    debug!("{} flush mem-table: clear finished txn files", tag; "prop" => ?prop, "version" => version);
+    prop.marshall()
+}
+
 pub(crate) struct FlushResult {
     id_ver: IdVer,
-    shard_incarnation: u64,
     snap_version: SnapVersion,
     term: u64,
     res: Result<kvenginepb::ChangeSet>,
@@ -1062,12 +879,11 @@ pub(crate) struct FlushResult {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use cloud_encryption::EncryptionKeyManager;
 
     use super::*;
-    use crate::{flush_debt::NormalFlushDebt, flush_obligation::FlushObligationLedger};
 
     fn pending_encryption_state() -> EncryptionState {
         EncryptionState::Pending {
@@ -1084,12 +900,10 @@ mod tests {
         mem_table.set_snap_version(SnapVersion::from(1));
         let task = FlushTask {
             id_ver: IdVer::new(10, 1),
-            shard_incarnation: 1,
             range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
             normal: Some(mem_table),
             initial: None,
             encryption_state: pending_encryption_state(),
-            flush_obligation: None,
         };
 
         let mut task_manager = ShardTaskManager::new();
@@ -1107,19 +921,16 @@ mod tests {
         mem_table.set_snap_version(SnapVersion::from(1));
         let task = FlushTask {
             id_ver: IdVer::new(10, 1),
-            shard_incarnation: 1,
             range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
             normal: Some(mem_table),
             initial: None,
             encryption_state: pending_encryption_state(),
-            flush_obligation: None,
         };
         let mut task_manager = ShardTaskManager::new();
         assert!(task_manager.enqueue_task(&task));
 
         let res = FlushResult {
             id_ver: task.id_ver,
-            shard_incarnation: task.shard_incarnation,
             snap_version: task.snap_version(),
             term: task_manager.term,
             res: Ok(kvenginepb::ChangeSet::default()),
@@ -1129,189 +940,5 @@ mod tests {
         // An idle manager must not keep the capacity of its drained queues.
         assert_eq!(task_manager.task_queue.capacity(), 0);
         assert_eq!(task_manager.finished.capacity(), 0);
-    }
-
-    #[test]
-    fn test_flush_retry_clones_share_one_obligation() {
-        let ledger = FlushObligationLedger::new();
-        let snap_version = SnapVersion::from(1);
-        ledger.replace_shard(
-            10,
-            1,
-            77,
-            false,
-            [(
-                snap_version,
-                Some(NormalFlushDebt {
-                    change_set_bytes: 100,
-                    l0_files: 1,
-                    properties_bytes: 0,
-                }),
-            )],
-        );
-        let obligation = ledger.claim(10, 1, 77, snap_version).unwrap();
-        let shared_obligation = Arc::new(Mutex::new(Some(FlushObligation::normal(obligation))));
-        let mem_table = CfTable::new();
-        mem_table.set_snap_version(snap_version);
-        let task = FlushTask {
-            id_ver: IdVer::new(10, 1),
-            shard_incarnation: 77,
-            range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
-            normal: Some(mem_table),
-            initial: None,
-            encryption_state: EncryptionState::Disabled,
-            flush_obligation: Some(shared_obligation.clone()),
-        };
-        let mut task_manager = ShardTaskManager::new();
-        assert!(task_manager.enqueue_task(&task));
-
-        let result = FlushResult {
-            id_ver: task.id_ver,
-            shard_incarnation: task.shard_incarnation,
-            snap_version,
-            term: task_manager.term,
-            res: Err(Error::ErrOpen("injected retry".to_owned())),
-        };
-        let retry = match task_manager.handle_flush_result(ShardTag::new(1, task.id_ver), result) {
-            Either::Right(retry) => retry,
-            Either::Left(_) => panic!("failed flush should return a retry task"),
-        };
-        assert!(Arc::ptr_eq(
-            retry.flush_obligation.as_ref().unwrap(),
-            &shared_obligation,
-        ));
-
-        let obligation = retry.take_flush_obligation().unwrap();
-        assert!(task.take_flush_obligation().is_none());
-        assert!(task_manager.task_queue[0].take_flush_obligation().is_none());
-        obligation.retry();
-        assert!(ledger.claim(10, 1, 77, snap_version).is_some());
-    }
-
-    #[test]
-    fn test_clear_rearms_task_owned_obligation() {
-        let ledger = FlushObligationLedger::new();
-        let snap_version = SnapVersion::from(2);
-        ledger.replace_shard(
-            10,
-            1,
-            77,
-            false,
-            [(
-                snap_version,
-                Some(NormalFlushDebt {
-                    change_set_bytes: 100,
-                    l0_files: 1,
-                    properties_bytes: 0,
-                }),
-            )],
-        );
-        let obligation = ledger.claim(10, 1, 77, snap_version).unwrap();
-        let shared_obligation = Arc::new(Mutex::new(Some(FlushObligation::normal(obligation))));
-        let mem_table = CfTable::new();
-        mem_table.set_snap_version(snap_version);
-        let task = FlushTask {
-            id_ver: IdVer::new(10, 1),
-            shard_incarnation: 77,
-            range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
-            normal: Some(mem_table),
-            initial: None,
-            encryption_state: EncryptionState::Disabled,
-            flush_obligation: Some(shared_obligation),
-        };
-        let mut task_manager = ShardTaskManager::new();
-        assert!(task_manager.enqueue_task(&task));
-
-        task_manager.rearm_pending_obligations();
-
-        assert!(task.take_flush_obligation().is_none());
-        assert!(task_manager.task_queue[0].take_flush_obligation().is_none());
-        assert!(ledger.claim(10, 1, 77, snap_version).is_some());
-    }
-
-    #[test]
-    fn test_initial_flush_clear_fences_lost_worker_result() {
-        let (engine, _) = crate::test_engine::new_test_engine();
-        let shard = engine.get_shard(1).unwrap();
-        let ledger = FlushObligationLedger::new();
-        ledger.replace_shard(shard.id, shard.ver, shard.flush_incarnation(), true, []);
-        let initial = InitialFlush {
-            mem_tbls: vec![],
-            base_version: shard.get_base_version(),
-            data_sequence: shard.get_meta_sequence(),
-            shard_data: shard.get_data(),
-            columnar_table_ids: vec![],
-            max_ts: 0,
-            properties: None,
-        };
-        let claim = || {
-            ledger
-                .claim_initial(
-                    shard.id,
-                    shard.ver,
-                    shard.flush_incarnation(),
-                    initial.base_version,
-                    initial.data_sequence,
-                    vec![],
-                    vec![],
-                )
-                .unwrap()
-        };
-        let task = FlushTask::new_initial(&shard, initial.clone(), claim());
-        task.mark_flush_worker_started();
-        task.quote_initial_obligation(false);
-        let mut old_manager = ShardTaskManager::new();
-        assert!(old_manager.enqueue_task(&task));
-        let old_term = old_manager.term;
-        let delayed_worker = task.clone();
-        old_manager.rearm_pending_obligations();
-        assert!(delayed_worker.take_flush_obligation().is_none());
-
-        let current = FlushTask::new_initial(&shard, initial.clone(), claim());
-        current.mark_flush_worker_started();
-        current.quote_initial_obligation(false);
-        let mut manager = ShardTaskManager::new();
-        manager.term = old_term + 1;
-        assert!(manager.enqueue_task(&current));
-        let expected = ledger.initial_evidence(shard.id, shard.ver, shard.flush_incarnation());
-        let result =
-            build_initial_flush_metadata(&task, &initial, &HashSet::new(), &HashSet::new(), false)
-                .unwrap();
-        let delayed = FlushResult {
-            id_ver: task.id_ver,
-            shard_incarnation: task.shard_incarnation,
-            snap_version: task.snap_version(),
-            term: old_term,
-            res: Ok(result.clone()),
-        };
-        assert!(matches!(
-            manager.handle_flush_result(shard.tag(), delayed),
-            Either::Left(None)
-        ));
-        assert_eq!(
-            ledger.initial_evidence(shard.id, shard.ver, shard.flush_incarnation()),
-            expected
-        );
-
-        let completed = FlushResult {
-            id_ver: current.id_ver,
-            shard_incarnation: current.shard_incarnation,
-            snap_version: current.snap_version(),
-            term: manager.term,
-            res: Ok(result),
-        };
-        let Either::Left(Some(envelope)) = manager.handle_flush_result(shard.tag(), completed)
-        else {
-            panic!("the current initial result must be routed");
-        };
-        manager.rearm_pending_obligations();
-        assert!(envelope.flush_is_live());
-        // Dropping a pre-proposal envelope rearms only its
-        // own claim; clearing the drained worker queue did not take it.
-        drop(envelope);
-        assert_eq!(
-            ledger.initial_evidence(shard.id, shard.ver, shard.flush_incarnation()),
-            InitialFlushObligationEvidence::Unknown(InitialFlushUnknownReason::TaskNotCaptured)
-        );
     }
 }

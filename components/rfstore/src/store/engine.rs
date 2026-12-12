@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use kvenginepb::ChangeSet;
 use tikv_util::{
     info, mpsc,
     mpsc::{Receiver, Sender},
@@ -41,8 +42,8 @@ pub struct MetaChangeListener {
 }
 
 impl kvengine::MetaChangeListener for MetaChangeListener {
-    fn on_change_set(&self, change: kvengine::EngineMetaChange) {
-        let msg = StoreMsg::GenerateEngineChangeSet(change, Callback::None);
+    fn on_change_set(&self, cs: ChangeSet) {
+        let msg = StoreMsg::GenerateEngineChangeSet(cs, Callback::None);
         if let Err(e) = self.sender.send(msg) {
             info!(
                 "failed to to send meta change message, are we shutting down?";

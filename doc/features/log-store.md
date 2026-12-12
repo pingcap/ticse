@@ -32,14 +32,10 @@ does not replace that protocol. Use matching [PD draft #11370](https://github.co
 enabling automatic scheduling. Older PD
 witness policies attempt role conversion and witness-first Full replacement.
 
-Finite physical owner admission requires LogOnly protocol 3 on every retained
-member, data learner and participating PD/Scheduling member. Protocol 2 does not
-certify this path. Explicit Stores upgrade their durable fixed-role format
-before registration. Local format 3 preserves owner-lifetime snapshot-generation
-budgets across ACKs and restart; formats 1/2 upgrade without changing the role.
-Finish any older-format owner through its ordinary retirement protocol before
-upgrading; a retained owner claim blocks this format change.
-An older binary rejects the upgraded format before loading peers.
+This draft retains LogOnly protocol 3 and the fixed Store roles. Use a
+homogeneous build on a fresh deployment. Mixed operation with the earlier
+prepaid-IO prototype is unsupported. Startup rejects a durable claim left by
+that prototype. Never clear it by hand.
 The hardware role label remains `full-v1`/`log-only-v1`, independently of
 the software protocol. PD preserves each Store's advertised protocol minimum
 across upgrades, label changes and a return to 3F. Upgrade all participants before
@@ -94,10 +90,11 @@ Full can therefore install the shared-DFS snapshot first and replay only the
 remaining W suffix. Unknown/stale disk samples retain logs and apply pressure;
 a temporary W leader, parent/dependent, merge or snapshot gate still pins them.
 Store-wide pressure may remain high after one Region's checkpoint is reclaimed.
-Its owner can hand off to another Region only after physical retirement, an
-atomically prepaid complete next window and all-copy durable clear. An unavailable
-physical sample or insufficient rollover capacity retains the original owner
-and its recovery budget while allowing local elections to resume.
+At 85% used the leader requests a flush. At 90% W defers new business
+Appends. Two caught-up, responsive Full voters can continue. With only one
+Full, new writes require fresh evidence that W is writable. See the
+[pressure policy](witness-local-admission.md) for release conditions and limits.
+
 The isolated test profile requests a 5 GiB (`5Gi`) data PVC and keeps the Raft
 PVC separate. Kubernetes startup accepts a LogOnly data mount with at least
 4 GiB visible capacity so filesystem formatting does not reject that request.

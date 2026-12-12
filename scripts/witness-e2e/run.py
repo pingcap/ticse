@@ -3152,7 +3152,7 @@ echo resumed'''
                     and state["raft_role"] == "Follower" and state.get("initialized")
                     and not state.get("applying_snapshot") and not state.get("pending_merge")
                     and gc.get("parent_region_id") is None
-                    and gc.get("has_dependents") is False and gc.get("store_owner_active") is False
+                    and gc.get("has_dependents") is False and gc.get("store_owner_active", False) is False
                     and gc.get("resources_normal") is True):
                 return state
             return None
@@ -3174,7 +3174,7 @@ echo resumed'''
         finally:
             self.restore_witness_gc_policy()
         normal = self.wait(lambda: (s if (s := observe())["witness_gc"].get("resources_normal") is True
-                                   and s["witness_gc"].get("store_owner_active") is False else None),
+                                   and s["witness_gc"].get("store_owner_active", False) is False else None),
                            "W did not return to normal admission after GC policy restoration", timeout=60)
         self.save("snapshot-gc-boundary.json", {"at": utc(), "boundary": boundary, "normal": normal,
                   "original_watermark": original, "follower_last_index": follower_last_index})

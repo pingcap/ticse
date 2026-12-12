@@ -3,7 +3,6 @@
 
 use core::panic;
 use std::{
-    cell::RefCell,
     collections::{HashMap, HashSet, btree_map::BTreeMap},
     ops::{
         Bound::{Excluded, Included, Unbounded},
@@ -72,11 +71,7 @@ use tikv_util::{
 };
 use trace_event::types::TraceContext;
 
-use super::{
-    Config,
-    witness_drain::{DrainWriteToken, StoreDrainOwner},
-    *,
-};
+use super::{Config, *};
 use crate::{
     RaftRouter, RaftRouterReceiver, RaftStoreRouter, Result, raft_router_peer_channel,
     store::{
@@ -169,8 +164,6 @@ impl RaftBatchSystem {
         collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         assert!(self.workers.is_none());
-        let witness_drain_owner =
-            Self::restore_witness_drain_owner(&engines.raft, self.store_capability())?;
         self.store_capability().persist(&engines.raft)?;
         self.store_capability().advertise(&mut meta)?;
         let cfg = self.conf.clone();
@@ -298,8 +291,6 @@ impl RaftBatchSystem {
             router: self.router.clone(),
             cold_store_liveness,
             store_capabilities: Arc::default(),
-            witness_drain_owner,
-            witness_metadata_admission: Arc::default(),
             trans,
             pd_scheduler,
             gc_scheduler,
@@ -477,7 +468,6 @@ impl RaftBatchSystem {
 
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
-            ctx.witness_drain_owner.clone(),
             ctx.engines.kv.get_dfs(),
             self.router.clone(),
             ctx.trans.clone(),
@@ -527,32 +517,6 @@ impl RaftBatchSystem {
             store: ctx.store.clone(),
         });
         Ok(())
-    }
-
-    /// Rehydrate a durable drain claim before any Store worker can accept
-    /// Raft traffic or create another local IO producer. An owner outlives its
-    /// peer and cannot be inferred from the active Region inventory.
-    fn restore_witness_drain_owner(
-        raft: &rfengine::RfEngine,
-        capability: StoreCapability,
-    ) -> Result<Option<Arc<StoreDrainOwner>>> {
-        let owner = StoreDrainOwner::load(raft)?;
-        if let Some(record) = owner.record() {
-            if capability != StoreCapability::LogOnly {
-                return Err(box_err!(
-                    "Store with capability {:?} has a durable witness drain owner",
-                    capability
-                ));
-            }
-            owner.restore_bundle(record.id(), raft)?;
-            info!(
-                "restored witness drain owner";
-                "region_id" => record.region_id(),
-                "peer_id" => record.peer_id(),
-                "owner_id" => %record.id(),
-            );
-        }
-        Ok((capability == StoreCapability::LogOnly).then(|| Arc::new(owner)))
     }
 
     pub fn get_rfstore_config_manager(
@@ -1253,11 +1217,6 @@ pub(crate) struct GlobalContext {
     pub(crate) router: RaftRouter,
     pub(crate) cold_store_liveness: Arc<ColdStoreLiveness>,
     pub(crate) store_capabilities: Arc<StoreCapabilityCache>,
-    pub(crate) witness_drain_owner: Option<Arc<StoreDrainOwner>>,
-    /// One Store-wide serialization frontier shared by every active owner
-    /// Ready. LogOnly Stores stay on the main worker so this guard covers the
-    /// complete pending Raft batch.
-    pub(crate) witness_metadata_admission: Arc<witness_admission::WitnessMetadataAdmission>,
     pub(crate) trans: Box<dyn Transport>,
     pub(crate) pd_scheduler: Scheduler<PdTask>,
     pub(crate) gc_scheduler: Scheduler<GcTask>,
@@ -1597,16 +1556,7 @@ pub(crate) struct RaftContext {
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) dfs_file_adoptions: Vec<kvenginepb::ChangeSet>,
     pub(crate) raft_wb: rfengine::WriteBatch,
-    /// Prepaid Store owner publication for this exact Raft write batch.
-    pub(crate) drain_token: Option<DrainWriteToken>,
-    /// Set by the Raft worker before it processes peer messages. An active
-    /// owner must publish its isolated state-only batch before the next peer.
-    pub(crate) owner_io_sender: Option<Sender<Option<IoWorkerTask>>>,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
-    /// Split/merge dependency pins installed by the online preprocessing pass.
-    /// Keep their exact ordered identities beside the Ready write batch so a
-    /// prepaid owner can compare topology effects as well as encoded writes.
-    pub(crate) add_dependents: RefCell<Vec<(u64 /* parent_id */, u64 /* dependent_id */)>>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
@@ -1714,10 +1664,6 @@ impl DerefMut for StoreContext {
 
 impl RaftContext {
     pub(crate) fn new(global: GlobalContext) -> Self {
-        debug_assert_eq!(
-            global.witness_drain_owner.is_some(),
-            global.cfg.value().store_capability == StoreCapability::LogOnly
-        );
         let cfg = global.cfg.value().clone();
         let cfg_tracker = global.cfg.clone().tracker("raft-context".to_string());
         Self {
@@ -1726,10 +1672,7 @@ impl RaftContext {
             persist_readies: vec![],
             dfs_file_adoptions: vec![],
             raft_wb: rfengine::WriteBatch::new(),
-            drain_token: None,
-            owner_io_sender: None,
             raft_wb_entry_trackers: vec![],
-            add_dependents: RefCell::new(vec![]),
             remove_dependents: vec![],
             current_time: None,
             raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
@@ -1810,7 +1753,6 @@ pub(crate) struct StoreFsm {
     pub(crate) last_tick: Instant,
     pub(crate) tick_millis: u64,
     last_unreachable_report: HashMap<u64, Instant>,
-    snapshot_budget_gc_pending: bool,
     pub(crate) stopped: bool,
 }
 
@@ -1823,7 +1765,6 @@ impl StoreFsm {
             last_tick: Instant::now(),
             tick_millis: cfg.raft_base_tick_interval.as_millis(),
             last_unreachable_report: HashMap::new(),
-            snapshot_budget_gc_pending: false,
             stopped: false,
         }
     }
@@ -1856,7 +1797,6 @@ impl<'a> StoreMsgHandler<'a> {
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
-            StoreMsg::GcRetiredSnapshotBudgets => self.on_gc_retired_snapshot_budgets(),
             StoreMsg::Start { store } => self.start(store),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs, cb) => {
@@ -2000,9 +1940,6 @@ impl<'a> StoreMsgHandler<'a> {
         apply_region
     }
 
-    /// Store ticks remain runnable while a witness owner is active or frozen.
-    /// Keep RFEngine writes out of this path: persistent maintenance must use
-    /// an admitted event, not borrow the Store owner's physical claim.
     fn on_tick(&mut self) {
         self.store.ticker.update_store_ticker(&self.ctx.cfg);
         self.store.ticker.tick_clock();
@@ -2455,40 +2392,7 @@ impl<'a> StoreMsgHandler<'a> {
                 "err" => ?e
             );
         }
-        if self.ctx.cfg.store_capability == StoreCapability::LogOnly
-            && !self.store.snapshot_budget_gc_pending
-        {
-            self.store.snapshot_budget_gc_pending = true;
-            self.ctx
-                .global
-                .router
-                .send_store(StoreMsg::GcRetiredSnapshotBudgets);
-        }
         self.store.ticker.schedule_store(STORE_TICK_LOCAL_FILE_GC);
-    }
-
-    fn on_gc_retired_snapshot_budgets(&mut self) {
-        self.store.snapshot_budget_gc_pending = false;
-        if self.ctx.cfg.store_capability != StoreCapability::LogOnly
-            || self
-                .ctx
-                .global
-                .witness_drain_owner
-                .as_ref()
-                .is_none_or(|owner| owner.record().is_some())
-        {
-            return;
-        }
-        match file_refs::plan_retired_recovery_snapshot_budget_cleanup(
-            &self.ctx.global.engines.raft,
-        ) {
-            Ok(batch) => {
-                self.ctx.try_publish_optional_state(batch);
-            }
-            Err(error) => {
-                warn!("defer retired recovery snapshot budget cleanup"; "error" => %error);
-            }
-        }
     }
 
     fn start(&mut self, store: metapb::Store) {
@@ -2810,18 +2714,18 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
-    fn on_generate_engine_meta_change(&self, change: kvengine::EngineMetaChange, cb: Callback) {
-        debug!("store on generate engine meta change {:?}", &change);
+    fn on_generate_engine_meta_change(&self, change_set: kvenginepb::ChangeSet, cb: Callback) {
+        debug!("store on generate engine meta change {:?}", &change_set);
         // GenerateEngineMetaChange message is first sent to store handler,
         // Then send it to the router to create a raft log then propose this log,
         // replicate to followers.
-        let id = change.get_shard_id();
+        let id = change_set.get_shard_id();
         // GenerateEngineChangeSet callers wait for the callback, so delivery
         // failures must be reported instead of being silently dropped.
         self.ctx
             .global
             .router
-            .send_engine_change_set(id, change, cb);
+            .send_engine_change_set(id, change_set, cb);
     }
 
     fn on_propose_engine_change_set(
@@ -3179,23 +3083,9 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn clear_stale_peer(&mut self, peer_id: u64, region: &metapb::Region) {
-        let drain_owner = self
-            .ctx
-            .global
-            .witness_drain_owner
-            .as_ref()
-            .and_then(|owner| {
-                let record = owner.record()?;
-                (record.region_id() == region.id && record.peer_id() == peer_id)
-                    .then(|| (owner.clone(), record.id()))
-            });
-        if drain_owner.is_some() {
-            self.ctx.flush_before_owner_state(region.id, peer_id);
-        }
         // Clone to pass borrow check.
         let raft = self.ctx.global.engines.raft.clone();
-        let mut terminal_batch = drain_owner.as_ref().map(|_| rfengine::WriteBatch::new());
-        let raft_wb = terminal_batch.as_mut().unwrap_or(&mut self.ctx.raft_wb);
+        let raft_wb = &mut self.ctx.raft_wb;
 
         raft_wb.clear_peer(peer_id);
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&region.start_key).unwrap_or_default();
@@ -3211,13 +3101,6 @@ impl<'a> StoreMsgHandler<'a> {
         });
         write_peer_state(raft_wb, peer_id, region, PeerState::Tombstone, None);
         raft_wb.truncate_raft_log(peer_id, region.id, keyspace_id, TRUNCATE_ALL_INDEX);
-        if let Some((owner, owner_id)) = drain_owner {
-            let mut terminal_batch = terminal_batch.unwrap();
-            let token = owner
-                .prepare_tombstone_write(owner_id, &mut terminal_batch)
-                .expect("cannot fund stale witness owner peer tombstone");
-            self.ctx.publish_owner_state(terminal_batch, token);
-        }
     }
 
     fn on_change_peer(&mut self, cp: ChangePeer) -> bool {
@@ -3403,26 +3286,6 @@ impl<'a> StoreMsgHandler<'a> {
             return;
         }
 
-        // A funded W owner must carry its terminal Store marker in the same
-        // isolated, prepaid batch as the peer tombstone. The peer can be
-        // removed from the Store map before IO completion, so no peer callback
-        // may be required to preserve this owner across a crash.
-        let drain_owner = self
-            .ctx
-            .global
-            .witness_drain_owner
-            .as_ref()
-            .and_then(|owner| {
-                let record = owner.record()?;
-                (record.region_id() == region_id && record.peer_id() == peer_fsm.peer_id())
-                    .then(|| (owner.clone(), record.id()))
-            });
-        if drain_owner.is_some() {
-            assert!(peer_fsm.peer.is_witness());
-            self.ctx
-                .flush_before_owner_state(region_id, peer_fsm.peer_id());
-        }
-
         // Destroy read delegates.
         self.ctx
             .store_meta
@@ -3455,21 +3318,12 @@ impl<'a> StoreMsgHandler<'a> {
                 e
             );
         }
-        let mut terminal_batch = drain_owner.as_ref().map(|_| rfengine::WriteBatch::new());
-        let destroy_batch = terminal_batch.as_mut().unwrap_or(&mut self.ctx.raft_wb);
-        if let Err(e) = peer_fsm.peer.destroy(destroy_batch, merged_target) {
+        if let Err(e) = peer_fsm.peer.destroy(&mut self.ctx.raft_wb, merged_target) {
             // If not panic here, the peer will be recreated in the next restart,
             // then it will be gc again. But if some overlap region is created
             // before restarting, the gc action will delete the overlap region's
             // data too.
             panic!("{} destroy err {:?}", peer_fsm.peer.tag(), e);
-        }
-        if let Some((owner, owner_id)) = drain_owner {
-            let mut terminal_batch = terminal_batch.unwrap();
-            let token = owner
-                .prepare_tombstone_write(owner_id, &mut terminal_batch)
-                .expect("cannot fund witness owner peer tombstone");
-            self.ctx.publish_owner_state(terminal_batch, token);
         }
         // Some places use `force_send().unwrap()` if the StoreMeta lock is held.
         // So in here, it's necessary to held the StoreMeta lock when closing the
@@ -3917,138 +3771,7 @@ impl<'a> StoreMsgHandler<'a> {
 
 #[cfg(test)]
 mod tests {
-    use rfengine::{IoAdmissionConfig, OwnerIoLimits, RfEngine, RfEngineConfig, WriteBatch};
-    use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
-
     use super::*;
-    use crate::store::witness_drain::{DrainLimits, DrainOwnerRecord, DrainReady, DrainStart};
-
-    #[test]
-    fn test_restore_witness_drain_owner_before_store_workers() {
-        set_properties(Some(GroupProperties::default()));
-        let directory = tempfile::tempdir().unwrap();
-        let engine = RfEngine::open_with_io_budget(
-            directory.path(),
-            &RfEngineConfig::default(),
-            None,
-            None,
-            IoAdmissionConfig {
-                minimum_free: 0,
-                admission_headroom: 0,
-            },
-        )
-        .unwrap();
-
-        for capability in [StoreCapability::Legacy, StoreCapability::Full] {
-            assert!(
-                RaftBatchSystem::restore_witness_drain_owner(&engine, capability)
-                    .unwrap()
-                    .is_none()
-            );
-        }
-        let owner = RaftBatchSystem::restore_witness_drain_owner(&engine, StoreCapability::LogOnly)
-            .unwrap()
-            .unwrap();
-        assert!(owner.record().is_none());
-
-        let mut region = initial_region(1, 1, 1);
-        region.mut_peers()[0].set_is_witness(true);
-        let candidate = DrainOwnerRecord::candidate(
-            &region,
-            region.get_peers()[0].get_id(),
-            6,
-            DrainStart {
-                data_persisted_index: 5,
-                truncated_index: 5,
-                last_index: 5,
-            },
-            DrainLimits {
-                business_bytes: 1024,
-                io: OwnerIoLimits {
-                    uncompressed_bytes: 1 << 20,
-                    log_entries: 64,
-                    peer_images: 2,
-                    ready_batches: 16,
-                    manifest_growth_bytes: 1 << 20,
-                },
-                recovery_io: OwnerIoLimits {
-                    uncompressed_bytes: 1 << 17,
-                    log_entries: 16,
-                    peer_images: 2,
-                    ready_batches: 4,
-                    manifest_growth_bytes: 1 << 17,
-                },
-                full_control_entries: 8,
-            },
-        )
-        .unwrap();
-        let owner_id = candidate.id();
-        owner.try_select(candidate, &engine).unwrap();
-        let mut entry = raft::eraftpb::Entry::default();
-        entry.set_index(6);
-        entry.set_term(6);
-        entry.set_data(vec![1; 16].into());
-        let mut batch = WriteBatch::new();
-        batch.append_raft_log(1, 1, 0, &entry);
-        // The first callback is deliberately lost across the process restart.
-        let _lost_callback = owner
-            .prepare_ready(
-                owner_id,
-                DrainReady {
-                    number: 1,
-                    term: 6,
-                    epoch: region.get_region_epoch(),
-                    entries: &[entry],
-                    recovery_control: false,
-                },
-                &mut batch,
-            )
-            .unwrap();
-        engine.write(batch).unwrap();
-        drop(owner);
-        drop(engine);
-
-        // Reopen the physical ledger so this exercises a process restart,
-        // not just a new owner object sharing the old engine registry.
-        let engine = RfEngine::open_with_io_budget(
-            directory.path(),
-            &RfEngineConfig::default(),
-            None,
-            None,
-            IoAdmissionConfig {
-                minimum_free: 0,
-                admission_headroom: 0,
-            },
-        )
-        .unwrap();
-
-        for capability in [StoreCapability::Legacy, StoreCapability::Full] {
-            assert!(RaftBatchSystem::restore_witness_drain_owner(&engine, capability).is_err());
-        }
-        let restored =
-            RaftBatchSystem::restore_witness_drain_owner(&engine, StoreCapability::LogOnly)
-                .unwrap()
-                .unwrap();
-        assert_eq!(restored.record().unwrap().id(), owner_id);
-        let mut batch = WriteBatch::new();
-        let callback = restored
-            .prepare_ready(
-                owner_id,
-                DrainReady {
-                    number: 1,
-                    term: 6,
-                    epoch: region.get_region_epoch(),
-                    entries: &[],
-                    recovery_control: true,
-                },
-                &mut batch,
-            )
-            .unwrap();
-        engine.write(batch).unwrap();
-        restored.on_persisted(callback);
-        assert_eq!(restored.record().unwrap().io_used().ready_batches, 2);
-        mark_shutdown();
-    }
 
     fn store(id: u64, last_heartbeat: i64) -> metapb::Store {
         let mut store = metapb::Store::default();

@@ -273,8 +273,6 @@ impl<T: Simulator> Cluster<T> {
     }
 
     /// Creates one engine per fixed Store with its immutable local capability.
-    /// This keeps test bootstrap faithful to production, where a LogOnly Store
-    /// opens RFEngine with physical IO admission before raftstore starts.
     pub fn create_engines_with_store_capabilities(
         &mut self,
         capabilities: &[rfstore::store::StoreCapability],

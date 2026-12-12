@@ -42,18 +42,11 @@ use tikv_util::{
 };
 
 use crate::{
-    budgeted_io::BatchIoStages,
     config::Config,
-    io_budget::{IoRuntime, LocalIoLayout, OwnerIoBundle, OwnerIoLimits, OwnerIoUsage},
-    io_recovery::{IoAdmissionConfig, RecoveryContext, RecoveryIoPlan},
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{Manifest, manifest_path, persist_change_set},
     metrics::*,
     peers::RaftPeers,
-    reclamation::{
-        DRAIN_OWNER_STATE_KEY, OwnerIoRegistry, OwnerIoSession, PendingReclamation,
-        ReclamationBarrier, ReclamationProof,
-    },
     service_worker::{DfsWorkerStatus, ServiceTask, ServiceWorker, WalProgress},
     write_batch::{PeerBatch, WriteBatch},
     *,
@@ -116,22 +109,7 @@ impl RfEngine {
         data_dir: Option<&Path>, // for check panic mark file exists
         dfs: Option<Arc<dyn Dfs>>,
     ) -> Result<Self> {
-        let core = RfEngineCore::open(dir, cfg, data_dir, dfs, None)?;
-        Ok(Self {
-            core: Arc::new(core),
-        })
-    }
-
-    /// Opens with a shared per-device IO ledger. Bootstrap repair and every
-    /// uncompacted recovery epoch are prepaid before worker publication.
-    pub fn open_with_io_budget(
-        dir: &Path,
-        cfg: &Config,
-        data_dir: Option<&Path>,
-        dfs: Option<Arc<dyn Dfs>>,
-        policy: IoAdmissionConfig,
-    ) -> Result<Self> {
-        let core = RfEngineCore::open(dir, cfg, data_dir, dfs, Some(policy))?;
+        let core = RfEngineCore::open(dir, cfg, data_dir, dfs)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -168,11 +146,6 @@ pub struct RfEngineCore {
 
     /// A handle for the background worker thread.
     pub(crate) service_worker_handle: Mutex<Option<JoinHandle<()>>>,
-
-    /// Engine-owned identity for Store drain IO and reclamation callbacks.
-    pub(crate) owner_io: Arc<OwnerIoRegistry>,
-    pub(crate) io_runtime: Option<Arc<IoRuntime>>,
-    pub(crate) recovery_io: std::collections::HashMap<u32, BatchIoStages>,
 
     /// A unique id for this engine instance.
     pub(crate) engine_id: Arc<AtomicU64>,
@@ -224,13 +197,7 @@ impl RfEngineCore {
         cfg: &Config,
         data_dir: Option<&Path>,
         dfs: Option<Arc<dyn Dfs>>,
-        io_policy: Option<IoAdmissionConfig>,
     ) -> Result<Self> {
-        if io_policy.is_some() && (cfg.disable_compaction || cfg.cli_mode) {
-            return Err(Error::Other(
-                "physical IO admission requires all normal engine workers".to_owned(),
-            ));
-        }
         if !cfg!(feature = "testexport")
             && (cfg.rlog_file_size.0 < MIN_RLOG_FILE_SIZE || cfg.rlog_file_size.0 > u32::MAX as u64)
         {
@@ -270,33 +237,6 @@ impl RfEngineCore {
         let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
         let wal_secondary_dir =
             (!cfg.wal_secondary_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_secondary_dir));
-        // Establish exclusive ownership before migration, copies, tail repair,
-        // or MANIFEST cleanup. Root/LOCK bootstrap precedes data admission.
-        create_dir_all(dir)?;
-        let lock = match try_acquire_lock_file(dir)? {
-            Some(lock) => lock,
-            None => panic!("{}", lock_conflict_message(dir)),
-        };
-        let io_context = if let Some(policy) = io_policy {
-            for path in wal_sync_dir.iter().chain(wal_secondary_dir.iter()) {
-                create_dir_all(path)?;
-            }
-            let layout = Arc::new(LocalIoLayout::open(
-                dir,
-                wal_sync_dir.as_deref(),
-                wal_secondary_dir.as_deref(),
-                cfg.rlog_file_size.0,
-                cfg.delay_compaction_epoches as u64,
-            )?);
-            let budget = layout.new_budget(policy.minimum_free)?;
-            layout.refresh_space(&budget);
-            let bootstrap = budget
-                .try_reserve(&layout.bootstrap_charges(cfg.epoch_rotate_len, true)?, 0)?
-                .begin_io();
-            Some((layout, budget, bootstrap))
-        } else {
-            None
-        };
         init_wal_files(
             dir,
             wal_sync_dir.as_ref(),
@@ -304,8 +244,14 @@ impl RfEngineCore {
             cfg.epoch_rotate_len,
         )?;
 
+        // Lock the rfengine directory to prevent concurrent opening.
+        let lock = match try_acquire_lock_file(dir)? {
+            Some(lock) => lock,
+            None => panic!("{}", lock_conflict_message(dir)),
+        };
+
         let engine_id = Arc::new(AtomicU64::new(0));
-        let mut manifest = Manifest::open(dir, engine_id.clone())?;
+        let manifest = Manifest::open(dir, engine_id.clone())?;
         let (service_tx, service_rx) = tikv_util::mpsc::unbounded();
         let compacted_epoch = Arc::new(AtomicU32::new(manifest.epoch_id));
         let wal_dir = wal_sync_dir.as_deref().unwrap_or(dir);
@@ -332,31 +278,6 @@ impl RfEngineCore {
                 cfg.wal_double_write_unhealthy_size.0 as usize,
             )?)
         };
-        let (io_runtime, recovery_io, load_io) =
-            if let Some((layout, budget, bootstrap)) = io_context {
-                layout.sync_bootstrap(cfg.epoch_rotate_len)?;
-                bootstrap.complete();
-                layout.refresh_space(&budget);
-                let plan = RecoveryIoPlan::prepare(
-                    dir,
-                    wal_dir,
-                    cfg,
-                    &manifest,
-                    RecoveryContext {
-                        layout: layout.clone(),
-                        budget: budget.clone(),
-                        policy: io_policy.unwrap(),
-                    },
-                )?;
-                let load_io = budget
-                    .try_reserve(&layout.bootstrap_charges(cfg.epoch_rotate_len, false)?, 0)?
-                    .begin_io();
-                manifest.maintenance_window = Some(plan.runtime.maintenance.clone());
-                manifest.io_runtime = Some(plan.runtime.clone());
-                (Some(plan.runtime), plan.epochs, Some(load_io))
-            } else {
-                (None, Default::default(), None)
-            };
         let dfs_worker_healthy = dfs_worker::Healthy::default();
         let peer_rlog_files = Arc::new(ArcSwap::from_pointee(manifest.peer_rlog_files()));
         #[cfg(any(test, feature = "testexport"))]
@@ -371,9 +292,6 @@ impl RfEngineCore {
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
             engine_id,
-            owner_io: Arc::new(OwnerIoRegistry::new()),
-            io_runtime,
-            recovery_io,
             lightweight: Arc::new(AtomicBool::new(cfg.lightweight_backup)),
             dfs_worker_healthy: dfs_worker_healthy.clone(),
             epoch_rotate_len: cfg.epoch_rotate_len,
@@ -388,11 +306,6 @@ impl RfEngineCore {
             #[cfg(any(test, feature = "testexport"))]
             compact_force_stop: compact_force_stop.clone(),
         };
-        if let Some(runtime) = &en.io_runtime {
-            runtime.bind_owner_generation(en.owner_io.generation())?;
-        }
-        manifest.owner_io = Some(en.owner_io.clone());
-        manifest.publish_reclamation_facts();
         let async_epoch_offset = en.load(&manifest)?;
         if cfg.disable_compaction {
             return Ok(en);
@@ -409,12 +322,6 @@ impl RfEngineCore {
                 None
             };
 
-            if let Some(load_io) = load_io {
-                let runtime = en.io_runtime.as_ref().unwrap();
-                runtime.layout.sync_bootstrap(cfg.epoch_rotate_len)?;
-                load_io.complete();
-                runtime.layout.refresh_space(&runtime.budget);
-            }
             let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<dyn Dfs>, bool)> =
                 if let Some(dfs) = dfs {
                     if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap()) {
@@ -480,236 +387,14 @@ impl RfEngineCore {
         self.wal_sync_dir.as_ref().unwrap_or(&self.dir)
     }
 
-    /// Atomically prepays an owner's unfinished all-copy plan. Restore the
-    /// original limits and same-batch persisted usage, never a fresh allowance.
-    pub fn reserve_owner_io(
-        &self,
-        original: OwnerIoLimits,
-        used: OwnerIoUsage,
-    ) -> Result<OwnerIoBundle> {
-        let runtime = self
-            .io_runtime
-            .as_ref()
-            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
-        runtime.layout.refresh_space(&runtime.budget);
-        Ok(runtime.reserve_owner(original, used)?)
-    }
-
-    /// Atomically grow or replace a fully reclaimed Store owner window before
-    /// assigning it to another owner. Active owners cannot use this API to
-    /// replenish their immutable IO limits.
-    pub fn requote_idle_owner_io(
-        &self,
-        owner: &mut OwnerIoBundle,
-        limits: OwnerIoLimits,
-    ) -> Result<()> {
-        let runtime = self
-            .io_runtime
-            .as_ref()
-            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
-        Ok(runtime.requote_idle_owner(owner, limits)?)
-    }
-
-    /// Returns the exact physical-admission limits for one complete
-    /// `WriteBatch` without reserving device space or mutating owner state.
-    ///
-    /// Callers may combine this footprint with conservative future Ready
-    /// bounds, but the resulting complete plan must still be reserved once
-    /// through [`Self::reserve_owner_io`] before any write is accepted.
-    pub fn owner_io_footprint(&self, wb: &WriteBatch) -> Result<OwnerIoLimits> {
-        let runtime = self
-            .io_runtime
-            .as_ref()
-            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
-        Ok(runtime.footprint(wb)?.0)
-    }
-
-    /// Prepays an internal/normal producer before engine apply. A drain owner
-    /// must fund from its original bundle instead of calling this method.
-    pub fn prepare_io(&self, wb: &mut WriteBatch) -> Result<()> {
-        if let Some(runtime) = &self.io_runtime {
-            runtime.prepare_internal(wb, runtime.admission_headroom)?;
-        }
-        Ok(())
-    }
-
-    /// Refreshes all configured devices. Failure invalidates admission rather
-    /// than retaining a stale capacity observation.
-    pub fn refresh_io_space(&self) -> bool {
-        self.io_runtime
-            .as_ref()
-            .is_none_or(|runtime| runtime.layout.refresh_space(&runtime.budget))
-    }
-
-    /// Drives the current and delayed owner epochs to durable compaction even
-    /// when traffic stops. Call from an IO worker: sync-copy rotation can
-    /// block. The returned ordered barrier also waits for the slower double
-    /// writer, async fdatasync and the original epoch's MANIFEST. New
-    /// CONTROL Ready IO may invalidate the later owner barrier and requires
-    /// another finite round.
-    pub fn seal_owner_io(
-        &self,
-        owner: &mut OwnerIoBundle,
-        session: &OwnerIoSession,
-    ) -> Result<tokio::sync::oneshot::Receiver<Result<()>>> {
-        if !self.owner_io.owns(session) {
-            return Err(Error::Other(
-                "owner seal belongs to another engine".to_owned(),
-            ));
-        }
-        let runtime = self
-            .io_runtime
-            .as_ref()
-            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
-        let round = runtime.prepare_seal_round(owner, session)?;
-        let mut writer = self.writer.lock().unwrap();
-        let target_epoch = writer.get_epoch_id();
-        let seal_rounds = round.len();
-        info!(
-            "begin witness owner IO seal";
-            "owner_id" => %session.owner_id(),
-            "peer_id" => session.peer_id(),
-            "target_epoch" => target_epoch,
-            "seal_rounds" => seal_rounds,
-            "compacted_epoch" => self.compacted_epoch.load(Ordering::SeqCst),
-        );
-        for (round_index, mut seal) in round.into_iter().enumerate() {
-            let (epoch_id, _, rotated) =
-                writer.seal_epoch(seal.copies.primary.take(), seal.copies.secondary.take())?;
-            assert!(rotated);
-            info!(
-                "rotate witness owner IO seal epoch";
-                "owner_id" => %session.owner_id(),
-                "peer_id" => session.peer_id(),
-                "round" => round_index + 1,
-                "seal_rounds" => seal_rounds,
-                "epoch_id" => epoch_id,
-                "compacted_epoch" => self.compacted_epoch.load(Ordering::SeqCst),
-            );
-            self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
-            self.last_rotate_time
-                .store(now_unix_millis(), Ordering::SeqCst);
-            self.try_send_task(ServiceTask::Rotate {
-                epoch_id: epoch_id - 1,
-                cache_wb_for_compact: true,
-                require_snapshot: false,
-                asynchronous: seal.copies.asynchronous.take(),
-            });
-            // The final new empty epoch remains a live baseline. Its future
-            // tiny ChangeSet keeps an independent engine-owned ticket; it must
-            // neither wait on this owner nor become unfunded on owner clear.
-            self.try_send_task(ServiceTask::RecoveryCredits {
-                epoch_id,
-                asynchronous: None,
-                compaction: seal.future_manifest,
-            });
-        }
-        writer.sync_all()?;
-        let (callback, result) = tokio::sync::oneshot::channel();
-        self.try_send_task(ServiceTask::SealBarrier {
-            target_epoch,
-            callback,
-        });
-        info!(
-            "queued witness owner IO seal barrier";
-            "owner_id" => %session.owner_id(),
-            "peer_id" => session.peer_id(),
-            "target_epoch" => target_epoch,
-            "compacted_epoch" => self.compacted_epoch.load(Ordering::SeqCst),
-        );
-        Ok(result)
-    }
-
-    /// Registers the durable Store drain owner in this engine incarnation.
-    /// Re-registration of the same owner returns its existing IO generation.
-    pub fn register_owner_io(&self, owner_id: uuid::Uuid, peer_id: u64) -> Result<OwnerIoSession> {
-        let writer = self.writer.lock().unwrap();
-        let session = self
-            .owner_io
-            .register_at(owner_id, peer_id, writer.get_epoch_id())?;
-        session.initialize_marker(self.get_state(0, DRAIN_OWNER_STATE_KEY));
-        Ok(session)
-    }
-
-    /// Atomically seals a quiescent owner, rolls unused physical credit into a
-    /// complete next plan, and retains an isolated prepaid owner-clear batch.
-    /// This is an IO-worker operation: fresh sampling runs outside ledger
-    /// locks. Additional owner Ready batches must wait until this
-    /// transition finishes.
-    pub fn prepare_owner_reclamation(
-        &self,
-        barrier: &ReclamationBarrier,
-        owner: &mut OwnerIoBundle,
-    ) -> Result<Option<PendingReclamation>> {
-        let runtime = self
-            .io_runtime
-            .as_ref()
-            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
-        runtime.prepare_reclamation(
-            &self.owner_io,
-            barrier,
-            owner,
-            self.get_state(0, DRAIN_OWNER_STATE_KEY).is_some(),
-        )
-    }
-
-    /// Retry obsolete rlog deletion and publish its current retirement facts
-    /// without rotating another WAL epoch or consuming another seal round.
-    /// Completion only reports that the attempt ran; the owner must still
-    /// obtain the backend's physical proof before clearing its marker.
-    pub fn refresh_owner_reclamation(&self) -> tokio::sync::oneshot::Receiver<()> {
-        let (callback, result) = tokio::sync::oneshot::channel();
-        self.try_send_task(ServiceTask::RefreshReclamation { callback });
-        result
-    }
-
-    /// Submits exactly the backend's isolated clear; coalescing unrelated
-    /// metadata or logs is forbidden. Success here is the ordinary first-copy
-    /// response; only PendingReclamation::is_durable/finish observes all
-    /// copies.
-    pub fn persist_owner_clear(&self, pending: &PendingReclamation) -> Result<()> {
-        let runtime = self
-            .io_runtime
-            .as_ref()
-            .ok_or_else(|| Error::Other("physical IO admission is not enabled".to_owned()))?;
-        if let Some(clear) = pending.take_clear(self.owner_io.generation(), runtime.identity())? {
-            if let Err(error) = self.write(clear) {
-                pending.fail();
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-
-    /// Legacy lifecycle-only probe. It cannot transfer capacity or authorize
-    /// owner clear and remains fail closed. Use prepare_owner_reclamation for
-    /// the isolated, all-copy-durable clear protocol.
-    pub fn try_reclamation_proof(&self, barrier: &ReclamationBarrier) -> Option<ReclamationProof> {
-        if !self.owner_io.backing_retired(barrier) {
-            return None;
-        }
-        self.owner_io.try_proof(barrier)
-    }
-
     /// Applies and persists the write batch.
-    pub fn write(&self, mut wb: WriteBatch) -> Result<usize> {
-        if let Some(runtime) = &self.io_runtime {
-            if wb.io_funding.is_empty() {
-                self.prepare_io(&mut wb)?;
-            }
-            runtime.validate(&wb)?;
-        }
+    pub fn write(&self, wb: WriteBatch) -> Result<usize> {
         self.apply(&wb);
         self.persist(wb)
     }
 
     /// Applies the write batch to memory without persisting it to WAL.
     pub fn apply(&self, wb: &WriteBatch) {
-        if let Some(runtime) = &self.io_runtime {
-            runtime
-                .validate(wb)
-                .expect("unfunded batch reached engine apply");
-        }
         let offload_epoch = calc_offload_epoch(
             self.in_mem_rlog_epoch_count,
             &self.current_epoch_id,
@@ -728,18 +413,7 @@ impl RfEngineCore {
     /// accurate but ok to be used as metrics.
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now();
-        if let Some(runtime) = &self.io_runtime {
-            runtime.validate(&wb)?;
-        }
-        let force_async_sync = wb.io_funding.iter().any(|funding| funding.clear.is_some());
-        let (peers, owners, funding) = wb.into_io_parts();
-        let mut io = BatchIoStages::new(
-            funding,
-            owners,
-            self.wal_secondary_dir.is_some(),
-            self.is_async_wal_enabled(),
-        );
-        let wb = Arc::new(peers);
+        let wb = Arc::new(wb.into_vector());
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.get_file_off();
         let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
@@ -748,13 +422,7 @@ impl RfEngineCore {
         let need_rotate = self.force_rotation_interval.is_some_and(|interval| {
             self.lightweight.load(Ordering::SeqCst) && last_rotation_gap > interval
         });
-        let (epoch_id, file_off, rotated) = writer.write_batch(
-            wb.clone(),
-            need_rotate,
-            io.primary.take(),
-            io.secondary.take(),
-        )?;
-        io.observe_epoch(epoch_id, &wb);
+        let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone(), need_rotate)?;
         if rotated {
             self.last_rotate_time
                 .store(now_unix_millis(), Ordering::SeqCst);
@@ -763,15 +431,9 @@ impl RfEngineCore {
                 epoch_id: epoch_id - 1,
                 cache_wb_for_compact: true,
                 require_snapshot: need_rotate,
-                asynchronous: io.asynchronous.take(),
             });
         }
-        self.try_send_task(ServiceTask::Write {
-            wb,
-            asynchronous: io.asynchronous.take(),
-            compaction: io.compaction.take(),
-            force_async_sync,
-        });
+        self.try_send_task(ServiceTask::Write { wb });
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         let write_size = if rotated {
             file_off
@@ -1286,9 +948,6 @@ pub(crate) fn init_wal_files(
         if !wal_secondary_dir.exists() {
             create_dir_all(wal_secondary_dir)?;
         }
-        // Every future rotation reuses a durably named slot on both sync
-        // paths. Creating a secondary name on the writer thread has no dirsync.
-        open_wal_files(wal_secondary_dir, epoch_rotate_len)?;
     }
     if wal_sync_dir.is_none() {
         return Ok(());
@@ -1979,46 +1638,6 @@ mod tests {
     }
 
     #[test]
-    fn test_peer_state_range_respects_peer_and_page_boundaries() {
-        let peers = RaftPeers::new(PathBuf::new(), Default::default());
-        let mut batch = WriteBatch::new();
-        for peer in [0, 1] {
-            for key in 1..=6 {
-                batch.set_state(peer, peer, 0, &[15, key], &[peer as u8, key]);
-            }
-            batch.set_state(peer, peer, 0, &[14], b"root");
-            batch.set_state(peer, peer, 0, &[16], b"other");
-        }
-        peers.apply(&batch, 0);
-        let page = peers.get_peer_states_in_range(0, &[15, 2], &[15, 5], 2);
-        assert_eq!(
-            page.iter()
-                .map(|(key, value)| (key.as_ref(), value.as_ref()))
-                .collect::<Vec<_>>(),
-            vec![(&[15, 2][..], &[0, 2][..]), (&[15, 3][..], &[0, 3][..])]
-        );
-        assert_eq!(
-            peers
-                .get_peer_states_in_range(0, &[15, 2], &[15, 5], 99)
-                .len(),
-            3
-        );
-        assert_eq!(peers.get_peer_states_in_range(1, &[15], &[16], 99).len(), 6);
-        for (peer, start, end, limit) in [
-            (2, &[15][..], &[16][..], 99),
-            (0, &[15][..], &[16][..], 0),
-            (0, &[15][..], &[15][..], 99),
-            (0, &[16][..], &[15][..], 99),
-        ] {
-            assert!(
-                peers
-                    .get_peer_states_in_range(peer, start, end, limit)
-                    .is_empty()
-            );
-        }
-    }
-
-    #[test]
     fn test_rfengine_basic() {
         init_logger();
         const STATE_PREFIX: u8 = b'p';
@@ -2376,8 +1995,7 @@ mod tests {
         init_wal_files(tmp_dir.path(), Some(&wal_sync_dir), None, epoch_rotate_len).unwrap();
         check_files();
 
-        // Every secondary slot is precreated without truncating existing
-        // contents, whether or not a separate primary sync path is configured.
+        // wal_secondary_dir is created no matter if wal_sync_dir is provided.
         let wal_secondary_dir = tmp_dir.path().join("wal_secondary_dir");
         init_wal_files(
             tmp_dir.path(),
@@ -2386,22 +2004,8 @@ mod tests {
             epoch_rotate_len,
         )
         .unwrap();
-        check_file_exists(&wal_secondary_dir);
-        write_files(&wal_secondary_dir);
-        init_wal_files(
-            tmp_dir.path(),
-            Some(&wal_sync_dir),
-            Some(&wal_secondary_dir),
-            epoch_rotate_len,
-        )
-        .unwrap();
-        for idx in 0..epoch_rotate_len {
-            assert_eq!(
-                fs::read_to_string(wal_file_path(&wal_secondary_dir, idx)).unwrap(),
-                file_contents[idx]
-            );
-        }
-        fs::remove_dir_all(wal_secondary_dir.as_path()).unwrap();
+        assert!(wal_secondary_dir.exists());
+        fs::remove_dir(wal_secondary_dir.as_path()).unwrap();
         init_wal_files(
             tmp_dir.path(),
             None,
@@ -2409,7 +2013,7 @@ mod tests {
             epoch_rotate_len,
         )
         .unwrap();
-        check_file_exists(&wal_secondary_dir);
+        assert!(wal_secondary_dir.exists());
     }
 
     #[test]
@@ -2888,26 +2492,6 @@ mod tests {
             );
             assert_eq!(buf, peer1_entries[..=i]);
         }
-
-        // Entries at the start of peer 1 are offloaded. A strict read must
-        // stop before an entry that would exceed its encoded-byte budget.
-        buf.clear();
-        assert_eq!(
-            engine
-                .fetch_raft_entries_to_bounded(1, 1, 11, 1, &mut buf)
-                .unwrap(),
-            0
-        );
-        assert!(buf.is_empty());
-        let first_size = peer1_entries[0].compute_size() as usize;
-        assert_eq!(
-            engine
-                .fetch_raft_entries_to_bounded(1, 1, 11, first_size, &mut buf)
-                .unwrap(),
-            1
-        );
-        assert_eq!(buf, peer1_entries[..1]);
-        buf.clear();
 
         // Peer 2: entries [1, 499] are offloaded, entry at index 500 is
         // in-memory.

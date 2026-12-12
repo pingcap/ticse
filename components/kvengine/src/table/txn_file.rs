@@ -1,13 +1,6 @@
 // Copyright 2024 PingCAP, Inc.
 
-use std::{
-    cmp,
-    convert::TryFrom,
-    fmt,
-    iter::Iterator as StdIterator,
-    ops::Deref,
-    sync::{Arc, OnceLock},
-};
+use std::{cmp, convert::TryFrom, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, EncryptionState};
@@ -25,10 +18,6 @@ use crate::{
         sstable::{BlockCache, BlockCacheKey, EntrySlice, key_diff_idx},
     },
 };
-
-#[path = "txn_file_flush_summary.rs"]
-mod flush_summary;
-pub use flush_summary::TxnFileFlushSummary;
 
 const TXN_FILE_PROP_CHECK_NON_EXIST_COUNT: &str = "check_ne";
 const TXN_FILE_PROP_INSERT_COUNT: &str = "insert";
@@ -468,7 +457,6 @@ pub struct TxnFileInner {
     txn_ctx: TxnCtx,
     chunks: Vec<TxnChunk>,
     size: usize,
-    flush_summary: OnceLock<TxnFileFlushSummary>,
 }
 
 impl TxnFileInner {
@@ -478,7 +466,6 @@ impl TxnFileInner {
             chunks,
             txn_ctx,
             size,
-            flush_summary: OnceLock::new(),
         }
     }
 
@@ -667,7 +654,6 @@ pub struct TxnChunkInner {
     footer: TxnChunkFooter,
     index: TxnChunkIndex,
     hash_index: TtlCache<TxnChunkHashIndex>,
-    flush_summary: OnceLock<TxnFileFlushSummary>,
     inserts: u32,
     check_non_exists: u32,
     pessimistic_locks: u32,
@@ -799,7 +785,6 @@ impl TxnChunkInner {
             footer,
             index,
             hash_index: TtlCache::default(),
-            flush_summary: OnceLock::new(),
             check_non_exists,
             inserts,
             pessimistic_locks,

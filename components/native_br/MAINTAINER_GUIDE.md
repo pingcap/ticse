@@ -601,9 +601,6 @@ Some shards require flush because:
 Flush logic:
 - Each shard is flushed via kvengine to persist memtables.
 - `MetaApplier` listens for change sets and applies them to shard meta.
-- `MetaApplier` must keep the local normal-flush obligation attached until
-  KVEngine apply succeeds; the obligation is local ownership state and is not
-  part of the replicated ChangeSet payload.
 - After flush, shard metadata is taken back from the applier.
 
 Why a separate MetaApplier thread?

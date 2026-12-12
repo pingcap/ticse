@@ -62,7 +62,7 @@ impl RecoverHandler for NoopRecoverer {
 struct NoopMetaChangeListener;
 
 impl MetaChangeListener for NoopMetaChangeListener {
-    fn on_change_set(&self, _change: kvengine::EngineMetaChange) {}
+    fn on_change_set(&self, _cs: PbChangeSet) {}
 }
 
 #[derive(Default)]

@@ -54,13 +54,6 @@ impl RfEngineCore {
         let mut sync_wal_offset = 0;
         let mut async_wal_offset = None;
         for epoch in first_wal_epoch..=sync_epoch {
-            if let Some(mut io) = self.recovery_io.remove(&epoch) {
-                self.try_send_task(ServiceTask::RecoveryCredits {
-                    epoch_id: epoch,
-                    asynchronous: io.asynchronous.take(),
-                    compaction: io.compaction.take().unwrap(),
-                });
-            }
             let send_rotate = epoch > first_wal_epoch;
             let send_write = async_epoch.is_some_and(|async_epoch| epoch >= async_epoch);
             let is_async_epoch = async_epoch == Some(epoch);
@@ -70,7 +63,6 @@ impl RfEngineCore {
                     epoch_id: epoch - 1,
                     cache_wb_for_compact: false,
                     require_snapshot: false,
-                    asynchronous: None,
                 });
             }
             let (sync_offset, async_offset) =
@@ -81,10 +73,6 @@ impl RfEngineCore {
             if is_async_epoch {
                 async_wal_offset = Some(async_offset);
             }
-        }
-        if self.io_runtime.is_some() {
-            assert!(self.recovery_io.is_empty());
-            self.try_send_task(ServiceTask::RecoveryBarrier);
         }
         info!("rfengine loads peers and wal finished"; "duration" => ?timer.saturating_elapsed(), "peers" => manifest.peers.len());
         let mut writer = self.writer.lock().unwrap();
@@ -161,12 +149,7 @@ impl RfEngineCore {
                 });
                 if let Some(wb) = wb {
                     let wb_vec = Arc::new(wb.into_vector());
-                    self.try_send_task(ServiceTask::Write {
-                        wb: wb_vec,
-                        asynchronous: None,
-                        compaction: None,
-                        force_async_sync: false,
-                    });
+                    self.try_send_task(ServiceTask::Write { wb: wb_vec });
                 }
             },
         )?;
@@ -188,11 +171,6 @@ impl RfEngineCore {
         end_offset: u64, // u64::MAX means replay all the chunk
         full_restore: bool,
     ) -> Result<()> {
-        if self.io_runtime.is_some() {
-            return Err(Error::Other(
-                "external WAL replay requires a separate restoration engine".to_owned(),
-            ));
-        }
         let mut it = WalIterator::new_from_reader(reader, epoch_id, 0);
         it.iterate_batch(|data, offset| {
             // `offset` is the data read position after `data` be read.

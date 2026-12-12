@@ -16,7 +16,7 @@ use tikv_util::{debug, defer, info, time::Instant};
 use crate::{
     AsyncFetchInfo, Error, PeerStats, RAFT_STATE_KEY_BYTE, REGION_META_KEY_BYTE, RetainedLogUsage,
     TRUNCATE_ALL_INDEX, WriteBatch,
-    bg_service_worker::{fetch_entries_from_rlog, fetch_entries_from_rlog_bounded},
+    bg_service_worker::fetch_entries_from_rlog,
     engine::PeerData,
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{PeerFile, generate_rlog_read_plan, rlog_by_entry_index},
@@ -235,32 +235,6 @@ impl RaftPeers {
             true
         });
         states
-    }
-
-    /// Collect at most `limit` states in ascending key order from the half-open
-    /// range `[start, end)`, without scanning or copying other peer state.
-    pub fn get_peer_states_in_range(
-        &self,
-        peer_id: u64,
-        start: &[u8],
-        end: &[u8],
-        limit: usize,
-    ) -> Vec<(Bytes, Bytes)> {
-        if limit == 0 || start >= end {
-            return Vec::new();
-        }
-        let peers = self.peers.pin();
-        let Some(peer_data) = peers.get(&peer_id) else {
-            return Vec::new();
-        };
-        let peer_data = peer_data.read().unwrap();
-        peer_data
-            .meta
-            .states
-            .range(Bytes::copy_from_slice(start)..Bytes::copy_from_slice(end))
-            .take(limit)
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect()
     }
 
     /// Collects at most `limit` distinct raft/region state versions older than
@@ -604,85 +578,6 @@ impl RaftPeers {
                 buf.push(entry);
                 if max_size.is_some_and(|s| total_size >= s) {
                     // At least return one entry regardless of size limit.
-                    break;
-                }
-            }
-        }
-        Ok(buf.len() - old_len)
-    }
-
-    /// Appends only the prefix of `[low, high)` whose protobuf-encoded size
-    /// fits `max_size`. Unlike Raft's `fetch_raft_entries_to`, this can return
-    /// zero entries when the first entry is too large. Callers requiring a
-    /// complete range must treat a short result as unavailable evidence.
-    pub fn fetch_raft_entries_to_bounded(
-        &self,
-        peer_id: u64,
-        low: u64,
-        high: u64,
-        max_size: usize,
-        buf: &mut Vec<Entry>,
-    ) -> crate::Result<usize> {
-        if high <= low {
-            return Ok(0);
-        }
-        let old_len = buf.len();
-        let peers = self.peers.pin();
-        let peer_data = peers.get(&peer_id).ok_or(crate::Error::EntriesCompacted)?;
-        let peer_data = peer_data.read().unwrap();
-        if low <= peer_data.meta.truncated_idx {
-            return Err(crate::Error::EntriesCompacted);
-        }
-        if max_size == 0 {
-            return Ok(0);
-        }
-
-        let mut remaining_size = max_size;
-        let first_idx_in_mem = peer_data.raft_logs.first_index();
-        if first_idx_in_mem == 0 || low < first_idx_in_mem {
-            let disk_high = if first_idx_in_mem == 0 {
-                high
-            } else {
-                first_idx_in_mem.min(high)
-            };
-            let read_plan = generate_rlog_read_plan(
-                self.peer_rlog_files
-                    .load()
-                    .get(&peer_id)
-                    .ok_or(crate::Error::EntriesUnavailable)?,
-                low,
-                disk_high,
-            )?;
-            for (range, peer_file) in read_plan {
-                let count = fetch_entries_from_rlog_bounded(
-                    &self.dir,
-                    peer_id,
-                    peer_file.first_index,
-                    peer_file.last_index,
-                    range.start,
-                    range.end,
-                    &mut remaining_size,
-                    buf,
-                )
-                .map_err(|_| crate::Error::EntriesUnavailable)?;
-                if count as u64 != range.end - range.start + 1 || remaining_size == 0 {
-                    return Ok(buf.len() - old_len);
-                }
-            }
-        }
-
-        if first_idx_in_mem != 0 && first_idx_in_mem < high {
-            for index in low.max(first_idx_in_mem)..high {
-                let entry = peer_data
-                    .get(index)
-                    .ok_or(crate::Error::EntriesUnavailable)?;
-                let entry_size = entry.compute_size() as usize;
-                if entry_size > remaining_size {
-                    break;
-                }
-                remaining_size -= entry_size;
-                buf.push(entry);
-                if remaining_size == 0 {
                     break;
                 }
             }

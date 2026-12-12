@@ -572,8 +572,7 @@ pub struct Config {
     /// Counts the actual uncommitted log suffix across leadership changes.
     #[online_config(skip)]
     pub witness_uncommitted_entry_limit: u64,
-    /// Region-level recovery headroom. Store-wide physical credits are
-    /// separate.
+    /// Free-space floor for elections, checkpoints and repair.
     #[online_config(skip)]
     pub witness_control_reserve: ReadableSize,
     #[online_config(skip)]

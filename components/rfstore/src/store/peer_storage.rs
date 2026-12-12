@@ -587,28 +587,14 @@ impl raft::Storage for PeerStorage {
         let change_set = self.shard_meta.as_ref().unwrap().to_change_set();
         if self.engines.kv.get_dfs().immutable_gc_enabled() {
             let mut planned_root = rfengine::WriteBatch::new();
-            let planned = super::witness_drain::DrainOwnerRecord::durable_snapshot_owner(
+            let planned = super::file_refs::plan_recovery_snapshot_pin(
                 &self.engines.raft,
+                &mut planned_root,
                 self.get_region_id(),
-            )
-            .and_then(|owner| {
-                if owner.is_some()
-                    && target.is_none_or(|peer| {
-                        peer.get_is_witness() || peer.get_role() != metapb::PeerRole::Voter
-                    })
-                {
-                    return Ok(super::file_refs::RecoverySnapshotPlan::Blocked);
-                }
-                super::file_refs::plan_recovery_snapshot_pin(
-                    &self.engines.raft,
-                    &mut planned_root,
-                    self.get_region_id(),
-                    to,
-                    snap_index,
-                    &change_set,
-                    owner,
-                )
-            });
+                to,
+                snap_index,
+                &change_set,
+            );
             if matches!(
                 planned,
                 Ok(super::file_refs::RecoverySnapshotPlan::Blocked) | Err(_)
@@ -627,8 +613,6 @@ impl raft::Storage for PeerStorage {
         }
         // The outgoing message path pins immutable DFS roots in the same
         // Ready batch and delays MsgSnapshot until that batch is durable.
-        // Writing here would bypass an active Store owner and could send a
-        // snapshot whose reference root was not covered by its finite ticket.
         let snap_data = if target_is_witness {
             WITNESS_SNAPSHOT_COUNTER_VEC.generate.inc();
             encode_log_only_snap_data(self.region(), &change_set)
@@ -756,68 +740,6 @@ impl PeerStorage {
         Some(meta.data_sequence)
     }
 
-    /// Durable metadata for recovery-only owner retirement or handoff. Unlike
-    /// a snapshot/GC checkpoint, this retains the entire parent lineage and
-    /// every log; an initial flush is deliberately not required. Metadata
-    /// still must cross the same Ready barrier before ownership can move.
-    pub(crate) fn recovery_metadata_index(&self) -> Option<u64> {
-        if self.pending_metadata_ready != 0
-            || self.is_applying_snapshot()
-            || !self.region_match_preprocessed()
-        {
-            return None;
-        }
-        self.data_persisted_log_index()
-    }
-
-    /// Build the checkpointed LogOnly truncation without advancing the live
-    /// cursor. An owner must fund this exact batch before committing the plan.
-    pub(crate) fn plan_witness_raft_log_gc(
-        &self,
-        wb: &mut rfengine::WriteBatch,
-        requested: u64,
-    ) -> Option<RaftTruncatedState> {
-        let limit = self.witness_gc_limit()?;
-        let index = requested.min(limit);
-        if index <= self.truncated_index() {
-            return None;
-        }
-        let term = raft::Storage::term(self, index).unwrap();
-        let truncated_state = RaftTruncatedState {
-            truncated_index: index,
-            truncated_index_term: term,
-        };
-        // Metadata, Region state and control cursor must survive or disappear
-        // with the truncation record on restart.
-        write_engine_meta(wb, self.peer_id, self.shard_meta.as_ref().unwrap());
-        write_peer_state(wb, self.peer_id, &self.region, PeerState::Normal, None);
-        self.write_witness_apply_state(wb);
-        wb.truncate_raft_log(self.peer_id, self.get_region_id(), self.keyspace_id, index);
-        wb.set_state(
-            self.peer_id,
-            self.get_region_id(),
-            self.keyspace_id,
-            RAFT_TRUNCATED_STATE_KEY,
-            &truncated_state.marshal(),
-        );
-        Some(truncated_state)
-    }
-
-    /// Advance the live LogOnly GC cursor after its prospective batch is
-    /// funded. The caller publishes that batch as one ordered IO task.
-    pub(crate) fn commit_witness_raft_log_gc(&mut self, truncated_state: RaftTruncatedState) {
-        assert!(truncated_state.truncated_index > self.truncated_index());
-        self.truncated_state = truncated_state;
-        info!(
-            "{} truncate witness raft logs to {}, term {}, data boundary {}, control {}",
-            self.tag(),
-            truncated_state.truncated_index,
-            truncated_state.truncated_index_term,
-            self.snapshot_index(),
-            self.applied_index()
-        );
-    }
-
     /// Persists the control cursor and its metadata in the same batch as the
     /// truncation record. rfengine replays this batch atomically on restart.
     pub(crate) fn truncate_witness_raft_log(
@@ -825,9 +747,26 @@ impl PeerStorage {
         wb: &mut rfengine::WriteBatch,
         requested: u64,
     ) {
-        if let Some(plan) = self.plan_witness_raft_log_gc(wb, requested) {
-            self.commit_witness_raft_log_gc(plan);
+        let Some(limit) = self.witness_gc_limit() else {
+            return;
+        };
+        let index = requested.min(limit);
+        if index <= self.truncated_index() {
+            return;
         }
+        let term = raft::Storage::term(self, index).unwrap();
+        write_engine_meta(wb, self.peer_id, self.shard_meta.as_ref().unwrap());
+        write_peer_state(wb, self.peer_id, &self.region, PeerState::Normal, None);
+        self.write_witness_apply_state(wb);
+        self.truncate_raft_log(wb, index, term);
+        info!(
+            "{} truncate witness raft logs to {}, term {}, data boundary {}, control {}",
+            self.tag(),
+            index,
+            term,
+            self.snapshot_index(),
+            self.applied_index()
+        );
     }
 
     pub(crate) fn truncate_raft_log(
@@ -1153,16 +1092,6 @@ impl PeerStorage {
     }
 
     pub(crate) fn write_witness_apply_state(&self, wb: &mut rfengine::WriteBatch) {
-        self.write_witness_apply_state_for(wb, &self.apply_state);
-    }
-
-    /// Encode a prospective control cursor before publishing it in memory.
-    /// Owner-backed state-only writes must be funded from this exact image.
-    pub(crate) fn write_witness_apply_state_for(
-        &self,
-        wb: &mut rfengine::WriteBatch,
-        apply_state: &RaftApplyState,
-    ) {
         let keyspace_id = self
             .shard_meta
             .as_ref()
@@ -1173,7 +1102,7 @@ impl PeerStorage {
             self.get_region_id(),
             keyspace_id,
             WITNESS_APPLY_STATE_KEY,
-            &apply_state.marshal(),
+            &self.apply_state.marshal(),
         );
     }
 

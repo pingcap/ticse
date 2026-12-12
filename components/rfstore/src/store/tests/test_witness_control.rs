@@ -170,7 +170,7 @@ fn test_witness_checkpoint_requires_all_committed_business_in_durable_baseline()
     }
     assert!(!fsm.peer.try_send_witness_checkpoint(&context.cfg, 2));
     // An existing committed checkpoint can replace an arbitrarily longer old
-    // committed backlog without allocating that backlog in W's drain window.
+    // committed backlog without replaying every old Append on W.
     fsm.peer
         .mut_store()
         .shard_meta

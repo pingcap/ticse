@@ -1672,7 +1672,7 @@ impl Applier {
         );
 
         let changes = vec![request.clone()];
-        let region = region_apply_conf_change(&self.region, &changes, self.id(), self.tag(), true)?;
+        let region = region_apply_conf_change(&self.region, &changes, self.id(), self.tag())?;
 
         let mut resp = AdminResponse::default();
         resp.mut_change_peer().set_region(region.clone());
@@ -1708,13 +1708,8 @@ impl Applier {
             "epoch" => ?self.region.get_region_epoch(),
         );
 
-        let region = region_apply_conf_change(
-            &self.region,
-            changes.as_slice(),
-            self.id(),
-            self.tag(),
-            true,
-        )?;
+        let region =
+            region_apply_conf_change(&self.region, changes.as_slice(), self.id(), self.tag())?;
 
         let mut resp = AdminResponse::default();
         resp.mut_change_peer().set_region(region.clone());
@@ -2917,15 +2912,6 @@ impl Applier {
         let region_id = self.region_id();
         let peer_id = self.id();
         let apply_generation = self.apply_generation;
-        // Only Full's existing background preparation may scan content for a
-        // flush-debt quote. W keeps metadata/log-only behavior and never gains
-        // txn-file IO through this cache.
-        let prepare_flush_summary = !self.is_witness()
-            && self
-                .region
-                .get_peers()
-                .iter()
-                .any(|peer| peer.get_is_witness());
         let worker_pool = txn_chunk_manager.worker_pool().clone();
         let start = Instant::now();
         worker_pool.spawn_blocking(move || {
@@ -2962,14 +2948,6 @@ impl Applier {
                         tag, err, txn_file_ref, entry_index
                     )
                 });
-            if prepare_flush_summary {
-                if let Err(err) = txn_file.prepare_flush_summary() {
-                    // Do not publish a partial/zero quote or change ordinary
-                    // data apply. Admission remains Unknown on this file.
-                    warn!("txn-file flush summary is unavailable";
-                        "tag" => %tag, "entry_index" => entry_index, "error" => ?err);
-                }
-            }
             fail_point!("after_load_local_txn_files");
             router.send(
                 region_id,
@@ -3612,7 +3590,6 @@ pub(crate) fn region_apply_conf_change(
     changes: &[ChangePeerRequest],
     peer_id: u64,
     tag: PeerTag,
-    record_metrics: bool,
 ) -> Result<Region> {
     let kind = ConfChangeKind::confchange_kind(changes.len());
     let mut region = old_region.clone();
@@ -3640,9 +3617,7 @@ pub(crate) fn region_apply_conf_change(
         let (change_type, peer) = (cp.get_change_type(), cp.get_peer());
         let store_id = peer.get_store_id();
 
-        if record_metrics {
-            confchange_cmd_metric::inc_all(change_type);
-        }
+        confchange_cmd_metric::inc_all(change_type);
 
         if let Some(exist_peer) = find_peer(&region, store_id) {
             let r = exist_peer.get_role();
@@ -3760,9 +3735,7 @@ pub(crate) fn region_apply_conf_change(
                 }
             }
         }
-        if record_metrics {
-            confchange_cmd_metric::inc_success(change_type);
-        }
+        confchange_cmd_metric::inc_success(change_type);
     }
     let conf_ver = region.get_region_epoch().get_conf_ver() + changes.len() as u64;
     region.mut_region_epoch().set_conf_ver(conf_ver);

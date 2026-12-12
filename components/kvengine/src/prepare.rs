@@ -206,7 +206,6 @@ impl EngineCore {
             local_disk_sync_progress: std::sync::OnceLock::new(),
             worker_handles: Default::default(),
             file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
-            flush_obligations: crate::flush_obligation::FlushObligationLedger::new(),
         }
     }
 

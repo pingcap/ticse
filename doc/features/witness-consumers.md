@@ -37,11 +37,8 @@ choose a contract explicitly; a control-applied entry is not a KV-applied entry.
 | `Peer::{maybe_transfer_witness_leader,on_recovery_transfer_reply,execute_recovery_transfer}` | The target reports its own durable-log and ordered-apply progress. | W's `C` is only its local control frontier. Typed transfer separately validates the target Full, term, epoch, session, durable prefix and applied admin prefix. An unrelated learner snapshot cannot block that target. |
 | `Peer::{ack_transfer_leader_msg,pre_transfer_leader,execute_transfer_leader,has_applied_to_current_term}` | Preserve the ordinary Full transfer/readiness checks. | Ordinary transfer cannot authorize W data service. Recovery uses the typed path above, not Full's global all-peer snapshot predicate. |
 | `Peer::{is_splitting,pre_propose_prepare_merge,pre_propose,propose_conf_change}`; `PeerFsm::check_merge_proposal`; Store `on_prepare_merge_request` | Apply/configuration/encryption fences order new proposals. | W cannot originate ordinary data/admin proposals. Already committed Split/Merge/RestoreShard/configuration commands retain ordered control results and block transfer until its required prefix is ready. |
-| `PeerStorage::{witness_gc_limit,commit_witness_raft_log_gc}`; `PeerFsm::on_raft_log_gc_tick`; `Peer::truncate_pending_raft_log` | Existing Full GC still uses applied/data persistence and topology gates. | W truncation is capped by `min(D,C)` after metadata persistence, plus parent/dependent, merge, snapshot and recovery pins. Pending CompactLog never stalls later control progress. Full's restore/empty-memtable shortcuts cannot override the W boundary. |
-| `Peer::{attach_witness_pressure,try_send_witness_checkpoint,pressure_quorum_available,witness_blocks_business,maybe_install_witness_drain_plan}` | Proposing Full supplies its own ordered checkpoint and bounded flush plan. | The report's `C`, shared-data checkpoint and resource state are distinct. Optional old history is excluded from the mandatory suffix charge; a larger `C` alone does not reopen business or authorize GC. |
-| `WitnessSuffixIdentity::capture`; local/Ready/pre-step projections in [witness_suffix.rs](../../components/rfstore/src/store/witness_suffix.rs) and [witness_admission.rs](../../components/rfstore/src/store/witness_admission.rs) | Full plan evidence binds the source's applied/commit state. | Capture the complete suffix after `C`, validate already preprocessed entries without replaying metadata, and fence term/role/epoch/incarnation/tip changes. `C` is not a data checkpoint. |
-| `WitnessDrainFrontier::sealed_index`, plan validation in [witness_drain_plan.rs](../../components/rfstore/src/store/witness_drain_plan.rs); selector/deferral in [peer_worker.rs](../../components/rfstore/src/store/peer_worker.rs) | Require the source's actual sealed applied/commit frontier. | Local recovery can select independently of a Full plan; it cannot claim Full's flush allowance. All persistent work still belongs to one Store-owned prepaid window. |
-| `StoreDrainOwner::{freeze_for_parent_recovery,logical_reclaim_ready}` and `PeerFsm::try_advance_witness_owner` in [witness_drain.rs](../../components/rfstore/src/store/witness_drain.rs) | Full drain retains its data/checkpoint/truncation requirements. | Recovery-only retirement uses durable control/metadata completion and preserves logs/roots. Ancestor handoff does not convert durable metadata into a snapshot/GC checkpoint. Physical seal, next-window funding and all-copy clear remain required. |
+| `PeerStorage::{witness_gc_limit,truncate_witness_raft_log}`; `PeerFsm::on_raft_log_gc_tick`; `Peer::truncate_pending_raft_log` | Existing Full GC still uses applied/data persistence and topology gates. | W truncation is capped by `min(D,C)` after metadata persistence, plus parent/dependent, merge, snapshot and recovery pins. GC runs on its own tick. Full's restore/empty-memtable shortcuts cannot override the W boundary. |
+| `Peer::{attach_witness_pressure,try_send_witness_checkpoint,pressure_quorum_available,witness_blocks_business}` | Proposing Full supplies its own ordered checkpoint and triggers a flush on pressure. | The report's `C`, shared-data checkpoint and resource state are distinct. Optional old history is excluded from the mandatory suffix charge; a larger `C` alone does not reopen business or authorize GC. |
 | `update_encryption_pause_from_apply_result`, `maybe_update_apply_unpersisted_log_state` in [peer.rs](../../components/rfstore/src/store/peer.rs) | Apply fences govern Full's encryption/data operations. | W control may release control bookkeeping; data-unpersisted apply and data-leader effects remain capability gated. |
 | Busy-apply tracking, `on_check_peer_complete_apply_logs`, Cold obligations and lag metrics in [peer_fsm.rs](../../components/rfstore/src/store/peer_fsm.rs); `Store::is_down` | Report the appropriate Raft/apply lag; no read authority follows from a metric. | Report control progress only. Witness groups never enter Cold. Being elected or leaving busy tracking does not make W data-ready. |
 | `WitnessE2eRegionState::from_peer`, pressure response and debug formatting | Diagnostics identify Full's data-applied index. | Data-applied index is absent; `control_applied_index` carries `C`. Raw Raft status remains a diagnostic, never a data-service advertisement. |
@@ -88,33 +85,7 @@ callbacks and observer notifications. Important negative/positive pairs are:
   `test_capture_change_requires_full_capability_even_with_a_user_shard`;
 - `test_witness_lock_reactivation_tick_keeps_locks_unavailable` (Full still
   reactivates after timeout);
-- `test_witness_status_bypasses_selector_and_frozen_owner_without_ready_io`
-  (status remains readable without advancing Raft or consuming owner IO);
 - typed-transfer topology, snapshot target/persistence, independent GC and
   PD-unavailable log/snapshot/parent-recovery tests in
   [Peer FSM tests](../../components/rfstore/src/store/tests/test_peer_fsm.rs) and
   [transfer integration tests](../../tests/cloud_engine/rfstore/test_transfer_leader.rs).
-
-An effect guard and a physical admission contract are different requirements.
-The [local admission tables](witness-local-admission.md) describe runnable versus
-deferred events, but the following producer work remains open:
-
-- Full-drain split/merge completion can require related-peer tombstones after
-  preprocessing. Its entire Store-level cleanup needs a typed physical quote.
-  The local recovery builder currently rejects unpriced topology dependencies;
-  lifting that refusal without funding all writes would be unsafe.
-- A fresh peer/incoming snapshot without an initialized local checkpoint still
-  needs a complete admission path under physical pressure.
-- Historical orphan roots remain conservatively retained. Safe cleanup still
-  needs proof that their snapshots can no longer arrive or require the files.
-  Retired generation counters are independent: bounded optional maintenance
-  reclaims them only after physical owner retirement and durable marker clear,
-  with ordinary IO prepayment and crash/owner-selection coverage.
-
-Read-only status commands are dispatched separately before selector/owner waits.
-They use the normal status validation/response path without executing Raft step
-or Ready, so reading state cannot spend a persistent-work allowance. This also
-keeps a status command behind a deferred control input observable.
-
-These open items, peripheral rollout compatibility, and the loaded heterogeneous
-resource-pool/cost experiments must be closed before declaring full acceptance.

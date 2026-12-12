@@ -199,13 +199,8 @@ impl RaftRouter {
         self.try_send(region_id, PeerMsg::RaftCommand(cmd))
     }
 
-    pub(crate) fn send_engine_change_set(
-        &self,
-        id: u64,
-        change: kvengine::EngineMetaChange,
-        cb: Callback,
-    ) {
-        let msg = PeerMsg::GenerateEngineChangeSet(change, cb);
+    pub(crate) fn send_engine_change_set(&self, id: u64, cs: kvenginepb::ChangeSet, cb: Callback) {
+        let msg = PeerMsg::GenerateEngineChangeSet(cs, cb);
         if let Err(mpsc::SendError((region_id, msg))) =
             self.peer_sender.force_send((id, Box::new(msg)))
         {
@@ -219,13 +214,9 @@ impl RaftRouter {
         }
     }
 
-    pub(crate) fn send_store_engine_change_set(
-        &self,
-        change: kvengine::EngineMetaChange,
-        cb: Callback,
-    ) {
-        let region_id = change.get_shard_id();
-        let msg = StoreMsg::GenerateEngineChangeSet(change, cb);
+    pub(crate) fn send_store_engine_change_set(&self, cs: kvenginepb::ChangeSet, cb: Callback) {
+        let region_id = cs.get_shard_id();
+        let msg = StoreMsg::GenerateEngineChangeSet(cs, cb);
         if let Err(mpsc::SendError(msg)) = self.store_sender.send(msg) {
             error!("send store engine change set failed"; "region_id" => region_id);
             if let StoreMsg::GenerateEngineChangeSet(_, cb) = msg {
@@ -435,7 +426,7 @@ mod tests {
             tx.send(res.response).unwrap();
         }));
 
-        router.send_store_engine_change_set(kvengine::EngineMetaChange::new(cs), cb);
+        router.send_store_engine_change_set(cs, cb);
 
         let resp = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
         assert!(resp.get_header().has_error());

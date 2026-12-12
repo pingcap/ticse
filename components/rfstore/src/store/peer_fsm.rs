@@ -6,7 +6,7 @@ use std::{
     collections::VecDeque,
     mem,
     ops::{Deref, DerefMut},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
     time::Instant as StdInstant,
 };
 
@@ -88,7 +88,7 @@ use crate::{
             INGEST_TRIGGER_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
             TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
         },
-        msg::{Callback, IoWorkerTask},
+        msg::Callback,
         notify_req_region_removed,
         peer::{
             ColdPeerState, Peer, RECOVERY_TRANSFER_LEADER_REPLY_CTX,
@@ -97,7 +97,6 @@ use crate::{
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
-        witness_drain::{DrainPhase, DrainReclaimProgress},
         write_engine_meta, write_engine_meta_diff,
     },
 };
@@ -851,11 +850,6 @@ impl<'a> PeerMsgHandler<'a> {
                     &self.fsm.peer,
                     has_data_shard,
                     &self.ctx.cfg,
-                    self.ctx
-                        .global
-                        .witness_drain_owner
-                        .as_ref()
-                        .is_some_and(|owner| owner.record().is_some()),
                 ));
             }
             CasualMessage::SplitRegion {
@@ -1029,9 +1023,6 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn campaign_cold_peer(&mut self, reason: ColdCampaignReason) {
-        if self.owner_freezes_peer() {
-            return;
-        }
         let Some(campaign_result) = self.fsm.peer.cold_campaign() else {
             return;
         };
@@ -1294,24 +1285,8 @@ impl<'a> PeerMsgHandler<'a> {
         self.fsm.peer.peer.get_store_id()
     }
 
-    fn owner_freezes_peer(&self) -> bool {
-        self.ctx
-            .global
-            .witness_drain_owner
-            .as_ref()
-            .is_some_and(|owner| owner.is_peer_frozen(self.region_id(), self.peer_id()))
-    }
-
     fn on_raft_base_tick(&mut self) {
         if self.peer.pending_remove {
-            self.peer.mut_store().flush_cache_metrics();
-            return;
-        }
-        self.ticker.schedule(PEER_TICK_RAFT);
-        if self.owner_freezes_peer() {
-            // A Full may fail while physical seal is slower than an election
-            // timeout. Defer ticks and pending campaigns until the original
-            // funded window reopens; network heartbeat ACKs still run.
             self.peer.mut_store().flush_cache_metrics();
             return;
         }
@@ -1324,6 +1299,7 @@ impl<'a> PeerMsgHandler<'a> {
         // out before it gets response and updates the `last_leader_committed_index`.
         self.try_to_fetch_committed_index();
 
+        self.ticker.schedule(PEER_TICK_RAFT);
         let temp_regular_leader_needs_raft_tick = self.fsm.peer.is_temp_regular()
             && self.fsm.peer.is_leader()
             && self.fsm.has_cold_progress_obligation();
@@ -1372,246 +1348,6 @@ impl<'a> PeerMsgHandler<'a> {
         }
         peer.check_snapshot_ack_timeout();
         peer.maybe_transfer_witness_leader(&self.ctx.cfg);
-    }
-
-    /// Retire the finite Store window after recovery hands leadership to Full,
-    /// or ordinary GC has restored healthy resources while W still follows
-    /// Full. Under continued pressure, first seal the checkpoint while keeping
-    /// the recovery window, then attempt an atomically funded next window so
-    /// other Regions can reclaim their prefixes. A failed checkpoint handoff
-    /// reopens the original recovery window; percentage-based resource relief
-    /// is not a prerequisite for physical reclamation. The checkpoint is
-    /// mandatory and therefore does not wait for optional disk-pressure GC.
-    /// Freezing while holding Store metadata admission closes the last
-    /// Ready race before the joined IO worker starts physical seal and
-    /// reclamation.
-    pub(crate) fn try_advance_witness_owner(&mut self) -> bool {
-        let Some((owner, record)) = self
-            .ctx
-            .global
-            .witness_drain_owner
-            .as_ref()
-            .and_then(|owner| owner.record().map(|record| (owner.clone(), record)))
-        else {
-            return false;
-        };
-        let region_id = self.region_id();
-        let peer_id = self.peer_id();
-        if (record.region_id(), record.peer_id()) != (region_id, peer_id) {
-            return true;
-        }
-        let leader_id = self.peer.leader_id();
-        let recovery_only = record.is_recovery_only();
-        let parent_recovery = owner.parent_recovery(record.id()).filter(|parent| {
-            recovery_only
-                && super::witness_admission::witness_has_parent_region(&self.peer, *parent)
-        });
-        if parent_recovery.is_some()
-            && owner.phase(record.id()) == Some(DrainPhase::Active)
-            && record.io_used().ready_batches == 0
-        {
-            // A stable candidate can select the idle window without producing
-            // a Ready. Return only this never-funded claim so the ancestor can
-            // resume; the existing cancellation proof retains the whole bundle
-            // and rejects every publishing/durable owner.
-            assert!(
-                owner
-                    .cancel_unpublished(record.id())
-                    .expect("cancel unused dependent witness recovery window")
-            );
-            return true;
-        }
-        let follows_full = self.peer.get_role() == raft::StateRole::Follower
-            && self.peer.region().get_peers().iter().any(|peer| {
-                peer.get_id() == leader_id
-                    && !peer.get_is_witness()
-                    && peer.get_role() == metapb::PeerRole::Voter
-            });
-        if owner.phase(record.id()) != Some(DrainPhase::Active)
-            || !self.peer.is_witness()
-            || !self.peer.is_initialized()
-            || self.peer.is_applying_snapshot()
-            || self.peer.has_pending_snapshot()
-            || (parent_recovery.is_none() && self.peer.get_role() != raft::StateRole::Follower)
-            || (!recovery_only
-                && (self.peer.pending_merge_state.is_some()
-                    || self.peer.get_store().parent_id().is_some()
-                    || self.ctx.global.engines.raft.has_dependents(region_id)))
-        {
-            return true;
-        }
-
-        let required = record.required_data_index();
-        // Local recovery quotes include one GC round per checkpoint, including
-        // the initial ShardMeta. Reclaim that optional history under pressure
-        // before sealing; the ordinary GC tick defers to the Store owner.
-        // Wait for the whole checkpoint rather than truncating at each apply
-        // cursor increment, which would exceed the finite GC-round quote.
-        let optional_checkpoint_gc = recovery_only
-            && follows_full
-            && self.peer.pending_merge_state.is_none()
-            && self.peer.get_store().parent_id().is_none()
-            && !self.ctx.global.engines.raft.has_dependents(region_id)
-            && self
-                .peer
-                .witness_pressure
-                .as_ref()
-                .is_some_and(|pressure| pressure.should_gc_checkpointed_prefix(&self.ctx.cfg));
-        let gc_target = if !recovery_only {
-            required
-        } else if optional_checkpoint_gc {
-            self.peer
-                .get_store()
-                .data_persisted_log_index()
-                .unwrap_or_default()
-        } else {
-            0
-        };
-        if self.peer.get_store().truncated_index() < gc_target {
-            if self.peer.get_store().witness_gc_limit().unwrap_or_default() < gc_target {
-                return true;
-            }
-            self.ctx.flush_before_owner_state(region_id, peer_id);
-            if owner.phase(record.id()) != Some(DrainPhase::Active)
-                || self.peer.get_role() != raft::StateRole::Follower
-                || self.peer.is_applying_snapshot()
-                || self.peer.has_pending_snapshot()
-                || self.peer.pending_merge_state.is_some()
-                || self.peer.get_store().parent_id().is_some()
-                || self.ctx.global.engines.raft.has_dependents(region_id)
-                || self.peer.get_store().witness_gc_limit().unwrap_or_default() < gc_target
-            {
-                return true;
-            }
-            let mut batch = rfengine::WriteBatch::new();
-            let Some(plan) = self
-                .peer
-                .get_store()
-                .plan_witness_raft_log_gc(&mut batch, gc_target)
-            else {
-                return true;
-            };
-            let token = owner
-                .prepare_state_write(record.id(), &mut batch)
-                .expect("cannot fund required witness owner log GC");
-            self.peer.mut_store().commit_witness_raft_log_gc(plan);
-            self.ctx.publish_owner_state(batch, token);
-            return true;
-        }
-
-        let resources_normal = self.peer.witness_pressure.as_ref().is_some_and(|pressure| {
-            pressure.has_normal_resources(
-                self.peer.get_store().witness_pressure_progress(),
-                &self.ctx.cfg,
-            )
-        });
-        let follows_full_leader =
-            follows_full || (recovery_only && self.peer.follows_known_full_voter());
-        if !follows_full_leader && parent_recovery.is_none() {
-            return true;
-        }
-        if recovery_only
-            && parent_recovery.is_none()
-            && !self.peer.witness_pressure.as_ref().is_some_and(|pressure| {
-                pressure.has_recent_full_leader(
-                    leader_id,
-                    self.peer.term(),
-                    self.ctx.cfg.raft_election_timeout(),
-                )
-            })
-        {
-            // A stale leader_id must not repeatedly seal the next recovery
-            // window before W's own election ticks get a chance to run.
-            return true;
-        }
-        let retire = record.recovery_started() || resources_normal;
-
-        self.ctx.flush_before_owner_state(region_id, peer_id);
-        let admission = self.ctx.global.witness_metadata_admission.clone();
-        let _frontier = admission.capture(|_| {});
-        let data_persisted_index = if recovery_only {
-            self.peer.get_store().recovery_metadata_index()
-        } else {
-            self.peer.get_store().recovery_checkpoint_index()
-        };
-        let Some(data_persisted_index) = data_persisted_index else {
-            return true;
-        };
-        let progress = DrainReclaimProgress {
-            data_persisted_index,
-            control_applied_index: self.peer.get_store().applied_index(),
-            truncated_index: self.peer.get_store().truncated_index(),
-            has_parent: self.peer.get_store().parent_id().is_some(),
-            has_dependents: self.ctx.global.engines.raft.has_dependents(region_id),
-        };
-        if (parent_recovery.is_none() && self.peer.get_role() != raft::StateRole::Follower)
-            || self.peer.leader_id() != leader_id
-            || self.peer.is_applying_snapshot()
-            || self.peer.has_pending_snapshot()
-            || (!recovery_only && self.peer.pending_merge_state.is_some())
-        {
-            return true;
-        }
-        let frozen = if parent_recovery.is_some() {
-            owner
-                .freeze_for_parent_recovery(
-                    record.id(),
-                    progress,
-                    self.peer
-                        .get_store()
-                        .commit_index()
-                        .max(self.peer.raft_group.raft.raft_log.committed),
-                )
-                .expect("freeze dependent witness recovery")
-        } else if recovery_only {
-            owner
-                .freeze_for_recovery_handoff(
-                    record.id(),
-                    progress,
-                    self.peer
-                        .get_store()
-                        .commit_index()
-                        .max(self.peer.raft_group.raft.raft_log.committed),
-                )
-                .expect("freeze follower witness recovery handoff")
-        } else if retire {
-            owner
-                .freeze_for_seal(record.id(), progress)
-                .expect("freeze active witness owner")
-        } else {
-            owner
-                .freeze_for_checkpoint_handoff(record.id(), progress)
-                .expect("freeze witness checkpoint handoff")
-                || owner
-                    .freeze_for_checkpoint_seal(record.id(), progress)
-                    .expect("freeze witness checkpoint seal")
-        };
-        if !frozen {
-            return true;
-        }
-        self.ctx
-            .owner_io_sender
-            .as_ref()
-            .expect("LogOnly owner has no Raft IO sender")
-            .send(Some(IoWorkerTask::SealWitnessOwner {
-                owner_id: record.id(),
-            }))
-            .expect("schedule active witness owner seal");
-        info!(
-            "freeze active witness owner for physical reclamation";
-            "region_id" => region_id,
-            "peer_id" => peer_id,
-            "owner_id" => %record.id(),
-            "checkpoint_only" => owner.phase(record.id()) == Some(DrainPhase::CheckpointSealing),
-            "parent_recovery" => ?parent_recovery,
-            "required_data_index" => required,
-            "control_applied_index" => progress.control_applied_index,
-            "truncated_index" => progress.truncated_index,
-            "recovery_only" => recovery_only,
-            "recovery_started" => record.recovery_started(),
-            "recovery_entries_left" => record.remaining_recovery_log_entries(),
-        );
-        true
     }
 
     fn on_apply_result(&mut self, res: MsgApplyResult) {
@@ -1956,14 +1692,27 @@ impl<'a> PeerMsgHandler<'a> {
             self.on_force_switch_mem_table(0, Callback::None);
             super::metrics::WITNESS_PRESSURE_FLUSH_REQUESTS.inc();
         }
-        if !self.fsm.peer.bind_witness_drain_owner(self.ctx, &mut msg) {
-            warn!(
-                "drop witness drain message whose plan is not bound to the Store owner";
-                "tag" => self.peer.tag(),
-                "peer_id" => self.fsm.peer_id(),
-                "type" => ?msg_type,
+
+        if msg_type == MessageType::MsgAppend && self.peer.is_witness() {
+            let last_index = self.peer.raft_group.raft.raft_log.last_index();
+            let entries = msg.get_message().get_entries();
+            let pressure = self
+                .fsm
+                .peer
+                .witness_pressure
+                .get_or_insert_with(Default::default);
+            if pressure.defer_append(&self.ctx.cfg, last_index, entries) {
+                // Heartbeats still drive Raft and resource probes. A retry can
+                // use a newer checkpoint or replay the entire missing suffix.
+                self.fsm.peer.schedule_witness_pressure_sample(self.ctx);
+                return Ok(());
+            }
+            pressure.account_received_bytes(
+                entries
+                    .iter()
+                    .map(|entry| u64::from(entry.compute_size()).saturating_add(32))
+                    .sum(),
             );
-            return Ok(());
         }
 
         // If this peer is restarting, it may lose some logs, so it should update
@@ -1993,7 +1742,6 @@ impl<'a> PeerMsgHandler<'a> {
         let regions_to_destroy = self.check_snapshot(&msg)?;
 
         let from_peer_id = msg.get_from_peer().get_id();
-        let from_term = msg.get_message().get_term();
         let cold_leader_probe_response = if msg_type == MessageType::MsgReadIndexResp {
             msg.get_message()
                 .get_entries()
@@ -2021,19 +1769,6 @@ impl<'a> PeerMsgHandler<'a> {
             }
             self.fsm.peer.step(self.ctx, msg.take_message())
         };
-
-        if result.is_ok()
-            && self.peer.is_witness()
-            && matches!(msg_type, MessageType::MsgAppend | MessageType::MsgHeartbeat)
-            && from_term == self.peer.term()
-            && from_peer_id == self.peer.leader_id()
-            && self.peer.follows_known_full_voter()
-        {
-            self.peer
-                .witness_pressure
-                .get_or_insert_with(Default::default)
-                .observe_full_leader(from_peer_id, from_term);
-        }
 
         if result.is_ok()
             && cold_leader_probe_response.is_some_and(|(probe_id, response_term)| {
@@ -3494,7 +3229,7 @@ impl<'a> PeerMsgHandler<'a> {
             "{} propose update schema file {:?}",
             tag, update_schema_meta
         );
-        self.propose_change_set(kvengine::EngineMetaChange::new(change_set), Callback::None);
+        self.propose_change_set(change_set, Callback::None);
     }
 
     fn check_schema(&mut self, shard: &Arc<Shard>, is_leader: bool) {
@@ -3599,7 +3334,7 @@ impl<'a> PeerMsgHandler<'a> {
             clear_columnar.set_restore_version(shard_meta.schema.restore_ver());
         }
         info!("{} propose clear_columnar", self.peer.tag());
-        self.propose_change_set(kvengine::EngineMetaChange::new(change_set), Callback::None);
+        self.propose_change_set(change_set, Callback::None);
     }
 
     fn on_clear_fts_index(&mut self) {
@@ -3614,7 +3349,7 @@ impl<'a> PeerMsgHandler<'a> {
         let fts_update = change_set.mut_fts_update();
         fts_update.set_clear_all(true);
         info!("{} propose clear_fts_index", self.peer.tag());
-        self.propose_change_set(kvengine::EngineMetaChange::new(change_set), Callback::None);
+        self.propose_change_set(change_set, Callback::None);
     }
 
     pub(crate) fn on_ingest_files(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
@@ -3844,24 +3579,13 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_generate_engine_change_set(&mut self, change: kvengine::EngineMetaChange, cb: Callback) {
+    fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
         let tag = self.peer.tag();
-        info!("generate meta change event {:?}", &change; "region" => tag);
-        self.propose_change_set(change, cb);
+        info!("generate meta change event {:?}", &cs; "region" => tag);
+        self.propose_change_set(cs, cb);
     }
 
-    fn propose_change_set(&mut self, change: kvengine::EngineMetaChange, cb: Callback) {
-        let kv = self.ctx.global.engines.kv.clone();
-        if !kv.is_current_engine_meta_change(&change) {
-            warn!(
-                "{} discard stale normal-flush metadata change after shard replacement",
-                self.peer.tag();
-                "change" => ?change,
-            );
-            cb.invoke_with_response(message_error("stale normal-flush shard incarnation"));
-            return;
-        }
-        let (mut cs, obligation) = change.into_parts();
+    fn propose_change_set(&mut self, mut cs: kvenginepb::ChangeSet, cb: Callback) {
         self.peer.attach_region_size(&mut cs);
         let tag = self.peer.tag();
         let mut req = self.new_raft_cmd_request();
@@ -3870,61 +3594,25 @@ impl<'a> PeerMsgHandler<'a> {
         let custom_req = builder.build();
         req.set_custom_request(custom_req);
         let router = self.ctx.global.router.clone();
-        let obligation = Arc::new(Mutex::new(obligation));
-        let callback_obligation = obligation.clone();
-        let proposal_identity = Arc::new(Mutex::new(None));
-        let committed_obligation = obligation.clone();
-        let committed_identity = proposal_identity.clone();
-        let propose_cb = Callback::write_ext(
-            Box::new(move |resp| {
-                if resp.response.get_header().has_error() {
-                    let err_msg = resp.response.get_header().get_error().get_message();
-                    warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
-                    if err_msg.contains("raft: proposal dropped") {
-                        // Proposal may dropped due to leader transfer in progress.
-                        let obligation = callback_obligation.lock().unwrap().take();
-                        if let Some(obligation) = obligation.as_ref() {
-                            obligation.reroute();
-                        }
-                        router.send_store_engine_change_set(
-                            kvengine::EngineMetaChange::from_parts(cs, obligation),
-                            cb,
-                        );
-                    } else {
-                        // Reset the state of flush worker or compactor.
-                        if let Some(obligation) = callback_obligation.lock().unwrap().take() {
-                            obligation.retry();
-                        }
-                        kv.meta_committed(&cs, true);
-                        cb.invoke_with_response(resp.response);
-                    }
+        let kv = self.ctx.global.engines.kv.clone();
+        let propose_cb = Callback::write(Box::new(move |resp| {
+            if resp.response.get_header().has_error() {
+                let err_msg = resp.response.get_header().get_error().get_message();
+                warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
+                if err_msg.contains("raft: proposal dropped") {
+                    // Proposal may dropped due to leader transfer in progress.
+                    router.send_store_engine_change_set(cs, cb);
                 } else {
-                    info!("{} proposed meta change event", tag);
-                    if let Some(obligation) = callback_obligation.lock().unwrap().take() {
-                        obligation.applied();
-                    }
+                    // Reset the state of flush worker or compactor.
+                    kv.meta_committed(&cs, true);
                     cb.invoke_with_response(resp.response);
                 }
-            }),
-            None,
-            Some(Box::new(move || {
-                let identity = *committed_identity.lock().unwrap();
-                if let Some((term, index)) = identity {
-                    if let Some(obligation) = committed_obligation.lock().unwrap().as_ref() {
-                        obligation.committed(term, index);
-                    }
-                }
-            })),
-        );
-        let proposal_term = self.peer.term();
-        if let Some(index) =
-            self.propose_raft_command(req, TraceContext::default(), propose_cb, None)
-        {
-            *proposal_identity.lock().unwrap() = Some((proposal_term, index));
-            if let Some(obligation) = obligation.lock().unwrap().as_ref() {
-                obligation.proposed(proposal_term, index);
+            } else {
+                info!("{} proposed meta change event", tag);
+                cb.invoke_with_response(resp.response);
             }
-        }
+        }));
+        self.propose_raft_command(req, TraceContext::default(), propose_cb, None);
         self.ctx.raft_metrics.propose.change_set.inc();
     }
 
@@ -4192,15 +3880,6 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         if self.peer.is_witness() {
-            if self
-                .ctx
-                .global
-                .witness_drain_owner
-                .as_ref()
-                .is_some_and(|owner| owner.record().is_some())
-            {
-                return;
-            }
             // Filesystem observation stays on the async read worker. A fresh
             // sample from this or an earlier tick may authorize reclaiming the
             // optional checkpointed prefix; it never defines the SafeMax.
@@ -4214,6 +3893,7 @@ impl<'a> PeerMsgHandler<'a> {
             // log suffix. Pin the whole suffix until it steps down; a follower
             // can GC independently of a lagging full peer's matched index.
             if !disk_requires_gc
+                || self.peer.has_pending_snapshot()
                 || self.peer.is_leader()
                 || self.peer.get_store().parent_id().is_some()
             {
@@ -4424,18 +4104,6 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn gc_obsolete_state_versions(&mut self) {
-        if self.peer.is_witness()
-            && self
-                .ctx
-                .global
-                .witness_drain_owner
-                .as_ref()
-                .is_some_and(|owner| owner.record().is_some())
-        {
-            // Optional version cleanup is outside the finite Ready/GC quote.
-            // Keep old versions until the complete physical owner is retired.
-            return;
-        }
         let peer = &self.fsm.peer;
         let region_id = peer.region().get_id();
         if !peer.is_initialized()
@@ -4469,21 +4137,18 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        let dedicated_witness =
-            peer.is_witness() && self.ctx.cfg.store_capability == super::StoreCapability::LogOnly;
-        let mut optional_batch = dedicated_witness.then(rfengine::WriteBatch::new);
-        let batch = optional_batch.as_mut().unwrap_or(&mut self.ctx.raft_wb);
         for &version in &versions {
             for key in [
                 rfengine::raft_state_key(version),
                 rfengine::region_state_key(version),
             ] {
-                batch.set_state_bytes(peer_id, region_id, keyspace_id, key, Bytes::new());
-            }
-        }
-        if let Some(batch) = optional_batch {
-            if !self.ctx.try_publish_optional_state(batch) {
-                return;
+                self.ctx.raft_wb.set_state_bytes(
+                    peer_id,
+                    region_id,
+                    keyspace_id,
+                    key,
+                    Bytes::new(),
+                );
             }
         }
         info!(
@@ -5898,12 +5563,7 @@ mod tests {
 }
 
 impl super::WitnessE2eRegionState {
-    fn from_peer(
-        peer: &super::Peer,
-        has_data_shard: bool,
-        cfg: &super::Config,
-        store_owner_active: bool,
-    ) -> Self {
+    fn from_peer(peer: &super::Peer, has_data_shard: bool, cfg: &super::Config) -> Self {
         let store = peer.get_store();
         let raft = &peer.raft_group.raft;
         let epoch = peer.region().get_region_epoch();
@@ -5959,7 +5619,6 @@ impl super::WitnessE2eRegionState {
                     }),
                     parent_region_id: store.parent_id(),
                     has_dependents: store.engines.raft.has_dependents(peer.region_id),
-                    store_owner_active,
                     raft_disk_space_known: space_known,
                     retained_log_bytes: retained,
                     raft_disk_available_bytes: available,
@@ -6006,7 +5665,6 @@ mod witness_e2e_diagnostic_tests {
             &fsm.peer,
             false,
             &super::super::Config::default(),
-            false,
         );
         assert_eq!(state.raft_role, "Leader");
         assert_eq!(state.term, persisted.term + 2);
@@ -6025,7 +5683,6 @@ mod witness_e2e_diagnostic_tests {
             &fsm.peer,
             false,
             &super::super::Config::default(),
-            false,
         );
         assert_eq!(state.raft_role, "Follower");
         assert_eq!(state.term, persisted.term + 3);

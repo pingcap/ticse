@@ -519,7 +519,6 @@ impl EngineCore {
             );
             return Ok(());
         }
-        let writable_update = self.begin_writable_flush_update(&shard);
         defer! {
             // Untrack pending files after change set applied.
             self.cleanup_unapplied_pending_files(&shard, cs.sequence, PendingFileType::ChangeSet)
@@ -593,14 +592,6 @@ impl EngineCore {
             store_u64(&shard.meta_seq, cs.sequence);
         }
 
-        if let Some(update) = writable_update {
-            update.finish(
-                shard.get_write_sequence(),
-                self.writable_flush_debt(&shard),
-                false,
-            );
-        }
-
         Ok(())
     }
 
@@ -609,7 +600,6 @@ impl EngineCore {
         let old_data = shard.get_data();
         let mut new_mem_tbls = old_data.mem_tbls.clone();
         let flush_version = flush.get_version().into();
-        let mut removed_snap_version = None;
         if flush.has_l0_create() || !flush.get_l0_creates().is_empty() {
             let mut l0s = vec![];
             if flush.has_l0_create() {
@@ -657,7 +647,6 @@ impl EngineCore {
             builder.set_columnar_levels(col_levels);
             builder.set_persisted_version(flush_version);
             shard.set_data(builder.build());
-            removed_snap_version = Some(last_version);
             self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
         } else {
             // If there is no L0Create, it means the mem-table is empty during flush.
@@ -670,17 +659,8 @@ impl EngineCore {
                 builder.set_mem_tbls(new_mem_tbls);
                 builder.set_persisted_version(flush_version);
                 shard.set_data(builder.build());
-                removed_snap_version = Some(last.get_snap_version());
                 self.send_free_mem_msg(FreeMemMsg::FreeMem(last));
             }
-        }
-        if let Some(snap_version) = removed_snap_version {
-            self.flush_obligations.complete_applied(
-                shard.id,
-                shard.ver,
-                shard.flush_incarnation(),
-                snap_version,
-            );
         }
         shard.clear_finished_txn_file_refs(flush.version.into());
     }
@@ -707,7 +687,6 @@ impl EngineCore {
         // keep consistency between peers, as only target region has txn file locks.
         builder.set_lock_txn_files(data.lock_txn_files.clone());
         let mut max_flushed_mem_tbl_version = SnapVersion::zero();
-        let mut flushed_mem_tbl_versions = Vec::new();
         let new_snap_version =
             SnapVersion::new(initial_flush.base_version, initial_flush.data_sequence);
         builder.set_persisted_version(new_snap_version);
@@ -716,7 +695,6 @@ impl EngineCore {
             let flushed =
                 mem_tbl_snap_version.is_not_zero() && mem_tbl_snap_version <= new_snap_version;
             if flushed {
-                flushed_mem_tbl_versions.push(mem_tbl_snap_version);
                 if max_flushed_mem_tbl_version < mem_tbl_snap_version {
                     max_flushed_mem_tbl_version = mem_tbl_snap_version;
                 }
@@ -737,16 +715,9 @@ impl EngineCore {
         let new_data = builder.build();
         info!("{} apply_initial_flush", shard.tag(); "seq" => cs.sequence);
         shard.set_data(new_data);
-        self.flush_obligations.complete_applied_generations(
-            shard.id,
-            shard.ver,
-            shard.flush_incarnation(),
-            flushed_mem_tbl_versions,
-        );
         shard.clear_finished_txn_file_refs(max_flushed_mem_tbl_version);
 
         store_bool(&shard.initial_flushed, true);
-        self.reconcile_normal_flush_obligations(shard, false, false);
         // Switched memtables can't be flushed until initial flush finished, so we
         // trigger it actively.
         if let Err(err) = self.trigger_flush(shard) {

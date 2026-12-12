@@ -30,8 +30,10 @@ pub const STORE_CAPABILITY_LABEL: &str = "cse-store-capability";
 
 /// Wire and immutable-object reader protocol implemented by this binary.
 /// A positive declaration is sticky for the Store identity on the PD side.
-/// Version 3 additionally requires finite, physically prepaid drain owners.
 pub const LOG_ONLY_PROTOCOL_VERSION: u32 = 3;
+
+// Never ignore a durable claim left by the earlier prototype.
+const LEGACY_DRAIN_KEY: &[u8] = b"\x0ewitness-drain-v1";
 
 /// Peer capabilities a Store can host. Explicit modes are persistent and cannot
 /// be changed for the same Store identity, including when it has no peers.
@@ -103,8 +105,7 @@ impl StoreCapability {
         if let Some(value) = raft.get_state(0, STORE_CAPABILITY_KEY) {
             let encoding = self.encoding();
             // Upgrade the original fixed-role format in place, without ever
-            // permitting a role change. Format 3 additionally fences writers
-            // that do not preserve owner-lifetime snapshot generation counts.
+            // permitting a role change.
             if value.as_ref() != encoding
                 && value.as_ref() != [1, encoding[1]]
                 && value.as_ref() != [2, encoding[1]]
@@ -116,17 +117,9 @@ impl StoreCapability {
                 ));
             }
         }
-        if self != Self::Legacy
-            && raft.get_state(0, rfengine::DRAIN_OWNER_STATE_KEY).is_some()
-            && raft
-                .get_state(0, STORE_CAPABILITY_KEY)
-                .is_none_or(|value| value.as_ref() != self.encoding())
-        {
-            // Older quotes have neither lifetime counters nor their retained
-            // state allowance. Preserve that claim instead of granting it a
-            // fresh pin window during an in-place format upgrade.
+        if raft.get_state(0, LEGACY_DRAIN_KEY).is_some() {
             return Err(box_err!(
-                "retire the existing witness owner before upgrading snapshot budget format"
+                "retire the existing witness owner before switching builds"
             ));
         }
         if self == Self::Legacy {
@@ -473,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn test_protocol_gate_rejects_pre_owner_voters_and_learners() {
+    fn test_protocol_gate_rejects_incompatible_voters_and_learners() {
         let cache = Arc::new(StoreCapabilityCache::default());
         let worker = tikv_util::worker::LazyWorker::<PdTask>::new("protocol-test");
         let mut peer = metapb::Peer::default();
@@ -666,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn test_store_capability_upgrades_generation_budget_format_without_role_change() {
+    fn test_store_capability_upgrades_fixed_role_format_without_role_change() {
         for (mode, role) in [(StoreCapability::Full, 1), (StoreCapability::LogOnly, 2)] {
             let (engines, _directory) = super::super::tests::new_test_engines();
             write_test_store_ident(&engines.raft);
@@ -711,13 +704,7 @@ mod tests {
         write_test_store_ident(&engines.raft);
         let mut batch = WriteBatch::new();
         batch.set_state(0, 0, 0, STORE_CAPABILITY_KEY, &[2, 1]);
-        batch.set_state(
-            0,
-            0,
-            0,
-            rfengine::DRAIN_OWNER_STATE_KEY,
-            b"old persistent claim",
-        );
+        batch.set_state(0, 0, 0, LEGACY_DRAIN_KEY, b"old persistent claim");
         engines.raft.write(batch).unwrap();
         assert!(
             StoreCapability::Full
@@ -737,7 +724,7 @@ mod tests {
         assert_eq!(
             engines
                 .raft
-                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
+                .get_state(0, LEGACY_DRAIN_KEY)
                 .unwrap()
                 .as_ref(),
             b"old persistent claim"

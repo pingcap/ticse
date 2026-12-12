@@ -474,7 +474,7 @@ If capacity is too low, startup fails fast.
 Legacy and Full Stores keep the 50 GiB mount sanity floor. A LogOnly Store uses
 a 4 GiB floor so a separately mounted 5 GiB data volume can pass after
 filesystem overhead. This check does not reserve free space or prove a PVC's
-actual quota; Raft log volumes and physical IO admission are separate.
+actual quota; Raft disk watermarks apply separately.
 
 Why this exists.
 - Prevents booting a pod before volumes are properly mounted.

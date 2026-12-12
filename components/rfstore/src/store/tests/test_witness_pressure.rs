@@ -284,6 +284,15 @@ fn test_witness_pressure_validates_identity_and_blocks_business_but_not_control(
     assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
 
     assert!(fsm.peer.on_witness_pressure(&context, &response));
+    // With F3 caught up the two data voters can still form a quorum.
+    assert!(!fsm.peer.witness_blocks_business(&context.cfg, &write));
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(3)
+        .unwrap()
+        .matched = 0;
     assert!(fsm.peer.witness_blocks_business(&context.cfg, &write));
     let (sender, receiver) = std::sync::mpsc::channel();
     let callback = Callback::write(Box::new(move |response| {

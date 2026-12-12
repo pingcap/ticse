@@ -179,17 +179,17 @@ fn test_server_pd_transfer_leader_multi_target() {
 /// routing. In particular, no leader lookup or operator can fall back to PD.
 #[test]
 fn test_witness_recovers_lagging_full_voter_without_pd() {
-    recover_lagging_full_voter_without_pd(false, WitnessRecoveryAdmission::LeaderPlan);
+    recover_lagging_full_voter_without_pd(false, PressureTiming::BeforeFailure);
 }
 
 #[test]
 fn test_log_store_recovers_lagging_full_voter_without_pd() {
-    recover_lagging_full_voter_without_pd(true, WitnessRecoveryAdmission::LeaderPlan);
+    recover_lagging_full_voter_without_pd(true, PressureTiming::BeforeFailure);
 }
 
 #[test]
 fn test_log_store_selects_local_recovery_after_full_and_pd_fail() {
-    recover_lagging_full_voter_without_pd(true, WitnessRecoveryAdmission::Local);
+    recover_lagging_full_voter_without_pd(true, PressureTiming::AfterFailure);
 }
 
 #[test]
@@ -223,8 +223,7 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
     cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
     cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(100);
     cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(60);
-    // Keep the production sampling interval: short single-Region test values
-    // would expire while this Store serializes physical seals for eight peers.
+    // Exercise concurrent recovery at the production sampling interval.
     assert_eq!(
         cluster.cfg.raft_store.witness_pressure_sample_interval,
         ReadableDuration::secs(1),
@@ -237,9 +236,7 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
     pd.must_add_peer(parent_id, new_peer(3, 3));
     pd.must_add_peer(parent_id, new_witness_peer(2, 2));
 
-    // Populate independent Regions before the fault, and drain their split
-    // dependencies so this exercises Store owner fairness rather than replay
-    // of an unfinished parent/child topology.
+    // Finish splitting before starting concurrent recovery.
     let keys: Vec<_> = (0..8)
         .map(|index| format!("region-{index:02}").into_bytes())
         .collect();
@@ -428,8 +425,7 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
         );
     }
 
-    // Pressure appears only after Full and PD fail, so no surviving Full can
-    // supply the recovery owner. One Store window must serve all Regions.
+    // Inject pressure after losing both the Full leader and PD.
     pd.set_available(false);
     block_on(pd.get_tso()).unwrap_err();
     cluster.stop_node(1);
@@ -439,23 +435,7 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
         .unwrap()
         .set_witness_disk_stats_for_test(Some((capacity, capacity / 10)))
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(marker) = cluster
-            .get_raft_engine(2)
-            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        {
-            assert_eq!(u64::from_le_bytes(marker[..8].try_into().unwrap()), 6);
-            let owner_region = u64::from_le_bytes(marker[24..32].try_into().unwrap());
-            assert!(recovery.iter().any(|item| item.region.id == owner_region));
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no local recovery owner selected"
-        );
-        sleep_ms(10);
-    }
+    wait_for_witness_pressure(&cluster, recovery[0].region.id);
     hold_votes.store(false, Ordering::SeqCst);
     block_logs.store(false, Ordering::SeqCst);
     let deadline = std::time::Instant::now() + Duration::from_secs(45);
@@ -540,10 +520,45 @@ fn test_log_store_recovers_multiple_regions_after_full_and_pd_fail() {
     pd.set_available(true);
 }
 
+fn wait_for_witness_pressure(cluster: &Cluster<NodeCluster>, region_id: u64) {
+    use rfstore::{RaftStoreRouter, store::CasualMessage};
+    use tikv_util::HandyRwLock;
+
+    let router = cluster.sim.rl().get_router(2).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (tx, rx) = std::sync::mpsc::channel();
+        router.send_casual_msg(
+            region_id,
+            CasualMessage::WitnessE2eRegionState {
+                callback: Box::new(move |state| {
+                    let _ = tx.send(state);
+                }),
+            },
+        );
+        let gc = rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .witness_gc
+            .unwrap();
+        if gc.raft_disk_used_percent == Some(90)
+            && gc.requested_by_disk_pressure
+            && !gc.resources_normal
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing pressure sample {gc:?}"
+        );
+        sleep_ms(20);
+    }
+}
+
 #[derive(Clone, Copy)]
-enum WitnessRecoveryAdmission {
-    LeaderPlan,
-    Local,
+enum PressureTiming {
+    BeforeFailure,
+    AfterFailure,
 }
 
 #[test]
@@ -655,46 +670,21 @@ fn test_log_store_recovers_parent_when_child_campaigns_first_without_pd() {
         child.get_region_epoch().get_version()
     );
 
-    // No Full or PD can construct a new drain plan. Let the healthy sample
-    // expire, then explicitly campaign the dependent child before its parent.
+    // Campaign the dependent child first with PD and the Full leader down.
     pd.set_available(false);
     block_on(pd.get_tso()).unwrap_err();
     cluster.stop_node(1);
     sleep_ms(200);
-    let started = std::time::Instant::now();
-    loop {
-        request_recovery_election(&mut cluster, &child, 2, 1);
-        if let Some(marker) = cluster
-            .get_raft_engine(2)
-            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        {
-            assert_eq!(u64::from_le_bytes(marker[..8].try_into().unwrap()), 6);
-            assert_eq!(
-                u64::from_le_bytes(marker[24..32].try_into().unwrap()),
-                child_id
-            );
-            break;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "child did not select local recovery first"
-        );
-        sleep_ms(10);
-    }
+    request_recovery_election(&mut cluster, &child, 2, 1);
 
-    // Parent progress must bypass the dependent candidate's otherwise idle
-    // window, without converting W to Full or waiting for PD assistance.
+    // The child must not block parent recovery.
     block_parent_logs.store(false, Ordering::SeqCst);
     let started = std::time::Instant::now();
     while local_region_leader(&cluster, parent_id, 3) != Some(3) {
         request_recovery_election(&mut cluster, &parent, 2, 1);
         assert!(
             started.elapsed() < Duration::from_secs(15),
-            "dependent child owner blocked parent recovery: owner {:?}, parent W raft {:?}, child W raft {:?}, parent F raft {:?}, parent F apply {:?}",
-            cluster
-                .get_raft_engine(2)
-                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-                .map(|marker| marker[..marker.len().min(40)].to_vec()),
+            "parent recovery blocked: parent W raft {:?}, child W raft {:?}, parent F raft {:?}, parent F apply {:?}",
             cluster.raft_state(2, 2),
             cluster.raft_state(102, 2),
             cluster.raft_state(3, 3),
@@ -708,15 +698,6 @@ fn test_log_store_recovers_parent_when_child_campaigns_first_without_pd() {
     // Once parent replay installs F3's child Shard, the data voter can win
     // that Region too; all acknowledged keys and new writes remain available.
     block_child_logs.store(false, Ordering::SeqCst);
-    let started = std::time::Instant::now();
-    while cluster
-        .get_raft_engine(2)
-        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        .is_some()
-    {
-        assert!(started.elapsed() < Duration::from_secs(15));
-        sleep_ms(10);
-    }
     let started = std::time::Instant::now();
     while local_region_leader(&cluster, child_id, 3) != Some(103) {
         request_recovery_election(&mut cluster, &child, 3, 2);
@@ -856,12 +837,9 @@ fn local_region_leader<T: Simulator>(
 }
 
 #[test]
-fn test_log_store_bootstraps_new_witness_after_recovery_owner_retirement() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use raft::eraftpb::MessageType;
+fn test_log_store_bootstraps_new_witness_after_disk_pressure() {
     use rfstore::store::load_witness_apply_state;
-    use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
+    use tikv_util::{config::ReadableDuration, store::new_witness_peer};
 
     let mut cluster = new_node_cluster(0, 3);
     cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
@@ -886,62 +864,29 @@ fn test_log_store_bootstraps_new_witness_after_recovery_owner_retirement() {
         sleep_ms(10);
     }
 
-    // Select and physically retire a real recovery owner. Its next-window
-    // reservation remains in the Store when the current W is later removed.
-    let hold_leader = Arc::new(AtomicBool::new(true));
-    for sender in [1, 3] {
-        cluster.sim.wl().add_send_filter(
-            sender,
-            Box::new(
-                RegionPacketFilter::new(region_id, 2)
-                    .direction(Direction::Recv)
-                    .msg_type(MessageType::MsgAppend)
-                    .msg_type(MessageType::MsgHeartbeat)
-                    .when(hold_leader.clone()),
-            ),
-        );
-    }
+    // With two healthy Full voters the leader can still commit writes.
     let capacity = healthy.unwrap().0;
     cluster
         .mut_rfstore_config_manager(2)
         .unwrap()
         .set_witness_disk_stats_for_test(Some((capacity, capacity / 10)))
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while cluster
-        .get_raft_engine(2)
-        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        .is_none()
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "W did not select a recovery owner"
-        );
-        sleep_ms(10);
-    }
-    hold_leader.store(false, Ordering::SeqCst);
+    wait_for_witness_pressure(&cluster, region_id);
+    cluster.must_put(b"during-pressure", b"two-full");
+    must_get_equal(
+        &cluster.get_engine(3),
+        region_id,
+        b"during-pressure",
+        b"two-full",
+    );
     cluster
         .mut_rfstore_config_manager(2)
         .unwrap()
         .set_witness_disk_stats_for_test(healthy)
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while cluster
-        .get_raft_engine(2)
-        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        .is_some()
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "W did not physically retire its owner"
-        );
-        sleep_ms(10);
-    }
     cluster.must_transfer_leader(region_id, new_peer(1, 1));
 
-    // A new peer incarnation has no local checkpoint or RFEngine row. It must
-    // sample real healthy space and accept its first snapshot without trying
-    // to construct a recovery-only owner from a nonexistent checkpoint.
+    // The replacement starts without a local checkpoint or RFEngine row.
     pd.must_remove_peer(region_id, new_witness_peer(2, 2));
     assert!(cluster.get_raft_engine(2).get_truncated_index(22).is_none());
     pd.must_add_peer(region_id, new_witness_peer(2, 22));
@@ -954,7 +899,7 @@ fn test_log_store_bootstraps_new_witness_after_recovery_owner_retirement() {
     {
         assert!(
             std::time::Instant::now() < deadline,
-            "fresh W did not bootstrap after owner retirement"
+            "fresh W did not bootstrap after disk pressure"
         );
         sleep_ms(10);
     }
@@ -1057,27 +1002,12 @@ fn test_log_store_hands_off_to_new_full_leader_with_stale_configuration_without_
             < region.get_region_epoch().get_conf_ver()
     );
 
-    // Restart under pressure to select a recovery-only owner from the old
-    // durable configuration. No external role conversion or recovery request
-    // can make this follower recognize Full through committed apply yet.
+    // Restart under pressure with the old durable configuration.
     let capacity = healthy_disk_stats.unwrap().0;
     cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
-    // An initial heartbeat delay makes the local election Tick select its
-    // finite recovery window before the replacement leader is discovered.
     block_heartbeats.store(true, Ordering::SeqCst);
     restart_recovery_witness(&mut cluster, true);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while cluster
-        .get_raft_engine(2)
-        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        .is_none()
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "W did not follow replacement Full under its owner"
-        );
-        sleep_ms(10);
-    }
     block_heartbeats.store(false, Ordering::SeqCst);
     while local_region_leader(&cluster, region_id, 2) != Some(4) {
         assert!(
@@ -1095,9 +1025,7 @@ fn test_log_store_hands_off_to_new_full_leader_with_stale_configuration_without_
             .any(|peer| peer.get_id() == 4)
     );
 
-    // Leave only replacement Full and W, with PD unavailable throughout
-    // physical seal. Newer-conf heartbeats must keep this Full's quorum alive
-    // while their commit remains capped at W's frozen local boundary.
+    // Leave only the replacement Full and W with PD down.
     let term = cluster.raft_state(4, 4).unwrap().get_term();
     pd.set_available(false);
     block_on(pd.get_tso()).unwrap_err();
@@ -1107,18 +1035,6 @@ fn test_log_store_hands_off_to_new_full_leader_with_stale_configuration_without_
         .unwrap()
         .set_witness_disk_stats_for_test(healthy_disk_stats)
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while cluster
-        .get_raft_engine(2)
-        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        .is_some()
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "stale configuration kept the recovery owner forever"
-        );
-        sleep_ms(10);
-    }
     assert_eq!(local_region_leader(&cluster, region_id, 4), Some(4));
     assert_eq!(cluster.raft_state(4, 4).unwrap().get_term(), term);
 
@@ -1162,7 +1078,7 @@ fn test_log_store_hands_off_to_new_full_leader_with_stale_configuration_without_
     pd.set_available(true);
 }
 
-fn recover_lagging_full_voter_without_pd(fixed_stores: bool, admission: WitnessRecoveryAdmission) {
+fn recover_lagging_full_voter_without_pd(fixed_stores: bool, timing: PressureTiming) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use futures::executor::block_on;
@@ -1220,14 +1136,12 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool, admission: WitnessR
         sleep_ms(10);
     }
     assert!(cluster.raft_state(3, 3).unwrap().get_last_index() < committed);
-    // A local-only case loses both PD and the Full leader before disk pressure
-    // is injected. Hold election responses until W durably selects its own
-    // recovery budget; no live Full can supply a drain plan during this step.
+    // Hold votes until W has sampled the pressure injected after failure.
     let hold_votes = Arc::new(AtomicBool::new(matches!(
-        admission,
-        WitnessRecoveryAdmission::Local
+        timing,
+        PressureTiming::AfterFailure
     )));
-    if matches!(admission, WitnessRecoveryAdmission::Local) {
+    if matches!(timing, PressureTiming::AfterFailure) {
         cluster.sim.wl().add_recv_filter(
             2,
             Box::new(
@@ -1240,20 +1154,14 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool, admission: WitnessR
         );
         pd.set_available(false);
         cluster.stop_node(1);
-        assert!(
-            cluster
-                .get_raft_engine(2)
-                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-                .is_none()
-        );
     }
     let capacity = healthy_disk_stats.unwrap().0;
-    match admission {
-        WitnessRecoveryAdmission::LeaderPlan => {
+    match timing {
+        PressureTiming::BeforeFailure => {
             cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
             restart_recovery_witness(&mut cluster, fixed_stores);
         }
-        WitnessRecoveryAdmission::Local => {
+        PressureTiming::AfterFailure => {
             cluster
                 .mut_rfstore_config_manager(2)
                 .unwrap()
@@ -1261,32 +1169,9 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool, admission: WitnessR
                 .unwrap();
         }
     }
-    if fixed_stores {
-        let started = std::time::Instant::now();
-        let marker = loop {
-            if let Some(marker) = cluster
-                .get_raft_engine(2)
-                .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-            {
-                break marker;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(15),
-                "critical W did not durably publish its Store owner"
-            );
-            sleep_ms(10);
-        };
-        if matches!(admission, WitnessRecoveryAdmission::Local) {
-            assert_eq!(
-                u64::from_le_bytes(marker[..8].try_into().unwrap()),
-                6,
-                "W must publish a recovery-only owner without a Full plan"
-            );
-            assert_ne!(local_region_leader(&cluster, region_id, 2), Some(2));
-        }
-    }
     shard_must_not_exist(&cluster.get_engine(2), region_id);
 
+    wait_for_witness_pressure(&cluster, region_id);
     // Drop the first TimeoutNow to exercise autonomous retry after raft-rs'
     // transfer timeout, while observing that W really performs the handoff.
     let drop_timeout = Arc::new(AtomicBool::new(true));
@@ -1310,7 +1195,7 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool, admission: WitnessR
     block_on(pd.get_region_by_id(region_id)).unwrap_err();
     block_on(pd.get_tso()).unwrap_err();
     block_on(pd.get_store_async(2)).unwrap_err();
-    if matches!(admission, WitnessRecoveryAdmission::LeaderPlan) {
+    if matches!(timing, PressureTiming::BeforeFailure) {
         cluster.stop_node(1);
     }
     hold_votes.store(false, Ordering::SeqCst);
@@ -1359,11 +1244,7 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool, admission: WitnessR
         );
     }
 
-    // The fixed 90%-used sample above drives owner selection but cannot
-    // observe space reclaimed by the test RFEngine. Switch W to the healthy
-    // sample after the protected recovery has handed leadership to F. PD is
-    // still unavailable, and neither node restarts nor PD assistance may be
-    // used to publish the fresh normal report that reopens business admission.
+    // Model real disk relief and require new writes with PD still down.
     cluster
         .mut_rfstore_config_manager(2)
         .unwrap()
@@ -1526,18 +1407,6 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
         cluster.truncated_state(2, 2).unwrap().get_index(),
         snapshot_index
     );
-    let started = std::time::Instant::now();
-    while cluster
-        .get_raft_engine(2)
-        .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-        .is_some()
-    {
-        assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "completed checkpoint owner was not reclaimed"
-        );
-        sleep_ms(10);
-    }
     assert!(
         cluster
             .get_raft_engine(2)
@@ -1575,26 +1444,10 @@ fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
         assert!(started.elapsed() < Duration::from_secs(10));
         sleep_ms(10);
     }
-    // Re-enter critical pressure only after the unflushed suffix is durable on
-    // W. A dedicated Store selects its finite owner without moving the DFS
-    // checkpoint, so recovery must use both the snapshot and the retained
-    // suffix from the protected election/transfer IO window.
+    // Keep the unflushed suffix on W and recover through the DFS snapshot.
     cluster.cfg.raft_store.witness_disk_stats_for_test = Some((capacity, capacity / 10));
     restart_recovery_witness(&mut cluster, fixed_stores);
-    if fixed_stores {
-        let started = std::time::Instant::now();
-        while cluster
-            .get_raft_engine(2)
-            .get_state(0, rfengine::DRAIN_OWNER_STATE_KEY)
-            .is_none()
-        {
-            assert!(
-                started.elapsed() < Duration::from_secs(15),
-                "critical W did not publish an owner before snapshot recovery"
-            );
-            sleep_ms(10);
-        }
-    }
+    wait_for_witness_pressure(&cluster, region_id);
     region = pd.get_region(b"baseline").unwrap();
     let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
     let transfer_count = Arc::new(AtomicUsize::new(0));

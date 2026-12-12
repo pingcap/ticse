@@ -179,24 +179,12 @@ impl Engine {
         snap_version: SnapVersion,
         force: bool,
         write_sequence: u64,
-    ) -> bool {
-        let writable_update = self.begin_writable_flush_update(shard);
+    ) {
         let data = shard.get_data();
         let mem_table = data.get_writable_mem_table();
         if !force && mem_table.size() == 0 {
-            if let Some(update) = writable_update {
-                update.finish(
-                    shard.get_write_sequence(),
-                    self.writable_flush_debt(shard),
-                    false,
-                );
-            }
-            return false;
+            return;
         }
-        // Register an Unknown generation before mutating the still-published
-        // writable memtable. Concurrent trigger/reconcile paths then fail
-        // closed until this exact transition token publishes the final quote.
-        let transition = self.begin_normal_flush_transition(shard, snap_version);
         mem_table.set_snap_version(snap_version);
         if force {
             mem_table.set_force_switch();
@@ -206,19 +194,6 @@ impl Engine {
         // flush iterators rely on the permanent seal to borrow version nodes;
         // Arena treats it as a no-op.
         mem_table.seal();
-
-        // The quote must observe the same final properties as flush, and the
-        // obligation must be registered before the immutable generation is
-        // published through ShardData.
-        let props = shard.properties.to_pb(shard.id);
-        mem_table.set_properties(props);
-        if let Some(transition) = transition {
-            transition.finish(self.normal_flush_debt(shard, mem_table, false));
-        } else {
-            // An existing generation already provides a conservative entry,
-            // or this is stale work for a replaced shard incarnation.
-            self.register_normal_flush_obligation(shard, mem_table);
-        }
 
         #[cfg(feature = "debug-trace-mem-table")]
         if !self.opts.for_restore {
@@ -234,9 +209,6 @@ impl Engine {
         let new_data = builder.build();
         new_data.refresh_for_limiter(&shard.tag());
         shard.set_data(new_data);
-        if let Some(update) = writable_update {
-            update.finish(write_sequence, self.writable_flush_debt(shard), true);
-        }
         info!(
             "shard {} switch mem-table snap_version {}, size {}, force {}, write_seq {}",
             shard.tag(),
@@ -245,7 +217,8 @@ impl Engine {
             force,
             write_sequence,
         );
-        true
+        let props = shard.properties.to_pb(shard.id);
+        mem_table.set_properties(props);
     }
 
     // Return `None` when mem table is switched.
@@ -282,7 +255,6 @@ impl Engine {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
         });
-        let writable_update = self.begin_writable_flush_update(&shard);
         let sequence = wb.sequence;
         let snap_version = SnapVersion::new(shard.get_base_version(), sequence);
         self.update_write_batch_snap_version(wb, snap_version);
@@ -407,27 +379,19 @@ impl Engine {
             debug::trace_write_mem_table(&shard, &mem_tbl, size, wb.sequence, _custom_log);
         }
 
-        let (write_result, rotated) = if wb.switch_mem_table || size > self.opts.max_mem_table_size
-        {
-            let rotated = self.switch_mem_table(&shard, snap_version, false, wb.sequence);
+        let write_result = if wb.switch_mem_table || size > self.opts.max_mem_table_size {
+            self.switch_mem_table(&shard, snap_version, false, wb.sequence);
             if let Err(err) = self.trigger_flush(&shard) {
                 warn!("{} trigger_flush error: {:?}", shard.tag(), err);
             }
-            (Ok(None), rotated)
+            Ok(None)
         } else {
-            (Ok(Some((size, unpersisted_props_size))), false)
+            Ok(Some((size, unpersisted_props_size)))
         };
         // Untrack pending txn files only after the write has actually succeeded.
         // If key resolution fails before apply consumes a TxnFileRef entry, the
         // pending chunk IDs must stay protected from local-file GC for retry.
         self.cleanup_unapplied_pending_files(&shard, sequence, PendingFileType::TxnFile);
-        if let Some(update) = writable_update {
-            update.finish(
-                shard.get_write_sequence(),
-                self.writable_flush_debt(&shard),
-                rotated,
-            );
-        }
         write_result
     }
 
