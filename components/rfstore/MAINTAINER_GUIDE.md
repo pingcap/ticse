@@ -509,10 +509,7 @@ permanently after using witnesses or immutable recovery copies.
 With `dfs.immutable-gc` enabled on every participant, incoming log, snapshot and
 online topology references get fresh immutable physical copies before the IO
 worker persists/acknowledges them. Restart reconstructs protection from ShardMeta
-and retained logs; snapshots wait for metadata persistence. Snapshot roots live
-under store-owned rfengine state and are retired only after a validated durable
-AppendResponse from the target, never by timeout. Lost acknowledgements or
-permanently removed targets conservatively retain their object roots.
+and retained logs. The snapshot message waits for its root to persist.
 
 GC lists each candidate page before collecting references, then mutates only
 those exact physical keys. A later publisher creates another key, so even an
@@ -1577,6 +1574,13 @@ until a fresh normal report shows relief. A new session cannot clear the latch.
 The limits on in-flight Appends and the actual uncommitted suffix bound bursts
 per Region. Concurrent Regions share disk space without physical reservations.
 See [watermarks and failure modes](../../doc/features/witness-local-admission.md).
+
+Outgoing snapshot roots in Store metadata survive source removal and timeout.
+A durable target acknowledgement releases covered generations. A retained
+source can also retire an exact target in the committed membership removal
+batch. Check preprocessed membership at construction and after persistence
+so a delayed callback cannot send a retired snapshot. At eight outstanding
+generations per Region and target, snapshot creation waits for release.
 
 ## Metrics and slow log signals
 rfstore uses metrics to capture performance and health.
