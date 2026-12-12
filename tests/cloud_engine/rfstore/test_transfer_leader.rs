@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{convert::TryInto, sync::Arc, thread, time::Duration};
+use std::{sync::Arc, thread, time::Duration};
 
 use kvproto::raft_cmdpb::RaftCmdRequest;
 use pd_client::PdClient;
@@ -549,7 +549,8 @@ fn wait_for_witness_pressure(cluster: &Cluster<NodeCluster>, region_id: u64) {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "missing pressure sample {gc:?}"
+            "missing pressure sample {:?}",
+            gc
         );
         sleep_ms(20);
     }
@@ -1244,18 +1245,29 @@ fn recover_lagging_full_voter_without_pd(fixed_stores: bool, timing: PressureTim
         );
     }
 
-    // Model real disk relief and require new writes with PD still down.
-    cluster
-        .mut_rfstore_config_manager(2)
-        .unwrap()
-        .set_witness_disk_stats_for_test(healthy_disk_stats)
-        .unwrap();
     let mut write = new_write_request(
         region_id,
         region.get_region_epoch().clone(),
         new_put_cmd(b"after-recovery", b"available"),
     );
     write.mut_header().set_peer(new_peer(3, 3));
+    // Handoff must succeed under pressure, but the remaining Full cannot
+    // admit business until W is writable again. PD is still unavailable.
+    wait_for_witness_pressure(&cluster, region_id);
+    let response = cluster
+        .call_command(write.clone(), Duration::from_secs(5))
+        .unwrap();
+    let error = response.get_header().get_error();
+    assert!(error.has_server_is_busy(), "{:?}", response);
+    assert_eq!(
+        error.get_server_is_busy().get_reason(),
+        "witness retained-log pressure"
+    );
+    cluster
+        .mut_rfstore_config_manager(2)
+        .unwrap()
+        .set_witness_disk_stats_for_test(healthy_disk_stats)
+        .unwrap();
     must_call_after_witness_pressure_ready(&cluster, write);
     let mut read = new_request(
         region_id,

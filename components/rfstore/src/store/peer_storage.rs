@@ -1106,11 +1106,6 @@ impl PeerStorage {
         );
     }
 
-    /// Earliest unapplied entry requiring the witness log budget marker.
-    pub fn witness_budget_index(&self) -> Option<u64> {
-        self.witness_budget_index
-    }
-
     pub(crate) fn witness_budget_required(&self) -> bool {
         self.witness_budget_index.is_some()
     }
@@ -1963,11 +1958,7 @@ mod tests {
         assert_eq!(storage.recovery_checkpoint_index(), None);
         assert_eq!(storage.witness_gc_limit(), None);
         let mut batch = rfengine::WriteBatch::new();
-        assert!(
-            storage
-                .plan_witness_raft_log_gc(&mut batch, u64::MAX)
-                .is_none()
-        );
+        storage.truncate_witness_raft_log(&mut batch, u64::MAX);
         assert!(batch.is_empty());
         assert_eq!(storage.parent_id(), Some(10));
         tikv_util::thread_group::mark_shutdown();
@@ -1989,32 +1980,23 @@ mod tests {
         let mut parent = storage.shard_meta.as_ref().unwrap().clone();
         parent.id = 10;
         storage.shard_meta.as_mut().unwrap().parent = Some(Box::new(parent));
-        assert_eq!(storage.recovery_metadata_index(), Some(index));
+        assert_eq!(storage.data_persisted_log_index(), Some(index));
         assert_eq!(storage.recovery_checkpoint_index(), None);
         assert_eq!(storage.witness_gc_limit(), None);
 
-        // Even metadata-preserving retirement cannot use a pending Ready or
-        // a topology image that has not reached the installed peer epoch.
+        assert_eq!(storage.parent_id(), Some(10));
+        // After resolving the parent, both metadata persistence and installed
+        // topology must still agree before this checkpoint becomes usable.
+        storage.shard_meta.as_mut().unwrap().parent = None;
         storage.pending_metadata_ready = 1;
-        assert_eq!(storage.recovery_metadata_index(), None);
+        assert_eq!(storage.witness_gc_limit(), None);
         storage.pending_metadata_ready = 0;
         let mut newer_region = region;
         newer_region.mut_region_epoch().set_version(2);
         storage.preprocessed_region = Some(newer_region);
-        assert_eq!(storage.recovery_metadata_index(), None);
+        assert_eq!(storage.witness_gc_limit(), None);
         storage.preprocessed_region = None;
-        assert_eq!(storage.recovery_metadata_index(), Some(index));
-        assert_eq!(
-            storage
-                .shard_meta
-                .as_ref()
-                .unwrap()
-                .parent
-                .as_ref()
-                .unwrap()
-                .id,
-            10
-        );
+        assert_eq!(storage.recovery_checkpoint_index(), Some(index));
         tikv_util::thread_group::mark_shutdown();
         drop(fsm);
         drop(engines);

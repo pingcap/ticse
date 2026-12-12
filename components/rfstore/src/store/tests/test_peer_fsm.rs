@@ -3,7 +3,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use kvengine::{
@@ -32,7 +32,6 @@ use raftstore::{
     coprocessor::{ObserveHandle, RegionChangeReason},
     store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT},
 };
-use rfengine::WITNESS_APPLY_STATE_KEY;
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::ReadableDuration,
@@ -5001,10 +5000,6 @@ fn set_witness_raft_disk_usage(fsm: &mut PeerFsm, available: u64, used_percent: 
         },
     );
     fsm.peer.witness_pressure = Some(pressure);
-}
-
-fn set_witness_raft_disk_used_percent(fsm: &mut PeerFsm, used_percent: u64) {
-    set_witness_raft_disk_usage(fsm, u64::MAX, used_percent);
 }
 
 #[test]

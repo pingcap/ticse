@@ -125,7 +125,7 @@ fn assert_rejected(
     );
     let region = fsm.peer.region().clone();
     let metadata = fsm.peer.get_store().shard_meta.as_ref().unwrap().marshal();
-    let before_writes = context.raft_wb.logical_writes();
+    assert!(context.raft_wb.is_empty());
     let before_control =
         load_witness_apply_state(&context.global.engines.raft, fsm.peer_id()).unwrap();
     let before_preprocessed = fsm.peer.preprocessed_index;
@@ -228,7 +228,7 @@ fn assert_rejected(
         (fsm.peer.preprocessed_index, fsm.peer.last_applying_idx),
         (before_preprocessed, before_applying)
     );
-    assert!(before_writes.matches(&context.raft_wb));
+    assert!(context.raft_wb.is_empty());
     assert!(context.apply_msgs.msgs.is_empty());
     assert_eq!(
         load_witness_apply_state(&context.global.engines.raft, fsm.peer_id()).unwrap(),

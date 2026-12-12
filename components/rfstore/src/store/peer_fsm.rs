@@ -1300,6 +1300,11 @@ impl<'a> PeerMsgHandler<'a> {
         self.try_to_fetch_committed_index();
 
         self.ticker.schedule(PEER_TICK_RAFT);
+        // After losing Full there may be no leader probes or Ready writes.
+        // Keep the rate-limited sample current during election and repair.
+        if self.peer.is_witness() && !self.peer.follows_known_full_voter() {
+            self.fsm.peer.schedule_witness_pressure_sample(self.ctx);
+        }
         let temp_regular_leader_needs_raft_tick = self.fsm.peer.is_temp_regular()
             && self.fsm.peer.is_leader()
             && self.fsm.has_cold_progress_obligation();

@@ -714,6 +714,31 @@ mod tests {
     }
 
     #[test]
+    fn test_witness_soft_pressure_allows_writes_but_cannot_clear_critical() {
+        use WitnessLogPressureLevel::{PressureCritical, PressureFlush, PressureNormal};
+        let cfg = Config::default();
+        let epoch = epoch();
+        let mut state = WitnessPressure::default();
+        for (level, free, writable) in [
+            (PressureFlush, 15, true),
+            (PressureCritical, 10, false),
+            (PressureFlush, 14, false),
+            (PressureNormal, 16, true),
+        ] {
+            let request = state.request(9, &epoch);
+            let reply = report(&request, level, 0, Some(ReadableSize::gb(free).0));
+            assert_eq!(
+                state.receive_report(4, 9, &epoch, &reply, &cfg),
+                ReportStatus::Accepted
+            );
+            assert_eq!(
+                state.has_current_writable_report(4, 9, &epoch, &cfg),
+                writable
+            );
+        }
+    }
+
+    #[test]
     fn test_pressure_episode_requests_only_one_memtable_flush() {
         let cfg = Config::default();
         let epoch = epoch();
