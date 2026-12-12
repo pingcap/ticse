@@ -686,7 +686,10 @@ fn test_row_iterator_missing_ia_blob_returns_fill_error() {
 #[rstest::rstest]
 #[case::forward(false)]
 #[case::reverse(true)]
-fn test_row_iterator_releases_completed_cold_block_fills(#[case] reversed: bool) {
+fn test_row_iterator_releases_completed_cold_block_fills(
+    #[case] reversed: bool,
+    #[values(false, true)] outer_retry: bool,
+) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use bytes::Bytes;
@@ -854,7 +857,21 @@ fn test_row_iterator_releases_completed_cold_block_fills(#[case] reversed: bool)
         .unwrap();
         assert_eq!(prefix_misses, 1);
         check_scan(&mut iter, 11, 11);
-        iter.next_async().await.unwrap();
+        if outer_retry {
+            // The caller may already have started the advance synchronously.
+            assert!(matches!(iter.next(), Err(crate::table::Error::NotReady(_))));
+            let mut prefix_misses = 0;
+            crate::table::with_not_ready_retry(|| {
+                let mut prefix_iter = prefix.new_iterator(false, false);
+                prefix_iter.rewind().inspect_err(|_| prefix_misses += 1)?;
+                iter.next()
+            })
+            .await
+            .unwrap();
+            assert_eq!(prefix_misses, 1);
+        } else {
+            iter.next_async().await.unwrap();
+        }
         check_scan(&mut iter, last, 11);
 
         let (lower, upper) = if reversed { (11, 22) } else { (1, 12) };

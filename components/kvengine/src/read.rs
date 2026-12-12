@@ -3390,6 +3390,11 @@ enum NextStep {
 }
 
 struct PendingNext {
+    progress: NextProgress,
+    fills: table::FillOwner,
+}
+
+struct NextProgress {
     step: NextStep,
     // Only advances to another key contribute to the next-key histogram.
     started: Option<Instant>,
@@ -3442,12 +3447,12 @@ enum SeekStep {
     Position,
     SeekBound,
     SkipUpperBound,
-    FindVisible(PendingNext),
+    FindVisible(NextProgress),
 }
 
 impl SeekStep {
     fn find_visible() -> Self {
-        Self::FindVisible(PendingNext {
+        Self::FindVisible(NextProgress {
             step: NextStep::CheckVisibility,
             started: None,
         })
@@ -3553,37 +3558,32 @@ impl Iterator {
     /// Advances to the next visible entry, resuming in place after a cache
     /// miss.
     pub fn next(&mut self) -> table::Result<()> {
-        self.advance_next(false)
-    }
-
-    /// Fills missing ranges one navigation step at a time.
-    pub async fn next_async(&mut self) -> table::Result<()> {
-        loop {
-            let not_ready = match self.next() {
-                Err(table::Error::NotReady(not_ready)) => not_ready,
-                result => return result,
+        let (mut progress, fills) =
+            match std::mem::replace(&mut self.cursor_state, CursorState::NeedsPosition) {
+                CursorState::Advancing(pending) => (pending.progress, Some(pending.fills)),
+                CursorState::Positioned if self.valid() => {
+                    self.val = table::Value::new();
+                    let step = if self.all_versions {
+                        NextStep::OlderVersion
+                    } else {
+                        NextStep::NextKey
+                    };
+                    let progress = NextProgress {
+                        step,
+                        started: Some(Instant::now()),
+                    };
+                    (progress, None)
+                }
+                state => {
+                    // A no-op at EOF keeps the cursor eligible for range reuse.
+                    self.cursor_state = state;
+                    return Ok(());
+                }
             };
-            table::retry_not_ready(not_ready, || self.advance_next(true))
-                .await
-                .inspect_err(|_| self.invalidate_position())?;
-            if !matches!(self.cursor_state, CursorState::Advancing(_)) {
-                return Ok(());
-            }
-        }
-    }
 
-    fn advance_next(&mut self, single_step: bool) -> table::Result<()> {
-        let Some(mut progress) = self.begin_next() else {
-            return Ok(());
-        };
-
-        let result = if single_step {
-            self.advance_to_visible_step(&mut progress, None)
-        } else {
-            self.advance_to_visible(&mut progress, None).map(|()| true)
-        };
-        match &result {
-            Ok(true) => {
+        let mut result = self.advance_to_visible(&mut progress, None, fills.as_ref());
+        match &mut result {
+            Ok(()) => {
                 self.finish_position(None);
                 if let Some(started) = progress.started {
                     ENGINE_SEEK_DURATION_STATIC
@@ -3591,35 +3591,21 @@ impl Iterator {
                         .observe(duration_to_sec(started.saturating_elapsed()));
                 }
             }
-            Ok(false) | Err(table::Error::NotReady(_)) => {
-                self.cursor_state = CursorState::Advancing(progress);
+            Err(table::Error::NotReady(range)) => {
+                let fills = fills.unwrap_or_default();
+                fills.track(range);
+                self.cursor_state = CursorState::Advancing(PendingNext { progress, fills });
             }
             Err(_) => self.invalidate_position(),
         }
-        result.map(|_| ())
+        result
     }
 
-    fn begin_next(&mut self) -> Option<PendingNext> {
-        match std::mem::replace(&mut self.cursor_state, CursorState::NeedsPosition) {
-            CursorState::Advancing(progress) => Some(progress),
-            CursorState::Positioned if self.valid() => {
-                self.val = table::Value::new();
-                let step = if self.all_versions {
-                    NextStep::OlderVersion
-                } else {
-                    NextStep::NextKey
-                };
-                Some(PendingNext {
-                    step,
-                    started: Some(Instant::now()),
-                })
-            }
-            state => {
-                // A no-op at EOF keeps the cursor eligible for range reuse.
-                self.cursor_state = state;
-                None
-            }
-        }
+    /// Fills missing ranges one navigation step at a time.
+    pub async fn next_async(&mut self) -> table::Result<()> {
+        table::with_not_ready_retry(|| self.next())
+            .await
+            .inspect_err(|_| self.invalidate_position())
     }
 
     fn update_item(&mut self) -> table::Result<()> {
@@ -3660,9 +3646,19 @@ impl Iterator {
 
     fn advance_to_visible(
         &mut self,
-        progress: &mut PendingNext,
+        progress: &mut NextProgress,
         pending_range: Option<&InnerRange>,
+        fills: Option<&table::FillOwner>,
     ) -> table::Result<()> {
+        // Resume the interrupted primitive before scanning further. A second
+        // miss within the same primitive still needs all of its earlier fills.
+        if let Some(fills) = fills {
+            let done = self.advance_to_visible_step(progress, pending_range)?;
+            fills.release();
+            if done {
+                return Ok(());
+            }
+        }
         while !self.advance_to_visible_step(progress, pending_range)? {}
         Ok(())
     }
@@ -3671,7 +3667,7 @@ impl Iterator {
     // when finding a visible version, yield after each table navigation call.
     fn advance_to_visible_step(
         &mut self,
-        progress: &mut PendingNext,
+        progress: &mut NextProgress,
         pending_range: Option<&InnerRange>,
     ) -> table::Result<bool> {
         progress.step = match progress.step {
@@ -3848,14 +3844,7 @@ impl Iterator {
                     progress.step = SeekStep::find_visible();
                 }
                 SeekStep::FindVisible(next) => {
-                    if let Some(fills) = fills {
-                        let done = self.advance_to_visible_step(next, progress.range.as_ref())?;
-                        fills.release();
-                        if done {
-                            break;
-                        }
-                    }
-                    self.advance_to_visible(next, progress.range.as_ref())?;
+                    self.advance_to_visible(next, progress.range.as_ref(), fills)?;
                     break;
                 }
             }
