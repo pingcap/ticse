@@ -416,6 +416,107 @@ fn test_row_iterator_repeated_next_resumes_at_unpublished_blob_version() {
     assert!(!iter.valid());
 }
 
+#[test]
+fn test_sync_position_resumes_at_cold_history_blob() {
+    use crate::table::{Error::NotReady, with_not_ready_retry};
+
+    for rewind in [false, true] {
+        let engine = ia_history_fixture(false);
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let mut iter = snap.new_iterator(crate::WRITE_CF, false, false, Some(15), false);
+        let key = engine.key_builder().i_to_outer_key(1);
+        let position = |iter: &mut crate::read::Iterator| {
+            if rewind {
+                iter.rewind()
+            } else {
+                iter.seek(&key)
+            }
+        };
+
+        // The SST history is local. Only the final value needs a fill.
+        assert!(matches!(position(&mut iter), Err(NotReady(_))));
+        assert!(!iter.valid());
+        assert_eq!(iter.take_iter_stats().keys, 2);
+        assert!(matches!(position(&mut iter), Err(NotReady(_))));
+        block_on(with_not_ready_retry(|| position(&mut iter))).unwrap();
+        assert_eq!(iter.take_iter_stats().keys, 0);
+        assert_eq!(iter.key(), key);
+        assert_eq!(iter.version(), 10);
+        assert_eq!(iter.val().unwrap(), b"history");
+    }
+}
+
+#[test]
+fn test_sync_range_resume_preserves_seek_and_write_checkpoint() {
+    use crate::table::{Error::NotReady, SnapVersion, with_not_ready_retry};
+
+    for reuse in [false, true] {
+        let engine = ia_history_fixture(false);
+        let shard = engine.get_shard(1).unwrap();
+        let snap = shard.new_snap_access();
+        let mut iter = snap.new_iterator(crate::WRITE_CF, false, false, Some(15), false);
+        let bound = |key| engine.key_builder().i_to_outer_key(key).into();
+        if reuse {
+            // The first range positions the children at key 1, outside the range.
+            assert!(iter.set_range(bound(0), bound(1)).unwrap());
+            assert!(!iter.valid());
+        }
+        assert!(matches!(
+            iter.set_range(bound(1), bound(2)),
+            Err(NotReady(_))
+        ));
+        assert!(!iter.valid());
+
+        // The snapshot shares the writable memtable. A write finishing while
+        // suspended must not be included in the original seek checkpoint.
+        let mem = shard.get_writable_mem_table();
+        let version = SnapVersion::new(100, 2);
+        mem.begin_write(version);
+        super::put_write_cf_memtable_record(&mem, &engine.key_builder().i_to_outer_key(2), 9, 10);
+        mem.finish_write(version);
+
+        let seeked = block_on(with_not_ready_retry(|| iter.set_range(bound(1), bound(2)))).unwrap();
+        assert_eq!(seeked, !reuse);
+        assert_eq!(iter.val().unwrap(), b"history");
+        iter.next().unwrap();
+        assert!(!iter.valid());
+        assert!(iter.set_range(bound(2), bound(3)).unwrap());
+        assert_eq!(iter.key(), engine.key_builder().i_to_outer_key(2));
+        assert_eq!(iter.val().unwrap(), b"value");
+    }
+}
+
+#[test]
+fn test_changed_position_discards_suspended_blob_read() {
+    use crate::table::Error::NotReady;
+
+    let engine = ia_history_fixture(false);
+    let snap = engine.get_shard(1).unwrap().new_snap_access();
+    let mut iter = snap.new_iterator(crate::WRITE_CF, false, false, Some(15), false);
+    let key = |i| engine.key_builder().i_to_outer_key(i);
+    let bound = |i| key(i).into();
+    assert!(matches!(iter.seek(&key(1)), Err(NotReady(_))));
+    iter.seek(&key(2)).unwrap();
+    assert!(!iter.valid());
+
+    assert!(matches!(iter.rewind(), Err(NotReady(_))));
+    assert!(iter.set_range(bound(2), bound(3)).unwrap());
+    assert!(!iter.valid());
+
+    assert!(matches!(
+        iter.set_range(bound(1), bound(3)),
+        Err(NotReady(_))
+    ));
+    assert!(iter.set_range(bound(2), bound(3)).unwrap());
+    assert!(!iter.valid());
+    assert!(matches!(
+        iter.set_range(bound(0), bound(2)),
+        Err(NotReady(_))
+    ));
+    assert!(iter.set_range(bound(0), bound(1)).unwrap());
+    assert!(!iter.valid());
+}
+
 #[rstest::rstest]
 #[case::set_range(false)]
 #[case::seek(true)]
@@ -653,7 +754,8 @@ fn test_row_iterator_releases_completed_cold_block_fills(#[case] reversed: bool)
             assert!(file.fills.swap(0, Relaxed) > 1);
         };
 
-        iter.seek_async(&kb.i_to_outer_key(first_tombstone))
+        let first_key = kb.i_to_outer_key(first_tombstone);
+        crate::table::with_not_ready_retry(|| iter.seek(&first_key))
             .await
             .unwrap();
         check_scan(&mut iter, 11, 11);
@@ -661,14 +763,14 @@ fn test_row_iterator_releases_completed_cold_block_fills(#[case] reversed: bool)
         check_scan(&mut iter, last, 11);
 
         let (lower, upper) = if reversed { (11, 22) } else { (1, 12) };
-        iter.set_range_async(
-            kb.i_to_outer_key(lower).into(),
-            kb.i_to_outer_key(upper).into(),
-        )
-        .await
-        .unwrap();
+        let bound = |i| kb.i_to_outer_key(i).into();
+        crate::table::with_not_ready_retry(|| iter.set_range(bound(lower), bound(upper)))
+            .await
+            .unwrap();
         check_scan(&mut iter, 11, 12);
-        iter.rewind_async().await.unwrap();
+        crate::table::with_not_ready_retry(|| iter.rewind())
+            .await
+            .unwrap();
         // Rewind may touch a block outside the range before clamping.
         check_scan(&mut iter, 11, 13);
     });

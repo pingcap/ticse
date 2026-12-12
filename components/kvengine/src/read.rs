@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     convert::TryFrom,
     fmt::{Debug, Formatter},
@@ -3400,10 +3401,60 @@ enum CursorState {
     // The child cursors are positioned consistently, including at EOF.
     Positioned,
     Advancing(PendingNext),
+    Seeking(Box<PendingSeek>),
 }
 
-/// MVCC scan cursor. A cache miss from `next` can be retried by calling
-/// `next` again. Discard the cursor on a terminal read or fill error.
+#[derive(PartialEq)]
+enum SeekTarget<'a> {
+    Key(Cow<'a, [u8]>),
+    Rewind,
+    Range(Bytes, Bytes),
+}
+
+impl SeekTarget<'_> {
+    fn into_owned(self) -> SeekTarget<'static> {
+        match self {
+            Self::Key(key) => SeekTarget::Key(Cow::Owned(key.into_owned())),
+            Self::Rewind => SeekTarget::Rewind,
+            Self::Range(lower, upper) => SeekTarget::Range(lower, upper),
+        }
+    }
+}
+
+struct PendingSeek {
+    target: SeekTarget<'static>,
+    progress: SeekProgress,
+    fills: table::FillCheckpoint,
+}
+
+struct SeekProgress {
+    step: SeekStep,
+    // Only full positioning can publish a new write checkpoint.
+    seek_version: Option<SnapVersion>,
+    started: Option<Instant>,
+    // Install new bounds once all children have been positioned.
+    range: Option<(OwnedInnerKey, OwnedInnerKey)>,
+}
+
+enum SeekStep {
+    Position,
+    SeekBound,
+    SkipUpperBound,
+    FindVisible(PendingNext),
+}
+
+impl SeekStep {
+    fn find_visible() -> Self {
+        Self::FindVisible(PendingNext {
+            step: NextStep::CheckVisibility,
+            started: None,
+        })
+    }
+}
+
+/// MVCC scan cursor. After `NotReady`, repeat the same navigation call to
+/// resume it. A different positioning request supersedes unfinished work.
+/// Discard the cursor on a terminal read or fill error.
 pub struct Iterator {
     // Completed memtable write version sampled before the last full seek.
     seek_version: SnapVersion,
@@ -3605,31 +3656,6 @@ impl Iterator {
         Ok(())
     }
 
-    fn parse_item(&mut self) -> table::Result<()> {
-        self.advance_to_visible(&mut PendingNext {
-            step: NextStep::CheckVisibility,
-            started: None,
-        })
-    }
-
-    async fn parse_item_async(&mut self) -> table::Result<()> {
-        let mut progress = PendingNext {
-            step: NextStep::CheckVisibility,
-            started: None,
-        };
-        loop {
-            let not_ready = match self.advance_to_visible(&mut progress) {
-                Err(table::Error::NotReady(not_ready)) => not_ready,
-                result => return result,
-            };
-            if table::retry_not_ready(not_ready, || self.advance_to_visible_step(&mut progress))
-                .await?
-            {
-                return Ok(());
-            }
-        }
-    }
-
     fn advance_to_visible(&mut self, progress: &mut PendingNext) -> table::Result<()> {
         while !self.advance_to_visible_step(progress)? {}
         Ok(())
@@ -3699,73 +3725,150 @@ impl Iterator {
         self.cursor_state = CursorState::Positioned;
     }
 
-    fn position_at(&mut self, key: Option<&[u8]>) -> table::Result<()> {
-        let timer = Instant::now();
-        self.invalidate_position();
-        let completed_version = self
-            .data
-            .get_writable_mem_table()
-            .get_write_completed_version();
-
-        let (lower, upper) = self.current_inner_range_owned();
-        self.position_inner(self.seek_target(key))?;
-        self.skip_upper_bound(upper.as_ref())?;
-        if let Some(target) = self.range_seek_target(lower.as_ref(), upper.as_ref()) {
-            self.position_inner(Some(target))?;
-            if self.reversed {
-                self.skip_upper_bound(upper.as_ref())?;
+    fn position(&mut self, target: SeekTarget<'_>) -> table::Result<bool> {
+        if let CursorState::Seeking(pending) = &self.cursor_state {
+            if pending.target == target {
+                return self.resume_seek();
             }
         }
-        self.parse_item()?;
-        self.finish_seek(completed_version, timer);
-        Ok(())
+
+        let mut progress = self.begin_seek(&target);
+        let result = self.run_seek(&target, &mut progress, None);
+        if matches!(result, Err(table::Error::NotReady(_))) {
+            self.cursor_state = CursorState::Seeking(Box::new(PendingSeek {
+                target: target.into_owned(),
+                progress,
+                fills: table::FillCheckpoint::capture(),
+            }));
+        }
+        result
     }
 
-    async fn position_at_async(&mut self, key: Option<&[u8]>) -> table::Result<()> {
-        let timer = Instant::now();
+    fn begin_seek(&mut self, target: &SeekTarget<'_>) -> SeekProgress {
+        // Sample before moving any source. A write that finishes during a
+        // fill must still force a fresh seek on a subsequent range.
+        let memtable = self.data.get_writable_mem_table();
+        let completed_version = memtable.get_write_completed_version();
+        let progress = if let SeekTarget::Range(lower, upper) = target {
+            let range = self.clamped_inner_range(lower, upper);
+            let (lower, upper) = (range.0.as_ref(), range.1.as_ref());
+            let can_reuse = matches!(self.cursor_state, CursorState::Positioned)
+                && self.is_reset_monotonic_range(lower, upper)
+                && !memtable.has_write_started_after(self.seek_version);
+            let seek = !can_reuse || self.needs_range_seek(lower, upper);
+            let step = if seek {
+                SeekStep::SeekBound
+            } else {
+                self.range_start_step(upper)
+            };
+            SeekProgress {
+                step,
+                seek_version: seek.then_some(completed_version),
+                started: None,
+                range: Some(range),
+            }
+        } else {
+            SeekProgress {
+                step: SeekStep::Position,
+                seek_version: Some(completed_version),
+                started: Some(Instant::now()),
+                range: None,
+            }
+        };
         self.invalidate_position();
-        let completed_version = self
-            .data
-            .get_writable_mem_table()
-            .get_write_completed_version();
+        progress
+    }
 
-        let (lower, upper) = self.current_inner_range_owned();
-        self.position_inner_async(self.seek_target(key)).await?;
-        self.skip_upper_bound_async(upper.as_ref()).await?;
-        if let Some(target) = self.range_seek_target(lower.as_ref(), upper.as_ref()) {
-            self.position_inner_async(Some(target)).await?;
-            if self.reversed {
-                self.skip_upper_bound_async(upper.as_ref()).await?;
+    #[cold]
+    fn resume_seek(&mut self) -> table::Result<bool> {
+        let CursorState::Seeking(mut pending) =
+            std::mem::replace(&mut self.cursor_state, CursorState::NeedsPosition)
+        else {
+            unreachable!()
+        };
+        let result = self.run_seek(&pending.target, &mut pending.progress, Some(&pending.fills));
+        if matches!(result, Err(table::Error::NotReady(_))) {
+            self.cursor_state = CursorState::Seeking(pending);
+        }
+        result
+    }
+
+    // Leave the interrupted step intact on a miss. The first successful
+    // primitive on resume owns all fills needed to retry that primitive.
+    fn run_seek(
+        &mut self,
+        target: &SeekTarget<'_>,
+        progress: &mut SeekProgress,
+        mut fills: Option<&table::FillCheckpoint>,
+    ) -> table::Result<bool> {
+        loop {
+            match &mut progress.step {
+                SeekStep::Position => {
+                    match target {
+                        SeekTarget::Key(key) if key.len() > self.data.inner_key_off => {
+                            self.inner.seek(InnerKey::from_outer_key(key))?;
+                        }
+                        _ => self.inner.rewind()?,
+                    }
+                    self.record_inner_kv();
+                    let (lower, upper) = self.current_inner_range();
+                    progress.step = if self.inner.valid() && self.inner.key() == upper {
+                        SeekStep::SkipUpperBound
+                    } else if self.needs_range_seek(lower, upper) {
+                        SeekStep::SeekBound
+                    } else {
+                        SeekStep::find_visible()
+                    };
+                }
+                SeekStep::SeekBound => {
+                    let (lower, upper) = match progress.range.as_ref().or(self.range.as_ref()) {
+                        Some((lower, upper)) => (lower.as_ref(), upper.as_ref()),
+                        None => (self.data.inner_start(), self.data.inner_end()),
+                    };
+                    self.inner.seek(if self.reversed { upper } else { lower })?;
+                    progress.step = self.range_start_step(upper);
+                    self.record_inner_kv();
+                }
+                SeekStep::SkipUpperBound => {
+                    // A child may already have moved off the upper bound.
+                    // Resume next without repeating the equality check.
+                    self.inner.next_with_stats(&mut self.iter_stats)?;
+                    progress.step = SeekStep::find_visible();
+                }
+                SeekStep::FindVisible(next) => {
+                    if let Some(range) = progress.range.take() {
+                        self.range = Some(range);
+                    }
+                    if let Some(fills) = fills {
+                        let done = self.advance_to_visible_step(next)?;
+                        fills.release();
+                        if done {
+                            break;
+                        }
+                    }
+                    self.advance_to_visible(next)?;
+                    break;
+                }
+            }
+            if let Some(fills) = fills.take() {
+                fills.release();
             }
         }
-        self.parse_item_async().await?;
-        self.finish_seek(completed_version, timer);
-        Ok(())
-    }
-
-    fn seek_target<'a>(&self, key: Option<&'a [u8]>) -> Option<InnerKey<'a>> {
-        key.filter(|key| key.len() > self.data.inner_key_off)
-            .map(InnerKey::from_outer_key)
-    }
-
-    fn position_inner(&mut self, key: Option<InnerKey<'_>>) -> table::Result<()> {
-        match key {
-            Some(key) => self.inner.seek(key)?,
-            None => self.inner.rewind()?,
+        self.finish_position(progress.seek_version);
+        if let Some(started) = progress.started {
+            ENGINE_SEEK_DURATION_STATIC
+                .seek
+                .observe(duration_to_sec(started.saturating_elapsed()));
         }
-        self.record_inner_kv();
-        Ok(())
+        Ok(progress.seek_version.is_some())
     }
 
-    async fn position_inner_async(&mut self, key: Option<InnerKey<'_>>) -> table::Result<()> {
-        table::with_not_ready_retry(|| self.position_inner(key)).await
-    }
-
-    fn finish_seek(&mut self, completed_version: SnapVersion, timer: Instant) {
-        self.finish_position(Some(completed_version));
-        ENGINE_SEEK_DURATION_STATIC
-            .seek
-            .observe(duration_to_sec(timer.saturating_elapsed()));
+    fn range_start_step(&self, upper: InnerKey<'_>) -> SeekStep {
+        if self.reversed && self.inner.valid() && self.inner.key() == upper {
+            SeekStep::SkipUpperBound
+        } else {
+            SeekStep::find_visible()
+        }
     }
 
     fn current_inner_range(&self) -> (InnerKey<'_>, InnerKey<'_>) {
@@ -3776,43 +3879,14 @@ impl Iterator {
         }
     }
 
-    fn current_inner_range_owned(&self) -> (OwnedInnerKey, OwnedInnerKey) {
-        if let Some((inner_lower, inner_upper)) = &self.range {
-            (inner_lower.clone(), inner_upper.clone())
-        } else {
-            (self.data.inner_start().into(), self.data.inner_end().into())
-        }
-    }
-
-    fn skip_upper_bound(&mut self, upper: InnerKey<'_>) -> table::Result<()> {
-        if self.inner.valid() && self.inner.key() == upper {
-            self.inner.next_with_stats(&mut self.iter_stats)?;
-        }
-        Ok(())
-    }
-
-    async fn skip_upper_bound_async(&mut self, upper: InnerKey<'_>) -> table::Result<()> {
-        // After a partial next, keep advancing even if a child now reports
-        // a different key. The bound check must run only before the step.
-        if self.inner.valid() && self.inner.key() == upper {
-            table::with_not_ready_retry(|| self.inner.next_with_stats(&mut self.iter_stats))
-                .await?;
-        }
-        Ok(())
-    }
-
-    fn range_seek_target<'a>(
-        &self,
-        lower: InnerKey<'a>,
-        upper: InnerKey<'a>,
-    ) -> Option<InnerKey<'a>> {
+    fn needs_range_seek(&self, lower: InnerKey<'_>, upper: InnerKey<'_>) -> bool {
         if !self.inner.valid() {
-            return None;
+            return false;
         }
         if self.reversed {
-            (self.inner.key() > upper).then_some(upper)
+            self.inner.key() > upper
         } else {
-            (self.inner.key() < lower).then_some(lower)
+            self.inner.key() < lower
         }
     }
 
@@ -3830,43 +3904,15 @@ impl Iterator {
         outer_lower_bound_include: Bytes,
         outer_upper_bound_exclude: Bytes,
     ) -> crate::table::Result<bool> {
-        let range =
-            self.clamped_inner_range(&outer_lower_bound_include, &outer_upper_bound_exclude);
-        let seek_version = if let Some((key, completed_version)) =
-            self.prepare_range(range.0.as_ref(), range.1.as_ref())
-        {
-            self.position_inner(Some(key))?;
-            Some(completed_version)
-        } else {
-            None
-        };
-        if self.reversed {
-            self.skip_upper_bound(range.1.as_ref())?;
-        }
-        self.range = Some(range);
-        self.parse_item()?;
-        self.finish_position(seek_version);
-        Ok(seek_version.is_some())
+        self.position(SeekTarget::Range(
+            outer_lower_bound_include,
+            outer_upper_bound_exclude,
+        ))
     }
 
     /// Positions in the half-open range, filling missing data for each step.
     pub async fn set_range_async(&mut self, lower: Bytes, upper: Bytes) -> table::Result<bool> {
-        let range = self.clamped_inner_range(&lower, &upper);
-        let seek_version = if let Some((key, completed_version)) =
-            self.prepare_range(range.0.as_ref(), range.1.as_ref())
-        {
-            self.position_inner_async(Some(key)).await?;
-            Some(completed_version)
-        } else {
-            None
-        };
-        if self.reversed {
-            self.skip_upper_bound_async(range.1.as_ref()).await?;
-        }
-        self.range = Some(range);
-        self.parse_item_async().await?;
-        self.finish_position(seek_version);
-        Ok(seek_version.is_some())
+        table::with_not_ready_retry(|| self.set_range(lower.clone(), upper.clone())).await
     }
 
     fn clamped_inner_range(&self, lower: &[u8], upper: &[u8]) -> (OwnedInnerKey, OwnedInnerKey) {
@@ -3877,47 +3923,25 @@ impl Iterator {
         )
     }
 
-    fn prepare_range<'a>(
-        &mut self,
-        lower: InnerKey<'a>,
-        upper: InnerKey<'a>,
-    ) -> Option<(InnerKey<'a>, SnapVersion)> {
-        // Sample completion before positioning any source. A batch that is still
-        // applying must not become a reusable cursor checkpoint.
-        let memtable = self.data.get_writable_mem_table();
-        let completed_version = memtable.get_write_completed_version();
-        let has_newer_write = memtable.has_write_started_after(self.seek_version);
-        let can_reuse = matches!(self.cursor_state, CursorState::Positioned)
-            && self.is_reset_monotonic_range(lower, upper)
-            && !has_newer_write;
-        let target = if can_reuse {
-            // With no newer write, EOF remains final.
-            self.range_seek_target(lower, upper)
-        } else {
-            Some(if self.reversed { upper } else { lower })
-        };
-        self.invalidate_position();
-        target.map(|key| (key, completed_version))
-    }
-
     /// Positions at the given key or the next visible key in scan order.
     pub fn seek(&mut self, key: &[u8]) -> table::Result<()> {
-        self.position_at(Some(key))
+        self.position(SeekTarget::Key(Cow::Borrowed(key)))
+            .map(|_| ())
     }
 
     /// Positions at the given key or next visible key, filling missing data.
     pub async fn seek_async(&mut self, key: &[u8]) -> table::Result<()> {
-        self.position_at_async(Some(key)).await
+        table::with_not_ready_retry(|| self.seek(key)).await
     }
 
     /// Positions at the first visible entry in the current range and direction.
     pub fn rewind(&mut self) -> table::Result<()> {
-        self.position_at(None)
+        self.position(SeekTarget::Rewind).map(|_| ())
     }
 
     /// Positions at the start of the current range, filling missing data.
     pub async fn rewind_async(&mut self) -> table::Result<()> {
-        self.position_at_async(None).await
+        table::with_not_ready_retry(|| self.rewind()).await
     }
 
     fn is_reset_monotonic_range(

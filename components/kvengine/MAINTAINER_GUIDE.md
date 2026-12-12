@@ -654,12 +654,12 @@ Why:
   directly and installs a replay scope only after the first miss.
   Synchronous SST and blob data reads can use resident IA segments,
   including local disk. Missing ranges return to the caller for async fill.
-- A row cursor remembers an unfinished `next` across cache misses, including
-  misses resolving a blob after the merge already advanced. Calling `next`
-  again resumes the interrupted key, version, or value read in place. Seek,
-  rewind and range positioning supersede that step. Async row navigation
-  releases replay data after each table navigation or value read, even when
-  the visibility scan crosses many blocks without finding a visible row.
+- Repeat the same row `seek`, `rewind`, `set_range`, or `next` after a miss to
+  resume the interrupted table navigation or value read. A different
+  positioning request supersedes unfinished work. The original write
+  checkpoint and range reuse decision survive suspension. Each completed
+  step releases its fills while preserving earlier reads in the caller's
+  retry scope, even across long runs of invisible rows.
 - Raw table consumers, including streaming compaction, can retry one primitive
   in place. Heap merge collects root-key matches in heap-index order and advances
   them in reverse, keeping unfinished indices across a miss. Concat commits a

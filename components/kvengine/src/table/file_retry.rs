@@ -69,7 +69,7 @@ tokio::task_local! {
     static READS: RefCell<FilledReads>;
 }
 
-/// Ranges retained until the operation completes, even when IA bypasses cache
+/// A replayable step may need several ranges even when IA bypasses cache
 /// admission.
 #[derive(Default)]
 struct FilledReads {
@@ -124,6 +124,26 @@ pub(crate) async fn retry_not_ready<T>(
             Err(Error::NotReady(next)) => not_ready = next,
             result => return result,
         }
+    }
+}
+
+/// A seek may run inside a larger retry. Preserve fills the caller had
+/// already collected before this step first returned `NotReady`.
+pub(crate) struct FillCheckpoint(usize);
+
+impl FillCheckpoint {
+    pub(crate) fn capture() -> Self {
+        Self(
+            READS
+                .try_with(|reads| reads.borrow().filled.len())
+                .unwrap_or(0),
+        )
+    }
+
+    /// A composite step may require several fills. Release them together
+    /// after the entire step has completed.
+    pub(crate) fn release(&self) {
+        let _ = READS.try_with(|reads| reads.borrow_mut().filled.truncate(self.0));
     }
 }
 
@@ -198,9 +218,15 @@ mod tests {
             Err(Error::NotReady(_))
         ));
         // Replaying the second miss still needs the first range.
+        let mut checkpoint = None;
         with_not_ready_retry(|| {
             assert_eq!(read(&file, 0, 1)?.as_ref(), b"a");
-            read_at(&file, &mut buf, 1)
+            let step = checkpoint.get_or_insert_with(FillCheckpoint::capture);
+            read_at(&file, &mut buf, 1)?;
+            step.release();
+            assert!(replayed(&file, 1, 2).is_none());
+            assert_eq!(replayed(&file, 0, 1).unwrap().as_ref(), b"a");
+            Ok(())
         })
         .await
         .unwrap();
