@@ -36,6 +36,7 @@ pub struct FileRange {
     offset: u64,
     length: usize,
     origin: FillOrigin,
+    owner: Option<Arc<()>>,
 }
 
 impl FileRange {
@@ -127,23 +128,27 @@ pub(crate) async fn retry_not_ready<T>(
     }
 }
 
-/// A seek may run inside a larger retry. Preserve fills the caller had
-/// already collected before this step first returned `NotReady`.
-pub(crate) struct FillCheckpoint(usize);
+/// Identifies fills requested by a suspended seek, even when the caller
+/// starts a new retry scope or replays other reads before resuming it.
+#[derive(Default)]
+pub(crate) struct FillOwner(Arc<()>);
 
-impl FillCheckpoint {
-    pub(crate) fn capture() -> Self {
-        Self(
-            READS
-                .try_with(|reads| reads.borrow().filled.len())
-                .unwrap_or(0),
-        )
+impl FillOwner {
+    pub(crate) fn track(&self, range: &mut FileRange) {
+        range.owner = Some(self.0.clone());
     }
 
-    /// A composite step may require several fills. Release them together
-    /// after the entire step has completed.
+    /// A composite step can require multiple fills before it succeeds.
+    /// Release those fills together and leave the caller's reads intact.
     pub(crate) fn release(&self) {
-        let _ = READS.try_with(|reads| reads.borrow_mut().filled.truncate(self.0));
+        let _ = READS.try_with(|reads| {
+            reads.borrow_mut().filled.retain(|(range, _)| {
+                range
+                    .owner
+                    .as_ref()
+                    .is_none_or(|owner| !Arc::ptr_eq(owner, &self.0))
+            });
+        });
     }
 }
 
@@ -176,6 +181,7 @@ fn read_cached(file: &Arc<dyn File>, buf: &mut [u8], offset: u64) -> Result<()> 
         offset,
         length: buf.len(),
         origin: FillOrigin::Value,
+        owner: None,
     }))
 }
 
@@ -218,12 +224,15 @@ mod tests {
             Err(Error::NotReady(_))
         ));
         // Replaying the second miss still needs the first range.
-        let mut checkpoint = None;
+        let owner = FillOwner::default();
         with_not_ready_retry(|| {
             assert_eq!(read(&file, 0, 1)?.as_ref(), b"a");
-            let step = checkpoint.get_or_insert_with(FillCheckpoint::capture);
-            read_at(&file, &mut buf, 1)?;
-            step.release();
+            let mut result = read_at(&file, &mut buf, 1);
+            if let Err(Error::NotReady(range)) = &mut result {
+                owner.track(range);
+            }
+            result?;
+            owner.release();
             assert!(replayed(&file, 1, 2).is_none());
             assert_eq!(replayed(&file, 0, 1).unwrap().as_ref(), b"a");
             Ok(())

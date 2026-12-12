@@ -21,7 +21,7 @@ pub mod vector_index;
 mod tests;
 
 pub use file_retry::with_not_ready_retry;
-pub(crate) use file_retry::{FillCheckpoint, retry_not_ready};
+pub(crate) use file_retry::{FillOwner, retry_not_ready};
 pub use merge_iterator::*;
 pub use table::*;
 pub use txn_file::*;

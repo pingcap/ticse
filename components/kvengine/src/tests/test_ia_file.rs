@@ -486,6 +486,82 @@ fn test_sync_range_resume_preserves_seek_and_write_checkpoint() {
     }
 }
 
+#[rstest::rstest]
+#[case::seek(false)]
+#[case::rewind(true)]
+fn test_superseding_range_miss_uses_last_completed_bounds(#[case] rewind: bool) {
+    use crate::{WRITE_CF, table::Error::NotReady};
+
+    let engine = ia_history_fixture(true);
+    let shard = engine.get_shard(1).unwrap();
+    let mem = shard.get_writable_mem_table();
+    let key = |i| engine.key_builder().i_to_outer_key(i);
+    let bound = |i| key(i).into();
+    for i in [0, 2, 3] {
+        super::put_write_cf_memtable_record(&mem, &key(i), 9, 10);
+    }
+    let snap = shard.new_snap_access();
+    let check = |previous_range: bool| {
+        let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(15), false);
+        if previous_range {
+            block_on(iter.set_range_async(bound(2), bound(3))).unwrap();
+        }
+        assert!(matches!(
+            iter.set_range(bound(1), bound(2)),
+            Err(NotReady(_))
+        ));
+        assert!(!iter.valid());
+        if rewind {
+            block_on(iter.rewind_async()).unwrap();
+        } else {
+            block_on(iter.seek_async(&key(2))).unwrap();
+        }
+        assert!(iter.valid());
+        assert_eq!(
+            iter.key(),
+            key(if rewind && !previous_range { 0 } else { 2 })
+        );
+        if previous_range {
+            iter.next().unwrap();
+            assert!(!iter.valid());
+        }
+    };
+
+    // Stop at the current block, then the history block, then the blob.
+    // The replacement must see the same bounds at every suspension point.
+    check(false);
+    let mut current = snap.new_iterator(WRITE_CF, false, false, None, false);
+    block_on(current.seek_async(&key(1))).unwrap();
+    assert_eq!(current.version(), 20);
+    check(false);
+    let mut warm = snap.new_iterator_skip_blob(WRITE_CF, false, false, Some(15), false);
+    block_on(warm.seek_async(&key(1))).unwrap();
+    assert_eq!(warm.version(), 10);
+    check(false);
+    check(true);
+}
+
+#[rstest::rstest]
+#[case::seek(false)]
+#[case::rewind(true)]
+fn test_forward_upper_bound_stays_available_to_adjacent_range(#[case] rewind: bool) {
+    let (engine, mut iter) = ia_history_blob_fixture(false);
+    let key = |i| engine.key_builder().i_to_outer_key(i);
+    let bound = |i| key(i).into();
+    iter.set_range(bound(0), bound(1)).unwrap();
+    if rewind {
+        iter.rewind().unwrap();
+    } else {
+        iter.seek(&key(1)).unwrap();
+    }
+    assert!(!iter.valid());
+
+    assert!(!iter.set_range(bound(1), bound(2)).unwrap());
+    assert!(iter.valid());
+    assert_eq!(iter.key(), key(1));
+    assert_eq!(iter.val().unwrap(), b"current");
+}
+
 #[test]
 fn test_changed_position_discards_suspended_blob_read() {
     use crate::table::Error::NotReady;
@@ -722,8 +798,15 @@ fn test_row_iterator_releases_completed_cold_block_fills(#[case] reversed: bool)
     }
     let mut bytes = Vec::new();
     builder.finish(0, &mut bytes).unwrap();
+    let bytes = Bytes::from(bytes);
+    let prefix = SsTable::new(
+        Arc::new(InMemFile::new_async_only(102, bytes.clone())),
+        BlockCache::None,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap();
     let file = Arc::new(ColdFile {
-        inner: InMemFile::new_async_only(101, Bytes::from(bytes)),
+        inner: InMemFile::new_async_only(101, bytes),
         live_fills: Arc::new(AtomicUsize::new(0)),
         fills: AtomicUsize::new(0),
     });
@@ -755,9 +838,21 @@ fn test_row_iterator_releases_completed_cold_block_fills(#[case] reversed: bool)
         };
 
         let first_key = kb.i_to_outer_key(first_tombstone);
-        crate::table::with_not_ready_retry(|| iter.seek(&first_key))
-            .await
-            .unwrap();
+        // Start the seek outside the caller's retry scope. Its completed
+        // steps must release their own fills and preserve the prefix read.
+        assert!(matches!(
+            iter.seek(&first_key),
+            Err(crate::table::Error::NotReady(_))
+        ));
+        let mut prefix_misses = 0;
+        crate::table::with_not_ready_retry(|| {
+            let mut prefix_iter = prefix.new_iterator(false, false);
+            prefix_iter.rewind().inspect_err(|_| prefix_misses += 1)?;
+            iter.seek(&first_key)
+        })
+        .await
+        .unwrap();
+        assert_eq!(prefix_misses, 1);
         check_scan(&mut iter, 11, 11);
         iter.next_async().await.unwrap();
         check_scan(&mut iter, last, 11);

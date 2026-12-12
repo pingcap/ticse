@@ -3424,16 +3424,18 @@ impl SeekTarget<'_> {
 struct PendingSeek {
     target: SeekTarget<'static>,
     progress: SeekProgress,
-    fills: table::FillCheckpoint,
+    fills: table::FillOwner,
 }
+
+type InnerRange = (OwnedInnerKey, OwnedInnerKey);
 
 struct SeekProgress {
     step: SeekStep,
     // Only full positioning can publish a new write checkpoint.
     seek_version: Option<SnapVersion>,
     started: Option<Instant>,
-    // Install new bounds once all children have been positioned.
-    range: Option<(OwnedInnerKey, OwnedInnerKey)>,
+    // Use these bounds for visibility, but publish them only on success.
+    range: Option<InnerRange>,
 }
 
 enum SeekStep {
@@ -3475,7 +3477,7 @@ pub struct Iterator {
     encryption_key: Option<EncryptionKey>,
     skip_blob: bool,
     data: ShardData,
-    range: Option<(OwnedInnerKey, OwnedInnerKey)>, // [inner_lower_bound, inner_upper_bound)
+    range: Option<InnerRange>, // [inner_lower_bound, inner_upper_bound)
 }
 
 impl Iterator {
@@ -3576,9 +3578,9 @@ impl Iterator {
         };
 
         let result = if single_step {
-            self.advance_to_visible_step(&mut progress)
+            self.advance_to_visible_step(&mut progress, None)
         } else {
-            self.advance_to_visible(&mut progress).map(|()| true)
+            self.advance_to_visible(&mut progress, None).map(|()| true)
         };
         match &result {
             Ok(true) => {
@@ -3656,14 +3658,22 @@ impl Iterator {
         Ok(())
     }
 
-    fn advance_to_visible(&mut self, progress: &mut PendingNext) -> table::Result<()> {
-        while !self.advance_to_visible_step(progress)? {}
+    fn advance_to_visible(
+        &mut self,
+        progress: &mut PendingNext,
+        pending_range: Option<&InnerRange>,
+    ) -> table::Result<()> {
+        while !self.advance_to_visible_step(progress, pending_range)? {}
         Ok(())
     }
 
     // A completed step no longer needs the reads replayed to finish it. Even
     // when finding a visible version, yield after each table navigation call.
-    fn advance_to_visible_step(&mut self, progress: &mut PendingNext) -> table::Result<bool> {
+    fn advance_to_visible_step(
+        &mut self,
+        progress: &mut PendingNext,
+        pending_range: Option<&InnerRange>,
+    ) -> table::Result<bool> {
         progress.step = match progress.step {
             NextStep::OlderVersion => {
                 if self.inner.next_version_with_stats(&mut self.iter_stats)?
@@ -3680,7 +3690,7 @@ impl Iterator {
                 NextStep::CheckVisibility
             }
             NextStep::CheckVisibility => {
-                if self.is_inner_key_over_bound() {
+                if self.is_inner_key_over_bound(pending_range) {
                     self.owned_blob = None;
                     self.val = table::Value::new();
                     return Ok(true);
@@ -3733,12 +3743,14 @@ impl Iterator {
         }
 
         let mut progress = self.begin_seek(&target);
-        let result = self.run_seek(&target, &mut progress, None);
-        if matches!(result, Err(table::Error::NotReady(_))) {
+        let mut result = self.run_seek(&target, &mut progress, None);
+        if let Err(table::Error::NotReady(range)) = &mut result {
+            let fills = table::FillOwner::default();
+            fills.track(range);
             self.cursor_state = CursorState::Seeking(Box::new(PendingSeek {
                 target: target.into_owned(),
                 progress,
-                fills: table::FillCheckpoint::capture(),
+                fills,
             }));
         }
         result
@@ -3786,8 +3798,10 @@ impl Iterator {
         else {
             unreachable!()
         };
-        let result = self.run_seek(&pending.target, &mut pending.progress, Some(&pending.fills));
-        if matches!(result, Err(table::Error::NotReady(_))) {
+        let mut result =
+            self.run_seek(&pending.target, &mut pending.progress, Some(&pending.fills));
+        if let Err(table::Error::NotReady(range)) = &mut result {
+            pending.fills.track(range);
             self.cursor_state = CursorState::Seeking(pending);
         }
         result
@@ -3799,7 +3813,7 @@ impl Iterator {
         &mut self,
         target: &SeekTarget<'_>,
         progress: &mut SeekProgress,
-        mut fills: Option<&table::FillCheckpoint>,
+        mut fills: Option<&table::FillOwner>,
     ) -> table::Result<bool> {
         loop {
             match &mut progress.step {
@@ -3811,13 +3825,11 @@ impl Iterator {
                         _ => self.inner.rewind()?,
                     }
                     self.record_inner_kv();
-                    let (lower, upper) = self.current_inner_range();
-                    progress.step = if self.inner.valid() && self.inner.key() == upper {
-                        SeekStep::SkipUpperBound
-                    } else if self.needs_range_seek(lower, upper) {
+                    let (lower, upper) = self.inner_range(None);
+                    progress.step = if self.needs_range_seek(lower, upper) {
                         SeekStep::SeekBound
                     } else {
-                        SeekStep::find_visible()
+                        self.range_start_step(upper)
                     };
                 }
                 SeekStep::SeekBound => {
@@ -3836,23 +3848,23 @@ impl Iterator {
                     progress.step = SeekStep::find_visible();
                 }
                 SeekStep::FindVisible(next) => {
-                    if let Some(range) = progress.range.take() {
-                        self.range = Some(range);
-                    }
                     if let Some(fills) = fills {
-                        let done = self.advance_to_visible_step(next)?;
+                        let done = self.advance_to_visible_step(next, progress.range.as_ref())?;
                         fills.release();
                         if done {
                             break;
                         }
                     }
-                    self.advance_to_visible(next)?;
+                    self.advance_to_visible(next, progress.range.as_ref())?;
                     break;
                 }
             }
             if let Some(fills) = fills.take() {
                 fills.release();
             }
+        }
+        if let Some(range) = progress.range.take() {
+            self.range = Some(range);
         }
         self.finish_position(progress.seek_version);
         if let Some(started) = progress.started {
@@ -3864,6 +3876,7 @@ impl Iterator {
     }
 
     fn range_start_step(&self, upper: InnerKey<'_>) -> SeekStep {
+        // Forward scans leave the exclusive upper bound parked for the next range.
         if self.reversed && self.inner.valid() && self.inner.key() == upper {
             SeekStep::SkipUpperBound
         } else {
@@ -3871,8 +3884,8 @@ impl Iterator {
         }
     }
 
-    fn current_inner_range(&self) -> (InnerKey<'_>, InnerKey<'_>) {
-        if let Some((inner_lower, inner_upper)) = &self.range {
+    fn inner_range<'a>(&'a self, pending: Option<&'a InnerRange>) -> (InnerKey<'a>, InnerKey<'a>) {
+        if let Some((inner_lower, inner_upper)) = pending.or(self.range.as_ref()) {
             (inner_lower.as_ref(), inner_upper.as_ref())
         } else {
             (self.data.inner_start(), self.data.inner_end())
@@ -3915,7 +3928,7 @@ impl Iterator {
         table::with_not_ready_retry(|| self.set_range(lower.clone(), upper.clone())).await
     }
 
-    fn clamped_inner_range(&self, lower: &[u8], upper: &[u8]) -> (OwnedInnerKey, OwnedInnerKey) {
+    fn clamped_inner_range(&self, lower: &[u8], upper: &[u8]) -> InnerRange {
         // Own the bounds without contending on the snapshot's shared bounds.
         (
             std::cmp::max(self.data.inner_start(), InnerKey::from_outer_key(lower)).into(),
@@ -3960,11 +3973,11 @@ impl Iterator {
         }
     }
 
-    pub(crate) fn is_inner_key_over_bound(&self) -> bool {
+    fn is_inner_key_over_bound(&self, pending: Option<&InnerRange>) -> bool {
         if !self.inner.valid() {
             return true;
         }
-        let (inner_lower_bound, inner_upper_bound) = self.current_inner_range();
+        let (inner_lower_bound, inner_upper_bound) = self.inner_range(pending);
         self.inner.key() < inner_lower_bound || self.inner.key() >= inner_upper_bound
     }
 

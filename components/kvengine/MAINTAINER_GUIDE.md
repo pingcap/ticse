@@ -656,10 +656,11 @@ Why:
   including local disk. Missing ranges return to the caller for async fill.
 - Repeat the same row `seek`, `rewind`, `set_range`, or `next` after a miss to
   resume the interrupted table navigation or value read. A different
-  positioning request supersedes unfinished work. The original write
+  positioning request supersedes unfinished work. Replacement seeks and
+  rewinds use the last successfully positioned range. The original write
   checkpoint and range reuse decision survive suspension. Each completed
-  step releases its fills while preserving earlier reads in the caller's
-  retry scope, even across long runs of invisible rows.
+  step releases only its own fills, including when the caller starts a new
+  retry scope after a synchronous miss.
 - Raw table consumers, including streaming compaction, can retry one primitive
   in place. Heap merge collects root-key matches in heap-index order and advances
   them in reverse, keeping unfinished indices across a miss. Concat commits a
@@ -677,7 +678,8 @@ Why:
 - Only the `Positioned` row cursor state permits reuse. A monotonic
   `set_range` can reuse it when the memtable's started version is no newer
   than the iterator's completed-write checkpoint. Otherwise every source
-  is sought again, including sources at EOF.
+  is sought again, including sources at EOF. A forward scan leaves the
+  exclusive upper bound available for the next adjacent range.
 - Sample completion **before** each full seek/rewind, and only advance the
   checkpoint when all sources are repositioned. Sampling start, or sampling
   completion after seeking, can certify an in-flight batch whose later writes
