@@ -3379,84 +3379,57 @@ impl ExtraCfPrefixBound {
     }
 }
 
-/// A miss retries the interrupted primitive, even if earlier children,
-/// versions, or keys have already advanced.
-enum NextStep {
-    OlderVersion,
-    NextKey,
-    CheckVisibility,
-    FindVisibleVersion,
-    ReadValue,
-}
-
-struct PendingNext {
-    progress: NextProgress,
-    fills: table::FillOwner,
-}
-
-struct NextProgress {
-    step: NextStep,
-    // Only advances to another key contribute to the next-key histogram.
-    started: Option<Instant>,
-}
-
 enum CursorState {
     // The sources need positioning before they can be reused for a new range.
     NeedsPosition,
     // The child cursors are positioned consistently, including at EOF.
     Positioned,
-    Advancing(PendingNext),
-    Seeking(Box<PendingSeek>),
+    Pending(Box<PendingScan>),
 }
 
 #[derive(PartialEq)]
-enum SeekTarget<'a> {
+enum ScanTarget<'a> {
+    Next,
     Key(Cow<'a, [u8]>),
     Rewind,
     Range(Bytes, Bytes),
 }
 
-impl SeekTarget<'_> {
-    fn into_owned(self) -> SeekTarget<'static> {
+impl ScanTarget<'_> {
+    fn into_owned(self) -> ScanTarget<'static> {
         match self {
-            Self::Key(key) => SeekTarget::Key(Cow::Owned(key.into_owned())),
-            Self::Rewind => SeekTarget::Rewind,
-            Self::Range(lower, upper) => SeekTarget::Range(lower, upper),
+            Self::Next => ScanTarget::Next,
+            Self::Key(key) => ScanTarget::Key(Cow::Owned(key.into_owned())),
+            Self::Rewind => ScanTarget::Rewind,
+            Self::Range(lower, upper) => ScanTarget::Range(lower, upper),
         }
     }
 }
 
-struct PendingSeek {
-    target: SeekTarget<'static>,
-    progress: SeekProgress,
+struct PendingScan {
+    target: ScanTarget<'static>,
+    progress: ScanProgress,
     fills: table::FillOwner,
 }
 
 type InnerRange = (OwnedInnerKey, OwnedInnerKey);
 
-struct SeekProgress {
-    step: SeekStep,
+struct ScanProgress {
+    step: ScanStep,
+    started: Option<Instant>,
     // Only full positioning can publish a new write checkpoint.
     seek_version: Option<SnapVersion>,
-    started: Option<Instant>,
-    // Use these bounds for visibility, but publish them only on success.
+    // Publish new bounds only after the scan succeeds.
     range: Option<InnerRange>,
 }
 
-enum SeekStep {
+enum ScanStep {
     Position,
-    SeekBound,
-    SkipUpperBound,
-    FindVisible(NextProgress),
-}
-
-impl SeekStep {
-    fn find_visible() -> Self {
-        Self::FindVisible(NextProgress {
-            step: NextStep::CheckVisibility,
-            started: None,
-        })
-    }
+    NextKey,
+    // Distinguish continuing a published key in all-versions mode from
+    // searching for the first visible version of a new key.
+    NextVersion { from_visible: bool },
+    CheckCurrent,
 }
 
 /// MVCC scan cursor. After `NotReady`, repeat the same navigation call to
@@ -3558,47 +3531,7 @@ impl Iterator {
     /// Advances to the next visible entry, resuming in place after a cache
     /// miss.
     pub fn next(&mut self) -> table::Result<()> {
-        let (mut progress, fills) =
-            match std::mem::replace(&mut self.cursor_state, CursorState::NeedsPosition) {
-                CursorState::Advancing(pending) => (pending.progress, Some(pending.fills)),
-                CursorState::Positioned if self.valid() => {
-                    self.val = table::Value::new();
-                    let step = if self.all_versions {
-                        NextStep::OlderVersion
-                    } else {
-                        NextStep::NextKey
-                    };
-                    let progress = NextProgress {
-                        step,
-                        started: Some(Instant::now()),
-                    };
-                    (progress, None)
-                }
-                state => {
-                    // A no-op at EOF keeps the cursor eligible for range reuse.
-                    self.cursor_state = state;
-                    return Ok(());
-                }
-            };
-
-        let mut result = self.advance_to_visible(&mut progress, None, fills.as_ref());
-        match &mut result {
-            Ok(()) => {
-                self.finish_position(None);
-                if let Some(started) = progress.started {
-                    ENGINE_SEEK_DURATION_STATIC
-                        .next
-                        .observe(duration_to_sec(started.saturating_elapsed()));
-                }
-            }
-            Err(table::Error::NotReady(range)) => {
-                let fills = fills.unwrap_or_default();
-                fills.track(range);
-                self.cursor_state = CursorState::Advancing(PendingNext { progress, fills });
-            }
-            Err(_) => self.invalidate_position(),
-        }
-        result
+        self.navigate(ScanTarget::Next).map(|_| ())
     }
 
     /// Fills missing ranges one navigation step at a time.
@@ -3644,106 +3577,30 @@ impl Iterator {
         Ok(())
     }
 
-    fn advance_to_visible(
-        &mut self,
-        progress: &mut NextProgress,
-        pending_range: Option<&InnerRange>,
-        fills: Option<&table::FillOwner>,
-    ) -> table::Result<()> {
-        // Resume the interrupted primitive before scanning further. A second
-        // miss within the same primitive still needs all of its earlier fills.
-        if let Some(fills) = fills {
-            let done = self.advance_to_visible_step(progress, pending_range)?;
-            fills.release();
-            if done {
-                return Ok(());
-            }
-        }
-        while !self.advance_to_visible_step(progress, pending_range)? {}
-        Ok(())
-    }
-
-    // A completed step no longer needs the reads replayed to finish it. Even
-    // when finding a visible version, yield after each table navigation call.
-    fn advance_to_visible_step(
-        &mut self,
-        progress: &mut NextProgress,
-        pending_range: Option<&InnerRange>,
-    ) -> table::Result<bool> {
-        progress.step = match progress.step {
-            NextStep::OlderVersion => {
-                if self.inner.next_version_with_stats(&mut self.iter_stats)?
-                    && !table::is_deleted(self.inner.meta())
-                {
-                    progress.started = None;
-                    NextStep::ReadValue
-                } else {
-                    NextStep::NextKey
-                }
-            }
-            NextStep::NextKey => {
-                self.inner.next_with_stats(&mut self.iter_stats)?;
-                NextStep::CheckVisibility
-            }
-            NextStep::CheckVisibility => {
-                if self.is_inner_key_over_bound(pending_range) {
-                    self.owned_blob = None;
-                    self.val = table::Value::new();
-                    return Ok(true);
-                }
-                if self.inner.version() > self.read_ts {
-                    self.met_newer_ts = true;
-                    NextStep::FindVisibleVersion
-                } else if table::is_deleted(self.inner.meta()) {
-                    self.skipped_tombstones += 1;
-                    NextStep::NextKey
-                } else {
-                    NextStep::ReadValue
-                }
-            }
-            NextStep::FindVisibleVersion => {
-                if !self.inner.next_version_with_stats(&mut self.iter_stats)? {
-                    NextStep::NextKey
-                } else if self.inner.version() <= self.read_ts {
-                    NextStep::CheckVisibility
-                } else {
-                    NextStep::FindVisibleVersion
-                }
-            }
-            NextStep::ReadValue => {
-                self.update_item()?;
-                return Ok(true);
-            }
-        };
-        Ok(false)
-    }
-
     fn invalidate_position(&mut self) {
         self.val = table::Value::new();
         // Keep the bounds for seek and rewind while invalidating range reuse.
         self.cursor_state = CursorState::NeedsPosition;
     }
 
-    fn finish_position(&mut self, seek_version: Option<SnapVersion>) {
-        if let Some(seek_version) = seek_version {
-            self.seek_version = seek_version;
-        }
-        self.cursor_state = CursorState::Positioned;
-    }
-
-    fn position(&mut self, target: SeekTarget<'_>) -> table::Result<bool> {
-        if let CursorState::Seeking(pending) = &self.cursor_state {
+    fn navigate(&mut self, target: ScanTarget<'_>) -> table::Result<bool> {
+        if let CursorState::Pending(pending) = &self.cursor_state {
             if pending.target == target {
-                return self.resume_seek();
+                return self.resume_scan();
             }
         }
+        // A no-op at EOF must not invalidate range reuse or an unfinished seek.
+        if matches!(target, ScanTarget::Next) && !self.valid() {
+            return Ok(false);
+        }
 
-        let mut progress = self.begin_seek(&target);
-        let mut result = self.run_seek(&target, &mut progress, None);
+        let mut progress = self.begin_scan(&target);
+        self.invalidate_position();
+        let mut result = self.run_scan(&target, &mut progress, None);
         if let Err(table::Error::NotReady(range)) = &mut result {
             let fills = table::FillOwner::default();
             fills.track(range);
-            self.cursor_state = CursorState::Seeking(Box::new(PendingSeek {
+            self.cursor_state = CursorState::Pending(Box::new(PendingScan {
                 target: target.into_owned(),
                 progress,
                 fills,
@@ -3752,124 +3609,193 @@ impl Iterator {
         result
     }
 
-    fn begin_seek(&mut self, target: &SeekTarget<'_>) -> SeekProgress {
-        // Sample before moving any source. A write that finishes during a
-        // fill must still force a fresh seek on a subsequent range.
-        let memtable = self.data.get_writable_mem_table();
-        let completed_version = memtable.get_write_completed_version();
-        let progress = if let SeekTarget::Range(lower, upper) = target {
-            let range = self.clamped_inner_range(lower, upper);
-            let (lower, upper) = (range.0.as_ref(), range.1.as_ref());
-            let can_reuse = matches!(self.cursor_state, CursorState::Positioned)
-                && self.is_reset_monotonic_range(lower, upper)
-                && !memtable.has_write_started_after(self.seek_version);
-            let seek = !can_reuse || self.needs_range_seek(lower, upper);
-            let step = if seek {
-                SeekStep::SeekBound
-            } else {
-                self.range_start_step(upper)
-            };
-            SeekProgress {
-                step,
-                seek_version: seek.then_some(completed_version),
-                started: None,
-                range: Some(range),
-            }
-        } else {
-            SeekProgress {
-                step: SeekStep::Position,
-                seek_version: Some(completed_version),
-                started: Some(Instant::now()),
-                range: None,
-            }
-        };
-        self.invalidate_position();
-        progress
-    }
-
     #[cold]
-    fn resume_seek(&mut self) -> table::Result<bool> {
-        let CursorState::Seeking(mut pending) =
+    fn resume_scan(&mut self) -> table::Result<bool> {
+        let CursorState::Pending(mut pending) =
             std::mem::replace(&mut self.cursor_state, CursorState::NeedsPosition)
         else {
             unreachable!()
         };
         let mut result =
-            self.run_seek(&pending.target, &mut pending.progress, Some(&pending.fills));
+            self.run_scan(&pending.target, &mut pending.progress, Some(&pending.fills));
         if let Err(table::Error::NotReady(range)) = &mut result {
             pending.fills.track(range);
-            self.cursor_state = CursorState::Seeking(pending);
+            self.cursor_state = CursorState::Pending(pending);
         }
         result
     }
 
-    // Leave the interrupted step intact on a miss. The first successful
-    // primitive on resume owns all fills needed to retry that primitive.
-    fn run_seek(
+    fn begin_scan(&self, target: &ScanTarget<'_>) -> ScanProgress {
+        if matches!(target, ScanTarget::Next) {
+            return ScanProgress {
+                step: if self.all_versions {
+                    ScanStep::NextVersion { from_visible: true }
+                } else {
+                    ScanStep::NextKey
+                },
+                started: Some(Instant::now()),
+                seek_version: None,
+                range: None,
+            };
+        }
+
+        // A write finishing during a fill must still force a fresh seek on
+        // the next range. Sample once before positioning any source.
+        let memtable = self.data.get_writable_mem_table();
+        let completed = memtable.get_write_completed_version();
+        let mut progress = ScanProgress {
+            step: ScanStep::Position,
+            started: None,
+            seek_version: Some(completed),
+            range: None,
+        };
+        if let ScanTarget::Range(lower, upper) = target {
+            let range = self.clamped_inner_range(lower, upper);
+            let (lower, upper) = (range.0.as_ref(), range.1.as_ref());
+            if matches!(self.cursor_state, CursorState::Positioned)
+                && self.is_reset_monotonic_range(lower, upper)
+                && !memtable.has_write_started_after(self.seek_version)
+                && !self.needs_range_seek(lower, upper)
+            {
+                progress.step = self.range_start_step(upper);
+                progress.seek_version = None;
+            }
+            progress.range = Some(range);
+        } else {
+            progress.started = Some(Instant::now());
+        }
+        progress
+    }
+
+    // Initial positioning can be repeated. Once scanning starts, resume the
+    // interrupted movement or value read without revisiting skipped keys.
+    fn run_scan(
         &mut self,
-        target: &SeekTarget<'_>,
-        progress: &mut SeekProgress,
+        target: &ScanTarget<'_>,
+        progress: &mut ScanProgress,
         mut fills: Option<&table::FillOwner>,
     ) -> table::Result<bool> {
         loop {
-            match &mut progress.step {
-                SeekStep::Position => {
-                    match target {
-                        SeekTarget::Key(key) if key.len() > self.data.inner_key_off => {
-                            self.inner.seek(InnerKey::from_outer_key(key))?;
-                        }
-                        _ => self.inner.rewind()?,
-                    }
-                    self.record_inner_kv();
-                    let (lower, upper) = self.inner_range(None);
-                    progress.step = if self.needs_range_seek(lower, upper) {
-                        SeekStep::SeekBound
-                    } else {
-                        self.range_start_step(upper)
-                    };
-                }
-                SeekStep::SeekBound => {
-                    let (lower, upper) = match progress.range.as_ref().or(self.range.as_ref()) {
-                        Some((lower, upper)) => (lower.as_ref(), upper.as_ref()),
-                        None => (self.data.inner_start(), self.data.inner_end()),
-                    };
-                    self.inner.seek(if self.reversed { upper } else { lower })?;
-                    progress.step = self.range_start_step(upper);
-                    self.record_inner_kv();
-                }
-                SeekStep::SkipUpperBound => {
-                    // A child may already have moved off the upper bound.
-                    // Resume next without repeating the equality check.
-                    self.inner.next_with_stats(&mut self.iter_stats)?;
-                    progress.step = SeekStep::find_visible();
-                }
-                SeekStep::FindVisible(next) => {
-                    self.advance_to_visible(next, progress.range.as_ref(), fills)?;
-                    break;
-                }
+            let done = self.scan_step(target, progress)?;
+            // A heap operation may need several fills. Keep them together
+            // until it succeeds, then release only this scan's reads.
+            if let Some(owner) = fills.take() {
+                owner.release();
             }
-            if let Some(fills) = fills.take() {
-                fills.release();
+            if done {
+                break;
             }
         }
+
         if let Some(range) = progress.range.take() {
             self.range = Some(range);
         }
-        self.finish_position(progress.seek_version);
+        if let Some(version) = progress.seek_version {
+            self.seek_version = version;
+        }
+        self.cursor_state = CursorState::Positioned;
         if let Some(started) = progress.started {
-            ENGINE_SEEK_DURATION_STATIC
-                .seek
-                .observe(duration_to_sec(started.saturating_elapsed()));
+            let metric = if matches!(target, ScanTarget::Next) {
+                &ENGINE_SEEK_DURATION_STATIC.next
+            } else {
+                &ENGINE_SEEK_DURATION_STATIC.seek
+            };
+            metric.observe(duration_to_sec(started.saturating_elapsed()));
         }
         Ok(progress.seek_version.is_some())
     }
 
-    fn range_start_step(&self, upper: InnerKey<'_>) -> SeekStep {
+    // Return true at a visible row or EOF. A miss leaves the step unchanged.
+    fn scan_step(
+        &mut self,
+        target: &ScanTarget<'_>,
+        progress: &mut ScanProgress,
+    ) -> table::Result<bool> {
+        progress.step = match progress.step {
+            ScanStep::Position => self.position(target, progress.range.as_ref())?,
+            ScanStep::NextKey => {
+                self.inner.next_with_stats(&mut self.iter_stats)?;
+                ScanStep::CheckCurrent
+            }
+            ScanStep::NextVersion { from_visible } => {
+                if !self.inner.next_version_with_stats(&mut self.iter_stats)?
+                    || (from_visible && table::is_deleted(self.inner.meta()))
+                {
+                    ScanStep::NextKey
+                } else if self.inner.version() > self.read_ts {
+                    ScanStep::NextVersion {
+                        from_visible: false,
+                    }
+                } else {
+                    if from_visible {
+                        // Only moves to another key count towards next-key latency.
+                        progress.started = None;
+                    }
+                    ScanStep::CheckCurrent
+                }
+            }
+            ScanStep::CheckCurrent => {
+                if self.is_inner_key_over_bound(progress.range.as_ref()) {
+                    self.owned_blob = None;
+                    return Ok(true);
+                }
+                if self.inner.version() > self.read_ts {
+                    self.met_newer_ts = true;
+                    ScanStep::NextVersion {
+                        from_visible: false,
+                    }
+                } else if table::is_deleted(self.inner.meta()) {
+                    self.skipped_tombstones += 1;
+                    ScanStep::NextKey
+                } else {
+                    self.update_item()?;
+                    return Ok(true);
+                }
+            }
+        };
+        Ok(false)
+    }
+
+    fn position(
+        &mut self,
+        target: &ScanTarget<'_>,
+        range: Option<&InnerRange>,
+    ) -> table::Result<ScanStep> {
+        let (lower, upper) = match range.or(self.range.as_ref()) {
+            Some((lower, upper)) => (lower.as_ref(), upper.as_ref()),
+            None => (self.data.inner_start(), self.data.inner_end()),
+        };
+        // Clamp the requested start before touching any child. A retry then
+        // repeats just one heap seek, even for a rewind inside a narrow range.
+        match target {
+            ScanTarget::Key(key) if key.len() > self.data.inner_key_off => {
+                let key = InnerKey::from_outer_key(key);
+                self.inner.seek(if self.reversed {
+                    key.min(upper)
+                } else {
+                    key.max(lower)
+                })?;
+            }
+            ScanTarget::Next => unreachable!(),
+            ScanTarget::Key(_) | ScanTarget::Rewind
+                if (!self.reversed && lower.is_empty())
+                    || (self.reversed && upper.deref() == GLOBAL_SHARD_END_KEY) =>
+            {
+                self.inner.rewind()?;
+            }
+            _ => self.inner.seek(if self.reversed { upper } else { lower })?,
+        }
+        let step = self.range_start_step(upper);
+        self.record_inner_kv();
+        Ok(step)
+    }
+
+    fn range_start_step(&self, upper: InnerKey<'_>) -> ScanStep {
         // Forward scans leave the exclusive upper bound parked for the next range.
         if self.reversed && self.inner.valid() && self.inner.key() == upper {
-            SeekStep::SkipUpperBound
+            ScanStep::NextKey
         } else {
-            SeekStep::find_visible()
+            ScanStep::CheckCurrent
         }
     }
 
@@ -3906,7 +3832,7 @@ impl Iterator {
         outer_lower_bound_include: Bytes,
         outer_upper_bound_exclude: Bytes,
     ) -> crate::table::Result<bool> {
-        self.position(SeekTarget::Range(
+        self.navigate(ScanTarget::Range(
             outer_lower_bound_include,
             outer_upper_bound_exclude,
         ))
@@ -3927,7 +3853,7 @@ impl Iterator {
 
     /// Positions at the given key or the next visible key in scan order.
     pub fn seek(&mut self, key: &[u8]) -> table::Result<()> {
-        self.position(SeekTarget::Key(Cow::Borrowed(key)))?;
+        self.navigate(ScanTarget::Key(Cow::Borrowed(key)))?;
         // An explicit seek past the scan boundary can jump over keys in the
         // next range, even when it lands at EOF. Seeking exactly to the
         // boundary leaves the adjacent range's first key available.
@@ -3948,7 +3874,7 @@ impl Iterator {
 
     /// Positions at the first visible entry in the current range and direction.
     pub fn rewind(&mut self) -> table::Result<()> {
-        self.position(SeekTarget::Rewind).map(|_| ())
+        self.navigate(ScanTarget::Rewind).map(|_| ())
     }
 
     /// Positions at the start of the current range, filling missing data.

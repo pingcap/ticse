@@ -654,13 +654,13 @@ Why:
   directly and installs a replay scope only after the first miss.
   Synchronous SST and blob data reads can use resident IA segments,
   including local disk. Missing ranges return to the caller for async fill.
-- Repeat the same row `seek`, `rewind`, `set_range`, or `next` after a miss to
-  resume the interrupted table navigation or value read. A different
-  positioning request supersedes unfinished work. Replacement seeks and
-  rewinds use the last successfully positioned range. The original write
-  checkpoint and range reuse decision survive suspension. Each completed
-  step releases only its own fills, including when the caller starts a new
-  retry scope after a synchronous miss.
+- Repeat the same row `seek`, `rewind`, `set_range`, or `next` after a miss.
+  Initial positioning may replay the heap seek at the clamped start. Once
+  scanning, resume the interrupted move or value read so skipped keys stay
+  behind the cursor. Release only this scan's fills after each successful step.
+  Keep the original write checkpoint and range reuse decision across retries.
+  A different positioning request supersedes pending work and uses the last
+  successfully committed bounds.
 - Raw table consumers, including streaming compaction, can retry one primitive
   in place. Heap merge collects root-key matches in heap-index order and advances
   them in reverse, keeping unfinished indices across a miss. Concat commits a

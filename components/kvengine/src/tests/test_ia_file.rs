@@ -684,10 +684,13 @@ fn test_row_iterator_missing_ia_blob_returns_fill_error() {
 }
 
 #[rstest::rstest]
-#[case::forward(false)]
-#[case::reverse(true)]
+#[case::forward_tombstones(false, false)]
+#[case::reverse_tombstones(true, false)]
+#[case::forward_newer_versions(false, true)]
+#[case::reverse_newer_versions(true, true)]
 fn test_row_iterator_releases_completed_cold_block_fills(
     #[case] reversed: bool,
+    #[case] newer_versions: bool,
     #[values(false, true)] outer_retry: bool,
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -790,14 +793,20 @@ fn test_row_iterator_releases_completed_cold_block_fills(
     let mut builder = Builder::new(101, 256, LZ4_COMPRESSION, 0, ChecksumType::Crc32, None);
     for i in 0..=22 {
         let key = kb.i_to_inner_key(i);
-        let meta = if (1..=10).contains(&i) || (12..=21).contains(&i) {
-            BIT_DELETE
+        // Only keys 0, 11 and 22 are visible. The gaps span cold blocks
+        // even when every skipped key has history but no tombstone.
+        let entries: &[(u8, u64)] = if matches!(i, 0 | 11 | 22) {
+            &[(0, 10)]
+        } else if newer_versions {
+            &[(0, 40), (0, 30)]
         } else {
-            0
+            &[(BIT_DELETE, 10)]
         };
         let payload = [i as u8; 180];
-        let val = Value::new_with_meta_version(meta, 10, 0, &payload);
-        builder.add(key.as_ref(), &val, None).unwrap();
+        for &(meta, version) in entries {
+            let val = Value::new_with_meta_version(meta, version, 0, &payload);
+            builder.add(key.as_ref(), &val, None).unwrap();
+        }
     }
     let mut bytes = Vec::new();
     builder.finish(0, &mut bytes).unwrap();
@@ -829,18 +838,23 @@ fn test_row_iterator_releases_completed_cold_block_fills(
     let mut iter = snap.new_iterator(WRITE_CF, reversed, false, Some(20), false);
 
     block_on(async {
-        let first_tombstone = if reversed { 21 } else { 1 };
+        let first_hidden = if reversed { 21 } else { 1 };
         let last = if reversed { 0 } else { 22 };
-        let check_scan = |iter: &mut crate::read::Iterator, key, max_keys| {
+        let check_scan = |iter: &mut crate::read::Iterator, key, max_keys: usize| {
             assert!(iter.valid());
             assert_eq!(iter.key(), kb.i_to_outer_key(key));
-            assert_eq!(iter.take_skipped_tombstones(), 10);
-            assert!(iter.take_iter_stats().keys <= max_keys);
+            assert_eq!(iter.met_newer_ts(), newer_versions);
+            assert_eq!(
+                iter.take_skipped_tombstones(),
+                if newer_versions { 0 } else { 10 }
+            );
+            let history = if newer_versions { 10 } else { 0 };
+            assert!(iter.take_iter_stats().keys <= max_keys + history);
             assert_eq!(file.live_fills.load(Relaxed), 0);
             assert!(file.fills.swap(0, Relaxed) > 1);
         };
 
-        let first_key = kb.i_to_outer_key(first_tombstone);
+        let first_key = kb.i_to_outer_key(first_hidden);
         // Start the seek outside the caller's retry scope. Its completed
         // steps must release their own fills and preserve the prefix read.
         assert!(matches!(
@@ -883,8 +897,12 @@ fn test_row_iterator_releases_completed_cold_block_fills(
         crate::table::with_not_ready_retry(|| iter.rewind())
             .await
             .unwrap();
-        // Rewind may touch a block outside the range before clamping.
-        check_scan(&mut iter, 11, 13);
+        check_scan(&mut iter, 11, 12);
+
+        // Seeking from outside the range starts at the same bound as rewind.
+        let outside = kb.i_to_outer_key(if reversed { 23 } else { 0 });
+        iter.seek_async(&outside).await.unwrap();
+        check_scan(&mut iter, 11, 12);
     });
 }
 
