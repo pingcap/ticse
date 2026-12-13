@@ -40,11 +40,8 @@ pub struct FileRange {
 }
 
 impl FileRange {
-    pub(super) fn with_origin(&self, origin: FillOrigin) -> Self {
-        Self {
-            origin,
-            ..self.clone()
-        }
+    pub(super) fn with_origin(self, origin: FillOrigin) -> Self {
+        Self { origin, ..self }
     }
 
     async fn load(&self) -> Result<Bytes> {

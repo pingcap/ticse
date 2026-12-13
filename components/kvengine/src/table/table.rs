@@ -634,8 +634,6 @@ pub enum Error {
     InvalidMagicNumber,
     #[error("IO error: {0}")]
     Io(String),
-    #[error("EOF")]
-    Eof,
     #[error("Schema out of date: {0}")]
     SchemaOutOfDate(SchemaOutOfDateInfo),
     #[error("Need encryption key for txn chunk {chunk_id}, encryption version {encryption_ver}")]

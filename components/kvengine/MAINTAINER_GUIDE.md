@@ -649,8 +649,9 @@ Why:
 
 ### 9.3 Table Navigation And Cache Fills
 
-- Table iterator navigation is synchronous. On a cold async-backed SST it
-  returns `Error::NotReady` with the required file range.
+- SST `seek`, `rewind` and `next` return success with an invalid cursor at EOF.
+  A cold block also leaves the cursor invalid, but returns `Error::NotReady`
+  with the required file range. History reads retain the current entry (§9.2).
   [`table::with_not_ready_retry`](src/table/file_retry.rs) runs the operation
   directly and installs a replay scope only after the first miss.
   Synchronous SST and blob data reads can use resident IA segments,

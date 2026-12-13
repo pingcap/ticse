@@ -229,3 +229,55 @@ async fn test_cold_compressed_old_block_decodes_after_fill() {
     let block = table::with_not_ready_retry(load).await.unwrap();
     assert!(block.ends_with(&[b'a' + 1; 128]));
 }
+
+#[rstest::rstest]
+#[case::forward(false, b"abc", b"b")]
+#[case::reverse(true, b"cba", b"a")]
+#[tokio::test]
+async fn test_cold_block_navigation_preserves_position_on_retry(
+    #[case] reversed: bool,
+    #[case] keys: &[u8],
+    #[case] gap_key: &[u8],
+) {
+    let (table, _) = build_block_read_table(NO_COMPRESSION, None, ReadMode::Async);
+    let mut iter = table.new_iterator(reversed, false);
+    assert!(!iter.valid());
+
+    // Each key occupies its own block. A miss must not skip a block on retry.
+    assert!(matches!(iter.rewind(), Err(Error::NotReady(_))));
+    assert!(!iter.valid());
+    table::with_not_ready_retry(|| iter.rewind()).await.unwrap();
+    for (i, key) in keys.iter().enumerate() {
+        if i != 0 {
+            assert!(matches!(iter.next(), Err(Error::NotReady(_))));
+            assert!(!iter.valid());
+            table::with_not_ready_retry(|| iter.next()).await.unwrap();
+        }
+        assert!(iter.valid());
+        assert_eq!(iter.key().deref(), &[*key]);
+    }
+    iter.next().unwrap();
+    assert!(!iter.valid());
+    iter.next().unwrap();
+    assert!(!iter.valid());
+
+    // Seeking into the gap may need both blocks before settling on a key.
+    let gap = InnerKey::from_inner_buf(b"ab");
+    assert!(matches!(iter.seek(gap), Err(Error::NotReady(_))));
+    assert!(!iter.valid());
+    table::with_not_ready_retry(|| iter.seek(gap))
+        .await
+        .unwrap();
+    assert!(iter.valid());
+    assert_eq!(iter.key().deref(), gap_key);
+
+    // The previous entry must not remain visible while a new seek is pending.
+    let last = InnerKey::from_inner_buf(b"c");
+    assert!(matches!(iter.seek(last), Err(Error::NotReady(_))));
+    assert!(!iter.valid());
+    table::with_not_ready_retry(|| iter.seek(last))
+        .await
+        .unwrap();
+    assert!(iter.valid());
+    assert_eq!(iter.key(), last);
+}
