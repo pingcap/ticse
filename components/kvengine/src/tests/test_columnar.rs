@@ -886,7 +886,7 @@ fn test_columnar_major_compaction() {
     // Remove schema file to avoid columnar major compaction to be re-triggered.
     builder.set_schema(0, 0, None);
     shard.set_data(builder.build());
-    engine.trigger_compact(id_ver);
+    engine.refresh_shard_states(&shard);
     info!("trigger remove columnar compaction {}", shard.tag());
     let ok = try_wait(
         || {

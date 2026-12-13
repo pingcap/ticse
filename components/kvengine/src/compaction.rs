@@ -9745,11 +9745,17 @@ impl CompactRunner {
         }
         let backoff = task.backoff.get_or_insert_with(compaction_backoff);
         let Ok(delay) = backoff.next_delay() else {
+            // Exhausting the fast retries switches to a slower cadence.
+            // Keep eligible work pending without a slot so the runner can retry
+            // even when a cold leader skips the failed-compaction peer tick.
             let delay = compaction_retry_cooldown();
             warn!("{} compaction attempt failed and will retry after cooldown: {}", tag, error;
                 "retry_in" => ?delay,
                 "remote_compactor" => remote.as_ref().map(|remote| remote.remote_url.as_str()));
             if remote.is_some() {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["remote_failure_cooldown"])
+                    .inc();
                 task.retry_route = Some(RetryRoute::Remote { preferred: None });
             }
             task.ready_at = Some(StdInstant::now() + delay);
@@ -10699,6 +10705,8 @@ mod tests {
         let mut runner = CompactRunner::new(engine.engine.clone(), rx);
         let remote = RemoteCompactor::new("http://worker/compact".into(), true);
         let mut task = CompactionTask::new(shard.get_compaction_priority().unwrap());
+        let remote_failure_cooldowns =
+            ENGINE_COMPACTION_RESULT_COUNTER.with_label_values(&["remote_failure_cooldown"]);
         for task_id in 1..=6 {
             runner.running.insert(
                 id_ver,
@@ -10717,9 +10725,13 @@ mod tests {
             } else {
                 (RemoteCompactorIsBusy("busy".into()), Some(remote.clone()))
             };
+            let cooldowns_before_finish = remote_failure_cooldowns.get();
             runner.compaction_finished(id_ver, task_id, Some(Err(error)), failed_remote);
             assert!(!runner.is_full());
             if task_id == 6 {
+                if !allow_fallback {
+                    assert!(remote_failure_cooldowns.get() > cooldowns_before_finish);
+                }
                 break;
             }
             let Some(next_send) = runner.pending[&id_ver].ready_at else {
