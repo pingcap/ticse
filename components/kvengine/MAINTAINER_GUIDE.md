@@ -634,8 +634,9 @@ Why:
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key. Synchronous heap
   merges emit each key/version once across their children.
-- Exhausting old versions retains the last value on that key until navigation.
-- Read path uses `seek_to_version` to find the visible version.
+- `next_version()` keeps the current entry readable on exhaustion or
+  `NotReady`. This lets `seek_to_version` resume at the last version reached,
+  even when earlier versions have already been skipped.
 - Filtering, navigation, and logical-byte accounting use `version`, `meta`, and
   `value_len`; forwarding iterators must delegate all three to their child.
   `value()` is reserved for callers that need the payload, since an encoded-row

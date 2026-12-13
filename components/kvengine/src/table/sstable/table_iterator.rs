@@ -103,7 +103,8 @@ impl TableIterator {
         }
     }
 
-    /// Returns the current navigation error, including end of table.
+    /// Returns the error invalidating the current entry, including end of
+    /// table.
     pub fn error(&self) -> &Option<table::Error> {
         &self.err
     }
@@ -421,15 +422,12 @@ impl table::Iterator for TableIterator {
             return Ok(true);
         }
         match self.seek_old_block() {
-            Ok(()) => {
-                self.err = None;
-                Ok(true)
-            }
-            Err(table::Error::NotReady(not_ready)) => {
-                let err = table::Error::NotReady(not_ready.with_origin(FillOrigin::OldSstBlock));
-                self.err = Some(err.clone());
-                Err(err)
-            }
+            Ok(()) => Ok(true),
+            // Only the history cursor was touched. Keep the current entry
+            // readable so a version search can resume from it.
+            Err(table::Error::NotReady(not_ready)) => Err(table::Error::NotReady(
+                not_ready.with_origin(FillOrigin::OldSstBlock),
+            )),
             Err(err) => panic!(
                 "failed to seek old-version block: err={:?}, table_id={}, key={:?}, b_pos={}, old_b_pos={}, bi.old_ver={}, old_bi.ver={}, old_bi.err={:?}",
                 err,

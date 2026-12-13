@@ -433,7 +433,10 @@ async fn test_heap_merge_preserves_history_from_duplicate_versions(
     if mode == ReadMode::Async {
         // The tied child with version 20 misses after other copies advanced.
         assert!(matches!(merge.next_version(), Err(Error::NotReady(_))));
+        assert!(merge.valid());
+        assert_eq!(merge.key().deref(), b"a");
         assert_eq!(merge.version(), 50);
+        assert_eq!(merge.value().get_value(), b"value");
     }
     for version in [40, 30, 20, 10] {
         assert!(mode.read(|| merge.next_version()).await.unwrap());

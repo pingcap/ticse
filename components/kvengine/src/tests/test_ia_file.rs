@@ -398,6 +398,33 @@ fn test_row_iterator_missing_ia_sst_panics_on_history_block_fill() {
 }
 
 #[test]
+fn test_cold_history_miss_keeps_current_entry_readable() {
+    use crate::{
+        ConcatIterator, WRITE_CF,
+        table::{Error::NotReady, IterStats, Iterator as _, with_not_ready_retry},
+    };
+
+    let engine = ia_history_fixture(true);
+    let data = engine.get_shard(1).unwrap().get_data();
+    let level = data.get_cf(WRITE_CF).get_level(1);
+    let mut iter = ConcatIterator::new(level.clone(), false, false);
+    block_on(with_not_ready_retry(|| iter.rewind())).unwrap();
+
+    // A concat cursor exposes the SST's validity directly, without a heap.
+    assert!(matches!(iter.next_version(), Err(NotReady(_))));
+    assert!(iter.valid());
+    assert_eq!(iter.key(), engine.key_builder().i_to_inner_key(1).as_ref());
+    assert_eq!(iter.version(), 20);
+    assert_eq!(iter.value().get_value(), b"current");
+
+    let mut stats = IterStats::default();
+    assert!(block_on(with_not_ready_retry(|| iter.seek_to_version(15, &mut stats))).unwrap());
+    assert_eq!(iter.version(), 10);
+    assert!(iter.value().is_blob_ref());
+    assert_eq!(stats.keys, 1);
+}
+
+#[test]
 fn test_row_iterator_repeated_next_resumes_at_unpublished_blob_version() {
     // The local SST can advance to the history entry. Only its blob is cold.
     let (engine, mut iter) = ia_history_blob_fixture(false);

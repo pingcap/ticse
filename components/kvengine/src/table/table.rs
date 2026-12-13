@@ -77,10 +77,9 @@ pub trait Iterator: Send {
         Ok(())
     }
 
-    // next_version set the current entry to an older version.
-    // The iterator must be valid to call this method.
-    // It returns true if there is an older version, returns false if there is no
-    // older version. The iterator is still valid and on the same key.
+    /// Advances a valid cursor to the next older version of the same key.
+    /// On `Ok(false)` or [`Error::NotReady`], the current key, version and
+    /// value remain valid and unchanged.
     fn next_version(&mut self) -> Result<bool>;
 
     // The same as `next_version`, but also record read statistics data
@@ -133,6 +132,8 @@ pub trait Iterator: Send {
         }));
     }
 
+    /// Finds the first remaining version at or below `version`. After
+    /// [`Error::NotReady`], retry from the last version reached.
     fn seek_to_version(&mut self, version: u64, stats: &mut IterStats) -> Result<bool> {
         if version >= self.version() {
             return Ok(true);

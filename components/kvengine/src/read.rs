@@ -3426,9 +3426,8 @@ struct ScanProgress {
 enum ScanStep {
     Position,
     NextKey,
-    // Distinguish continuing a published key in all-versions mode from
-    // searching for the first visible version of a new key.
-    NextVersion { from_visible: bool },
+    // Continue a published key in all-versions mode.
+    NextVersion,
     CheckCurrent,
 }
 
@@ -3629,7 +3628,7 @@ impl Iterator {
         if matches!(target, ScanTarget::Next) {
             return ScanProgress {
                 step: if self.all_versions {
-                    ScanStep::NextVersion { from_visible: true }
+                    ScanStep::NextVersion
                 } else {
                     ScanStep::NextKey
                 },
@@ -3717,21 +3716,15 @@ impl Iterator {
                 self.inner.next_with_stats(&mut self.iter_stats)?;
                 ScanStep::CheckCurrent
             }
-            ScanStep::NextVersion { from_visible } => {
-                if !self.inner.next_version_with_stats(&mut self.iter_stats)?
-                    || (from_visible && table::is_deleted(self.inner.meta()))
+            ScanStep::NextVersion => {
+                if self.inner.next_version_with_stats(&mut self.iter_stats)?
+                    && !table::is_deleted(self.inner.meta())
                 {
-                    ScanStep::NextKey
-                } else if self.inner.version() > self.read_ts {
-                    ScanStep::NextVersion {
-                        from_visible: false,
-                    }
-                } else {
-                    if from_visible {
-                        // Only moves to another key count towards next-key latency.
-                        progress.started = None;
-                    }
+                    // Only moves to another key count towards next-key latency.
+                    progress.started = None;
                     ScanStep::CheckCurrent
+                } else {
+                    ScanStep::NextKey
                 }
             }
             ScanStep::CheckCurrent => {
@@ -3741,8 +3734,13 @@ impl Iterator {
                 }
                 if self.inner.version() > self.read_ts {
                     self.met_newer_ts = true;
-                    ScanStep::NextVersion {
-                        from_visible: false,
+                    if self
+                        .inner
+                        .seek_to_version(self.read_ts, &mut self.iter_stats)?
+                    {
+                        ScanStep::CheckCurrent
+                    } else {
+                        ScanStep::NextKey
                     }
                 } else if table::is_deleted(self.inner.meta()) {
                     self.skipped_tombstones += 1;
