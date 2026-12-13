@@ -489,6 +489,18 @@ pub(crate) fn estimate_tables_size_from_snapshot(
     tables_size
 }
 
+/// Whether applying or rejecting this ChangeSet wakes the compaction runner.
+pub fn is_compaction_change_set(cs: &pb::ChangeSet) -> bool {
+    cs.has_compaction()
+        || cs.has_destroy_range()
+        || cs.has_truncate_ts()
+        || cs.has_trim_over_bound()
+        || cs.has_major_compaction()
+        || cs.has_columnar_compaction()
+        || cs.has_update_vector_index()
+        || cs.has_fts_update()
+}
+
 impl EngineCore {
     pub fn apply_change_set(&self, cs: &ChangeSet) -> Result<()> {
         let shard = self.get_shard(cs.shard_id);
@@ -526,17 +538,10 @@ impl EngineCore {
             // Untrack pending files after change set applied.
             self.cleanup_unapplied_pending_files(&shard, cs.sequence, PendingFileType::ChangeSet)
         }
+        let compaction = is_compaction_change_set(cs);
         if cs.has_flush() {
             self.apply_flush(&shard, cs);
-        } else if cs.has_compaction()
-            || cs.has_destroy_range()
-            || cs.has_truncate_ts()
-            || cs.has_trim_over_bound()
-            || cs.has_major_compaction()
-            || cs.has_columnar_compaction()
-            || cs.has_update_vector_index()
-            || cs.has_fts_update()
-        {
+        } else if compaction {
             if cs.has_compaction() {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.compaction.inc();
                 self.apply_compaction(&shard, cs);
@@ -562,8 +567,6 @@ impl EngineCore {
                 ENGINE_APPLY_CHANGE_SET_COUNTER.fts_update.inc();
                 self.apply_fts_update(&shard, cs);
             }
-            store_bool(&shard.compacting, false);
-            self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
         } else if cs.has_initial_flush() {
             ENGINE_APPLY_CHANGE_SET_COUNTER.initial_flush.inc();
             self.apply_initial_flush(&shard, cs);
@@ -589,10 +592,17 @@ impl EngineCore {
         // Note that the shard may have been destroyed (e.g. by merge, in rfstore
         // thread) at this point.
         if let Some(shard) = self.get_shard(cs.shard_id) {
-            self.refresh_shard_states(&shard);
+            if compaction {
+                self.refresh_cached_shard_states(&shard);
+            } else {
+                self.refresh_shard_states(&shard);
+            }
             // Since shard maybe replaced, we update the meta_seq here to avoid the
             // the case that the old shard's meta_sequence mismatch the old shard data.
             store_u64(&shard.meta_seq, cs.sequence);
+        }
+        if compaction {
+            self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
         }
 
         Ok(())

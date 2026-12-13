@@ -331,7 +331,7 @@ mod tests {
         assert!(runner.current_shard(region_id, &region_epoch).is_none());
 
         region_epoch.set_version(shard.ver);
-        engines.kv.set_shard_active(region_id, false);
+        engines.kv.set_shard_active(shard.id_ver(), false, None);
         assert!(runner.current_shard(region_id, &region_epoch).is_none());
     }
 }

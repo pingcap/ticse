@@ -572,7 +572,7 @@ fn test_cloud_store_single_range_with_positioned_sources_and_concurrent_resolves
     use WriteSource::*;
     let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
     // Keep the two generations in memory; fixture resets must not race flush.
-    engine.set_shard_active(1, false);
+    engine.set_shard_active(engine.get_shard(1).unwrap().id_ver(), false, None);
     let sources = [
         BeforeRange,
         AtExcludedRangeStart,

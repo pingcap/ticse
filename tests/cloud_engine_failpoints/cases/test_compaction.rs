@@ -235,3 +235,283 @@ fn test_file_gc_skipped_on_critical_low_space() {
     );
     cluster.stop();
 }
+
+#[test]
+fn test_leader_activation_waits_for_scheduled_destroy_range() {
+    check_leader_transfer(Pending::Destroy);
+}
+
+#[test]
+fn test_leader_activation_waits_for_scheduled_trim_before_major() {
+    check_leader_transfer(Pending::TrimAfterMajor);
+}
+
+#[test]
+fn test_leader_activation_does_not_repeat_scheduled_trim() {
+    check_leader_transfer(Pending::TrimFile);
+}
+
+#[test]
+fn test_leader_activation_waits_for_scheduled_truncate() {
+    check_leader_transfer(Pending::Truncate);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pending {
+    Destroy,
+    TrimAfterMajor,
+    TrimFile,
+    Truncate,
+}
+
+fn check_leader_transfer(pending: Pending) {
+    use std::sync::mpsc;
+
+    use kvproto::raft_cmdpb::RaftCmdRequest;
+    use rfstore::store::CustomBuilder;
+    use test_cloud_server::{MajorCompactionTarget, alloc_node_id_vec};
+
+    // Hold only background preparation. Raft and the per-region apply queue
+    // must remain free to elect a leader and process the manual request.
+    fn gate(name: &'static str, region: u64) -> (FailpointGuard, mpsc::Receiver<mpsc::Sender<()>>) {
+        let (tx, rx) = mpsc::channel();
+        let guard = FailpointGuard::new().cfg_callback(name, move || {
+            if tikv_util::get_current_region() != region {
+                return;
+            }
+            let (resume, wait) = mpsc::channel();
+            if tx.send(resume).is_ok() {
+                let _ = wait.recv_timeout(Duration::from_secs(60));
+            }
+        });
+        (guard, rx)
+    }
+
+    let timeout = Duration::from_secs(15);
+    let nodes = alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(nodes.clone(), |_, cfg| {
+        cfg.kvengine.max_del_range_delay = ReadableDuration::millis(10);
+        cfg.raft_store.peer_long_check_interval = ReadableDuration::secs(120);
+    });
+    cluster.wait_region_replicated(&[], 3);
+    cluster.get_pd_client().disable_default_operator();
+    let mut client = cluster.new_client();
+
+    // Split a compacted SST at key 8. Only the source [8, 16) of the
+    // attempted merge into [16, +inf) has an over-bound file.
+    client.put_kv(0..16, i_to_key, i_to_val);
+    let parent = client.get_region_id(&i_to_key(0));
+    cluster.flush_memtable(parent).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(parent, timeout));
+    let trim = matches!(pending, Pending::TrimAfterMajor | Pending::TrimFile);
+    if trim {
+        // Split L0 files are automatically compacted, so build an SST first.
+        cluster.request_major_compaction(MajorCompactionTarget::Region(parent), false, timeout);
+        must_wait(
+            || {
+                nodes.iter().all(|&node| {
+                    let engine = cluster.get_kvengine(node);
+                    engine.get_shard_stat(parent).l0_table_count == 0
+                        && !engine
+                            .get_shard(parent)
+                            .unwrap()
+                            .has_pending_manual_major_compaction()
+                })
+            },
+            15,
+            || "waiting for a compacted parent".to_owned(),
+        );
+        client.split(&i_to_key(16));
+        cluster.wait_region_replicated(&i_to_key(16), 3);
+        client.split(&i_to_key(8));
+        cluster.wait_region_replicated(&i_to_key(8), 3);
+    }
+    let region = client.get_region_id(&i_to_key(8));
+    let leader = cluster.leader_of_region(region).unwrap();
+    let target = cluster.get_other_peer(region).unwrap();
+    let kv = |store| cluster.get_kvengine(cluster.get_server_node_id(store).unwrap());
+    let old = kv(leader.store_id);
+    let new = kv(target.store_id);
+    let shard = new.get_shard(region).unwrap();
+    let id_ver = shard.id_ver();
+    must_wait(
+        || {
+            nodes.iter().all(|&node| {
+                let engine = cluster.get_kvengine(node);
+                engine.get_shard(region).is_some_and(|s| {
+                    s.id_ver() == id_ver
+                        && (!trim || s.has_over_bound_data())
+                        && s.get_initial_flushed()
+                        && (trim || engine.get_shard_stat(region).l0_table_count > 0)
+                })
+            })
+        },
+        15,
+        || "waiting for replicated inputs".to_owned(),
+    );
+
+    // With a major already committed, the merge check can still see the
+    // shared file. Its trigger survives until the major clips that file.
+    let mut prior = None;
+    if pending == Pending::TrimAfterMajor {
+        let (guard, prepare) = gate("rfstore_prepare_major_compaction", region);
+        cluster.request_major_compaction(MajorCompactionTarget::Region(region), false, timeout);
+        let held: Vec<_> = nodes
+            .iter()
+            .map(|_| prepare.recv_timeout(timeout).unwrap())
+            .collect();
+        prior = Some((guard, held));
+    }
+    let (_guard, prepare) = gate("rfstore_prepare_in_place", region);
+    if trim {
+        assert!(client.try_merge(&i_to_key(8), &i_to_key(16)));
+    } else {
+        let ctx = client.new_rpc_ctx(region, &i_to_key(8)).unwrap();
+        let mut req = RaftCmdRequest::default();
+        let mut builder = CustomBuilder::new();
+        match pending {
+            Pending::Destroy => {
+                // An empty prefix avoids a conflict in ShardMeta before B can apply.
+                let mut cs = kvengine::new_change_set(region, ctx.get_region_epoch().get_version());
+                cs.set_property_key(kvengine::DEL_PREFIXES_KEY.to_owned());
+                cs.set_property_value(b"xkey9".to_vec());
+                cs.set_property_merge(true);
+                builder.set_change_set(&cs);
+            }
+            Pending::TrimAfterMajor | Pending::TrimFile => unreachable!(),
+            Pending::Truncate => {
+                // Probe the Raft boundary explicitly. Restore applies locally.
+                let cs = block_on(old.truncate_with_ts(&old.get_shard(region).unwrap(), u64::MAX))
+                    .unwrap()
+                    .unwrap();
+                assert!(cs.has_truncate_ts());
+                builder.set_change_set(&cs);
+            }
+        }
+        req.mut_header().set_region_id(region);
+        req.mut_header().set_peer(leader.clone());
+        req.mut_header()
+            .set_region_epoch(ctx.get_region_epoch().clone());
+        req.set_custom_request(builder.build());
+        let resp = cluster.send_raft_command(req).unwrap();
+        assert!(!resp.get_header().has_error(), "{:?}", resp);
+    }
+    if trim {
+        must_wait(
+            || {
+                nodes.iter().all(|&node| {
+                    cluster
+                        .get_kvengine(node)
+                        .get_shard(region)
+                        .unwrap()
+                        .get_trim_over_bound()
+                })
+            },
+            15,
+            || "waiting for replicated trim trigger".to_owned(),
+        );
+    }
+    if trim {
+        // Replace the test PD's repeating merge operator before releasing
+        // the prior job. A retry could otherwise change the shard version.
+        cluster.transfer_leader(region, leader.clone());
+    }
+    drop(prior);
+    let mut held_in_place = Vec::new();
+    must_wait(
+        || {
+            old.refresh_shard_states(&old.get_shard(region).unwrap());
+            held_in_place.extend(prepare.try_iter());
+            held_in_place.len() == nodes.len()
+        },
+        15,
+        || "in-place compaction did not reach preparation on every replica".to_owned(),
+    );
+    assert!(!shard.has_pending_manual_major_compaction());
+    if trim {
+        assert_eq!(shard.has_over_bound_data(), pending == Pending::TrimFile);
+    }
+    let before = shard.get_meta_sequence();
+
+    // A manual major request is replicated through the write path. Only
+    // the next leader can run it while the old one is awaiting apply.
+    let (_major_guard, major) = gate("rfstore_prepare_major_compaction", region);
+    let (starts, rx) = mpsc::channel();
+    let start_hook = if pending == Pending::TrimFile {
+        "kvengine_compact"
+    } else {
+        "major_compaction_after_input_determined"
+    };
+    let _start = FailpointGuard::new().cfg_callback(start_hook, move || {
+        if tikv_util::get_current_region() == region {
+            let _ = starts.send(());
+        }
+    });
+    let request_major = || {
+        cluster.request_major_compaction(MajorCompactionTarget::Region(region), false, timeout);
+        must_wait(
+            || shard.has_pending_manual_major_compaction(),
+            15,
+            || "new peer did not observe the manual request".to_owned(),
+        );
+    };
+    if matches!(pending, Pending::Destroy | Pending::TrimAfterMajor) {
+        request_major();
+    }
+    assert!(!shard.is_active());
+    assert!(rx.try_recv().is_err());
+    cluster.transfer_leader(region, target);
+    must_wait(
+        || shard.is_active() && !old.get_shard(region).unwrap().is_active(),
+        15,
+        || "waiting for leader activation".to_owned(),
+    );
+    // The injected truncate bypasses the old runner, so request the major
+    // compaction after transfer.
+    if pending == Pending::Truncate {
+        request_major();
+    }
+    assert_eq!(shard.id_ver(), id_ver);
+    assert_eq!(shard.get_meta_sequence(), before);
+    new.trigger_compact(id_ver);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_millis(500)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the new leader ran compaction before the scheduled ChangeSet applied",
+    );
+
+    // Applied alone must recheck demand after the metadata sequence is visible.
+    drop(held_in_place);
+    if pending == Pending::TrimFile {
+        must_wait(
+            || !shard.get_trim_over_bound() && !shard.has_over_bound_data(),
+            15,
+            || "original trim failed to apply".to_owned(),
+        );
+        assert!(rx.try_recv().is_err());
+        cluster.stop();
+        return;
+    }
+
+    rx.recv_timeout(timeout).unwrap();
+    let held_major: Vec<_> = nodes
+        .iter()
+        .map(|_| major.recv_timeout(timeout).unwrap())
+        .collect();
+    assert!(shard.get_meta_sequence() > before);
+    assert!(shard.is_compacting());
+    assert!(shard.has_pending_manual_major_compaction());
+    new.trigger_compact(id_ver);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_millis(500)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the new leader ran another major compaction while the first awaited apply",
+    );
+    drop(held_major);
+    must_wait(
+        || !shard.has_pending_manual_major_compaction(),
+        15,
+        || "major compaction failed to apply".to_owned(),
+    );
+    cluster.stop();
+}

@@ -41,7 +41,7 @@ use txn_chunk_manager::with_pool_size;
 use txn_types::{ClusterGcStates, TimeStamp};
 
 use crate::{
-    apply::ChangeSet,
+    apply::{ChangeSet, is_compaction_change_set},
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
     disk_sync_progress::LocalDiskSyncProgressRegistration,
@@ -1545,52 +1545,53 @@ impl EngineCore {
                 self.send_flush_msg(FlushMsg::Committed((id_ver, snap_version)));
             }
         }
-        if rejected
-            && (cs.has_compaction()
-                || cs.has_destroy_range()
-                || cs.has_truncate_ts()
-                || cs.has_trim_over_bound()
-                || cs.has_major_compaction()
-                || cs.has_columnar_compaction()
-                || cs.has_update_vector_index()
-                || cs.has_fts_update())
-        {
-            // This compaction may be conflicted with initial flush, so we have to trigger
-            // next compaction if needed.
-            let shard = self.get_shard(cs.shard_id)?;
-            store_bool(&shard.compacting, false);
-            // Notify the compaction runner otherwise the shard can't be compacted any more.
+        if rejected && is_compaction_change_set(cs) {
+            let shard = self.get_shard(cs.shard_id);
+            if let Some(shard) = &shard {
+                self.refresh_cached_shard_states(shard);
+            }
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
-            self.refresh_shard_states(&shard);
+            shard?;
         }
         Some(())
     }
 
-    pub fn set_shard_active(&self, shard_id: u64, active: bool) {
-        if let Some(shard) = self.get_shard(shard_id) {
-            info!("shard {} set active {}", shard.tag(), active);
-            shard.set_active(active);
-
-            // Shard will become active from a previous active state, without an inactive
-            // state in between. So always clear the flags.
-            store_bool(&shard.compacting, false);
-            self.send_flush_msg(FlushMsg::Clear(shard_id));
-            self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
-
-            if active {
-                self.refresh_shard_states(&shard);
-                if let Err(err) = self.trigger_flush(&shard) {
-                    warn!("{} trigger_flush error: {:?}", shard.tag(), err);
-                }
+    /// Updates leadership for the exact shard version. Activation may carry
+    /// the sequence of an older compaction still waiting to apply.
+    pub fn set_shard_active(&self, id_ver: IdVer, active: bool, pause_until: Option<u64>) {
+        let Ok(shard) = self.get_shard_with_ver(id_ver.id, id_ver.ver) else {
+            return;
+        };
+        info!("shard {} set active {}", shard.tag(), active);
+        if active {
+            self.send_compact_msg(CompactMsg::Activate {
+                id_ver,
+                pause_until,
+            });
+        }
+        shard.set_active(active);
+        self.send_flush_msg(FlushMsg::Clear(shard.id));
+        if active {
+            self.refresh_shard_states(&shard);
+            if let Err(err) = self.trigger_flush(&shard) {
+                warn!("{} trigger_flush error: {:?}", shard.tag(), err);
             }
+        } else {
+            store_bool(&shard.compacting, false);
+            self.send_compact_msg(CompactMsg::Clear(id_ver));
         }
     }
 
     pub fn refresh_shard_states(&self, shard: &Shard) {
         let had_priority = shard.has_compaction_priority();
+        self.refresh_cached_shard_states(shard);
+        self.notify_compaction_runner(shard, had_priority);
+    }
+
+    // The caller publishes the corresponding scheduler event after refreshing.
+    pub(crate) fn refresh_cached_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
         self.schedule_blob_inline_compaction(shard);
-        self.notify_compaction_runner(shard, had_priority);
     }
 
     fn notify_compaction_runner(&self, shard: &Shard, had_priority: bool) {
@@ -1636,11 +1637,6 @@ impl EngineCore {
     /// Update the runner's pending work using the shard's cached priority.
     pub fn trigger_compact(&self, id_ver: IdVer) {
         self.send_compact_msg(CompactMsg::Trigger(id_ver));
-    }
-
-    #[inline]
-    pub fn pause_compaction(&self, id_ver: IdVer, seq: u64) {
-        self.send_compact_msg(CompactMsg::Pause { id_ver, seq });
     }
 
     pub fn get_cache_size(&self) -> u64 {

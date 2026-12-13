@@ -89,29 +89,50 @@ impl RemoteCompactors {
             .collect()
     }
 
+    /// Returns the next endpoint without advancing rotation.
+    pub(crate) fn peek(&self) -> Option<RemoteCompactor> {
+        let count = self.eligible().count();
+        if count == 0 {
+            return None;
+        }
+        self.eligible().nth(self.next_index(count)).cloned()
+    }
+
+    fn next_index(&self, count: usize) -> usize {
+        (self.index + 1) % count
+    }
+
     /// Uses the preferred endpoint if it is still eligible, or rotates.
     pub(crate) fn select(
         &mut self,
         preferred: Option<&RemoteCompactor>,
     ) -> Option<RemoteCompactor> {
+        self.select_where(preferred, |_| true)
+    }
+
+    pub(crate) fn select_where(
+        &mut self,
+        preferred: Option<&RemoteCompactor>,
+        eligible: impl Fn(&RemoteCompactor) -> bool,
+    ) -> Option<RemoteCompactor> {
         if let Some(current) = preferred.and_then(|preferred| {
             self.eligible()
-                .find(|entry| entry.remote_url == preferred.remote_url)
+                .find(|entry| entry.remote_url == preferred.remote_url && eligible(entry))
         }) {
             return Some(current.clone());
         }
-        let count = self.eligible().count();
+        let count = self.eligible().filter(|entry| eligible(entry)).count();
         if count == 0 {
             return None;
         }
-        self.index += 1;
-        if self.index >= count {
-            self.index = 0;
-        }
-        self.eligible().nth(self.index).cloned()
+        self.index = self.next_index(count);
+        self.eligible()
+            .filter(|entry| eligible(entry))
+            .nth(self.index)
+            .cloned()
     }
 
-    fn eligible(&self) -> impl Iterator<Item = &RemoteCompactor> {
+    pub(crate) fn eligible(&self) -> impl Iterator<Item = &RemoteCompactor> {
         let configured = (!self.configured.remote_url.is_empty()).then_some(&self.configured);
         configured.into_iter().chain(
             self.registered

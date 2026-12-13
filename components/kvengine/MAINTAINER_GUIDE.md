@@ -1026,13 +1026,18 @@ Why:
 
 ### 15.1 Compaction Runner
 
-- Compaction is driven by a background runner consuming CompactMsg.
-- The runner schedules from the shard's cached priority. Callers that need to
-  discover newly eligible work refresh shard state before scheduling.
+[CompactRunner](src/compaction/runner.rs) owns one entry per shard version.
+Running and draining attempts each occupy a slot. A successful attempt releases
+its slot and holds that version in AwaitApply. Apply and rejection refresh
+cached demand before sending Applied. Leadership activation carries the latest
+scheduled compaction sequence for the version, and retirement or deactivation
+clears the barrier and any local apply wait.
 
-Why:
-
-- A dedicated runner serializes decisions and avoids conflicting file selection.
+The runner reconciles cached demand by operation identity and selects the
+highest eligible scores in one bounded pass. Retries release their slots and
+keep their deadlines across score changes and recovery blocks. A remote-only
+retry with no routes waits for a route change. An incompatible endpoint can
+be probed after its cooldown.
 
 ### 15.2 Priority Types
 
