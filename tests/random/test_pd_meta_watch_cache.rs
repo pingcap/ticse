@@ -29,8 +29,8 @@ use kvengine::dfs::new_dfs_from_config;
 use native_br::{
     backup::{BackupConfig, backup_file_full_path},
     pd_meta::{
-        PdMetaProvider, PdMetaSnapshot, PdMetaWatchCache, get_prefix_range_end_for_test,
-        pd_keyspace_meta_prefixes_for_test,
+        PdMetaProvider, PdMetaSnapshot, PdMetaWatchCache, backup_pd_keyspace_meta,
+        get_prefix_range_end_for_test, pd_keyspace_meta_prefixes_for_test,
     },
 };
 use pd_client::{PdClient, pd_control::PdScheduleConfig};
@@ -58,8 +58,6 @@ const CACHE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
 const ETCD_OP_TIMEOUT: Duration = Duration::from_secs(10);
 const SCAN_BATCH_LIMIT: i64 = 128;
-const LEGACY_SEED_MARKER_KEY: &[u8] = b"resource_group/legacy_seed_marker";
-const LEGACY_SEED_MARKER_VALUE: &[u8] = b"legacy backup only";
 
 fn init_test_logger() {
     static INIT: Once = Once::new();
@@ -213,11 +211,11 @@ async fn run_random_pd_meta_watch_cache(
 }
 
 #[test]
-fn test_pd_meta_watch_recovers_affinity_from_legacy_backup() -> Result<()> {
+fn test_pd_meta_watch_and_scan_reconcile_affinity_from_backup() -> Result<()> {
     init_test_logger();
     let security = new_security_config();
     let pd = PdServerGuard::new(&security, alloc_pd_port_base())?;
-    let (_dfs_temp_dir, mut oss, dfs) = prepare_dfs("pd_meta_legacy_seed");
+    let (_dfs_temp_dir, mut oss, dfs) = prepare_dfs("pd_meta_affinity_seed");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(2)
@@ -234,73 +232,73 @@ fn test_pd_meta_watch_recovers_affinity_from_legacy_backup() -> Result<()> {
         let pd_client = Arc::new(pd.servers.get_client()) as Arc<dyn PdClient>;
         let cluster_id = pd_client.get_cluster_id()?;
         let prefixes = pd_keyspace_meta_prefixes_for_test(cluster_id);
-        seed_legacy_backup(&config, pd_client.as_ref(), cluster_id, &prefixes).await?;
+        let mut etcd = connect_etcd(&config.pd.endpoints).await?;
+        let affinity = [
+            (
+                format!("/pd/{cluster_id}/affinity_groups/test_group").into_bytes(),
+                br#"{"id":"test_group","balance_policy":"fixed"}"#.as_slice(),
+            ),
+            (
+                format!("/pd/{cluster_id}/region_label/affinity_group/test_group").into_bytes(),
+                br#"{"id":"affinity_group/test_group","rule_type":"key-range","data":[{"start_key":"01","end_key":"02"}]}"#.as_slice(),
+            ),
+        ];
 
+        // Capture both keys in a backup before starting the cache.
+        for (key, value) in &affinity {
+            etcd.put(key.clone(), *value, None).await?;
+        }
+        let mut meta = ClusterBackupMeta::new();
+        let backup_ts = pd_client.get_tso().await?.into_inner();
+        meta.set_cluster_id(cluster_id);
+        meta.set_backup_ts(backup_ts);
+        backup_pd_keyspace_meta(&config, &mut meta, None).await?;
+        assert!(meta.meta_revision > 0);
+        for (key, value) in &affinity {
+            assert_eq!(meta.keyspace_meta.get(key).map(Vec::as_slice), Some(*value));
+        }
+        let dfs = new_dfs_from_config(config.dfs.clone());
+        let key = backup_file_full_path(dfs.get_prefix(), String::new(), Some(backup_ts));
+        let data = Bytes::from(meta.write_to_bytes()?);
+        dfs.put_object(key.clone(), data, key).await?;
+
+        // A put after the backup revision must be visible on startup.
+        let replayed_key = format!("/pd/{cluster_id}/affinity_groups/replayed_group").into_bytes();
+        let replayed_value = br#"{"id":"replayed_group","balance_policy":"fixed"}"#;
+        etcd.put(replayed_key.clone(), replayed_value.as_slice(), None)
+            .await?;
         let cache = start_watch_cache(&config, pd_client)?;
-        let mut snapshot = wait_snapshot(&cache, CACHE_READY_TIMEOUT).await?;
-        // Only the latest_backup seed can supply this key. The affinity keys,
-        // in contrast, must be read from etcd before the watch starts.
+        let snapshot =
+            wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT).await?;
+        for (key, value) in &affinity {
+            assert_eq!(snapshot.kvs.get(key).map(Vec::as_slice), Some(*value));
+        }
         assert_eq!(
-            snapshot.kvs.remove(LEGACY_SEED_MARKER_KEY).as_deref(),
-            Some(LEGACY_SEED_MARKER_VALUE),
-            "watch cache did not bootstrap from latest_backup"
+            snapshot.kvs.get(&replayed_key).map(Vec::as_slice),
+            Some(replayed_value.as_slice())
         );
-        verify_snapshot_matches_scan(&snapshot, &config, &prefixes).await?;
+
+        // Reconcile physical deletes through both the watch and the scan fallback.
+        for (key, _) in &affinity {
+            assert_eq!(etcd.delete(key.clone(), None).await?.deleted(), 1);
+        }
+        let snapshot =
+            wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT).await?;
+        let seed_revision = meta.meta_revision;
+        backup_pd_keyspace_meta(&config, &mut meta, None).await?;
+        assert!(meta.meta_revision > seed_revision);
+        for (key, _) in &affinity {
+            assert!(!snapshot.kvs.contains_key(key));
+            assert!(!meta.keyspace_meta.contains_key(key));
+        }
+        assert_eq!(
+            meta.keyspace_meta.get(&replayed_key).map(Vec::as_slice),
+            Some(replayed_value.as_slice())
+        );
         Ok(())
     });
     oss.shutdown();
     result
-}
-
-async fn seed_legacy_backup(
-    config: &BackupConfig,
-    pd_client: &dyn PdClient,
-    cluster_id: u64,
-    prefixes: &[Vec<u8>],
-) -> Result<()> {
-    let group_key = format!("/pd/{cluster_id}/affinity_groups/legacy_seed").into_bytes();
-    let label_key =
-        format!("/pd/{cluster_id}/region_label/affinity_group/legacy_seed").into_bytes();
-    let mut etcd = connect_etcd(&config.pd.endpoints).await?;
-    etcd.put(
-        group_key.clone(),
-        br#"{"id":"legacy_seed","balance_policy":"fixed"}"#.to_vec(),
-        None,
-    )
-    .await?;
-    let response = etcd
-        .put(
-            label_key.clone(),
-            br#"{"id":"affinity_group/legacy_seed","rule_type":"key-range","data":[{"start_key":"01","end_key":"02"}]}"#.to_vec(),
-            None,
-        )
-        .await?;
-    let revision = response.header().context("missing etcd header")?.revision();
-    let mut snapshot = scan_pd_meta_at_revision(config, prefixes, revision).await?;
-    assert!(snapshot.kvs.remove(&group_key).is_some());
-    assert!(snapshot.kvs.remove(&label_key).is_some());
-    assert!(!snapshot.kvs.is_empty());
-    assert!(
-        snapshot
-            .kvs
-            .insert(
-                LEGACY_SEED_MARKER_KEY.to_vec(),
-                LEGACY_SEED_MARKER_VALUE.to_vec()
-            )
-            .is_none()
-    );
-
-    let mut meta = ClusterBackupMeta::new();
-    let backup_ts = pd_client.get_tso().await?.into_inner();
-    meta.set_cluster_id(cluster_id);
-    meta.set_backup_ts(backup_ts);
-    meta.set_meta_revision(revision);
-    meta.set_keyspace_meta(snapshot.kvs);
-    let dfs = new_dfs_from_config(config.dfs.clone());
-    let key = backup_file_full_path(dfs.get_prefix(), String::new(), Some(backup_ts));
-    let data = Bytes::from(meta.write_to_bytes()?);
-    dfs.put_object(key.clone(), data, key).await?;
-    Ok(())
 }
 
 fn start_watch_cache(

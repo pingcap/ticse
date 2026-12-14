@@ -309,8 +309,7 @@ complete snapshot before falling back to the scan path.
 The cache:
 - Bootstraps from the latest backup meta when it has `keyspace_meta` and a
   non-zero `meta_revision`; otherwise it takes a full etcd snapshot at one
-  fixed revision. A backup seed's affinity metadata is refreshed from etcd
-  at the seed revision before replaying watch events.
+  fixed revision.
 - Watches all etcd keys on one stream, but applies only put/delete events
   whose keys are under the same raw prefixes as the scan path.
 - Tracks the resume-safe revision, not merely the response header revision:
@@ -326,8 +325,8 @@ The cache:
 
 Incremental scans use a single etcd revision and merge changed keys into the
 last backup. They replace the contents of `affinity_groups/` and
-`region_label/affinity_group/` at that revision, which discovers groups omitted
-by older backups and drops deleted groups and label rules.
+`region_label/affinity_group/` at that revision to drop deleted groups and label
+rules.
 
 ### Backup naming and conflict avoidance
 

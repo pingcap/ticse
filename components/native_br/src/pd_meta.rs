@@ -501,11 +501,7 @@ async fn bootstrap_snapshot(
 ) -> Result<BootstrapSnapshot> {
     match plan {
         BootstrapPlan::LatestBackup => {
-            if let Some(mut seed) = latest_backup_seed(config, cluster_id).await {
-                for prefix in affinity_meta_prefixes(cluster_id) {
-                    refresh_prefix_at_revision(etcd_client, &prefix, seed.revision, &mut seed.kvs)
-                        .await?;
-                }
+            if let Some(seed) = latest_backup_seed(config, cluster_id).await {
                 return Ok(BootstrapSnapshot {
                     source: "latest_backup",
                     snapshot: seed,
@@ -602,7 +598,7 @@ async fn refresh_prefix_at_revision(
     revision: i64,
     kvs: &mut HashMap<Vec<u8>, Vec<u8>>,
 ) -> Result<()> {
-    // Older backups omit these keys, and etcd range scans cannot return deletions.
+    // etcd incremental range scans cannot return deletions.
     kvs.retain(|key, _| !key.starts_with(prefix));
     read_prefix_at_revision(etcd_client, prefix, revision, kvs).await
 }
