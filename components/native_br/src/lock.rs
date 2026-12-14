@@ -12,11 +12,11 @@ use kvengine::{Shard, UserMeta};
 use kvproto::kvrpcpb;
 use tikv::storage::{
     kv::{TxnFileWriteData, WriteData},
-    mvcc::{CloudReader, Key, MvccTxn, TxnCommitRecord, WriteType},
+    mvcc::{CloudReader, Key, MvccTxn, WriteType},
 };
 use tikv_util::{Either, box_err, debug, info, warn};
-use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
-use txn_types::{Lock, LockType, ReqType, TimeStamp};
+use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
+use txn_types::{Lock, ReqType, TimeStamp};
 
 use crate::{
     Result,
@@ -294,11 +294,13 @@ impl LockResolver {
                         continue;
                     }
                 };
-                let commit_ts = if lock.ts.into_inner() < self.truncate_ts {
-                    self.txn_status.check_txn_status(&self.tag, &lock).await?
-                } else {
-                    0
-                };
+                // Online commit only unlocks a key that never reached prewrite.
+                let commit_ts =
+                    if !lock.is_pessimistic_lock() && lock.ts.into_inner() < self.truncate_ts {
+                        self.txn_status.check_txn_status(&self.tag, &lock).await?
+                    } else {
+                        0
+                    };
                 if commit_ts > 0 && commit_ts <= self.truncate_ts {
                     Self::commit_lock(&self.tag, &mut mvcc_txn, key, &lock, commit_ts.into())?;
                     locks_cnt += 1;
@@ -340,7 +342,7 @@ impl LockResolver {
         commit_ts: TimeStamp,
     ) -> Result<()> {
         Self::validate_restore_commit_ts(tag, key.as_encoded(), lock, commit_ts)?;
-        let write = Self::build_write_for_restore_commit(tag, &key, lock, commit_ts);
+        let write = Self::build_write_for_restore_commit(lock, commit_ts);
         info!("native_br resolve_lock committing transaction";
             "tag" => tag,
             "key" => %key,
@@ -569,33 +571,15 @@ impl LockResolver {
         Ok(())
     }
 
-    // Restore caches transaction outcome by start_ts, then materializes each
-    // committed lock with the same per-lock rule as the online commit process,
-    // i.e. `commit()` in `src/storage/txn/actions/commit.rs`. That includes
-    // mapping a committed leftover pessimistic lock to `WriteType::Lock`.
-    fn build_write_for_restore_commit(
-        tag: &str,
-        key: &Key,
-        lock: &Lock,
-        commit_ts: TimeStamp,
-    ) -> txn_types::Write {
-        let mut lock_type = lock.lock_type;
-        if lock_type == LockType::Pessimistic {
-            warn!(
-                "commit a pessimistic lock with Lock type";
-                "tag" => tag,
-                "key" => %key,
-                "start_ts" => lock.ts,
-                "commit_ts" => commit_ts,
-                "lock" => ?lock,
-            );
-            lock_type = LockType::Lock;
-        }
-
-        let mut write =
-            txn_types::Write::new(WriteType::from_lock_type(lock_type).unwrap(), lock.ts, None)
-                .set_last_change(lock.last_change_ts, lock.versions_to_last_change)
-                .set_txn_source(lock.txn_source);
+    // Preserve the metadata carried by an online commit of this prewrite.
+    fn build_write_for_restore_commit(lock: &Lock, commit_ts: TimeStamp) -> txn_types::Write {
+        let mut write = txn_types::Write::new(
+            WriteType::from_lock_type(lock.lock_type).expect("expected a prewrite"),
+            lock.ts,
+            None,
+        )
+        .set_last_change(lock.last_change_ts, lock.versions_to_last_change)
+        .set_txn_source(lock.txn_source);
 
         for ts in &lock.rollback_ts {
             if *ts == commit_ts {
@@ -612,32 +596,23 @@ impl LockResolver {
 struct TxnStatus {
     en: kvengine::Engine,
     shards: Arc<Vec<RawRegion>>,
-    // Cache transaction outcome by start_ts on purpose. The cached value is only the
-    // txn-wide commit/rollback result; the final committed write shape is decided per
-    // lock when restore materializes that outcome.
-    txns: Arc<DashMap<u64 /* txn_id */, Arc<RwLock<Option<u64 /* commit_id */>>>>>,
+    // Prewrites for one start_ts share a primary and its outcome. Leftover
+    // pessimistic locks from statement retries bypass this cache.
+    txns: Arc<DashMap<u64 /* txn_id */, Arc<OnceCell<u64 /* commit_id */>>>>,
     apply_locks: ApplyLocks,
 }
 
 impl TxnStatus {
-    pub async fn check_txn_status(&self, tag: &str, lock: &Lock) -> Result<u64 /* commit_ts */> {
-        let txn_status = self.txns.entry(lock.ts.into_inner()).or_default().clone();
-        {
-            let status = txn_status.read().await;
-            if let Some(commit_ts) = *status {
-                return Ok(commit_ts);
-            }
-        }
-
-        let mut status = txn_status.write().await;
-        if let Some(commit_ts) = *status {
-            return Ok(commit_ts);
-        }
-
-        let commit_ts = self.check_txn_status_from_engine(lock).await?;
-        *status = Some(commit_ts);
-        info!("{} check_txn_status", tag; "lock" => ?lock, "commit_ts" => ?commit_ts);
-        Ok(commit_ts)
+    async fn check_txn_status(&self, tag: &str, lock: &Lock) -> Result<u64 /* commit_ts */> {
+        let cell = self.txns.entry(lock.ts.into_inner()).or_default().clone();
+        let status = cell
+            .get_or_try_init(|| async {
+                let status = self.check_txn_status_from_engine(lock).await?;
+                info!("{} check_txn_status", tag; "lock" => ?lock, "status" => ?status);
+                Result::Ok(status)
+            })
+            .await?;
+        Ok(*status)
     }
 
     async fn check_txn_status_from_engine(&self, lock: &Lock) -> Result<u64 /* commit_id */> {
@@ -646,9 +621,20 @@ impl TxnStatus {
             .load_cloud_reader_by_key(&lock.primary, lock, &mut reader_cache)
             .await?;
         let primary_key = Key::from_raw(&lock.primary);
-        if let Some(lock_or_shared) = cloud_reader.load_lock(&primary_key).unwrap() {
+        if let Some(lock_or_shared) = cloud_reader.load_lock(&primary_key)? {
             match lock_or_shared {
                 Either::Left(pk_lock) if lock.ts == pk_lock.ts => {
+                    // A reacquired pessimistic lock can still point to the previous
+                    // primary. The new primary has not been prewritten yet.
+                    if pk_lock.is_pessimistic_lock() {
+                        return Ok(0);
+                    }
+                    if pk_lock.primary != lock.primary {
+                        return Err(box_err!(
+                            "prewrite points to a secondary as its primary: {:?}",
+                            lock
+                        ));
+                    }
                     return if pk_lock.use_async_commit {
                         self.check_secondary_locks(&pk_lock, &mut reader_cache)
                             .await
@@ -659,7 +645,7 @@ impl TxnStatus {
                 Either::Right(shared_locks) => {
                     if shared_locks.contains_start_ts(lock.ts) {
                         return Err(box_err!(
-                            "unexpected shared-lock primary in native BR txn-status check: {:?}",
+                            "unexpected shared-lock primary: {:?}",
                             primary_key
                         ));
                     }
@@ -676,7 +662,9 @@ impl TxnStatus {
                 Either::Left(_) => {}
             }
         }
-        Self::get_txn_status_from_cloud_reader(cloud_reader, &primary_key, lock.ts).await
+        Ok(Self::read_txn_outcome(cloud_reader, &primary_key, lock.ts)
+            .await?
+            .unwrap_or(0))
     }
 
     async fn load_cloud_reader_by_key<'a>(
@@ -717,22 +705,20 @@ impl TxnStatus {
         Ok(reader_cache.get_mut(&shard_id).unwrap())
     }
 
-    async fn get_txn_status_from_cloud_reader(
+    /// Returns the recorded commit timestamp, zero for a rollback, or None if
+    /// this key has no record for the transaction.
+    async fn read_txn_outcome(
         cloud_reader: &mut CloudReader,
         key: &Key,
         ts: TimeStamp,
-    ) -> Result<u64 /* commit_id */> {
-        // Ref: check_txn_status_missing_lock
-        match cloud_reader.get_txn_commit_record_async(key, ts).await? {
-            TxnCommitRecord::SingleRecord { commit_ts, write } => {
-                if write.write_type == WriteType::Rollback {
-                    Ok(0)
-                } else {
-                    Ok(commit_ts.into_inner())
-                }
-            }
-            _ => Ok(0),
-        }
+    ) -> Result<Option<u64 /* commit_id */>> {
+        let record = cloud_reader.get_txn_commit_record_async(key, ts).await?;
+        Ok(record
+            .info()
+            .map(|(commit_ts, write_type)| match write_type {
+                WriteType::Rollback => 0,
+                _ => commit_ts.into_inner(),
+            }))
     }
 
     async fn check_secondary_locks(
@@ -740,51 +726,42 @@ impl TxnStatus {
         pk_lock: &Lock,
         reader_cache: &mut HashMap<u64, CloudReader>,
     ) -> Result<u64 /* commit_id */> {
-        if matches!(pk_lock.lock_type, LockType::Pessimistic) {
-            return Ok(0);
-        }
-
-        let mut commit_ts = pk_lock.min_commit_ts;
+        let mut min_commit_ts = pk_lock.min_commit_ts;
+        let mut all_async_prewrites = true;
         for key in &pk_lock.secondaries {
             let cloud_reader = self
                 .load_cloud_reader_by_key(key, pk_lock, reader_cache)
                 .await?;
             let key = Key::from_raw(key);
-            match cloud_reader.load_lock(&key).unwrap() {
-                // Here check the lock type is necessary.
-                // Pessimistic locks may have the same `start_ts` with Put locks.
-                // Also See https://github.com/tidbcloud/cloud-storage-engine/issues/2596
+            match cloud_reader.load_lock(&key)? {
                 Some(Either::Left(lock))
-                    if lock.ts == pk_lock.ts && lock.lock_type != LockType::Pessimistic =>
+                    if lock.ts == pk_lock.ts && !lock.is_pessimistic_lock() =>
                 {
-                    if commit_ts < lock.min_commit_ts {
-                        commit_ts = lock.min_commit_ts;
-                    }
+                    // A 2PC prewrite rules out timestamp inference. A secondary
+                    // captured later can still supply the actual commit timestamp.
+                    all_async_prewrites &= lock.use_async_commit;
+                    min_commit_ts = min_commit_ts.max(lock.min_commit_ts);
+                    continue;
                 }
-                Some(Either::Right(shared_locks)) => {
-                    if shared_locks.contains_start_ts(pk_lock.ts) {
-                        return Err(box_err!(
-                            "unexpected shared-lock secondary in async-commit native BR status check: {:?}",
-                            key
-                        ));
-                    }
-                    // Shared-lock transactions do not use async-commit
-                    // secondaries. If this wrapper belongs to some other
-                    // transaction, ignore it regardless of whether its holders
-                    // are still shared pessimistic locks or already shared
-                    // prewrite locks, and reconstruct the target transaction
-                    // status from write CF instead.
-                    return Self::get_txn_status_from_cloud_reader(cloud_reader, &key, pk_lock.ts)
-                        .await;
+                Some(Either::Right(locks)) if locks.contains_start_ts(pk_lock.ts) => {
+                    return Err(box_err!(
+                        "unexpected shared-lock secondary in async-commit native BR status check: {:?}",
+                        key
+                    ));
                 }
-                _ => {
-                    return Self::get_txn_status_from_cloud_reader(cloud_reader, &key, pk_lock.ts)
-                        .await;
-                }
+                _ => {}
             }
+
+            if let Some(outcome) = Self::read_txn_outcome(cloud_reader, &key, pk_lock.ts).await? {
+                return Ok(outcome);
+            }
+            all_async_prewrites = false;
         }
-        // All locks found, use min_commit_ts as commit_ts.
-        Ok(commit_ts.into_inner())
+        Ok(if all_async_prewrites {
+            min_commit_ts.into_inner()
+        } else {
+            0
+        })
     }
 
     fn get_shard_by_key(&self, key: &[u8]) -> Option<u64 /* shard_id */> {
@@ -819,7 +796,65 @@ mod tests {
         time::Duration,
     };
 
+    use txn_types::LockType;
+
     use super::*;
+
+    #[test]
+    fn test_committed_secondary_determines_status_after_2pc_fallback() {
+        use kvengine::{
+            LOCK_CF, WRITE_CF, WriteBatch,
+            test_engine::{ApplyTask, new_test_engine},
+        };
+
+        let (engine, apply_tx) = new_test_engine();
+        let start_ts = 10.into();
+        let commit_ts = 30;
+        let fallback = b"fallback".as_slice();
+        let committed = b"committed".as_slice();
+        let lock = Lock::new(
+            LockType::Put,
+            b"primary".to_vec(),
+            start_ts,
+            100,
+            None,
+            TimeStamp::zero(),
+            0,
+            20.into(),
+        );
+        // Model different Store capture times: one secondary still has its 2PC
+        // prewrite and another already has the transaction's commit record.
+        let mut batch = WriteBatch::default();
+        batch.reset(1);
+        batch.put(LOCK_CF, fallback, &lock.to_bytes(), 0, &[], 0);
+        let meta = UserMeta::new(start_ts.into_inner(), commit_ts).to_array();
+        batch.put(WRITE_CF, committed, b"value", 0, &meta, commit_ts);
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        apply_tx.send(ApplyTask::new_wb(batch, tx)).unwrap();
+        rx.recv().unwrap().unwrap();
+
+        let status = TxnStatus {
+            en: engine.engine.clone(),
+            shards: Arc::new(LockResolver::collect_shards(&engine)),
+            txns: Default::default(),
+            apply_locks: Default::default(),
+        };
+        let missing = b"missing".as_slice();
+        for (keys, expected) in [
+            (vec![fallback, committed], commit_ts),
+            (vec![committed, fallback], commit_ts),
+            (vec![fallback, missing, committed], commit_ts),
+            (vec![fallback, missing], 0),
+        ] {
+            let secondaries = keys.iter().map(|key| key.to_vec()).collect();
+            let primary = lock.clone().use_async_commit(secondaries);
+            let ts = futures::executor::block_on(
+                status.check_secondary_locks(&primary, &mut HashMap::new()),
+            )
+            .unwrap();
+            assert_eq!(ts, expected, "secondaries {keys:?}");
+        }
+    }
 
     #[test]
     fn test_expired_lock_resolution_returns_before_spawning_shard_tasks() {
@@ -923,7 +958,7 @@ mod tests {
         let commit_ts = TimeStamp::new(20);
         let last_change_ts = TimeStamp::new(7);
         let lock = Lock::new(
-            LockType::Pessimistic,
+            LockType::Lock,
             b"pk".to_vec(),
             start_ts,
             42,
@@ -936,12 +971,7 @@ mod tests {
         .set_last_change(last_change_ts, 5)
         .set_txn_source(99);
 
-        let write = LockResolver::build_write_for_restore_commit(
-            "test",
-            &Key::from_raw(b"k"),
-            &lock,
-            commit_ts,
-        );
+        let write = LockResolver::build_write_for_restore_commit(&lock, commit_ts);
 
         assert_eq!(write.write_type, WriteType::Lock);
         assert_eq!(write.start_ts, start_ts);
@@ -961,7 +991,6 @@ mod tests {
             (LockType::Put, WriteType::Put),
             (LockType::Delete, WriteType::Delete),
             (LockType::Lock, WriteType::Lock),
-            (LockType::Pessimistic, WriteType::Lock),
         ] {
             let lock = Lock::new(
                 lock_type,
@@ -973,12 +1002,7 @@ mod tests {
                 0,
                 TimeStamp::new(11),
             );
-            let write = LockResolver::build_write_for_restore_commit(
-                "test",
-                &Key::from_raw(b"k"),
-                &lock,
-                commit_ts,
-            );
+            let write = LockResolver::build_write_for_restore_commit(&lock, commit_ts);
             assert_eq!(write.write_type, expected, "lock_type {:?}", lock_type);
         }
     }

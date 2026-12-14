@@ -123,6 +123,27 @@ pub struct PackContext {
     reporter: Arc<dyn ReportPackBackupStepTrait>,
 }
 
+/// Trigger that determines the DFS directory for an online pack.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum OnlinePackTrigger {
+    #[default]
+    Manual,
+    Scheduled,
+}
+
+impl OnlinePackTrigger {
+    /// All trigger directories scanned by the online backup catalog.
+    pub const ALL: [Self; 2] = [Self::Manual, Self::Scheduled];
+
+    /// Directory prefix relative to the online manifest root.
+    pub fn directory_prefix(self) -> &'static str {
+        match self {
+            Self::Manual => "manual/",
+            Self::Scheduled => "scheduled/",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PackConfig {
     pub pd_config: pd_client::Config,
@@ -134,6 +155,10 @@ pub struct PackConfig {
 
     pub keyspace_name: String,
     pub offline: bool,
+
+    /// Set by the caller that starts the online pack.
+    #[serde(skip)]
+    pub online_pack_trigger: OnlinePackTrigger,
 }
 
 pub struct PackedBackupMeta {
