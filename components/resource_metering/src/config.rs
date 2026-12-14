@@ -3,7 +3,10 @@
 
 use std::{
     error::Error,
-    sync::atomic::{AtomicU8, Ordering::Relaxed},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering::Relaxed},
+    },
 };
 
 use online_config::{ConfigChange, OnlineConfig};
@@ -166,6 +169,11 @@ impl Config {
     }
 }
 
+/// Shared by the recorder and reporter for a single dispatch. The dispatcher
+/// holds the lock while enqueueing notifications and publishes the config only
+/// after the last enqueue succeeds. An empty slot cancels queued notifications.
+pub type PendingConfig = Arc<Mutex<Option<Config>>>;
+
 /// ConfigManager implements [online_config::ConfigManager], which is used
 /// to control the dynamic update of the configuration.
 pub struct ConfigManager {
@@ -190,22 +198,45 @@ impl ConfigManager {
             address_notifier,
         }
     }
+
+    /// Returns the config after `change`, or an error if `dispatch` can not
+    /// apply `change`.
+    fn check_change(&self, change: &ConfigChange) -> Result<Config, Box<dyn Error>> {
+        let mut new_config = self.current_config.clone();
+        new_config.update(change.clone())?;
+        new_config.validate()?;
+        Ok(new_config)
+    }
 }
 
 impl online_config::ConfigManager for ConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> Result<(), Box<dyn Error>> {
-        let mut new_config = self.current_config.clone();
-        new_config.update(change)?;
-        new_config.validate()?;
+        let new_config = self.check_change(&change)?;
+        let pending = PendingConfig::default();
+        let mut committed = pending.lock().unwrap();
+        self.recorder_notifier.notify(pending.clone())?;
+        self.reporter_notifier.notify(pending.clone())?;
+        // Queue the address last. Once it can change, no fallible enqueue remains.
         if self.current_config.receiver_address != new_config.receiver_address {
             self.address_notifier
-                .notify(new_config.receiver_address.clone());
+                .notify(new_config.receiver_address.clone())?;
         }
-        // Notify reporter that the configuration has changed.
-        self.recorder_notifier.notify(new_config.clone());
-        self.reporter_notifier.notify(new_config.clone());
+        *committed = Some(new_config.clone());
         self.current_config = new_config;
         Ok(())
+    }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        let Ok(new_config) = self.check_change(change) else {
+            return ConfigChange::new();
+        };
+        let mut accepted = change.clone();
+        // A non-empty address works only if its data sink registered, which can
+        // fail without notice after `dispatch` returns. Clearing always applies.
+        if !new_config.receiver_address.is_empty() {
+            accepted.remove("receiver_address");
+        }
+        accepted
     }
 }
 
@@ -214,6 +245,94 @@ mod tests {
     use tikv_util::config::ReadableDuration;
 
     use super::*;
+
+    #[test]
+    fn test_queue_failure_preserves_committed_metering_config() {
+        use online_config::ConfigManager as _;
+        use tikv_util::worker::{Runnable, RunnableWithTimer, dummy_scheduler};
+
+        use crate::{
+            CollectorRegHandle, IO_COLLECTION_TEST_LOCK, IoCollectionConfigGuard, RecorderBuilder,
+            Reporter,
+        };
+
+        let _lock = IO_COLLECTION_TEST_LOCK.lock().unwrap();
+        let _restore = IoCollectionConfigGuard::set(true, true);
+        let (recorder_tx, mut recorder_rx) = dummy_scheduler();
+        let (reporter_tx, mut reporter_rx) = dummy_scheduler();
+        let (address_tx, _address_rx) = dummy_scheduler();
+        let initial = Config::default();
+        let mut recorder = RecorderBuilder::default().build();
+        let mut reporter = Reporter::new(
+            initial.clone(),
+            CollectorRegHandle::new(recorder_tx.clone()),
+            reporter_tx.clone(),
+        );
+        let mut manager = ConfigManager::new(
+            initial.clone(),
+            RecorderConfigChangeNotifier::new(recorder_tx),
+            ReporterConfigChangeNotifier::new(reporter_tx),
+            AddressChangeNotifier::new(address_tx.clone()),
+        );
+
+        let settings = Config {
+            enable_network_io_collection: false,
+            report_receiver_interval: ReadableDuration::secs(2),
+            ..initial.clone()
+        };
+        let with_address = Config {
+            receiver_address: "127.0.0.1:20160".to_owned(),
+            ..settings.clone()
+        };
+        assert_eq!(
+            manager.dry_run(&initial.diff(&with_address)),
+            initial.diff(&settings)
+        );
+
+        // The last enqueue fails after both config notifications are queued.
+        address_tx.stop();
+        manager.dispatch(initial.diff(&with_address)).unwrap_err();
+        recorder.run(recorder_rx.recv().unwrap());
+        reporter.run(reporter_rx.recv().unwrap());
+        assert!(io_collection_config().network_io_collection_enabled());
+        assert_eq!(reporter.get_interval(), initial.report_receiver_interval.0);
+        assert_eq!(manager.current_config, initial);
+
+        // The same settings without an address change can still be committed.
+        manager.dispatch(initial.diff(&settings)).unwrap();
+        recorder.run(recorder_rx.recv().unwrap());
+        reporter.run(reporter_rx.recv().unwrap());
+        assert!(!io_collection_config().network_io_collection_enabled());
+        assert_eq!(reporter.get_interval(), settings.report_receiver_interval.0);
+        assert_eq!(manager.current_config, settings);
+    }
+
+    #[test]
+    fn test_full_reporter_queue_keeps_previous_receiver() {
+        use online_config::ConfigManager as _;
+        use tikv_util::worker::{LazyWorker, dummy_scheduler};
+
+        let (recorder, _recorder_rx) = dummy_scheduler();
+        let reporter = LazyWorker::new_with_pending_capacity("full-metering-reporter", 0);
+        let (address, _address_rx) = dummy_scheduler();
+        let initial = Config {
+            receiver_address: "127.0.0.1:20160".into(),
+            ..Config::default()
+        };
+        let mut manager = ConfigManager::new(
+            initial.clone(),
+            RecorderConfigChangeNotifier::new(recorder),
+            ReporterConfigChangeNotifier::new(reporter.scheduler()),
+            AddressChangeNotifier::new(address.clone()),
+        );
+        let candidate = Config {
+            receiver_address: "127.0.0.1:20161".into(),
+            ..initial.clone()
+        };
+        manager.dispatch(initial.diff(&candidate)).unwrap_err();
+        assert_eq!(address.pending_tasks(), 0);
+        assert_eq!(manager.current_config, initial);
+    }
 
     #[test]
     fn test_config_validate() {

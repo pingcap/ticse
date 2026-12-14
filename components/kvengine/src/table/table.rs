@@ -717,6 +717,8 @@ pub enum Error {
     EncryptionKeyUnavailable(String),
     #[error("memory limit exceeded for {0} bytes")]
     MemoryLimitExceeded(u64),
+    #[error("file range not ready: {0:?}")]
+    NotReady(super::file::FileRange),
     #[error("IA manager error: {0}")]
     IaMgr(String),
     #[error("compaction input streaming error: {0}")]

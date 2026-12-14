@@ -652,6 +652,12 @@ Why:
 - Some tables are async-backed (IA or remote).
 - Iterator traits provide sync and async variants for seek/next.
 - Call sites must respect `is_next_sync` and `is_next_version_sync`.
+- SST and Concat navigation probe resident ranges synchronously. An uncached
+  range returns `Error::NotReady`, and the async navigation entry points fill
+  and retry that primitive. Replay retains the requested ranges through the
+  operation even if IA bypasses cache admission.
+- Concat commits a child transition after positioning it. Current and
+  historical SST block read failures retain fail-stop behavior.
 - WRITE_CF delta scans group memtable and L0 iterators behind one
   `is_always_sync` merge child, then merge that child with stable-level
   iterators in the outer async merge.
@@ -1084,9 +1090,14 @@ Why:
 
 Fallback behavior:
 
-- If no remote compactor is configured, compaction runs locally.
+- `dfs.remote-compactor-addr` and periodic worker registrations independently
+  supply endpoints. Clearing the configured URL or deregistering a worker
+  removes only that source, even when both use the same URL. New work runs
+  locally when there are no endpoints.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
-- Temporary failures trigger retries with exponential backoff.
+- Temporary failures trigger retries with exponential backoff. Each retry
+  selects an eligible endpoint after its delay; changing the route does not
+  cancel a request already sent.
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
@@ -1239,6 +1250,11 @@ Why:
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
+- Local and IA metadata share `MinMaxIndex::parse` after checksum and
+  decompressed-length validation; the directory must match its pack count.
+  It checks for paired bounds and enough trailing marks. An extra prefix is
+  accepted only for legacy NOT NULL indexes with a sparse null map: exactly
+  two `1` bytes per pack whose `has_value` mark is zero.
 - Static TIMESTAMP rough filters receive session timezone through `TableScanCtx`.
   Stored min/max stay in UTC; UTC and zero-offset sessions compare packed values
   directly. Other sessions project temporary bounds and TIMESTAMP literals to
