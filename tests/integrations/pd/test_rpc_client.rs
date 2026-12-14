@@ -629,11 +629,54 @@ fn test_gc_watch_reports_unimplemented_on_receive() {
     let _guard = runtime.enter();
     let server = MockServer::new(1);
     let client = new_client(server.bind_addrs(), None);
-    // The generated old-PD service can create the RPC handle successfully but
-    // reports unsupported capability only when its first response is received.
+    // The client gets a stream handle even with an old PD. The first receive
+    // reports that the server does not support Watch.
     let mut stream = block_on(client.watch_gc_states()).unwrap();
     let response = block_on(tokio::time::timeout(Duration::from_secs(5), stream.next()))
         .unwrap()
         .unwrap();
     assert!(matches!(response, Err(PdError::Incompatible)));
+}
+
+#[test]
+fn test_gc_watch_skips_initial_state_on_first_subscription_and_reconnect() {
+    use std::sync::Mutex;
+
+    use futures::TryStreamExt;
+    use pd_client::PdClient;
+
+    #[derive(Default)]
+    struct WatchRequests {
+        skip_loading_initial: Mutex<Vec<bool>>,
+    }
+
+    impl PdMocker for WatchRequests {
+        fn watch_gc_states(
+            &self,
+            req: &pdpb::WatchGcStatesRequest,
+        ) -> Option<pdpb::WatchGcStatesResponse> {
+            self.skip_loading_initial
+                .lock()
+                .unwrap()
+                .push(req.get_skip_loading_initial());
+            Some(pdpb::WatchGcStatesResponse::default())
+        }
+    }
+
+    let runtime = setup_runtime();
+    let _guard = runtime.enter();
+    let requests = Arc::new(WatchRequests::default());
+    let server = MockServer::with_case(1, requests.clone());
+    let client = new_client(server.bind_addrs(), None);
+
+    block_on(tokio::time::timeout(Duration::from_secs(5), async {
+        // Reuse the client after the server closes the first subscription.
+        for _ in 0..2 {
+            let mut stream = client.watch_gc_states().await.unwrap();
+            assert!(stream.try_next().await.unwrap().is_some());
+            assert!(stream.try_next().await.unwrap().is_none());
+        }
+    }))
+    .unwrap();
+    assert_eq!(*requests.skip_loading_initial.lock().unwrap(), [true, true]);
 }

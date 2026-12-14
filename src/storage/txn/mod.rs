@@ -210,6 +210,12 @@ impl Error {
     }
 }
 
+impl From<kvengine::table::Error> for ErrorInner {
+    fn from(err: kvengine::table::Error) -> Self {
+        Self::Mvcc(err.into())
+    }
+}
+
 impl From<ErrorInner> for Error {
     #[inline]
     fn from(e: ErrorInner) -> Self {

@@ -319,8 +319,7 @@ fn test_heavy_codec_online_updates_are_independent_of_stream_tasks() {
         (large_key.as_slice(), large_value.as_slice()),
     ];
 
-    // Exercise each transport placement independently. Keep the stream open
-    // across codec changes so cached strategies must observe online updates.
+    // Exercise each transport placement independently of codec offloading.
     for transport in [
         RpcWorkerTasks::empty(),
         RpcWorkerTasks::STREAM_RECV,
@@ -339,13 +338,10 @@ fn test_heavy_codec_online_updates_are_independent_of_stream_tasks() {
         let cq_before = stream_tasks_snapshot("grpc_cq");
         let mut metadata = MetadataBuilder::with_capacity(1);
         metadata.add_str("tikv-keyspace-id", "42").unwrap();
-        let (mut sender, mut receiver) = kv_client
-            .batch_commands_opt(
-                CallOption::default()
-                    .headers(metadata.build())
-                    .timeout(Duration::from_secs(60)),
-            )
-            .unwrap();
+        let options = CallOption::default()
+            .headers(metadata.build())
+            .timeout(Duration::from_secs(60));
+        let (mut sender, mut receiver) = kv_client.batch_commands_opt(options.clone()).unwrap();
         assert_heavy_codec_round_trip(&mut sender, &mut receiver, &context, read_ts, &data, false);
         let worker_streaming = stream_tasks_snapshot("rpc_worker");
         let cq_streaming = stream_tasks_snapshot("grpc_cq");
@@ -361,6 +357,14 @@ fn test_heavy_codec_online_updates_are_independent_of_stream_tasks() {
         );
 
         set_tasks(transport | RpcWorkerTasks::HEAVY_CODEC);
+        // A stream created with heavy codec disabled stays inline until EOF.
+        assert_heavy_codec_round_trip(&mut sender, &mut receiver, &context, read_ts, &data, false);
+        block_on(sender.close()).unwrap();
+        assert!(block_on(receiver.next()).is_none());
+        wait_for_stream_tasks("rpc_worker", worker_before);
+        wait_for_stream_tasks("grpc_cq", cq_before);
+
+        let (mut sender, mut receiver) = kv_client.batch_commands_opt(options).unwrap();
         assert_heavy_codec_round_trip(&mut sender, &mut receiver, &context, read_ts, &data, true);
 
         // The threshold is also live: suppress both directions, then lower it

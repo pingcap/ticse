@@ -175,7 +175,12 @@ fn test_destroy_range_clears_encrypted_keyspace_before_consecutive_merges() {
     for store in std::iter::once(right_leader).chain(stores) {
         destroy_keyspace_range(&client, store, &start, &boundary);
     }
-    assert!(!cluster.get_snap(node, &middle).has_data_in_prefix(&start));
+    assert!(
+        !cluster
+            .get_snap(node, &middle)
+            .has_data_in_prefix(&start)
+            .unwrap()
+    );
     assert!(try_wait(
         || nodes.iter().all(|&node| {
             let engine = cluster.get_kvengine(node);

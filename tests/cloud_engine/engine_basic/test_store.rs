@@ -72,7 +72,10 @@ fn test_point_get(#[case] enable_ia: bool) {
     let read_ts = dag_test.get_ts().into_inner();
     let task = async move {
         for m in muts {
-            let item = snap_access.get_async(WRITE_CF, m.get_key(), read_ts).await;
+            let item = snap_access
+                .get_async(WRITE_CF, m.get_key(), read_ts)
+                .await
+                .unwrap();
             debug!(
                 "get_async key {:?}, item {:?}, expect {:?}",
                 m.get_key(),

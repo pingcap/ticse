@@ -95,7 +95,10 @@ pub struct CheckTableParams {
     pub ends_to_table_id: Option<i64>,
 }
 
-pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
+pub fn execute_check_table(
+    config: CheckTableConfig,
+    params: CheckTableParams,
+) -> Result<(), String> {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
@@ -208,8 +211,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
             backup_reader.clone(),
             &keyspace_prefix,
             TimeStamp::new(check_table_ts),
-        ))
-        .unwrap();
+        ))?;
         let starts_from_table_id = if idx == 0 {
             params.starts_from_table_id
         } else {
@@ -229,9 +231,10 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
                 &backup_reader,
                 &keyspace_prefix,
                 &task,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -324,7 +327,7 @@ fn run_task(
     reader: &BackupReader,
     keyspace: &[u8],
     task: &CheckTableTask,
-) {
+) -> Result<(), String> {
     let table_id = task.partition_id.unwrap_or(task.table_id);
     let mut row_start = keyspace.to_vec();
     row_start.extend_from_slice(&encode_row_key(table_id, i64::MIN));
@@ -350,7 +353,7 @@ fn run_task(
                 *num_cols,
                 segment_count,
             )
-            .unwrap();
+            .map_err(|e| format!("table {table_id} index {idx_id}: {e}"))?;
         info!("table {} index {} count {}", table_id, idx_id, idx_count);
     }
     let row_count = reader
@@ -362,14 +365,14 @@ fn run_task(
             &table_path,
             segment_count,
         )
-        .unwrap();
+        .map_err(|e| format!("table {table_id} rows: {e}"))?;
     info!("table {} row count {}", table_id, row_count);
     let checker = TableChecker::new(table_path.clone(), segment_count, task);
     let (invalid_rows, invalid_indices) = checker.check();
     fs::remove_dir_all(&table_path).unwrap();
     if invalid_rows.len() + invalid_indices.len() == 0 {
         info!("table {} {} check ok", task.table_name, task.table_id);
-        return;
+        return Ok(());
     }
     error!(
         "keyspace {} table {} {} invalid rows {}, invalid indices {}",
@@ -426,6 +429,7 @@ fn run_task(
     let mut schema_file = File::create(schema_file_path).unwrap();
     let schema_str = serde_json::to_string_pretty(&task.table_info).unwrap();
     schema_file.write_all(schema_str.as_bytes()).unwrap();
+    Ok(())
 }
 
 fn table_path(dir: &Path, keyspace_id: u32, table_id: i64) -> PathBuf {
@@ -617,14 +621,14 @@ impl BackupReader {
         Ok(meta_writer.finish())
     }
 
-    fn get_snap(&self, meta: &ShardMeta) -> SnapAccess {
+    fn get_snap(&self, meta: &ShardMeta) -> Result<SnapAccess, String> {
         if let Some(shard) = self.kv.get_shard(meta.id) {
-            return shard.new_snap_access();
+            return shard.try_new_snap_access().map_err(|e| e.to_string());
         }
         let cached = self.snap_cache.lock().unwrap().clone();
         if let Some(snap) = cached {
             if snap.get_id() == meta.id {
-                return snap;
+                return Ok(snap);
             }
         }
         let runtime = self.snap_ctx.dfs.get_runtime();
@@ -638,10 +642,10 @@ impl BackupReader {
                 &snapshot,
                 MemoryLimiter::new(u64::MAX, None),
             ))
-            .unwrap();
+            .map_err(|e| e.to_string())?;
         let mut guard = self.snap_cache.lock().unwrap();
         *guard = Some(snap.clone());
-        snap
+        Ok(snap)
     }
 
     fn iterate<F>(&self, start: &[u8], end: &[u8], mut f: F) -> Result<(), String>
@@ -661,21 +665,21 @@ impl BackupReader {
             if meta.range.outer_start.chunk() >= end {
                 return Ok(());
             }
-            let snap = self.get_snap(meta);
+            let snap = self.get_snap(meta)?;
             let mut it = snap.new_iterator(0, false, false, Some(self.ts), false);
-            it.seek(seek_key);
+            it.seek(seek_key).map_err(|err| err.to_string())?;
             while it.valid() {
                 if it.key() >= end {
                     return Ok(());
                 }
                 key_buf.truncate(0);
                 key_buf.extend_from_slice(it.key());
-                let um = UserMeta::from_slice(it.user_meta());
-                let val = it.val();
+                let um = UserMeta::try_from_slice(it.user_meta()).map_err(|err| err.to_string())?;
+                let val = it.val().map_err(|err| err.to_string())?;
                 if !val.is_empty() && !f(&key_buf, um, val) {
                     return Ok(());
                 }
-                it.next();
+                it.next().map_err(|err| err.to_string())?;
             }
             seek_key = meta.range.outer_end.chunk();
         }
@@ -943,4 +947,59 @@ fn row_file_path(table_path: &Path, seg_id: usize) -> PathBuf {
 
 fn idx_file_path(table_path: &Path, seg_id: usize, idx_id: i16) -> PathBuf {
     table_path.join(format!("{}.idx_{}", seg_id, idx_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_table_task_reports_row_and_index_metadata_errors() {
+        let (kv, _tx) = kvengine::test_engine::new_test_engine();
+        let mut wb = kvengine::WriteBatch::default();
+        wb.reset(1);
+        wb.set_sequence(10);
+        wb.put(kvengine::WRITE_CF, &encode_row_key(1, 1), b"v", 0, &[1], 10);
+        wb.put(
+            kvengine::WRITE_CF,
+            &encode_index_seek_key(2, 1, &[]),
+            b"v",
+            0,
+            &[1],
+            10,
+        );
+        kv.write(&mut wb, &[]);
+        let meta = ShardMeta::new(1, &kvengine::test_engine::new_initial_cs(false));
+        let reader = BackupReader::new(
+            10,
+            kv.engine.clone(),
+            vec![meta],
+            kv.get_dfs(),
+            kv.get_master_key(),
+            kv.get_txn_chunk_manager(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = CheckTableConfig {
+            data_dir: dir.path().display().to_string(),
+            ..Default::default()
+        };
+        for (table_id, indices, context) in [
+            (1, vec![], "table 1 rows"),
+            (2, vec![(1, 0)], "table 2 index 1"),
+        ] {
+            let task = CheckTableTask {
+                table_name: "test".into(),
+                table_id,
+                is_common_handle: false,
+                partition_id: None,
+                indices,
+                table_info: TableInfo::default(),
+            };
+            let err = run_task(&cfg, 0, &reader, &[], &task).unwrap_err();
+            assert!(
+                err.contains(context) && err.contains("invalid MVCC user metadata"),
+                "{err}"
+            );
+        }
+    }
 }

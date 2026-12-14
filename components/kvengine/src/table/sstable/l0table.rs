@@ -333,14 +333,16 @@ impl L0TableCore {
         self.footer.snap_version
     }
 
-    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
-        if !self.data_bound().overlap_bound(bound) {
-            return false;
+    /// Checks each populated CF for a key in the requested range.
+    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> Result<bool> {
+        if self.data_bound().overlap_bound(bound) {
+            for table in self.cfs.iter().flatten() {
+                if table.has_overlap(bound)? {
+                    return Ok(true);
+                }
+            }
         }
-        self.cfs
-            .iter()
-            .filter_map(|t| t.as_ref())
-            .any(|t| t.has_overlap(bound))
+        Ok(false)
     }
 
     pub fn total_blob_size(&self) -> u64 {

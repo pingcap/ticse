@@ -885,11 +885,14 @@ impl Dfs for AzureFs {
         .await
     }
 
-    async fn remove(&self, file_id: u64, _file_len: Option<u64>, opts: Options) {
-        let file_key = self.file_key(file_id, opts.file_type);
-        if let Err(err) = self.set_deleted_tag(&file_key, true).await {
-            error!("failed to mark azure object removed: {:?}", err);
-        }
+    async fn mark_removed(
+        &self,
+        file_id: u64,
+        _file_len: Option<u64>,
+        opts: Options,
+    ) -> crate::dfs::Result<()> {
+        self.set_deleted_tag(&self.file_key(file_id, opts.file_type), true)
+            .await
     }
 
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> crate::dfs::Result<()> {

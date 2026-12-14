@@ -41,13 +41,17 @@ use yatp::task::future;
 use super::GC_SAFE_POINT_METRICS_TEST_LOCK;
 use crate::{
     RaftRouter,
-    store::{Config, CpuUtilCollector, Engines, PdRunner, PdTask, worker::AutoSplitController},
+    store::{
+        Config, CpuUtilCollector, Engines, PdRunner, PdTask, SplitValidator,
+        worker::AutoSplitController,
+    },
 };
 
 struct TestPdRunnerSuite {
     pd_worker: tikv_util::worker::LazyWorker<PdTask>,
     background_worker: tikv_util::worker::Worker,
     engines: Engines,
+    split_validator: SplitValidator,
     pool: yatp::ThreadPool<future::TaskCell>,
     idle_notification: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
     _temp_dir: TempDir,
@@ -94,6 +98,16 @@ impl TestPdRunnerSuite {
         rf_store_cfg: Config,
         enable_safe_point_v2: bool,
     ) -> TestPdRunnerSuite {
+        let (mut suite, pd_runner) = Self::build(pd_client, rf_store_cfg, enable_safe_point_v2);
+        suite.pd_worker.start(pd_runner);
+        suite
+    }
+
+    fn build(
+        pd_client: Arc<dyn PdClient>,
+        rf_store_cfg: Config,
+        enable_safe_point_v2: bool,
+    ) -> (Self, PdRunner) {
         // GC metrics resolve keyspace names even without storage-size data.
         init_keyspace_manager(
             Arc::new(TestPdClient::new(1, false)),
@@ -104,7 +118,7 @@ impl TestPdRunnerSuite {
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
 
-        let mut pd_worker = tikv_util::worker::LazyWorker::new("pd-worker");
+        let pd_worker = tikv_util::worker::LazyWorker::new("pd-worker");
         let background_worker = tikv_util::worker::Worker::new("test-background-worker");
 
         let runner = IdleObservedRunner::default();
@@ -127,6 +141,7 @@ impl TestPdRunnerSuite {
         let auto_split_controller =
             AutoSplitController::new(SplitConfigManager::default(), 1, 1, None);
         let collector_reg_handle = CollectorRegHandle::new_for_test();
+        let split_validator = SplitValidator::new();
         let pd_runner = PdRunner::new(
             &rf_store_cfg,
             cold_region_cfg_tracker,
@@ -134,6 +149,8 @@ impl TestPdRunnerSuite {
             pd_client,
             router,
             Arc::default(),
+            Arc::default(),
+            split_validator.clone(),
             pd_worker.scheduler(),
             auto_split_controller,
             collector_reg_handle,
@@ -148,16 +165,16 @@ impl TestPdRunnerSuite {
             HealthController::new(),
         );
 
-        pd_worker.start(pd_runner);
-
-        Self {
+        let suite = Self {
             _temp_dir: temp_dir,
             engines: engine,
+            split_validator,
             pool: yatp_pool,
             idle_notification,
             background_worker,
             pd_worker,
-        }
+        };
+        (suite, pd_runner)
     }
 
     fn assert_gc_tick_does_not_poll(&self, pd: &WatchPdClient) {
@@ -292,7 +309,10 @@ fn test_update_gc_safe_point_avoiding_concurrent_running() {
     assert_eq!(pd.call_count.load(Ordering::SeqCst), 1);
 }
 
+type HeartbeatHandler = Box<dyn Fn(RegionHeartbeatResponse) + Send>;
+
 struct WatchPdClient {
+    heartbeat_handler_tx: Option<std::sync::mpsc::Sender<HeartbeatHandler>>,
     watch_results:
         std::sync::Mutex<std::collections::VecDeque<pd_client::Result<pd_client::GcStatesStream>>>,
     watch_calls: AtomicUsize,
@@ -306,6 +326,7 @@ struct WatchPdClient {
 impl WatchPdClient {
     fn new() -> Self {
         Self {
+            heartbeat_handler_tx: None,
             watch_results: Default::default(),
             watch_calls: AtomicUsize::new(0),
             poll_calls: AtomicUsize::new(0),
@@ -335,10 +356,25 @@ impl PdClient for WatchPdClient {
     fn get_cluster_id(&self) -> pd_client::Result<u64> {
         Ok(1)
     }
-    fn handle_region_heartbeat_response(
+    fn get_store(&self, store_id: u64) -> pd_client::Result<kvproto::metapb::Store> {
+        let mut store = kvproto::metapb::Store::default();
+        store.set_id(store_id);
+        Ok(store)
+    }
+    fn handle_region_heartbeat_response(&self, _: u64, handler: HeartbeatHandler) -> PdFuture<()> {
+        if let Some(tx) = &self.heartbeat_handler_tx {
+            tx.send(handler).unwrap();
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn region_heartbeat(
         &self,
-        _: u64,
-        _: Box<dyn Fn(RegionHeartbeatResponse) + Send + 'static>,
+        _term: u64,
+        _region: kvproto::metapb::Region,
+        _leader: kvproto::metapb::Peer,
+        _region_stat: pd_client::RegionStat,
+        _replication_status: Option<kvproto::replication_modepb::RegionReplicationStatus>,
+        _bucket_meta: Option<kvproto::metapb::BucketMeta>,
     ) -> PdFuture<()> {
         Box::pin(async { Ok(()) })
     }
@@ -380,6 +416,89 @@ impl PdClient for WatchPdClient {
         let point = self.point.load(Ordering::SeqCst);
         Box::pin(async move { Ok(point) })
     }
+}
+
+#[test]
+fn test_change_split_updates_shared_split_validator() {
+    let (handler_tx, handler_rx) = std::sync::mpsc::channel();
+    let suite = TestPdRunnerSuite::with_pd_client(Arc::new(WatchPdClient {
+        heartbeat_handler_tx: Some(handler_tx),
+        ..WatchPdClient::new()
+    }));
+    let region_id = 1;
+    suite
+        .pd_worker
+        .scheduler()
+        .schedule(PdTask::DestroyPeer {
+            region_id,
+            keyspace_id: None,
+        })
+        .unwrap();
+    let handler = handler_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    for enabled in [false, true] {
+        let mut response = RegionHeartbeatResponse::default();
+        response.set_region_id(region_id);
+        response.mut_change_split().set_auto_split_enabled(enabled);
+        handler(response);
+        assert_eq!(suite.split_validator.is_disabled(region_id), !enabled);
+    }
+}
+
+#[test]
+fn test_pd_change_split_disable_suppresses_half_split_key_range() {
+    tikv_util::thread_group::set_properties(Some(
+        tikv_util::thread_group::GroupProperties::default(),
+    ));
+    let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (handler_tx, handler_rx) = std::sync::mpsc::channel();
+    let suite = TestPdRunnerSuite::with_pd_client(Arc::new(WatchPdClient {
+        heartbeat_handler_tx: Some(handler_tx),
+        ..WatchPdClient::new()
+    }));
+    let region_id = 1;
+    suite
+        .pd_worker
+        .scheduler()
+        .schedule(PdTask::DestroyPeer {
+            region_id,
+            keyspace_id: None,
+        })
+        .unwrap();
+    let handler = handler_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    // PD turns off automatic splitting for the region.
+    let mut response = RegionHeartbeatResponse::default();
+    response.set_region_id(region_id);
+    response.mut_change_split().set_auto_split_enabled(false);
+    handler(response);
+    assert!(suite.split_validator.is_disabled(region_id));
+
+    // A peer FSM sharing that validator rejects the half-split range before any
+    // split work is scheduled.
+    let (pd_scheduler, _pd_tasks) = tikv_util::worker::dummy_scheduler();
+    let (engines, _temp_dir) = super::new_test_engines();
+    let region = crate::store::initial_region(1, region_id, 1);
+    let mut fsm = super::new_test_peer_fsm(engines.clone(), &region).unwrap();
+    let mut ctx = super::new_test_raft_ctx(engines, Some(pd_scheduler));
+    ctx.global.split_validator = suite.split_validator.clone();
+    fsm.peer.raft_group.raft.state = raft::StateRole::Leader;
+    let peer_id = fsm.peer_id();
+    let mut key_range = kvproto::kvrpcpb::KeyRange::default();
+    key_range.set_start_key(b"a".to_vec());
+    key_range.set_end_key(b"z".to_vec());
+    let failed_before = raftstore::store::metrics::LOAD_BASE_SPLIT_EVENT
+        .fallback_dispatch_failed
+        .get();
+    crate::store::peer_fsm::PeerMsgHandler::new(&mut fsm, &mut ctx)
+        .on_schedule_half_split_key_range(peer_id, region.get_region_epoch().clone(), key_range);
+    assert_eq!(
+        raftstore::store::metrics::LOAD_BASE_SPLIT_EVENT
+            .fallback_dispatch_failed
+            .get(),
+        failed_before + 1
+    );
 }
 
 fn watch_upsert(id: u32, point: u64) -> txn_types::GcStateChange {
@@ -431,7 +550,7 @@ fn test_gc_watch_streams_without_polling() {
 }
 
 #[test]
-fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
+fn test_gc_watch_reconnect_retains_scopes_until_updated_or_removed() {
     let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
     let pd = Arc::new(WatchPdClient::new());
     let first = pd.stream();
@@ -445,7 +564,7 @@ fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
     );
     let engine = &suite.engines.kv;
 
-    // Initial state is split: null does not determine default's GC mode.
+    // Default is unknown until its own state arrives.
     first
         .unbounded_send(Ok(vec![
             watch_upsert(NULL_KEYSPACE_ID, 90),
@@ -462,32 +581,32 @@ fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
         .unwrap();
     wait_for_gc(|| engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner() == 10);
 
-    // EOF and a new stream handle retain history until the first valid response.
     drop(first);
     wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 2);
+    // A newly registered watch can stay silent. It keeps serving cached points.
+    suite.assert_gc_tick_does_not_poll(&pd);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 20);
+
+    // The first update after reconnect only affects the keyspace it names.
+    next.unbounded_send(Ok(vec![watch_upsert(2, 30)])).unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(2).into_inner() == 30);
     assert_eq!(engine.get_gc_safe_point(1).into_inner(), 20);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         10
     );
-    next.unbounded_send(Ok(vec![watch_upsert(NULL_KEYSPACE_ID, 100)]))
-        .unwrap();
-    wait_for_gc(|| engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner() == 100);
-    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
-    assert_eq!(
-        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
-        0
-    );
 
-    // Default remains conservative during split reinitialization, then recovers.
-    next.unbounded_send(Ok(vec![watch_upsert(DEFAULT_KEYSPACE_ID, 10)]))
+    next.unbounded_send(Ok(vec![watch_upsert(1, 40)])).unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(1).into_inner() == 40);
+    next.unbounded_send(Ok(vec![txn_types::GcStateChange::Removed(1)]))
         .unwrap();
-    wait_for_gc(|| engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner() == 10);
+    wait_for_gc(|| engine.get_gc_safe_point(1).into_inner() == 0);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 30);
     suite.assert_gc_tick_does_not_poll(&pd);
 }
 
 #[test]
-fn test_gc_watch_empty_first_response_clears_retained_cache() {
+fn test_gc_watch_empty_first_response_keeps_retained_cache() {
     let pd = Arc::new(WatchPdClient::new());
     let first = pd.stream();
     let invalid = pd.stream();
@@ -509,11 +628,10 @@ fn test_gc_watch_empty_first_response_clears_retained_cache() {
     wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 3);
     assert_eq!(engine.get_gc_safe_point(1).into_inner(), 20);
 
-    // A valid empty initialization accepts the subscription and removes history.
     empty.unbounded_send(Ok(vec![])).unwrap();
-    wait_for_gc(|| engine.gc_states_cache_len() == 0);
     empty.unbounded_send(Ok(vec![watch_upsert(2, 30)])).unwrap();
     wait_for_gc(|| engine.get_gc_safe_point(2).into_inner() == 30);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 20);
     assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 3);
     assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
 }
@@ -669,4 +787,124 @@ fn test_gc_watch_disabled_retains_get_all_and_legacy_fallback() {
         assert!(pd.legacy_calls.load(Ordering::SeqCst) > 0);
         assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 0);
     }
+}
+
+pub(crate) fn with_test_pd_runner(check: impl FnOnce(&mut PdRunner, &Engines)) {
+    use tikv_util::worker::Runnable;
+
+    let (suite, mut runner) =
+        TestPdRunnerSuite::build(Arc::new(WatchPdClient::new()), Config::default(), false);
+    check(&mut runner, &suite.engines);
+    runner.shutdown();
+}
+
+pub(crate) fn deliver_region_stats(
+    runner: &mut PdRunner,
+    peers: &[raftstore::store::RegionPeerId],
+) {
+    use kvproto::pdpb::QueryKind;
+    use pd_client::BucketMeta;
+    use raftstore::store::{FlowStatistics, ReadStats, WriteStats};
+    use resource_metering::{RawRecord, RawRecords, TagInfos, ThreadPoolType};
+    use tikv_util::worker::Runnable;
+
+    let mut read_stats = ReadStats::default();
+    let mut write_stats = WriteStats::default();
+    let mut raw_records = RawRecords {
+        duration: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let flow = FlowStatistics {
+        read_keys: 5,
+        read_bytes: 128,
+    };
+    let mut record = RawRecord::default();
+    record.add_cpu_time(11, ThreadPoolType::UnifiedRead);
+    record.add_cpu_time(13, ThreadPoolType::Scheduler);
+    record.add_cpu_time(17, ThreadPoolType::Unknown);
+    for &peer in peers {
+        let bucket = Arc::new(BucketMeta {
+            region_id: peer.region_id,
+            version: 1,
+            keys: vec![vec![], vec![]],
+            ..Default::default()
+        });
+        read_stats.add_flow(
+            peer,
+            Some(&bucket),
+            Some(b""),
+            Some(b""),
+            &flow,
+            &FlowStatistics::default(),
+        );
+        read_stats.add_query_count(peer, QueryKind::Get, 1);
+        write_stats.add_query_num(peer, QueryKind::Commit);
+        for store_id in [1, 2] {
+            let tag = Arc::new(TagInfos::new(
+                store_id,
+                peer.region_id,
+                peer.peer_id,
+                vec![(b"a".to_vec(), b"z".to_vec())],
+                Arc::default(),
+            ));
+            raw_records.records.insert(tag, record);
+        }
+    }
+    runner.run(PdTask::ReadStats { read_stats });
+    runner.run(PdTask::WriteStats { write_stats });
+    runner.run(PdTask::RegionCpuRecords(Arc::new(raw_records)));
+}
+
+#[test]
+fn test_store_destroy_peer_removes_shard_before_pd_task() {
+    use tikv_util::{
+        thread_group::{GroupProperties, mark_shutdown, set_properties},
+        worker::dummy_scheduler,
+    };
+
+    use super::*;
+
+    set_properties(Some(GroupProperties::default()));
+    let (engines, _temp_dir) = new_test_engines();
+    let region = initial_region(1, 1, 1);
+    let (scheduler, mut tasks) = dummy_scheduler();
+    let mut raft_ctx = new_test_raft_ctx(engines.clone(), Some(scheduler.clone()));
+    raft_ctx.global.store.set_id(1);
+    let mut meta = StoreMeta::new(PENDING_MSG_CAP);
+    meta.region_map.put(region.clone());
+    let startup = StartupBatchState::new(&raft_ctx.cfg, [1]);
+    let mut ctx = StoreContext::new(raft_ctx, Arc::new(std::sync::Mutex::new(meta)), startup);
+    let (_, rx) = tikv_util::mpsc::unbounded();
+    let mut store = StoreFsm::new(rx, &ctx.cfg);
+
+    let mut peer = new_test_peer_fsm(engines.clone(), &region).unwrap();
+    let kv = engines.kv.clone();
+    let (called, callback) = std::sync::mpsc::channel();
+    peer.peer.pending_reads.push_back(
+        ReadIndexRequest::with_command(
+            uuid::Uuid::new_v4(),
+            Default::default(),
+            Callback::read(Box::new(move |_| {
+                assert!(kv.get_shard(1).is_some());
+                assert_eq!(scheduler.pending_tasks(), 0);
+                called.send(()).unwrap();
+            })),
+            tikv_util::time::monotonic_raw_now(),
+        ),
+        false,
+    );
+    ctx.insert_peer(1, PeerStates::new(Applier::new_from_peer(&peer), peer));
+    StoreMsgHandler::new(&mut store, &mut ctx).handle_msg(StoreMsg::DestroyPeerForTest {
+        region_id: 1,
+        callback: Box::new(|| {}),
+    });
+
+    callback.try_recv().unwrap();
+    assert!(engines.kv.get_shard(1).is_none());
+    assert!(ctx.global.destroying.contains(&1));
+    assert!(matches!(
+        tasks.recv_timeout(Duration::from_secs(3)).unwrap(),
+        Some(PdTask::DestroyPeer { region_id: 1, .. })
+    ));
+    mark_shutdown();
 }
