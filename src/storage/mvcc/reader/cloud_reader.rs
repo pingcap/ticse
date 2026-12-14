@@ -599,7 +599,7 @@ impl CloudReader {
         );
         Self::observe_extra_cf_pruned_iter_stats(&prune_stats);
 
-        extra_iter.seek(raw_inner_key);
+        extra_iter.seek(raw_inner_key)?;
 
         if !extra_iter.valid() {
             Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, 0);
@@ -616,7 +616,7 @@ impl CloudReader {
             validate_extra_key_matches_raw_key(raw_inner_key.deref(), extra_iter.key().deref())?;
 
             if extra_iter.value().is_deleted() {
-                extra_iter.next();
+                extra_iter.next()?;
                 continue;
             }
 
@@ -635,7 +635,7 @@ impl CloudReader {
                 Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, iterations);
                 return Ok(Some(um));
             }
-            extra_iter.next();
+            extra_iter.next()?;
         }
         Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, iterations);
         Ok(None)

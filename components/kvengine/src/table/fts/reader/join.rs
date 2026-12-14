@@ -222,16 +222,16 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
     }
 
     #[inline]
-    async fn seek_iter_to_version(iter: &mut dyn TableIterator, version: u64) -> bool {
+    async fn seek_iter_to_version(iter: &mut dyn TableIterator, version: u64) -> Result<bool> {
         if version >= iter.version() {
-            return true;
+            return Ok(true);
         }
-        while next_version_async!(iter) {
+        while next_version_async!(iter)? {
             if version >= iter.version() {
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     async fn load_row_value(&mut self, handle: &[u8], version: u64) -> Result<RowLookup> {
@@ -258,14 +258,14 @@ impl<R: ColumnarFilterReader> FtsJoinReader<R> {
 
         let seek_key = InnerKey::from_inner_buf(&self.row_key_buf);
         for iter in self.iters.iter_mut() {
-            iter.seek_async(seek_key).await;
+            iter.seek_async(seek_key).await?;
             if !iter.valid() {
                 continue;
             }
             if iter.key() != seek_key {
                 continue;
             }
-            let ok = Self::seek_iter_to_version(iter.as_mut(), version).await;
+            let ok = Self::seek_iter_to_version(iter.as_mut(), version).await?;
             if !ok || !iter.valid() || iter.key() != seek_key {
                 continue;
             }
@@ -769,15 +769,15 @@ mod tests {
     }
 
     impl TableIterator for CountingRowIter {
-        fn next(&mut self) {
-            self.inner.next();
+        fn next(&mut self) -> crate::table::Result<()> {
+            self.inner.next()
         }
 
         fn is_next_sync(&self) -> bool {
             self.inner.is_next_sync()
         }
 
-        fn next_version(&mut self) -> bool {
+        fn next_version(&mut self) -> crate::table::Result<bool> {
             self.inner.next_version()
         }
 
@@ -785,13 +785,13 @@ mod tests {
             self.inner.is_next_version_sync()
         }
 
-        fn rewind(&mut self) {
-            self.inner.rewind();
+        fn rewind(&mut self) -> crate::table::Result<()> {
+            self.inner.rewind()
         }
 
-        fn seek(&mut self, key: InnerKey<'_>) {
+        fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
             self.seek_count.fetch_add(1, Ordering::Relaxed);
-            self.inner.seek(key);
+            self.inner.seek(key)
         }
 
         fn is_cf_sync(&self, cf: usize) -> bool {

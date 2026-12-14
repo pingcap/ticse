@@ -219,6 +219,8 @@ fn get_value_from_kvengine(
     );
     statistics.data.get += 1;
 
+    // TODO: Before enabling CDC with IA, resolve cold old-value reads
+    // asynchronously while preserving per-region event order.
     let item = snapshot
         .get(
             WRITE_CF,

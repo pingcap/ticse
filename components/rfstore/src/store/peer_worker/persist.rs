@@ -137,10 +137,13 @@ impl PersistBatch {
     /// Includes notification-only and dependency-only work, and explicit
     /// fences.
     pub fn has_work(&self) -> bool {
-        !self.raft_wb.is_empty()
-            || !self.readies.is_empty()
-            || !self.remove_dependents.is_empty()
-            || self.barrier.is_some()
+        !self.readies.is_empty() || self.has_non_ready_work()
+    }
+
+    /// Writes, deferred releases, and fences stay batched on the main worker
+    /// when it considers handing off an inbox.
+    pub(super) fn has_non_ready_work(&self) -> bool {
+        !self.raft_wb.is_empty() || !self.remove_dependents.is_empty() || self.barrier.is_some()
     }
 
     /// Appends one peer's log, accepting only the understood entry permission.
