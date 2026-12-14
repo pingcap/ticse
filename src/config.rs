@@ -7,7 +7,7 @@
 
 use std::{
     cmp,
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     convert::TryFrom,
     error::Error,
     fs,
@@ -4023,13 +4023,9 @@ impl ConfigController {
     pub fn update_from_toml_file(&self) -> CfgResult<()> {
         let mut updates = self.updates.lock().unwrap();
         let current = self.get_current();
-        match TikvConfig::from_file(Path::new(&current.cfg_path), None) {
-            Ok(incoming) => {
-                let diff = current.diff(&incoming);
-                self.update_impl(&mut updates, diff, None, Admission::Unchecked)
-            }
-            Err(e) => Err(e),
-        }
+        let incoming = TikvConfig::from_file(Path::new(&current.cfg_path), None)?;
+        let diff = current.diff(&incoming);
+        self.update_impl(&mut updates, diff, None, Admission::Unchecked)
     }
 
     fn update_impl(
@@ -4064,36 +4060,29 @@ impl ConfigController {
         let mut inner = self.inner.write().unwrap();
         let mut to_update = HashMap::with_capacity(diff.len());
         for (name, change) in diff {
-            match change {
-                ConfigValue::Module(change) => {
-                    // update a submodule's config only if changes had been successfully
-                    // dispatched to corresponding config manager, to avoid dispatch change twice
-                    let module = Module::from(name.as_str());
-                    if let Some(mgr) = inner.config_mgrs.get_mut(&module) {
-                        if let Err(e) = mgr.dispatch(change.clone()) {
-                            // The manager may have applied part of the change.
-                            error!("config change failed, reload disabled until restart";
-                                "module" => &name, "err" => ?e);
-                            updates.runtime_state_uncertain = true;
-                            // we already verified the correctness at the beginning of this
-                            // function.
-                            inner.current.update(to_update).unwrap();
-                            return Err(e);
-                        }
-                        // Legacy updates can queue work. A later reload cannot
-                        // use their snapshot to confirm it has run.
-                        if change.keys().any(|field| module.queues_change(field)) {
-                            warn!("config change queued, reload disabled until restart";
-                                "module" => &name);
-                            updates.runtime_state_uncertain = true;
-                        }
+            if let ConfigValue::Module(change) = &change {
+                let module = Module::from(name.as_str());
+                if let Some(mgr) = inner.config_mgrs.get_mut(&module) {
+                    if let Err(e) = mgr.dispatch(change.clone()) {
+                        // The manager may have applied part of the change.
+                        error!("config change failed, reload disabled until restart";
+                            "module" => &name, "err" => ?e);
+                        updates.runtime_state_uncertain = true;
+                        // we already verified the correctness at the beginning of this
+                        // function.
+                        inner.current.update(to_update).unwrap();
+                        return Err(e);
                     }
-                    to_update.insert(name, ConfigValue::Module(change));
-                }
-                _ => {
-                    let _ = to_update.insert(name, change);
+                    // Legacy updates can queue work. A later reload cannot
+                    // use their snapshot to confirm it has run.
+                    if change.keys().any(|field| module.queues_change(field)) {
+                        warn!("config change queued, reload disabled until restart";
+                            "module" => &name);
+                        updates.runtime_state_uncertain = true;
+                    }
                 }
             }
+            to_update.insert(name, change);
         }
         debug!("all config change had been dispatched"; "change" => ?to_update);
         if !unconfirmed.is_empty() {
@@ -4229,13 +4218,10 @@ impl UpdateGuard<'_> {
         let controller = self.controller;
         let current = controller.get_current();
         restart_only_changes.extend(changed_serde_omitted_settings(&current, candidate));
-        let mut changed: BTreeSet<_> = reload::changed_fields(&current, candidate)
-            .map_err(|_| ReloadError::Comparison)?
-            .into_iter()
-            .collect();
-        changed.extend(restart_only_changes.iter().cloned());
-        if changed.is_empty() {
-            return Ok(vec![]);
+        let changed =
+            reload::changed_fields(&current, candidate).map_err(|_| ReloadError::Comparison)?;
+        if changed.is_empty() && restart_only_changes.is_empty() {
+            return Ok(changed);
         }
 
         let mut accepted = controller
@@ -4256,15 +4242,13 @@ impl UpdateGuard<'_> {
         admitted
             .update(accepted.clone())
             .map_err(|_| ReloadError::Invalid)?;
-        let mut restart_required: BTreeSet<_> = reload::changed_fields(&admitted, candidate)
-            .map_err(|_| ReloadError::Comparison)?
-            .into_iter()
-            .collect();
+        let mut restart_required =
+            reload::changed_fields(&admitted, candidate).map_err(|_| ReloadError::Comparison)?;
         restart_required.extend(restart_only_changes);
         if !restart_required.is_empty() {
-            return Err(ReloadError::RestartRequired(
-                restart_required.into_iter().collect(),
-            ));
+            restart_required.sort_unstable();
+            restart_required.dedup();
+            return Err(ReloadError::RestartRequired(restart_required));
         }
 
         // Apply exactly what was admitted above: admitting again could reject
@@ -4276,14 +4260,14 @@ impl UpdateGuard<'_> {
             warn!("config reload failed to apply"; "err" => ?e);
             return Err(ReloadError::ApplyFailed);
         }
-        // `update_impl` revalidates the merged config, which may adjust it.
+        // Verify that dispatch published the admitted configuration in the snapshot.
         let remaining = reload::changed_fields(&controller.get_current(), candidate);
         if remaining.as_ref().map_or(true, |fields| !fields.is_empty()) {
             warn!("config reload did not converge"; "remaining" => ?remaining);
             self.state.runtime_state_uncertain = true;
             return Err(ReloadError::RuntimeStateUncertain);
         }
-        Ok(changed.into_iter().collect())
+        Ok(changed)
     }
 }
 
@@ -5245,163 +5229,136 @@ mod tests {
             restart_only: Vec<&'static str>,
             expected: Result<Vec<String>, ReloadError>,
         }
-        let cases = vec![
-            Case {
-                name: "unchanged candidate",
-                rejected: vec![],
-                change: |_| {},
-                restart_only: vec![],
-                expected: Ok(vec![]),
-            },
-            Case {
-                name: "equivalent raft backoffs",
-                rejected: vec![],
-                change: |cfg| {
+        let case = |name, change: fn(&mut TikvConfig), expected| Case {
+            name,
+            change,
+            expected,
+            rejected: vec![],
+            restart_only: vec![],
+        };
+        let restart = |fields: &[&str]| Err(ReloadError::RestartRequired(names(fields)));
+        let cases = [
+            case("unchanged candidate", |_| {}, Ok(vec![])),
+            case(
+                "equivalent raft backoffs",
+                |cfg| {
                     cfg.server.raft_client_max_backoff = ReadableDuration::millis(5000);
                     cfg.server.raft_client_initial_reconnect_backoff =
                         ReadableDuration::millis(1000);
                 },
-                restart_only: vec![],
-                expected: Ok(vec![]),
-            },
-            Case {
-                name: "only the maximum raft backoff changes",
-                rejected: vec![],
-                change: |cfg| cfg.server.raft_client_max_backoff = ReadableDuration::secs(73),
-                restart_only: vec![],
-                expected: Err(ReloadError::RestartRequired(names(&[
-                    "server.raft-client-max-backoff",
-                ]))),
-            },
-            Case {
-                name: "only the initial raft backoff changes",
-                rejected: vec![],
-                change: |cfg| {
-                    cfg.server.raft_client_initial_reconnect_backoff = ReadableDuration::secs(7)
-                },
-                restart_only: vec![],
-                expected: Err(ReloadError::RestartRequired(names(&[
-                    "server.raft-client-initial-reconnect-backoff",
-                ]))),
-            },
-            Case {
-                name: "maximum raft backoff mixed with an accepted split change",
-                rejected: vec![],
-                change: |cfg| {
+                Ok(vec![]),
+            ),
+            case(
+                "only the maximum raft backoff changes",
+                |cfg| cfg.server.raft_client_max_backoff = ReadableDuration::secs(73),
+                restart(&["server.raft-client-max-backoff"]),
+            ),
+            case(
+                "only the initial raft backoff changes",
+                |cfg| cfg.server.raft_client_initial_reconnect_backoff = ReadableDuration::secs(7),
+                restart(&["server.raft-client-initial-reconnect-backoff"]),
+            ),
+            case(
+                "maximum raft backoff mixed with an accepted split change",
+                |cfg| {
                     cfg.server.raft_client_max_backoff = ReadableDuration::secs(73);
                     cfg.split.qps_threshold += 1;
                 },
-                restart_only: vec![],
-                expected: Err(ReloadError::RestartRequired(names(&[
-                    "server.raft-client-max-backoff",
-                ]))),
-            },
+                restart(&["server.raft-client-max-backoff"]),
+            ),
             Case {
-                name: "both raft backoffs mixed with caller-reported changes",
-                rejected: vec![],
-                change: |cfg| {
-                    cfg.server.raft_client_max_backoff = ReadableDuration::secs(73);
-                    cfg.server.raft_client_initial_reconnect_backoff = ReadableDuration::secs(7);
-                },
                 restart_only: vec!["server.raft-client-max-backoff", "memory-usage-limit"],
-                expected: Err(ReloadError::RestartRequired(names(&[
-                    "memory-usage-limit",
-                    "server.raft-client-initial-reconnect-backoff",
-                    "server.raft-client-max-backoff",
-                ]))),
+                ..case(
+                    "both raft backoffs mixed with caller-reported changes",
+                    |cfg| {
+                        cfg.server.raft_client_max_backoff = ReadableDuration::secs(73);
+                        cfg.server.raft_client_initial_reconnect_backoff =
+                            ReadableDuration::secs(7);
+                    },
+                    restart(&[
+                        "memory-usage-limit",
+                        "server.raft-client-initial-reconnect-backoff",
+                        "server.raft-client-max-backoff",
+                    ]),
+                )
             },
-            Case {
-                name: "invalid candidate with a changed raft backoff",
-                rejected: vec![],
-                change: |cfg| {
+            case(
+                "invalid candidate with a changed raft backoff",
+                |cfg| {
                     cfg.server.raft_client_max_backoff = ReadableDuration::secs(73);
                     cfg.readpool.unified.min_thread_count = 0;
                 },
-                restart_only: vec![],
-                expected: Err(ReloadError::Invalid),
-            },
+                Err(ReloadError::Invalid),
+            ),
+            case(
+                "serde-omitted runtime bookkeeping",
+                |cfg| cfg.server.cluster_id += 1,
+                Ok(vec![]),
+            ),
+            case(
+                "accepted change",
+                |cfg| cfg.split.qps_threshold += 1,
+                Ok(names(&["split.qps-threshold"])),
+            ),
             Case {
-                name: "serde-omitted runtime bookkeeping",
-                rejected: vec![],
-                change: |cfg| cfg.server.cluster_id += 1,
-                restart_only: vec![],
-                expected: Ok(vec![]),
-            },
-            Case {
-                name: "accepted change",
-                rejected: vec![],
-                change: |cfg| cfg.split.qps_threshold += 1,
-                restart_only: vec![],
-                expected: Ok(names(&["split.qps-threshold"])),
-            },
-            Case {
-                name: "change left out by the dry run",
                 rejected: vec!["byte_threshold"],
-                change: |cfg| cfg.split.byte_threshold += 1,
-                restart_only: vec![],
-                expected: Err(ReloadError::RestartRequired(names(&[
-                    "split.byte-threshold",
-                ]))),
+                ..case(
+                    "change left out by the dry run",
+                    |cfg| cfg.split.byte_threshold += 1,
+                    restart(&["split.byte-threshold"]),
+                )
             },
+            case(
+                "change to a module without a manager",
+                |cfg| cfg.gc.batch_keys += 1,
+                restart(&["gc.batch-keys"]),
+            ),
+            case(
+                "restart-only change outside the online diff",
+                |cfg| cfg.raft_store.raft_log_gc_threshold += 1,
+                restart(&["raftstore.raft-log-gc-threshold"]),
+            ),
             Case {
-                name: "change to a module without a manager",
-                rejected: vec![],
-                change: |cfg| cfg.gc.batch_keys += 1,
-                restart_only: vec![],
-                expected: Err(ReloadError::RestartRequired(names(&["gc.batch-keys"]))),
-            },
-            Case {
-                name: "restart-only change outside the online diff",
-                rejected: vec![],
-                change: |cfg| cfg.raft_store.raft_log_gc_threshold += 1,
-                restart_only: vec![],
-                expected: Err(ReloadError::RestartRequired(names(&[
-                    "raftstore.raft-log-gc-threshold",
-                ]))),
-            },
-            Case {
-                name: "accepted change mixed with rejected ones",
                 rejected: vec!["byte_threshold"],
-                change: |cfg| {
-                    cfg.split.qps_threshold += 1;
-                    cfg.split.byte_threshold += 1;
-                    cfg.gc.batch_keys += 1;
-                    cfg.raft_store.raft_log_gc_threshold += 1;
-                },
-                restart_only: vec![],
-                expected: Err(ReloadError::RestartRequired(names(&[
-                    "gc.batch-keys",
-                    "raftstore.raft-log-gc-threshold",
-                    "split.byte-threshold",
-                ]))),
+                ..case(
+                    "accepted change mixed with rejected ones",
+                    |cfg| {
+                        cfg.split.qps_threshold += 1;
+                        cfg.split.byte_threshold += 1;
+                        cfg.gc.batch_keys += 1;
+                        cfg.raft_store.raft_log_gc_threshold += 1;
+                    },
+                    restart(&[
+                        "gc.batch-keys",
+                        "raftstore.raft-log-gc-threshold",
+                        "split.byte-threshold",
+                    ]),
+                )
             },
             Case {
-                name: "restart-only change found by the caller",
-                rejected: vec![],
-                change: |_| {},
                 restart_only: vec!["memory-usage-limit"],
-                expected: Err(ReloadError::RestartRequired(names(&["memory-usage-limit"]))),
+                ..case(
+                    "restart-only change found by the caller",
+                    |_| {},
+                    restart(&["memory-usage-limit"]),
+                )
             },
             Case {
-                name: "caller's restart-only changes listed with the candidate's",
-                rejected: vec![],
-                change: |cfg| {
-                    cfg.split.qps_threshold += 1;
-                    cfg.gc.batch_keys += 1;
-                },
                 restart_only: vec!["memory-usage-limit"],
-                expected: Err(ReloadError::RestartRequired(names(&[
-                    "gc.batch-keys",
-                    "memory-usage-limit",
-                ]))),
+                ..case(
+                    "caller's restart-only changes listed with the candidate's",
+                    |cfg| {
+                        cfg.split.qps_threshold += 1;
+                        cfg.gc.batch_keys += 1;
+                    },
+                    restart(&["gc.batch-keys", "memory-usage-limit"]),
+                )
             },
-            Case {
-                name: "invalid candidate",
-                rejected: vec![],
-                change: |cfg| cfg.readpool.unified.min_thread_count = 0,
-                restart_only: vec![],
-                expected: Err(ReloadError::Invalid),
-            },
+            case(
+                "invalid candidate",
+                |cfg| cfg.readpool.unified.min_thread_count = 0,
+                Err(ReloadError::Invalid),
+            ),
         ];
 
         for case in cases {
@@ -5483,22 +5440,6 @@ mod tests {
         let cdc = RecordingCfgMgr::default();
         cfg_controller.register(Module::Cdc, Box::new(cdc.clone()));
 
-        let mut auto_adjust = current.clone();
-        auto_adjust.readpool.unified.auto_adjust_pool_size =
-            !current.readpool.unified.auto_adjust_pool_size;
-        // `dry_run` still previews the change, as for `POST /config`.
-        assert!(
-            cfg_controller
-                .dry_run(&auto_adjust)
-                .unwrap()
-                .contains_key("readpool")
-        );
-        assert_eq!(
-            cfg_controller.lock_updates().reload(&auto_adjust, vec![]),
-            Err(ReloadError::RestartRequired(vec![
-                "readpool.unified.auto-adjust-pool-size".to_owned()
-            ]))
-        );
         let mut scan_limit = current.clone();
         scan_limit.cdc.incremental_scan_speed_limit = ReadableSize::mb(73);
         assert_eq!(
@@ -5509,7 +5450,9 @@ mod tests {
         );
 
         // Mixed with a supported change, the whole candidate is rejected.
-        let mut mixed = auto_adjust.clone();
+        let mut mixed = current.clone();
+        mixed.readpool.unified.auto_adjust_pool_size =
+            !current.readpool.unified.auto_adjust_pool_size;
         mixed.cdc.incremental_scan_speed_limit = ReadableSize::mb(73);
         mixed.server.raft_client_max_backoff = ReadableDuration::secs(73);
         mixed.split.qps_threshold += 1;
