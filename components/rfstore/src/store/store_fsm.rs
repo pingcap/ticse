@@ -22,7 +22,6 @@ use std::{
 use api_version::ApiV2;
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
-use futures::channel::oneshot;
 use health_controller::{
     HealthController,
     space_usage::{DiskUsageChecker, get_update_storage_stats_interval},
@@ -102,6 +101,7 @@ struct Workers {
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     raft_log_export_worker: LazyWorker<exporting::worker::Task>,
+    raft_log_backup_handler: exporting::Handler,
     read_worker: tikv_util::worker::Worker,
     split_check_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
@@ -146,6 +146,14 @@ impl RaftBatchSystem {
 
     pub fn router(&self) -> RaftRouter {
         self.router.clone()
+    }
+
+    /// Returns the Store's backup request handler while the export worker is
+    /// running.
+    pub fn raft_log_backup_handler(&self) -> Option<exporting::Handler> {
+        self.workers
+            .as_ref()
+            .map(|workers| workers.raft_log_backup_handler.clone())
     }
 
     // TODO: reduce arguments
@@ -278,8 +286,11 @@ impl RaftBatchSystem {
         let mut raft_log_export_worker =
             LazyWorker::new_with_pending_capacity("raft-log-export", 2);
         raft_log_export_worker.start_with_timer(raft_log_export_runner);
-        let raft_log_export_scheduler =
-            exporting::worker::Scheduler::new(raft_log_export_worker.scheduler());
+        let raft_log_backup_handler = exporting::Handler::new(
+            meta.get_id(),
+            self.router.clone(),
+            exporting::Scheduler::new(raft_log_export_worker.scheduler()),
+        );
 
         let split_check_worker = Builder::new("split-check")
             .thread_count(1)
@@ -298,6 +309,7 @@ impl RaftBatchSystem {
             gc_worker,
             schema_worker,
             raft_log_export_worker,
+            raft_log_backup_handler,
             read_worker,
             split_check_worker,
             disk_check_dispatch_worker,
@@ -321,7 +333,6 @@ impl RaftBatchSystem {
             schema_scheduler,
             split_check_scheduler,
             read_scheduler,
-            raft_log_export_scheduler,
             backup_policy,
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
@@ -1253,7 +1264,6 @@ pub(crate) struct GlobalContext {
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
     pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
-    pub(crate) raft_log_export_scheduler: exporting::worker::Scheduler,
     pub(crate) backup_policy: BackupPolicy,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
@@ -1820,13 +1830,6 @@ impl<'a> StoreMsgHandler<'a> {
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
-            StoreMsg::FlushRaftLogBackup {
-                regions,
-                force_generate_initial_snapshot,
-                completion,
-            } => {
-                self.on_flush_raft_log_backup(regions, force_generate_initial_snapshot, completion)
-            }
             StoreMsg::Start { store } => self.start(store),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs, cb) => {
@@ -2005,39 +2008,6 @@ impl<'a> StoreMsgHandler<'a> {
             .store_msg
             .observe(duration_to_sec(event_started_at.saturating_elapsed()));
         apply_region
-    }
-
-    fn on_flush_raft_log_backup(
-        &self,
-        regions: Vec<RegionIdVer>,
-        force_generate_initial_snapshot: bool,
-        completion: oneshot::Sender<exporting::FlushResults>,
-    ) {
-        let mut seen = HashSet::new();
-        let regions = regions
-            .into_iter()
-            .filter(|region| seen.insert(*region))
-            .filter_map(|region| {
-                let peer = self.ctx.try_get_peer(region.id())?;
-                let peer = peer.peer_fsm.lock().unwrap();
-                if peer.stopped
-                    || !peer.peer.is_leader()
-                    || !peer.peer.export_enabled(&self.ctx.global.backup_policy)
-                    || RegionIdVer::from_region(peer.peer.get_preprocessed_region()) != region
-                {
-                    return None;
-                }
-                Some((region, peer.peer_id()))
-            })
-            .collect();
-        self.ctx
-            .global
-            .raft_log_export_scheduler
-            .submit(exporting::worker::Task {
-                regions,
-                force_generate_initial_snapshot,
-                completion,
-            });
     }
 
     fn on_tick(&mut self) {

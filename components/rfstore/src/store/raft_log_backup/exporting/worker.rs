@@ -17,7 +17,7 @@ use kvproto::{
 use pd_client::PdClient;
 use protobuf::RepeatedField;
 use raft_proto::eraftpb::Entry;
-use raftstore::RegionInfoAccessor;
+use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
 use rfengine::{
     KV_ENGINE_META_DIFF_KEY, KV_ENGINE_META_KEY, KV_ENGINE_META_SNAP_DIFF_KEY,
     RAFT_TRUNCATED_STATE_KEY, raft_state_key, region_state_key,
@@ -54,7 +54,7 @@ use crate::{
     },
 };
 
-/// One flush request with the admitted peer identities and Region versions.
+/// One flush request with the peer identities and versions from snapshot reads.
 pub(crate) struct Task {
     pub regions: Vec<(RegionIdVer, u64 /* peer_id */)>,
     pub force_generate_initial_snapshot: bool,
@@ -71,6 +71,7 @@ impl fmt::Display for Task {
     }
 }
 
+/// Submits backup requests directly to the Store's export worker.
 #[derive(Clone)]
 pub(crate) struct Scheduler(WorkerScheduler<Task>);
 
@@ -79,13 +80,8 @@ impl Scheduler {
         Self(scheduler)
     }
 
-    /// Forwards a flush without waiting on the Raft thread for exporter
-    /// capacity.
-    pub fn submit(&self, task: Task) {
-        if task.regions.is_empty() {
-            let _ = task.completion.send(FlushResults::new());
-            return;
-        }
+    /// Returns per-Region errors if the worker cannot accept the batch.
+    pub(crate) fn submit(&self, task: Task) {
         if let Err(err) = self.0.schedule(task) {
             let message = format!("raft log exporter could not accept flush: {err}");
             let Task {
@@ -99,11 +95,6 @@ impl Scheduler {
                 .collect();
             let _ = completion.send(results);
         }
-    }
-
-    #[cfg(test)]
-    pub fn dummy() -> Self {
-        Self(tikv_util::worker::dummy_scheduler().0)
     }
 }
 
@@ -343,11 +334,22 @@ impl Runnable for Runner {
     fn run(
         &mut self,
         Task {
-            regions,
+            mut regions,
             force_generate_initial_snapshot,
             completion,
         }: Task,
     ) {
+        // Avoid uploading for leaders that stepped down while the batch waited.
+        // Role notifications are asynchronous, so this is only a fast rejection.
+        regions.retain(|(region, _)| {
+            self.region_info
+                .find_region_by_id(region.id())
+                .is_some_and(|info| info.is_leader())
+        });
+        if regions.is_empty() {
+            let _ = completion.send(FlushResults::new());
+            return;
+        }
         let results = self
             .dfs
             .get_runtime()
@@ -416,9 +418,7 @@ impl Runner {
         else {
             return 0;
         };
-        if meta.range.keyspace_id != keyspace_id
-            || !is_export_enabled(&meta.range, &self.backup_policy)
-        {
+        if meta.range.keyspace_id != keyspace_id {
             return 0;
         }
         // With no published initial snapshot, coverage starts at data_sequence.
@@ -510,8 +510,8 @@ impl Runner {
         Ok(publication)
     }
 
-    /// Reads the fields used for export and backlog estimation under one peer
-    /// lock.
+    /// Reads a consistent peer view for export and backlog estimation, then
+    /// checks backup policy against the captured shard range.
     fn read_region_metadata(
         &self,
         requested: RegionIdVer,
@@ -554,6 +554,13 @@ impl Runner {
             || region_state.get_state() == PeerState::Tombstone
         {
             return Err(not_ready());
+        }
+        if !is_export_enabled(&meta.range, &self.backup_policy) {
+            return Err(crate::Error::ExportNotReady {
+                region_id: requested.id(),
+                peer_id,
+                message: "raft log backup is disabled for the shard range".to_owned(),
+            });
         }
         let mut raft_state = RaftState::default();
         raft_state.unmarshal(&raft_bytes.ok_or_else(not_ready)?);
@@ -666,6 +673,7 @@ impl Runner {
         force_generate_initial_snapshot: bool,
     ) -> FlushResults {
         regions.sort_unstable_by_key(|(region, _)| (region.id(), region.ver()));
+        regions.dedup_by_key(|(region, _)| *region);
         let mut publication = match self
             .build_publication(&regions, force_generate_initial_snapshot)
             .await
@@ -747,6 +755,7 @@ mod tests {
 
     use kvengine::dfs::InMemFs;
     use protobuf::Message;
+    use raftstore::RegionInfo;
     use test_pd_client::TestPdClient;
     use tikv_util::worker::Worker;
 
@@ -755,24 +764,22 @@ mod tests {
         initial_region,
         raft_log_backup::{
             format::tests::entry,
+            policy::keyspace_config_for_test,
             testing::{history::History, worker::*},
         },
     };
 
     #[test]
     fn test_snapshot_only_publication_uses_distinct_ordinals() {
-        let exporter = exporter();
+        let a = region_in_keyspace(307, 503, 17);
+        let b = region_in_keyspace(301, 501, 17);
+        let exporter = exporter(vec![leader(&a), leader(&b)]);
         let dfs = &exporter.dfs;
         // Different Regions share the same Raft index and have distinct segment
         // ordinals.
-        let targets = [(307, 503), (301, 501)]
-            .iter()
-            .map(|&(id, peer_id)| {
-                let region = region_in_keyspace(id, peer_id, 17);
-                exporter.seed(&region, 30, 30, None, &[])
-            })
-            .collect::<Vec<_>>();
-        let updates = exporter.flush(targets, 2, false);
+        let a = exporter.seed(&a, 30, 30, None, &[]);
+        let b = exporter.seed(&b, 30, 30, None, &[]);
+        let updates = exporter.flush(vec![a, b, a], 2, false);
         let segment = dfs
             .get_runtime()
             .block_on(SegmentMeta::read(dfs.as_ref(), SEGMENT_META_ID))
@@ -802,8 +809,8 @@ mod tests {
     fn test_refresh_republishes_already_exported_tail_from_local_raft_log() {
         use crate::store::peer_storage::{load_engine_meta, write_engine_meta};
 
-        let exporter = exporter();
         let region = region_in_keyspace(301, 501, 17);
+        let exporter = exporter(vec![leader(&region)]);
         let history: Vec<_> = (21..=40).map(|i| entry(i, 7, b"write")).collect();
         let target = exporter.seed(&region, 10, 40, Some((30, 30)), &history);
 
@@ -830,13 +837,13 @@ mod tests {
     fn test_publication_exports_committed_histories_across_keyspaces() {
         use FileType::{Sst, TxnChunk};
 
-        let exporter = exporter();
-        let dfs = exporter.dfs.clone();
-        let segment_meta_id = SEGMENT_META_ID;
         let a = region_in_keyspace(301, 501, 17);
         let b = region_in_keyspace(307, 503, 17);
         let c = region_in_keyspace(311, 509, 29);
         let caught_up = region_in_keyspace(317, 523, 17);
+        let exporter = exporter(vec![leader(&a), leader(&b), leader(&c), leader(&caught_up)]);
+        let dfs = exporter.dfs.clone();
+        let segment_meta_id = SEGMENT_META_ID;
 
         let mut compaction = kvengine::new_change_set(301, 19);
         compaction
@@ -931,11 +938,38 @@ mod tests {
     }
 
     #[test]
+    fn test_flush_checks_leadership_and_policy_before_reusing_coverage() {
+        let active = region_in_keyspace(301, 501, 17);
+        let follower = region_in_keyspace(307, 503, 29);
+        let disabled = region_in_keyspace(311, 509, 31);
+        let exporter = exporter(vec![
+            leader(&active),
+            RegionInfo::new(follower.clone(), raft::StateRole::Follower, 0),
+            leader(&disabled),
+        ]);
+        // All three have reusable coverage, so no proposal will recheck the role.
+        let regions = [&active, &follower, &disabled]
+            .map(|region| exporter.seed(region, 30, 30, Some((30, 30)), &[]));
+        let (completion, completed) = oneshot::channel();
+        exporter.scheduler.submit(Task {
+            regions: regions.into(),
+            force_generate_initial_snapshot: false,
+            completion,
+        });
+        let results = exporter.dfs.get_runtime().block_on(completed).unwrap();
+        let coverage = results[&active.id].as_ref().unwrap().get_state();
+        assert_eq!(coverage.exported_index, 30);
+        assert!(!results.contains_key(&follower.id));
+        let error = results[&disabled.id].as_ref().unwrap_err();
+        assert!(error.contains("disabled"), "{}", error);
+    }
+
+    #[test]
     fn test_idle_noop_suffix_reuses_coverage_without_uploading() {
         use futures::StreamExt;
 
-        let exporter = exporter();
         let region = region_in_keyspace(301, 501, 17);
+        let exporter = exporter(vec![leader(&region)]);
         let target = exporter.seed(&region, 100, 101, Some((100, 101)), &[entry(101, 1, b"")]);
         exporter.dfs.get_runtime().block_on(async {
             for _ in 0..2 {
@@ -1040,7 +1074,11 @@ mod tests {
 
     pub const SEGMENT_META_ID: u64 = (1_u64 << 62) + 1;
 
-    fn exporter() -> Exporter {
+    fn leader(region: &Region) -> RegionInfo {
+        RegionInfo::new(region.clone(), raft::StateRole::Leader, region.peers[0].id)
+    }
+
+    fn exporter(regions: Vec<RegionInfo>) -> Exporter {
         let dir = tempfile::tempdir().unwrap();
         let mut raft_config = rfengine::RfEngineConfig::default();
         raft_config.disable_compaction = true;
@@ -1051,7 +1089,7 @@ mod tests {
         pd.set_tso((SEGMENT_META_ID - 1).into());
         let (peer_tx, peers) = crate::raft_router_peer_channel(32);
         let (store_tx, _) = tikv_util::mpsc::unbounded();
-        let region_info = RegionInfoAccessor::new_with_regions_for_test(Vec::new());
+        let region_info = RegionInfoAccessor::new_with_regions_for_test(regions);
         let runner = Runner::new(
             raft.clone(),
             dfs.clone(),
@@ -1059,7 +1097,7 @@ mod tests {
             503,
             &Config::default(),
             RaftRouter::new(peer_tx, store_tx),
-            BackupPolicy::default(),
+            BackupPolicy::new(keyspace_config_for_test([17, 29])),
             region_info.clone(),
         )
         .unwrap();

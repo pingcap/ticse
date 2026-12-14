@@ -49,15 +49,6 @@ pub fn is_export_enabled(
 }
 
 impl Peer {
-    /// Queries current keyspace policy for the complete preprocessed shard
-    /// range.
-    pub fn export_enabled(&self, config: &raft_log_backup::policy::BackupPolicy) -> bool {
-        let Some(meta) = self.get_store().shard_meta.as_ref() else {
-            return false;
-        };
-        is_export_enabled(&meta.range, config)
-    }
-
     pub(crate) fn export_fence(&self, config: &raft_log_backup::policy::BackupPolicy) -> u64 {
         let store = self.get_store();
         let Some(meta) = &store.shard_meta else {

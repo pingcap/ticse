@@ -632,9 +632,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
   changes; advancing it beyond persisted data must not skip ordinary replay writes.
 - The periodic backup caller owns the backup read boundary. The backup request
   coordinator completes ordinary leader snapshot reads after timestamp
-  preparation and submits the successful Regions in one Store flush to avoid
-  fragmenting the request across Peers. `FlushRaftLogBackup` admits leaders at
-  the requested Region versions before sending them to the export worker.
+  preparation and submits the successful Peer IDs and Region versions directly
+  to the export worker in one batch. The worker uses asynchronous role updates
+  to skip stale leaders and checks the durable shard range against backup policy.
 - Offline replay treats export-state commands as no-ops, preserving their
   indexes and terms.
 - Dependencies comprise both incremental entry references and the initial

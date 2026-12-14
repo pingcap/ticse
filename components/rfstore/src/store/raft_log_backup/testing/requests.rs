@@ -3,45 +3,40 @@
 
 use std::collections::BTreeMap;
 
-use futures::{FutureExt, channel::oneshot, future::LocalBoxFuture};
+use futures::{FutureExt, future::BoxFuture};
 use kvproto::{
     metapb::Region,
     raft_cmdpb::{CmdType, RaftCmdResponse},
 };
 
 use crate::{
-    RaftRouter, RaftRouterReceiver, Result,
+    RaftRouterReceiver, Result,
     store::{
-        Callback, PeerMsg, RegionIdVer, StoreMsg, cmd_resp,
-        raft_log_backup::exporting::{
-            BackupResults, FlushResults, collect_raft_log_backup_region_states,
-        },
+        Callback, PeerMsg, cmd_resp,
+        raft_log_backup::exporting::{BackupResults, Handler},
     },
 };
 
 /// Owns the coordinator's Region identities and message endpoints; tests
 /// choose delivery order.
 pub struct RequestHarness {
-    pub store_id: u64,
+    pub handler: Handler,
     pub regions: BTreeMap<u64, Region>,
-    pub router: RaftRouter,
     pub peers: RaftRouterReceiver,
-    pub store: tikv_util::mpsc::Receiver<StoreMsg>,
 }
 
 impl RequestHarness {
     /// Starts a request for the supplied Regions at their current epochs.
-    pub fn request(&self, ids: &[u64], force: bool) -> PendingRequest<'_> {
+    pub fn request(&self, ids: &[u64], force: bool) -> PendingRequest {
         PendingRequest(
-            collect_raft_log_backup_region_states(
-                self.router.clone(),
-                self.store_id,
-                ids.iter()
-                    .map(|&region_id| self.regions[&region_id].clone())
-                    .collect(),
-                force,
-            )
-            .boxed_local(),
+            self.handler
+                .collect_region_states(
+                    ids.iter()
+                        .map(|&region_id| self.regions[&region_id].clone())
+                        .collect(),
+                    force,
+                )
+                .boxed(),
         )
     }
 
@@ -54,23 +49,6 @@ impl RequestHarness {
         assert_eq!(command.request.requests[0].cmd_type, CmdType::Snap);
         SnapshotRead {
             callback: command.callback,
-        }
-    }
-
-    /// Takes the queued Store publication request.
-    pub fn flush(&self) -> Flush {
-        let StoreMsg::FlushRaftLogBackup {
-            regions,
-            force_generate_initial_snapshot,
-            completion,
-        } = self.store.try_recv().unwrap()
-        else {
-            panic!("expected publication")
-        };
-        Flush {
-            regions,
-            force: force_generate_initial_snapshot,
-            completion,
         }
     }
 }
@@ -91,25 +69,11 @@ impl SnapshotRead {
     }
 }
 
-/// A captured Store publication awaiting uploaded archive states.
-pub struct Flush {
-    pub regions: Vec<RegionIdVer>,
-    pub force: bool,
-    completion: oneshot::Sender<FlushResults>,
-}
-
-impl Flush {
-    /// Delivers uploaded states and releases the waiting coordinator.
-    pub fn complete(self, results: FlushResults) {
-        self.completion.send(results).unwrap();
-    }
-}
-
 /// Owns the coordinator future while a case controls snapshot reads and
 /// publication.
-pub struct PendingRequest<'a>(LocalBoxFuture<'a, BackupResults>);
+pub struct PendingRequest(BoxFuture<'static, BackupResults>);
 
-impl PendingRequest<'_> {
+impl PendingRequest {
     /// Advances the real coordinator and requires it to wait for another event.
     pub fn expect_pending(&mut self) {
         assert!(self.0.as_mut().now_or_never().is_none());

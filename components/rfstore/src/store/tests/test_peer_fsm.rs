@@ -119,14 +119,15 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
         .unwrap()
         .set_raft_log_backup_region_state(exported_index, Some(state.clone()));
     let (peer_tx, peer_rx) = crate::raft_router_peer_channel(8);
-    let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
+    let (store_tx, _) = tikv_util::mpsc::unbounded();
+    let (tx, mut tasks) = tikv_util::worker::dummy_scheduler();
     ctx.global.router = RaftRouter::new(peer_tx, store_tx);
-    let mut capture = Box::pin(exporting::collect_raft_log_backup_region_states(
-        ctx.global.router.clone(),
+    let handler = exporting::Handler::new(
         1,
-        vec![region.clone()],
-        false,
-    ));
+        ctx.global.router.clone(),
+        exporting::Scheduler::new(tx.clone()),
+    );
+    let mut capture = Box::pin(handler.collect_region_states(vec![region.clone()], false));
     use futures::FutureExt;
     assert!(capture.as_mut().now_or_never().is_none());
     let (_, message) = peer_rx.try_recv().unwrap();
@@ -135,7 +136,7 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     handle_peer_msgs(&mut fsm, &mut ctx, vec![*message]);
     assert!(capture.as_mut().now_or_never().is_none());
     assert!(fsm.peer.has_pending_reads());
-    store_rx.try_recv().unwrap_err();
+    assert_eq!(tx.pending_tasks(), 0);
 
     // A quorum heartbeat response completes the existing ReadIndex path.
     let context = fsm
@@ -157,16 +158,9 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     fsm.peer.raft_group.step(response).unwrap();
     fsm.peer.handle_raft_ready(&mut ctx, None);
     assert!(capture.as_mut().now_or_never().is_none());
-    let StoreMsg::FlushRaftLogBackup {
-        regions,
-        completion,
-        ..
-    } = store_rx.try_recv().unwrap()
-    else {
-        panic!("expected publication after the snapshot read")
-    };
-    assert_eq!(regions, vec![RegionIdVer::from_region(&region)]);
-    completion
+    let task = tasks.recv_timeout(TASK_RECV_TIMEOUT).unwrap().unwrap();
+    assert_eq!(task.regions, vec![(RegionIdVer::from_region(&region), 103)]);
+    task.completion
         .send(std::collections::HashMap::from([(
             region.id,
             Ok(exporting::into_region_meta(state.clone(), region.clone())),
@@ -175,21 +169,13 @@ fn test_backup_waits_for_read_index_even_with_published_coverage() {
     capture.now_or_never().unwrap()[0].1.as_ref().unwrap();
 
     // The confirmed quorum renews the lease, so the next snapshot read is local.
-    let mut capture = Box::pin(exporting::collect_raft_log_backup_region_states(
-        ctx.global.router.clone(),
-        1,
-        vec![region],
-        false,
-    ));
+    let mut capture = Box::pin(handler.collect_region_states(vec![region], false));
     assert!(capture.as_mut().now_or_never().is_none());
     let (_, message) = peer_rx.try_recv().unwrap();
     handle_peer_msgs(&mut fsm, &mut ctx, vec![*message]);
     assert!(!fsm.peer.has_pending_reads());
     assert!(capture.as_mut().now_or_never().is_none());
-    assert!(matches!(
-        store_rx.try_recv().unwrap(),
-        StoreMsg::FlushRaftLogBackup { .. }
-    ));
+    assert!(tasks.recv_timeout(TASK_RECV_TIMEOUT).unwrap().is_some());
 }
 
 fn build_cold_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {

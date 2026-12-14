@@ -267,7 +267,6 @@ pub(crate) fn new_test_raft_ctx(
         schema_scheduler: schema_worker.scheduler(),
         split_check_scheduler,
         read_scheduler,
-        raft_log_export_scheduler: raft_log_backup::exporting::worker::Scheduler::dummy(),
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler::dummy(),
         coprocessor_host: CoprocessorHost::default(),
         importer,

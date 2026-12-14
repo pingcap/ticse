@@ -12,7 +12,6 @@ use std::{
 };
 
 use cloud_encryption::EncryptionState;
-use futures::channel::oneshot;
 use health_controller::{InspectFactor, LatencyInspector};
 use kvengine::{
     FilePrepareType,
@@ -38,7 +37,7 @@ use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
 use uuid::Uuid;
 
-use super::{Peer, RaftApplyState, raft_log_backup::exporting};
+use super::{Peer, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
     util::KeysInfoFormatter,
@@ -235,13 +234,6 @@ impl ApplyMsg {
 
 pub enum StoreMsg {
     Tick,
-    /// Publishes local Regions and returns their complete archive states
-    /// after the objects have been uploaded.
-    FlushRaftLogBackup {
-        regions: Vec<RegionIdVer>,
-        force_generate_initial_snapshot: bool,
-        completion: oneshot::Sender<exporting::FlushResults>,
-    },
     Start {
         store: metapb::Store,
     },
