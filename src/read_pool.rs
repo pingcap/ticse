@@ -4594,6 +4594,70 @@ mod tests {
     }
 
     #[test]
+    fn test_reload_requires_restart_for_queued_read_pool_changes() {
+        use crate::config::{ConfigController, Module, ReloadError, TikvConfig};
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let pool = build_yatp_read_pool(
+            &keyspace_fairness_yatp_config(),
+            DummyReporter,
+            engine,
+            None,
+        );
+        let worker = Worker::new("test-reload-read-pool-config");
+        let (pool_size_notifier, _pool_size_receiver) = mpsc::sync_channel(10);
+        let (mut current, _dir) = TikvConfig::with_tmp().unwrap();
+        current.validate().unwrap();
+        let cfg_controller = ConfigController::new(current.clone());
+        cfg_controller.register(
+            Module::Readpool,
+            Box::new(ReadPoolConfigManager::new(
+                pool.handle(),
+                pool_size_notifier,
+                &worker,
+                1,
+                current.readpool.unified.auto_adjust_pool_size,
+            )),
+        );
+
+        // The manager accepts the change, but its dispatch only queues it.
+        let mut candidate = current.clone();
+        candidate.readpool.unified.auto_adjust_pool_size =
+            !current.readpool.unified.auto_adjust_pool_size;
+        assert!(
+            cfg_controller
+                .dry_run(&candidate)
+                .unwrap()
+                .contains_key("readpool")
+        );
+        assert_eq!(
+            cfg_controller.lock_updates().reload(&candidate, vec![]),
+            Err(ReloadError::RestartRequired(vec![
+                "readpool.unified.auto-adjust-pool-size".to_owned()
+            ]))
+        );
+        assert_eq!(cfg_controller.get_current(), current);
+        assert_eq!(
+            cfg_controller.lock_updates().reload(&current, vec![]),
+            Ok(vec![])
+        );
+
+        // `POST /config` still queues it, after which a reload with the same
+        // values cannot report it as applied.
+        cfg_controller
+            .update_config(
+                "readpool.unified.auto-adjust-pool-size",
+                &candidate.readpool.unified.auto_adjust_pool_size.to_string(),
+            )
+            .unwrap();
+        assert_eq!(cfg_controller.get_current(), candidate);
+        assert_eq!(
+            cfg_controller.lock_updates().reload(&candidate, vec![]),
+            Err(ReloadError::RuntimeStateUncertain)
+        );
+    }
+
+    #[test]
     fn test_read_pool_config_manager_dispatches_keyspace_fairness_online_config() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let (read_limiter, cpu_manager) = fair_global_cpu_read_limiter(1_000);
