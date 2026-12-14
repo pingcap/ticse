@@ -14,7 +14,7 @@
 
 use std::{sync::Arc, thread, time::Duration};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dfs_gc::{DFS_GC_MIN_START_TIME_SAFE_INTERVAL, GcOptions, run_gc};
 use serde::{Deserialize, Serialize};
 use tikv_util::{config::ReadableDuration, info, sys::thread::StdThreadBuildWrapper, warn};
@@ -46,14 +46,14 @@ impl Default for DfsGcConfig {
 
 impl DfsGcConfig {
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        TimeDelta::from_std(self.interval.0)
+        ChronoDuration::from_std(self.interval.0)
             .ok()
             .and_then(|interval| Utc::now().checked_add_signed(interval))
             .ok_or("dfsgc.interval is out of range")?;
         if self.start_time_safe_interval.0 < DFS_GC_MIN_START_TIME_SAFE_INTERVAL {
             return Err("dfsgc.start-time-safe-interval must be at least 30m");
         }
-        TimeDelta::from_std(self.start_time_safe_interval.0)
+        ChronoDuration::from_std(self.start_time_safe_interval.0)
             .ok()
             .and_then(|window| Utc::now().checked_sub_signed(window))
             .ok_or("dfsgc.start-time-safe-interval is out of range")?;
@@ -65,23 +65,31 @@ impl DfsGcConfig {
 /// rollback.
 fn last_slot(anchor: DateTime<Utc>, interval: Duration, now: DateTime<Utc>) -> DateTime<Utc> {
     let elapsed = (now - anchor).to_std().unwrap_or_default().as_nanos();
-    anchor + Duration::from_nanos_u128(elapsed - elapsed % interval.as_nanos())
+    let aligned = elapsed - elapsed % interval.as_nanos();
+    // The offset fits between two UTC dates, but its nanoseconds can exceed u64.
+    let seconds = ChronoDuration::seconds((aligned / 1_000_000_000) as i64);
+    let nanos = ChronoDuration::nanoseconds((aligned % 1_000_000_000) as i64);
+    anchor + (seconds + nanos)
 }
 
-fn first_slot(startup: DateTime<Utc>, interval: Duration) -> DateTime<Utc> {
+fn add_interval(slot: DateTime<Utc>, interval: Duration) -> Option<DateTime<Utc>> {
+    slot.checked_add_signed(ChronoDuration::from_std(interval).ok()?)
+}
+
+fn first_slot(startup: DateTime<Utc>, interval: Duration) -> Option<DateTime<Utc>> {
     let anchor = startup
         .date_naive()
         .and_hms_opt(0, 15, 0)
         .unwrap()
         .and_utc();
     if startup <= anchor {
-        return anchor;
+        return Some(anchor);
     }
     let slot = last_slot(anchor, interval, startup);
     if slot == startup {
-        slot
+        Some(slot)
     } else {
-        slot + interval
+        add_interval(slot, interval)
     }
 }
 
@@ -94,7 +102,10 @@ pub(crate) fn start_dfs_gc_worker(
     if interval.is_zero() {
         return;
     }
-    let due = first_slot(Utc::now(), interval);
+    let Some(due) = first_slot(Utc::now(), interval) else {
+        warn!("initial DFS GC schedule time is out of range");
+        return;
+    };
     thread::Builder::new()
         .name("dfs-gc-worker".into())
         .spawn_wrapper(move || {
@@ -157,7 +168,11 @@ fn run(
                 warn!("scheduled DFS GC failed"; "scheduled_at" => %due, "err" => ?err)
             }
         }
-        due = last_slot(due, interval, Utc::now()) + interval;
+        let Some(next) = add_interval(last_slot(due, interval, Utc::now()), interval) else {
+            warn!("next DFS GC schedule time is out of range"; "scheduled_at" => %due);
+            return;
+        };
+        due = next;
     }
 }
 
@@ -169,16 +184,16 @@ mod tests {
     fn test_gc_wait_tracks_adjusted_utc_deadline() {
         let due = "2026-12-03T00:15:00Z".parse().unwrap();
         assert_eq!(
-            wait_duration(due, due - TimeDelta::hours(1)),
+            wait_duration(due, due - ChronoDuration::hours(1)),
             Duration::from_secs(30)
         );
         assert_eq!(
-            wait_duration(due, due - TimeDelta::milliseconds(250)),
+            wait_duration(due, due - ChronoDuration::milliseconds(250)),
             Duration::from_millis(250)
         );
         assert_eq!(wait_duration(due, due), Duration::ZERO);
         assert_eq!(
-            wait_duration(due, due + TimeDelta::minutes(10)),
+            wait_duration(due, due + ChronoDuration::minutes(10)),
             Duration::ZERO
         );
     }
@@ -194,14 +209,14 @@ mod tests {
             ("2026-12-02T01:55:00.001Z", "2026-12-02T03:35:00Z"),
             ("2026-12-02T23:59:00Z", "2026-12-03T01:15:00Z"),
         ] {
-            assert_eq!(first_slot(time(startup), interval), time(expected));
+            assert_eq!(first_slot(time(startup), interval), Some(time(expected)));
         }
         assert_eq!(
             last_slot(
                 time("2026-12-02T00:15:00Z"),
                 interval,
                 time("2026-12-03T01:15:30Z")
-            ) + interval,
+            ) + ChronoDuration::minutes(100),
             time("2026-12-03T02:55:00Z"),
         );
     }
@@ -210,11 +225,26 @@ mod tests {
     fn test_subsecond_interval_preserves_cadence() {
         let anchor = "2026-12-03T00:15:00Z".parse::<DateTime<Utc>>().unwrap();
         let interval = Duration::from_millis(250);
-        let slot = anchor + interval * 3;
-        assert_eq!(first_slot(slot, interval), slot);
-        let just_after = slot + Duration::from_nanos(1);
-        assert_eq!(first_slot(just_after, interval), slot + interval);
+        let slot = anchor + ChronoDuration::milliseconds(750);
+        assert_eq!(first_slot(slot, interval), Some(slot));
+        let just_after = slot + ChronoDuration::nanoseconds(1);
+        assert_eq!(
+            first_slot(just_after, interval),
+            Some(anchor + ChronoDuration::seconds(1))
+        );
         assert_eq!(last_slot(anchor, interval, just_after), slot);
+    }
+
+    #[test]
+    fn test_gc_slots_preserve_long_offsets_and_reject_date_overflow() {
+        let anchor = "2000-01-01T00:15:00Z".parse::<DateTime<Utc>>().unwrap();
+        let slot = "3000-01-01T00:15:00Z".parse::<DateTime<Utc>>().unwrap();
+        let interval = Duration::from_millis(250);
+        assert_eq!(
+            last_slot(anchor, interval, slot + ChronoDuration::nanoseconds(1)),
+            slot
+        );
+        assert_eq!(first_slot(DateTime::<Utc>::MAX_UTC, interval), None);
     }
 
     #[test]

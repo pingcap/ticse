@@ -359,7 +359,7 @@ and publication across concurrent attempts. Its `safe_ts` equals `backup_ts` and
 promises that point in time only. Timestamp truncation and schema preparation
 remain restore-time operations. Before publication, the source must still exist with the same ID
 and name and be ENABLED; other configuration changes do not invalidate it. The
-manifest keeps the source metadata from initial discovery.
+manifest records the source keyspace ID and name from initial discovery.
 The batch returns one outcome per input keyspace. Preparation, GC
 leases, capture validation, materialization, and publication failures belong to
 that source; later sources continue. Successful manifest publication is final

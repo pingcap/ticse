@@ -59,7 +59,9 @@ impl ScheduleConfig {
                 "interval_minutes must be at least 1".into(),
             ));
         }
-        chrono::Duration::try_minutes(self.interval_minutes)
+        self.interval_minutes
+            .checked_mul(60_000)
+            .map(chrono::Duration::milliseconds)
             .ok_or_else(|| Error::CheckError("interval_minutes is out of range".into()))
     }
 }

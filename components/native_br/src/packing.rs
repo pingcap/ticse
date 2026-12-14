@@ -248,7 +248,6 @@ pub(crate) fn materialize_online_pack(
     packed.set_resolved_ts(resolved_ts.into_inner());
     packed.set_keyspace_id(keyspace.get_id());
     packed.set_keyspace_name(keyspace.name.clone());
-    packed.set_keyspace_meta(box_try!(keyspace.write_to_bytes()));
     packed.set_engine_size(cluster.get_kvengine().size());
     packed.set_content_bucket(dfs.get_storage_name());
     for shard in cluster.shards.values() {
@@ -2141,6 +2140,7 @@ mod tests {
                         Arc::new(Reporter),
                         None,
                         None,
+                        None,
                     )
                     .unwrap_err();
                     if valid {
@@ -2215,6 +2215,7 @@ mod tests {
                 None,
                 None,
                 env.reporter.clone(),
+                None,
                 None,
                 None,
             )

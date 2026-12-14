@@ -2157,14 +2157,11 @@ fn test_online_snapshot_barrier_includes_commit_at_snapshot_ts() {
     });
     assert_eq!(tables.len(), 1);
     let mut buf = Vec::new();
-    let value = tables[0]
-        .get_cf(WRITE_CF)
-        .get(
-            InnerKey::from_outer_key(&in_flight),
-            snapshot_ts.into_inner(),
-            &mut buf,
-        )
-        .expect("read committed primary from captured memtable");
+    let value = tables[0].get_cf(WRITE_CF).get(
+        InnerKey::from_outer_key(&in_flight),
+        snapshot_ts.into_inner(),
+        &mut buf,
+    );
     assert_eq!(value.version, commit_ts.into_inner());
     assert_eq!(value.get_value(), b"value");
     cluster.stop();

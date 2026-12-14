@@ -2152,7 +2152,7 @@ impl Dfs for S3Fs {
             Some(&target_tagging),
             target_storage_class,
         )
-        .await;
+        .await
     }
 
     /// Permanently remove the file on S3.
@@ -2829,6 +2829,7 @@ mod tests {
     };
 
     use bytes::Buf;
+    use rusoto_mock::{MockCredentialsProvider, MockRequestDispatcher};
 
     use super::*;
     use crate::{

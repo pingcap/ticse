@@ -1107,7 +1107,7 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
         restore_keyspace::restore_keyspace(
             KEYSPACE_1,
             KEYSPACE_1,
-            &backup_name_cloned,
+            restore_keyspace::RestoreSource::BackupName(backup_name_cloned),
             None,
             s3fs_ks1,
             restore_config_ks1,
@@ -1138,7 +1138,7 @@ fn test_restore_multiple_keyspaces_uses_rfengine_cache() {
         restore_keyspace::restore_keyspace(
             KEYSPACE_2,
             KEYSPACE_2,
-            &backup_name,
+            restore_keyspace::RestoreSource::BackupName(backup_name),
             None,
             s3fs_ks2,
             restore_config_ks2,
@@ -2672,12 +2672,9 @@ fn test_online_pack_uses_min_tso_with_post_capture_write(runtime: Runtime, mut d
         atomic::{AtomicU64, Ordering},
     };
 
-    use bytes::Buf;
     use cloud_encryption::MasterKey;
-    use futures::TryStreamExt;
     use native_br::{
         online_snapshot::pack_backups_from_online_snapshot_with_cfg,
-        packed_reader::{PackedBackupReader, PackedReaderConfig},
         packing::{PackBackupStep, PackConfig, ReportPackBackupStepTrait},
     };
     use test_pd_client::{TestPdClient, TestPdControlServer};
@@ -2784,30 +2781,7 @@ fn test_online_pack_uses_min_tso_with_post_capture_write(runtime: Runtime, mut d
 
     // Read the published backup: only the pre-capture commit is included.
     let content_dfs = new_dfs_from_config(dfs.cfg.clone());
-    let reader = PackedBackupReader::new(
-        &backup.packed_content,
-        content_dfs.clone(),
-        MasterKey::new(&[]),
-        None,
-        PackedReaderConfig::default(),
-    )
-    .unwrap();
-    let rows = runtime.block_on(async {
-        let mut scan = reader.scan_range(&i_to_key(0), &i_to_key(2)).unwrap();
-        let mut rows = Vec::new();
-        while let Some(batch) = scan.try_next().await.unwrap() {
-            let mut data = batch.into_bytes();
-            while !data.is_empty() {
-                let key_len = data.get_u32_le() as usize;
-                let value_len = data.get_u32_le() as usize;
-                rows.push((
-                    data.split_to(key_len).to_vec(),
-                    data.split_to(value_len).to_vec(),
-                ));
-            }
-        }
-        rows
-    });
+    let rows = read_online_pack_rows(&backup.packed_content, content_dfs.clone(), &source, 2);
     assert_eq!(rows, vec![(i_to_key(0), b"committed".to_vec())]);
     source.stop();
     drop(control);
@@ -3084,12 +3058,9 @@ fn test_online_packed_backup_batch_restores_directly_across_keyspaces(
         },
     };
 
-    use bytes::Buf;
     use cloud_encryption::MasterKey;
-    use futures::TryStreamExt;
     use native_br::{
         online_snapshot::pack_backups_from_online_snapshot_with_cfg,
-        packed_reader::{PackedBackupReader, PackedReaderConfig},
         packing::{PackBackupStep, PackConfig, ReportPackBackupStepTrait},
     };
     use test_pd_client::TestPdControlServer;
@@ -3359,30 +3330,7 @@ fn test_online_packed_backup_batch_restores_directly_across_keyspaces(
             if inspect_post_t {
                 manifest.set_backup_ts(inspection_ts);
             }
-            let reader = PackedBackupReader::new(
-                &manifest,
-                content_dfs.clone(),
-                MasterKey::new(&[]),
-                None,
-                PackedReaderConfig::default(),
-            )
-            .unwrap();
-            let rows = runtime.block_on(async {
-                let mut scan = reader.scan_range(&i_to_key(0), &i_to_key(72)).unwrap();
-                let mut rows = Vec::new();
-                while let Some(batch) = scan.try_next().await.unwrap() {
-                    let mut data = batch.into_bytes();
-                    while !data.is_empty() {
-                        let key_len = data.get_u32_le() as usize;
-                        let value_len = data.get_u32_le() as usize;
-                        rows.push((
-                            data.split_to(key_len).to_vec(),
-                            data.split_to(value_len).to_vec(),
-                        ));
-                    }
-                }
-                rows
-            });
+            let rows = read_online_pack_rows(&manifest, content_dfs.clone(), &source, 72);
             let keyspace_id = manifest.keyspace_id;
             let end = if inspect_post_t { 72 } else { 64 };
             let expected = (0..end)
@@ -3615,6 +3563,62 @@ fn pack_test_keyspace(
     .unwrap()
 }
 
+/// Reads the visible WRITE_CF rows from the manifest's shard files at its
+/// backup timestamp.
+fn read_online_pack_rows(
+    manifest: &kvenginepb::PackedBackup,
+    dfs: Arc<dyn Dfs>,
+    source: &ServerCluster,
+    end: usize,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let work = TempDir::new().unwrap();
+    let pd = source.get_pd_client();
+    assert!(native_br::packing::can_restore_without_unpack(
+        manifest,
+        pd.get_cluster_id().unwrap(),
+        dfs.as_ref(),
+    ));
+    let cluster = restore_keyspace::BackupCluster::of_packed(
+        manifest,
+        work.path().to_owned(),
+        pd,
+        None,
+        dfs,
+        RestoreConfig::default_for_test(),
+        manifest.keyspace_id,
+        manifest.backup_ts,
+        Some(cloud_encryption::MasterKey::new(&[])),
+    )
+    .unwrap();
+    let engine = cluster.get_kvengine();
+    let prefix = ApiV2::get_keyspace_prefix_by_id(manifest.keyspace_id);
+    let key = gen_keyspace_key(manifest.keyspace_id);
+    let (start, end) = (key(0), key(end));
+    let mut shards: Vec<_> = manifest.get_shards().iter().collect();
+    shards.sort_by_key(|cs| cs.get_snapshot().get_outer_start());
+    let mut rows = Vec::new();
+    for cs in shards {
+        let shard = engine.get_shard(cs.shard_id).unwrap();
+        if shard.new_snap_access().has_unloaded_tables() {
+            engine
+                .load_unloaded_tables(cs.shard_id, cs.shard_ver, false)
+                .unwrap();
+        }
+        let snap = shard.new_snap_access();
+        let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(manifest.backup_ts), false);
+        iter.seek(&start);
+        while iter.valid() && iter.key() < end.as_slice() {
+            let key = iter.key().strip_prefix(prefix.as_slice()).unwrap().to_vec();
+            let value = iter.val();
+            if !value.is_empty() {
+                rows.push((key, value.to_vec()));
+            }
+            iter.next();
+        }
+    }
+    rows
+}
+
 fn pack_and_read_lock_test_rows(
     source: &ServerCluster,
     runtime: &Runtime,
@@ -3622,41 +3626,13 @@ fn pack_and_read_lock_test_rows(
     security: SecurityConfig,
     end: usize,
 ) -> (u64, Vec<(Vec<u8>, Vec<u8>)>) {
-    use bytes::Buf;
-    use cloud_encryption::MasterKey;
-    use futures::TryStreamExt;
-    use native_br::packed_reader::{PackedBackupReader, PackedReaderConfig};
-
     let backup = pack_test_keyspace(source, runtime, dfs, security);
     let content_dfs = new_dfs_from_config(dfs.cfg.clone());
     let (_, name) = backup.copyable_path.split_once("/packed_backup/").unwrap();
     let manifest =
         native_br::archive::get_packed_backup_meta(content_dfs.as_ref(), name.to_owned()).unwrap();
     let backup_ts = manifest.backup_ts;
-    let reader = PackedBackupReader::new(
-        &manifest,
-        content_dfs,
-        MasterKey::new(&[]),
-        None,
-        PackedReaderConfig::default(),
-    )
-    .unwrap();
-    let rows = runtime.block_on(async {
-        let mut scan = reader.scan_range(&i_to_key(0), &i_to_key(end)).unwrap();
-        let mut rows = Vec::new();
-        while let Some(batch) = scan.try_next().await.unwrap() {
-            let mut data = batch.into_bytes();
-            while !data.is_empty() {
-                let key_len = data.get_u32_le() as usize;
-                let value_len = data.get_u32_le() as usize;
-                rows.push((
-                    data.split_to(key_len).to_vec(),
-                    data.split_to(value_len).to_vec(),
-                ));
-            }
-        }
-        rows
-    });
+    let rows = read_online_pack_rows(&manifest, content_dfs, source, end);
     (backup_ts, rows)
 }
 

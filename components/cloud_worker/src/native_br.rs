@@ -4029,6 +4029,7 @@ pub mod v1x {
             assert_eq!(
                 copy_req.exotic.exotic_backup_endpoint.as_deref(),
                 Some("https://account2.blob.core.windows.net")
+            );
             assert_eq!(copy_req.copy_to, "dst/prefix");
 
             let restore_req: CreateRestorePackedBackupRequest = parse_query(
