@@ -959,6 +959,8 @@ impl Shard {
         };
         let shard_bound = data.data_bound();
         let mut ia_blob_size = 0;
+        // Only per-keyspace queues read the keyspace IA files and sizes.
+        let keyspace_isolation = self.opt.ia.keyspace_isolation && self.opt.ia.dynamic_capacity;
         let mut keyspace_ia_files = Vec::new();
         // Collect blob metrics and IA usage in one pass over physical files.
         // Preserve split-boundary estimates and the IA overlap check.
@@ -975,7 +977,9 @@ impl Shard {
                 && shard_bound.overlap_bound(blob_table.data_bound())
             {
                 ia_blob_size += size;
-                keyspace_ia_files.push((blob_id, size));
+                if keyspace_isolation {
+                    keyspace_ia_files.push((blob_id, size));
+                }
             }
         }
         let mut store_usage_stats = ShardStoreUsageStats {
@@ -991,7 +995,7 @@ impl Shard {
                 level_stats.engine_metrics.partial_tables;
             lv_stats.add(&level_stats, cf);
             store_usage_stats.cf_level_sizes[cf][l.level - 1] = level_stats.data_size;
-            if cf == WRITE_CF {
+            if cf == WRITE_CF && keyspace_isolation {
                 data.collect_level_ia_files(l, &sc_spec, &mut keyspace_ia_files);
             }
             false
@@ -1005,9 +1009,11 @@ impl Shard {
             store_usage_stats.engine_metrics.columnar_level_sizes[cl.level] =
                 level_stats.columnar_size;
             lv_stats.add(&level_stats, WRITE_CF);
-            for file in &cl.files {
-                let size = data.size_within_shard_bound(file, file.size());
-                keyspace_ia_files.push((file.id(), size));
+            if keyspace_isolation {
+                for file in &cl.files {
+                    let size = data.size_within_shard_bound(file, file.size());
+                    keyspace_ia_files.push((file.id(), size));
+                }
             }
             false
         });
@@ -1017,27 +1023,35 @@ impl Shard {
             store_usage_stats.engine_metrics.vector_index_files += vi.files.len();
             for file in &vi.files {
                 vector_index_size += file.file_size();
-                let size = data.size_within_shard_bound(file, file.file_size());
-                keyspace_ia_files.push((file.file_id(), size));
+                if keyspace_isolation {
+                    let size = data.size_within_shard_bound(file, file.file_size());
+                    keyspace_ia_files.push((file.file_id(), size));
+                }
             }
         }
 
         let mut fts_size = 0;
         for file in data.fts_levels.l0() {
             fts_size += file.file().size();
-            let size = data.size_within_shard_bound(file, file.file().size());
-            keyspace_ia_files.push((file.id(), size));
+            if keyspace_isolation {
+                let size = data.size_within_shard_bound(file, file.file().size());
+                keyspace_ia_files.push((file.id(), size));
+            }
         }
         for file in data.fts_levels.l1() {
             fts_size += file.file().size();
-            let size = data.size_within_shard_bound(file, file.file().size());
-            keyspace_ia_files.push((file.id(), size));
+            if keyspace_isolation {
+                let size = data.size_within_shard_bound(file, file.file().size());
+                keyspace_ia_files.push((file.id(), size));
+            }
         }
         for files in data.fts_levels.l2().values() {
             for file in files {
                 fts_size += file.file().size();
-                let size = data.size_within_shard_bound(file, file.file().size());
-                keyspace_ia_files.push((file.id(), size));
+                if keyspace_isolation {
+                    let size = data.size_within_shard_bound(file, file.file().size());
+                    keyspace_ia_files.push((file.id(), size));
+                }
             }
         }
 
@@ -1077,11 +1091,7 @@ impl Shard {
         store_usage_stats.vector_size = vector_index_size;
         store_usage_stats.ia.data_size = lv_stats.ia_data_size + ia_blob_size;
         store_usage_stats.keyspace_ia_size = keyspace_ia_files.iter().map(|&(_, size)| size).sum();
-        // Only per-keyspace queues dedup files shared with branches; a shared
-        // queue needs just the IA sizes.
-        if self.opt.ia.keyspace_isolation && self.opt.ia.dynamic_capacity {
-            store_usage_stats.keyspace_ia_files = keyspace_ia_files.into();
-        }
+        store_usage_stats.keyspace_ia_files = keyspace_ia_files.into();
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_tables = lv_stats.ia_num_tables;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());

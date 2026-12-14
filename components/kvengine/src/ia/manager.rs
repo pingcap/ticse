@@ -512,14 +512,16 @@ impl IaManager {
             }
         }
         let small_queue_max_cap = opts.mem_cap.load();
+        let (total, available) = match opts.disk_cap.load() {
+            AbsoluteOrPercentSize::Percent(_) if memory_budget.is_none() => {
+                disk::get_disks_stats(&opts.main_store_paths)
+                    .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?
+            }
+            _ => (0, 0),
+        };
         let main_queue_max_cap = if memory_budget.is_some() {
             opts.memory_main_queue_max_cap()?
         } else {
-            let (total, available) = match opts.disk_cap.load() {
-                AbsoluteOrPercentSize::Abs(_) => (0, 0),
-                AbsoluteOrPercentSize::Percent(_) => disk::get_disks_stats(&opts.main_store_paths)
-                    .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?,
-            };
             opts.main_queue_max_cap(total, available, None)?
         };
         let main_queue_max_cap = match &memory_budget {
@@ -617,7 +619,7 @@ impl IaManager {
         });
 
         let mgr = Self { core };
-        mgr.init(main_queue_max_cap)?;
+        mgr.init(main_queue_max_cap, total, available)?;
         Ok(mgr)
     }
 
@@ -716,11 +718,13 @@ impl IaManagerCore {
         self.opts.segment_size
     }
 
-    fn init(&self, main_queue_max_cap: i64) -> Result<()> {
+    /// `total` and `available` are the disk sample that sized
+    /// `main_queue_max_cap`.
+    fn init(&self, main_queue_max_cap: i64, total: u64, available: u64) -> Result<()> {
         if let Some(path) = self.main_store.main_paths().first() {
             match Manifest::read_from_path(path) {
                 Ok(Some(manifest)) => {
-                    self.init_from_manifest(&manifest, main_queue_max_cap);
+                    self.init_from_manifest(&manifest, main_queue_max_cap)?;
                 }
                 Ok(None) => {}
                 Err(err) => warn!("open manifest failed: {:?}", err),
@@ -735,7 +739,17 @@ impl IaManagerCore {
 
         // With keyspace isolation, restore finishes after shards are loaded and
         // `restore_segment_keyspaces` attributes the restored segments.
-        if !self.keyspace_isolation_enabled() {
+        if self.keyspace_isolation_enabled() {
+            let unrestored_size: u64 = (self.restored_segments.lock().unwrap())
+                .iter()
+                .map(|ident| ident.size())
+                .sum();
+            let main_queue_max_cap =
+                self.opts
+                    .main_queue_max_cap(total, available, Some(unrestored_size))?;
+            self.fifo
+                .start_restore(unrestored_size as i64, main_queue_max_cap)?;
+        } else {
             self.fifo.finish_restore()?;
         }
 
@@ -749,20 +763,29 @@ impl IaManagerCore {
         Ok(())
     }
 
-    fn init_from_manifest(&self, manifest: &Manifest, main_queue_max_cap: i64) {
+    fn init_from_manifest(&self, manifest: &Manifest, main_queue_max_cap: i64) -> Result<()> {
         info!("init from manifest: {:?}", manifest);
         if self.opts.dynamic_capacity {
-            let (small_cap, main_cap) = self.calc_queue_caps(
-                manifest.main_queue_cap,
-                self.opts.mem_cap.load(),
-                main_queue_max_cap,
-            );
+            let mem_cap = self.opts.mem_cap.load();
+            let (small_cap, main_cap) =
+                self.calc_queue_caps(manifest.main_queue_cap, mem_cap, main_queue_max_cap);
+            // With keyspace isolation the header holds the sum of keyspace
+            // caps, which can derive a small queue far below the one in use.
+            let small_cap = match &manifest.keyspace_isolation {
+                Some(tail) => tail
+                    .small_queue_cap
+                    .clamp(self.small_queue_min_cap(mem_cap), mem_cap),
+                None => small_cap,
+            };
             self.set_queue_caps(small_cap, main_cap);
         }
-        if self.keyspace_isolation_enabled() {
-            self.fifo
-                .set_reconciled_keyspace_queues(manifest.keyspace_queues.clone());
+        if let Some(tail) = &manifest.keyspace_isolation {
+            if self.keyspace_isolation_enabled() {
+                self.fifo
+                    .load_keyspace_queues(tail.keyspace_queues.clone())?;
+            }
         }
+        Ok(())
     }
 
     // TODO: take snapshot for queue & restore from it.
@@ -1572,8 +1595,13 @@ impl IaManagerCore {
             main_queue_max_cap,
         )?;
         let shrink_step = Self::shrink_step_as_i64(self.opts.cache_capacity_shrink_step.load());
-        self.fifo
-            .reconcile_keyspace_caps(groups, wanted, target_total, shrink_step)?;
+        self.fifo.reconcile_keyspace_caps(
+            groups,
+            wanted,
+            target_total,
+            shrink_step,
+            main_queue_max_cap,
+        )?;
         self.persist_manifest();
         Ok(())
     }
@@ -1907,6 +1935,13 @@ impl IaManagerCore {
         {
             return;
         }
+        // Until the FIFO applies the first reconcile there is no tail, and a
+        // manifest without it would restore a small queue derived from the
+        // header; wait for the next notify instead of starting a new interval.
+        let keyspace_queues = self.fifo.reconciled_keyspace_queues();
+        if self.keyspace_isolation_enabled() && keyspace_queues.is_none() {
+            return;
+        }
         if self
             .last_persist_manifest_time
             .compare_exchange_weak(
@@ -1921,9 +1956,13 @@ impl IaManagerCore {
         }
 
         let main_queue_cap = self.main_queue_cap.load(Ordering::Relaxed);
+        let keyspace_isolation = keyspace_queues.map(|keyspace_queues| KeyspaceIsolationManifest {
+            small_queue_cap: self.small_queue_cap.load(Ordering::Relaxed),
+            keyspace_queues,
+        });
         let manifest = Manifest {
             main_queue_cap,
-            keyspace_queues: self.fifo.reconciled_keyspace_queues(),
+            keyspace_isolation,
         };
         if let Err(err) = manifest.persist_to_path(path) {
             warn!("persist manifest failed"; "err" => ?err);
@@ -2080,27 +2119,40 @@ const MANIFEST_KEYSPACE_QUEUE_SIZE: usize = U32_SIZE + I64_SIZE + U64_SIZE;
 
 #[derive(Debug, PartialEq)]
 struct Manifest {
+    /// The sum of keyspace caps with keyspace isolation.
     main_queue_cap: i64,
-    /// Keyspace main queues with keyspace isolation. They follow
-    /// `main_queue_cap` only when non-empty, so the format stays unchanged
-    /// without isolation and older versions, which ignore trailing bytes, can
-    /// still read it.
-    keyspace_queues: ReconciledKeyspaceQueues,
+    /// Follows `main_queue_cap` only with keyspace queues to persist, so the
+    /// format stays unchanged without isolation and older versions, which
+    /// ignore trailing bytes, can still read it.
+    keyspace_isolation: Option<KeyspaceIsolationManifest>,
     // TODO: main queue snapshot
+}
+
+#[derive(Debug, PartialEq)]
+struct KeyspaceIsolationManifest {
+    /// The small queue is sized from all IA data, not from `main_queue_cap`.
+    small_queue_cap: i64,
+    keyspace_queues: ReconciledKeyspaceQueues,
 }
 
 impl Manifest {
     fn marshal(&self) -> Vec<u8> {
+        let keyspace_count = self
+            .keyspace_isolation
+            .as_ref()
+            .map_or(0, |tail| tail.keyspace_queues.caps.len());
         let mut buf = Vec::with_capacity(
             U8_SIZE /* ver */
                 + I64_SIZE /* main_queue_cap */
+                + I64_SIZE /* small_queue_cap */
                 + U32_SIZE /* keyspace count */
-                + self.keyspace_queues.caps.len() * MANIFEST_KEYSPACE_QUEUE_SIZE,
+                + keyspace_count * MANIFEST_KEYSPACE_QUEUE_SIZE,
         );
         buf.put_u8(MANIFEST_FORMAT_VER);
         buf.put_i64_le(self.main_queue_cap);
-        let queues = &self.keyspace_queues;
-        if !queues.caps.is_empty() {
+        if let Some(tail) = &self.keyspace_isolation {
+            buf.put_i64_le(tail.small_queue_cap);
+            let queues = &tail.keyspace_queues;
             buf.put_u32_le(queues.caps.len() as u32);
             for (&queue_id, &cap) in &queues.caps {
                 buf.put_u32_le(queue_id);
@@ -2123,13 +2175,15 @@ impl Manifest {
         }
 
         let main_queue_cap = data.get_i64_le();
-        let mut keyspace_queues = ReconciledKeyspaceQueues::default();
+        let mut keyspace_isolation = None;
         if data.has_remaining() {
-            if data.len() < U32_SIZE {
+            if data.len() < I64_SIZE + U32_SIZE {
                 return Err(Error::IaMgr(
                     "manifest keyspace queues too small".to_string(),
                 ));
             }
+            let small_queue_cap = data.get_i64_le();
+            let mut keyspace_queues = ReconciledKeyspaceQueues::default();
             let count = data.get_u32_le() as usize;
             if data.len() != count * MANIFEST_KEYSPACE_QUEUE_SIZE {
                 return Err(Error::IaMgr(
@@ -2144,10 +2198,14 @@ impl Manifest {
                     keyspace_queues.group_keys.insert(queue_id, group_key);
                 }
             }
+            keyspace_isolation = Some(KeyspaceIsolationManifest {
+                small_queue_cap,
+                keyspace_queues,
+            });
         }
         Ok(Self {
             main_queue_cap,
-            keyspace_queues,
+            keyspace_isolation,
         })
     }
 
@@ -3352,7 +3410,7 @@ pub mod tests {
 
         let manifest = Manifest {
             main_queue_cap: 1024,
-            keyspace_queues: ReconciledKeyspaceQueues::default(),
+            keyspace_isolation: None,
         };
         manifest
             .persist_to_path(dir.path())
@@ -3366,10 +3424,13 @@ pub mod tests {
         // Queue 1 is the queue of group 100; queue 2 is in no group.
         let manifest = Manifest {
             main_queue_cap: 1024,
-            keyspace_queues: ReconciledKeyspaceQueues {
-                caps: HashMap::from([(1, 768), (2, 256)]),
-                group_keys: HashMap::from([(1, 100)]),
-            },
+            keyspace_isolation: Some(KeyspaceIsolationManifest {
+                small_queue_cap: 64,
+                keyspace_queues: ReconciledKeyspaceQueues {
+                    caps: HashMap::from([(1, 768), (2, 256)]),
+                    group_keys: HashMap::from([(1, 100)]),
+                },
+            }),
         };
         manifest
             .persist_to_path(dir.path())
@@ -3378,8 +3439,19 @@ pub mod tests {
         assert_eq!(manifest1, manifest);
         assert_eq!(
             manifest.marshal().len(),
-            U8_SIZE + I64_SIZE + U32_SIZE + 2 * MANIFEST_KEYSPACE_QUEUE_SIZE
+            U8_SIZE + I64_SIZE + I64_SIZE + U32_SIZE + 2 * MANIFEST_KEYSPACE_QUEUE_SIZE
         );
+
+        // A tail without keyspace queues still keeps the small queue cap.
+        let manifest = Manifest {
+            main_queue_cap: 0,
+            keyspace_isolation: Some(KeyspaceIsolationManifest {
+                small_queue_cap: 64,
+                keyspace_queues: ReconciledKeyspaceQueues::default(),
+            }),
+        };
+        let manifest1 = Manifest::unmarshal(&manifest.marshal()).unwrap();
+        assert_eq!(manifest1, manifest);
     }
 
     #[test]
@@ -3393,7 +3465,7 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         Manifest {
             main_queue_cap: 256,
-            keyspace_queues: ReconciledKeyspaceQueues::default(),
+            keyspace_isolation: None,
         }
         .persist_to_path(dir.path())
         .unwrap();
@@ -3426,7 +3498,7 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         Manifest {
             main_queue_cap: 500,
-            keyspace_queues: ReconciledKeyspaceQueues::default(),
+            keyspace_isolation: None,
         }
         .persist_to_path(dir.path())
         .unwrap();
@@ -4674,7 +4746,7 @@ pub mod tests {
             let dir = tempfile::tempdir().unwrap();
             Manifest {
                 main_queue_cap: GIB as i64,
-                keyspace_queues: ReconciledKeyspaceQueues::default(),
+                keyspace_isolation: None,
             }
             .persist_to_path(dir.path())
             .unwrap();
@@ -5707,6 +5779,135 @@ pub mod tests {
             .unwrap();
         flush_fifo(&mgr);
         assert_eq!(keyspace_caps(), [150 * gib, 50 * gib]);
+    }
+
+    #[test]
+    fn test_keyspace_isolation_restart_keeps_small_queue_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mib = 1 << 20;
+        let new_mgr = |keyspace_isolation: bool| {
+            let options = IaManagerOptionsBuilder::default()
+                .capacity(IaCapacity::MemoryAndDiskCap(
+                    GIB.into(),
+                    vec![dir.path().to_path_buf()],
+                    (90 * GIB).into(),
+                ))
+                .segment_size(mib)
+                .dfs_concurrency(1, 1)
+                .dynamic_capacity(true)
+                .keyspace_isolation(keyspace_isolation)
+                .cache_cap_to_total_data_size_ratio(0.2)
+                .build()
+                .unwrap();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap()
+        };
+        // A has 500 GiB of IA data at ratio 0.01 and B 1 GiB at the global
+        // 0.2. The small queue is sized from all IA data, so it reaches the
+        // 1 GiB mem-cap while the keyspace caps sum to about 5 GiB.
+        let ratios = Arc::new(TestCacheConfigs::default());
+        *ratios.ratios.lock().unwrap() = HashMap::from([(501, 0.01)]);
+        ratios.synced.store(true, Ordering::Relaxed);
+        {
+            let mgr = new_mgr(true);
+            mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+            flush_fifo(&mgr);
+            mgr.set_keyspace_cache_configs(ratios).unwrap();
+            let sizes = HashMap::from([(501, 500 * GIB), (502, GIB)]);
+            mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+                .unwrap();
+            flush_fifo(&mgr);
+            assert_eq!(mgr.cache_queue_capacities().0, GIB as i64);
+            // Skip the persist interval so the manifest is written now.
+            mgr.core
+                .last_persist_manifest_time
+                .store(Instant::now_coarse().second() - 3600, Ordering::Relaxed);
+            mgr.core.persist_manifest();
+        }
+
+        // After a restart, a cold 128 MiB read before the first
+        // reconciliation still fits the small queue, also with isolation off.
+        for keyspace_isolation in [true, false] {
+            let mgr = new_mgr(keyspace_isolation);
+            assert_eq!(mgr.cache_queue_capacities().0, GIB as i64);
+            mgr.validate_new_segment_size(FileSegmentIdent::new(1, 0, 128 * mib as u64))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_keyspace_isolation_first_persist_waits_for_keyspace_queues() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), (200 * GIB).into(), true);
+        mgr.restore_segment_keyspaces(&HashMap::new()).unwrap();
+        flush_fifo(&mgr);
+        let ratios = Arc::new(TestCacheConfigs::default());
+        *ratios.ratios.lock().unwrap() = HashMap::from([(501, 0.2)]);
+        ratios.synced.store(true, Ordering::Relaxed);
+        mgr.set_keyspace_cache_configs(ratios).unwrap();
+        mgr.core
+            .last_persist_manifest_time
+            .store(Instant::now_coarse().second() - 3600, Ordering::Relaxed);
+        let read_manifest = || Manifest::read_from_path(&mgr.main_store_paths()[0]).unwrap();
+
+        // Queue many reads so the FIFO applies the first reconcile only after
+        // the notify below has tried to persist.
+        for start_off in 0..100_000 {
+            mgr.fifo
+                .read(FileSegmentIdent::new(1, start_off, start_off + 1), false)
+                .unwrap();
+        }
+        let sizes = HashMap::from([(501, 100 * GIB)]);
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        assert!(read_manifest().is_none_or(|m| m.keyspace_isolation.is_some()));
+
+        // Once the reconcile is applied, the next notify writes the tail.
+        flush_fifo(&mgr);
+        mgr.notify_keyspace_data_sizes(&sizes, &HashMap::new(), 0, 0)
+            .unwrap();
+        assert!(read_manifest().unwrap().keyspace_isolation.is_some());
+    }
+
+    #[test]
+    fn test_keyspace_isolation_admission_before_restore_counts_scanned_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanned = FileSegmentIdent::new(1, 0, 10);
+        save_segments_from_previous_process(dir.path(), &[scanned]);
+        let mgr = new_keyspace_isolation_test_manager(dir.path(), 10_u64.into(), true);
+
+        let admit = |ident: FileSegmentIdent| {
+            let memory_permit = Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap();
+            mgr.segments.set_segment_data(
+                ident,
+                FileSegmentData::in_memory(Bytes::from_static(b"x"), memory_permit),
+            );
+            mgr.fifo.admit(ident, 701).unwrap();
+            flush_fifo(&mgr);
+        };
+        // Cold reads push a segment from the small queue into the ghost
+        // history, so its next admission goes to main.
+        let ident = FileSegmentIdent::new(2, 0, 1);
+        admit(ident);
+        let mut start_off = 0;
+        while get_queue_item(&mgr, ident).is_some() {
+            assert!(start_off < 1000);
+            admit(FileSegmentIdent::new(3, start_off, start_off + 1));
+            start_off += 1;
+        }
+
+        // `init` counts the scanned 10 bytes against the 10-byte disk cap
+        // before restore, so the recovery read cannot write to disk.
+        admit(ident);
+        assert!(get_queue_item(&mgr, ident).is_none());
+        assert!(!mgr.contains_segment(ident));
+        assert!(mgr.contains_segment(scanned));
     }
 
     #[test]

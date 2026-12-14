@@ -1813,10 +1813,13 @@ Why:
   Reconciliation waits for that restore and the first full keyspace list.
   The IA manifest persists the keyspace caps and each group queue's cluster
   ID, so a group whose queue keyspace left while the store was down still
-  takes its queue and cap. Before the first split after a
-  restart, each keyspace queue is reset to its persisted cap, or to its cached
-  bytes without one, so the 256-segment startup floor never counts as a kept
-  share and a restart does not move shares between keyspaces.
+  takes its queue and cap. From manifest load until the first split after a
+  restart, a keyspace with a persisted cap admits up to it and others admit no
+  disk-cache segments. The first split resets each keyspace queue to its
+  persisted cap, or to its restored bytes without one, so neither the
+  256-segment startup floor (used without persisted caps) nor bytes admitted
+  before it count as a kept share and a restart does not move shares between
+  keyspaces.
 - With isolation off, the ratio-derived main queue target is rounded down to a
   `1 GiB` boundary before the segment-count floor and disk-cap ceiling apply.
   Startup and online updates both reject non-finite or negative ratios. Online

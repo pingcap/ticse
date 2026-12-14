@@ -1735,7 +1735,7 @@ fn test_columnar_ia_file() {
 #[test]
 fn test_keyspace_ia_size_counts_columnar_files_once_across_split() {
     let node_id = alloc_node_id();
-    let (mut cluster, schema, keyspace_id) = prepare_columnar_cluster(node_id);
+    let (mut cluster, schema, keyspace_id) = prepare_columnar_cluster_with_ia(node_id, true);
     let kvengine = cluster.get_kvengine(node_id);
     let mut client = cluster.new_client();
     let eval_ctx = Mutex::new(EvalContext::default());
@@ -1788,8 +1788,45 @@ fn test_keyspace_ia_size_counts_columnar_files_once_across_split() {
     cluster.stop();
 }
 
+// Only keyspace isolation reads the per-keyspace IA sizes and file lists, so
+// stats skip them with isolation off.
+#[test]
+fn test_keyspace_ia_files_are_skipped_without_keyspace_queues() {
+    let node_id = alloc_node_id();
+    let (mut cluster, schema, keyspace_id) = prepare_columnar_cluster(node_id);
+    let kvengine = cluster.get_kvengine(node_id);
+    let mut client = cluster.new_client();
+    let eval_ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..3000,
+        |i: usize| gen_row_key(keyspace_id, schema.table_id, i),
+        |i: usize| gen_row_val(&eval_ctx, i),
+    );
+    wait_columnar_built(&kvengine, schema.table_id);
+    let mut stats = kvengine.collect_store_usage_stats();
+    must_wait(
+        || {
+            stats = kvengine.collect_store_usage_stats();
+            stats.leader_columnar_size > 0
+        },
+        10,
+        || "columnar size is not reported".into(),
+    );
+    assert!(stats.ia_data_size_by_keyspace.is_empty());
+    assert!(stats.ia_files_by_keyspace.is_empty());
+    cluster.stop();
+}
+
 fn prepare_columnar_cluster(node_id: u16) -> (ServerCluster, Schema, u32) {
-    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+    prepare_columnar_cluster_with_ia(node_id, false)
+}
+
+fn prepare_columnar_cluster_with_ia(
+    node_id: u16,
+    keyspace_isolation: bool,
+) -> (ServerCluster, Schema, u32) {
+    let mut cluster = ServerCluster::new(vec![node_id], move |_, conf| {
+        conf.kvengine.ia.keyspace_isolation = keyspace_isolation;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
