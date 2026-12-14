@@ -8,7 +8,7 @@ use std::{
     fmt::{Debug, Formatter},
     iter::Iterator as _,
     marker::PhantomData,
-    ops::Deref,
+    ops::{ControlFlow, Deref},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -713,7 +713,6 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
             read_ts,
@@ -724,11 +723,7 @@ impl SnapAccessCore {
             cursor_state: CursorState::NeedsPosition,
             inner: self.new_table_iterator(cf, reversed, fill_cache, None),
             iter_stats: IterStats::default(),
-            is_blob_value_record: false,
-            blob_prefetcher: None,
-            owned_blob: None,
-            encryption_key: self.encryption_key.clone(),
-            skip_blob: true,
+            blob_resolver: BlobResolver::Skip,
             data,
             range: None,
         }
@@ -743,12 +738,10 @@ impl SnapAccessCore {
         read_ts: Option<u64>,
         fill_cache: bool,
     ) -> Iterator {
-        let blob_prefetcher = self.new_blob_prefetcher(reversed);
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -759,11 +752,7 @@ impl SnapAccessCore {
             cursor_state: CursorState::NeedsPosition,
             inner: self.new_table_iterator(cf, reversed, fill_cache, None),
             iter_stats: IterStats::default(),
-            is_blob_value_record: false,
-            blob_prefetcher,
-            owned_blob: None,
-            encryption_key: self.encryption_key.clone(),
-            skip_blob: false,
+            blob_resolver: self.new_blob_resolver(reversed),
             data,
             range: None,
         }
@@ -780,7 +769,6 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -791,41 +779,40 @@ impl SnapAccessCore {
             cursor_state: CursorState::NeedsPosition,
             inner: self.new_mem_table_iterator(cf, reversed),
             iter_stats: IterStats::default(),
-            is_blob_value_record: false,
-            blob_prefetcher: None,
-            owned_blob: None,
-            encryption_key: self.encryption_key.clone(),
-            skip_blob: true,
+            blob_resolver: BlobResolver::Skip,
             data,
             range: None,
         }
     }
 
-    /// Returns a prefetcher for blob values of an iterator, or `None` if any
-    /// blob table is async: prefetching reads synchronously and would block on
-    /// remote IO.
-    fn new_blob_prefetcher(&self, reversed: bool) -> Option<BlobPrefetcher> {
-        let blob_tbl_map = &self.data.blob_tbl_map;
-        if blob_tbl_map.files.is_empty() || blob_tbl_map.files.values().any(|tbl| !tbl.is_sync()) {
-            return None;
+    fn new_blob_resolver(&self, reversed: bool) -> BlobResolver {
+        let tables = &self.data.blob_tbl_map;
+        if !tables.files.is_empty() && tables.files.values().all(|table| table.is_sync()) {
+            BlobResolver::Deferred {
+                prefetcher: BlobPrefetcher::new(
+                    tables.clone(),
+                    self.blob_table_prefetch_size,
+                    self.encryption_key.clone(),
+                    reversed,
+                ),
+                stats_recorded: false,
+            }
+        } else {
+            // An empty map must still report dangling references.
+            BlobResolver::Eager {
+                owned_blob: None,
+                encryption_key: self.encryption_key.clone(),
+            }
         }
-        Some(BlobPrefetcher::new(
-            blob_tbl_map.clone(),
-            self.blob_table_prefetch_size,
-            self.encryption_key.clone(),
-            reversed,
-        ))
     }
 
     /// Builds an unpositioned row iterator over WRITE_CF sources newer than the
     /// threshold.
     pub fn new_delta_iterator(&self, reversed: bool, since_ts: u64) -> Iterator {
-        let blob_prefetcher = self.new_blob_prefetcher(reversed);
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            seek_version: SnapVersion::zero(),
             all_versions: true,
             reversed,
             read_ts: self.get_read_ts(WRITE_CF, None),
@@ -836,11 +823,7 @@ impl SnapAccessCore {
             cursor_state: CursorState::NeedsPosition,
             inner: self.new_delta_write_iterator(since_ts),
             iter_stats: IterStats::default(),
-            is_blob_value_record: false,
-            blob_prefetcher,
-            owned_blob: None,
-            encryption_key: self.encryption_key.clone(),
-            skip_blob: false,
+            blob_resolver: self.new_blob_resolver(reversed),
             data,
             range: None,
         }
@@ -1789,7 +1772,6 @@ impl SnapAccessCore {
         // If start_ts is u64::MAX, it means all versions are needed.
         let all_versions = start_ts == u64::MAX;
         let mut mem_iterator = Iterator {
-            seek_version: SnapVersion::zero(),
             all_versions,
             reversed: false,
             read_ts: start_ts,
@@ -1800,11 +1782,7 @@ impl SnapAccessCore {
             cursor_state: CursorState::NeedsPosition,
             inner: merge_iter,
             iter_stats: IterStats::default(),
-            is_blob_value_record: false,
-            blob_prefetcher: None,
-            owned_blob: None,
-            encryption_key: self.encryption_key.clone(),
-            skip_blob: true,
+            blob_resolver: BlobResolver::Skip,
             data,
             range: None,
         };
@@ -3382,8 +3360,9 @@ impl ExtraCfPrefixBound {
 enum CursorState {
     // The sources need positioning before they can be reused for a new range.
     NeedsPosition,
-    // The child cursors are positioned consistently, including at EOF.
-    Positioned,
+    // The child cursors are consistent, even at EOF. Range reuse must
+    // check for writes since the last full positioning.
+    Positioned { write_checkpoint: SnapVersion },
     Pending(Box<PendingScan>),
 }
 
@@ -3417,10 +3396,12 @@ type InnerRange = (OwnedInnerKey, OwnedInnerKey);
 struct ScanProgress {
     step: ScanStep,
     started: Option<Instant>,
-    // Only full positioning can publish a new write checkpoint.
-    seek_version: Option<SnapVersion>,
-    // Publish new bounds only after the scan succeeds.
-    range: Option<InnerRange>,
+    // Publish the bounds only after every step succeeds.
+    staged_range: Option<InnerRange>,
+    // Sample before positioning any source. A write finishing during a
+    // fill must still force a fresh seek on the next range.
+    write_checkpoint: SnapVersion,
+    did_seek: bool,
 }
 
 enum ScanStep {
@@ -3431,12 +3412,25 @@ enum ScanStep {
     CheckCurrent,
 }
 
+enum BlobResolver {
+    /// Expose the encoded reference to the caller.
+    Skip,
+    /// Local files can wait until `val()` requests the payload.
+    Deferred {
+        prefetcher: BlobPrefetcher,
+        stats_recorded: bool,
+    },
+    /// Resolve during navigation so a cold file can suspend the current step.
+    Eager {
+        owned_blob: Option<Vec<u8>>,
+        encryption_key: Option<EncryptionKey>,
+    },
+}
+
 /// MVCC scan cursor. After `NotReady`, repeat the same navigation call to
 /// resume it. A different positioning request supersedes unfinished work.
 /// Discard the cursor on a terminal read or fill error.
 pub struct Iterator {
-    // Completed memtable write version sampled before the last full seek.
-    seek_version: SnapVersion,
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
@@ -3447,12 +3441,8 @@ pub struct Iterator {
     skipped_tombstones: usize,
     cursor_state: CursorState,
     pub(crate) inner: Box<dyn table::Iterator>,
-    is_blob_value_record: bool,
     iter_stats: IterStats,
-    blob_prefetcher: Option<BlobPrefetcher>,
-    owned_blob: Option<Vec<u8>>,
-    encryption_key: Option<EncryptionKey>,
-    skip_blob: bool,
+    blob_resolver: BlobResolver,
     data: ShardData,
     range: Option<InnerRange>, // [inner_lower_bound, inner_upper_bound)
 }
@@ -3478,8 +3468,12 @@ impl Iterator {
     /// Reads the current value. A deferred blob read error invalidates the
     /// cursor.
     pub fn val(&mut self) -> table::Result<&[u8]> {
-        if !self.skip_blob && self.val.is_blob_ref() {
-            if let Some(prefetcher) = &mut self.blob_prefetcher {
+        if self.val.is_blob_ref() {
+            if let BlobResolver::Deferred {
+                prefetcher,
+                stats_recorded,
+            } = &mut self.blob_resolver
+            {
                 let blob =
                     BlobRef::try_deserialize(self.val.get_value()).and_then(move |blob_ref| {
                         Ok((prefetcher.get(&blob_ref)?, blob_ref.original_len))
@@ -3488,11 +3482,12 @@ impl Iterator {
                     Ok(blob) => blob,
                     Err(err) => {
                         self.val = table::Value::new();
+                        self.cursor_state = CursorState::NeedsPosition;
                         return Err(err);
                     }
                 };
-                if !self.is_blob_value_record {
-                    self.is_blob_value_record = true;
+                if !*stats_recorded {
+                    *stats_recorded = true;
                     self.iter_stats.total_size += original_len as usize;
                 }
                 return Ok(value);
@@ -3541,9 +3536,27 @@ impl Iterator {
     }
 
     fn update_item(&mut self) -> table::Result<()> {
-        self.val = self.inner.value();
-        self.maybe_resolve_blob_ref()?;
-        self.is_blob_value_record = false;
+        let mut val = self.inner.value();
+        if val.is_blob_ref() {
+            if let BlobResolver::Eager {
+                owned_blob,
+                encryption_key,
+            } = &mut self.blob_resolver
+            {
+                let blob_ref = BlobRef::try_deserialize(val.get_value())?;
+                let table = self
+                    .data
+                    .blob_tbl_map
+                    .get_by_ref(&blob_ref)
+                    .ok_or_else(|| {
+                        table::Error::Other(format!("missing blob table {}", blob_ref.fid))
+                    })?;
+                let blob = table.get_by_ref(&blob_ref, &mut Vec::new(), encryption_key.clone())?;
+                self.iter_stats.total_size += blob.len();
+                val.fill_in_blob(owned_blob.insert(blob));
+            }
+        }
+        self.val = val;
         self.key.truncate(self.data.keyspace_prefix_len());
         self.key.extend_from_slice(self.inner.key().deref());
         Ok(())
@@ -3556,28 +3569,14 @@ impl Iterator {
         }
     }
 
-    fn maybe_resolve_blob_ref(&mut self) -> table::Result<()> {
-        if self.skip_blob || self.blob_prefetcher.is_some() || !self.val.is_blob_ref() {
-            self.owned_blob = None;
-            return Ok(());
-        }
-        let mut val = std::mem::replace(&mut self.val, table::Value::new());
-        let blob_ref = BlobRef::try_deserialize(val.get_value())?;
-        let blob_table = self
-            .data
-            .blob_tbl_map
-            .get_by_ref(&blob_ref)
-            .ok_or_else(|| table::Error::Other(format!("missing blob table {}", blob_ref.fid)))?;
-        let blob =
-            blob_table.get_by_ref(&blob_ref, &mut Vec::new(), self.encryption_key.clone())?;
-        self.iter_stats.total_size += blob.len();
-        val.fill_in_blob(self.owned_blob.insert(blob));
-        self.val = val;
-        Ok(())
-    }
-
     fn invalidate_position(&mut self) {
+        // Drop the borrowed view before releasing its backing bytes.
         self.val = table::Value::new();
+        match &mut self.blob_resolver {
+            BlobResolver::Skip => {}
+            BlobResolver::Deferred { stats_recorded, .. } => *stats_recorded = false,
+            BlobResolver::Eager { owned_blob, .. } => *owned_blob = None,
+        }
         // Keep the bounds for seek and rewind while invalidating range reuse.
         self.cursor_state = CursorState::NeedsPosition;
     }
@@ -3625,45 +3624,60 @@ impl Iterator {
     }
 
     fn begin_scan(&self, target: &ScanTarget<'_>) -> ScanProgress {
-        if matches!(target, ScanTarget::Next) {
-            return ScanProgress {
-                step: if self.all_versions {
-                    ScanStep::NextVersion
-                } else {
-                    ScanStep::NextKey
-                },
-                started: Some(Instant::now()),
-                seek_version: None,
-                range: None,
-            };
-        }
-
-        // A write finishing during a fill must still force a fresh seek on
-        // the next range. Sample once before positioning any source.
-        let memtable = self.data.get_writable_mem_table();
-        let completed = memtable.get_write_completed_version();
-        let mut progress = ScanProgress {
-            step: ScanStep::Position,
-            started: None,
-            seek_version: Some(completed),
-            range: None,
-        };
-        if let ScanTarget::Range(lower, upper) = target {
-            let range = self.clamped_inner_range(lower, upper);
-            let (lower, upper) = (range.0.as_ref(), range.1.as_ref());
-            if matches!(self.cursor_state, CursorState::Positioned)
-                && self.is_reset_monotonic_range(lower, upper)
-                && !memtable.has_write_started_after(self.seek_version)
-                && !self.needs_range_seek(lower, upper)
-            {
-                progress.step = self.range_start_step(upper);
-                progress.seek_version = None;
+        match target {
+            ScanTarget::Next => {
+                let CursorState::Positioned { write_checkpoint } = self.cursor_state else {
+                    unreachable!("next requires a positioned cursor")
+                };
+                ScanProgress {
+                    step: if self.all_versions {
+                        ScanStep::NextVersion
+                    } else {
+                        ScanStep::NextKey
+                    },
+                    started: Some(Instant::now()),
+                    staged_range: None,
+                    write_checkpoint,
+                    did_seek: false,
+                }
             }
-            progress.range = Some(range);
-        } else {
-            progress.started = Some(Instant::now());
+            ScanTarget::Key(_) | ScanTarget::Rewind => ScanProgress {
+                step: ScanStep::Position,
+                write_checkpoint: self
+                    .data
+                    .get_writable_mem_table()
+                    .get_write_completed_version(),
+                started: Some(Instant::now()),
+                staged_range: None,
+                did_seek: true,
+            },
+            ScanTarget::Range(lower, upper) => {
+                let range = self.clamped_inner_range(lower, upper);
+                let (lower, upper) = (range.0.as_ref(), range.1.as_ref());
+                let memtable = self.data.get_writable_mem_table();
+                let (step, write_checkpoint, did_seek) = match self.cursor_state {
+                    CursorState::Positioned { write_checkpoint }
+                        if self.is_reset_monotonic_range(lower, upper)
+                            && !memtable.has_write_started_after(write_checkpoint)
+                            && !self.needs_range_seek(lower, upper) =>
+                    {
+                        (self.range_start_step(upper), write_checkpoint, false)
+                    }
+                    _ => (
+                        ScanStep::Position,
+                        memtable.get_write_completed_version(),
+                        true,
+                    ),
+                };
+                ScanProgress {
+                    step,
+                    started: None,
+                    staged_range: Some(range),
+                    write_checkpoint,
+                    did_seek,
+                }
+            }
         }
-        progress
     }
 
     // Initial positioning can be repeated. Once scanning starts, resume the
@@ -3672,27 +3686,38 @@ impl Iterator {
         &mut self,
         target: &ScanTarget<'_>,
         progress: &mut ScanProgress,
-        mut fills: Option<&table::FillOwner>,
+        mut resumed_fills: Option<&table::FillOwner>,
     ) -> table::Result<bool> {
         loop {
-            let done = self.scan_step(target, progress)?;
-            // A heap operation may need several fills. Keep them together
-            // until it succeeds, then release only this scan's reads.
-            if let Some(owner) = fills.take() {
+            let flow = self.scan_step(target, progress)?;
+            // Only the resumed step owns fills. A new miss exits this loop
+            // before the caller can load more data.
+            if let Some(owner) = resumed_fills.take() {
                 owner.release();
             }
-            if done {
-                break;
+            match flow {
+                ControlFlow::Continue(next) => progress.step = next,
+                ControlFlow::Break(()) => break,
             }
         }
 
-        if let Some(range) = progress.range.take() {
+        self.finish_scan(target, progress);
+        Ok(progress.did_seek)
+    }
+
+    #[inline]
+    fn finish_scan(&mut self, target: &ScanTarget<'_>, progress: &mut ScanProgress) {
+        if let Some(range) = progress.staged_range.take() {
             self.range = Some(range);
         }
-        if let Some(version) = progress.seek_version {
-            self.seek_version = version;
-        }
-        self.cursor_state = CursorState::Positioned;
+        self.cursor_state = match target {
+            ScanTarget::Key(key) if !self.valid() && self.seek_past_end(key) => {
+                CursorState::NeedsPosition
+            }
+            _ => CursorState::Positioned {
+                write_checkpoint: progress.write_checkpoint,
+            },
+        };
         if let Some(started) = progress.started {
             let metric = if matches!(target, ScanTarget::Next) {
                 &ENGINE_SEEK_DURATION_STATIC.next
@@ -3701,22 +3726,39 @@ impl Iterator {
             };
             metric.observe(duration_to_sec(started.saturating_elapsed()));
         }
-        Ok(progress.seek_version.is_some())
     }
 
-    // Return true at a visible row or EOF. A miss leaves the step unchanged.
+    // Seeking strictly past the boundary can skip keys in the adjacent
+    // range, even at EOF. Seeking exactly to the boundary permits reuse.
+    fn seek_past_end(&self, key: &[u8]) -> bool {
+        if key.len() <= self.data.inner_key_off {
+            return false;
+        }
+        let key = InnerKey::from_outer_key(key);
+        let (lower, upper) = self.inner_range(None);
+        if self.reversed {
+            key < lower
+        } else {
+            key > upper
+        }
+    }
+
+    // Keep one retry boundary per step. After a move succeeds, commit the
+    // next step before resolving a blob so a miss cannot repeat the move.
     fn scan_step(
         &mut self,
         target: &ScanTarget<'_>,
         progress: &mut ScanProgress,
-    ) -> table::Result<bool> {
-        progress.step = match progress.step {
-            ScanStep::Position => self.position(target, progress.range.as_ref())?,
+    ) -> table::Result<ControlFlow<(), ScanStep>> {
+        let next = match progress.step {
+            ScanStep::Position => self.position(target, progress.staged_range.as_ref())?,
             ScanStep::NextKey => {
                 self.inner.next_with_stats(&mut self.iter_stats)?;
                 ScanStep::CheckCurrent
             }
             ScanStep::NextVersion => {
+                // A historical tombstone ends this key's version stream. It
+                // does not count as a skipped key or end next-key timing.
                 if self.inner.next_version_with_stats(&mut self.iter_stats)?
                     && !table::is_deleted(self.inner.meta())
                 {
@@ -3728,9 +3770,8 @@ impl Iterator {
                 }
             }
             ScanStep::CheckCurrent => {
-                if self.is_inner_key_over_bound(progress.range.as_ref()) {
-                    self.owned_blob = None;
-                    return Ok(true);
+                if self.is_inner_key_over_bound(progress.staged_range.as_ref()) {
+                    return Ok(ControlFlow::Break(()));
                 }
                 if self.inner.version() > self.read_ts {
                     self.met_newer_ts = true;
@@ -3747,11 +3788,11 @@ impl Iterator {
                     ScanStep::NextKey
                 } else {
                     self.update_item()?;
-                    return Ok(true);
+                    return Ok(ControlFlow::Break(()));
                 }
             }
         };
-        Ok(false)
+        Ok(ControlFlow::Continue(next))
     }
 
     fn position(
@@ -3851,18 +3892,8 @@ impl Iterator {
 
     /// Positions at the given key or the next visible key in scan order.
     pub fn seek(&mut self, key: &[u8]) -> table::Result<()> {
-        self.navigate(ScanTarget::Key(Cow::Borrowed(key)))?;
-        // An explicit seek past the scan boundary can jump over keys in the
-        // next range, even when it lands at EOF. Seeking exactly to the
-        // boundary leaves the adjacent range's first key available.
-        if !self.valid() && key.len() > self.data.inner_key_off {
-            let key = InnerKey::from_outer_key(key);
-            let (lower, upper) = self.inner_range(None);
-            if (self.reversed && key < lower) || (!self.reversed && key > upper) {
-                self.invalidate_position();
-            }
-        }
-        Ok(())
+        self.navigate(ScanTarget::Key(Cow::Borrowed(key)))
+            .map(|_| ())
     }
 
     /// Positions at the given key or next visible key, filling missing data.
@@ -7036,8 +7067,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_delta_iterator_reads_async_blob_tables_asynchronously() {
+    #[rstest::rstest]
+    fn test_delta_iterator_counts_blob_bytes_once_per_row(#[values(false, true)] local_blob: bool) {
         // IA files are async-only: a sync read blocks the caller on remote IO.
         // `InMemFile::new_async_only` asserts that only async reads reach it.
         let sst_id = TEST_ID_ALLOC.fetch_add(2, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -7067,22 +7098,36 @@ mod tests {
             EncryptionState::Disabled,
         )
         .unwrap();
-        let blob_file = InMemFile::new_async_only(blob_id, blob_builder.finish());
+        let blob_file = if local_blob {
+            InMemFile::new(blob_id, blob_builder.finish())
+        } else {
+            InMemFile::new_async_only(blob_id, blob_builder.finish())
+        };
         let blob_table = BlobTable::new(Arc::new(blob_file)).unwrap();
         let snap = new_snap_access_with_sst_and_blobs(sst, vec![blob_table]);
 
-        let got = block_on(async {
+        block_on(async {
             let mut iter = snap.new_delta_iterator(false, 0);
-            let mut got = vec![];
             iter.rewind_async().await.unwrap();
-            while iter.valid() {
-                got.push((iter.key().to_vec(), iter.val().unwrap().to_vec()));
+            for (key, value) in expected {
+                assert!(iter.valid());
+                assert_eq!(iter.key(), key);
+                let entry_size = iter.inner.key().len() + iter.inner.value_len();
+                let total_size = entry_size + value.len();
+                // Local blobs are charged on first access. IA blobs were
+                // already charged during navigation.
+                assert_eq!(
+                    iter.iter_stats().total_size,
+                    if local_blob { entry_size } else { total_size }
+                );
+                assert_eq!(iter.val().unwrap(), value);
+                assert_eq!(iter.iter_stats().total_size, total_size);
+                assert_eq!(iter.val().unwrap(), value);
+                assert_eq!(iter.take_iter_stats().total_size, total_size);
                 iter.next_async().await.unwrap();
             }
-            got
+            assert!(!iter.valid());
         });
-
-        assert_eq!(got, expected);
     }
 
     #[test]
@@ -7138,13 +7183,23 @@ mod tests {
         iter.seek(b"blob-key").unwrap_err();
         assert!(!iter.valid());
 
+        let mut raw = snap.new_iterator_skip_blob(WRITE_CF, false, false, Some(30), false);
+        raw.rewind().unwrap();
+        assert_eq!(
+            BlobRef::try_deserialize(raw.val().unwrap()).unwrap(),
+            missing_blob_ref
+        );
+
         // Local prefetch defers the same error until the projected value is read.
-        iter.blob_prefetcher = Some(super::BlobPrefetcher::new(
-            snap.data.blob_tbl_map.clone(),
-            4096,
-            None,
-            false,
-        ));
+        iter.blob_resolver = super::BlobResolver::Deferred {
+            prefetcher: super::BlobPrefetcher::new(
+                snap.data.blob_tbl_map.clone(),
+                4096,
+                None,
+                false,
+            ),
+            stats_recorded: false,
+        };
         iter.rewind().unwrap();
         assert!(iter.valid());
         iter.val().unwrap_err();
