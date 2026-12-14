@@ -1949,7 +1949,7 @@ mod tests {
                     self.floor
                 );
                 let tso = self.inner.get_min_tso();
-                self.inner.set_group_tso(0, self.caught_up_ts);
+                self.inner.set_fixed_min_tso(self.caught_up_ts.into());
                 tso
             }
 
@@ -1984,9 +1984,9 @@ mod tests {
             floor: TimeStamp::compose(2_000, 0).into_inner(),
             caught_up_ts: TimeStamp::compose(2_100, 0).into_inner(),
         };
-        let initial_ts = TimeStamp::compose(1_950, 0).into_inner();
+        let initial_ts = TimeStamp::compose(1_950, 0);
         let safe_ts = TimeStamp::compose(500, 0).into_inner();
-        pd.inner.set_group_tso(0, initial_ts);
+        pd.inner.set_fixed_min_tso(initial_ts);
         pd.inner.set_gc_safe_point(safe_ts).unwrap();
         pd.inner.set_tso_window_floor(Some(pd.floor));
         let (_dir, mut oss, dfs) = prepare_dfs("protected-backup");
@@ -2018,7 +2018,7 @@ mod tests {
         let pd = bootstrapped_pd();
         let backup_ts = TimeStamp::compose(1_000, 0).into_inner();
         let floor = TimeStamp::compose(2_000, 0).into_inner();
-        pd.set_group_tso(0, backup_ts);
+        pd.set_fixed_min_tso(backup_ts.into());
         pd.set_tso_window_floor(Some(floor));
         let (_dir, mut oss, dfs_config) = prepare_dfs("backup-ts-timeout");
         let dfs = new_dfs_from_config(dfs_config.clone());
@@ -2173,6 +2173,11 @@ mod tests {
         let initial_floor = TimeStamp::compose(1_000, 0).into_inner();
         let backup_ts = TimeStamp::compose(2_000, 0).into_inner();
         let new_floor = TimeStamp::compose(3_000, 0).into_inner();
+<<<<<<< HEAD
+=======
+        pd.set_fixed_min_tso(backup_ts.into());
+        pd.set_tso_window_floor(Some(initial_floor));
+>>>>>>> 81b56618f5 (native_br: fix restore lock resolution and use the minimum TSO for online snapshots (#7385))
         let (_dir, mut oss, dfs_config) = prepare_dfs("backup-lost-barrier");
         let dfs = new_dfs_from_config(dfs_config.clone());
         let path = backup_file_full_path(dfs.get_prefix(), String::new(), Some(backup_ts));
@@ -2215,6 +2220,61 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
+=======
+    fn test_backup_timestamp_uses_slowest_tso_group() {
+        let pd = TestPdClient::new(1, false);
+        pd.set_group_tso(1, 500);
+        pd.set_group_tso(0, 1000);
+        assert_eq!(get_backup_ts(&pd).unwrap(), 501);
+        assert_eq!(block_on(get_backup_ts_async(&pd)).unwrap(), 502);
+    }
+
+    struct TimestampPd {
+        status: grpcio::RpcStatusCode,
+    }
+    impl security::GetSecurityManager for TimestampPd {}
+    impl PdClient for TimestampPd {
+        fn get_min_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+            let error = grpcio::Error::RpcFailure(grpcio::RpcStatus::new(self.status));
+            Box::pin(async { Err(error.into()) })
+        }
+        fn get_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+            assert_eq!(self.status, grpcio::RpcStatusCode::UNIMPLEMENTED);
+            Box::pin(async { Ok(1000.into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_backup_timestamp_falls_back_only_when_unimplemented() {
+        let pd = TimestampPd {
+            status: grpcio::RpcStatusCode::UNIMPLEMENTED,
+        };
+        assert_eq!(get_backup_ts_async(&pd).await.unwrap(), 1000);
+        let pd = TimestampPd {
+            status: grpcio::RpcStatusCode::UNAVAILABLE,
+        };
+        get_backup_ts_async(&pd)
+            .await
+            .expect_err("PD failures must not fall back to group 0");
+    }
+
+    #[tokio::test]
+    async fn test_backup_timestamp_wait_remains_cancellable() {
+        struct PendingPd;
+        impl security::GetSecurityManager for PendingPd {}
+        impl PdClient for PendingPd {
+            fn get_min_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+                Box::pin(futures::future::pending())
+            }
+        }
+        tokio::time::timeout(Duration::from_millis(20), get_backup_ts_async(&PendingPd))
+            .await
+            .expect_err("timestamp selection must respect its enclosing deadline");
+    }
+
+    #[test]
+>>>>>>> 81b56618f5 (native_br: fix restore lock resolution and use the minimum TSO for online snapshots (#7385))
     fn test_merge_store_backup_meta() {
         let mut cluster_meta = ClusterBackupMeta::new();
         let mut store_meta = StoreBackupMeta::new();

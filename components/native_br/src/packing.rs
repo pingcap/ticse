@@ -142,6 +142,27 @@ pub struct PackContext {
     _temp_dir: Option<TempDir>,
 }
 
+/// Trigger that determines the DFS directory for an online pack.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum OnlinePackTrigger {
+    #[default]
+    Manual,
+    Scheduled,
+}
+
+impl OnlinePackTrigger {
+    /// All trigger directories scanned by the online backup catalog.
+    pub const ALL: [Self; 2] = [Self::Manual, Self::Scheduled];
+
+    /// Directory prefix relative to the online manifest root.
+    pub fn directory_prefix(self) -> &'static str {
+        match self {
+            Self::Manual => "manual/",
+            Self::Scheduled => "scheduled/",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PackConfig {
     pub dfs: DFSConfig,
@@ -151,6 +172,10 @@ pub struct PackConfig {
     pub backup_name: String,
 
     pub keyspace_name: String,
+
+    /// Set by the caller that starts the online pack.
+    #[serde(skip)]
+    pub online_pack_trigger: OnlinePackTrigger,
 }
 
 pub struct PackedBackupMeta {

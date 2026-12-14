@@ -1012,6 +1012,23 @@ provenance. It remains source-owned through copy and unpack, and must never be
 interpreted or written as destination PD state. Compatibility identity fields
 are views of the same source identity and must remain consistent with it.
 
+<<<<<<< HEAD
+=======
+Online packed backup instead captures live leader snapshots for multiple
+keyspaces at the minimum timestamp across PD TSO groups. A commit barrier covers
+all potential leader Stores before capture. A membership change detected after
+capture invalidates the attempt. Capture runs concurrently across leader Stores,
+with serial batches within each Store. It resolves locks and flushes new files
+using online PD IDs into canonical cluster DFS paths. Each independently
+published manifest retains all typed file refs. The scheduling worker excludes
+local online packs while scheduled DFS GC collects these refs and sweeps.
+Callers coordinate GC and packing across processes.
+Restore skips unpack only when physical cluster, bucket, canonical paths, and
+complete snapshot references match local DFS. See the
+[native_br guide](components/native_br/MAINTAINER_GUIDE.md#online-packed-backup)
+for the source fencing and publication invariants.
+
+>>>>>>> 81b56618f5 (native_br: fix restore lock resolution and use the minimum TSO for online snapshots (#7385))
 ### 13.5 Keyspace restore
 
 Keyspace restore is the most complex flow.

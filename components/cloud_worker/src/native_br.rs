@@ -1699,9 +1699,16 @@ pub mod v1x {
         },
         error::Error as NativeBrError,
         packing::{
+<<<<<<< HEAD
             CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
             ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
             UnpackStep, offline_pd::OfflinePd,
+=======
+            CopyPackedRun, CopyStep, MigratePackEnv, NoopReporter, OnlinePackTrigger,
+            PackBackupStep, PackConfig, PackContext, PackedRestoreSource, ReportCopyStepTrait,
+            ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun, UnpackStep,
+            offline_pd::OfflinePd,
+>>>>>>> 81b56618f5 (native_br: fix restore lock resolution and use the minimum TSO for online snapshots (#7385))
         },
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
@@ -2280,6 +2287,27 @@ pub mod v1x {
             br_cx.finish_task(req.id, exec.await);
         }
 
+<<<<<<< HEAD
+=======
+        async fn run_online_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
+            let br_cx = &br.context;
+            let task_id = req.id;
+            br_cx.with_task(task_id, |task| task.with_mut_state(|s| s.init()));
+            let reporter = Arc::new(ApiV1xReporter {
+                cx: br_cx.clone(),
+                id: task_id,
+            });
+            let names = if req.keyspaces.is_empty() {
+                vec![req.keyspace]
+            } else {
+                req.keyspaces
+            };
+            let result =
+                run_online_pack(br.clone(), names, OnlinePackTrigger::Manual, reporter).await;
+            br_cx.finish_task(task_id, result);
+        }
+
+>>>>>>> 81b56618f5 (native_br: fix restore lock resolution and use the minimum TSO for online snapshots (#7385))
         async fn run_create_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
@@ -3380,6 +3408,85 @@ pub mod v1x {
         })
     }
 
+<<<<<<< HEAD
+=======
+    /// Executes a scheduled online pack without registering a manual API task.
+    pub(super) async fn run_scheduled_pack(
+        br: Arc<NativeBrManager>,
+        keyspaces: Vec<String>,
+    ) -> Result<Vec<PackKeyspaceResult>> {
+        run_online_pack(
+            br,
+            keyspaces,
+            OnlinePackTrigger::Scheduled,
+            Arc::new(NoopReporter),
+        )
+        .await
+    }
+
+    async fn run_online_pack(
+        br: Arc<NativeBrManager>,
+        keyspaces: Vec<String>,
+        trigger: OnlinePackTrigger,
+        reporter: Arc<dyn ReportPackBackupStepTrait>,
+    ) -> Result<Vec<PackKeyspaceResult>> {
+        let cfg = br.config.rl().clone();
+        let br_cx = &br.context;
+        let guard = br_cx.online_pack_gc_lock.clone().read_owned().await;
+        let config = cfg.to_restore_config();
+        let pcfg = PackConfig {
+            dfs: cfg.dfs,
+            security: cfg.security,
+            data_dir: Some(br_cx.data_dir.clone()),
+            online_pack_trigger: trigger,
+            ..Default::default()
+        };
+        let pd_client = br_cx.pd_client.clone();
+        let master_key = br_cx.master_key.clone();
+        let progress = br_cx
+            .packed_backup
+            .progress
+            .begin(pd_client.as_ref())
+            .await?;
+        let context = br_cx.clone();
+        spawn_blocking(move || {
+            let _progress = progress;
+            let _guard = guard;
+            let results = pack_backups_from_online_snapshot_with_cfg(
+                reporter,
+                pcfg,
+                &keyspaces,
+                config,
+                pd_client,
+                Some(master_key),
+                |backup| {
+                    PackedBackupView::from_manifest(&backup.packed_content, backup.copyable_path)
+                },
+            )
+            .map_err(Error::from)?;
+            let results = results
+                .into_iter()
+                .map(|result| match result.result {
+                    Ok(backup) => PackKeyspaceResult::Succeeded {
+                        keyspace_name: result.keyspace_name,
+                        backup,
+                    },
+                    Err(error) => PackKeyspaceResult::Failed {
+                        keyspace_name: result.keyspace_name,
+                        error: error.to_string(),
+                    },
+                })
+                .collect::<Vec<_>>();
+            // Publish before releasing the frontier, even if the async caller
+            // has been cancelled while this blocking operation was running.
+            context.packed_backup.record_results(&results);
+            Ok(results)
+        })
+        .await
+        .map_err(|err| Error::Other(box_err!("online pack task failed: {}", err)))?
+    }
+
+>>>>>>> 81b56618f5 (native_br: fix restore lock resolution and use the minimum TSO for online snapshots (#7385))
     async fn handle_flush_wal(cx: HttpRequestContext) -> HttpResult<FlushResult> {
         flush_all_wal(&cx.br.context.pd_client).await?;
         Ok(FlushResult::default())
