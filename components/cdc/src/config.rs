@@ -15,6 +15,13 @@ impl ConfigManager for CdcConfigManager {
         self.0.schedule(Task::ChangeConfig(change))?;
         Ok(())
     }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // The endpoint applies every field or reads it on use. Its own
+        // `validate` only normalizes values, as `ConfigController::dry_run`
+        // already did for the candidate.
+        change.clone()
+    }
 }
 
 impl std::ops::Deref for CdcConfigManager {

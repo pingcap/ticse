@@ -769,10 +769,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 if let Some(query_guard) = query_guard {
                     query_guard.record();
                 }
-                metrics::tls_collect_read_flow(
+                metrics::tls_collect_get_flow(
                     peer,
-                    Some(key.as_encoded()),
-                    Some(key.as_encoded()),
+                    key.as_encoded(),
                     &statistics,
                     buckets.as_ref(),
                 );

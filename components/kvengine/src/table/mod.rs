@@ -5,6 +5,7 @@ pub mod blobtable;
 pub mod columnar;
 mod compression;
 pub mod file;
+mod file_retry;
 mod format;
 pub mod fts;
 pub mod memtable;
@@ -19,6 +20,7 @@ pub mod vector_index;
 #[cfg(test)]
 mod tests;
 
+pub use file_retry::with_not_ready_retry;
 pub use merge_iterator::*;
 pub use table::*;
 pub use txn_file::*;

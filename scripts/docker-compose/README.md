@@ -221,9 +221,11 @@ DFS_S3_ENDPOINT=http://minio:9000
 DFS_S3_KEY_ID=minioadmin
 DFS_S3_SECRET_KEY=minioadmin
 DFS_S3_REGION=us-west-2
-DFS_REMOTE_COMPACTOR_ADDR=http://tikv-worker:19000/compact
 DFS_ALLOW_FALLBACK_LOCAL=false
 ```
+
+The three TiKV TOML files in `configs/` set `[dfs] remote-compactor-addr` to
+`http://tikv-worker:19000/compact`.
 
 `DFS_S3_ENDPOINT`, `DFS_S3_KEY_ID`, and `DFS_S3_SECRET_KEY` are required for local MinIO because there is no AWS IAM role. The endpoint includes a port, so the TiKV S3 DFS client uses path-style-compatible addressing for MinIO. TiDB also gets AWS-compatible variables and its bootstrap SQL sets:
 

@@ -1,0 +1,201 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Synchronous reads from async-backed files return the missing file range.
+//! Each retry can reuse ranges loaded during the same operation.
+
+use std::{cell::RefCell, fmt, sync::Arc};
+
+use bytes::Bytes;
+
+use super::{Error, Result, file::File};
+
+/// Which reader owns the failure policy for a deferred file read.
+#[derive(Clone, Copy)]
+pub(super) enum FillOrigin {
+    Value,
+    CurrentSstBlock,
+    OldSstBlock,
+}
+
+/// The file, offset, and byte length required to complete a read.
+#[derive(Clone)]
+pub struct FileRange {
+    file: Arc<dyn File>,
+    offset: u64,
+    length: usize,
+    origin: FillOrigin,
+}
+
+impl FileRange {
+    pub(super) fn with_origin(&self, origin: FillOrigin) -> Self {
+        Self {
+            origin,
+            ..self.clone()
+        }
+    }
+
+    async fn load(&self) -> Result<Bytes> {
+        let bytes = self.file.read_async(self.offset, self.length).await?;
+        if bytes.len() != self.length {
+            return Err(Error::InvalidFileSize);
+        }
+        Ok(bytes)
+    }
+}
+
+impl fmt::Debug for FileRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileRange")
+            .field("file", &self.file.id())
+            .field("offset", &self.offset)
+            .field("length", &self.length)
+            .finish()
+    }
+}
+
+tokio::task_local! {
+    static READS: RefCell<FilledReads>;
+}
+
+/// Ranges retained until the operation completes, even when IA bypasses cache
+/// admission.
+#[derive(Default)]
+struct FilledReads {
+    filled: Vec<(FileRange, Bytes)>,
+}
+
+impl FilledReads {
+    fn run<T>(&mut self, operation: impl FnOnce() -> T) -> T {
+        READS.sync_scope(RefCell::new(std::mem::take(self)), || {
+            let result = operation();
+            *self = READS.with(RefCell::take);
+            result
+        })
+    }
+
+    async fn load_range(&mut self, not_ready: FileRange) -> Result<()> {
+        let bytes = match (not_ready.load().await, not_ready.origin) {
+            (Ok(bytes), _) => bytes,
+            (Err(err), FillOrigin::CurrentSstBlock) => {
+                panic!("failed to load block: {}, {:?}", err, not_ready)
+            }
+            (Err(err), FillOrigin::OldSstBlock) => {
+                panic!("failed to seek old-version block: {}, {:?}", err, not_ready)
+            }
+            (Err(err), FillOrigin::Value) => return Err(err),
+        };
+        self.filled.push((not_ready, bytes));
+        Ok(())
+    }
+}
+
+/// Runs a synchronous operation. On [`Error::NotReady`], loads the requested
+/// file range and retries. The operation must resume or safely repeat its
+/// last step. Other operation errors propagate immediately.
+pub async fn with_not_ready_retry<T>(mut operation: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut not_ready = match operation() {
+        Err(Error::NotReady(not_ready)) => not_ready,
+        result => return result,
+    };
+    let mut reads = FilledReads::default();
+    loop {
+        reads.load_range(not_ready).await?;
+        match reads.run(&mut operation) {
+            Err(Error::NotReady(next)) => not_ready = next,
+            result => return result,
+        }
+    }
+}
+
+// The same backing file may be reached through a newly positioned child.
+fn replayed(file: &Arc<dyn File>, offset: u64, length: usize) -> Option<Bytes> {
+    READS
+        .try_with(|reads| {
+            reads
+                .borrow()
+                .filled
+                .iter()
+                .rev()
+                .find_map(|(not_ready, bytes)| {
+                    (not_ready.offset == offset
+                        && not_ready.length == length
+                        && Arc::ptr_eq(&not_ready.file, file))
+                    .then(|| bytes.clone())
+                })
+        })
+        .ok()
+        .flatten()
+}
+
+fn read_cached(file: &Arc<dyn File>, buf: &mut [u8], offset: u64) -> Result<()> {
+    if file.try_read_cached(buf, offset)? {
+        return Ok(());
+    }
+    Err(Error::NotReady(FileRange {
+        file: file.clone(),
+        offset,
+        length: buf.len(),
+        origin: FillOrigin::Value,
+    }))
+}
+
+pub(super) fn read(file: &Arc<dyn File>, offset: u64, length: usize) -> Result<Bytes> {
+    if file.is_sync() {
+        return file.read(offset, length);
+    }
+    if let Some(bytes) = replayed(file, offset, length) {
+        return Ok(bytes);
+    }
+    let mut bytes = vec![0; length];
+    read_cached(file, &mut bytes, offset)?;
+    Ok(bytes.into())
+}
+
+pub(super) fn read_at(file: &Arc<dyn File>, buf: &mut [u8], offset: u64) -> Result<()> {
+    if file.is_sync() {
+        return file.read_at(buf, offset);
+    }
+    if let Some(bytes) = replayed(file, offset, buf.len()) {
+        buf.copy_from_slice(&bytes);
+        return Ok(());
+    }
+    read_cached(file, buf, offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::file::InMemFile;
+
+    #[tokio::test]
+    async fn cold_range_returns_not_ready_outside_a_retry_scope() {
+        let file: Arc<dyn File> =
+            Arc::new(InMemFile::new_async_only(1, Bytes::from_static(b"abc")));
+        let mut buf = [0; 2];
+        assert!(matches!(read(&file, 1, 2), Err(Error::NotReady(_))));
+        assert!(matches!(
+            read_at(&file, &mut buf, 1),
+            Err(Error::NotReady(_))
+        ));
+        // Replaying the second miss still needs the first range.
+        with_not_ready_retry(|| {
+            assert_eq!(read(&file, 0, 1)?.as_ref(), b"a");
+            read_at(&file, &mut buf, 1)
+        })
+        .await
+        .unwrap();
+        assert_eq!(&buf, b"bc");
+    }
+}

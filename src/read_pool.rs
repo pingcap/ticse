@@ -2101,6 +2101,13 @@ impl ConfigManager for ReadPoolConfigManager {
         );
         Ok(())
     }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // The config worker applies every change. Only its notice of a new
+        // pool size to the split controller can be dropped; the pool itself is
+        // still resized.
+        change.clone()
+    }
 }
 
 #[derive(Debug, Error)]

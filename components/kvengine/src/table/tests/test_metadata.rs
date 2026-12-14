@@ -22,32 +22,38 @@ struct MetadataOnlyIterator {
     key_index: usize,
     version_index: usize,
     versions: [u64; 2],
+    fail_seek: bool,
 }
 
 #[maybe_async::async_trait]
 impl Iterator for MetadataOnlyIterator {
     #[maybe_async]
-    async fn next(&mut self) {
+    async fn next(&mut self) -> crate::table::Result<()> {
         self.key_index += 1;
         self.version_index = 0;
+        Ok(())
     }
 
     #[maybe_async]
-    async fn next_version(&mut self) -> bool {
-        if self.version_index == 0 {
+    async fn next_version(&mut self) -> crate::table::Result<bool> {
+        Ok(if self.version_index == 0 {
             self.version_index = 1;
             true
         } else {
             false
-        }
+        })
     }
 
-    fn rewind(&mut self) {
+    fn rewind(&mut self) -> crate::table::Result<()> {
         self.key_index = 0;
         self.version_index = 0;
+        Ok(())
     }
 
-    fn seek(&mut self, key: InnerKey<'_>) {
+    fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
+        if self.fail_seek {
+            return Err(crate::table::Error::Io("child seek".into()));
+        }
         self.key_index = if key <= InnerKey::from_inner_buf(b"a") {
             0
         } else if key <= InnerKey::from_inner_buf(b"b") {
@@ -56,6 +62,7 @@ impl Iterator for MetadataOnlyIterator {
             2
         };
         self.version_index = 0;
+        Ok(())
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -93,18 +100,19 @@ async fn test_merge_metadata_filter_and_stats_do_not_read_payload() {
                 Box::new(MetadataOnlyIterator {
                     key_index: 0,
                     version_index: 0,
+                    fail_seek: false,
                     versions: [100 - index as u64 * 10, 50 - index as u64 * 10],
                 }) as Box<dyn Iterator>
             })
             .collect();
         let mut iter = new_merge_iterator(children, false).await;
-        iter.seek(InnerKey::from_inner_buf(b"a")).await;
+        iter.seek(InnerKey::from_inner_buf(b"a")).await.unwrap();
         assert_eq!(iter.version(), 100);
         assert_eq!(iter.meta(), 0);
         assert_eq!(iter.value_len(), 7);
 
         let mut stats = IterStats::default();
-        let found = iter.seek_to_version(55, &mut stats).await;
+        let found = iter.seek_to_version(55, &mut stats).await.unwrap();
         assert!(found);
         assert_eq!(iter.version(), 50);
         assert_eq!(stats.keys, sources);
@@ -112,23 +120,41 @@ async fn test_merge_metadata_filter_and_stats_do_not_read_payload() {
 
         // Exhausting history keeps the last entry valid, even when the heap
         // no longer has a version marker for that source.
-        while iter.next_version_with_stats(&mut stats).await {}
+        while iter.next_version_with_stats(&mut stats).await.unwrap() {}
         assert!(iter.valid());
         assert_eq!(iter.version(), 50 - (sources as u64 - 1) * 10);
         assert_eq!(iter.meta(), 0);
         assert_eq!(iter.value_len(), 7);
 
-        iter.next_with_stats(&mut stats).await;
+        iter.next_with_stats(&mut stats).await.unwrap();
         assert_eq!(iter.key(), InnerKey::from_inner_buf(b"b"));
         assert_eq!(iter.version(), 100);
-        let found = iter.seek_to_version(0, &mut stats).await;
+        let found = iter.seek_to_version(0, &mut stats).await.unwrap();
         assert!(!found);
         assert_eq!(stats.total_size, stats.keys * 8);
 
-        iter.next_with_stats(&mut stats).await;
+        iter.next_with_stats(&mut stats).await.unwrap();
         assert!(!iter.valid());
-        iter.rewind().await;
+        iter.rewind().await.unwrap();
         assert_eq!(iter.key(), InnerKey::from_inner_buf(b"a"));
         assert_eq!(iter.version(), 100);
     }
+}
+
+#[maybe_async::test]
+async fn test_merge_returns_child_seek_error() {
+    let children = [false, true]
+        .iter()
+        .map(|&fail_seek| {
+            Box::new(MetadataOnlyIterator {
+                key_index: 0,
+                version_index: 0,
+                versions: [2, 1],
+                fail_seek,
+            }) as Box<dyn Iterator>
+        })
+        .collect();
+    let mut iter = new_merge_iterator(children, false).await;
+    let result = iter.seek(InnerKey::from_inner_buf(b"a")).await;
+    assert!(matches!(result, Err(crate::table::Error::Io(message)) if message == "child seek"));
 }

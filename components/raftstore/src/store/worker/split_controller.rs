@@ -69,7 +69,7 @@ impl RegionInfo {
             return 0;
         }
         let value_per_sec =
-            value.saturating_mul(Duration::from_secs(1).as_nanos()) / interval.as_nanos();
+            value.saturating_mul(DEFAULT_REPORT_INTERVAL.as_nanos()) / interval.as_nanos();
         value_per_sec.min(usize::MAX as u128) as usize
     }
 
