@@ -1,8 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
+use api_version::ApiV2;
 use futures::{FutureExt, channel::oneshot::Receiver, compat::Future01CompatExt};
 use kvproto::metapb::Region;
 use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
@@ -10,6 +11,7 @@ use rfstore::{
     router::CdcHandle,
     store::{Callback, RegionSnapshot},
 };
+use tidb_query_datatype::codec::table::is_index_key;
 use tikv::storage::mvcc::CloudReader;
 use tikv_util::{
     sys::thread::ThreadBuildWrapper, time::Instant, timer::GLOBAL_TIMER_HANDLE, worker::Scheduler,
@@ -22,6 +24,7 @@ use txn_types::{Key, Lock, LockType, TimeStamp};
 
 use crate::{
     Task,
+    cmd::txn_file_lock_key,
     errors::{Error, Result},
     metrics::*,
 };
@@ -74,6 +77,8 @@ impl ScanTask {
 #[derive(Debug)]
 pub enum ScanEntries {
     Lock(Vec<(Key, Lock)>),
+    /// Locked txn files, tracked by synthetic key.
+    TxnFileLocks(Vec<(Key, TimeStamp)>),
     None,
 }
 
@@ -137,6 +142,27 @@ impl<T: 'static + CdcHandle> ScannerPool<T> {
             fail::fail_point!("resolved_ts_after_scanner_get_snapshot");
             let start = Instant::now();
             let apply_index = snap.get_applied_index();
+            // CSE keeps the locks of a txn file (big transaction) as a whole
+            // txn file ref instead of lock CF rows. Track each locked txn file
+            // with a synthetic key, matching how `ChangeRow::TxnFileLock` is
+            // tracked from the apply stream, and skip its expanded rows below.
+            let txn_file_start_ts: HashSet<TimeStamp> = snap
+                .snap
+                .get_lock_txn_files()
+                .iter()
+                .map(|f| TimeStamp::new(f.start_ts()))
+                .collect();
+            // Keys in the apply stream carry the keyspace prefix (see
+            // `rfstore::store::apply::to_request`), keys read from the engine
+            // do not.
+            let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(snap.snap.get_keyspace_id());
+            if !txn_file_start_ts.is_empty() {
+                let locks = txn_file_start_ts
+                    .iter()
+                    .map(|ts| (Key::from_raw(&txn_file_lock_key(*ts)), *ts))
+                    .collect();
+                task.send_entries(ScanEntries::TxnFileLocks(locks), apply_index);
+            }
             let mut reader = CloudReader::new(snap.snap, false);
             let mut done = false;
             let mut start_key = None;
@@ -154,6 +180,24 @@ impl<T: 'static + CdcHandle> ScannerPool<T> {
                 if has_remaining {
                     start_key = Some(locks.last().unwrap().0.clone())
                 }
+                let locks = locks
+                    .into_iter()
+                    .filter_map(|(key, lock)| {
+                        if txn_file_start_ts.contains(&lock.ts) {
+                            return None;
+                        }
+                        let raw = key.into_raw().ok()?;
+                        // Index keys are not in the apply stream (see
+                        // `rfstore::store::apply::wb_to_requests`), so their
+                        // locks could never be untracked.
+                        if is_index_key(&raw) {
+                            return None;
+                        }
+                        let mut full = keyspace_prefix.clone();
+                        full.extend_from_slice(&raw);
+                        Some((Key::from_raw(&full), lock))
+                    })
+                    .collect();
                 task.send_entries(ScanEntries::Lock(locks), apply_index);
             }
             RTS_SCAN_DURATION_HISTOGRAM.observe(start.saturating_elapsed().as_secs_f64());

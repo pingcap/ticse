@@ -50,6 +50,7 @@ mod rpc_worker;
 mod scheduler_keyspace_fairness;
 mod small_keyspace_memory;
 mod split;
+mod stale_read;
 mod status_server;
 mod storage_class;
 mod tenant_store_placement;

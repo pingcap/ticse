@@ -831,8 +831,23 @@ Request policy selection.
 - Reads use `ReadIndex` when lease is not valid or term not applied.
 - Reads can be handled locally under a valid leader lease.
 - `RequestPolicy::StaleRead` is used when the request explicitly allows stale reads.
-- Stale reads are treated like local reads and skip leader checks.
 - The flag is carried in the request header via `WriteBatchFlags::STALE_READ`.
+
+Follower stale read (safe-ts).
+- Stale reads skip leader and lease checks but are gated by the peer's
+  `RegionReadProgress`: a read is served only when `read_ts <= safe_ts`.
+- `safe_ts` is advanced by the resolved-ts component (see the cloud_server
+  guide): the leader tracks locks, computes resolved-ts and pushes it to
+  followers through `CheckLeader`; followers apply it once `applied_index`
+  reaches the leader's index.
+- Apply updates `RegionReadProgress` with the applied index. It is paused while
+  a snapshot is being applied and discarded while a merge is pending, so a
+  follower never reports a `safe_ts` its data does not cover.
+- `LocalReader` and the peer path both serve stale reads locally when the ts
+  is covered. Otherwise they return `DataIsNotReady` (with `safe_ts`), so
+  client-go retries on the leader. Do not return `StaleCommand` here: client-go
+  treats it as a generic failure and the read loses locality.
+- The store-level minimum `safe_ts` is reported through `GetStoreSafeTS`.
 
 Local read fast path.
 - `LocalReader` uses `ReadDelegate` to serve reads without raft.

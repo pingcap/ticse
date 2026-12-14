@@ -19,6 +19,7 @@ The goal is to make it safe to change, debug, and extend this component.
 - Identity, StoreIdent, and bootstrap
 - Engine initialization and DFS integration
 - Flow control and resource control
+- Resolved-ts and follower stale read
 - RaftKv engine wrapper
 - Custom raft log encoding and txn semantics
 - Async write and snapshot flows
@@ -563,6 +564,29 @@ Key usage points.
 - Update max ts on read index paths to enforce monotonicity.
 - Track backup_ts to coordinate snapshot and backup safety.
 - Provide lock checks for replica reads via ReadIndexObserver.
+
+### Resolved-ts and stale read
+The resolved-ts endpoint (`components/resolved_ts`) is started when
+`resolved-ts.enable` is true (default). It backs follower stale read.
+
+Key points.
+- The resolved-ts `Observer` is registered on the coprocessor host before
+  raftstore starts; it feeds lock changes from applied commands to the
+  endpoint.
+- The check-leader worker runs when either `cdc.enable` or
+  `resolved-ts.enable` is set. Leaders use `CheckLeader` to push resolved-ts
+  to followers, which advances their `safe_ts`.
+- CSE-specific handling: txn-file (big transaction) locks are tracked via
+  synthetic keys, scanned locks get the keyspace prefix, index keys are skipped
+  like the CDC apply path, and duplicated lock/write records of one key in a
+  single write batch are tolerated (last write wins; a tracked Put/Delete lock
+  is not replaced by an untracked one).
+- CSE stores register only `address` in PD, so the advance worker falls back
+  to `address` when `peer_address` is empty.
+- `GetStoreSafeTS` returns the minimum `safe_ts` of the store, or 0 when the
+  check-leader worker is not running.
+- Online config changes of `resolved-ts.*` go through
+  `ResolvedTsConfigManager`.
 
 ## RaftKv engine wrapper
 `RaftKv` is the engine wrapper exposed to the Storage layer.

@@ -22,7 +22,7 @@ pub use advance::{LeadershipResolver, resolve_by_raft};
 mod cmd;
 pub use cmd::{ChangeLog, ChangeRow};
 mod endpoint;
-pub use endpoint::{Endpoint, Task};
+pub use endpoint::{Endpoint, ResolvedTsConfigManager, Task};
 mod scanner;
 
 mod resolver;
@@ -31,4 +31,6 @@ pub use resolver::*;
 mod errors;
 pub use errors::*;
 mod metrics;
+mod observer;
+pub use observer::Observer;
 pub use metrics::*;

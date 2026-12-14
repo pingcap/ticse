@@ -2291,6 +2291,14 @@ impl<'a> PeerMsgHandler<'a> {
                 self.start_cold_request_recovery();
                 Err(Error::NotLeader(region_id, None))
             }
+            Ok(()) if allow_stale_read && !self.fsm.peer.is_leader() && self.fsm.peer.is_cold() => {
+                // A cold region has no active leader to advance this follower's
+                // `safe_ts`. Still try to serve the stale read with the current
+                // `safe_ts`, and wake the region up so that later stale reads can
+                // be served locally.
+                self.start_cold_request_recovery();
+                Ok(None)
+            }
             Ok(()) => Ok(None),
         }
     }
@@ -3630,6 +3638,9 @@ impl<'a> PeerMsgHandler<'a> {
 
         if self.peer.mut_store().is_applying_snapshot() {
             self.peer.mut_store().snap_state = SnapState::Relax;
+            // Resume `read_progress`, `post_apply` below updates its applied index
+            // to the snapshot index.
+            self.fsm.peer.read_progress.resume();
             // After applying a snapshot, merge is rollbacked implicitly.
             self.peer.clear_merge_in_mem_data();
             let apply_state = RaftApplyState::from_snapshot(change.get_snapshot());

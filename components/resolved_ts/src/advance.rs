@@ -537,7 +537,7 @@ async fn get_tikv_client(
             return Ok(client);
         }
     }
-    let store = tokio::time::timeout(timeout, pd_client.get_store_async(store_id))
+    let mut store = tokio::time::timeout(timeout, pd_client.get_store_async(store_id))
         .await
         .map_err(|e| pd_client::Error::Other(Box::new(e)))
         .flatten()?;
@@ -555,7 +555,10 @@ async fn get_tikv_client(
         .default_gzip_compression_level(DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL)
         .default_grpc_min_message_size_to_compress(DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS);
 
-    let channel = security_mgr.connect(cb, &store.peer_address);
+    // CSE stores only register `address` in PD (no `peer_address`), so fall
+    // back to `address` like the raft resolver does.
+    let addr = pd_client::take_peer_address(&mut store);
+    let channel = security_mgr.connect(cb, &addr);
     let cli = TikvClient::new(channel);
     clients.insert(store_id, cli.clone());
     RTS_TIKV_CLIENT_INIT_DURATION_HISTOGRAM.observe(start.saturating_elapsed_secs());

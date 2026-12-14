@@ -13,7 +13,7 @@ use kvproto::{
 use pd_client::BucketMeta;
 use raftstore::store::{
     TxnExt,
-    util::{LeaseState, RemoteLease},
+    util::{LeaseState, RegionReadProgress, RemoteLease},
     worker_metrics::*,
 };
 use tikv_util::{
@@ -27,7 +27,9 @@ use crate::{
     Error, RaftRouter, Result,
     store::{
         Callback, Peer, PeerMsg, RaftCommand, ReadResponse, RegionSnapshot, RequestInspector,
-        RequestPolicy, cf_name_to_num, cmd_resp, util,
+        RequestPolicy, cf_name_to_num, cmd_resp,
+        peer::{is_stale_read_request, stale_read_ts},
+        util,
     },
 };
 
@@ -165,6 +167,9 @@ pub struct ReadDelegate {
     pub txn_ext: Arc<TxnExt>,
     pub bucket_meta: Option<Arc<BucketMeta>>,
     pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
+    /// The peer's read progress, `safe_ts` decides whether a stale read can be
+    /// served locally by this (follower) peer.
+    pub read_progress: Arc<RegionReadProgress>,
 }
 
 impl ReadDelegate {
@@ -183,6 +188,7 @@ impl ReadDelegate {
             txn_ext: peer.txn_ext.clone(),
             bucket_meta: peer.buckets.as_ref().map(|b| b.meta.clone()),
             txn_extra_op: peer.txn_extra_op.clone(),
+            read_progress: peer.read_progress.clone(),
         })
     }
 
@@ -247,8 +253,20 @@ impl ReadDelegate {
             txn_extra_op: Default::default(),
             txn_ext: Default::default(),
             bucket_meta: None,
+            read_progress: Arc::new(RegionReadProgress::new(
+                &region_for_mock(region_id),
+                0,
+                1,
+                1,
+            )),
         }
     }
+}
+
+fn region_for_mock(region_id: u64) -> metapb::Region {
+    let mut region = metapb::Region::default();
+    region.set_id(region_id);
+    region
 }
 
 #[derive(Clone)]
@@ -383,6 +401,10 @@ impl LocalReader {
         };
         match inspector.inspect(req) {
             RequestPolicy::ReadLocal => Ok(Some((delegate, RequestPolicy::ReadLocal))),
+            // A replica can serve stale read iff its `safe_ts` >= `read_ts`.
+            RequestPolicy::ReadIndex if is_stale_read_request(req) => {
+                Ok(Some((delegate, RequestPolicy::StaleRead)))
+            }
             // It can not handle other policies.
             _ => Ok(None),
         }
@@ -412,12 +434,35 @@ impl LocalReader {
                             None => monotonic_raw_now(),
                         };
                         if !delegate.is_in_leader_lease(snapshot_ts) {
-                            // Forward to raftstore.
-                            self.redirect(RaftCommand::new(req, trace_ctx, cb));
+                            if is_stale_read_request(&req) {
+                                // The leader lease is expired, but a stale read can
+                                // still be served with `safe_ts`.
+                                match self.try_local_stale_read(&req, &delegate) {
+                                    Ok(resp) => resp,
+                                    Err(_) => {
+                                        // Let raftstore serve it with read index.
+                                        self.redirect(RaftCommand::new(req, trace_ctx, cb));
+                                        return;
+                                    }
+                                }
+                            } else {
+                                // Forward to raftstore.
+                                self.redirect(RaftCommand::new(req, trace_ctx, cb));
+                                return;
+                            }
+                        } else {
+                            self.execute(&req, &delegate.region, None, read_id)
+                        }
+                    }
+                    RequestPolicy::StaleRead => match self.try_local_stale_read(&req, &delegate) {
+                        Ok(resp) => resp,
+                        Err(resp) => {
+                            TLS_LOCAL_READ_METRICS
+                                .with(|m| m.borrow_mut().reject_reason.safe_ts.inc());
+                            cb.invoke_read(resp);
                             return;
                         }
-                        self.execute(&req, &delegate.region, None, read_id)
-                    }
+                    },
                     _ => unreachable!(),
                 };
                 TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().local_executed_requests.inc());
@@ -451,6 +496,45 @@ impl LocalReader {
                 });
             }
         }
+    }
+
+    /// Tries to serve a stale read with the peer's `safe_ts`. Returns the read
+    /// response on success, otherwise a `DataIsNotReady` error response.
+    fn try_local_stale_read(
+        &self,
+        req: &RaftCmdRequest,
+        delegate: &ReadDelegate,
+    ) -> std::result::Result<ReadResponse, ReadResponse> {
+        let read_ts = stale_read_ts(req);
+        let not_ready = |safe_ts: u64| {
+            let mut response = cmd_resp::new_error(Error::DataIsNotReady {
+                region_id: delegate.region.get_id(),
+                peer_id: delegate.peer_id,
+                safe_ts,
+            });
+            cmd_resp::bind_term(&mut response, delegate.term);
+            ReadResponse {
+                response,
+                snapshot: None,
+                txn_extra_op: TxnExtraOp::Noop,
+            }
+        };
+        let safe_ts = delegate.read_progress.safe_ts();
+        if read_ts == 0 || read_ts > safe_ts {
+            return Err(not_ready(safe_ts));
+        }
+        // Stale read does not use the snapshot cache, so `read_id` is `None`.
+        let response = self.execute(req, &delegate.region, None, None);
+        if response.response.get_header().has_error() {
+            return Ok(response);
+        }
+        // Double check in case `safe_ts` is reset (e.g. a snapshot starts to
+        // apply) after the first check and before getting the snapshot.
+        let safe_ts = delegate.read_progress.safe_ts();
+        if read_ts > safe_ts {
+            return Err(not_ready(safe_ts));
+        }
+        Ok(response)
     }
 
     /// If read requests are received at the same RPC request, we can create one
@@ -502,6 +586,181 @@ mod tests {
             .get_snapshot(region_id, region_ver)
             .expect("snapshot should be available");
         assert_eq!(snap.term, NonZeroU64::new(7));
+    }
+
+    fn new_stale_read_env() -> (
+        kvengine::test_engine::TestEngine,
+        LocalReader,
+        Arc<raftstore::store::util::RegionReadProgress>,
+        kvproto::metapb::Region,
+        Box<dyn std::any::Any>,
+    ) {
+        use kvproto::metapb;
+        use raftstore::store::util::RegionReadProgress;
+
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let region_id = 1;
+        let region_ver = test_engine
+            .engine
+            .get_snap_access(region_id)
+            .expect("test shard must exist")
+            .get_version();
+        let mut region = metapb::Region::default();
+        region.set_id(region_id);
+        region.mut_region_epoch().set_version(region_ver);
+        let mut peer = metapb::Peer::default();
+        peer.set_id(1);
+        peer.set_store_id(1);
+        region.mut_peers().push(peer);
+
+        // applied index 10, so a read state at index 5 takes effect directly.
+        let read_progress = Arc::new(RegionReadProgress::new(&region, 10, 8, 1));
+
+        let store_readers = Arc::new(papaya::HashMap::new());
+        let mut delegate = ReadDelegate::mock(region_id);
+        delegate.region = Arc::new(region.clone());
+        delegate.term = 7;
+        // A follower: no leader lease, applied index term lags behind.
+        delegate.applied_index_term = 6;
+        delegate.read_progress = read_progress.clone();
+        store_readers.pin().insert(region_id, Arc::new(delegate));
+
+        let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
+        let (store_sender, store_receiver) = mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+        let reader = LocalReader::new(test_engine.engine.clone(), store_readers, router);
+        (
+            test_engine,
+            reader,
+            read_progress,
+            region,
+            Box::new((peer_receiver, store_receiver)),
+        )
+    }
+
+    fn new_stale_read_request(
+        region: &kvproto::metapb::Region,
+        read_ts: u64,
+    ) -> kvproto::raft_cmdpb::RaftCmdRequest {
+        use kvproto::raft_cmdpb::{CmdType, RaftCmdRequest, Request};
+        use tikv_util::codec::number::NumberEncoder;
+        use txn_types::WriteBatchFlags;
+
+        let mut req = RaftCmdRequest::default();
+        let header = req.mut_header();
+        header.set_region_id(region.get_id());
+        header.set_peer(region.get_peers()[0].clone());
+        header.set_region_epoch(region.get_region_epoch().clone());
+        header.set_term(7);
+        header.set_flags(WriteBatchFlags::STALE_READ.bits());
+        let mut data = [0u8; 8];
+        (&mut data[..]).encode_u64(read_ts).unwrap();
+        header.set_flag_data(data.to_vec());
+        let mut snap = Request::default();
+        snap.set_cmd_type(CmdType::Snap);
+        req.mut_requests().push(snap);
+        req
+    }
+
+    fn local_read(
+        reader: &LocalReader,
+        req: kvproto::raft_cmdpb::RaftCmdRequest,
+    ) -> crate::store::ReadResponse {
+        let (tx, rx) = std::sync::mpsc::channel();
+        reader.read(
+            None,
+            req,
+            crate::store::Callback::read(Box::new(move |resp| {
+                tx.send(resp).unwrap();
+            })),
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("stale read must be answered by the local reader")
+    }
+
+    #[test]
+    fn test_local_stale_read_on_follower() {
+        let (_engine, reader, read_progress, region, _receivers) = new_stale_read_env();
+
+        // safe_ts is 0: data is not ready.
+        let resp = local_read(&reader, new_stale_read_request(&region, 100));
+        assert!(
+            resp.response
+                .get_header()
+                .get_error()
+                .has_data_is_not_ready(),
+            "{:?}",
+            resp.response
+        );
+        assert!(resp.snapshot.is_none());
+
+        read_progress.update_safe_ts(5, 100);
+        assert_eq!(read_progress.safe_ts(), 100);
+
+        // read_ts <= safe_ts: served locally without asking the leader.
+        for read_ts in [1, 99, 100] {
+            let resp = local_read(&reader, new_stale_read_request(&region, read_ts));
+            assert!(
+                !resp.response.get_header().has_error(),
+                "read_ts {}: {:?}",
+                read_ts,
+                resp.response
+            );
+            let snap = resp.snapshot.expect("snapshot");
+            assert_eq!(snap.term, std::num::NonZeroU64::new(7));
+        }
+
+        // read_ts > safe_ts: DataIsNotReady carrying the current safe_ts.
+        let resp = local_read(&reader, new_stale_read_request(&region, 101));
+        let err = resp.response.get_header().get_error();
+        assert!(err.has_data_is_not_ready(), "{:?}", resp.response);
+        assert_eq!(err.get_data_is_not_ready().get_safe_ts(), 100);
+        assert_eq!(err.get_data_is_not_ready().get_peer_id(), 1);
+
+        // Paused (e.g. applying snapshot): reject even old read ts.
+        read_progress.pause();
+        let resp = local_read(&reader, new_stale_read_request(&region, 1));
+        assert!(
+            resp.response
+                .get_header()
+                .get_error()
+                .has_data_is_not_ready()
+        );
+
+        // Resumed: safe_ts is restored.
+        read_progress.resume();
+        let resp = local_read(&reader, new_stale_read_request(&region, 100));
+        assert!(!resp.response.get_header().has_error());
+
+        // Discarded (prepare merge): keep serving below the current safe_ts but
+        // never advance it.
+        read_progress.discard();
+        read_progress.update_safe_ts(6, 200);
+        let resp = local_read(&reader, new_stale_read_request(&region, 150));
+        assert!(
+            resp.response
+                .get_header()
+                .get_error()
+                .has_data_is_not_ready()
+        );
+    }
+
+    #[test]
+    fn test_local_stale_read_epoch_mismatch_is_redirected() {
+        let (_engine, reader, read_progress, mut region, receivers) = new_stale_read_env();
+        read_progress.update_safe_ts(5, 100);
+        // A stale epoch must not be served by the local reader, it is
+        // redirected to raftstore which checks the latest region.
+        let ver = region.get_region_epoch().get_version();
+        region.mut_region_epoch().set_version(ver + 1);
+        reader.read(
+            None,
+            new_stale_read_request(&region, 1),
+            crate::store::Callback::read(Box::new(|_| {
+                panic!("must be redirected to raftstore");
+            })),
+        );
+        drop(receivers);
     }
 }
 

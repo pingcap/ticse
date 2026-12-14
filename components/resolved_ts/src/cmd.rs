@@ -9,7 +9,7 @@ use kvproto::{
     errorpb,
     raft_cmdpb::{AdminCmdType, CmdType, Request},
 };
-use raftstore::coprocessor::{Cmd, CmdBatch, ObserveLevel};
+use raftstore::coprocessor::{Cmd, CmdBatch, ObserveLevel, TxnFileCdcRecord};
 use tikv_util::Either;
 use txn_types::{
     Key, Lock, LockType, TimeStamp, Value, Write, WriteBatchFlags, WriteRef, WriteType,
@@ -38,6 +38,31 @@ pub enum ChangeRow {
         value: Option<Value>,
     },
     IngestSsT,
+    /// A txn file (CSE big transaction) is locked in the region. Txn file locks
+    /// are not written into the lock CF row by row, they are referenced by the
+    /// region as a whole, so the resolver tracks them by a synthetic key per
+    /// `start_ts`.
+    TxnFileLock {
+        start_ts: TimeStamp,
+    },
+    /// A txn file is committed or rolled back in the region.
+    TxnFileFinish {
+        start_ts: TimeStamp,
+    },
+}
+
+/// Prefix of the synthetic resolver key used to track a txn file lock. Raw
+/// user keys (API v1 `t`/`m` prefixed, API v2 keyspace prefixed) never start
+/// with `0xff 0xfe`, so it can not collide with a real lock key.
+const TXN_FILE_LOCK_KEY_PREFIX: &[u8] = b"\xff\xfe__rts_txn_file__";
+
+/// Returns the synthetic raw key the resolver uses to track the txn file lock
+/// of `start_ts`.
+pub fn txn_file_lock_key(start_ts: TimeStamp) -> Vec<u8> {
+    let mut key = Vec::with_capacity(TXN_FILE_LOCK_KEY_PREFIX.len() + 8);
+    key.extend_from_slice(TXN_FILE_LOCK_KEY_PREFIX);
+    key.extend_from_slice(&start_ts.into_inner().to_be_bytes());
+    key
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -57,7 +82,7 @@ impl ChangeLog {
                     term: _,
                     mut request,
                     mut response,
-                    cdc_extra: _,
+                    cdc_extra,
                 } = cmd;
                 if !response.get_header().has_error() {
                     if !request.has_admin_request() {
@@ -69,6 +94,9 @@ impl ChangeLog {
                         if has_ingest_sst {
                             rows.push(ChangeRow::IngestSsT);
                         }
+                        if let Some(record) = cdc_extra.txn_file.as_ref() {
+                            Self::encode_txn_file_rows(region_id, record, &mut rows);
+                        }
                         ChangeLog::Rows { index, rows }
                     } else {
                         ChangeLog::Admin(request.take_admin_request().get_cmd_type())
@@ -79,6 +107,30 @@ impl ChangeLog {
                 }
             })
             .collect()
+    }
+
+    fn encode_txn_file_rows(region_id: u64, record: &TxnFileCdcRecord, rows: &mut Vec<ChangeRow>) {
+        let txn_file_refs = match record.unmarshal_txn_file_refs() {
+            Ok(refs) => refs,
+            Err(e) => {
+                // The record is produced by raftstore from a valid write batch
+                // property, a decode failure means a bug.
+                panic!(
+                    "resolved-ts failed to unmarshal txn file refs, region {}: {:?}",
+                    region_id, e
+                );
+            }
+        };
+        for txn_file_ref in txn_file_refs.get_txn_file_refs() {
+            let start_ts = TimeStamp::new(txn_file_ref.get_start_ts());
+            // A txn file ref without user meta is a lock, otherwise it is a
+            // commit or rollback (see `kvengine::util::TxnFileRefExt`).
+            if txn_file_ref.get_user_meta().is_empty() {
+                rows.push(ChangeRow::TxnFileLock { start_ts });
+            } else {
+                rows.push(ChangeRow::TxnFileFinish { start_ts });
+            }
+        }
     }
 
     fn encode_rows(changes: HashMap<Key, RowChange>, is_one_pc: bool) -> Vec<ChangeRow> {
@@ -239,6 +291,13 @@ struct RowChange {
     default: Option<KeyOp>,
 }
 
+fn is_tracked_lock(value: &[u8]) -> bool {
+    matches!(
+        txn_types::decode_lock_type(value),
+        Ok(LockType::Put | LockType::Delete)
+    )
+}
+
 fn group_row_changes(requests: Vec<Request>) -> (HashMap<Key, RowChange>, bool) {
     let mut changes: HashMap<Key, RowChange> = HashMap::default();
     // The changes about default cf was recorded here and need to be matched with a
@@ -259,30 +318,31 @@ fn group_row_changes(requests: Vec<Request>) -> (HashMap<Key, RowChange>, bool) 
                         if let Ok(ts) = key.decode_ts() {
                             let key = key.truncate_ts().unwrap();
                             let row = changes.entry(key).or_default();
-                            assert!(row.write.is_none());
+                            // A CSE write batch may carry several write records
+                            // of one user key (e.g. batched resolve lock). Keep
+                            // the latest one, like the final engine state.
+                            if row.write.is_some() {
+                                debug!("resolved ts: duplicated write record in one cmd";
+                                    "commit_ts" => ?ts);
+                            }
                             row.write = Some(KeyOp::Put(Some(ts), value));
                         }
                     }
                     CF_LOCK => {
-                        match changes.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(mut occupied_entry) => {
-                                if occupied_entry.get().lock.is_some() {
-                                    error!(
-                                        "there is already row={:?} with same key processing key={:?} value={:?}",
-                                        occupied_entry.get(),
-                                        log_wrappers::Value::key(occupied_entry.key().as_encoded()),
-                                        log_wrappers::Value::value(&value),
-                                    );
-                                }
-                                assert!(occupied_entry.get().lock.is_none());
-                                occupied_entry.get_mut().lock = Some(KeyOp::Put(None, value));
+                        let row = changes.entry(key).or_default();
+                        // A CSE write batch may put the lock of one key more
+                        // than once (e.g. a resolve-lock upgrade hint followed
+                        // by the final lock). Prefer the lock that resolved-ts
+                        // tracks (Put/Delete), otherwise keep the latest one.
+                        let keep_existing = match &row.lock {
+                            Some(KeyOp::Put(_, old)) => {
+                                is_tracked_lock(old) && !is_tracked_lock(&value)
                             }
-                            std::collections::hash_map::Entry::Vacant(vacant_entry) => {
-                                let mut row_change = RowChange::default();
-                                row_change.lock = Some(KeyOp::Put(None, value));
-                                vacant_entry.insert(row_change);
-                            }
+                            _ => false,
                         };
+                        if !keep_existing {
+                            row.lock = Some(KeyOp::Put(None, value));
+                        }
                     }
                     "" | CF_DEFAULT => {
                         if let Ok(ts) = key.decode_ts() {

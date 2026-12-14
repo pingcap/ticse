@@ -1676,12 +1676,25 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn get_store_safe_ts(
         &mut self,
         ctx: RpcContext<'_>,
-        _request: StoreSafeTsRequest,
+        mut request: StoreSafeTsRequest,
         sink: UnarySink<StoreSafeTsResponse>,
     ) {
-        // TODO(x) implement it.
+        let check_leader_scheduler = self.check_leader_scheduler.clone();
+        let key_range = request.take_key_range();
         let task = async move {
-            let response = StoreSafeTsResponse::default();
+            // Without the check leader worker (both cdc and resolved-ts are
+            // disabled) no `safe_ts` is maintained, respond 0 as before.
+            let store_safe_ts = if let Some(scheduler) = check_leader_scheduler {
+                let (cb, resp) = paired_future_callback();
+                scheduler
+                    .schedule(CheckLeaderTask::GetStoreTs { key_range, cb })
+                    .map_err(|e| Error::Other(format!("{}", e).into()))?;
+                resp.await?
+            } else {
+                0
+            };
+            let mut response = StoreSafeTsResponse::default();
+            response.set_safe_ts(store_safe_ts);
             sink.success(response).await?;
             ServerResult::Ok(())
         }

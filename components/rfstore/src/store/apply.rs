@@ -1369,7 +1369,9 @@ impl Applier {
         }
         let mut kv_requests = vec![];
         let mut cdc_extra = CdcExtra::default();
-        if self.observe_info.cdc_id.is_observing() {
+        // Both CDC and resolved-ts (stale read safe-ts) need the row changes and
+        // txn file records of applied writes.
+        if self.observe_info.cdc_id.is_observing() || self.observe_info.rts_id.is_observing() {
             let shard = ctx.engine.get_shard(self.region_id()).unwrap_or_else(|| {
                 panic!(
                     "shard for region <{:?}> not found right after writting",
