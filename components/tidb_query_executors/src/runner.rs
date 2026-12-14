@@ -430,8 +430,12 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     Vec<BatchExecType>,
 )> {
     if dag_uses_skip_scan(&executor_descriptors) {
-        // A terminal StreamAgg is supported by the plan, but it still buffers
-        // output. Keep it out of the separate byte-budget paging check.
+        // TiDB rules out predicates in skipScanSkylineChecking and
+        // matchesSkipScan and checks aggregates in getSkipScanAggRequirement.
+        // A Selection that rejects a representative cannot recover skipped rows.
+        //
+        // This check covers range resumption. The separate byte-budget check
+        // includes the terminal StreamAgg because it buffers output.
         let scan_pipeline = match executor_descriptors.split_last() {
             Some((root, input)) if root.get_tp() == ExecType::TypeStreamAgg => input,
             _ => &executor_descriptors,
