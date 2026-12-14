@@ -133,7 +133,19 @@ fn sha256(contents: &[u8]) -> String {
 
 /// Publishes `config` as the config file and returns its digest.
 fn publish_config(path: &std::path::Path, config: &tikv::config::TikvConfig) -> String {
-    let contents = toml::to_string(config).unwrap();
+    let mut file = toml::Value::try_from(config).unwrap();
+    // Serde omits the raft client backoffs, which the raft client still reads
+    // and the harness sets, so write them for the file to hold `config`.
+    let server = file["server"].as_table_mut().unwrap();
+    server.insert(
+        "raft-client-initial-reconnect-backoff".to_owned(),
+        toml::Value::try_from(config.server.raft_client_initial_reconnect_backoff).unwrap(),
+    );
+    server.insert(
+        "raft-client-max-backoff".to_owned(),
+        toml::Value::try_from(config.server.raft_client_max_backoff).unwrap(),
+    );
+    let contents = toml::to_string(&file).unwrap();
     std::fs::write(path, &contents).unwrap();
     sha256(contents.as_bytes())
 }
