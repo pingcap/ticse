@@ -1312,15 +1312,17 @@ Flow stats reporting.
   sequentially within one candidate batch, so one slow PD lookup delays later
   candidates in that batch.
 - CPU-range fallback candidates are routed through the current peer FSM after
-  the PD Region refresh. CPU fallback selects the hottest qualifying span in
-  the current window. A point tag has no fallback bounds, and the controller and
-  peer reject single-key spans, including `[k, k || 0x00)`. Empty start and end
-  still represent an unbounded scan. The span itself must meet the Region CPU
-  threshold. Busy CPU observations can qualify before the read finishes,
-  without contributing ranges to the bounded query-sampling history. The peer
-  revalidates leadership and epoch, then converts the raw outer-key range
-  to Region encoding, and intersects it with the current Region. Split keys are
-  chosen in this order: a current bucket boundary strictly inside the hot span;
+  the PD Region refresh. The controller sums each span's CPU across the windows
+  batched for the detection tick. A point tag has no fallback bounds, and the
+  controller and peer reject single-key spans, including `[k, k || 0x00)`.
+  Empty start and end still represent an unbounded scan. The hottest span must
+  meet the Region CPU threshold. Qualifying spans advance consecutive fallback
+  rounds even without read stats. When a tick skips a peer, the controller
+  resets its CPU fallback rounds and preserves any accumulated read history
+  and its expiration time. The peer revalidates leadership and epoch, converts
+  the raw outer-key range to Region encoding, and intersects it with the current
+  Region. Split keys are chosen in this order: a current bucket boundary
+  strictly inside the hot span;
   otherwise `approx_split` on that span (WRITE SST start, then overlapping
   loaded WRITE SST block indexes in descending `kv_size` order, capped at 8
   files and 512KiB of current-index bytes), rejecting keys

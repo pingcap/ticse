@@ -570,9 +570,6 @@ impl AutoSplitController {
             ctx.discard_pending_stats(read_stats_receiver, cpu_stats_receiver);
             return (vec![], vec![]);
         }
-        self.recorders
-            .retain(|peer, _| !split_validator.is_disabled(peer.region_id));
-
         let mut top_cpu_usage = vec![];
         let mut top_qps: BinaryHeap<Reverse<usize>> = BinaryHeap::with_capacity(TOP_N);
         let mut source_intervals = HashMap::default();
@@ -586,28 +583,35 @@ impl AutoSplitController {
             self.is_grpc_poll_busy(avg_grpc_thread_usage),
             self.is_unified_read_pool_busy(unified_read_pool_thread_usage),
         );
-        if is_unified_read_pool_busy {
-            for &peer in region_cpu_map.keys() {
-                region_infos_map.entry(peer).or_default();
-            }
-        }
-
         let mut split_infos = vec![];
         let region_cpu_histogram =
             LOAD_BASE_SPLIT_REGION_LOAD_VEC.with_label_values(&["cpu_millicores"]);
-        for (peer, (cpu, ..)) in region_cpu_map {
+        for (&peer, (cpu, ..)) in region_cpu_map {
             if !split_validator.is_disabled(peer.region_id) {
                 region_cpu_histogram.observe(cpu.0 * 1000.0);
             }
+            // A CPU-only peer enters evaluation only when its own load qualifies.
+            if is_unified_read_pool_busy
+                && self.is_region_busy(unified_read_pool_thread_usage, *cpu)
+            {
+                region_infos_map.entry(peer).or_default();
+            }
         }
+        region_infos_map.retain(|peer, _| !split_validator.is_disabled(peer.region_id));
+        // A skipped tick breaks the CPU streak without refreshing read history.
+        self.recorders.retain(|peer, recorder| {
+            if region_infos_map.contains_key(peer) {
+                return true;
+            }
+            recorder.cpu_busy_rounds = 0;
+            recorder.total_ranges > 0
+        });
+
         let region_qps_histogram = LOAD_BASE_SPLIT_REGION_LOAD_VEC.with_label_values(&["qps"]);
         let region_bytes_histogram =
             LOAD_BASE_SPLIT_REGION_LOAD_VEC.with_label_values(&["bytes_kib"]);
         let read_query_histogram = QUERY_REGION_VEC.with_label_values(&["read"]);
         for (peer, region_infos) in region_infos_map {
-            if split_validator.is_disabled(peer.region_id) {
-                continue;
-            }
             let (qps, bytes) = read_rates(&region_infos, &source_intervals);
             let had_read_stats = !region_infos.is_empty();
             if had_read_stats {
@@ -1015,6 +1019,7 @@ mod tests {
         let peer = RegionPeerId::new(1, 1);
         let span = build_key_range(b"a", b"z", false);
         let validator = SplitValidator::new();
+        let empty_statistical_key = LOAD_BASE_SPLIT_EVENT.empty_statistical_key.get();
         for round in 1..=3 {
             let (mut ctx, read_rx, cpu_rx) = new_auto_split_controller_ctx(
                 vec![],
@@ -1037,6 +1042,58 @@ mod tests {
                     peer: actual, target: SplitTarget::KeyRange(range)
                 }] if *actual == peer && *range == span));
             }
+            assert_eq!(
+                LOAD_BASE_SPLIT_EVENT.empty_statistical_key.get(),
+                empty_statistical_key
+            );
+        }
+    }
+
+    #[test]
+    fn test_cpu_only_split_requires_consecutive_busy_ticks() {
+        let _guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let peer = RegionPeerId::new(1, 1);
+        let span = build_key_range(b"a", b"z", false);
+        let validator = SplitValidator::new();
+        let flush = |hub: &mut AutoSplitController, span_cpu, pool_usage| {
+            let cpu = gen_cpu_stats(peer.region_id, vec![span.clone()], vec![span_cpu]);
+            let (mut ctx, read_rx, cpu_rx) = new_auto_split_controller_ctx(vec![], vec![cpu]);
+            hub.flush_with_thread_usage(
+                &mut ctx,
+                &read_rx,
+                &cpu_rx,
+                &validator,
+                ThreadUsage(0.0),
+                ThreadUsage(pool_usage),
+            )
+            .1
+        };
+
+        for (span_cpu, pool_usage, disabled) in
+            [(10, 1.0, false), (30, 0.3, false), (100, 1.0, true)]
+        {
+            let mut hub = AutoSplitController::new(SplitConfigManager::default(), 0, 1, None);
+            hub.cfg.enable_load_based_split = true;
+            hub.cfg.detect_times = 2;
+            assert!(flush(&mut hub, 100, 1.0).is_empty());
+            assert_eq!(hub.recorders[&peer].cpu_busy_rounds, 1);
+            assert_eq!(hub.recorders[&peer].total_ranges, 0);
+
+            if disabled {
+                validator.disable(peer.region_id);
+            }
+            assert!(flush(&mut hub, span_cpu, pool_usage).is_empty());
+            assert!(!hub.recorders.contains_key(&peer));
+            validator.enable(peer.region_id);
+
+            assert!(flush(&mut hub, 100, 1.0).is_empty());
+            assert_eq!(hub.recorders[&peer].cpu_busy_rounds, 1);
+            let candidates = flush(&mut hub, 100, 1.0);
+            assert!(matches!(candidates.as_slice(), [SplitInfo {
+                peer: actual, target: SplitTarget::KeyRange(range)
+            }] if *actual == peer && *range == span));
         }
     }
 
@@ -1110,6 +1167,90 @@ mod tests {
                     peer: actual, target: SplitTarget::Key(key)
                 }] if *actual == peer && *key.as_encoded() == b));
             }
+        }
+    }
+
+    #[test]
+    fn test_below_threshold_cpu_only_tick_preserves_read_history() {
+        let peer = RegionPeerId::new(1, 1);
+        let busy_peer = RegionPeerId::new(2, 2);
+        let a = Key::from_raw(b"a").into_encoded();
+        let b = Key::from_raw(b"b").into_encoded();
+        let mut read_stats = gen_read_stats(
+            peer.region_id,
+            vec![
+                build_key_range(&a, &a, false),
+                build_key_range(&b, &b, false),
+            ],
+        );
+        read_stats.set_report_interval(Duration::from_secs(1));
+        read_stats
+            .region_infos
+            .get_mut(&peer)
+            .unwrap()
+            .flow
+            .read_bytes = 100;
+        let validator = SplitValidator::new();
+        let flush = |hub: &mut AutoSplitController, reads, cpus, pool_usage| {
+            let (mut ctx, read_rx, cpu_rx) = new_auto_split_controller_ctx(reads, cpus);
+            hub.flush_with_thread_usage(
+                &mut ctx,
+                &read_rx,
+                &cpu_rx,
+                &validator,
+                ThreadUsage(0.0),
+                ThreadUsage(pool_usage),
+            )
+            .1
+        };
+
+        for (qps_threshold, byte_threshold) in [(2, 0), (0, 100)] {
+            let mut hub = AutoSplitController::new(SplitConfigManager::default(), 0, 1, None);
+            hub.cfg.enable_load_based_split = true;
+            hub.cfg.detect_times = 2;
+            hub.cfg.sample_threshold = 4;
+            hub.cfg.qps_threshold = qps_threshold;
+            hub.cfg.byte_threshold = byte_threshold;
+            assert!(flush(&mut hub, vec![read_stats.clone()], vec![], 0.0).is_empty());
+            let busy_cpu = gen_cpu_stats(
+                peer.region_id,
+                vec![build_key_range(b"a", b"z", false)],
+                vec![100],
+            );
+            assert!(flush(&mut hub, vec![], vec![busy_cpu], 1.0).is_empty());
+
+            let last_update_time = Instant::now_coarse() - Duration::from_secs(1);
+            let recorder = hub.recorders.get_mut(&peer).unwrap();
+            assert_eq!(recorder.cpu_busy_rounds, 1);
+            assert_eq!(recorder.total_ranges, 2);
+            recorder.last_update_time = last_update_time;
+            let recorded_ranges = recorder.key_ranges.clone();
+
+            // The two 100ms CPU windows give the peers 10% and 90% of pool CPU.
+            let cpu_stats = vec![
+                gen_cpu_stats(
+                    peer.region_id,
+                    vec![build_key_range(b"a", b"a", false)],
+                    vec![10],
+                ),
+                gen_cpu_stats(
+                    busy_peer.region_id,
+                    vec![build_key_range(b"a", b"z", false)],
+                    vec![90],
+                ),
+            ];
+            assert!(flush(&mut hub, vec![], cpu_stats, 0.5).is_empty());
+            let recorder = &hub.recorders[&peer];
+            assert_eq!(recorder.last_update_time, last_update_time);
+            assert_eq!(recorder.key_ranges, recorded_ranges);
+            assert_eq!(recorder.total_ranges, 2);
+            assert_eq!(recorder.cpu_busy_rounds, 0);
+            assert_eq!(hub.recorders[&busy_peer].cpu_busy_rounds, 1);
+
+            let candidates = flush(&mut hub, vec![read_stats.clone()], vec![], 0.0);
+            assert!(matches!(candidates.as_slice(), [SplitInfo {
+                peer: actual, target: SplitTarget::Key(key)
+            }] if *actual == peer && *key.as_encoded() == b));
         }
     }
 
@@ -1720,8 +1861,26 @@ mod tests {
             gen_read_stats(1, vec![point_range.clone()]),
             gen_read_stats(2, scan_ranges.clone()),
         ];
+        let mut point_cpu = RawRecords {
+            duration: Duration::from_millis(100),
+            ..Default::default()
+        };
+        // Repeated single-key ranges in a request can produce a Span tag.
+        for tag in [
+            ReadCpuTag::Point,
+            ReadCpuTag::Span(point_range.start_key.into(), point_range.end_key.into()),
+        ] {
+            point_cpu.records.insert(
+                Arc::new(TagInfos::new(0, 1, 1, tag, Arc::default())),
+                RawRecord {
+                    cpu_time: 800,
+                    unified_read_cpu_time: 400,
+                    ..Default::default()
+                },
+            );
+        }
         let cpu_stats = vec![
-            gen_cpu_stats(1, vec![point_range], vec![400]),
+            Arc::new(point_cpu),
             gen_cpu_stats(2, scan_ranges.clone(), vec![100, 200]),
         ];
 
