@@ -1640,14 +1640,14 @@ impl EngineCore {
 
     /// Waits for an ingest proposal without replacing a scheduled-compaction
     /// apply barrier. The term identifies proposals abandoned on leader change.
-    pub fn pause_compaction_for_ingest(&self, id_ver: IdVer, term: u64, seq: u64) {
-        self.send_compact_msg(CompactMsg::PauseIngest { id_ver, term, seq });
+    pub fn pause_compaction_for_ingest(&self, wait: IngestWait) {
+        self.send_compact_msg(CompactMsg::PauseIngest(wait));
     }
 
     /// Releases an ingest proposal fence after Raft apply, even if the ingest
     /// was rejected or deduplicated and did not mutate engine metadata.
-    pub fn resume_compaction_for_ingest(&self, id_ver: IdVer, term: u64, seq: u64) {
-        self.send_compact_msg(CompactMsg::ResumeIngest { id_ver, term, seq });
+    pub fn resume_compaction_for_ingest(&self, wait: IngestWait) {
+        self.send_compact_msg(CompactMsg::ResumeIngest(wait));
     }
 
     pub fn get_cache_size(&self) -> u64 {

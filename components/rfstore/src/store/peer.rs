@@ -597,7 +597,7 @@ pub(crate) struct Peer {
     /// this leader, including unstable entries not yet in `PeerStorage`.
     pub(crate) last_ingest_proposed_index: u64,
     last_ingest_proposed_term: u64,
-    pub(crate) columnar_rebuild_wait: Option<Box<(kvengine::IdVer, u64, u64)>>,
+    pub(crate) columnar_rebuild_wait: Option<Box<kvengine::IngestWait>>,
 
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
@@ -4336,41 +4336,30 @@ impl Peer {
     }
 
     pub(crate) fn maybe_resume_columnar_rebuild(&mut self, ctx: &RaftContext) {
-        if let Some(&(id_ver, term, index)) = self.columnar_rebuild_wait.as_deref() {
-            if term != self.term()
-                || id_ver.ver != self.region().get_region_epoch().version
-                || self.get_store().applied_index() >= index
-            {
-                self.columnar_rebuild_wait = None;
-                ctx.global
-                    .engines
-                    .kv
-                    .resume_compaction_for_ingest(id_ver, term, index);
-            }
+        let Some(&wait) = self.columnar_rebuild_wait.as_deref() else {
+            return;
+        };
+        if wait.term != self.term()
+            || wait.id_ver.ver != self.region().get_region_epoch().version
+            || self.get_store().applied_index() >= wait.index
+        {
+            self.columnar_rebuild_wait = None;
+            ctx.global.engines.kv.resume_compaction_for_ingest(wait);
         }
     }
 
     fn inspect_engine_meta_request(req: &RaftCmdRequest) -> (bool, bool) {
-        if !req.has_custom_request() {
-            return (false, false);
-        }
-        let custom_req = req.get_custom_request();
-        let data = custom_req.get_data();
+        let data = req.get_custom_request().get_data();
         if data.is_empty() || !rlog::is_engine_meta_log(data) {
             return (false, false);
         }
-
-        let custom_log = CustomRaftLog::new_from_data(data);
-        if custom_log.get_type() != CustomRaftLogType::EngineMeta {
+        let Ok(cs) = CustomRaftLog::new_from_data(data).get_change_set() else {
             return (false, false);
-        }
-        let cs = match custom_log.get_change_set() {
-            Ok(cs) => cs,
-            Err(_) => return (false, false),
         };
-        let is_encryption_meta =
-            !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY;
-        (is_encryption_meta, cs.has_ingest_files())
+        (
+            cs.get_property_key() == ENCRYPTION_META_KEY,
+            cs.has_ingest_files(),
+        )
     }
 
     pub(crate) fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {

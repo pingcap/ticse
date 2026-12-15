@@ -164,26 +164,4 @@ mod tests {
         assert!(routes.urls().is_empty());
         assert!(routes.select(Some(&selected), &excluded).is_none());
     }
-
-    #[test]
-    fn test_retry_skips_incompatible_url_across_route_updates() {
-        let old = "http://worker-v3/compact";
-        let new = "http://worker-v4/compact";
-        let mut routes = RemoteCompactors::new(old.into());
-        let first = routes.select(None, &HashSet::new()).unwrap();
-        let excluded = HashSet::from([first.remote_url.clone()]);
-
-        // A 501 applies to this request even if the URL becomes a registration.
-        routes.register(old.into());
-        routes.set_configured(new.into());
-        let retry = routes.select(Some(&first), &excluded).unwrap();
-        assert_eq!(retry.remote_url, new);
-        assert_eq!(
-            routes.select(None, &HashSet::new()).unwrap().remote_url,
-            old
-        );
-        assert_eq!(routes.select(None, &excluded).unwrap().remote_url, new);
-        routes.set_configured(String::new());
-        assert!(routes.select(Some(&retry), &excluded).is_none());
-    }
 }

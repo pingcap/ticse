@@ -1343,12 +1343,12 @@ Why:
   or when a manual major compaction is requested from row data.
 - Table ids to add or clear are computed from schema changes.
 - Schema file version is validated to avoid rebuilding with stale schema.
-- SST rebuilds capture process-local per-table `ingest_seqs` (advanced only by
-  ingest, aligned on recovery/snapshot, reset on split/commit-merge) and attach
-  a single-use result proof validated in rfstore before Raft proposal.
-- Tables with existing columnar L0/L1/L2 files are cleared before rebuilding:
-  single-table files delete locally; shared-file rewrites require compactor v4
-  while ordinary requests stay v3 (older workers return 501 and rotate/fallback).
+- SST rebuilds bind the maximum ingest index of the rebuilt tables to the exact
+  result. Each ingest in that set advances the maximum. The process-local maps
+  align on recovery/snapshot and reset on split/commit-merge.
+- Clear old columnar files before rebuilding. File-only deletes run locally.
+  Shared rewrites need v4 when a cleared table still has columnar enabled.
+  Storage-class-only entries remain compatible with v3.
 - Row-version pruning by `safe_ts` is applied on the merged MVCC stream
   before row decode in the row-to-columnar reader path, so versions older
   than the first `version <= safe_ts` boundary (for the same handle, across

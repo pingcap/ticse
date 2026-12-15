@@ -141,13 +141,16 @@ pub(crate) struct FileGcCandidate {
 pub struct IngestSeqs(Option<Arc<HashMap<i64, u64>>>);
 
 impl IngestSeqs {
-    /// Returns zero when this table has not been ingested in this incarnation.
-    pub fn get(&self, table_id: i64) -> u64 {
-        self.0
-            .as_ref()
-            .and_then(|seqs| seqs.get(&table_id))
+    /// Every accepted ingest advances the shard's Raft index, so the maximum
+    /// over the rebuilt tables advances on any ingest into that set.
+    pub fn latest(&self, tables: &[i64]) -> u64 {
+        let Some(seqs) = &self.0 else { return 0 };
+        tables
+            .iter()
+            .filter_map(|id| seqs.get(id))
             .copied()
-            .unwrap_or(0)
+            .max()
+            .unwrap_or_default()
     }
 
     pub(crate) fn record(&mut self, table_id: i64, seq: u64) {
@@ -157,7 +160,7 @@ impl IngestSeqs {
 
 pub(crate) struct ColumnarRebuildInput {
     pub(crate) result: pb::ColumnarCompaction,
-    pub(crate) ingest_seqs: Vec<(i64, u64)>,
+    pub(crate) ingest_seq: u64,
 }
 
 pub struct Shard {
@@ -405,28 +408,22 @@ impl Deref for Shard {
 impl Shard {
     /// Consumes the process-local input proof for this exact rebuild result.
     /// Missing or replaced proofs must fail closed before Raft proposal.
-    pub fn take_columnar_rebuild_input(
-        &self,
-        result: &pb::ColumnarCompaction,
-    ) -> Option<Vec<(i64, u64)>> {
-        let mut input = self.columnar_rebuild_input.lock().unwrap();
-        if input.as_ref().is_some_and(|input| input.result == *result) {
-            input.take().map(|input| input.ingest_seqs)
-        } else {
-            None
-        }
+    pub fn take_columnar_rebuild_input(&self, result: &pb::ColumnarCompaction) -> Option<u64> {
+        self.columnar_rebuild_input
+            .lock()
+            .unwrap()
+            .take_if(|input| input.result == *result)
+            .map(|input| input.ingest_seq)
     }
 
     #[cfg(any(test, feature = "testexport"))]
     pub fn set_columnar_rebuild_input_for_test(
         &self,
         result: pb::ColumnarCompaction,
-        ingest_seqs: Vec<(i64, u64)>,
+        ingest_seq: u64,
     ) {
-        *self.columnar_rebuild_input.lock().unwrap() = Some(Box::new(ColumnarRebuildInput {
-            result,
-            ingest_seqs,
-        }));
+        *self.columnar_rebuild_input.lock().unwrap() =
+            Some(Box::new(ColumnarRebuildInput { result, ingest_seq }));
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -2126,7 +2123,6 @@ impl Shard {
             .difference(&tables_in_schema)
             .cloned()
             .collect();
-        data.move_existing_columnar_tables_to_clear(&mut tables_to_add, &mut tables_to_clear);
         tables_to_add.sort();
         tables_to_clear.sort();
         (tables_to_add, tables_to_clear)
@@ -4130,30 +4126,6 @@ impl Deref for ShardDataCore {
 }
 
 impl ShardDataCore {
-    /// Moves tables that still have columnar files at any level into
-    /// `tables_to_clear`, finishing the clear round before adding any tables.
-    pub(crate) fn move_existing_columnar_tables_to_clear(
-        &self,
-        tables_to_add: &mut Vec<i64>,
-        tables_to_clear: &mut Vec<i64>,
-    ) {
-        let prev_len = tables_to_add.len();
-        tables_to_add.retain(|id| {
-            let has_old = self
-                .col_levels
-                .levels
-                .iter()
-                .any(|l| l.files.iter().any(|f| f.has_table(*id)));
-            if has_old && !tables_to_clear.contains(id) {
-                tables_to_clear.push(*id);
-            }
-            !has_old
-        });
-        if tables_to_add.len() < prev_len {
-            tables_to_add.clear();
-        }
-    }
-
     pub fn get_writable_mem_table(&self) -> &memtable::CfTable {
         self.mem_tbls.first().unwrap()
     }

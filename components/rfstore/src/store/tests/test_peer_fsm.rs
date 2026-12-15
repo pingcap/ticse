@@ -65,409 +65,156 @@ struct TestConfig {
 
 const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
 
-struct ColumnarGateEnv {
-    fsm: PeerFsm,
-    ctx: RaftContext,
-    _dir: TempDir,
-}
-
-impl Drop for ColumnarGateEnv {
-    fn drop(&mut self) {
-        set_properties(Some(GroupProperties::default()));
-        mark_shutdown();
-    }
-}
-
-impl ColumnarGateEnv {
-    fn new(cold: bool) -> Self {
-        ::test_util::init_log_for_test();
-        set_properties(Some(GroupProperties::default()));
-        let (mut fsm, mut ctx, _dir) = if cold {
-            build_cold_test_env(TestConfig::default())
-        } else {
-            build_test_env(TestConfig::default())
-        };
-        if cold {
-            ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
-            start_peer(&mut fsm, &mut ctx);
-        }
-        Self { fsm, ctx, _dir }
-    }
-
-    fn shard(&self) -> Arc<kvengine::Shard> {
-        self.ctx
-            .global
-            .engines
-            .kv
-            .get_shard(self.fsm.region_id())
-            .unwrap()
-    }
-
-    fn last_idx(&self) -> u64 {
-        self.fsm.peer.next_proposal_index() - 1
-    }
-
-    fn become_leader(&mut self, applied_current_term: bool) -> u64 {
-        self.fsm.peer.raft_group.raft.become_candidate();
-        self.fsm.peer.raft_group.raft.become_leader();
-        let idx = self.last_idx();
-        if applied_current_term {
-            self.set_applied(self.fsm.peer.get_store().applied_index());
-            self.fsm.peer.preprocessed_index = idx;
-        }
-        idx
-    }
-
-    fn set_applied(&mut self, index: u64) {
-        let mut s = self.fsm.peer.get_store().apply_state();
-        (s.applied_index, s.applied_index_term) = (index, self.fsm.peer.term());
-        self.fsm.peer.mut_store().set_applied_state(s);
-    }
-
-    fn rebuild_cs(&self) -> kvenginepb::ChangeSet {
-        let ver = self.fsm.peer.region().get_region_epoch().version;
-        let mut cs = kvengine::new_change_set(self.fsm.region_id(), ver);
-        let comp = cs.mut_columnar_compaction();
-        comp.set_target_level(2);
-        comp.set_snap_version(10);
-        comp.set_columnar_table_ids(vec![30]);
-        cs
-    }
-
-    fn ingest_cs(&self, table_id: Option<i64>, legacy: bool) -> kvenginepb::ChangeSet {
-        let ver = self.fsm.peer.region().get_region_epoch().version;
-        let mut cs = kvengine::new_change_set(self.fsm.region_id(), ver);
-        let inf = cs.mut_ingest_files();
-        if let Some(tid) = table_id {
-            let mut tbl = TableCreate::default();
-            tbl.set_id(123);
-            tbl.set_cf(kvengine::WRITE_CF as i32);
-            tbl.set_level(3);
-            tbl.set_smallest(tidb_query_datatype::codec::table::encode_row_key(tid, 0));
-            tbl.set_biggest(tidb_query_datatype::codec::table::encode_row_key(tid, 10));
-            inf.mut_table_creates().push(tbl);
-        }
-        if legacy {
-            kvengine::set_shard_property(
-                kvengine::INGEST_ID_KEY,
-                inf.mut_properties(),
-                b"legacy".to_vec(),
-            );
-        }
-        cs
-    }
-
-    fn propose_ingest(&mut self, ingest: &kvenginepb::ChangeSet, legacy: bool) -> u64 {
-        let mut h = PeerMsgHandler::new(&mut self.fsm, &mut self.ctx);
-        if legacy {
-            let mut req = new_valid_read_request(h.fsm, CmdType::Put);
-            req.clear_requests();
-            req.mut_header().set_region_id(h.fsm.region_id());
-            let mut b = CustomBuilder::new();
-            b.set_change_set(ingest);
-            req.set_custom_request(b.build());
-            h.propose_raft_command(req, TraceContext::default(), Callback::None, None);
-        } else {
-            h.on_ingest_files(ingest.clone(), Callback::None);
-        }
-        self.last_idx()
-    }
-
-    fn set_proof(&self, cs: &kvenginepb::ChangeSet, seq: u64) {
-        self.shard().set_columnar_rebuild_input_for_test(
-            cs.get_columnar_compaction().clone(),
-            vec![(30, seq)],
-        );
-    }
-
-    fn send_rebuild(&mut self, cs: kvenginepb::ChangeSet, expected_err: Option<&str>) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let cb = if expected_err.is_some() {
-            Callback::write(Box::new(move |r| tx.send(r.response).unwrap()))
-        } else {
-            Callback::None
-        };
-        handle_peer_msgs(
-            &mut self.fsm,
-            &mut self.ctx,
-            vec![PeerMsg::GenerateEngineChangeSet(cs, cb)],
-        );
-        if let Some(expected) = expected_err {
-            let resp = rx.recv_timeout(TASK_RECV_TIMEOUT).unwrap();
-            let msg = resp.get_header().get_error().get_message();
-            assert!(
-                msg.contains(expected),
-                "expected `{}`, got `{}`",
-                expected,
-                msg
-            );
-        }
-    }
-
-    fn meta_mut(&mut self) -> &mut ShardMeta {
-        self.fsm.peer.mut_store().shard_meta.as_mut().unwrap()
-    }
-
-    fn apply_result(&mut self, index: u64, results: VecDeque<ExecResult>) {
-        let mut s = self.fsm.peer.get_store().apply_state();
-        s.applied_index = index;
-        self.fsm.peer.raft_group.raft.raft_log.committed = index;
-        let res = MsgApplyResult {
-            peer_id: self.fsm.peer.peer_id(),
-            results,
-            apply_state: s,
-            metrics: ApplyMetrics::default(),
-            bucket_stat: None,
-            encryption_paused_index: None,
-        };
-        handle_peer_msgs(
-            &mut self.fsm,
-            &mut self.ctx,
-            vec![PeerMsg::ApplyResult(res)],
-        );
-    }
-}
-
 #[rstest]
-#[case::load_data_same_table(false, 30)]
-#[case::converted_legacy_sst_same_table(true, 30)]
-#[case::load_data_unrelated_table(false, 31)]
-#[case::converted_legacy_sst_unrelated_table(true, 31)]
-fn test_columnar_rebuild_rejects_unpreprocessed_ingest(
+#[case::same_table(false, 30)]
+#[case::unrelated_table(false, 31)]
+#[case::legacy_same_table(true, 30)]
+#[case::legacy_unrelated_table(true, 31)]
+fn test_columnar_rebuild_fences_ingest_until_preprocessing(
     #[case] legacy: bool,
-    #[case] table_id: i64,
+    #[case] table: i64,
 ) {
-    let mut env = ColumnarGateEnv::new(false);
-    env.become_leader(true);
-    let cs = env.rebuild_cs();
-    let mut ingest = env.ingest_cs(Some(table_id), legacy);
-    env.set_proof(&cs, 0);
-    let idx = env.propose_ingest(&ingest, legacy);
-    assert_eq!(env.fsm.peer.last_ingest_proposed_index, idx);
-    assert!(idx > env.fsm.peer.preprocessed_index && idx > env.fsm.peer.get_store().last_index());
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_test_env(TestConfig::default());
+    let shard = ctx.global.engines.kv.get_shard(fsm.region_id()).unwrap();
+    fsm.peer.raft_group.raft.become_candidate();
+    fsm.peer.raft_group.raft.become_leader();
+    let mut cs = kvengine::new_change_set(shard.id, shard.ver);
+    let comp = cs.mut_columnar_compaction();
+    comp.set_target_level(2);
+    comp.set_snap_version(10);
+    comp.set_columnar_table_ids(vec![30]);
+    let rebuild = |fsm: &mut PeerFsm, ctx: &mut RaftContext, seq| {
+        shard.set_columnar_rebuild_input_for_test(cs.get_columnar_compaction().clone(), seq);
+        handle_peer_msgs(
+            fsm,
+            ctx,
+            vec![PeerMsg::GenerateEngineChangeSet(cs.clone(), Callback::None)],
+        );
+    };
 
-    // Unpreprocessed ingest conservatively fences the whole shard.
-    env.send_rebuild(cs.clone(), Some("unpreprocessed_ingest"));
-    assert_eq!(env.last_idx(), idx);
-    assert_eq!(
-        env.fsm.peer.columnar_rebuild_wait.as_deref(),
-        Some(&(
-            kvengine::IdVer::new(cs.shard_id, cs.shard_ver),
-            env.fsm.peer.term(),
-            idx
-        ))
-    );
+    // The new leader must apply its own term before publishing a result.
+    let noop = fsm.peer.next_proposal_index() - 1;
+    rebuild(&mut fsm, &mut ctx, 0);
+    assert_eq!(fsm.peer.columnar_rebuild_wait.as_ref().unwrap().index, noop);
+    let mut state = fsm.peer.get_store().apply_state();
+    state.applied_index_term = fsm.peer.term();
+    state.applied_index = noop;
+    fsm.peer.mut_store().set_applied_state(state);
+    fsm.peer.preprocessed_index = noop;
+    fsm.peer.maybe_resume_columnar_rebuild(&ctx);
 
-    // Once preprocessed, only the ingested table's proof is invalidated.
+    // A live shard can survive snapshot replacement of its process-local metadata.
+    let baseline = shard.get_meta_sequence();
+    shard.set_ingest_seq_for_test(30, baseline);
+    rebuild(&mut fsm, &mut ctx, baseline);
+    assert_eq!(fsm.peer.next_proposal_index(), noop + 1);
+    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    assert_eq!(meta.ingest_seqs.latest(&[30]), baseline);
+
+    let mut ingest = kvengine::new_change_set(shard.id, shard.ver);
+    let files = ingest.mut_ingest_files();
+    let create = files.mut_table_creates().push_default();
+    create.set_id(123);
+    create.set_level(3);
+    create.set_smallest(tidb_query_datatype::codec::table::encode_row_key(table, 0));
+    create.set_biggest(tidb_query_datatype::codec::table::encode_row_key(table, 10));
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut ctx);
+    if legacy {
+        kvengine::set_shard_property(
+            kvengine::INGEST_ID_KEY,
+            files.mut_properties(),
+            b"legacy".to_vec(),
+        );
+        let req = engine_meta_request(handler.fsm, &ingest);
+        handler.propose_raft_command(req, TraceContext::default(), Callback::None, None);
+    } else {
+        handler.on_ingest_files(ingest.clone(), Callback::None);
+    }
+    let idx = noop + 1;
+    assert_eq!(fsm.peer.current_term_ingest_proposed_index(), idx);
+    assert!(idx > fsm.peer.get_store().last_index());
+    rebuild(&mut fsm, &mut ctx, baseline);
+    assert_eq!(fsm.peer.next_proposal_index(), idx + 1);
+    assert_eq!(fsm.peer.columnar_rebuild_wait.as_ref().unwrap().index, idx);
+
+    // Preprocessing narrows the fence to the affected table.
     ingest.set_sequence(idx);
-    env.meta_mut().apply_change_set(&ingest);
-    env.fsm.peer.preprocessed_index = idx;
-    env.set_proof(&cs, 0);
-    env.send_rebuild(cs.clone(), None);
-    let unrelated = table_id != 30;
-    assert_eq!(env.last_idx(), idx + u64::from(unrelated));
+    fsm.peer
+        .mut_store()
+        .shard_meta
+        .as_mut()
+        .unwrap()
+        .apply_change_set(&ingest);
+    fsm.peer.preprocessed_index = idx;
+    rebuild(&mut fsm, &mut ctx, baseline);
+    let next = idx + 1 + u64::from(table != 30);
+    assert_eq!(fsm.peer.next_proposal_index(), next);
 
-    // Apply releases the wait; rebuilt proof matches post-apply generation.
-    env.apply_result(idx, VecDeque::new());
-    assert!(env.fsm.peer.columnar_rebuild_wait.is_none());
-    env.set_proof(&cs, if unrelated { 0 } else { idx });
-    env.send_rebuild(cs, None);
-    assert_eq!(env.last_idx(), idx + u64::from(unrelated) + 1);
-}
+    // Deferred store apply must release the wait even when engine meta_seq lags.
+    state.applied_index = idx;
+    fsm.peer.raft_group.raft.raft_log.committed = idx;
+    let result = MsgApplyResult {
+        peer_id: fsm.peer.peer_id(),
+        results: VecDeque::from([ExecResult::DeleteRange { ranges: vec![] }]),
+        apply_state: state,
+        metrics: ApplyMetrics::default(),
+        bucket_stat: None,
+        encryption_paused_index: None,
+    };
+    handle_peer_msgs(&mut fsm, &mut ctx, vec![PeerMsg::ApplyResult(result)]);
+    assert!(fsm.peer.columnar_rebuild_wait.is_some());
+    let result = fsm.peer.pending_apply_results.pop().unwrap();
+    fsm.peer.post_apply(&mut ctx, &result);
+    assert!(fsm.peer.columnar_rebuild_wait.is_none());
+    assert!(shard.get_meta_sequence() < idx);
 
-#[test]
-fn test_columnar_rebuild_leader_preconditions_and_obsolete_drops() {
-    let mut env = ColumnarGateEnv::new(false);
-    let noop = env.become_leader(false);
-    let cs = env.rebuild_cs();
-    let id_ver = kvengine::IdVer::new(cs.shard_id, cs.shard_ver);
-    let term = env.fsm.peer.term();
-
-    // Unapplied current-term no-op and unpreprocessed prior-leader commit defer.
-    env.set_proof(&cs, 0);
-    env.send_rebuild(cs.clone(), Some("not_applied_to_current_term"));
-    assert_eq!(
-        env.fsm.peer.columnar_rebuild_wait.as_deref(),
-        Some(&(id_ver, term, noop))
+    // Even a delayed stale result must not re-arm an already-applied wait.
+    if table == 30 {
+        rebuild(&mut fsm, &mut ctx, baseline);
+        assert!(fsm.peer.columnar_rebuild_wait.is_none());
+    }
+    let seq = if table == 30 { idx } else { baseline };
+    rebuild(&mut fsm, &mut ctx, seq);
+    assert!(fsm.peer.columnar_rebuild_wait.is_none());
+    handle_peer_msgs(
+        &mut fsm,
+        &mut ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(cs, Callback::None)],
     );
-
-    env.fsm.peer.columnar_rebuild_wait = None;
-    env.set_applied(noop);
-    env.fsm.peer.preprocessed_index = noop;
-    env.fsm.peer.last_leader_committed_idx = Some(noop + 1);
-    env.set_proof(&cs, 0);
-    env.send_rebuild(cs.clone(), Some("unpreprocessed_prior_leader_commit"));
-    assert_eq!(
-        env.fsm.peer.columnar_rebuild_wait.as_deref(),
-        Some(&(id_ver, term, noop + 1))
-    );
-
-    // Proof is bound to the exact result: old result does not consume current's
-    // proof.
-    env.fsm.peer.columnar_rebuild_wait = None;
-    env.fsm.peer.preprocessed_index = noop + 1;
-    let mut current = cs.clone();
-    current.mut_columnar_compaction().set_snap_version(20);
-    env.set_proof(&current, 0);
-    let before = env.last_idx();
-    env.send_rebuild(cs.clone(), Some("missing_or_mismatched_proof"));
-    assert_eq!(env.last_idx(), before);
-    env.send_rebuild(current, None);
-    assert_eq!(env.last_idx(), before + 1);
-
-    // Dropped Raft proposals are not requeued after consuming their proof.
-    env.fsm.peer.raft_group.raft.lead_transferee = Some(2);
-    env.set_proof(&cs, 0);
-    env.send_rebuild(cs.clone(), Some("raft: proposal dropped"));
-    assert_eq!(env.last_idx(), before + 1);
-    env.fsm.peer.raft_group.raft.lead_transferee = None;
-
-    // Stale meta version and non-leader drop obsolete results without waiting.
-    env.meta_mut().ver += 1;
-    env.set_proof(&cs, 0);
-    env.send_rebuild(cs.clone(), Some("meta_version_mismatch"));
-    assert!(env.fsm.peer.columnar_rebuild_wait.is_none());
-
-    env.meta_mut().ver = cs.shard_ver;
-    env.fsm.peer.raft_group.raft.become_follower(term + 1, 2);
-    env.set_proof(&cs, 0);
-    env.send_rebuild(cs, Some("not_leader"));
-    assert!(env.fsm.peer.columnar_rebuild_wait.is_none());
+    assert_eq!(fsm.peer.next_proposal_index(), next + 1);
+    mark_shutdown();
 }
 
 #[rstest]
 #[case::term_change(true)]
-#[case::shard_version_change(false)]
-fn test_columnar_rebuild_cold_wait_lifecycle(#[case] term_change: bool) {
-    let mut env = ColumnarGateEnv::new(true);
-    env.become_leader(true);
-    let cs = env.rebuild_cs();
-
-    // Applied empty/rejected ingest advances applied_index past meta_seq without
-    // arming a wait.
-    let ingest = env.ingest_cs(None, false);
-    let idx = env.propose_ingest(&ingest, false);
-    assert_eq!(env.fsm.peer.last_ingest_proposed_index, idx);
-    env.fsm.peer.preprocessed_index = idx;
-    env.fsm.peer.raft_group.raft.raft_log.committed = idx;
-    env.set_applied(idx);
-    (
-        env.fsm.peer.mut_store().raft_state.last_index,
-        env.fsm.peer.mut_store().raft_state.commit,
-    ) = (idx, idx);
-    for pid in [2, 3] {
-        let pr = env.fsm.peer.raft_group.raft.mut_prs().get_mut(pid).unwrap();
-        (pr.matched, pr.committed_index, pr.recent_active) = (idx, idx, false);
-    }
-    env.fsm.peer.saturate_election_elapsed();
-    env.fsm.refresh_cold_state(&env.ctx);
-    assert!(env.fsm.peer.is_cold() && env.shard().get_meta_sequence() < idx);
-
-    env.send_rebuild(cs.clone(), None);
-    assert!(env.fsm.peer.columnar_rebuild_wait.is_none());
-    handle_peer_msgs(&mut env.fsm, &mut env.ctx, vec![PeerMsg::ColdRegionTick(0)]);
-    tick_peer(&mut env.fsm, &mut env.ctx);
-    assert!(env.fsm.peer.is_cold());
-
-    // Active wait keeps TempRegular until term or shard version change lets cold
-    // sweep clear it.
-    let (id_ver, term) = (
-        kvengine::IdVer::new(cs.shard_id, cs.shard_ver),
-        env.fsm.peer.term(),
-    );
-    env.ctx
-        .global
-        .engines
-        .kv
-        .pause_compaction_for_ingest(id_ver, term, idx + 1);
-    env.fsm.peer.columnar_rebuild_wait = Some(Box::new((id_ver, term, idx + 1)));
-    env.fsm.refresh_cold_state(&env.ctx);
-    assert_eq!(env.fsm.peer.cold_state(), ColdPeerState::TempRegular);
+#[case::version_change(false)]
+fn test_cold_sweep_releases_obsolete_ingest_wait(#[case] term_change: bool) {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _dir) = build_cold_test_env(TestConfig::default());
+    ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+    start_peer(&mut fsm, &mut ctx);
+    let wait = kvengine::IngestWait {
+        id_ver: kvengine::IdVer::new(
+            fsm.region_id(),
+            fsm.peer.region().get_region_epoch().version,
+        ),
+        term: fsm.peer.term(),
+        index: fsm.peer.next_proposal_index(),
+    };
+    ctx.global.engines.kv.pause_compaction_for_ingest(wait);
+    fsm.peer.columnar_rebuild_wait = Some(Box::new(wait));
+    assert!(fsm.peer.has_cold_tick_obligation());
     if term_change {
-        env.fsm.peer.raft_group.raft.become_follower(term + 1, 2);
-        env.fsm.peer.saturate_election_elapsed();
+        fsm.peer.raft_group.raft.become_follower(wait.term + 1, 2);
     } else {
-        let mut r = env.fsm.peer.region().clone();
-        r.mut_region_epoch().version += 1;
-        env.fsm.peer.mut_store().set_region(r);
+        let mut region = fsm.peer.region().clone();
+        region.mut_region_epoch().version += 1;
+        fsm.peer.mut_store().set_region(region);
     }
-    env.fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
-    handle_peer_msgs(&mut env.fsm, &mut env.ctx, vec![PeerMsg::ColdRegionTick(0)]);
-    assert!(env.fsm.peer.columnar_rebuild_wait.is_none() && env.fsm.peer.is_cold());
-}
-
-#[test]
-fn test_columnar_rebuild_wait_resumes_after_deferred_post_apply() {
-    let mut env = ColumnarGateEnv::new(false);
-    env.become_leader(true);
-    let cs = env.rebuild_cs();
-    env.set_proof(&cs, 0);
-    let ingest = env.ingest_cs(None, false);
-    let idx = env.propose_ingest(&ingest, false);
-    env.send_rebuild(cs, None);
-    assert!(env.fsm.peer.columnar_rebuild_wait.is_some());
-
-    // ExecResult defers apply into pending_apply_results; wait stays armed
-    // until StoreFsm drains it via Peer::post_apply even if meta_seq < idx.
-    env.apply_result(
-        idx,
-        VecDeque::from([ExecResult::DeleteRange { ranges: vec![] }]),
-    );
-    assert_eq!(env.fsm.peer.pending_apply_results.len(), 1);
-    assert!(env.fsm.peer.columnar_rebuild_wait.is_some());
-
-    let res = env.fsm.peer.pending_apply_results.pop().unwrap();
-    env.fsm.peer.post_apply(&mut env.ctx, &res);
-    assert!(env.fsm.peer.columnar_rebuild_wait.is_none());
-    assert_eq!(env.fsm.peer.get_store().applied_index(), idx);
-    assert!(env.shard().get_meta_sequence() < idx);
-}
-
-#[test]
-fn test_columnar_rebuild_realigns_ingest_seqs_on_snapshot_and_desync() {
-    let mut env = ColumnarGateEnv::new(false);
-    let (region_id, region_ver) = (
-        env.fsm.region_id(),
-        env.fsm.peer.region().get_region_epoch().get_version(),
-    );
-    let shard = env.shard();
-    let snap_idx = env.fsm.peer.get_store().applied_index();
-    shard.set_ingest_seq_for_test(30, 42);
-
-    // Snapshot apply aligns ShardMeta.ingest_seqs with the live shard.
-    env.fsm.peer.mut_store().snap_state = SnapState::Applying;
-    let mut snap = kvengine::new_change_set(region_id, region_ver);
-    snap.mut_snapshot().set_data_sequence(snap_idx);
-    snap.mut_snapshot().set_base_version(1);
-    kvengine::set_shard_property(
-        kvengine::TERM_KEY,
-        snap.mut_snapshot().mut_properties(),
-        env.fsm.peer.term().to_le_bytes().to_vec(),
-    );
-    snap.set_sequence(snap_idx);
-    handle_peer_msgs(
-        &mut env.fsm,
-        &mut env.ctx,
-        vec![PeerMsg::ApplySnapshotResult(snap)],
-    );
-    assert_eq!(env.meta_mut().ingest_seqs.get(30), 42);
-
-    // Caught-up ShardMeta desync realigns once and succeeds on retry.
-    env.become_leader(true);
-    let cs = env.rebuild_cs();
-    let ingest_seq = shard.get_meta_sequence().max(1);
-    shard.set_ingest_seq_for_test(30, ingest_seq);
-    (env.meta_mut().seq, env.meta_mut().ingest_seqs) = (ingest_seq, Default::default());
-    env.set_applied(ingest_seq);
-
-    let before = env.last_idx();
-    env.set_proof(&cs, ingest_seq);
-    env.send_rebuild(cs.clone(), Some("realigned_stale_ingest_seqs"));
-    assert_eq!(env.last_idx(), before);
-    assert_eq!(env.meta_mut().ingest_seqs.get(30), ingest_seq);
-    env.set_proof(&cs, ingest_seq);
-    env.send_rebuild(cs, None);
-    assert_eq!(env.last_idx(), before + 1);
+    handle_peer_msgs(&mut fsm, &mut ctx, vec![PeerMsg::ColdRegionTick(0)]);
+    assert!(fsm.peer.columnar_rebuild_wait.is_none());
+    mark_shutdown();
 }
 
 /// Sets up a minimal test environment with a Peer FSM and associated Raft

@@ -1189,18 +1189,16 @@ impl EngineCore {
         let new_cf = scf_builder.build();
         let mut new_cfs = old_data.cfs.clone();
         let mut columnar_table_ids = old_data.columnar_table_ids.clone();
-        let mut ingest_seqs = old_data.ingest_seqs.clone();
+        let mut builder = ShardDataBuilder::new(old_data);
         if let Some(table_id) = get_table_id_from_ingest_files(ingest_files) {
             columnar_table_ids.retain(|id| *id != table_id);
-            ingest_seqs.record(table_id, cs.sequence);
+            builder.ingest_seqs.record(table_id, cs.sequence);
         }
         new_cfs[0] = new_cf;
-        let mut builder = ShardDataBuilder::new(old_data);
         builder.set_l0_tbls(new_l0s);
         builder.set_blob_tbls(new_blob_tbl_map);
         builder.set_cfs(new_cfs);
         builder.set_columnar_table_ids(columnar_table_ids);
-        builder.ingest_seqs = ingest_seqs;
         // Ingest changes persisted tables without touching memtables; advance the
         // persisted version and write sequence to invalidate read caches.
         let new_persisted_version = SnapVersion::new(shard.get_base_version(), cs.sequence);

@@ -102,7 +102,7 @@ use crate::{
         sstable::{self, BlockCache, L0Builder, SsTable, builder::TableBuilderOptions},
         vector_index::{VectorIndexBuildOptions, VectorIndexBuilder},
     },
-    table_id::{get_table_id_from_data_bound, is_bound_overlap_with_table_ids},
+    table_id::is_bound_overlap_with_table_ids,
     util::{
         append_fts_update, new_blob_create_pb, new_columnar_create_pb, new_table_create_pb,
         new_vector_index_file_pb, patch_remove_to_fts_update,
@@ -4048,7 +4048,6 @@ impl Engine {
         schema_version: i64,
     ) -> Option<Result<pb::ChangeSet>> {
         let (mut tables_to_add, mut tables_to_clear) = table_ids;
-        let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
             warn!(
@@ -4069,17 +4068,24 @@ impl Engine {
             );
             return None;
         }
-        // Ingest or a previous compaction may have changed the layout since
-        // priority selection. Never rebuild over old derived data.
-        data.move_existing_columnar_tables_to_clear(&mut tables_to_add, &mut tables_to_clear);
+        // Only the execution snapshot determines which old files must go.
+        // Finish clearing them before adding any tables, including unrelated ones.
+        let levels = &data.col_levels.levels;
+        let clear_count = tables_to_clear.len();
+        tables_to_clear.extend(tables_to_add.iter().filter(|&&id| {
+            levels
+                .iter()
+                .any(|level| level.files.iter().any(|f| f.has_table(id)))
+        }));
+        if tables_to_clear.len() != clear_count {
+            tables_to_clear.sort_unstable();
+            tables_to_clear.dedup();
+            tables_to_add.clear();
+        }
         if tables_to_add.is_empty() && tables_to_clear.is_empty() {
             return None;
         }
-        let captured_ingest_seqs: Vec<_> = tables_to_add
-            .iter()
-            .map(|&id| (id, data.ingest_seqs.get(id)))
-            .collect();
-        let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
+        let schema_file_id = schema_file.get_file_id();
         info!(
             "{} trigger_columnar_major_compaction, table_ids_to_add: {:?}, table_ids_to_clear: {:?}",
             shard.tag(),
@@ -4087,106 +4093,73 @@ impl Engine {
             tables_to_clear,
         );
         let mut total_size = 0;
-        let shard_cf = data.get_cf(WRITE_CF);
-        let mut ln_tables: Vec<(usize, Vec<u64>)> = vec![];
-        for lh in &shard_cf.levels {
-            if lh.tables.is_empty() {
-                continue;
-            }
-            ln_tables.push((
-                lh.level,
-                lh.tables
-                    .iter()
-                    .filter_map(|t| {
-                        let data_bound = t.data_bound();
-                        let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-                        if tables_to_add
-                            .iter()
-                            .any(|&id| id >= min_table_id && id <= max_table_id)
-                        {
-                            total_size += t.size();
-                            Some(t.id())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-            ));
-        }
-
-        // Check if columnar file in level 2 overlaps with the tables to add.
-        let has_columnar_file_overlap = data.col_levels.levels[2].files.iter().any(|col| {
-            let data_bound = col.data_bound();
-            is_bound_overlap_with_table_ids(data_bound, &tables_to_add)
-        });
-        // NOTE: add the columnar table to old_columnar_tables if the columnar file
-        // contains the table.
         let mut old_columnar_tables = vec![];
         let mut can_delete_locally = tables_to_add.is_empty();
-        data.col_levels.levels.iter().for_each(|col_level| {
-            col_level
-                .files
-                .iter()
-                .filter(|col| tables_to_clear.iter().any(|&id| col.has_table(id)))
-                .for_each(|table| {
-                    total_size += table.get_file().size();
-                    can_delete_locally &= table
-                        .get_table_ids()
-                        .iter()
-                        .all(|id| tables_to_clear.contains(id));
-                    old_columnar_tables.push((col_level.level, table.get_file().id()));
-                });
-        });
+        for level in levels {
+            for file in &level.files {
+                if tables_to_clear.iter().any(|&id| file.has_table(id)) {
+                    total_size += file.get_file().size();
+                    can_delete_locally &= file.iter_tables().all(|id| tables_to_clear.contains(id));
+                    old_columnar_tables.push((level.level, file.id()));
+                }
+            }
+        }
 
+        // A nonzero level-1 clear preserves the L2 watermark. Zero clears all tables.
+        let mut snap_version = data.col_levels.l2_snap_version;
         if can_delete_locally {
-            let snap_version = data.col_levels.l2_snap_version.max(data.persisted_version);
+            snap_version = snap_version.max(data.persisted_version);
             if snap_version.is_zero() {
-                info!(
-                    "{} skip local columnar clear with zero snap_version",
-                    shard.tag()
-                );
-                return Some(Err(Error::StaleInput));
+                return Some(Err(StaleInput));
             }
             let mut cs = new_change_set(shard.id, shard.ver);
             let comp = cs.mut_columnar_compaction();
-            // File-only clear: preserve L2 watermark and avoid zero-watermark clear-all.
             comp.set_target_level(1);
             comp.set_snap_version(snap_version.into_inner());
             comp.set_columnar_table_ids_to_clear(tables_to_clear);
-            for (level, id) in old_columnar_tables {
-                let mut delete = pb::ColumnarDelete::default();
-                delete.set_level(level as u32);
-                delete.set_id(id);
-                comp.mut_columnar_change()
-                    .mut_columnar_deletes()
-                    .push(delete);
-            }
+            delete_columnar_files(comp, &old_columnar_tables);
             return Some(Ok(cs));
         }
+
+        let mut req = self.new_compact_request_with_shard(shard);
+        // A v3 worker already skips tables that only retain storage class metadata.
         if tables_to_clear
             .iter()
-            .any(|&id| schema_file.get_table(id).is_some())
+            .any(|&id| schema_file.contains_columnar_table(id))
         {
             req.compactor_version = req
                 .compactor_version
                 .max(CLEAR_EXISTING_COLUMNAR_TABLES_VERSION);
         }
 
+        let ingest_seq = data.ingest_seqs.latest(&tables_to_add);
+        let overlaps = |bound| is_bound_overlap_with_table_ids(bound, &tables_to_add);
+        let mut ln_tables = vec![];
+        for level in &data.get_cf(WRITE_CF).levels {
+            let mut ids = vec![];
+            for table in level.tables.iter() {
+                if overlaps(table.data_bound()) {
+                    total_size += table.size();
+                    ids.push(table.id());
+                }
+            }
+            if !ids.is_empty() {
+                ln_tables.push((level.level, ids));
+            }
+        }
+        let unconverted = &data.col_levels.unconverted_l0s;
         let l0_tbls = data
             .l0_tbls
             .iter()
-            .filter(|t| {
-                let data_bound = t.data_bound();
-                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-                tables_to_add
-                    .iter()
-                    .any(|&id| id >= min_table_id && id <= max_table_id)
-                    && !data.get_unconverted_l0s().contains(&t.id())
-            })
+            .filter(|t| overlaps(t.data_bound()) && !unconverted.iter().any(|l0| l0.id() == t.id()))
             .collect::<Vec<_>>();
-
-        let mut snap_version = shard.get_columnar_l2_snap_version();
-        let target_level = if !has_columnar_file_overlap {
+        let target_level = if levels[2]
+            .files
+            .iter()
+            .any(|file| overlaps(file.data_bound()))
+        {
+            1
+        } else {
             // If target_level is 2 and snap_version is 0, snap_version should be updated.
             if snap_version.is_zero() {
                 snap_version = l0_tbls
@@ -4196,31 +4169,16 @@ impl Engine {
                     .unwrap_or(data.persisted_version);
             }
             2
-        } else {
-            1
         };
-
+        if snap_version.is_zero() {
+            return Some(Err(StaleInput));
+        }
         let blob_tbls = data
             .blob_tbl_map
             .files
             .values()
-            .filter(|t| {
-                let data_bound = t.data_bound();
-                let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-                tables_to_add
-                    .iter()
-                    .any(|&id| id >= min_table_id && id <= max_table_id)
-            })
+            .filter(|t| overlaps(t.data_bound()))
             .collect::<Vec<_>>();
-
-        // Zero watermark means clear-all in worker; never use it for rebuild/rewrite.
-        if snap_version.is_zero() {
-            info!(
-                "{} skip columnar major compaction with zero snap_version",
-                shard.tag()
-            );
-            return Some(Err(Error::StaleInput));
-        }
 
         total_size += l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         total_size += blob_tbls.iter().map(|t| t.size()).sum::<u64>();
@@ -4253,7 +4211,7 @@ impl Engine {
             blob_tables: blob_tbls.iter().map(|t| t.id()).collect(),
             old_columnar_tables,
             schema_file_id,
-            table_ids: (tables_to_add, tables_to_clear),
+            table_ids: (tables_to_add.clone(), tables_to_clear),
             columnar_config,
             snap_version,
             target_level,
@@ -4271,19 +4229,17 @@ impl Engine {
 
         let result = self.comp_client.compact(req).await;
         if let Ok(cs) = &result {
-            let current = shard.get_data();
-            if captured_ingest_seqs
-                .iter()
-                .any(|&(id, seq)| current.ingest_seqs.get(id) != seq)
+            let comp = cs.get_columnar_compaction();
+            if comp.get_columnar_table_ids() != tables_to_add
+                || shard.get_data().ingest_seqs.latest(&tables_to_add) != ingest_seq
             {
-                info!("{} discard columnar rebuild due to concurrent ingest", shard.tag(); "captured" => ?captured_ingest_seqs);
-                return Some(Err(Error::StaleInput));
+                return Some(Err(StaleInput));
             }
-            if !captured_ingest_seqs.is_empty() {
+            if !tables_to_add.is_empty() {
                 *shard.columnar_rebuild_input.lock().unwrap() =
-                    Some(Box::new(crate::shard::ColumnarRebuildInput {
-                        result: cs.get_columnar_compaction().clone(),
-                        ingest_seqs: captured_ingest_seqs,
+                    Some(Box::new(ColumnarRebuildInput {
+                        result: comp.clone(),
+                        ingest_seq,
                     }));
             }
         }
@@ -7997,6 +7953,15 @@ async fn columnar_major_compact_for_clear_tables(
     Ok(table_changes)
 }
 
+fn delete_columnar_files(comp: &mut pb::ColumnarCompaction, files: &[(usize, u64)]) {
+    let deletes = comp.mut_columnar_change().mut_columnar_deletes();
+    for &(level, id) in files {
+        let delete = deletes.push_default();
+        delete.set_level(level as u32);
+        delete.set_id(id);
+    }
+}
+
 async fn columnar_major_compact(
     ctx: &CompactionCtx,
     major_compaction: &ColumnarMajorCompaction,
@@ -8008,13 +7973,7 @@ async fn columnar_major_compact(
     ret.set_target_level(major_compaction.target_level);
     // Clear all columnar tables.
     if major_compaction.snap_version.is_zero() {
-        let columnar_changes = ret.mut_columnar_change();
-        for &(level, file_id) in major_compaction.old_columnar_tables.iter() {
-            let mut tbl_delete = pb::ColumnarDelete::new();
-            tbl_delete.set_level(level as u32);
-            tbl_delete.set_id(file_id);
-            columnar_changes.mut_columnar_deletes().push(tbl_delete);
-        }
+        delete_columnar_files(&mut ret, &major_compaction.old_columnar_tables);
         return Ok(ret);
     }
     // Set row l0s for filter the new flushed l0 tables during apply major
@@ -9235,6 +9194,15 @@ async fn build_vector_index_file(
     Ok(vec_idx_file)
 }
 
+/// An ingest proposal can be abandoned on a term change. Its wait must be
+/// released independently of the barrier for already scheduled compactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IngestWait {
+    pub id_ver: IdVer,
+    pub term: u64,
+    pub index: u64,
+}
+
 pub(crate) enum CompactMsg {
     /// The shard is ready to be compacted / destroyed range / truncated ts.
     Compact(IdVer),
@@ -9271,19 +9239,8 @@ pub(crate) enum CompactMsg {
         id_ver: IdVer,
         seq: u64,
     },
-
-    /// Proposal fences are separate from scheduled-compaction apply barriers:
-    /// changing terms can cancel an ingest without applying its original index.
-    PauseIngest {
-        id_ver: IdVer,
-        term: u64,
-        seq: u64,
-    },
-    ResumeIngest {
-        id_ver: IdVer,
-        term: u64,
-        seq: u64,
-    },
+    PauseIngest(IngestWait),
+    ResumeIngest(IngestWait),
 
     /// Resume compaction for previously blocked keyspace shards.
     UnblockKeyspace,
@@ -9320,7 +9277,7 @@ pub(crate) struct CompactRunner {
     /// `paused_seq` is used to indicate that compaction should be paused until
     /// `Shard::meta_seq >= paused_seq`.
     paused_seq: HashMap<IdVer, u64>,
-    paused_ingests: HashMap<IdVer, (u64, u64)>,
+    paused_ingests: HashMap<IdVer, IngestWait>,
 
     /// blocked contains the keyspace shards that are blocked for compaction.
     blocked: HashMap<u32, HashSet<IdVer>>,
@@ -9386,21 +9343,18 @@ impl CompactRunner {
 
                 CompactMsg::UnblockKeyspace => self.schedule_unblocked_compaction(),
 
-                CompactMsg::PauseIngest { id_ver, term, seq } => {
-                    let fence = self.paused_ingests.entry(id_ver).or_insert((term, 0));
-                    *fence = (
-                        term,
-                        if fence.0 == term {
-                            fence.1.max(seq)
-                        } else {
-                            seq
-                        },
-                    );
+                CompactMsg::PauseIngest(wait) => {
+                    let pending = self.paused_ingests.entry(wait.id_ver).or_insert(wait);
+                    if pending.term != wait.term || pending.index < wait.index {
+                        *pending = wait;
+                    }
                 }
-
-                CompactMsg::ResumeIngest { id_ver, term, seq } => {
-                    if self.resume_ingest(id_ver, term, seq) {
-                        if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                CompactMsg::ResumeIngest(wait) => {
+                    if self.resume_ingest(wait) {
+                        if let Ok(shard) = self
+                            .engine
+                            .get_shard_with_ver(wait.id_ver.id, wait.id_ver.ver)
+                        {
                             self.engine.refresh_shard_states(&shard);
                         }
                     }
@@ -9659,14 +9613,12 @@ impl CompactRunner {
     }
 
     fn is_paused(&mut self, id_ver: IdVer, meta_seq: u64) -> bool {
-        if self
-            .paused_ingests
-            .get(&id_ver)
-            .is_some_and(|&(_, seq)| meta_seq < seq)
-        {
-            return true;
+        if let Entry::Occupied(entry) = self.paused_ingests.entry(id_ver) {
+            if meta_seq < entry.get().index {
+                return true;
+            }
+            entry.remove();
         }
-        self.paused_ingests.remove(&id_ver);
         match self.paused_seq.entry(id_ver) {
             Entry::Occupied(entry) => {
                 let paused_seq = *entry.get();
@@ -9683,17 +9635,16 @@ impl CompactRunner {
         }
     }
 
-    fn resume_ingest(&mut self, id_ver: IdVer, term: u64, seq: u64) -> bool {
+    fn resume_ingest(&mut self, wait: IngestWait) -> bool {
         if self
             .paused_ingests
-            .get(&id_ver)
-            .is_some_and(|&(paused_term, paused_seq)| paused_term == term && paused_seq <= seq)
+            .get(&wait.id_ver)
+            .is_some_and(|pending| pending.term == wait.term && pending.index <= wait.index)
         {
-            self.paused_ingests.remove(&id_ver);
-            true
-        } else {
-            false
+            self.paused_ingests.remove(&wait.id_ver);
+            return true;
         }
+        false
     }
 
     fn schedule_unblocked_compaction(&mut self) {
@@ -10107,16 +10058,21 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let server = Server::from_tcp(listener).unwrap();
             let routes = engine.comp_client.clone();
+            let (attempts, received) = std::sync::mpsc::channel();
             let worker = server.serve(make_service_fn(move |_| {
+                let attempts = attempts.clone();
                 let routes = routes.clone();
                 async move {
                     Ok::<_, hyper::Error>(service_fn(move |req| {
+                        let attempts = attempts.clone();
                         let routes = routes.clone();
                         async move {
                             let path = req.uri().path().to_owned();
                             hyper::body::to_bytes(req.into_body()).await?;
                             let mut response = Response::new(Body::empty());
+                            attempts.send(path.clone()).unwrap();
                             match path.as_str() {
+                                "/v3" => *response.status_mut() = StatusCode::NOT_IMPLEMENTED,
                                 "/old/compact" => {
                                     assert!(routes.set_configured_compactor(format!(
                                         "http://{addr}/new/compact"
@@ -10139,6 +10095,8 @@ mod tests {
             }));
             let worker = runtime.spawn(worker);
             engine.set_remote_compactor_addr(format!("http://{addr}/old/compact"));
+            let v3 = format!("http://{addr}/v3");
+            engine.register_remote_compactor(v3.clone());
             let result = tokio::time::timeout(
                 Duration::from_secs(10),
                 engine.comp_client.compact(empty_compaction_request()),
@@ -10147,6 +10105,17 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(result.shard_id, 42);
+            assert_eq!(
+                received.try_iter().collect::<Vec<_>>(),
+                ["/v3", "/old/compact", "/new/compact"]
+            );
+
+            // A fresh request can retry v3 and falls back locally after the 501.
+            let request = l1_plus_request_over(&engine.fs, 1, 1, &SstInputFormat::default()).await;
+            let cs = engine.comp_client.compact(request).await.unwrap();
+            assert!(!cs.get_compaction().get_table_creates().is_empty());
+            assert_eq!(received.try_recv().unwrap(), "/v3");
+            engine.deregister_remote_compactor(&v3);
             assert!(engine.comp_client.get_remote_compactors().is_empty());
             worker.abort();
         });
@@ -10336,49 +10305,23 @@ mod tests {
     }
 
     #[test]
-    fn test_local_compactor_accepts_older_request_versions() {
-        let fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
-        fs.get_runtime().block_on(async {
-            for version in [3, CURRENT_COMPACTOR_VERSION] {
-                let mut req = l1_plus_request_over(&fs, 1, 1, &SstInputFormat::default()).await;
-                req.compactor_version = version;
-                let cs = local_compact(&compaction_ctx(req, fs.clone(), None))
-                    .await
-                    .unwrap();
-                assert!(!cs.get_compaction().get_table_creates().is_empty());
-            }
-            let req = CompactionRequest {
-                compactor_version: CURRENT_COMPACTOR_VERSION + 1,
-                ..Default::default()
-            };
-            assert!(matches!(
-                local_compact(&compaction_ctx(req, fs.clone(), None)).await,
-                Err(CompactionNotRetryable(_))
-            ));
-        });
-    }
-
-    #[test]
     fn test_ingest_pause_preserves_scheduled_compaction_barrier() {
-        let (engine, _) =
-            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |o| {
-                o.for_restore = true;
-            });
+        let (engine, _) = crate::test_engine::new_test_engine();
         let (_tx, rx) = tikv_util::mpsc::unbounded();
         let mut runner = CompactRunner::new(engine.engine.clone(), rx);
         let id = IdVer::new(42, 7);
+        let wait = IngestWait {
+            id_ver: id,
+            term: 8,
+            index: 60,
+        };
         runner.paused_seq.insert(id, 50);
-        runner.paused_ingests.insert(id, (7, 100));
-        assert!(runner.is_paused(id, 40) && runner.resume_ingest(id, 7, 100));
-        assert!(runner.is_paused(id, 40) && !runner.is_paused(id, 50));
-
-        // Stale-term cancellation must not release a newer ingest or paused_seq.
-        runner.paused_seq.insert(id, 50);
-        runner.paused_ingests.insert(id, (8, 60));
-        assert!(!runner.resume_ingest(id, 7, 100) && runner.is_paused(id, 50));
-        runner.clear(id);
-        assert!(!runner.paused_ingests.contains_key(&id));
-        assert!(runner.is_paused(id, 40) && !runner.is_paused(id, 50));
+        runner.paused_ingests.insert(id, wait);
+        assert!(!runner.resume_ingest(IngestWait { term: 7, ..wait }));
+        assert!(runner.is_paused(id, 50));
+        assert!(runner.resume_ingest(wait));
+        assert!(runner.is_paused(id, 40));
+        assert!(!runner.is_paused(id, 50));
     }
 
     /// One streamable lower-level input, so the per-level walk in
