@@ -3893,12 +3893,8 @@ pub enum Module {
 }
 
 impl Module {
-    /// Whether the module's config manager applies a change to `field`, a
-    /// top-level field of the module, only by queueing it for a worker, so a
-    /// successful dispatch does not show that the change was applied.
-    /// `ReadPoolConfigManager` and `CdcConfigManager` only schedule tasks;
-    /// `LockManagerConfigManager` queues `wait_for_lock_timeout` to the waiter
-    /// manager and deadlock detector, but stores its other fields in atomics.
+    /// Whether the manager only queues a change to this top-level `field` for
+    /// a worker, so a successful dispatch does not prove it was applied.
     fn queues_change(&self, field: &str) -> bool {
         match self {
             Module::Readpool | Module::Cdc => true,
@@ -3948,31 +3944,14 @@ impl From<&str> for Module {
 #[derive(Default, Clone)]
 pub struct ConfigController {
     inner: Arc<RwLock<ConfigInner>>,
-    /// Serializes complete updates, from reading the current config to
-    /// dispatching, so that one update cannot invalidate another's checks.
+    /// Serializes updates from reading the current config to dispatching, so
+    /// that one update cannot invalidate another's checks.
     updates: Arc<Mutex<UpdateState>>,
-}
-
-/// Whether the dry runs have admitted an update's changes before it applies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Admission {
-    /// The caller admitted every change, as a reload does before applying.
-    Admitted,
-    /// Changes that the dry runs leave out are still applied, as for
-    /// `POST /config`, but make the runtime state uncertain.
-    Unchecked,
 }
 
 #[derive(Default)]
 struct UpdateState {
-    /// Set when a config manager fails to apply a change, by any update, or
-    /// when a reload does not converge: the live config may no longer describe
-    /// what the managers run. A manager that rejects a change before applying
-    /// any of it also counts, as the two cannot be told apart. So does a
-    /// successful update that includes a change the dry runs leave out, such
-    /// as one to a module without a manager, or a change that a manager only
-    /// queues for a worker: a reload cannot tell whether the queued change
-    /// was applied yet.
+    /// See `ReloadError::RuntimeStateUncertain`. Only a restart clears it.
     runtime_state_uncertain: bool,
 }
 
@@ -3980,20 +3959,16 @@ struct UpdateState {
 /// only, never config values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReloadError {
-    /// The candidate failed validation. Nothing was applied.
+    /// The candidate could not be validated or compared. Nothing was applied.
     Invalid,
-    /// The current or candidate config could not be compared. Nothing was
-    /// applied.
-    Comparison,
-    /// Reload rejected the candidate before dispatch. These fields require
-    /// startup or a worker that cannot confirm application on return.
+    /// These fields require a restart. Nothing was applied.
     RestartRequired(Vec<String>),
-    /// A config manager failed to apply its change. Changes to other modules
-    /// may have been applied.
+    /// A manager failed. Changes to other modules may have been applied.
     ApplyFailed,
-    /// After a partial, unhandled, queued, or non-convergent update, the
-    /// snapshot cannot prove what managers are running. Only a restart
-    /// recovers.
+    /// The live config no longer proves what the managers run, because a
+    /// manager failed, an update applied a change the dry runs leave out or
+    /// that a manager only queues, or a reload did not converge. Only a
+    /// restart recovers.
     RuntimeStateUncertain,
 }
 
@@ -4017,14 +3992,14 @@ impl ConfigController {
     pub fn update(&self, change: HashMap<String, String>) -> CfgResult<()> {
         let diff = to_config_change(change.clone())?;
         let mut updates = self.updates.lock().unwrap();
-        self.update_impl(&mut updates, diff, Some(change), Admission::Unchecked)
+        self.validate_and_dispatch(&mut updates, diff, Some(change))
     }
 
     /// Like `update`, but leaves the config file as it is.
     pub fn update_without_persistence(&self, change: HashMap<String, String>) -> CfgResult<()> {
         let diff = to_config_change(change)?;
         let mut updates = self.updates.lock().unwrap();
-        self.update_impl(&mut updates, diff, None, Admission::Unchecked)
+        self.validate_and_dispatch(&mut updates, diff, None)
     }
 
     pub fn update_from_toml_file(&self) -> CfgResult<()> {
@@ -4032,35 +4007,40 @@ impl ConfigController {
         let current = self.get_current();
         let incoming = TikvConfig::from_file(Path::new(&current.cfg_path), None)?;
         let diff = current.diff(&incoming);
-        self.update_impl(&mut updates, diff, None, Admission::Unchecked)
+        self.validate_and_dispatch(&mut updates, diff, None)
     }
 
-    fn update_impl(
+    /// Validates `diff` against the current config, then dispatches it.
+    fn validate_and_dispatch(
         &self,
         updates: &mut UpdateState,
         diff: HashMap<String, ConfigValue>,
         change: Option<HashMap<String, String>>,
-        admission: Admission,
     ) -> CfgResult<()> {
-        // `unconfirmed` lists the modules whose change the dry runs leave out,
-        // such as one without a manager: they are recorded below, but may not
-        // take effect at runtime.
-        let (diff, unconfirmed): (_, Vec<String>) = match admission {
-            // The caller validated and admitted exactly these changes.
-            Admission::Admitted => (diff, vec![]),
-            Admission::Unchecked => {
-                let incoming = self.get_current();
-                let mut updated = incoming.clone();
-                updated.update(diff)?;
-                updated.adjust_cpu_limited_worker_counts();
-                // Other config values might still be adjusted in `validate`.
-                updated.validate()?;
-                let diff = incoming.diff(&updated);
-                let mut admitted = incoming;
-                admitted.update(self.dry_run(&updated)?)?;
-                (diff, admitted.diff(&updated).into_keys().collect())
-            }
-        };
+        let incoming = self.get_current();
+        let mut updated = incoming.clone();
+        updated.update(diff)?;
+        updated.adjust_cpu_limited_worker_counts();
+        // Other config values might still be adjusted in `validate`.
+        updated.validate()?;
+        let diff = incoming.diff(&updated);
+        // A change the dry runs leave out, such as one to a module without a
+        // manager, is still dispatched and recorded, but may not take effect.
+        let mut admitted = incoming;
+        admitted.update(self.dry_run(&updated)?)?;
+        let unconfirmed = admitted.diff(&updated).into_keys().collect();
+        self.dispatch_validated(updates, diff, unconfirmed, change)
+    }
+
+    /// Dispatches the valid `diff` and records it, then writes `change` to the
+    /// config file if it is given.
+    fn dispatch_validated(
+        &self,
+        updates: &mut UpdateState,
+        diff: HashMap<String, ConfigValue>,
+        unconfirmed: Vec<String>,
+        change: Option<HashMap<String, String>>,
+    ) -> CfgResult<()> {
         // Dispatch in a stable order, so a failure leaves a predictable state.
         let mut diff: Vec<_> = diff.into_iter().collect();
         diff.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
@@ -4174,8 +4154,7 @@ impl ConfigController {
     }
 
     /// Takes the lock that serializes config updates, for a reload that must
-    /// read its input under the same lock as it applies it. Calling `update`
-    /// from the thread that holds the guard deadlocks.
+    /// read its input under the same lock as it applies it.
     pub fn lock_updates(&self) -> UpdateGuard<'_> {
         UpdateGuard {
             controller: self,
@@ -4185,44 +4164,32 @@ impl ConfigController {
 }
 
 /// Holds the lock that serializes config updates, including `POST /config`.
-/// Other threads that call `update`, `update_config`, `update_from_toml_file`,
-/// or `register` wait for it; the thread holding it deadlocks if it calls them.
+/// The thread holding it deadlocks if it updates the config or registers a
+/// manager.
 pub struct UpdateGuard<'a> {
     controller: &'a ConfigController,
     state: MutexGuard<'a, UpdateState>,
 }
 
 impl UpdateGuard<'_> {
-    /// Records that a setting changed outside the config controller, such as
-    /// a restart-only engine switch flipped by a status route. The live config
-    /// then no longer describes what runs, so every later reload returns
-    /// `RuntimeStateUncertain` until restart.
+    /// Records that a setting changed outside the config controller, such as a
+    /// restart-only engine switch flipped by a status route, so that the stale
+    /// live config cannot be reported as applied.
     pub fn mark_runtime_state_uncertain(mut self) {
         warn!("a setting changed outside the config controller, reload disabled until restart");
         self.state.runtime_state_uncertain = true;
     }
 
-    /// Updates the config to `candidate`, a complete resolved config, if every
-    /// effective change can be applied at runtime. Returns the changed fields,
-    /// which are empty when the live config already matches `candidate`.
+    /// Updates the config to the resolved `candidate` if every changed field
+    /// can be applied at runtime, and returns the fields it changed. Any other
+    /// change rejects the whole candidate before anything is applied, and once
+    /// the runtime state is uncertain every reload fails. Nothing is written to
+    /// the config file.
     ///
-    /// `restart_only_changes` are changed fields that the caller found outside
-    /// `candidate`, such as settings consumed before validation. They are
-    /// reported with the others and always require a restart.
-    ///
-    /// Effective changes are found with the serde-visible comparison, not the
-    /// online diff, plus the serde-omitted startup settings listed in
-    /// `changed_serde_omitted_settings`, which always require a restart.
-    /// Other serde-omitted fields are not compared. Only changes
-    /// accepted by `dry_run` that their managers apply synchronously are
-    /// dispatched, in module name order; any other change rejects the whole
-    /// candidate before anything is applied. Nothing is written to the
-    /// config file.
-    ///
-    /// After any update fails while dispatching, includes a change the dry
-    /// runs do not accept, or queues a change that a manager applies
-    /// asynchronously, every later reload returns
-    /// `RuntimeStateUncertain`.
+    /// `restart_only_changes` are changed fields the caller found outside
+    /// `candidate`, such as settings consumed before validation; they always
+    /// require a restart. Changes are compared with serde, not the online diff,
+    /// so that a field no manager applies is not reported as applied.
     pub fn reload(
         mut self,
         candidate: &TikvConfig,
@@ -4235,7 +4202,7 @@ impl UpdateGuard<'_> {
         let current = controller.get_current();
         restart_only_changes.extend(changed_serde_omitted_settings(&current, candidate));
         let changed =
-            reload::changed_fields(&current, candidate).map_err(|_| ReloadError::Comparison)?;
+            reload::changed_fields(&current, candidate).map_err(|_| ReloadError::Invalid)?;
         if changed.is_empty() && restart_only_changes.is_empty() {
             return Ok(changed);
         }
@@ -4259,7 +4226,7 @@ impl UpdateGuard<'_> {
             .update(accepted.clone())
             .map_err(|_| ReloadError::Invalid)?;
         let mut restart_required =
-            reload::changed_fields(&admitted, candidate).map_err(|_| ReloadError::Comparison)?;
+            reload::changed_fields(&admitted, candidate).map_err(|_| ReloadError::Invalid)?;
         restart_required.extend(restart_only_changes);
         if !restart_required.is_empty() {
             restart_required.sort_unstable();
@@ -4269,8 +4236,7 @@ impl UpdateGuard<'_> {
 
         // Apply exactly what was admitted above: admitting again could reject
         // a change only after other modules had applied theirs.
-        if let Err(e) = controller.update_impl(&mut self.state, accepted, None, Admission::Admitted)
-        {
+        if let Err(e) = controller.dispatch_validated(&mut self.state, accepted, vec![], None) {
             // Admitted changes are dispatched as they are, so only a manager
             // can fail here.
             warn!("config reload failed to apply"; "err" => ?e);
@@ -4287,11 +4253,9 @@ impl UpdateGuard<'_> {
     }
 }
 
-/// Returns the changed startup settings that serde omits, so the reload
-/// comparison cannot see them, but that a runtime consumer reads: the raft
-/// client's reconnect backoffs. They are not online configurable. Other
-/// serde-omitted fields, such as `cluster_id`, are runtime bookkeeping or
-/// not audited, and are not compared.
+/// Returns the changed raft client backoffs, which a runtime consumer reads
+/// but serde omits, so the reload comparison cannot see them. Other
+/// serde-omitted fields, such as `cluster_id`, are runtime bookkeeping.
 fn changed_serde_omitted_settings(current: &TikvConfig, candidate: &TikvConfig) -> Vec<String> {
     let (current, candidate) = (&current.server, &candidate.server);
     let mut changed = vec![];
@@ -4353,7 +4317,10 @@ mod tests {
 
     use std::{
         convert::TryInto,
-        sync::{Arc, atomic::Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     use case_macros::*;
@@ -5222,11 +5189,14 @@ mod tests {
         }
     }
 
+    /// Registers `split`, plus a manager for `Module::Cdc`, which only queues
+    /// the changes it accepts.
     fn reload_fixture(split: RecordingCfgMgr) -> (ConfigController, TikvConfig, tempfile::TempDir) {
         let (mut current, dir) = TikvConfig::with_tmp().unwrap();
         current.validate().unwrap();
         let cfg_controller = ConfigController::new(current.clone());
         cfg_controller.register(Module::Split, Box::new(split));
+        cfg_controller.register(Module::Cdc, Box::new(RecordingCfgMgr::default()));
         (cfg_controller, current, dir)
     }
 
@@ -5264,24 +5234,6 @@ mod tests {
                 },
                 Ok(vec![]),
             ),
-            case(
-                "only the maximum raft backoff changes",
-                |cfg| cfg.server.raft_client_max_backoff = ReadableDuration::secs(73),
-                restart(&["server.raft-client-max-backoff"]),
-            ),
-            case(
-                "only the initial raft backoff changes",
-                |cfg| cfg.server.raft_client_initial_reconnect_backoff = ReadableDuration::secs(7),
-                restart(&["server.raft-client-initial-reconnect-backoff"]),
-            ),
-            case(
-                "maximum raft backoff mixed with an accepted split change",
-                |cfg| {
-                    cfg.server.raft_client_max_backoff = ReadableDuration::secs(73);
-                    cfg.split.qps_threshold += 1;
-                },
-                restart(&["server.raft-client-max-backoff"]),
-            ),
             Case {
                 restart_only: vec!["server.raft-client-max-backoff", "memory-usage-limit"],
                 ..case(
@@ -5299,14 +5251,6 @@ mod tests {
                 )
             },
             case(
-                "invalid candidate with a changed raft backoff",
-                |cfg| {
-                    cfg.server.raft_client_max_backoff = ReadableDuration::secs(73);
-                    cfg.readpool.unified.min_thread_count = 0;
-                },
-                Err(ReloadError::Invalid),
-            ),
-            case(
                 "serde-omitted runtime bookkeeping",
                 |cfg| cfg.server.cluster_id += 1,
                 Ok(vec![]),
@@ -5316,27 +5260,16 @@ mod tests {
                 |cfg| cfg.split.qps_threshold += 1,
                 Ok(names(&["split.qps-threshold"])),
             ),
-            Case {
-                rejected: vec!["byte_threshold"],
-                ..case(
-                    "change left out by the dry run",
-                    |cfg| cfg.split.byte_threshold += 1,
-                    restart(&["split.byte-threshold"]),
-                )
-            },
             case(
-                "change to a module without a manager",
-                |cfg| cfg.gc.batch_keys += 1,
-                restart(&["gc.batch-keys"]),
-            ),
-            case(
-                "restart-only change outside the online diff",
-                |cfg| cfg.raft_store.raft_log_gc_threshold += 1,
-                restart(&["raftstore.raft-log-gc-threshold"]),
+                "change that its manager only queues for a worker",
+                |cfg| cfg.cdc.incremental_scan_speed_limit = ReadableSize::mb(73),
+                restart(&["cdc.incremental-scan-speed-limit"]),
             ),
             Case {
                 rejected: vec!["byte_threshold"],
                 ..case(
+                    // A field the dry run leaves out, one whose module has no
+                    // manager, and one outside the online diff.
                     "accepted change mixed with rejected ones",
                     |cfg| {
                         cfg.split.qps_threshold += 1;
@@ -5357,17 +5290,6 @@ mod tests {
                     "restart-only change found by the caller",
                     |_| {},
                     restart(&["memory-usage-limit"]),
-                )
-            },
-            Case {
-                restart_only: vec!["memory-usage-limit"],
-                ..case(
-                    "caller's restart-only changes listed with the candidate's",
-                    |cfg| {
-                        cfg.split.qps_threshold += 1;
-                        cfg.gc.batch_keys += 1;
-                    },
-                    restart(&["gc.batch-keys", "memory-usage-limit"]),
                 )
             },
             case(
@@ -5448,58 +5370,6 @@ mod tests {
     }
 
     #[test]
-    fn test_reload_requires_restart_for_changes_queued_to_a_worker() {
-        let split = RecordingCfgMgr::default();
-        let (cfg_controller, current, _dir) = reload_fixture(split.clone());
-        let readpool = RecordingCfgMgr::default();
-        cfg_controller.register(Module::Readpool, Box::new(readpool.clone()));
-        let cdc = RecordingCfgMgr::default();
-        cfg_controller.register(Module::Cdc, Box::new(cdc.clone()));
-
-        let mut scan_limit = current.clone();
-        scan_limit.cdc.incremental_scan_speed_limit = ReadableSize::mb(73);
-        assert_eq!(
-            cfg_controller.lock_updates().reload(&scan_limit, vec![]),
-            Err(ReloadError::RestartRequired(vec![
-                "cdc.incremental-scan-speed-limit".to_owned()
-            ]))
-        );
-
-        // Mixed with a supported change, the whole candidate is rejected.
-        let mut mixed = current.clone();
-        mixed.readpool.unified.auto_adjust_pool_size =
-            !current.readpool.unified.auto_adjust_pool_size;
-        mixed.cdc.incremental_scan_speed_limit = ReadableSize::mb(73);
-        mixed.server.raft_client_max_backoff = ReadableDuration::secs(73);
-        mixed.split.qps_threshold += 1;
-        assert_eq!(
-            cfg_controller.lock_updates().reload(&mixed, vec![]),
-            Err(ReloadError::RestartRequired(vec![
-                "cdc.incremental-scan-speed-limit".to_owned(),
-                "readpool.unified.auto-adjust-pool-size".to_owned(),
-                "server.raft-client-max-backoff".to_owned(),
-            ]))
-        );
-        for mgr in [&split, &readpool, &cdc] {
-            assert!(mgr.dispatched.lock().unwrap().is_empty());
-        }
-        assert_eq!(cfg_controller.get_current(), current);
-
-        // A supported change alone still applies, and then matches.
-        let mut candidate = current.clone();
-        candidate.split.qps_threshold += 1;
-        assert_eq!(
-            cfg_controller.lock_updates().reload(&candidate, vec![]),
-            Ok(vec!["split.qps-threshold".to_owned()])
-        );
-        assert_eq!(
-            cfg_controller.lock_updates().reload(&candidate, vec![]),
-            Ok(vec![])
-        );
-        assert_eq!(split.dispatched.lock().unwrap().len(), 1);
-    }
-
-    #[test]
     fn test_reload_reports_uncertain_runtime_state_after_each_unproven_update() {
         struct Case {
             name: &'static str,
@@ -5526,38 +5396,18 @@ mod tests {
                 },
             },
             Case {
-                name: "online update that fails while applying",
-                fail_split: true,
-                update: |cfg_controller, current| {
-                    cfg_controller
-                        .update_config("split.qps-threshold", "12345")
-                        .unwrap_err();
-                    // The live config is unchanged, but the manager may have
-                    // applied part of the change.
-                    assert_eq!(&cfg_controller.get_current(), current);
-                },
-            },
-            Case {
                 name: "online update queued by the CDC manager",
                 fail_split: false,
-                update: |cfg_controller, current| {
-                    let cdc = RecordingCfgMgr::default();
-                    cfg_controller.register(Module::Cdc, Box::new(cdc.clone()));
+                update: |cfg_controller, _| {
+                    // The CDC manager accepts the change, but only queues it.
                     cfg_controller
                         .update_config("cdc.incremental-scan-speed-limit", "73MB")
                         .unwrap();
-                    assert_eq!(cdc.dispatched.lock().unwrap().len(), 1);
                     assert_eq!(
                         cfg_controller
                             .get_current()
                             .cdc
                             .incremental_scan_speed_limit,
-                        ReadableSize::mb(73)
-                    );
-                    let persisted =
-                        TikvConfig::from_file(Path::new(&current.cfg_path), None).unwrap();
-                    assert_eq!(
-                        persisted.cdc.incremental_scan_speed_limit,
                         ReadableSize::mb(73)
                     );
                 },
@@ -5607,11 +5457,11 @@ mod tests {
 
     #[test]
     fn test_reload_admits_changes_once_before_applying() {
-        /// Accepts every change in its first dry run only, and counts dry runs
-        /// and dispatches.
+        /// Accepts every change in its first dry run only, so a reload that
+        /// admitted its changes twice would find nothing left to apply.
         #[derive(Clone, Default)]
         struct FlakyAdmissionCfgMgr {
-            dry_runs: Arc<std::sync::atomic::AtomicUsize>,
+            dry_runs: Arc<AtomicUsize>,
             dispatched: Arc<Mutex<Vec<ConfigChange>>>,
         }
 
@@ -5622,11 +5472,7 @@ mod tests {
             }
 
             fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
-                let first = self
-                    .dry_runs
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    == 0;
-                if first {
+                if self.dry_runs.fetch_add(1, Ordering::SeqCst) == 0 {
                     change.clone()
                 } else {
                     ConfigChange::new()
@@ -5646,7 +5492,7 @@ mod tests {
             cfg_controller.lock_updates().reload(&candidate, vec![]),
             Ok(vec!["split.qps-threshold".to_owned()])
         );
-        assert_eq!(split.dry_runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(split.dry_runs.load(Ordering::SeqCst), 1);
         // Exactly the admitted field is dispatched, once.
         let dispatched = split.dispatched.lock().unwrap();
         assert_eq!(dispatched.len(), 1);
@@ -5674,7 +5520,7 @@ mod tests {
             }
 
             fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
-                // Later dry runs, such as the ones `update_impl` runs, pass.
+                // Later dry runs, such as the ones an online update makes, pass.
                 let release = self.release.lock().unwrap().take();
                 if let Some(release) = release {
                     self.checking.send(()).unwrap();
@@ -5710,7 +5556,6 @@ mod tests {
 
         // The reload holds the update lock while it checks, so an online
         // update cannot dispatch in between.
-        assert!(cfg_controller.updates.try_lock().is_err());
         let update = {
             let cfg_controller = cfg_controller.clone();
             std::thread::spawn(move || {

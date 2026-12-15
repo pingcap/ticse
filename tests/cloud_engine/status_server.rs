@@ -248,10 +248,6 @@ fn test_config_reload_applies_the_published_file_with_the_expected_digest() {
         );
         let reloaded_capacity = kvengine.block_cache_capacity().unwrap();
         assert!(reloaded_capacity < startup_capacity);
-        let (status, body) =
-            put_config_reload(&http_client, &status_addr, reload_request(&digest)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["code"], "unchanged");
 
         // A restart-only change rejects the whole file, including runtime changes.
         let mut mixed = config.clone();

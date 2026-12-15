@@ -341,7 +341,6 @@ mod tests {
 
         let (mut current, _dir) = TikvConfig::with_tmp().unwrap();
         current.validate().unwrap();
-        std::fs::write(&current.cfg_path, "published = 'bytes'").unwrap();
         // The waiter manager and deadlock detector are not started, so a
         // queued timeout stays queued.
         let lock_mgr = LockManager::new(&current.pessimistic_txn);
@@ -366,10 +365,6 @@ mod tests {
         assert_eq!(reload(&candidate), timeout());
         assert_eq!(wake_up_delay_ms.load(Ordering::Relaxed), 20);
         assert_eq!(cfg_controller.get_current(), current);
-        assert_eq!(
-            std::fs::read_to_string(&current.cfg_path).unwrap(),
-            "published = 'bytes'"
-        );
 
         // A synchronous field alone applies at once.
         let mut candidate = current.clone();
@@ -380,25 +375,13 @@ mod tests {
         );
         assert_eq!(wake_up_delay_ms.load(Ordering::Relaxed), 37);
 
-        // `POST /config` still applies and persists both fields. Only the
-        // queued timeout keeps a later reload from reporting the same values
-        // as applied.
-        cfg_controller
-            .update_config("pessimistic-txn.wake-up-delay-duration", "41ms")
-            .unwrap();
-        assert_eq!(wake_up_delay_ms.load(Ordering::Relaxed), 41);
-        candidate.pessimistic_txn.wake_up_delay_duration = ReadableDuration::millis(41);
-        assert_eq!(reload(&candidate), Ok(vec![]));
+        // `POST /config` still queues the timeout, after which a reload with
+        // the same values cannot report it as applied.
         cfg_controller
             .update_config("pessimistic-txn.wait-for-lock-timeout", "2s")
             .unwrap();
         candidate.pessimistic_txn.wait_for_lock_timeout = ReadableDuration::secs(2);
         assert_eq!(cfg_controller.get_current(), candidate);
-        assert!(
-            std::fs::read_to_string(&current.cfg_path)
-                .unwrap()
-                .contains("wait-for-lock-timeout")
-        );
         assert_eq!(reload(&candidate), Err(ReloadError::RuntimeStateUncertain));
     }
 

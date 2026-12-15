@@ -395,8 +395,7 @@ pub struct StatusServer {
     region_info_accessor: RegionInfoAccessor,
 }
 
-/// The largest `PUT /config/reload` request body; a valid one is under 100
-/// bytes.
+/// A valid `PUT /config/reload` body is under 100 bytes.
 const MAX_RELOAD_REQUEST_BYTES: usize = 4096;
 
 /// The `PUT /config/reload` request body.
@@ -407,8 +406,8 @@ struct ReloadRequest {
     expected_sha256: String,
 }
 
-/// Reads a `ReloadRequest`, or returns `None` for a body that is too large,
-/// is not a JSON object, or has missing or unknown fields.
+/// Reads a `ReloadRequest`, or `None` for a body that is too large, is not a
+/// JSON object, or has missing or unknown fields.
 async fn read_reload_request(mut body: Body) -> hyper::Result<Option<ReloadRequest>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = body.data().await {
@@ -419,10 +418,10 @@ async fn read_reload_request(mut body: Body) -> hyper::Result<Option<ReloadReque
         bytes.extend_from_slice(&chunk);
     }
     // Serde also accepts a struct as a JSON array of its fields.
-    let is_object = bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
-    Ok(is_object
-        .then(|| serde_json::from_slice(&bytes).ok())
-        .flatten())
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&bytes).ok())
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -778,6 +777,16 @@ impl StatusServer {
         Ok(response)
     }
 
+    /// Runs a config update off the event loop: it blocks while it waits for a
+    /// reload in progress and while it dispatches.
+    async fn apply_config_update(
+        update: impl FnOnce() -> online_config::Result<()> + Send + 'static,
+    ) -> std::result::Result<(), String> {
+        tokio::task::spawn_blocking(move || update().map_err(|e| format!("{:?}", e)))
+            .await
+            .unwrap_or_else(|_| Err("update task did not complete".to_owned()))
+    }
+
     async fn update_config(
         cfg_controller: ConfigController,
         req: Request<Body>,
@@ -798,14 +807,7 @@ impl StatusServer {
                 ));
             }
         };
-        // `update` waits for any reload, which reads files and dispatches.
-        let updated = tokio::task::spawn_blocking(move || {
-            cfg_controller
-                .update(change)
-                .map_err(|e| format!("{:?}", e))
-        })
-        .await
-        .unwrap_or_else(|_| Err("update task did not complete".to_owned()));
+        let updated = Self::apply_config_update(move || cfg_controller.update(change)).await;
         Ok(match updated {
             Err(e) => make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -819,10 +821,8 @@ impl StatusServer {
         })
     }
 
-    /// Handles `PUT /config/reload`. See `ReloadContext::reload` for the
-    /// semantics; the response body is the serialized `ReloadOutcome`. The
-    /// request must be a JSON object of at most `MAX_RELOAD_REQUEST_BYTES`; its
-    /// content type is not checked.
+    /// Handles `PUT /config/reload`, with the serialized `ReloadOutcome` as
+    /// the response body. The request content type is not checked.
     async fn reload_config(
         ctx: StatusContext,
         req: Request<Body>,
@@ -832,7 +832,7 @@ impl StatusServer {
             Some(request) => {
                 let reload_context = ctx.reload_context.clone();
                 let cfg_controller = ctx.cfg_controller.clone();
-                // Reading the file, validation, and dispatch block.
+                // Reading the file, validation and dispatch all block.
                 ctx.thread_pool
                     .spawn_blocking(move || {
                         reload_context.reload(&cfg_controller, &request.expected_sha256)
@@ -938,14 +938,9 @@ impl StatusServer {
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
         };
         let change = std::collections::HashMap::from([("log.level".to_owned(), level.to_owned())]);
-        // `update_without_persistence` waits for any reload.
-        let updated = tokio::task::spawn_blocking(move || {
-            cfg_controller
-                .update_without_persistence(change)
-                .map_err(|e| format!("{:?}", e))
-        })
-        .await
-        .unwrap_or_else(|_| Err("update task did not complete".to_owned()));
+        let updated =
+            Self::apply_config_update(move || cfg_controller.update_without_persistence(change))
+                .await;
         Ok(match updated {
             Ok(()) => Response::new(Body::empty()),
             Err(e) => make_response(
@@ -3888,16 +3883,16 @@ impl StatusServer {
         ))))
     }
 
-    /// Flips a restart-only engine switch with `set`, which returns the
-    /// previous value, under the config update lock. A real change makes the
-    /// live config stale, so config reload stops reporting success until
-    /// restart. Returns the previous value, or `None` if the task did not run.
+    /// Flips the restart-only engine switch `name` with `set`, which returns
+    /// the previous value. A real change leaves the live config stale, so
+    /// reload must stop reporting success until restart.
     async fn switch_restart_only_setting(
         cfg_controller: ConfigController,
+        name: &str,
         switch: bool,
         set: impl FnOnce() -> bool + Send + 'static,
-    ) -> Option<bool> {
-        tokio::task::spawn_blocking(move || {
+    ) -> Response<Body> {
+        let flipped = tokio::task::spawn_blocking(move || {
             let updates = cfg_controller.lock_updates();
             let previous = set();
             if previous != switch {
@@ -3905,8 +3900,18 @@ impl StatusServer {
             }
             previous
         })
-        .await
-        .ok()
+        .await;
+        let Ok(previous) = flipped else {
+            return make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "switch task did not complete",
+            );
+        };
+        info!("{} switch: {} -> {}", name, previous, switch);
+        make_response(
+            StatusCode::OK,
+            format!("{}: {} -> {}", name, previous, switch),
+        )
     }
 
     /// Enable/disable to build columnar tables
@@ -3920,22 +3925,13 @@ impl StatusServer {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if let Some(switch) = get_bool_param(&query_pairs, "switch") {
-            let Some(previous) =
-                Self::switch_restart_only_setting(cfg_controller, switch, move || {
-                    engine.opts.set_build_columnar(switch)
-                })
-                .await
-            else {
-                return Ok(make_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "switch task did not complete",
-                ));
-            };
-            info!("build columnar switch: {} -> {}", previous, switch);
-            Ok(make_response(
-                StatusCode::OK,
-                format!("build columnar: {} -> {}", previous, switch),
-            ))
+            Ok(Self::switch_restart_only_setting(
+                cfg_controller,
+                "build columnar",
+                switch,
+                move || engine.opts.set_build_columnar(switch),
+            )
+            .await)
         } else {
             Ok(make_response(
                 StatusCode::BAD_REQUEST,
@@ -4035,22 +4031,13 @@ impl StatusServer {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         if let Some(switch) = get_bool_param(&query_pairs, "switch") {
-            let Some(previous) =
-                Self::switch_restart_only_setting(cfg_controller, switch, move || {
-                    engine.opts.set_build_fts_index(switch)
-                })
-                .await
-            else {
-                return Ok(make_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "switch task did not complete",
-                ));
-            };
-            info!("build fts index switch: {} -> {}", previous, switch);
-            Ok(make_response(
-                StatusCode::OK,
-                format!("build fts index: {} -> {}", previous, switch),
-            ))
+            Ok(Self::switch_restart_only_setting(
+                cfg_controller,
+                "build fts index",
+                switch,
+                move || engine.opts.set_build_fts_index(switch),
+            )
+            .await)
         } else {
             Ok(make_response(
                 StatusCode::BAD_REQUEST,

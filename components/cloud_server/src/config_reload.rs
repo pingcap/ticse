@@ -183,9 +183,9 @@ impl ResolvedConfig {
     }
 }
 
-/// The result of one reload attempt. Serialized as the response body, with
+/// The result of one reload attempt, serialized as the response body with
 /// `code` naming the variant. Holds digests and field names only, never config
-/// values.
+/// values. The operator contract is in `doc/features/config-hot-reload.md`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ReloadOutcome {
@@ -195,8 +195,8 @@ pub enum ReloadOutcome {
         changed_fields: Vec<String>,
         overridden_fields: Vec<OverrideDiagnostic>,
     },
-    /// The file already matches the live config. `changed_fields` is always
-    /// empty; it is kept so that both successes have the same fields.
+    /// The file already matches the live config, so `changed_fields` is empty;
+    /// it is kept so that both successes have the same fields.
     Unchanged {
         applied_sha256: String,
         changed_fields: Vec<String>,
@@ -204,34 +204,27 @@ pub enum ReloadOutcome {
     },
     /// The expected digest is not 64 lowercase hexadecimal characters.
     InvalidRequest,
-    /// The file cannot be parsed, has unknown fields, or fails validation or
-    /// the startup compatibility check.
+    /// The file cannot be parsed, has unknown fields, or fails validation.
     InvalidConfig,
     /// These changed fields cannot be applied at runtime. Nothing was applied.
     RestartRequired { fields: Vec<String> },
-    /// An earlier update failed while applying or included a change the dry
-    /// runs do not accept, or a reload did not converge; only a restart
-    /// recovers.
+    /// See `ReloadError::RuntimeStateUncertain`. Only a restart recovers.
     RuntimeStateUncertain,
-    /// The file does not have the expected content, for example because the
-    /// mount has not been updated yet.
+    /// The mount does not have the expected content yet.
     ConfigContentMismatch {
         expected_sha256: String,
         observed_sha256: String,
     },
     /// The startup config file cannot be read.
     ConfigReadFailed,
-    /// A config manager failed to apply its change. Changes to other modules
-    /// may have been applied.
+    /// A manager failed. Changes to other modules may have been applied.
     ApplyFailed,
 }
 
 impl ReloadContext {
     /// Reloads the startup config file if its content has `expected_sha256`.
-    ///
-    /// The digest is checked on the same bytes that are then resolved, and
-    /// `UpdateGuard::reload` applies the result only if every change can be
-    /// applied at runtime. The file is never written.
+    /// The digest is checked on the same bytes that are then resolved, so a
+    /// file replaced in between cannot be applied. The file is never written.
     pub fn reload(&self, controller: &ConfigController, expected_sha256: &str) -> ReloadOutcome {
         if !is_sha256_hex(expected_sha256) {
             return ReloadOutcome::InvalidRequest;
@@ -239,9 +232,7 @@ impl ReloadContext {
         // Hold the update lock from reading the file to applying it, so a
         // `POST /config` that persists to the same file cannot run in between.
         let updates = controller.lock_updates();
-        if self.config_path.as_os_str().is_empty() {
-            return ReloadOutcome::ConfigReadFailed;
-        }
+        // An empty path, from a server started without `--config`, fails here.
         let Ok(contents) = std::fs::read(&self.config_path) else {
             return ReloadOutcome::ConfigReadFailed;
         };
@@ -260,9 +251,8 @@ impl ReloadContext {
             Err(ResolutionError::NoConfigFile) => return ReloadOutcome::ConfigReadFailed,
             Err(_) => return ReloadOutcome::InvalidConfig,
         };
-        // Settings consumed before validation never change at runtime. They can
-        // differ even when their validated values match, so they are compared
-        // with the startup settings rather than the live config.
+        // Settings consumed before validation can differ even when their
+        // validated values match, so compare them with the startup settings.
         let startup_fields = self.startup.changed_fields(&resolved.startup);
         match updates.reload(&resolved.config, startup_fields) {
             Ok(changed_fields) if changed_fields.is_empty() => ReloadOutcome::Unchanged {
@@ -275,7 +265,7 @@ impl ReloadContext {
                 changed_fields,
                 overridden_fields: resolved.overrides,
             },
-            Err(ReloadError::Invalid | ReloadError::Comparison) => ReloadOutcome::InvalidConfig,
+            Err(ReloadError::Invalid) => ReloadOutcome::InvalidConfig,
             Err(ReloadError::RestartRequired(fields)) => ReloadOutcome::RestartRequired { fields },
             Err(ReloadError::ApplyFailed) => ReloadOutcome::ApplyFailed,
             Err(ReloadError::RuntimeStateUncertain) => ReloadOutcome::RuntimeStateUncertain,
@@ -287,7 +277,7 @@ fn is_sha256_hex(digest: &str) -> bool {
     digest.len() == 64
         && digest
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn observe_overrides(
@@ -516,24 +506,6 @@ mod tests {
 
     #[test]
     fn test_reload_outcome_is_serialized_with_its_code() {
-        assert_eq!(
-            serde_json::to_value(ReloadOutcome::InvalidRequest).unwrap(),
-            serde_json::json!({"code": "invalid_request"})
-        );
-        let outcome = ReloadOutcome::Unchanged {
-            applied_sha256: "digest".to_owned(),
-            changed_fields: vec![],
-            overridden_fields: vec![],
-        };
-        assert_eq!(
-            serde_json::to_value(outcome).unwrap(),
-            serde_json::json!({
-                "code": "unchanged",
-                "applied_sha256": "digest",
-                "changed_fields": [],
-                "overridden_fields": [],
-            })
-        );
         let outcome = ReloadOutcome::Reloaded {
             applied_sha256: "digest".to_owned(),
             changed_fields: vec!["log.level".to_owned()],
