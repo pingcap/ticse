@@ -3367,26 +3367,26 @@ enum CursorState {
 }
 
 #[derive(PartialEq)]
-enum ScanTarget<'a> {
+enum ScanOp<'a> {
     Next,
-    Key(Cow<'a, [u8]>),
+    Seek(Cow<'a, [u8]>),
     Rewind,
-    Range(Bytes, Bytes),
+    SetRange(Bytes, Bytes),
 }
 
-impl ScanTarget<'_> {
-    fn into_owned(self) -> ScanTarget<'static> {
+impl ScanOp<'_> {
+    fn into_owned(self) -> ScanOp<'static> {
         match self {
-            Self::Next => ScanTarget::Next,
-            Self::Key(key) => ScanTarget::Key(Cow::Owned(key.into_owned())),
-            Self::Rewind => ScanTarget::Rewind,
-            Self::Range(lower, upper) => ScanTarget::Range(lower, upper),
+            Self::Next => ScanOp::Next,
+            Self::Seek(key) => ScanOp::Seek(Cow::Owned(key.into_owned())),
+            Self::Rewind => ScanOp::Rewind,
+            Self::SetRange(lower, upper) => ScanOp::SetRange(lower, upper),
         }
     }
 }
 
 struct PendingScan {
-    target: ScanTarget<'static>,
+    op: ScanOp<'static>,
     progress: ScanProgress,
     fills: table::FillOwner,
 }
@@ -3525,7 +3525,7 @@ impl Iterator {
     /// Advances to the next visible entry, resuming in place after a cache
     /// miss.
     pub fn next(&mut self) -> table::Result<()> {
-        self.navigate(ScanTarget::Next).map(|_| ())
+        self.navigate(ScanOp::Next).map(|_| ())
     }
 
     /// Fills missing ranges one navigation step at a time.
@@ -3581,25 +3581,25 @@ impl Iterator {
         self.cursor_state = CursorState::NeedsPosition;
     }
 
-    fn navigate(&mut self, target: ScanTarget<'_>) -> table::Result<bool> {
+    fn navigate(&mut self, op: ScanOp<'_>) -> table::Result<bool> {
         if let CursorState::Pending(pending) = &self.cursor_state {
-            if pending.target == target {
+            if pending.op == op {
                 return self.resume_scan();
             }
         }
         // A no-op at EOF must not invalidate range reuse or an unfinished seek.
-        if matches!(target, ScanTarget::Next) && !self.valid() {
+        if matches!(op, ScanOp::Next) && !self.valid() {
             return Ok(false);
         }
 
-        let mut progress = self.begin_scan(&target);
+        let mut progress = self.begin_scan(&op);
         self.invalidate_position();
-        let mut result = self.run_scan(&target, &mut progress, None);
+        let mut result = self.run_scan(&op, &mut progress, None);
         if let Err(table::Error::NotReady(range)) = &mut result {
             let fills = table::FillOwner::default();
             fills.track(range);
             self.cursor_state = CursorState::Pending(Box::new(PendingScan {
-                target: target.into_owned(),
+                op: op.into_owned(),
                 progress,
                 fills,
             }));
@@ -3614,8 +3614,7 @@ impl Iterator {
         else {
             unreachable!()
         };
-        let mut result =
-            self.run_scan(&pending.target, &mut pending.progress, Some(&pending.fills));
+        let mut result = self.run_scan(&pending.op, &mut pending.progress, Some(&pending.fills));
         if let Err(table::Error::NotReady(range)) = &mut result {
             pending.fills.track(range);
             self.cursor_state = CursorState::Pending(pending);
@@ -3623,9 +3622,9 @@ impl Iterator {
         result
     }
 
-    fn begin_scan(&self, target: &ScanTarget<'_>) -> ScanProgress {
-        match target {
-            ScanTarget::Next => {
+    fn begin_scan(&self, op: &ScanOp<'_>) -> ScanProgress {
+        match op {
+            ScanOp::Next => {
                 let CursorState::Positioned { write_checkpoint } = self.cursor_state else {
                     unreachable!("next requires a positioned cursor")
                 };
@@ -3641,7 +3640,7 @@ impl Iterator {
                     did_seek: false,
                 }
             }
-            ScanTarget::Key(_) | ScanTarget::Rewind => ScanProgress {
+            ScanOp::Seek(_) | ScanOp::Rewind => ScanProgress {
                 step: ScanStep::Position,
                 write_checkpoint: self
                     .data
@@ -3651,7 +3650,7 @@ impl Iterator {
                 staged_range: None,
                 did_seek: true,
             },
-            ScanTarget::Range(lower, upper) => {
+            ScanOp::SetRange(lower, upper) => {
                 let range = self.clamped_inner_range(lower, upper);
                 let (lower, upper) = (range.0.as_ref(), range.1.as_ref());
                 let memtable = self.data.get_writable_mem_table();
@@ -3684,12 +3683,12 @@ impl Iterator {
     // interrupted movement or value read without revisiting skipped keys.
     fn run_scan(
         &mut self,
-        target: &ScanTarget<'_>,
+        op: &ScanOp<'_>,
         progress: &mut ScanProgress,
         mut resumed_fills: Option<&table::FillOwner>,
     ) -> table::Result<bool> {
         loop {
-            let flow = self.scan_step(target, progress)?;
+            let flow = self.scan_step(op, progress)?;
             // Only the resumed step owns fills. A new miss exits this loop
             // before the caller can load more data.
             if let Some(owner) = resumed_fills.take() {
@@ -3701,17 +3700,17 @@ impl Iterator {
             }
         }
 
-        self.finish_scan(target, progress);
+        self.finish_scan(op, progress);
         Ok(progress.did_seek)
     }
 
     #[inline]
-    fn finish_scan(&mut self, target: &ScanTarget<'_>, progress: &mut ScanProgress) {
+    fn finish_scan(&mut self, op: &ScanOp<'_>, progress: &mut ScanProgress) {
         if let Some(range) = progress.staged_range.take() {
             self.range = Some(range);
         }
-        self.cursor_state = match target {
-            ScanTarget::Key(key) if !self.valid() && self.seek_past_end(key) => {
+        self.cursor_state = match op {
+            ScanOp::Seek(key) if !self.valid() && self.seek_past_end(key) => {
                 CursorState::NeedsPosition
             }
             _ => CursorState::Positioned {
@@ -3719,7 +3718,7 @@ impl Iterator {
             },
         };
         if let Some(started) = progress.started {
-            let metric = if matches!(target, ScanTarget::Next) {
+            let metric = if matches!(op, ScanOp::Next) {
                 &ENGINE_SEEK_DURATION_STATIC.next
             } else {
                 &ENGINE_SEEK_DURATION_STATIC.seek
@@ -3747,11 +3746,11 @@ impl Iterator {
     // next step before resolving a blob so a miss cannot repeat the move.
     fn scan_step(
         &mut self,
-        target: &ScanTarget<'_>,
+        op: &ScanOp<'_>,
         progress: &mut ScanProgress,
     ) -> table::Result<ControlFlow<(), ScanStep>> {
         let next = match progress.step {
-            ScanStep::Position => self.position(target, progress.staged_range.as_ref())?,
+            ScanStep::Position => self.position(op, progress.staged_range.as_ref())?,
             ScanStep::NextKey => {
                 self.inner.next_with_stats(&mut self.iter_stats)?;
                 ScanStep::CheckCurrent
@@ -3795,19 +3794,15 @@ impl Iterator {
         Ok(ControlFlow::Continue(next))
     }
 
-    fn position(
-        &mut self,
-        target: &ScanTarget<'_>,
-        range: Option<&InnerRange>,
-    ) -> table::Result<ScanStep> {
+    fn position(&mut self, op: &ScanOp<'_>, range: Option<&InnerRange>) -> table::Result<ScanStep> {
         let (lower, upper) = match range.or(self.range.as_ref()) {
             Some((lower, upper)) => (lower.as_ref(), upper.as_ref()),
             None => (self.data.inner_start(), self.data.inner_end()),
         };
         // Clamp the requested start before touching any child. A retry then
         // repeats just one heap seek, even for a rewind inside a narrow range.
-        match target {
-            ScanTarget::Key(key) if key.len() > self.data.inner_key_off => {
+        match op {
+            ScanOp::Seek(key) if key.len() > self.data.inner_key_off => {
                 let key = InnerKey::from_outer_key(key);
                 self.inner.seek(if self.reversed {
                     key.min(upper)
@@ -3815,8 +3810,8 @@ impl Iterator {
                     key.max(lower)
                 })?;
             }
-            ScanTarget::Next => unreachable!(),
-            ScanTarget::Key(_) | ScanTarget::Rewind
+            ScanOp::Next => unreachable!(),
+            ScanOp::Seek(_) | ScanOp::Rewind
                 if (!self.reversed && lower.is_empty())
                     || (self.reversed && upper.deref() == GLOBAL_SHARD_END_KEY) =>
             {
@@ -3871,7 +3866,7 @@ impl Iterator {
         outer_lower_bound_include: Bytes,
         outer_upper_bound_exclude: Bytes,
     ) -> crate::table::Result<bool> {
-        self.navigate(ScanTarget::Range(
+        self.navigate(ScanOp::SetRange(
             outer_lower_bound_include,
             outer_upper_bound_exclude,
         ))
@@ -3892,8 +3887,7 @@ impl Iterator {
 
     /// Positions at the given key or the next visible key in scan order.
     pub fn seek(&mut self, key: &[u8]) -> table::Result<()> {
-        self.navigate(ScanTarget::Key(Cow::Borrowed(key)))
-            .map(|_| ())
+        self.navigate(ScanOp::Seek(Cow::Borrowed(key))).map(|_| ())
     }
 
     /// Positions at the given key or next visible key, filling missing data.
@@ -3903,7 +3897,7 @@ impl Iterator {
 
     /// Positions at the first visible entry in the current range and direction.
     pub fn rewind(&mut self) -> table::Result<()> {
-        self.navigate(ScanTarget::Rewind).map(|_| ())
+        self.navigate(ScanOp::Rewind).map(|_| ())
     }
 
     /// Positions at the start of the current range, filling missing data.
