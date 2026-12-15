@@ -570,6 +570,11 @@
 # watch-keyspace-config = false
 
 [kvengine]
+## Opt in to local-first compaction. The startup-only limit is capped by
+## rocksdb.max-background-jobs. Remote jobs that fall back locally keep their
+## original slot and can run alongside the configured number of local jobs.
+# num-local-compactors = 1
+
 ## Use the Crossbeam-backed MemTable implementation for serving shards. Set
 ## this startup-only switch to false to use Arena for those MemTables.
 # enable-crossbeam-memtable = true

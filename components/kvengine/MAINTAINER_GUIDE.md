@@ -1100,8 +1100,8 @@ Why:
 
 Fallback behavior:
 
-- `dfs.remote-compactor-addr` and periodic worker registrations independently
-  supply endpoints. Clearing the configured URL or deregistering a worker
+- In legacy routing, the configured URL and periodic worker registrations
+  independently supply endpoints. Clearing the URL or deregistering a worker
   removes only that source, even when both use the same URL. New work runs
   locally when there are no endpoints.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
@@ -1113,6 +1113,10 @@ Fallback behavior:
   task, regardless of whether that task executes remotely or falls back to local
   compaction. `Clear` can make a task's result obsolete, but it must not release
   that task's running slot until the spawned future finishes.
+- `kvengine.num-local-compactors` opts into local-first placement. The runner
+  caps local assignments at the total limit and sends overflow to the configured
+  URL. Remote tasks keep their total slot during retries and inline fallback.
+  Only scheduler-assigned local jobs count against the local admission limit.
 
 Why:
 

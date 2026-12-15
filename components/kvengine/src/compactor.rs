@@ -55,6 +55,10 @@ impl RemoteCompactors {
         true
     }
 
+    pub(crate) fn configured(&self) -> Option<&RemoteCompactor> {
+        (!self.configured.remote_url.is_empty()).then_some(&self.configured)
+    }
+
     pub(crate) fn register(&mut self, url: String) -> bool {
         if url.is_empty() || self.registered.iter().any(|entry| entry.remote_url == url) {
             return false;
@@ -112,8 +116,7 @@ impl RemoteCompactors {
     }
 
     fn eligible(&self) -> impl Iterator<Item = &RemoteCompactor> {
-        let configured = (!self.configured.remote_url.is_empty()).then_some(&self.configured);
-        configured.into_iter().chain(
+        self.configured().into_iter().chain(
             self.registered
                 .iter()
                 .filter(move |entry| entry.remote_url != self.configured.remote_url),

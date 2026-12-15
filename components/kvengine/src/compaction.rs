@@ -330,6 +330,14 @@ pub struct CompactionClient {
     columnar_meta_cache: ColumnarMetaCache,
 }
 
+/// Placement chosen at admission for a background compaction.
+#[derive(Clone)]
+pub(crate) enum CompactionDestination {
+    Legacy,
+    Local,
+    Remote(RemoteCompactor),
+}
+
 impl CompactionClient {
     pub(crate) fn new(
         dfs: Arc<dyn dfs::Dfs>,
@@ -393,7 +401,19 @@ impl CompactionClient {
         self.remote_compactors.lock().unwrap().select(preferred)
     }
 
+    fn configured_compactor(&self) -> Option<RemoteCompactor> {
+        self.remote_compactors.lock().unwrap().configured().cloned()
+    }
+
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
+        self.compact_at(req, &CompactionDestination::Legacy).await
+    }
+
+    async fn compact_at(
+        &self,
+        req: CompactionRequest,
+        destination: &CompactionDestination,
+    ) -> Result<pb::ChangeSet> {
         #[cfg(debug_assertions)]
         req.debug_assert_input_files_match_inputs();
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
@@ -432,7 +452,11 @@ impl CompactionClient {
             max_inflight_upload_size: DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE,
         };
         let req = &ctx.req;
-        let mut remote_compactor = self.get_remote_compactor();
+        let mut remote_compactor = match destination {
+            CompactionDestination::Legacy => self.get_remote_compactor(),
+            CompactionDestination::Local => return local_compact(&ctx).await,
+            CompactionDestination::Remote(compactor) => compactor.clone(),
+        };
         if remote_compactor.remote_url.is_empty() {
             local_compact(&ctx).await
         } else {
@@ -489,7 +513,11 @@ impl CompactionClient {
                                 Some(&remote_compactor)
                             };
                             sleep_async(delay).await;
-                            if let Some(next) = self.select_remote_compactor(preferred) {
+                            let next = match destination {
+                                CompactionDestination::Remote(_) => self.configured_compactor(),
+                                _ => self.select_remote_compactor(preferred),
+                            };
+                            if let Some(next) = next {
                                 remote_compactor = next;
                                 continue;
                             }
@@ -1752,7 +1780,11 @@ impl Engine {
         runner.run();
     }
 
-    pub(crate) async fn compact(&self, shard: Arc<Shard>) -> Option<Result<pb::ChangeSet>> {
+    pub(crate) async fn compact(
+        &self,
+        shard: Arc<Shard>,
+        destination: &CompactionDestination,
+    ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         if !shard.ready_to_compact() {
             info!("Shard {} is not ready for compaction", tag;
@@ -1775,7 +1807,7 @@ impl Engine {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
-                self.trigger_l0_compaction(&shard, file_candidate, size_triggered)
+                self.trigger_l0_compaction(&shard, destination, file_candidate, size_triggered)
                     .await
             }
             Some(CompactionPriority::L1Plus {
@@ -1792,32 +1824,33 @@ impl Engine {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[label])
                     .inc();
-                self.trigger_l1_plus_compaction(&shard, cf, level, file_gc)
+                self.trigger_l1_plus_compaction(&shard, destination, cf, level, file_gc)
                     .await
             }
             Some(CompactionPriority::Major { is_manual, .. }) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_MAJOR])
                     .inc();
-                self.trigger_major_compaction(&shard, is_manual).await
+                self.trigger_major_compaction(&shard, destination, is_manual)
+                    .await
             }
             Some(CompactionPriority::DestroyRange) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_DESTROY_RANGE])
                     .inc();
-                self.destroy_range(&shard).await.transpose()
+                self.destroy_range(&shard, destination).await.transpose()
             }
             Some(CompactionPriority::TruncateTs) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_TRUNCATE_TS])
                     .inc();
-                self.truncate_ts(&shard).await.transpose()
+                self.truncate_ts(&shard, destination).await.transpose()
             }
             Some(CompactionPriority::TrimOverBound) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_TRIM_OVER_BOUND])
                     .inc();
-                self.trim_over_bound(&shard).await.transpose()
+                self.trim_over_bound(&shard, destination).await.transpose()
             }
             Some(CompactionPriority::GcLockFile) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
@@ -1830,19 +1863,21 @@ impl Engine {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_L0_TO_COLUMNAR])
                     .inc();
-                self.trigger_l0_to_columnar(&shard).await
+                self.trigger_l0_to_columnar(&shard, destination).await
             }
             Some(CompactionPriority::ColumnarL0 { .. }) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L0])
                     .inc();
-                self.trigger_columnar_l0_compaction(&shard).await
+                self.trigger_columnar_l0_compaction(&shard, destination)
+                    .await
             }
             Some(CompactionPriority::ColumnarL1 { .. }) => {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L1])
                     .inc();
-                self.trigger_columnar_l1_compaction(&shard).await
+                self.trigger_columnar_l1_compaction(&shard, destination)
+                    .await
             }
             Some(CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
@@ -1854,14 +1889,19 @@ impl Engine {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
                         .with_label_values(&[COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL])
                         .inc();
-                    self.trigger_columnar_major_compaction_from_col(&shard, schema_version)
-                        .await
+                    self.trigger_columnar_major_compaction_from_col(
+                        &shard,
+                        destination,
+                        schema_version,
+                    )
+                    .await
                 } else {
                     ENGINE_COMPACTION_TRIGGER_COUNTER
                         .with_label_values(&[COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST])
                         .inc();
                     self.trigger_columnar_major_compaction_from_sst(
                         &shard,
+                        destination,
                         (table_ids_to_add, table_ids_to_clear),
                         schema_version,
                     )
@@ -1872,7 +1912,8 @@ impl Engine {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&[COMPACTION_TYPE_COLUMNAR_CLEAR])
                     .inc();
-                self.trigger_remove_columnar_compaction(&shard).await
+                self.trigger_remove_columnar_compaction(&shard, destination)
+                    .await
             }
             Some(CompactionPriority::UpdateVectorIndex {
                 table_id,
@@ -1884,8 +1925,15 @@ impl Engine {
                 ENGINE_COMPACTION_TRIGGER_COUNTER
                     .with_label_values(&["update_vector_index"])
                     .inc();
-                self.trigger_vector_index_update(&shard, table_id, index_id, col_id, rebuild)
-                    .await
+                self.trigger_vector_index_update(
+                    &shard,
+                    destination,
+                    table_id,
+                    index_id,
+                    col_id,
+                    rebuild,
+                )
+                .await
             }
             Some(CompactionPriority::FtsCreateL0 {
                 col_file_ids,
@@ -1894,21 +1942,27 @@ impl Engine {
             }) => {
                 self.trigger_fts_create_l0(
                     &shard,
+                    destination,
                     col_file_ids,
                     active_tracked_indexes,
                     snap_version,
                 )
                 .await
             }
-            Some(CompactionPriority::FtsCompactL0) => self.trigger_fts_l0_compact(&shard).await,
+            Some(CompactionPriority::FtsCompactL0) => {
+                self.trigger_fts_l0_compact(&shard, destination).await
+            }
             Some(CompactionPriority::FtsCompactL2 { lp_key, file_ids }) => {
-                self.trigger_fts_l2_compact(&shard, lp_key, file_ids).await
+                self.trigger_fts_l2_compact(&shard, destination, lp_key, file_ids)
+                    .await
             }
             Some(CompactionPriority::FtsFullCompactL2 { lp_key, .. }) => {
-                self.trigger_fts_l2_full_compact(&shard, lp_key).await
+                self.trigger_fts_l2_full_compact(&shard, destination, lp_key)
+                    .await
             }
             Some(CompactionPriority::FtsAddIndex { new_indexes }) => {
-                self.trigger_fts_add_index(&shard, new_indexes).await
+                self.trigger_fts_add_index(&shard, destination, new_indexes)
+                    .await
             }
             Some(CompactionPriority::FtsDropIndex { dropped_indexes }) => {
                 self.trigger_fts_drop_index(&shard, dropped_indexes)
@@ -1917,7 +1971,7 @@ impl Engine {
                 l1_file_ids,
                 l2_file_ids,
             }) => {
-                self.trigger_fts_cleanup(&shard, l1_file_ids, l2_file_ids)
+                self.trigger_fts_cleanup(&shard, destination, l1_file_ids, l2_file_ids)
                     .await
             }
             None => {
@@ -2003,7 +2057,11 @@ impl Engine {
         }
     }
 
-    async fn destroy_range(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+    async fn destroy_range(
+        &self,
+        shard: &Shard,
+        destination: &CompactionDestination,
+    ) -> Result<Option<pb::ChangeSet>> {
         let del_prefixes = shard.get_del_prefixes();
         if del_prefixes.is_empty() {
             info!(
@@ -2137,7 +2195,7 @@ impl Engine {
             };
             req.input_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction);
-            let mut cs = self.comp_client.compact(req).await?;
+            let mut cs = self.comp_client.compact_at(req, destination).await?;
             direct_destroy_stats.observe(COMPACTION_TYPE_DESTROY_RANGE);
             let dr = cs.mut_destroy_range();
             deletes.extend(dr.take_table_deletes().into_iter());
@@ -2157,8 +2215,12 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    pub(crate) async fn truncate_ts(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
-        self.truncate_with_ts(shard, shard.get_truncate_ts().unwrap())
+    pub(crate) async fn truncate_ts(
+        &self,
+        shard: &Shard,
+        destination: &CompactionDestination,
+    ) -> Result<Option<pb::ChangeSet>> {
+        self.truncate_with_ts_at(shard, shard.get_truncate_ts().unwrap(), destination)
             .await
     }
 
@@ -2167,6 +2229,16 @@ impl Engine {
         &self,
         shard: &Shard,
         truncate_ts: u64,
+    ) -> Result<Option<pb::ChangeSet>> {
+        self.truncate_with_ts_at(shard, truncate_ts, &CompactionDestination::Legacy)
+            .await
+    }
+
+    async fn truncate_with_ts_at(
+        &self,
+        shard: &Shard,
+        truncate_ts: u64,
+        destination: &CompactionDestination,
     ) -> Result<Option<pb::ChangeSet>> {
         let data = shard.get_data();
         // TODO: record min_ts to directly delete a SSTable.
@@ -2239,7 +2311,7 @@ impl Engine {
             };
             req.input_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction_ctx);
-            self.comp_client.compact(req).await?
+            self.comp_client.compact_at(req, destination).await?
         };
         patch_remove_to_fts_update(&mut cs, &fts_pending);
 
@@ -2248,7 +2320,11 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    async fn trim_over_bound(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+    async fn trim_over_bound(
+        &self,
+        shard: &Shard,
+        destination: &CompactionDestination,
+    ) -> Result<Option<pb::ChangeSet>> {
         let data = shard.get_data();
         if !shard.get_trim_over_bound() {
             // `data.trim_over_bound is possible to be false.
@@ -2363,7 +2439,7 @@ impl Engine {
             };
             req.input_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(inplace_compaction);
-            let mut cs = self.comp_client.compact(req).await?;
+            let mut cs = self.comp_client.compact_at(req, destination).await?;
             direct_destroy_stats.observe(COMPACTION_TYPE_TRIM_OVER_BOUND);
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
@@ -2701,6 +2777,7 @@ impl Engine {
     pub(crate) async fn trigger_l0_compaction(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         candidate: Option<u64>,
         size_triggered: bool,
     ) -> Option<Result<pb::ChangeSet>> {
@@ -2814,7 +2891,10 @@ impl Engine {
         req.input_size = total_size;
         req.compaction_tp = CompactionType::L0(l0_compaction);
         info!("{} start compact L0", tag; "input_size" => total_size);
-        Some(self.compact_row_files(shard, req, size_triggered).await)
+        Some(
+            self.compact_row_files(shard, destination, req, size_triggered)
+                .await,
+        )
     }
 
     // A size-triggered job can still pick a file shared across a split boundary.
@@ -2823,11 +2903,12 @@ impl Engine {
     async fn compact_row_files(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         req: CompactionRequest,
         size_triggered: bool,
     ) -> Result<pb::ChangeSet> {
         let independent = size_triggered && req.has_shard_local_row_inputs(shard.data_bound());
-        let mut cs = self.comp_client.compact(req).await?;
+        let mut cs = self.comp_client.compact_at(req, destination).await?;
         if cs.has_compaction() {
             cs.mut_compaction().set_size_driven_rewrite(independent);
         }
@@ -2901,6 +2982,7 @@ impl Engine {
     async fn trigger_l1_plus_compaction(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         cf: isize,
         level: usize,
         file_gc: bool,
@@ -3082,7 +3164,10 @@ impl Engine {
             "trigger" => trigger_kind,
             "in_place" => is_bottommost_level,
         );
-        Some(self.compact_row_files(shard, req, !file_gc).await)
+        Some(
+            self.compact_row_files(shard, destination, req, !file_gc)
+                .await,
+        )
     }
 
     pub(crate) fn sum_tbl_size(tbls: &[sstable::SsTable]) -> u64 {
@@ -3250,6 +3335,7 @@ impl Engine {
     pub(crate) async fn trigger_major_compaction(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         is_manual: bool,
     ) -> Option<Result<pb::ChangeSet>> {
         if self.opts.compaction_request_version < MAJOR_COMPACTION_MIN_REQUEST_VERSION {
@@ -3365,12 +3451,13 @@ impl Engine {
         // execution. This allows ingest to complete before compaction starts,
         // creating a race condition for testing.
         fail_point!("major_compaction_after_input_determined");
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) async fn trigger_remove_columnar_compaction(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -3397,12 +3484,13 @@ impl Engine {
         req.input_size = 1; // To help for detect that all `input_size` are set.
         req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
         info!("{} start remove columnar", tag);
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) async fn trigger_l0_to_columnar(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -3450,12 +3538,13 @@ impl Engine {
             "{} start covert L0 to columnar, num_l0s {}, total size {}",
             tag, num_l0s, total_size
         );
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) async fn trigger_fts_create_l0(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         col_file_ids: Vec<u64>,
         active_tracked_indexes: Vec<(i64, i64)>,
         snap_version: SnapVersion,
@@ -3526,12 +3615,13 @@ impl Engine {
             "total_size" => total_size
         );
 
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) async fn trigger_fts_add_index(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         new_indexes: Vec<(i64, i64)>,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
@@ -3672,7 +3762,7 @@ impl Engine {
             tag, n_fts_indexes, n_col_files, current_fts_snap_version, total_size,
         );
 
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) fn trigger_fts_drop_index(
@@ -3719,6 +3809,7 @@ impl Engine {
     pub(crate) async fn trigger_fts_l0_compact(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
     ) -> Option<Result<pb::ChangeSet>> {
         fn ranges_overlap(a_start: &[u8], a_end: &[u8], b_start: &[u8], b_end: &[u8]) -> bool {
             !(a_end < b_start || b_end < a_start)
@@ -3820,12 +3911,13 @@ impl Engine {
 
         req.compaction_tp = CompactionType::FtsCompactL0(plan);
 
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) async fn trigger_fts_l2_compact(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         lp_key: Vec<u8>,
         file_ids: Vec<u64>,
     ) -> Option<Result<pb::ChangeSet>> {
@@ -3867,12 +3959,13 @@ impl Engine {
             "total_size" => total_size,
         );
 
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) async fn trigger_fts_l2_full_compact(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         lp_key: Vec<u8>,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
@@ -3920,7 +4013,7 @@ impl Engine {
             "total_size" => total_size,
         );
 
-        let res = self.comp_client.compact(req).await;
+        let res = self.comp_client.compact_at(req, destination).await;
         match res {
             Ok(cs) => {
                 if !self.verify_fts_l2_full_compact_inputs(shard, &lp_key, &file_ids) {
@@ -3973,6 +4066,7 @@ impl Engine {
     pub(crate) async fn trigger_fts_cleanup(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         l1_file_ids: Vec<u64>,
         l2_file_ids: Vec<u64>,
     ) -> Option<Result<pb::ChangeSet>> {
@@ -4007,12 +4101,13 @@ impl Engine {
             "l2_remove" => ?plan.l2_file_ids,
         );
         req.compaction_tp = CompactionType::FtsCleanup(plan);
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) async fn trigger_columnar_major_compaction_from_sst(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         table_ids: (Vec<i64>, Vec<i64>),
         schema_version: i64,
     ) -> Option<Result<pb::ChangeSet>> {
@@ -4179,12 +4274,13 @@ impl Engine {
             total_size,
         );
 
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) async fn trigger_columnar_major_compaction_from_col(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         schema_version: i64,
     ) -> Option<Result<pb::ChangeSet>> {
         let mut req = self.new_compact_request_with_shard(shard);
@@ -4272,12 +4368,13 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) async fn trigger_columnar_l0_compaction(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -4363,12 +4460,13 @@ impl Engine {
         req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(col_compaction);
         info!("{} start columnar compact L0", tag; "total_size" => total_size);
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) async fn trigger_columnar_l1_compaction(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
@@ -4462,12 +4560,13 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) async fn trigger_vector_index_update(
         &self,
         shard: &Shard,
+        destination: &CompactionDestination,
         table_id: i64,
         index_id: i64,
         col_id: i64,
@@ -4568,7 +4667,7 @@ impl Engine {
         req.compaction_tp = CompactionType::VectorIndex(vector_index_update);
         req.input_size = total_size;
         info!("{} trigger vector index update", tag; "total_size" => total_size);
-        Some(self.comp_client.compact(req).await)
+        Some(self.comp_client.compact_at(req, destination).await)
     }
 
     pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
@@ -9164,6 +9263,7 @@ pub(crate) enum CompactMsg {
 struct RunningCompaction {
     task_id: u64,
     obsolete: bool,
+    destination: CompactionDestination,
 }
 
 pub(crate) struct CompactRunner {
@@ -9180,11 +9280,13 @@ pub(crate) struct CompactRunner {
     /// concurrency. A task can become obsolete after `Clear`, but it must keep
     /// its slot until `Finish` because the spawned future is still executing.
     running: HashMap<IdVer, RunningCompaction>,
+    /// Limit on tasks assigned to local execution. A remote job that falls back
+    /// locally keeps its original total slot and destination.
+    local_limit: Option<usize>,
     /// `notified` contains shards that have finished a compaction job and been
     /// notified to apply it.
     notified: HashSet<IdVer>,
-    /// `pending` contains shards that want to do compaction but the job queue
-    /// is full now.
+    /// `pending` contains shards waiting for admission.
     pending: HashSet<IdVer>,
     /// `paused_seq` is used to indicate that compaction should be paused until
     /// `Shard::meta_seq >= paused_seq`.
@@ -9198,9 +9300,18 @@ pub(crate) struct CompactRunner {
 
 impl CompactRunner {
     pub(crate) fn new(engine: Engine, rx: tikv_util::mpsc::Receiver<CompactMsg>) -> Self {
+        let total_limit = engine.opts.num_compactors;
+        let local_limit = engine.opts.num_local_compactors.map(|limit| {
+            let requested = limit.get();
+            if requested > total_limit {
+                warn!("kvengine.num-local-compactors exceeds the total compaction limit";
+                    "requested" => requested, "total" => total_limit);
+            }
+            requested.min(total_limit)
+        });
         let thread_pool = tokio::runtime::Builder::new_multi_thread()
             .thread_name("compact-runner")
-            .worker_threads(engine.opts.num_compactors)
+            .worker_threads(total_limit)
             .enable_all()
             .after_start_wrapper(|| {
                 file_system::set_io_type(IoType::Compaction);
@@ -9213,6 +9324,7 @@ impl CompactRunner {
             rx,
             task_id: 0,
             running: Default::default(),
+            local_limit,
             notified: Default::default(),
             pending: Default::default(),
             paused_seq: Default::default(),
@@ -9265,9 +9377,18 @@ impl CompactRunner {
     }
 
     fn compact(&mut self, id_ver: IdVer) {
-        // The shard is compacting, and following compaction will be trigger after
-        // apply.
+        if self.running.get(&id_ver).is_some_and(|task| task.obsolete) {
+            // The shard can regain leadership while the old task still owns a slot.
+            self.pending.insert(id_ver);
+            return;
+        }
+        // Applying the current result will trigger the next compaction.
         if self.is_compacting(id_ver) {
+            return;
+        }
+        if self.local_limit.is_some() {
+            self.pending.insert(id_ver);
+            self.schedule_pending_compaction();
             return;
         }
         if self.is_full() {
@@ -9275,13 +9396,20 @@ impl CompactRunner {
             return;
         }
 
+        self.start_compaction(id_ver, CompactionDestination::Legacy);
+    }
+
+    fn start_compaction(&mut self, id_ver: IdVer, destination: CompactionDestination) {
+        self.pending.remove(&id_ver);
         let shard = match self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
             Ok(shard) => shard,
-            Err(_) => {
-                self.pending.remove(&id_ver);
-                return;
-            }
+            Err(_) => return,
         };
+        if self.local_limit.is_some()
+            && (!shard.ready_to_compact() || !shard.has_compaction_priority())
+        {
+            return;
+        }
         if is_compaction_blocked(shard.keyspace_id) {
             self.blocked
                 .entry(shard.keyspace_id)
@@ -9302,14 +9430,14 @@ impl CompactRunner {
             RunningCompaction {
                 task_id,
                 obsolete: false,
+                destination: destination.clone(),
             },
         );
-        self.pending.remove(&id_ver); // Remove from pending if it's there.
         let engine = self.engine.clone();
         self.thread_pool
             .spawn(tikv_util::init_task_local(async move {
                 tikv_util::set_current_region(id_ver.id);
-                let result = Box::new(engine.compact(shard).await);
+                let result = Box::new(engine.compact(shard, &destination).await);
                 engine.send_compact_msg(CompactMsg::Finish {
                     task_id,
                     id_ver,
@@ -9336,7 +9464,13 @@ impl CompactRunner {
             }
         };
         self.running.remove(&id_ver);
-        if obsolete {
+        if obsolete
+            || (self.local_limit.is_some()
+                && !self
+                    .engine
+                    .get_shard_with_ver(id_ver.id, id_ver.ver)
+                    .is_ok_and(|shard| shard.is_active()))
+        {
             info!(
                 "shard {} discard obsolete compaction result {:?}",
                 tag, result
@@ -9360,9 +9494,8 @@ impl CompactRunner {
                             .inc_by(converted_kv_bytes);
                     }
                 }
-                self.engine.handle_compact_response(resp);
                 self.notified.insert(id_ver);
-                self.schedule_pending_compaction();
+                self.engine.handle_compact_response(resp);
                 false
             }
             Some(Err(FallbackLocalCompactorDisabled)) => {
@@ -9390,7 +9523,6 @@ impl CompactRunner {
                         self.engine.refresh_shard_states(&shard);
                     }
                 }
-                self.schedule_pending_compaction();
                 true
             }
             Some(Err(e)) => {
@@ -9398,8 +9530,13 @@ impl CompactRunner {
                     .with_label_values(&["failure"])
                     .inc();
                 error!("shard {} compaction failed {}, retrying", tag, e);
-                self.compact(id_ver);
-                false
+                if self.local_limit.is_some() {
+                    self.pending.insert(id_ver);
+                    true
+                } else {
+                    self.compact(id_ver);
+                    false
+                }
             }
             None => {
                 ENGINE_COMPACTION_RESULT_COUNTER
@@ -9411,7 +9548,6 @@ impl CompactRunner {
                 if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     self.engine.refresh_shard_states(&shard);
                 }
-                self.schedule_pending_compaction();
                 true
             }
         };
@@ -9421,6 +9557,7 @@ impl CompactRunner {
                 store_bool(&shard.compacting, false);
             }
         }
+        self.schedule_pending_compaction();
     }
 
     fn columnar_sync_bytes_to_report(
@@ -9454,16 +9591,41 @@ impl CompactRunner {
         }
         self.notified.remove(&id_ver);
         self.pending.remove(&id_ver);
+        self.blocked.retain(|_, shards| {
+            shards.remove(&id_ver);
+            !shards.is_empty()
+        });
         self.schedule_pending_compaction()
     }
 
     fn schedule_pending_compaction(&mut self) {
-        while let Some(id_ver) = self.pick_highest_pri_pending_shard() {
-            if self.is_full() {
+        while !self.is_full() && !self.pending.is_empty() {
+            let Some(destination) = self.next_destination() else {
                 break;
-            }
-            self.pending.remove(&id_ver);
-            self.compact(id_ver);
+            };
+            let Some(id_ver) = self.pick_highest_pri_pending_shard() else {
+                break;
+            };
+            self.start_compaction(id_ver, destination);
+        }
+    }
+
+    fn next_destination(&self) -> Option<CompactionDestination> {
+        let Some(limit) = self.local_limit else {
+            return Some(CompactionDestination::Legacy);
+        };
+        let running_locally = self
+            .running
+            .values()
+            .filter(|task| matches!(&task.destination, CompactionDestination::Local))
+            .count();
+        if running_locally < limit {
+            Some(CompactionDestination::Local)
+        } else {
+            self.engine
+                .comp_client
+                .configured_compactor()
+                .map(CompactionDestination::Remote)
         }
     }
 
@@ -9475,6 +9637,7 @@ impl CompactRunner {
         // Find the shard with highest compaction priority.
         self.pending
             .iter()
+            .filter(|&&id_ver| !self.is_compacting(id_ver))
             .max_by_key(|&&id_ver| {
                 self.engine
                     .get_shard_with_ver(id_ver.id, id_ver.ver)
@@ -9587,9 +9750,11 @@ mod tests {
                     .merge_prefix(recorded)
                     .marshal(),
             );
-            let mut cs = futures::executor::block_on(engine.destroy_range(&shard))
-                .unwrap()
-                .unwrap();
+            let mut cs = futures::executor::block_on(
+                engine.destroy_range(&shard, &CompactionDestination::Legacy),
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(cs.get_destroy_range().clear_keyspace, cleanup_keyspace);
             cs.set_sequence(shard.get_meta_sequence() + 1);
             let pending = if cleanup_keyspace {
@@ -9838,6 +10003,7 @@ mod tests {
             RunningCompaction {
                 task_id: 1,
                 obsolete: false,
+                destination: CompactionDestination::Legacy,
             },
         );
         assert!(runner.is_full());
@@ -9850,6 +10016,116 @@ mod tests {
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
+    }
+
+    #[test]
+    fn test_local_first_compaction_admits_overflow_when_configured_route_opens() {
+        use std::num::NonZeroUsize;
+
+        for local_limit in [None, NonZeroUsize::new(1)] {
+            let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
+                false,
+                4096,
+                "",
+                |opts| {
+                    opts.num_compactors = 4;
+                    opts.num_local_compactors = local_limit;
+                },
+            );
+            let (_tx, rx) = tikv_util::mpsc::unbounded();
+            let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+            for id in 2..=6 {
+                let mut props = pb::Properties::new();
+                props.shard_id = id;
+                let shard = Arc::new(Shard::new(
+                    engine.get_engine_id(),
+                    &props,
+                    1,
+                    ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+                    0,
+                    engine.opts.clone(),
+                    &engine.get_master_key(),
+                    engine.get_encryption_key_manager(),
+                ));
+                shard.set_active(true);
+                store_bool(&shard.initial_flushed, true);
+                // An empty manual major compaction assembles a ChangeSet without file I/O.
+                *shard.compaction_priority.wl() = Some(CompactionPriority::Major {
+                    score: id as f64,
+                    is_manual: true,
+                });
+                engine.insert_shard(shard);
+                runner.compact(IdVer::new(id, 1));
+            }
+            if local_limit.is_none() {
+                assert_eq!(runner.running.len(), 4);
+                assert_eq!(runner.pending, HashSet::from([IdVer::new(6, 1)]));
+                continue;
+            }
+            assert_eq!(runner.running.len(), 1);
+            assert_eq!(runner.pending.len(), 4);
+            engine.register_remote_compactor("http://registered/compact".into());
+            runner.schedule_pending_compaction();
+            assert_eq!(runner.running.len(), 1);
+
+            engine.set_remote_compactor_addr("http://configured/compact".into());
+            runner.schedule_pending_compaction();
+            assert_eq!(runner.running.len(), 4);
+            assert_eq!(runner.pending, HashSet::from([IdVer::new(3, 1)]));
+            assert!(matches!(
+                runner.running[&IdVer::new(2, 1)].destination,
+                CompactionDestination::Local
+            ));
+            for id in 4..=6 {
+                let CompactionDestination::Remote(route) =
+                    &runner.running[&IdVer::new(id, 1)].destination
+                else {
+                    panic!("overflow shard {} was assigned locally", id);
+                };
+                assert_eq!(route.remote_url, "http://configured/compact");
+            }
+
+            let local_shard = IdVer::new(2, 1);
+            let task_id = runner.running[&local_shard].task_id;
+            runner.clear(local_shard);
+            runner.compact(local_shard);
+            assert!(runner.pending.contains(&local_shard));
+            runner.compaction_finished(local_shard, task_id, Some(Ok(pb::ChangeSet::new())));
+            assert!(runner.pending.contains(&local_shard));
+            assert!(matches!(
+                runner.running[&IdVer::new(3, 1)].destination,
+                CompactionDestination::Local
+            ));
+            let remote_shard = IdVer::new(4, 1);
+            let remote_id = runner.running[&remote_shard].task_id;
+            runner.compaction_finished(
+                remote_shard,
+                remote_id,
+                Some(Err(FallbackLocalCompactorDisabled)),
+            );
+            assert_ne!(runner.running[&local_shard].task_id, task_id);
+            runner.compaction_finished(local_shard, task_id, None);
+            assert!(runner.is_full());
+        }
+    }
+
+    #[rstest]
+    #[case(4, 4)]
+    #[case(8, 5)]
+    fn test_local_compactor_limit_is_resolved_against_store_capacity(
+        #[case] total: usize,
+        #[case] expected_local: usize,
+    ) {
+        let requested = std::num::NonZeroUsize::new(5);
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.num_compactors = total;
+                opts.num_local_compactors = requested;
+            });
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let runner = CompactRunner::new(engine.engine.clone(), rx);
+        assert_eq!(runner.local_limit, Some(expected_local));
+        assert_eq!(engine.opts.num_local_compactors, requested);
     }
 
     #[test]
@@ -9881,9 +10157,14 @@ mod tests {
             assert_eq!(runner.columnar_sync_bytes_to_report(id_ver, &result), None);
             shard.set_active(true);
             for (task_id, obsolete) in [(1, true), (2, false)] {
-                runner
-                    .running
-                    .insert(id_ver, RunningCompaction { task_id, obsolete });
+                runner.running.insert(
+                    id_ver,
+                    RunningCompaction {
+                        task_id,
+                        obsolete,
+                        destination: CompactionDestination::Legacy,
+                    },
+                );
                 runner.compaction_finished(id_ver, task_id, Some(Ok(result.clone())));
                 let family = prometheus::gather().into_iter().find(|family| {
                     family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"
@@ -9905,14 +10186,23 @@ mod tests {
         assert!(ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get() >= total_before + 246);
     }
 
-    #[test]
-    fn test_remote_retry_uses_replacement_and_finishes_after_clear() {
+    #[rstest]
+    #[case(false, true)]
+    #[case(true, true)]
+    #[case(true, false)]
+    fn test_remote_compaction_retries_on_replacement_and_honors_fallback(
+        #[case] local_first: bool,
+        #[case] allow_fallback_local: bool,
+    ) {
         use hyper::{
             Body, Response, Server,
             service::{make_service_fn, service_fn},
         };
 
-        let (engine, _apply_tx) = crate::test_engine::new_test_engine();
+        let (engine, _apply_tx) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.allow_fallback_local = allow_fallback_local
+            });
         let runtime = engine.fs.get_runtime();
         runtime.block_on(async {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -9943,6 +10233,9 @@ mod tests {
                                     cs.set_shard_id(42);
                                     *response.body_mut() = Body::from(cs.write_to_bytes().unwrap());
                                 }
+                                "/incompatible/compact" => {
+                                    *response.status_mut() = INCOMPATIBLE_COMPACTOR_ERROR_CODE;
+                                }
                                 other => panic!("unexpected compaction path: {}", other),
                             }
                             Ok::<_, hyper::Error>(response)
@@ -9951,16 +10244,53 @@ mod tests {
                 }
             }));
             let worker = runtime.spawn(worker);
-            engine.set_remote_compactor_addr(format!("http://{addr}/old/compact"));
+            let initial_url = format!("http://{addr}/old/compact");
+            engine.set_remote_compactor_addr(initial_url.clone());
+            let destination = if local_first {
+                // A registered endpoint must be skipped when retrying configured-only work.
+                engine.register_remote_compactor(format!("http://{addr}/registered/compact"));
+                CompactionDestination::Remote(RemoteCompactor::new(initial_url, true))
+            } else {
+                CompactionDestination::Legacy
+            };
             let result = tokio::time::timeout(
                 Duration::from_secs(10),
-                engine.comp_client.compact(empty_compaction_request()),
+                engine
+                    .comp_client
+                    .compact_at(empty_compaction_request(), &destination),
             )
             .await
             .unwrap()
             .unwrap();
             assert_eq!(result.shard_id, 42);
-            assert!(engine.comp_client.get_remote_compactors().is_empty());
+            assert!(engine.comp_client.configured_compactor().is_none());
+
+            let fallback_url = format!("http://{addr}/incompatible/compact");
+            engine.set_remote_compactor_addr(fallback_url.clone());
+            let destination = if local_first {
+                CompactionDestination::Remote(RemoteCompactor::new(fallback_url, true))
+            } else {
+                CompactionDestination::Legacy
+            };
+            let mut req = empty_compaction_request();
+            req.compaction_tp = CompactionType::FtsCleanup(FtsCleanupUpdate {
+                l1_file_ids: vec![123],
+                l2_file_ids: vec![],
+            });
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                engine.comp_client.compact_at(req, &destination),
+            )
+            .await
+            .unwrap();
+            if allow_fallback_local {
+                assert_eq!(
+                    result.unwrap().get_fts_update().get_l1_remove_files(),
+                    &[123]
+                );
+            } else {
+                assert!(matches!(result, Err(FallbackLocalCompactorDisabled)));
+            }
             worker.abort();
         });
     }
