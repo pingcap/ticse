@@ -529,8 +529,9 @@ Why:
   errors. Scans report them during positioning or advancing for eager reads,
   and from `val()` for deferred reads. The caller must stop on either error.
 - Reads may prefetch blob data to reduce tail latency. Prefetching reads
-  synchronously, so it is used only when every blob table is local; a snapshot
-  with async (IA) blob tables is async and resolves blobs with async reads.
+  synchronously, so it is used only when every blob table is local. An async
+  row scan probes IA blob records locally and awaits the same demand-fill path
+  as a missing SST block before publishing the row.
 - Metadata-only probes such as `SnapAccess::has_newer` must not resolve BlobRef
   payloads. Coprocessor cache admission only needs to know whether a newer
   version exists and must not add object-store IO or failures for an invisible
@@ -624,58 +625,67 @@ Why:
   [BlockIterator](src/table/sstable/block_iterator.rs) owns the loaded body,
   parsing and cursor; table navigation uses block operations, not byte offsets.
 - ConcatIterator stitches files in a level that are already non-overlapping.
-- The [heap merge](src/table/merge_iterator.rs) combines sorted children by key
-  and descending MVCC version. Key advancement visits only subtrees matching
-  the root key. Processing the matching indices in descending order preserves
-  the remaining indices when a child moves down or is replaced by the tail.
-  Discard the cursor on navigation errors because a child may have moved.
+- Ordinary row scans build one [heap merge](src/table/merge_iterator.rs) over
+  memtables, L0s and stable levels, including IA. Construction is synchronous.
+  The merge factory returns a single source directly and an empty cursor for no sources.
 
 ### 9.2 Version Iteration
 
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key. Synchronous heap
   merges emit each key/version once across their children.
-- Exhausting old versions retains the last value on that key until navigation.
-- Read path uses `seek_to_version` to find the visible version.
+- `next_version()` keeps the current entry readable on exhaustion or
+  `NotReady`. This lets `seek_to_version` resume at the last version reached,
+  even when earlier versions have already been skipped.
 - Filtering, navigation, and logical-byte accounting use `version`, `meta`, and
   `value_len`; forwarding iterators must delegate all three to their child.
   `value()` is reserved for callers that need the payload, since an encoded-row
   implementation may reconstruct that payload on demand.
+- Skip-scan probes count distinct keys before resolving MVCC versions or blobs.
+  A visible-row budget could read an arbitrarily long run of skipped keys.
 
 Why:
 
 - Explicit version iteration avoids accidentally skipping MVCC data;
 - Iterators are reused across row, columnar, and vector pipelines.
 
-### 9.3 Async vs Sync Iterators
+### 9.3 Table Navigation And Cache Fills
 
-- Some tables are async-backed (IA or remote).
-- Iterator traits provide sync and async variants for seek/next.
-- Call sites must respect `is_next_sync` and `is_next_version_sync`.
-- SST and Concat navigation probe resident ranges synchronously. An uncached
-  range returns `Error::NotReady`, and the async navigation entry points fill
-  and retry that primitive. Replay retains the requested ranges through the
-  operation even if IA bypasses cache admission.
-- Concat commits a child transition after positioning it. Current and
-  historical SST block read failures retain fail-stop behavior.
-- WRITE_CF delta scans group memtable and L0 iterators behind one
-  `is_always_sync` merge child, then merge that child with stable-level
-  iterators in the outer async merge.
-
-Why:
-
-- Async is needed when reads can block on remote fetches;
-- Dual-mode traits reuse the same logic in both paths.
-- Grouping synchronous delta-scan sources keeps the outer merge heap bounded
-  by the number of stable levels plus one, instead of the number of memtables,
-  L0s, and stable levels combined.
+- SST `seek`, `rewind` and `next` return success with an invalid cursor at EOF.
+  A cold block also leaves the cursor invalid, but returns `Error::NotReady`
+  with the required file range. History reads retain the current entry (§9.2).
+  [`table::with_not_ready_retry`](src/table/file_retry.rs) runs the operation
+  directly and installs a replay scope only after the first miss.
+  Synchronous SST and blob data reads can use resident IA segments,
+  including local disk. Missing ranges return to the caller for async fill.
+- After a miss, repeat the same row navigation call, including `advance_to`.
+  Initial positioning may replay the heap seek at the clamped start. Once
+  scanning, resume the interrupted move or value read so skipped keys stay
+  behind the cursor. Release only this scan's fills after each successful step.
+  Keep the original write checkpoint and range reuse decision across retries.
+  A different positioning request supersedes pending work and uses the last
+  successfully committed bounds.
+- Raw table consumers, including streaming compaction, can retry one primitive
+  in place. Heap merge collects root-key matches in heap-index order and advances
+  them in reverse, keeping unfinished indices across a miss. Concat commits a
+  child transition after positioning it. This keeps forward-only
+  streams from reading a previous segment during recovery. After version
+  exhaustion, retry only the key step of an all-version advance.
+- Current and historical SST fill failures retain fail-stop behavior. Blob
+  fill errors propagate to the row caller. A cancelled fill or a terminal
+  error requires discarding the cursor.
+- The WRITE_CF delta reader groups synchronous sources before
+  merging with stable levels to keep the outer heap bounded.
 
 ### 9.4 Range Reuse
 
-- A monotonic `set_range` reuses cursors only when the captured memtable's
-  started version is no newer than the iterator's completed-write checkpoint.
-  Otherwise every source is sought again, including sources at EOF. No
-  separate writable-memtable probe is needed.
+- Only the `Positioned` row cursor state permits reuse. A monotonic
+  `set_range` can reuse it when the memtable's started version is no newer
+  than the iterator's completed-write checkpoint. Otherwise every source
+  is sought again, including sources at EOF. A forward scan leaves the
+  exclusive upper bound available for the next adjacent range. An explicit
+  seek past the scan boundary can skip keys in the next range and disables
+  reuse in either direction.
 - Sample completion **before** each full seek/rewind, and only advance the
   checkpoint when all sources are repositioned. Sampling start, or sampling
   completion after seeking, can certify an in-flight batch whose later writes

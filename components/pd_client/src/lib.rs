@@ -78,6 +78,9 @@ pub struct RegionStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    /// Whether PD should recognize this region as IA-capable even when its IA
+    /// size is zero.
+    pub can_be_ia: bool,
     pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,

@@ -1676,9 +1676,8 @@ impl schema::KvScanner for BackupSchemaReader {
                 break;
             }
             let snapshot = self.snapshot(shard)?;
-            let mut iterator = snapshot
-                .new_iterator_async(WRITE_CF, false, false, Some(start_ts.into_inner()), true)
-                .await;
+            let mut iterator =
+                snapshot.new_iterator(WRITE_CF, false, false, Some(start_ts.into_inner()), true);
             let scan_start = cmp::max(start, shard.start_key.as_ref());
             iterator
                 .seek_async(scan_start)
