@@ -8888,6 +8888,7 @@ mod tests {
                     None,
                     CopRequestMode::Unary,
                     u64::MAX,
+                    None,
                 )
                 .unwrap();
             let expected = if expected_point {
