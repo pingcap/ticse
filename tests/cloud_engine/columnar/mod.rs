@@ -47,7 +47,7 @@ use protobuf::Message;
 use rand::Rng;
 use schema::schema::{StorageClass, StorageClassSpec};
 use test_cloud_server::{
-    ServerCluster,
+    MajorCompactionTarget, ServerCluster,
     client::{CommitAction, MutateOptions, PrewriteExt, TxnMutations},
     keyspace::CreateKeyspaceOptions,
     must_wait,
@@ -1204,10 +1204,26 @@ fn test_columnar_rebuild_after_split_at_int_row_successor() {
     let ctx = Mutex::new(EvalContext::default());
     client.put_kv(1..21, key, |i| gen_row_val(&ctx, i));
 
-    // Share a row SST across the split at TiDB's Key.Next() boundary.
+    // Compact first so L0 compaction cannot separate the rows before the
+    // columnar rebuild tests both bounds against the same SST.
+    let engine = cluster.get_kvengine(node_id);
     let parent = client.get_region_id(&key(10));
     cluster.flush_memtable(parent).unwrap();
     assert!(cluster.wait_for_memtable_flushed(parent, Duration::from_secs(10)));
+    cluster.request_major_compaction(
+        MajorCompactionTarget::Region(parent),
+        false,
+        Duration::from_secs(30),
+    );
+    must_wait(
+        || engine.get_shard_stat(parent).is_major_compacted(),
+        30,
+        || format!("major compaction timed out for region {parent}"),
+    );
+    let parent_ssts = engine.get_shard(parent).unwrap().get_all_sst_files();
+    assert_eq!(parent_ssts.len(), 1);
+
+    // Split at TiDB's Key.Next() boundary.
     let mut split = key(10);
     split.push(0);
     client.split(&split);
@@ -1221,7 +1237,6 @@ fn test_columnar_rebuild_after_split_at_int_row_successor() {
     dfs.get_runtime()
         .block_on(dfs.create(schema_file_id, file.into(), opts))
         .unwrap();
-    let engine = cluster.get_kvengine(node_id);
     let addr = cluster.status_addr(node_id);
     let ts = client.get_ts().into_inner();
     for first in [1, 11] {
@@ -1242,8 +1257,10 @@ fn test_columnar_rebuild_after_split_at_int_row_successor() {
             10,
             || format!("columnar rebuild timed out for region {region}"),
         );
-        // Read unbounded to expose any extra rows copied from the other shard.
         let snap = engine.get_shard(region).unwrap().new_snap_access();
+        assert_eq!(snap.get_all_sst_files(), parent_ssts, "region {region}");
+
+        // Read unbounded to expose any extra rows copied from the other shard.
         let mut reader = snap
             .new_columnar_mvcc_reader_without_pack_clean_read(
                 table_id,
@@ -1255,10 +1272,9 @@ fn test_columnar_rebuild_after_split_at_int_row_successor() {
             .unwrap()
             .unwrap();
         block_on(reader.set_unbounded_handle_range()).unwrap();
-        let mut block = columnar::Block::new(&schema);
-        let count = block_on(reader.read_block(&mut block, 21)).unwrap();
-        assert_eq!(count, 10);
-        for i in 0..count {
+        let block = block_on(reader.read_all());
+        assert_eq!(block.length(), 10, "region {region}");
+        for i in 0..block.length() {
             assert_eq!(
                 block.get_handle_buf().get_int_handle_value(i),
                 (first + i) as i64
