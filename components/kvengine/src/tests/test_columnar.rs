@@ -1893,10 +1893,7 @@ fn test_columnar_major_compaction_reads_blob_values(#[case] remap: bool) {
     });
     let cs = fs
         .get_runtime()
-        .block_on(engine.compact(
-            shard.clone(),
-            &crate::compaction::CompactionDestination::Legacy,
-        ))
+        .block_on(engine.compact(shard.clone()))
         .unwrap()
         .unwrap();
 

@@ -324,10 +324,7 @@ fn run_compact(
     shard: &Arc<Shard>,
 ) -> Option<crate::Result<kvenginepb::ChangeSet>> {
     let runtime = engine.fs.as_ref().get_runtime();
-    runtime.block_on(engine.compact(
-        shard.clone(),
-        &crate::compaction::CompactionDestination::Legacy,
-    ))
+    runtime.block_on(engine.compact(shard.clone()))
 }
 
 #[test]

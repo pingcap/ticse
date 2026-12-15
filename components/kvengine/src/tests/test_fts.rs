@@ -2092,16 +2092,9 @@ fn test_columnar_l0_compaction_skips_fts_pending_columnar_l0() {
     shard.set_data(builder.build());
     shard.initial_flushed.store(true, Ordering::SeqCst);
 
-    let cs = block_on(async {
-        engine
-            .trigger_columnar_l0_compaction(
-                &shard,
-                &crate::compaction::CompactionDestination::Legacy,
-            )
-            .await
-    })
-    .expect("should trigger columnar L0 compaction")
-    .expect("columnar L0 compaction should succeed");
+    let cs = block_on(async { engine.trigger_columnar_l0_compaction(&shard).await })
+        .expect("should trigger columnar L0 compaction")
+        .expect("columnar L0 compaction should succeed");
 
     let deletes = cs
         .get_columnar_compaction()

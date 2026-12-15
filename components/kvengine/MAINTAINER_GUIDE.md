@@ -1111,12 +1111,13 @@ Fallback behavior:
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local
-  compaction. `Clear` can make a task's result obsolete, but it must not release
-  that task's running slot until the spawned future finishes.
-- `kvengine.num-local-compactors` opts into local-first placement. The runner
-  caps local assignments at the total limit and sends overflow to the configured
-  URL. Remote tasks keep their total slot during retries and inline fallback.
-  Only scheduler-assigned local jobs count against the local admission limit.
+  compaction. `Clear` marks a result obsolete. The worker's finish guard
+  reports completion even if the future is dropped before polling, allowing
+  the runner to release the slot exactly once.
+- `kvengine.num-local-compactors` caps scheduler-assigned local work at the
+  total limit and sends overflow to the configured URL. The background task
+  carries its destination in `BACKGROUND_COMPACTION`. Restore and unscoped
+  calls use legacy routing. Remote tasks keep their slot through inline fallback.
 
 Why:
 
