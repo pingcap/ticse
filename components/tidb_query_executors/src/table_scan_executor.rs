@@ -81,11 +81,29 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         reschedule: ScanRescheduleOptions,
     ) -> Result<Self> {
         let load_commit_ts = check_commit_ts_with_columnar_features(&table_scan)?;
+        let skip_scan = if table_scan.has_skip_scan() {
+            if table_scan_uses_cse_columnar_features(&table_scan) {
+                return Err(other_err!("Skip scan requires a row-store TableScan"));
+            }
+            let primary_columns = table_scan.get_primary_column_ids();
+            let descriptor = table_scan.get_skip_scan();
+            let skip_scan =
+                SkipScan::new(descriptor, table::PREFIX_LEN, primary_columns.len(), false)?;
+            if primary_columns[..descriptor.get_prefix_column_count() as usize]
+                .iter()
+                .any(|id| table_scan.get_primary_prefix_column_ids().contains(id))
+            {
+                return Err(other_err!("Skip scan requires full grouping columns"));
+            }
+            Some(skip_scan)
+        } else {
+            None
+        };
         // Byte-budget paging relies on row-store scanned range and byte
         // accounting. CSE columnar scans use different batch boundaries.
         // The row-store scanner is also required when the virtual commit-ts
         // column is projected because columnar files don't expose it here.
-        let columnar_scanner = if allow_columnar_scanner && !load_commit_ts {
+        let columnar_scanner = if allow_columnar_scanner && !load_commit_ts && skip_scan.is_none() {
             build_columnar_scanner(
                 snap.as_ref(),
                 &key_ranges,
@@ -158,6 +176,7 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 load_commit_ts,
                 scan_limiter,
                 reschedule,
+                skip_scan,
             },
             columnar_scanner,
         )?;
@@ -790,6 +809,55 @@ mod tests {
         let mut table_scan = TableScan::default();
         table_scan.set_columns(columns_info.into());
         table_scan
+    }
+
+    #[test]
+    fn test_skip_scan_over_common_handle_uses_primary_key_order() {
+        let columns = [2, 1].map(|id| {
+            let mut column = ColumnInfo::default();
+            column.set_column_id(id);
+            column.as_mut_accessor().set_tp(FieldTypeTp::LongLong);
+            column
+        });
+        let mut scan = new_table_scan(columns.to_vec());
+        scan.set_primary_column_ids(vec![1, 2]);
+        scan.set_desc(true);
+        scan.mut_skip_scan().set_prefix_column_count(1);
+
+        let mut ctx = EvalContext::default();
+        let rows = [[1, 10], [1, 20], [2, 30]].map(|[a, b]| {
+            let handle = datum::encode_key(&mut ctx, &[Datum::I64(a), Datum::I64(b)]).unwrap();
+            (table::encode_common_handle_row_key(42, &handle), vec![])
+        });
+        let mut range = KeyRange::default();
+        range.set_start(table::encode_common_handle_row_key(42, &[]));
+        range.set_end(table::encode_common_handle_row_key(43, &[]));
+        let mut executor = BatchTableScanExecutor::<_, ApiV1>::new(
+            FixtureStorage::from(rows.to_vec()),
+            Arc::new(EvalConfig::default()),
+            scan,
+            vec![range],
+            None,
+            None,
+            true,
+            ScanRescheduleOptions::default(),
+        )
+        .unwrap();
+        let mut batch = block_on(executor.next_batch(3));
+        assert_eq!(batch.is_drained.unwrap(), BatchExecIsDrain::Drain);
+        for column in &mut batch.physical_columns[..2] {
+            column
+                .ensure_all_decoded_for_test(&mut ctx, &FieldTypeTp::LongLong.into())
+                .unwrap();
+        }
+        assert_eq!(
+            batch.physical_columns[0].decoded().to_int_vec(),
+            &[Some(30), Some(20)]
+        );
+        assert_eq!(
+            batch.physical_columns[1].decoded().to_int_vec(),
+            &[Some(2), Some(1)]
+        );
     }
 
     /// test basic `tablescan` with ranges,
