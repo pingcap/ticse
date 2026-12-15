@@ -1,21 +1,30 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
-    collections::HashMap, env, io::Write as _, net::TcpListener, path::PathBuf, sync::Arc,
+    collections::HashMap,
+    env,
+    io::Write as _,
+    net::TcpListener,
+    path::PathBuf,
+    sync::{Arc, Once},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use etcd_client::{Client as EtcdClient, GetOptions};
+use kvengine::dfs::new_dfs_from_config;
 use native_br::{
-    backup::BackupConfig,
+    backup::{BackupConfig, backup_file_full_path},
     pd_meta::{
-        PdMetaProvider, PdMetaSnapshot, PdMetaWatchCache, get_prefix_range_end_for_test,
-        pd_keyspace_meta_prefixes_for_test,
+        PdMetaProvider, PdMetaSnapshot, PdMetaWatchCache, backup_pd_keyspace_meta,
+        get_prefix_range_end_for_test, pd_keyspace_meta_prefixes_for_test,
     },
 };
 use pd_client::{PdClient, pd_control::PdScheduleConfig};
+use protobuf::Message;
 use rand::{Rng, prelude::SliceRandom};
+use rfenginepb::ClusterBackupMeta;
 use security::{SecurityConfig, SecurityManager};
 use tempfile::TempDir;
 use test_cloud_server::{
@@ -38,9 +47,14 @@ const CACHE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
 const ETCD_OP_TIMEOUT: Duration = Duration::from_secs(10);
 const SCAN_BATCH_LIMIT: i64 = 128;
 
+fn init_test_logger() {
+    static INIT: Once = Once::new();
+    INIT.call_once(init_logger);
+}
+
 #[test]
 fn test_random_pd_meta_watch_cache() {
-    init_logger();
+    init_test_logger();
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -50,7 +64,10 @@ fn test_random_pd_meta_watch_cache() {
         .unwrap();
 
     let security_conf = new_security_config();
-    let pd = PdServerGuard::new(&security_conf)
+    let port = env::var(PD_PORT_ENV_KEY)
+        .map(|port| port.parse().expect("PD_PORT must be a valid u16"))
+        .unwrap_or_else(|_| alloc_pd_port_base());
+    let pd = PdServerGuard::new(&security_conf, port)
         .unwrap_or_else(|err| panic!("prepare pd-server failed: {:?}", err));
     let (_dfs_temp_dir, mut oss, dfs_config) = prepare_dfs("pd_meta_watch_");
     let config = BackupConfig {
@@ -181,6 +198,97 @@ async fn run_random_pd_meta_watch_cache(
     Ok(stats)
 }
 
+#[test]
+fn test_pd_meta_watch_and_scan_reconcile_affinity_from_backup() -> Result<()> {
+    init_test_logger();
+    let security = new_security_config();
+    let pd = PdServerGuard::new(&security, alloc_pd_port_base())?;
+    let (_dfs_temp_dir, mut oss, dfs) = prepare_dfs("pd_meta_affinity_seed");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()?;
+    let result = runtime.block_on(async {
+        pd.start().await;
+        let config = BackupConfig {
+            pd: pd_client::Config::new(pd.servers.endpoints()),
+            security,
+            dfs,
+            backup_pd_meta_watch_cache_enabled: true,
+            ..Default::default()
+        };
+        let pd_client = Arc::new(pd.servers.get_client()) as Arc<dyn PdClient>;
+        let cluster_id = pd_client.get_cluster_id()?;
+        let prefixes = pd_keyspace_meta_prefixes_for_test(cluster_id);
+        let mut etcd = connect_etcd(&config.pd.endpoints).await?;
+        let affinity = [
+            (
+                format!("/pd/{cluster_id}/affinity_groups/test_group").into_bytes(),
+                br#"{"id":"test_group","balance_policy":"fixed"}"#.as_slice(),
+            ),
+            (
+                format!("/pd/{cluster_id}/region_label/affinity_group/test_group").into_bytes(),
+                br#"{"id":"affinity_group/test_group","rule_type":"key-range","data":[{"start_key":"01","end_key":"02"}]}"#.as_slice(),
+            ),
+        ];
+
+        // Capture both keys in a backup before starting the cache.
+        for (key, value) in &affinity {
+            etcd.put(key.clone(), *value, None).await?;
+        }
+        let mut meta = ClusterBackupMeta::new();
+        let backup_ts = pd_client.get_tso().await?.into_inner();
+        meta.set_cluster_id(cluster_id);
+        meta.set_backup_ts(backup_ts);
+        backup_pd_keyspace_meta(&config, &mut meta, None).await?;
+        assert!(meta.meta_revision > 0);
+        for (key, value) in &affinity {
+            assert_eq!(meta.keyspace_meta.get(key).map(Vec::as_slice), Some(*value));
+        }
+        let dfs = new_dfs_from_config(config.dfs.clone());
+        let key = backup_file_full_path(dfs.get_prefix(), String::new(), Some(backup_ts));
+        let data = Bytes::from(meta.write_to_bytes()?);
+        dfs.put_object(key.clone(), data, key).await?;
+
+        // A put after the backup revision must be visible on startup.
+        let replayed_key = format!("/pd/{cluster_id}/affinity_groups/replayed_group").into_bytes();
+        let replayed_value = br#"{"id":"replayed_group","balance_policy":"fixed"}"#;
+        etcd.put(replayed_key.clone(), replayed_value.as_slice(), None)
+            .await?;
+        let cache = start_watch_cache(&config, pd_client)?;
+        let snapshot =
+            wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT).await?;
+        for (key, value) in &affinity {
+            assert_eq!(snapshot.kvs.get(key).map(Vec::as_slice), Some(*value));
+        }
+        assert_eq!(
+            snapshot.kvs.get(&replayed_key).map(Vec::as_slice),
+            Some(replayed_value.as_slice())
+        );
+
+        // Reconcile physical deletes through both the watch and the scan fallback.
+        for (key, _) in &affinity {
+            assert_eq!(etcd.delete(key.clone(), None).await?.deleted(), 1);
+        }
+        let snapshot =
+            wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT).await?;
+        let seed_revision = meta.meta_revision;
+        backup_pd_keyspace_meta(&config, &mut meta, None).await?;
+        assert!(meta.meta_revision > seed_revision);
+        for (key, _) in &affinity {
+            assert!(!snapshot.kvs.contains_key(key));
+            assert!(!meta.keyspace_meta.contains_key(key));
+        }
+        assert_eq!(
+            meta.keyspace_meta.get(&replayed_key).map(Vec::as_slice),
+            Some(replayed_value.as_slice())
+        );
+        Ok(())
+    });
+    oss.shutdown();
+    result
+}
+
 fn start_watch_cache(
     config: &BackupConfig,
     pd_client: Arc<dyn PdClient>,
@@ -194,21 +302,17 @@ async fn wait_snapshot_matches_scan(
     prefixes: &[Vec<u8>],
     timeout: Duration,
 ) -> Result<PdMetaSnapshot> {
+    let snapshot = wait_snapshot(cache, timeout).await?;
+    verify_snapshot_matches_scan(&snapshot, config, prefixes).await?;
+    Ok(snapshot)
+}
+
+async fn wait_snapshot(cache: &PdMetaWatchCache, timeout: Duration) -> Result<PdMetaSnapshot> {
     let begin = Instant::now_coarse();
     let mut last_err = None;
     while begin.saturating_elapsed() < timeout {
         match cache.snapshot(CACHE_PROGRESS_TIMEOUT) {
-            Ok(snapshot) => {
-                let scanned = scan_pd_meta_at_revision(config, prefixes, snapshot.revision).await?;
-                if snapshot.kvs != scanned.kvs {
-                    bail!(
-                        "PdMetaSnapshot differs from full etcd scan at revision {}: {}",
-                        snapshot.revision,
-                        diff_kvs(&snapshot.kvs, &scanned.kvs)
-                    );
-                }
-                return Ok(snapshot);
-            }
+            Ok(snapshot) => return Ok(snapshot),
             Err(err) => {
                 last_err = Some(format!("{err:?}"));
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -216,10 +320,26 @@ async fn wait_snapshot_matches_scan(
         }
     }
     bail!(
-        "PdMetaWatchCache did not become verifiable within {:?}, last error: {:?}",
+        "PdMetaWatchCache did not return a snapshot within {:?}, last error: {:?}",
         timeout,
         last_err
     );
+}
+
+async fn verify_snapshot_matches_scan(
+    snapshot: &PdMetaSnapshot,
+    config: &BackupConfig,
+    prefixes: &[Vec<u8>],
+) -> Result<()> {
+    let scanned = scan_pd_meta_at_revision(config, prefixes, snapshot.revision).await?;
+    if snapshot.kvs != scanned.kvs {
+        bail!(
+            "PdMetaSnapshot differs from full etcd scan at revision {}: {}",
+            snapshot.revision,
+            diff_kvs(&snapshot.kvs, &scanned.kvs)
+        );
+    }
+    Ok(())
 }
 
 async fn scan_pd_meta_at_revision(
@@ -374,7 +494,7 @@ struct PdServerGuard {
 }
 
 impl PdServerGuard {
-    fn new(security_conf: &SecurityConfig) -> Result<Self> {
+    fn new(security_conf: &SecurityConfig, port: u16) -> Result<Self> {
         let pd_bin = PathBuf::from(env::var(PD_BIN_ENV_KEY).context("env PD_BIN is not set")?);
         let temp_dir = tempfile::Builder::new()
             .prefix("pd_meta_watch_")
@@ -388,7 +508,7 @@ impl PdServerGuard {
             PdServerMode::Normal,
             pd_bin,
             temp_dir.path().to_owned(),
-            alloc_pd_port_base(),
+            port,
             0,
             PdScheduleConfig::default(),
             security_mgr,
@@ -423,10 +543,6 @@ impl Drop for PdServerGuard {
 }
 
 fn alloc_pd_port_base() -> u16 {
-    if let Ok(port) = env::var(PD_PORT_ENV_KEY) {
-        return port.parse().expect("PD_PORT must be a valid u16");
-    }
-
     let mut rng = rand::thread_rng();
     for _ in 0..1000 {
         let port = rng.gen_range(20_000..60_000);
