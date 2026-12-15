@@ -641,6 +641,8 @@ Why:
   `value_len`; forwarding iterators must delegate all three to their child.
   `value()` is reserved for callers that need the payload, since an encoded-row
   implementation may reconstruct that payload on demand.
+- Skip-scan probes count distinct keys before resolving MVCC versions or blobs.
+  A visible-row budget could read an arbitrarily long run of skipped keys.
 
 Why:
 
@@ -656,7 +658,7 @@ Why:
   directly and installs a replay scope only after the first miss.
   Synchronous SST and blob data reads can use resident IA segments,
   including local disk. Missing ranges return to the caller for async fill.
-- Repeat the same row `seek`, `rewind`, `set_range`, or `next` after a miss.
+- After a miss, repeat the same row navigation call, including `advance_to`.
   Initial positioning may replay the heap seek at the clamped start. Once
   scanning, resume the interrupted move or value read so skipped keys stay
   behind the cursor. Release only this scan's fills after each successful step.
@@ -1098,9 +1100,14 @@ Why:
 
 Fallback behavior:
 
-- If no remote compactor is configured, compaction runs locally.
+- `dfs.remote-compactor-addr` and periodic worker registrations independently
+  supply endpoints. Clearing the configured URL or deregistering a worker
+  removes only that source, even when both use the same URL. New work runs
+  locally when there are no endpoints.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
-- Temporary failures trigger retries with exponential backoff.
+- Temporary failures trigger retries with exponential backoff. Each retry
+  selects an eligible endpoint after its delay; changing the route does not
+  cancel a request already sent.
 - Non-permanent remote endpoints can be removed after repeated failures.
 - `CompactRunner`'s `num_compactors` limit applies to the spawned compaction
   task, regardless of whether that task executes remotely or falls back to local

@@ -930,6 +930,31 @@ fn test_row_iterator_releases_completed_cold_block_fills(
         let outside = kb.i_to_outer_key(if reversed { 23 } else { 0 });
         iter.seek_async(&outside).await.unwrap();
         check_scan(&mut iter, 11, 12);
+
+        // Probe across cold blocks without resolving hidden rows. A short
+        // budget must fall back to a seek exactly once, even across fills.
+        let boundary = kb.i_to_outer_key(if reversed { 12 } else { 11 });
+        for limit in [4, 11] {
+            let mut skip = snap.new_iterator(WRITE_CF, reversed, false, Some(20), false);
+            skip.rewind_async().await.unwrap();
+            skip.take_iter_stats();
+            let seeked = if outer_retry {
+                crate::table::with_not_ready_retry(|| skip.advance_to(&boundary, limit))
+                    .await
+                    .unwrap()
+            } else {
+                skip.advance_to_async(&boundary, limit).await.unwrap()
+            };
+            assert_eq!(seeked, limit == 4);
+            assert!(skip.valid());
+            assert_eq!(skip.key(), kb.i_to_outer_key(11));
+            // A reverse seek lands on the exclusive boundary before advancing.
+            let extra = if seeked { 1 + usize::from(reversed) } else { 0 };
+            assert_eq!(skip.iter_stats().keys, limit + extra);
+            assert!(!skip.met_newer_ts());
+            assert_eq!(skip.take_skipped_tombstones(), 0);
+            assert_eq!(file.live_fills.load(Relaxed), 0);
+        }
     });
 }
 

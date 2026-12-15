@@ -431,6 +431,11 @@ impl online_config::ConfigManager for ConfigManager {
     fn dispatch(&mut self, change: online_config::ConfigChange) -> online_config::Result<()> {
         self.0.write().unwrap().update(change)
     }
+
+    fn dry_run(&self, change: &online_config::ConfigChange) -> online_config::ConfigChange {
+        // Backup tasks and the soft limit refresh read the shared config.
+        change.clone()
+    }
 }
 
 #[derive(Clone)]

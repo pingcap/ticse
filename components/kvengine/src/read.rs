@@ -3369,6 +3369,7 @@ enum CursorState {
 #[derive(PartialEq)]
 enum ScanOp<'a> {
     Next,
+    AdvanceTo(Cow<'a, [u8]>, usize),
     Seek(Cow<'a, [u8]>),
     Rewind,
     SetRange(Bytes, Bytes),
@@ -3378,6 +3379,9 @@ impl ScanOp<'_> {
     fn into_owned(self) -> ScanOp<'static> {
         match self {
             Self::Next => ScanOp::Next,
+            Self::AdvanceTo(boundary, limit) => {
+                ScanOp::AdvanceTo(Cow::Owned(boundary.into_owned()), limit)
+            }
             Self::Seek(key) => ScanOp::Seek(Cow::Owned(key.into_owned())),
             Self::Rewind => ScanOp::Rewind,
             Self::SetRange(lower, upper) => ScanOp::SetRange(lower, upper),
@@ -3406,6 +3410,8 @@ struct ScanProgress {
 
 enum ScanStep {
     Position,
+    // Remaining distinct-key probes before falling back to a seek.
+    Probe(usize),
     NextKey,
     // Continue a published key in all-versions mode.
     NextVersion,
@@ -3535,6 +3541,24 @@ impl Iterator {
             .inspect_err(|_| self.invalidate_position())
     }
 
+    /// Advances within the current range to a raw outer-key boundary, inclusive
+    /// forward and exclusive backward. The boundary must use this snapshot's
+    /// keyspace. Probes at most `max_nexts` distinct keys before seeking, and
+    /// resolves visibility and values only on the remaining side. Returns
+    /// whether a seek was performed.
+    pub fn advance_to(&mut self, outer_boundary: &[u8], max_nexts: usize) -> table::Result<bool> {
+        self.navigate(ScanOp::AdvanceTo(Cow::Borrowed(outer_boundary), max_nexts))
+    }
+
+    /// Advances to a skip-scan boundary, filling missing data at each step.
+    pub async fn advance_to_async(
+        &mut self,
+        outer_boundary: &[u8],
+        max_nexts: usize,
+    ) -> table::Result<bool> {
+        table::with_not_ready_retry(|| self.advance_to(outer_boundary, max_nexts)).await
+    }
+
     fn update_item(&mut self) -> table::Result<()> {
         let mut val = self.inner.value();
         if val.is_blob_ref() {
@@ -3588,8 +3612,12 @@ impl Iterator {
             }
         }
         // A no-op at EOF must not invalidate range reuse or an unfinished seek.
-        if matches!(op, ScanOp::Next) && !self.valid() {
-            return Ok(false);
+        match &op {
+            ScanOp::Next if !self.valid() => return Ok(false),
+            ScanOp::AdvanceTo(boundary, _) if !self.valid() || !self.before_boundary(boundary) => {
+                return Ok(false);
+            }
+            _ => {}
         }
 
         let mut progress = self.begin_scan(&op);
@@ -3624,17 +3652,23 @@ impl Iterator {
 
     fn begin_scan(&self, op: &ScanOp<'_>) -> ScanProgress {
         match op {
-            ScanOp::Next => {
+            ScanOp::Next | ScanOp::AdvanceTo(..) => {
                 let CursorState::Positioned { write_checkpoint } = self.cursor_state else {
-                    unreachable!("next requires a positioned cursor")
+                    unreachable!("advancing requires a positioned cursor")
                 };
-                ScanProgress {
-                    step: if self.all_versions {
+                let (step, started) = if let ScanOp::AdvanceTo(_, limit) = op {
+                    (ScanStep::Probe(*limit), None)
+                } else {
+                    let step = if self.all_versions {
                         ScanStep::NextVersion
                     } else {
                         ScanStep::NextKey
-                    },
-                    started: Some(Instant::now()),
+                    };
+                    (step, Some(Instant::now()))
+                };
+                ScanProgress {
+                    step,
+                    started,
                     staged_range: None,
                     write_checkpoint,
                     did_seek: false,
@@ -3751,6 +3785,12 @@ impl Iterator {
     ) -> table::Result<ControlFlow<(), ScanStep>> {
         let next = match progress.step {
             ScanStep::Position => self.position(op, progress.staged_range.as_ref())?,
+            ScanStep::Probe(remaining) => {
+                let ScanOp::AdvanceTo(boundary, _) = op else {
+                    unreachable!()
+                };
+                self.probe_step(boundary, remaining, progress)?
+            }
             ScanStep::NextKey => {
                 self.inner.next_with_stats(&mut self.iter_stats)?;
                 ScanStep::CheckCurrent
@@ -3792,6 +3832,48 @@ impl Iterator {
             }
         };
         Ok(ControlFlow::Continue(next))
+    }
+
+    fn before_boundary(&self, outer_boundary: &[u8]) -> bool {
+        let boundary = InnerKey::from_outer_key(outer_boundary);
+        if self.reversed {
+            self.inner.key() >= boundary
+        } else {
+            self.inner.key() < boundary
+        }
+    }
+
+    fn probe_step(
+        &mut self,
+        outer_boundary: &[u8],
+        remaining: usize,
+        progress: &mut ScanProgress,
+    ) -> table::Result<ScanStep> {
+        if remaining > 0 {
+            // Count raw keys, even when every version is invisible. Only
+            // consume a probe after the whole heap has advanced.
+            self.inner.next_with_stats(&mut self.iter_stats)?;
+            if self.is_inner_key_over_bound(None) || !self.before_boundary(outer_boundary) {
+                return Ok(ScanStep::CheckCurrent);
+            }
+            return Ok(ScanStep::Probe(remaining - 1));
+        }
+
+        // Narrow the current range only on fallback. A cold seek must retry
+        // with the same bounds and write checkpoint, without probing again.
+        let boundary = InnerKey::from_outer_key(outer_boundary);
+        let (lower, upper) = self.inner_range(None);
+        progress.staged_range = Some(if self.reversed {
+            (lower.into(), upper.min(boundary).into())
+        } else {
+            (lower.max(boundary).into(), upper.into())
+        });
+        progress.write_checkpoint = self
+            .data
+            .get_writable_mem_table()
+            .get_write_completed_version();
+        progress.did_seek = true;
+        Ok(ScanStep::Position)
     }
 
     fn position(&mut self, op: &ScanOp<'_>, range: Option<&InnerRange>) -> table::Result<ScanStep> {

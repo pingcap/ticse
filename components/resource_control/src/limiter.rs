@@ -134,6 +134,13 @@ impl ReadLimiter {
         *guard = Some(fetcher);
     }
 
+    /// Returns whether turning on PD service limits needs a restart: CPU
+    /// throttling runs without the service-limit fetcher, which is started only
+    /// at startup.
+    pub fn pd_service_limit_needs_restart(&self) -> bool {
+        self.is_cpu_throttle_enabled() && self.service_limit_fetcher.read().unwrap().is_none()
+    }
+
     /// Hot-update the resident service_limit fetcher's configuration, if one is
     /// installed. Used by config subscription so a fetcher that started dormant
     /// (e.g. boot in tenant cap mode) picks up the current PD config before it
