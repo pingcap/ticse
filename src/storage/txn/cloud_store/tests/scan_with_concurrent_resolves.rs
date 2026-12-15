@@ -277,7 +277,7 @@ fn cursor(key: Option<Vec<u8>>, version: u64) -> Option<SourceCursor> {
 }
 
 fn assert_sources(iter: &read::Iterator, mut expected: Vec<Option<SourceCursor>>, case: Case) {
-    // MergeIterator swaps its children, so compare by key/version, not child order.
+    // The merge heap reorders its children as they advance. Compare by key/version.
     let mut actual = iter.source_cursors_for_test();
     actual.sort();
     expected.sort();

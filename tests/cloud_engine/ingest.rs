@@ -523,8 +523,7 @@ fn test_ingest_to_l0_triggers_compaction() {
     // T3: Third ingest to L1 (overlaps with L2). L1 can ingest normally,
     //       no compaction triggered. This step ensures L1 has files so next
     //       ingest will trigger L0.
-    // NOTE: Each SST must use a unique version to avoid triggering the
-    //       debug_assert in MergeIterator::fix(). See #3985 for details.
+    // The merge requires distinct versions for the same key across SSTs.
     // TODO: Add a test case for same-version ingest after #3985 is resolved.
     let sst_2_5 = write_sst(cluster, &data, 202);
     ingest_sst(cluster, nodes, &sst_2_5, target_key);
