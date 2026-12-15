@@ -3531,6 +3531,47 @@ impl Iterator {
         Ok(())
     }
 
+    /// Advances within the current range to a raw outer-key boundary, inclusive
+    /// forward and exclusive backward. The boundary must use this snapshot's
+    /// keyspace. Probes at most `max_nexts` distinct keys before seeking, and
+    /// resolves visibility and values only on the remaining side. Returns
+    /// whether a seek was performed. Discard the iterator on a read error.
+    #[maybe_async::both]
+    pub async fn advance_to(
+        &mut self,
+        outer_boundary: &[u8],
+        max_nexts: usize,
+    ) -> table::Result<bool> {
+        let boundary = InnerKey::from_outer_key(outer_boundary);
+        let reversed = self.reversed;
+        let before_boundary = |key: InnerKey<'_>| {
+            if reversed {
+                key >= boundary
+            } else {
+                key < boundary
+            }
+        };
+        if !self.valid() || !before_boundary(self.inner.key()) {
+            return Ok(false);
+        }
+        self.val = table::Value::new();
+        for _ in 0..max_nexts {
+            next!(self.inner, &mut self.iter_stats).await?;
+            if self.is_inner_key_over_bound() || !before_boundary(self.inner.key()) {
+                self.parse_item().await?;
+                return Ok(false);
+            }
+        }
+
+        let (mut lower, mut upper) = self.current_inner_range_owned();
+        if reversed {
+            upper = upper.min(OwnedInnerKey::from(boundary));
+        } else {
+            lower = lower.max(OwnedInnerKey::from(boundary));
+        }
+        self.set_inner_range((lower, upper)).await
+    }
+
     fn update_item(&mut self) {
         self.is_blob_value_record = false;
         self.key.truncate(self.data.keyspace_prefix_len());
@@ -3710,7 +3751,6 @@ impl Iterator {
     // set the new range of the iterator, it the range is monotonic, we can avoid
     // seek. return true if seek is performed.
     #[maybe_async::both]
-    #[allow(clippy::collapsible_else_if)]
     pub async fn set_range(
         &mut self,
         outer_lower_bound_include: Bytes,
@@ -3731,6 +3771,15 @@ impl Iterator {
                 InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
             )),
         );
+        self.set_inner_range(range).await
+    }
+
+    #[maybe_async::both]
+    #[allow(clippy::collapsible_else_if)]
+    async fn set_inner_range(
+        &mut self,
+        range: (OwnedInnerKey, OwnedInnerKey),
+    ) -> table::Result<bool> {
         let (inner_lower_bound, inner_upper_bound) = (range.0.as_ref(), range.1.as_ref());
         let mut seeked = false;
         // Sample completion before positioning any source. A batch that is still
