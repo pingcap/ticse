@@ -300,6 +300,7 @@ fn test_reject_commit_ts_column() {
         false,
         false,
         ScanRescheduleOptions::default(),
+        None,
     );
     let error = match result {
         Err(error) => error,

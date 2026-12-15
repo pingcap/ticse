@@ -408,9 +408,8 @@ impl TxnFileCommand {
         let mut end_key = prefix.to_vec();
         end_key.extend_from_slice(self.txn_file().biggest().deref());
         end_key.push(0);
-        let mut snap_iter = snap_access
-            .new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true)
-            .await;
+        let mut snap_iter =
+            snap_access.new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true);
         snap_iter
             .set_range(start_key.into(), end_key.into())
             .await?;
