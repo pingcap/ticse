@@ -2534,12 +2534,9 @@ fn test_online_packed_backup_batch_restores_directly_across_keyspaces(
         },
     };
 
-    use bytes::Buf;
     use cloud_encryption::MasterKey;
-    use futures::TryStreamExt;
     use native_br::{
         online_snapshot::pack_backups_from_online_snapshot_with_cfg,
-        packed_reader::{PackedBackupReader, PackedReaderConfig},
         packing::{PackBackupStep, PackConfig, ReportPackBackupStepTrait},
     };
     use test_pd_client::TestPdControlServer;
@@ -2749,30 +2746,7 @@ fn test_online_packed_backup_batch_restores_directly_across_keyspaces(
             if inspect_post_t {
                 manifest.set_backup_ts(inspection_ts);
             }
-            let reader = PackedBackupReader::new(
-                &manifest,
-                content_dfs.clone(),
-                MasterKey::new(&[]),
-                None,
-                PackedReaderConfig::default(),
-            )
-            .unwrap();
-            let rows = runtime.block_on(async {
-                let mut scan = reader.scan_range(&i_to_key(0), &i_to_key(72)).unwrap();
-                let mut rows = Vec::new();
-                while let Some(batch) = scan.try_next().await.unwrap() {
-                    let mut data = batch.into_bytes();
-                    while !data.is_empty() {
-                        let key_len = data.get_u32_le() as usize;
-                        let value_len = data.get_u32_le() as usize;
-                        rows.push((
-                            data.split_to(key_len).to_vec(),
-                            data.split_to(value_len).to_vec(),
-                        ));
-                    }
-                }
-                rows
-            });
+            let rows = read_online_pack_rows(&runtime, &manifest, content_dfs.clone(), &source, 72);
             let keyspace_id = manifest.keyspace_id;
             let end = if inspect_post_t { 72 } else { 64 };
             let expected = (0..end)
@@ -2839,6 +2813,67 @@ fn test_online_packed_backup_batch_restores_directly_across_keyspaces(
     drop(control);
     drop(content_dfs);
     dfs.oss.shutdown();
+}
+
+/// Reads the visible WRITE_CF rows from the manifest's shard files at its
+/// backup timestamp.
+fn read_online_pack_rows(
+    runtime: &Runtime,
+    manifest: &kvenginepb::PackedBackup,
+    dfs: Arc<dyn Dfs>,
+    source: &ServerCluster,
+    end: usize,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let work = TempDir::new().unwrap();
+    let pd = source.get_pd_client();
+    assert!(native_br::packing::can_restore_without_unpack(
+        manifest,
+        pd.get_cluster_id().unwrap(),
+        dfs.as_ref(),
+    ));
+    let cluster = restore_keyspace::BackupCluster::of_packed(
+        manifest,
+        work.path().to_owned(),
+        pd,
+        None,
+        dfs,
+        RestoreConfig::default_for_test(),
+        manifest.keyspace_id,
+        manifest.backup_ts,
+        Some(cloud_encryption::MasterKey::new(&[])),
+    )
+    .unwrap();
+    let engine = cluster.get_kvengine();
+    let prefix = ApiV2::get_keyspace_prefix_by_id(manifest.keyspace_id);
+    let key = gen_keyspace_key(manifest.keyspace_id);
+    let (start, end) = (key(0), key(end));
+    let mut shards: Vec<_> = manifest.get_shards().iter().collect();
+    shards.sort_by_key(|cs| cs.get_snapshot().get_outer_start());
+    let mut rows = Vec::new();
+    for cs in shards {
+        let shard = engine.get_shard(cs.shard_id).unwrap();
+        if shard.new_snap_access().has_unloaded_tables() {
+            engine
+                .load_unloaded_tables(cs.shard_id, cs.shard_ver, false)
+                .unwrap();
+        }
+        let snap = shard.new_snap_access();
+        runtime.block_on(async {
+            let mut iter = snap
+                .new_iterator_async(WRITE_CF, false, false, Some(manifest.backup_ts), false)
+                .await;
+            iter.seek_async(&start).await;
+            while iter.valid() && iter.key() < end.as_slice() {
+                let key = iter.key().strip_prefix(prefix.as_slice()).unwrap().to_vec();
+                let value = iter.val();
+                if !value.is_empty() {
+                    rows.push((key, value.to_vec()));
+                }
+                iter.next_async().await;
+            }
+        });
+    }
+    rows
 }
 
 #[rstest]
@@ -2922,6 +2957,19 @@ fn test_online_packed_backup_restores_blob_in_source_cluster(runtime: Runtime, m
                 .block_on(content_dfs.exist(canonical.clone(), canonical))
                 .unwrap()
         );
+    }
+
+    let rows = read_online_pack_rows(
+        &runtime,
+        &backup.packed_content,
+        content_dfs.clone(),
+        &cluster,
+        2048,
+    );
+    assert_eq!(rows.len(), 2048);
+    for (&key, value) in keys.iter().zip(&expected) {
+        assert_eq!(rows[key].0, i_to_key(key));
+        assert_eq!(&rows[key].1, value);
     }
 
     // Restore while the source remains online, without remapping Blob or SST IDs.

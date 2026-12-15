@@ -940,43 +940,7 @@ Why this matters:
 - Backup time windows are tight and WAL upload can lag.
 - Online chunk fetch prevents a restore gap at the newest epoch.
 
-<<<<<<< HEAD
 ### 13.4 Keyspace restore
-=======
-### 13.4 Offline packed-backup invariants
-
-Offline packed backup is a derivation of an existing backup. Eligibility must
-therefore be decided from the control-plane snapshot captured at the same backup
-boundary. Consulting live PD would mix states from different times. Pack
-eligibility and backup-detail visibility share the same rule: only keyspaces
-that were enabled at that boundary are included.
-
-The transformation follows a publish-after-complete model. Source backup
-objects remain immutable, derived engine files are materialized separately, and
-the manifest is published only after durable DFS history or the archive index
-fully covers the backup boundary. Online tail-WAL fallback is intentionally
-outside this path because it would restore a live-cluster dependency.
-
-Raw keyspace metadata retained in a packed manifest is immutable source
-provenance. It remains source-owned through copy and unpack, and must never be
-interpreted or written as destination PD state. Compatibility identity fields
-are views of the same source identity and must remain consistent with it.
-
-Online packed backup instead captures live leader snapshots for multiple
-keyspaces at one PD timestamp. A commit barrier covers all potential leader
-Stores before capture; membership is revalidated afterward, and changes
-invalidate the attempt. It captures concurrently across leader Stores,
-with serial batches within each Store. It resolves locks and flushes new files
-using online PD IDs into canonical cluster DFS paths. Each independently
-published manifest retains all typed file refs;
-callers must exclude concurrent DFS GC, and future GC must honor those refs.
-Restore skips unpack only when physical cluster, bucket, canonical paths, and
-complete snapshot references match local DFS. See the
-[native_br guide](components/native_br/MAINTAINER_GUIDE.md#online-packed-backup)
-for the source fencing and publication invariants.
-
-### 13.5 Keyspace restore
->>>>>>> 71740aa9b3 (native_br: support multi-keyspaces online pack backup (#6832))
 
 Keyspace restore is the most complex flow.
 It aligns backup shards to live region ranges and applies snapshots safely.

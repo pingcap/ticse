@@ -58,6 +58,7 @@ slog-global = { workspace = true }
 slog-term = { workspace = true }
 strum = { version = "0.20", features = ["derive"] }
 tempdir = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tikv = { workspace = true }
 tikv-client = { workspace = true }
@@ -71,7 +72,6 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 [dev-dependencies]
 proptest = { workspace = true }
 rand = { workspace = true }
-tempfile = { workspace = true }
 test_cloud_server = { workspace = true }
 test_pd_client = { workspace = true }
 test_util = { workspace = true }

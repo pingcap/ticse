@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{StreamExt, TryStreamExt};
@@ -82,7 +82,7 @@ fn frame_header(shard_id: u64, status: StatusCode, len: usize) -> Bytes {
 impl StatusServer {
     pub(super) async fn capture_online_snapshot_batch(
         req: Request<Body>,
-        ctx: StatusContext,
+        ctx: Arc<StatusContext>,
     ) -> hyper::Result<Response<Body>> {
         let mut body = req.into_body();
         let mut data = BytesMut::new();

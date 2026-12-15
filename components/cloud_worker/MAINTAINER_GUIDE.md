@@ -878,13 +878,6 @@ caller that needs temporary remote durability updates each TiKV through
 `POST /config`, polls each TiKV's `GET /rfengine/dfs_worker`, calls the ordinary
 instant-backup API, and restores the initial configuration afterwards.
 
-<<<<<<< HEAD
-=======
-`GET /api/v1/x/backups?load_details=true` derives keyspace details from
-backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
-records that cannot be parsed are omitted, and each backup's details reports
-their number as `skipped_keyspace_count`.
-
 `PUT /api/v1/x/task/pack_backup/<id>?pack_mode=online_snapshot` accepts a JSON
 body containing `{"keyspaces":["ks1","ks2"]}` so thousand-keyspace requests do
 not depend on URI length limits. Parameters are parsed from the query first.
@@ -936,7 +929,6 @@ once and transfers the validated manifest into restore without cloning or
 rechecking its file references. Scheduling DFS GC separately from online packing
 is the caller's responsibility.
 
->>>>>>> 71740aa9b3 (native_br: support multi-keyspaces online pack backup (#6832))
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
 

@@ -1204,7 +1204,7 @@ impl StatusServer {
     }
 
     async fn capture_online_snapshot_region(
-        ctx: StatusContext,
+        ctx: Arc<StatusContext>,
         request: OnlineSnapshotShardRequest,
         branch_ts: u64,
     ) -> hyper::Result<Response<Body>> {
