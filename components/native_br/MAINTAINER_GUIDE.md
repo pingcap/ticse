@@ -246,12 +246,25 @@ Key design choices:
 - **Backup_ts from PD**: The backup timestamp is anchored on PD's TSO
   so all stores share a consistent time boundary.
 - **GC protection follows the entry point**:
-  - `backup_cluster` advances the shared native-BR service safepoint only after
-    a successful backup.
-  - A periodic `BackupWorker` attempts to pin that shared service at
-    initialization and advances it after successful batches. When periodic
-    backup is disabled, instant requests do not manage the shared service
-    safepoint.
+  - One backup owner writes the shared `"native_br"` ID via `SetGlobalGCBarrier`.
+    gRPC UNIMPLEMENTED or an incompatible version response selects the legacy
+    service safe point path. An older Nextgen PD can also select that path for
+    initialization by rejecting the automatic timestamp (`0`) as behind the
+    transaction safe point.
+  - `backup_cluster` and the periodic `BackupWorker` pin protection before
+    capture and require `backup_ts` to reach the pinned timestamp. The worker
+    refreshes the pin after half its TTL, including before delayed capture.
+    Protected captures check the conservative lease deadline before publishing
+    `.meta` (`ClusterBackupMeta.safe_ts` keeps its existing `get_gc_safe_point`
+    semantics).
+  - Explicit advancement follows the metadata write. An unsafe rejection fails
+    the backup, logs the `.meta` path, preserves the previous successful backup
+    state, and prompts the owner to re-pin. The `.meta` remains in DFS. Uncertain
+    renewal errors also keep `.meta` durable in case PD already advanced the
+    barrier. The owner retries the explicit timestamp even after the last
+    confirmed lease expires.
+  - With `periodic_backup_interval == 0`, instant worker requests skip shared
+    GC barrier management.
 - **Incremental keyspace meta**: PD keyspace metadata is backed up
   incrementally by revision to avoid full scans and preserve history.
 
@@ -383,14 +396,14 @@ conflicting references.
 
 `pack_backups_from_online_snapshot_with_cfg` captures ENABLED non-default
 keyspaces at one live-PD timestamp without lightweight backups or WAL replay.
-Online pack and online snapshot restore allocate their timestamp with
-`PdClient::get_tso()` from the default TSO group.
+Online pack and online snapshot restore require `GetMinTS` and select the minimum
+timestamp across TSO groups. Concurrent attempts can select the same timestamp.
 Boundary preparation, scheduling-guard installation, and operator drain run
 concurrently across keyspaces before selecting the shared timestamp. The final
 pre-T Region scan supplies both the version baseline and initial capture targets;
-only operator waits and uncovered-range retries require another scan. GC
-safe-point leases then protect all sources until publication completes. Lease
-validity is bounded by the acknowledged RPC start plus TTL. Renewal errors retry
+only operator waits and uncovered-range retries require another scan. Each
+source registers the shared backup timestamp as its service GC safe point
+before capture and renews it through publication. Lease validity is bounded by the acknowledged RPC start plus TTL. Renewal errors retry
 within that deadline; expiry or an unsafe safepoint is terminal even if a later
 renewal succeeds. Source scheduling guards fence capture. Keyspace and Store
 barrier preparation, initial GC-lease acquisition, topology scans, and retry
@@ -437,7 +450,7 @@ flushed before publication. The resolver enforces its deadline while joining
 shard tasks and aborts and drains them on failure before engine/cache teardown;
 an in-progress synchronous operation may extend that drain past the deadline.
 Each keyspace publishes its independent manifest at
-`packed_backup/online/<keyspace_id>/<backup_ts:020>-<attempt_uuid>.packed.meta` under the DFS
+`packed_backup/online/<manual|scheduled>/<keyspace_id>/<backup_ts:020>-<attempt_uuid>.packed.meta` under the DFS
 prefix. The filename uses the full shared PD TSO, so keyspace-local listings
 sort by backup time. The attempt UUID also owns the GC leases, isolating cleanup
 and publication across concurrent attempts. Its `safe_ts` equals `backup_ts` and
@@ -531,15 +544,12 @@ schema preparation, and encryption-config synchronization.
 
 ### Store startup and the backup timestamp
 
-`storage.check_backup_ts` must stay enabled. A Store seeds `latest_backup_ts`
-from the default PD TSO group before registering with PD and serving requests. If
-it obtains that TSO after the worker allocates `T = backup_ts`, its initial
-watermark already exceeds T. For example, a normal 2PC primary commit on that
-Store must then have `commit_ts > T`. A Store first listed after T could also
-have obtained its startup TSO before T and registered later. To assess a
-completeness risk in that case, trace whether it could become leader for a
-source Region under the scheduling guard and decide a transaction at or below
-T after the relevant capture.
+`storage.check_backup_ts` must stay enabled. The Store seeds `latest_backup_ts`
+during initialization. After PD acknowledges `put_store` and before starting
+Raft, `Node::start` advances it with a fresh default-group TSO. Online pack
+reads the cross-group minimum `T = backup_ts` before scanning Store membership.
+A Store that registers after the scan therefore starts serving with a commit
+lower bound greater than T, including when it later becomes a Region leader.
 [TikvServer::new](../cloud_server/src/tikv_server.rs) ·
 [ConcurrencyManager::new_with_config](../concurrency_manager/src/lib.rs) ·
 [Node::start](../cloud_server/src/node.rs) ·
@@ -754,19 +764,21 @@ Lock resolution has these paths:
   native_br prioritizes restored user-visible data plus a clean LOCK CF.
 
 Transaction status checks are expensive and cached:
-- `TxnStatus` caches commit_ts per transaction using a DashMap.
-  The cache key stays at `start_ts`: it stores transaction outcome only,
-  not the final write shape of each scanned lock.
-- It reads primary lock and writes using `CloudReader` on snapshots.
-- For async commit, it inspects secondary locks to compute commit_ts.
+- Ordinary pessimistic locks that never reached prewrite are deleted without
+  looking up the primary or writing an MVCC record, as in online commit.
+  Ordinary and txn-file prewrites for one `start_ts` share a primary. A
+  `OnceCell` keyed by `start_ts` shares its lookup across shards and caches
+  the outcome on success. A failed lookup can be retried.
+- With a still-locked async primary, a secondary's recorded commit or rollback
+  determines the outcome. A 2PC prewrite or a missing secondary record leaves
+  the search open. Only a complete set of async prewrites allows restore to
+  infer the commit timestamp from the maximum `min_commit_ts`.
 
 Committed-lock materialization for ordinary `txn_types::Lock` values is a
 separate step from status lookup:
 - Once restore proves a lock is committed, it must still validate
   `commit_ts > start_ts` and `commit_ts >= min_commit_ts`.
 - Restore mirrors online commit semantics for the final write record.
-  In particular, a committed leftover pessimistic lock is restored as
-  `WriteType::Lock`, not rejected or silently dropped.
 - Restore also preserves the commit metadata that still matters offline:
   `last_change_ts`, `versions_to_last_change`, `txn_source`, and the
   overlapped-rollback marker when the lock already recorded that `commit_ts`.

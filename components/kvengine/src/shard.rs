@@ -10,7 +10,7 @@ use std::{
     iter::Iterator,
     ops::Deref,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
     },
     time::Duration,
@@ -3988,7 +3988,6 @@ impl fmt::Debug for ShardData {
             .field("schema_version", &self.schema_version)
             .field("restore_version", &self.restore_version)
             .field("schema_file", &self.schema_file_id())
-            .field("columnar_table_ids", &self.columnar_table_ids)
             .finish()
     }
 }
@@ -5069,9 +5068,20 @@ impl LevelHandler {
     }
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone)]
 pub struct Properties {
     m: Arc<RwLock<HashMap<String, Bytes>>>,
+}
+
+impl fmt::Debug for Properties {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Keep formatting non-blocking, as with RwLock's Debug implementation.
+        match self.m.try_read() {
+            Ok(m) => fmt::Debug::fmt(&*m, f),
+            Err(TryLockError::Poisoned(err)) => fmt::Debug::fmt(&*err.into_inner(), f),
+            Err(TryLockError::WouldBlock) => f.write_str("<locked>"),
+        }
+    }
 }
 
 impl Properties {
@@ -6529,6 +6539,22 @@ mod tests {
         assert!(del_prefix.prefixes.contains(&"1111-01".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-10".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-21".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn test_properties_debug_prints_map_without_lock_details() {
+        let properties = Properties::new();
+        assert_eq!(format!("{:?}", properties), "{}");
+
+        properties.set(TERM_KEY, b"term-value");
+        assert_eq!(format!("{:?}", properties), r#"{"term": b"term-value"}"#);
+    }
+
+    #[test]
+    fn test_properties_debug_does_not_wait_for_write_lock() {
+        let properties = Properties::new();
+        let _guard = properties.m.write().unwrap();
+        assert_eq!(format!("{:?}", properties), "<locked>");
     }
 
     #[test]

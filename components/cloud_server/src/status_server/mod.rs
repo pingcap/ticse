@@ -1074,12 +1074,15 @@ impl StatusServer {
                     format!("failed to update max_ts: {err:?}"),
                 ));
             }
-            ctx.concurrency_manager.replace_backup_ts(branch_ts.into());
+            // A primary can commit at its marker. Drain markers through the
+            // inclusive snapshot timestamp and admit commits from its successor.
+            let min_commit_ts = TimeStamp::new(branch_ts).next();
+            ctx.concurrency_manager.replace_backup_ts(min_commit_ts);
             let wait_start = Instant::now_coarse();
             let complete = ctx
                 .concurrency_manager
                 .wait_old_backup_ts_released(
-                    branch_ts.into(),
+                    min_commit_ts,
                     wait_timeout,
                     ttl,
                     BACKUP_TS_WAIT_RETRY_INTERVAL,
@@ -1828,10 +1831,11 @@ impl StatusServer {
         files_with_type
     }
 
-    async fn add_remote_compactor(
+    async fn update_remote_compactor_registration(
         req: Request<Body>,
-        comp_client: &kvengine::CompactionClient,
+        engine: &kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
+        let deregister = req.method() == Method::DELETE;
         let mut body = Vec::new();
         req.into_body()
             .try_for_each(|bytes| {
@@ -1841,7 +1845,11 @@ impl StatusServer {
             .await?;
         Ok(match String::from_utf8(body) {
             Ok(remote_url) => {
-                comp_client.add_remote_compactor(remote_url);
+                if deregister {
+                    engine.deregister_remote_compactor(&remote_url);
+                } else {
+                    engine.register_remote_compactor(remote_url);
+                }
                 let mut resp = Response::default();
                 *resp.status_mut() = StatusCode::OK;
                 resp
@@ -4614,7 +4622,10 @@ impl StatusServer {
                                 Self::restore_shard(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
-                                Self::add_remote_compactor(req, &ctx.kvengine.comp_client).await
+                                Self::update_remote_compactor_registration(req, &ctx.kvengine).await
+                            }
+                            (Method::DELETE, "/kvengine/compactor") => {
+                                Self::update_remote_compactor_registration(req, &ctx.kvengine).await
                             }
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
                                 Self::ingest_files(req, ctx).await

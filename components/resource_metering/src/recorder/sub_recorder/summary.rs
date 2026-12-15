@@ -7,7 +7,7 @@ use collections::HashMap;
 use tikv_util::sys::thread::Pid;
 
 use crate::{
-    RawRecords, TagInfos, io_collection_config,
+    RawRecords, ReadCpuTag, TagInfos, io_collection_config,
     recorder::{
         SubRecorder,
         localstorage::{LocalStorage, STORAGE},
@@ -111,8 +111,10 @@ impl SubRecorder for SummaryRecorder {
         thread_stores: &mut HashMap<Pid, LocalStorage>,
     ) {
         thread_stores.iter_mut().for_each(|(_, ls)| {
-            let summary = { std::mem::take(&mut *ls.summary_records.lock().unwrap()) };
-            for (k, v) in summary {
+            for (k, v) in {
+                let mut summary_records = ls.summary_records.lock().unwrap();
+                std::mem::take(&mut *summary_records)
+            } {
                 records
                     .records
                     .entry(TagInfos::from_summary_key(k))
@@ -127,10 +129,10 @@ impl SubRecorder for SummaryRecorder {
                 if !t.extra_attachment().is_empty() {
                     let s = ls.summary_cur_record.take_and_reset();
                     if !s.is_empty() {
-                        let tag = if t.raw_key_ranges().is_empty() {
+                        let tag = if matches!(t.read_cpu_tag(), ReadCpuTag::Excluded) {
                             t
                         } else {
-                            TagInfos::from_summary_key(t.summary_key())
+                            TagInfos::from_summary_key(t.summary_key.clone())
                         };
                         records.records.entry(tag).or_default().merge_summary(&s);
                     }
@@ -186,13 +188,21 @@ mod tests {
         let mut raw = RawRecords::default();
         recorder.resume(&mut raw, &mut stores);
 
+        let new_span = |start: Box<[u8]>, end: Box<[u8]>| {
+            factory.new_tag_from_infos(TagInfos::from_rpc_context_with_read_cpu_tag(
+                &ctx,
+                ReadCpuTag::Span(start, end),
+            ))
+        };
         for index in 0..=MAX_SUMMARY_RECORDS_LEN {
-            let key = index.to_be_bytes().to_vec();
-            let tag = factory.new_tag_with_key_ranges(&ctx, vec![(key.clone(), key)]);
+            let tag = new_span(
+                Box::new(index.to_be_bytes()),
+                Box::new((index + 1).to_be_bytes()),
+            );
             let _guard = tag.attach();
             record_read_keys(1);
         }
-        let inflight = factory.new_tag_with_key_ranges(&ctx, vec![(vec![0], vec![1])]);
+        let inflight = new_span(Box::new([0]), Box::new([1]));
         let _guard = inflight.attach();
         record_read_keys(2);
         recorder.collect(&mut raw, &mut stores);
@@ -203,9 +213,9 @@ mod tests {
         assert_eq!(raw.records[&key].read_keys, total_reads);
 
         for (range, cpu_ms) in [((vec![0], vec![1]), 30), ((vec![1], vec![2]), 12)] {
-            let cpu_tag = Arc::new(TagInfos::from_rpc_context_with_key_ranges(
+            let cpu_tag = Arc::new(TagInfos::from_rpc_context_with_read_cpu_tag(
                 &ctx,
-                vec![range],
+                ReadCpuTag::Span(range.0.into(), range.1.into()),
             ));
             raw.records
                 .entry(cpu_tag)
@@ -219,7 +229,7 @@ mod tests {
         assert_eq!(group_total.unified_read_cpu_time, 42);
 
         let attached = storage.attached_tag.load_full().unwrap();
-        assert!(!attached.raw_key_ranges().is_empty());
+        assert!(matches!(attached.read_cpu_tag(), ReadCpuTag::Span(..)));
         raw.records.clear();
         recorder.collect(&mut raw, &mut stores);
         assert!(raw.records.is_empty());

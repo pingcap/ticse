@@ -1243,30 +1243,29 @@ PD tasks issued by rfstore.
 - Safe ts updates and sync region queries.
 
 GC state synchronization.
-- `raftstore.enable-watch-gc-states` is startup-only and defaults off; Starter
-  opts in. When enabled, one store-owned task publishes Watch updates in order.
-  All failures retry Watch, including unsupported-API errors, to avoid an
-  unexpected increase in PD load from full polling. With the flag off, the
-  original GetAll -> Legacy v1/v2 path remains intact.
-- Disconnection retains the readable cache. The first valid response, even an
-  empty one, clears historical entries before rebuilding the cache. Missing
-  scopes use zero until their states arrive; see kvengine's
+
+- `raftstore.enable-watch-gc-states` is startup-only and defaults off. Starter
+  opts in. When enabled, one [Watch task](src/store/worker/gc_states.rs) per
+  store applies updates in order and retries Watch with backoff on all errors.
+  When disabled, the store polls GetAll with the legacy v1/v2 fallback.
+- Each subscription delivers only live changes. CSE retains its cache across
+  reconnects. A missed update can delay reclamation until PD publishes another
+  update for that scope. Missing scopes use zero. See kvengine's
   [safe point rules](../kvengine/MAINTAINER_GUIDE.md#154-safe-point-integration).
-- Retries use exponential backoff with jitter. Failure history resets only after
-  an accepted stream has remained stable, including silent time, so short-lived
-  streams cannot repeatedly trigger full initial loads at the shortest delay.
-- Store shutdown synchronously releases the subscription and retry timer even
-  if the executor has stopped. An in-progress synchronous cache update can delay
-  shutdown. See the [Watch task](src/store/worker/gc_states.rs) for ownership and
-  retry details.
+- `tikv_gc_states_active_watches` counts a subscription after its first valid
+  response. It can stay at zero while a healthy stream waits for a GC update.
 
 Watch compatibility and limitations.
-- PD must support Watch before enabling the option. Before downgrading PD to a
-  version without Watch, disable the flag and restart CSE or roll CSE back first.
-  Switching Starter to full polling requires PD-load evaluation.
-- PD does not yet publish all keyspace lifecycle changes. Deleted/disabled
-  entries may stay cached, and new ordinary unified-GC keyspaces may remain at
-  zero until reconnection. Runtime GC-mode changes are unsupported.
+
+- Watch requires NextGen PD with incremental `WatchGCStates` support. Enable it
+  only in deployments where every keyspace uses keyspace-level GC. PD publishes
+  unified GC updates under the null scope, so a cold store can keep using zero
+  for a legacy unified keyspace indefinitely. Before downgrading to a PD without
+  Watch support, disable Watch and restart CSE. Evaluate the extra polling load
+  on PD before switching Starter.
+- With the default `gc-state-cache-warmup-concurrency = 0`, PD omits keyspace
+  removal events even on a healthy stream. A deleted keyspace can stay in the
+  cache until CSE restarts. Runtime GC-mode changes are unsupported.
 
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.

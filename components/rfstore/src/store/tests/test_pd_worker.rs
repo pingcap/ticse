@@ -550,7 +550,7 @@ fn test_gc_watch_streams_without_polling() {
 }
 
 #[test]
-fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
+fn test_gc_watch_reconnect_retains_scopes_until_updated_or_removed() {
     let _guard = GC_SAFE_POINT_METRICS_TEST_LOCK.lock().unwrap();
     let pd = Arc::new(WatchPdClient::new());
     let first = pd.stream();
@@ -564,7 +564,7 @@ fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
     );
     let engine = &suite.engines.kv;
 
-    // Initial state is split: null does not determine default's GC mode.
+    // Default is unknown until its own state arrives.
     first
         .unbounded_send(Ok(vec![
             watch_upsert(NULL_KEYSPACE_ID, 90),
@@ -581,32 +581,32 @@ fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
         .unwrap();
     wait_for_gc(|| engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner() == 10);
 
-    // EOF and a new stream handle retain history until the first valid response.
     drop(first);
     wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 2);
+    // A newly registered watch can stay silent. It keeps serving cached points.
+    suite.assert_gc_tick_does_not_poll(&pd);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 20);
+
+    // The first update after reconnect only affects the keyspace it names.
+    next.unbounded_send(Ok(vec![watch_upsert(2, 30)])).unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(2).into_inner() == 30);
     assert_eq!(engine.get_gc_safe_point(1).into_inner(), 20);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
         10
     );
-    next.unbounded_send(Ok(vec![watch_upsert(NULL_KEYSPACE_ID, 100)]))
-        .unwrap();
-    wait_for_gc(|| engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner() == 100);
-    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
-    assert_eq!(
-        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
-        0
-    );
 
-    // Default remains conservative during split reinitialization, then recovers.
-    next.unbounded_send(Ok(vec![watch_upsert(DEFAULT_KEYSPACE_ID, 10)]))
+    next.unbounded_send(Ok(vec![watch_upsert(1, 40)])).unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(1).into_inner() == 40);
+    next.unbounded_send(Ok(vec![txn_types::GcStateChange::Removed(1)]))
         .unwrap();
-    wait_for_gc(|| engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner() == 10);
+    wait_for_gc(|| engine.get_gc_safe_point(1).into_inner() == 0);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 30);
     suite.assert_gc_tick_does_not_poll(&pd);
 }
 
 #[test]
-fn test_gc_watch_empty_first_response_clears_retained_cache() {
+fn test_gc_watch_empty_first_response_keeps_retained_cache() {
     let pd = Arc::new(WatchPdClient::new());
     let first = pd.stream();
     let invalid = pd.stream();
@@ -628,11 +628,10 @@ fn test_gc_watch_empty_first_response_clears_retained_cache() {
     wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 3);
     assert_eq!(engine.get_gc_safe_point(1).into_inner(), 20);
 
-    // A valid empty initialization accepts the subscription and removes history.
     empty.unbounded_send(Ok(vec![])).unwrap();
-    wait_for_gc(|| engine.gc_states_cache_len() == 0);
     empty.unbounded_send(Ok(vec![watch_upsert(2, 30)])).unwrap();
     wait_for_gc(|| engine.get_gc_safe_point(2).into_inner() == 30);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 20);
     assert_eq!(pd.watch_calls.load(Ordering::SeqCst), 3);
     assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
 }
@@ -806,7 +805,7 @@ pub(crate) fn deliver_region_stats(
     use kvproto::pdpb::QueryKind;
     use pd_client::BucketMeta;
     use raftstore::store::{FlowStatistics, ReadStats, WriteStats};
-    use resource_metering::{RawRecord, RawRecords, TagInfos, ThreadPoolType};
+    use resource_metering::{RawRecord, RawRecords, ReadCpuTag, TagInfos, ThreadPoolType};
     use tikv_util::worker::Runnable;
 
     let mut read_stats = ReadStats::default();
@@ -845,7 +844,7 @@ pub(crate) fn deliver_region_stats(
                 store_id,
                 peer.region_id,
                 peer.peer_id,
-                vec![(b"a".to_vec(), b"z".to_vec())],
+                ReadCpuTag::Span(b"a".as_slice().into(), b"z".as_slice().into()),
                 Arc::default(),
             ));
             raw_records.records.insert(tag, record);

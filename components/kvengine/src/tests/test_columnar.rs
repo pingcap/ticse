@@ -457,9 +457,7 @@ fn test_columnar_rebuild_versions_shared_file_clear(#[case] allow_fallback_local
     let clear = env.major(vec![30]).unwrap();
     for (url, hits, handle) in workers {
         assert_eq!(hits.load(Ordering::Relaxed), 1);
-        env.engine
-            .comp_client
-            .delete_remote_compactor(&crate::compaction::RemoteCompactor::new(url, false));
+        assert!(env.engine.comp_client.remove_registered_compactor(&url));
         handle.abort();
     }
     env.apply(clear);

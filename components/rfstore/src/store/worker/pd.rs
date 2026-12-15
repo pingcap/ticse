@@ -4243,11 +4243,9 @@ mod tests {
     fn hot_read_stats(peer: RegionPeerId) -> ReadStats {
         let mut read_stats = ReadStats::with_sample_num(2);
         for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
-            read_stats.add_query_num(
-                peer,
-                util::build_key_range(start, end, false),
-                pdpb::QueryKind::Get,
-            );
+            read_stats.add_sampled_queries(peer, pdpb::QueryKind::Get, std::iter::once(()), |_| {
+                util::build_key_range(start, end, false)
+            });
         }
         read_stats
             .region_infos
@@ -4677,7 +4675,10 @@ mod tests {
                     runner.store_id,
                     region_id,
                     peer_id,
-                    vec![(b"a".to_vec(), b"z".to_vec())],
+                    resource_metering::ReadCpuTag::Span(
+                        b"a".as_slice().into(),
+                        b"z".as_slice().into(),
+                    ),
                     Arc::default(),
                 ))
             };
@@ -5351,12 +5352,12 @@ mod tests {
         let label = "<unknown_810001>";
 
         for include_null in [false, true] {
-            for (points, expected) in [
-                (vec![(810_001, 11)], vec![label]),
-                (vec![(810_001, 11), (0, 0)], vec![label]),
-                (vec![(810_001, 11), (0, 0), (0xFFFFFE, 0)], vec![]),
-                (vec![(810_001, 11), (0, 0)], vec![label]),
-                (vec![], vec![]),
+            for (points, removed, expected) in [
+                (vec![(810_001, 11)], vec![], vec![label]),
+                (vec![(810_001, 11), (0, 0)], vec![], vec![label]),
+                (vec![(810_001, 11), (0, 0), (0xFFFFFE, 0)], vec![], vec![]),
+                (vec![(810_001, 11), (0, 0)], vec![0xFFFFFE], vec![label]),
+                (vec![], vec![810_001, 0], vec![]),
             ] {
                 let mut points = points;
                 if include_null {
@@ -5364,12 +5365,13 @@ mod tests {
                 }
                 let states = metric_gc_states(&points);
                 if let Some(engine) = &engine {
+                    use txn_types::GcStateChange::{Removed, Upsert};
+
                     engine.apply_gc_states_changes(
-                        true,
-                        states
-                            .keyspace_gc_states
-                            .into_values()
-                            .map(txn_types::GcStateChange::Upsert)
+                        removed
+                            .into_iter()
+                            .map(Removed)
+                            .chain(states.keyspace_gc_states.into_values().map(Upsert))
                             .collect(),
                     );
                     update_watched_gc_safe_point_metrics(engine, &storage, 123, 2, &reported);
@@ -5453,7 +5455,6 @@ mod tests {
         let states = metric_gc_states(&points);
         if let Some(engine) = &engine {
             engine.apply_gc_states_changes(
-                true,
                 states
                     .keyspace_gc_states
                     .values()
@@ -5548,7 +5549,6 @@ mod tests {
         for count_threshold in [0, 1] {
             let states = metric_gc_states(&[(NULL_KEYSPACE_ID, 99), (0xFFFFFE, 42)]);
             engine.apply_gc_states_changes(
-                true,
                 states
                     .keyspace_gc_states
                     .into_values()
@@ -5566,7 +5566,6 @@ mod tests {
 
             let states = metric_gc_states(&[(NULL_KEYSPACE_ID, 0), (0xFFFFFE, 0)]);
             engine.apply_gc_states_changes(
-                false,
                 states
                     .keyspace_gc_states
                     .into_values()
@@ -5585,7 +5584,6 @@ mod tests {
 
             let states = metric_gc_states(&[(0xFFFFFE, 43)]);
             engine.apply_gc_states_changes(
-                false,
                 states
                     .keyspace_gc_states
                     .into_values()
@@ -5600,8 +5598,7 @@ mod tests {
                 &reported,
             );
             assert_eq!(metric.with_label_values(&["SYSTEM"]).get(), 43);
-            engine
-                .apply_gc_states_changes(false, vec![Removed(0xFFFFFE), Removed(NULL_KEYSPACE_ID)]);
+            engine.apply_gc_states_changes(vec![Removed(0xFFFFFE), Removed(NULL_KEYSPACE_ID)]);
             update_watched_gc_safe_point_metrics(
                 &engine,
                 &storage,

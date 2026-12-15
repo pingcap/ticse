@@ -280,6 +280,8 @@ impl Initializer {
         if self.downstream_state.load() == DownstreamState::Stopped {
             return on_cancel();
         }
+        // TODO: Before enabling CDC with IA, handle cold reads in both the
+        // timestamp filter's SST probe and the incremental scan.
         let filter_by_ts = self.ts_filter_is_helpful(&snap.snap, &start_key, &end_key);
 
         let upper_boundary = if end_key.as_encoded().is_empty() {
