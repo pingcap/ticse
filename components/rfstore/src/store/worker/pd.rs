@@ -4243,11 +4243,9 @@ mod tests {
     fn hot_read_stats(peer: RegionPeerId) -> ReadStats {
         let mut read_stats = ReadStats::with_sample_num(2);
         for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
-            read_stats.add_query_num(
-                peer,
-                util::build_key_range(start, end, false),
-                pdpb::QueryKind::Get,
-            );
+            read_stats.add_sampled_queries(peer, pdpb::QueryKind::Get, std::iter::once(()), |_| {
+                util::build_key_range(start, end, false)
+            });
         }
         read_stats
             .region_infos
@@ -4677,7 +4675,10 @@ mod tests {
                     runner.store_id,
                     region_id,
                     peer_id,
-                    vec![(b"a".to_vec(), b"z".to_vec())],
+                    resource_metering::ReadCpuTag::Span(
+                        b"a".as_slice().into(),
+                        b"z".as_slice().into(),
+                    ),
                     Arc::default(),
                 ))
             };

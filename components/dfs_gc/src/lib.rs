@@ -939,7 +939,8 @@ mod tests {
     fn test_only_online_pack_manifests_protect_files_in_gc_and_verification() {
         let mut dfs = TestDfs::default();
         for (id, path) in [
-            (10, "online/1/snapshot.packed.meta"),
+            (11, "online/manual/1/snapshot.packed.meta"),
+            (12, "online/scheduled/1/snapshot.packed.meta"),
             (20, "native/backup/tenant/snapshot.packed.meta"),
         ] {
             let key = dfs.file_key(id, FileType::Sst);
@@ -965,8 +966,8 @@ mod tests {
         let dfs = Arc::new(dfs);
         let pd = Arc::new(TestPd::default());
         let report = verify_gc(pd.clone(), dfs.clone()).unwrap();
-        assert_eq!(report.packed_backup_referenced_files, 1);
-        assert_eq!(report.checked_files, 1);
+        assert_eq!(report.packed_backup_referenced_files, 2);
+        assert_eq!(report.checked_files, 2);
         let dir = tempfile::tempdir().unwrap();
         run_gc(
             pd,
