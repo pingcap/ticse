@@ -1201,6 +1201,86 @@ fn test_dump_snapshot_skips_shared_lock_wrapper() {
 }
 
 #[test]
+fn test_columnar_rebuild_after_split_at_int_row_successor() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.read_columnar = true;
+    });
+    let dfs = cluster.get_dfs().unwrap();
+    let (keyspace_id, tables) = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
+    let table_id = tables[1];
+    let key = |i| gen_row_key(keyspace_id, table_id, i);
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    client.put_kv(1..21, key, |i| gen_row_val(&ctx, i));
+
+    // Share a row SST across the split at TiDB's Key.Next() boundary.
+    let parent = client.get_region_id(&key(10));
+    cluster.flush_memtable(parent).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(parent, Duration::from_secs(10)));
+    let mut split = key(10);
+    split.push(0);
+    client.split(&split);
+    cluster.wait_keys_split(&key(10), &key(11));
+
+    // Enable columnar after the split so each shard rebuilds its own rows.
+    let schema: Schema = build_columnar_schema_buf(table_id).into();
+    let schema_file_id = 100;
+    let file = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    dfs.get_runtime()
+        .block_on(dfs.create(schema_file_id, file.into(), opts))
+        .unwrap();
+    let engine = cluster.get_kvengine(node_id);
+    let addr = cluster.status_addr(node_id);
+    let ts = client.get_ts().into_inner();
+    for first in [1, 11] {
+        let region = client.get_region_id(&key(first));
+        must_wait(
+            || {
+                dfs.get_runtime().block_on(send_schema_file_request(
+                    &addr,
+                    keyspace_id,
+                    schema_file_id,
+                ));
+                engine
+                    .get_shard(region)
+                    .unwrap()
+                    .get_columnar_table_ids()
+                    .contains(&table_id)
+            },
+            10,
+            || format!("columnar rebuild timed out for region {region}"),
+        );
+        // Read unbounded to expose any extra rows copied from the other shard.
+        let snap = engine.get_shard(region).unwrap().new_snap_access();
+        let mut reader = snap
+            .new_columnar_mvcc_reader_without_pack_clean_read(
+                table_id,
+                &schema.columns,
+                None,
+                ts,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        block_on(reader.set_unbounded_handle_range()).unwrap();
+        let mut block = columnar::Block::new(&schema);
+        let count = block_on(reader.read_block(&mut block, 21)).unwrap();
+        assert_eq!(count, 10);
+        for i in 0..count {
+            assert_eq!(
+                block.get_handle_buf().get_int_handle_value(i),
+                (first + i) as i64
+            );
+        }
+    }
+}
+
+#[test]
 fn test_region_merge_with_columnar() {
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
