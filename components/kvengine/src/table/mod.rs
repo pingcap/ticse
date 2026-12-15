@@ -20,6 +20,7 @@ pub mod vector_index;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use file_retry::FillOwner;
 pub use file_retry::with_not_ready_retry;
 pub use merge_iterator::*;
 pub use table::*;

@@ -4,8 +4,7 @@
 use std::{
     cmp::Ordering as CmpOrdering,
     collections::{HashMap, HashSet, hash_map::Entry},
-    hash::Hash,
-    ops::{Deref, Sub},
+    ops::Deref,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -54,6 +53,7 @@ use tikv_util::{
 use tokio::sync::mpsc;
 use txn_types::{ClusterGcStates, TimeStamp};
 
+pub use crate::compactor::{RemoteCompactor, RemoteCompactors};
 use crate::{
     EXTRA_CF,
     Error::{
@@ -71,10 +71,9 @@ use crate::{
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
         ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
     },
-    next_all_version_async,
     shard::DeletePrefixes,
     table::{
-        BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
+        self, BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
         blobtable::{
             BlobTables,
             blobtable::BlobTable,
@@ -314,43 +313,6 @@ fn tracked_index_layouts_from_request_or_legacy_schema(
         .collect()
 }
 
-static RETRY_INTERVAL: Duration = Duration::from_secs(600);
-
-#[derive(Default, Eq, PartialEq, Hash, Clone)]
-pub struct RemoteCompactor {
-    remote_url: String,
-    permanent: bool,
-}
-
-impl RemoteCompactor {
-    pub fn new(remote_url: String, permanent: bool) -> Self {
-        Self {
-            remote_url,
-            permanent,
-        }
-    }
-}
-
-pub struct RemoteCompactors {
-    remote_urls: Vec<RemoteCompactor>,
-    index: usize,
-    last_failure: Instant,
-}
-
-impl RemoteCompactors {
-    pub fn new(remote_url: String) -> Self {
-        let mut remote_urls = Vec::new();
-        if !remote_url.is_empty() {
-            remote_urls.push(RemoteCompactor::new(remote_url, true));
-        }
-        Self {
-            remote_urls,
-            index: 0,
-            last_failure: Instant::now().sub(RETRY_INTERVAL),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct CompactionClient {
     dfs: Arc<dyn dfs::Dfs>,
@@ -403,75 +365,32 @@ impl CompactionClient {
         }
     }
 
-    pub fn add_remote_compactor(&self, remote_url: String) {
-        if !remote_url.is_empty() {
-            let mut remote_compactors = self.remote_compactors.lock().unwrap();
-            remote_compactors.last_failure = Instant::now().sub(RETRY_INTERVAL);
-            if remote_compactors
-                .remote_urls
-                .iter()
-                .any(|x| x.remote_url == remote_url.clone())
-            {
-                return;
-            }
-            remote_compactors
-                .remote_urls
-                .push(RemoteCompactor::new(remote_url.clone(), false));
-            info!(
-                "add remote compactor {}, total {}",
-                remote_url,
-                remote_compactors.remote_urls.len()
-            );
-        };
+    pub fn add_remote_compactor(&self, remote_url: String) -> bool {
+        self.remote_compactors.lock().unwrap().register(remote_url)
     }
 
-    pub fn delete_remote_compactor(&self, remote_compactor: &RemoteCompactor) {
-        let mut remote_compactors = self.remote_compactors.lock().unwrap();
-        if !remote_compactor.permanent {
-            remote_compactors
-                .remote_urls
-                .retain(|x| x.remote_url != remote_compactor.remote_url);
-            info!(
-                "delete remote compactor {}, total {}",
-                remote_compactor.remote_url,
-                remote_compactors.remote_urls.len()
-            );
-        } else if remote_compactors.remote_urls.len() == 1 {
-            remote_compactors.last_failure = Instant::now();
-        }
+    pub(crate) fn set_configured_compactor(&self, url: String) -> bool {
+        self.remote_compactors.lock().unwrap().set_configured(url)
+    }
+
+    /// Removes the worker's registration without changing the configured URL.
+    pub fn remove_registered_compactor(&self, url: &str) -> bool {
+        self.remote_compactors.lock().unwrap().deregister(url)
     }
 
     pub fn get_remote_compactors(&self) -> Vec<String> {
-        self.remote_compactors
-            .lock()
-            .unwrap()
-            .remote_urls
-            .clone()
-            .into_iter()
-            .map(|r| r.remote_url)
-            .collect()
+        self.remote_compactors.lock().unwrap().urls()
     }
 
     pub fn get_remote_compactor(&self) -> RemoteCompactor {
-        let mut remote_compactors = self.remote_compactors.lock().unwrap();
-        // `last_failure` is updated when there has only 1 compactor. We ignore the
-        // compactor when the compactor is not permanent and the last failure is
-        // less than the retry interval.
-        if remote_compactors.remote_urls.is_empty()
-            || (remote_compactors
-                .last_failure
-                .saturating_elapsed()
-                .le(&RETRY_INTERVAL)
-                && !remote_compactors.remote_urls[0].permanent)
-        {
-            RemoteCompactor::default()
-        } else {
-            remote_compactors.index += 1;
-            if remote_compactors.index >= remote_compactors.remote_urls.len() {
-                remote_compactors.index = 0;
-            }
-            remote_compactors.remote_urls[remote_compactors.index].clone()
-        }
+        self.select_remote_compactor(None).unwrap_or_default()
+    }
+
+    fn select_remote_compactor(
+        &self,
+        preferred: Option<&RemoteCompactor>,
+    ) -> Option<RemoteCompactor> {
+        self.remote_compactors.lock().unwrap().select(preferred)
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
@@ -558,27 +477,28 @@ impl CompactionClient {
                             );
                         }
 
-                        let delay = bo.next_delay();
-                        if delay.is_ok() {
-                            if matches!(e, RemoteCompactorIsBusy(_)) {
-                                remote_compactor = self.get_remote_compactor();
+                        if let Ok(delay) = bo.next_delay() {
+                            let preferred = if matches!(e, RemoteCompactorIsBusy(_)) {
+                                None
                             } else if !remote_compactor.permanent
                                 && bo.current_attempts().is_multiple_of(3)
                             {
-                                self.delete_remote_compactor(&remote_compactor);
-                                remote_compactor = self.get_remote_compactor();
-                            }
-                        }
-
-                        if delay.is_err() || remote_compactor.remote_url.is_empty() {
-                            if self.allow_fallback_local {
-                                break local_compact(&ctx).await;
+                                self.remove_registered_compactor(&remote_compactor.remote_url);
+                                None
                             } else {
-                                warn!("{} no remote compactor available", tag);
-                                break Err(FallbackLocalCompactorDisabled);
+                                Some(&remote_compactor)
+                            };
+                            sleep_async(delay).await;
+                            if let Some(next) = self.select_remote_compactor(preferred) {
+                                remote_compactor = next;
+                                continue;
                             }
                         }
-                        sleep_async(delay.unwrap()).await;
+                        if self.allow_fallback_local {
+                            break local_compact(&ctx).await;
+                        }
+                        warn!("{} no remote compactor available", tag);
+                        break Err(FallbackLocalCompactorDisabled);
                     }
                 }
             }
@@ -7040,13 +6960,13 @@ async fn compact_for_cf_internal(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
-    iter.seek_async(start).await?;
+    table::with_not_ready_retry(|| iter.seek(start)).await?;
     while iter.valid() && iter.key() < end {
         let key = iter.key();
         // See if we need to skip this key.
         if key.deref() == last_key {
             if skip_same_key {
-                next_all_version_async!(iter)?;
+                table::next_all_version_async(iter.as_mut()).await?;
                 continue;
             }
         } else {
@@ -7097,7 +7017,7 @@ async fn compact_for_cf_internal(
 
             if val.is_deleted() {
                 if !keep_latest_obsolete_tombstone {
-                    next_all_version_async!(iter)?;
+                    table::next_all_version_async(iter.as_mut()).await?;
                     continue;
                 }
             } else {
@@ -7113,11 +7033,11 @@ async fn compact_for_cf_internal(
                             )?;
                             output_rows += 1;
                         }
-                        next_all_version_async!(iter)?;
+                        table::next_all_version_async(iter.as_mut()).await?;
                         continue;
                     }
                     if cf == EXTRA_CF && um.start_ts < gc_safe_point {
-                        next_all_version_async!(iter)?;
+                        table::next_all_version_async(iter.as_mut()).await?;
                         continue;
                     }
                 }
@@ -7231,7 +7151,7 @@ async fn compact_for_cf_internal(
             sst_builder.add(key, &val, None)?;
             output_rows += 1;
         }
-        next_all_version_async!(iter)?;
+        table::next_all_version_async(iter.as_mut()).await?;
     }
     if !sst_builder.is_empty() {
         persist_sst(
@@ -7321,8 +7241,7 @@ async fn l0_compact(
             let iter = ConcatIterator::new_with_tables(l1_tbls, false, false);
             iters.push(Box::new(iter));
         }
-        let mut iter: Box<dyn table::Iterator> =
-            Box::new(table::AsyncMergeIterator::new(iters, false, false));
+        let mut iter = table::new_merge_iterator(iters, false);
         let (sst_creates, bt_creates) = compact_for_cf(
             ctx,
             &mut iter,
@@ -7389,11 +7308,7 @@ async fn l1_plus_compact(
         + lower_tables.iter().map(|t| t.entries as u64).sum::<u64>();
     let upper_iter = Box::new(ConcatIterator::new_with_tables(upper_tables, false, false));
     let lower_iter = Box::new(ConcatIterator::new_with_tables(lower_tables, false, false));
-    let mut iter: Box<dyn table::Iterator> = Box::new(table::AsyncMergeIterator::new(
-        vec![upper_iter, lower_iter],
-        false,
-        false,
-    ));
+    let mut iter = table::new_merge_iterator(vec![upper_iter, lower_iter], false);
 
     let (sst_creates, bt_creates) = compact_for_cf(
         ctx,
@@ -7506,8 +7421,7 @@ async fn major_compact(
         if iters.is_empty() {
             continue;
         }
-        let mut iter: Box<dyn table::Iterator> =
-            Box::new(table::AsyncMergeIterator::new(iters, false, false));
+        let mut iter = table::new_merge_iterator(iters, false);
         let (sst_creates, blob_table_creates) = compact_for_cf(
             ctx,
             &mut iter,
@@ -9210,6 +9124,9 @@ pub(crate) enum CompactMsg {
     /// The shard is ready to be compacted / destroyed range / truncated ts.
     Compact(IdVer),
 
+    /// Recheck pending work after the compaction routes change.
+    RouteChanged,
+
     /// Compaction finished.
     Finish {
         task_id: u64,
@@ -9309,6 +9226,7 @@ impl CompactRunner {
             match msg {
                 CompactMsg::Compact(id_ver) => self.compact(id_ver),
 
+                CompactMsg::RouteChanged => self.schedule_pending_compaction(),
                 CompactMsg::Finish {
                     task_id,
                     id_ver,
@@ -9985,6 +9903,66 @@ mod tests {
             }
         }
         assert!(ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get() >= total_before + 246);
+    }
+
+    #[test]
+    fn test_remote_retry_uses_replacement_and_finishes_after_clear() {
+        use hyper::{
+            Body, Response, Server,
+            service::{make_service_fn, service_fn},
+        };
+
+        let (engine, _apply_tx) = crate::test_engine::new_test_engine();
+        let runtime = engine.fs.get_runtime();
+        runtime.block_on(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = Server::from_tcp(listener).unwrap();
+            let routes = engine.comp_client.clone();
+            let worker = server.serve(make_service_fn(move |_| {
+                let routes = routes.clone();
+                async move {
+                    Ok::<_, hyper::Error>(service_fn(move |req| {
+                        let routes = routes.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            hyper::body::to_bytes(req.into_body()).await?;
+                            let mut response = Response::new(Body::empty());
+                            match path.as_str() {
+                                "/old/compact" => {
+                                    assert!(routes.set_configured_compactor(format!(
+                                        "http://{addr}/new/compact"
+                                    )));
+                                    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                                }
+                                "/new/compact" => {
+                                    // The accepted retry completes even after its route is cleared.
+                                    assert!(routes.set_configured_compactor(String::new()));
+                                    let mut cs = pb::ChangeSet::new();
+                                    cs.set_shard_id(42);
+                                    *response.body_mut() = Body::from(cs.write_to_bytes().unwrap());
+                                }
+                                other => panic!("unexpected compaction path: {}", other),
+                            }
+                            Ok::<_, hyper::Error>(response)
+                        }
+                    }))
+                }
+            }));
+            let worker = runtime.spawn(worker);
+            engine.set_remote_compactor_addr(format!("http://{addr}/old/compact"));
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                engine.comp_client.compact(empty_compaction_request()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(result.shard_id, 42);
+            assert!(engine.comp_client.get_remote_compactors().is_empty());
+            worker.abort();
+        });
     }
 
     fn empty_compaction_request() -> CompactionRequest {

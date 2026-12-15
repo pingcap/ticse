@@ -1076,7 +1076,7 @@ mod tests {
             pd.advance_client_clock(elapsed);
             pd.advance_pd_clock(elapsed);
             pd.inner.set_tso_window_floor(Some(ts(50)));
-            pd.inner.set_group_tso(0, ts(50));
+            pd.inner.set_fixed_min_tso(ts(50).into());
             runner.last_backup_time = Instant::now_coarse() - runner.periodic_backup_interval;
             runner.on_timeout();
 
@@ -1100,7 +1100,7 @@ mod tests {
         ] {
             let pd = BarrierTestPd::new(PdGeneration::Nextgen, ts(100));
             let mut runner = pd.runner();
-            pd.inner.set_group_tso(0, ts(110));
+            pd.inner.set_fixed_min_tso(ts(110).into());
             let delayed = schedule_instant_backup(&mut runner);
             runner.on_timeout();
 
@@ -1398,7 +1398,7 @@ mod tests {
         for (target, elapsed) in [(0, TTL), (ts(100), TTL / 2), (ts(120), Duration::ZERO)] {
             for dispatch in [false, true] {
                 let pd = BarrierTestPd::new(PdGeneration::Nextgen, ts(100));
-                pd.inner.set_group_tso(0, ts(130));
+                pd.inner.set_fixed_min_tso(ts(130).into());
                 let mut runner = pd.runner();
                 let callback = schedule_instant_backup(&mut runner);
                 if dispatch {
@@ -1443,7 +1443,7 @@ mod tests {
     fn test_advanced_barrier_rejects_stale_gather_and_delayed_batch_before_capture() {
         let pd = BarrierTestPd::new(PdGeneration::Nextgen, ts(100));
         let mut runner = pd.runner();
-        pd.inner.set_group_tso(0, ts(110));
+        pd.inner.set_fixed_min_tso(ts(110).into());
         let delayed = schedule_instant_backup(&mut runner);
         runner.on_timeout();
 
@@ -1451,7 +1451,7 @@ mod tests {
             finish_backup(&mut runner, ts(120)).unwrap().backup_ts,
             ts(120)
         );
-        pd.inner.set_group_tso(0, ts(115));
+        pd.inner.set_fixed_min_tso(ts(115).into());
         runner.last_backup_time = Instant::now_coarse() - MIN_BACKUP_INTERVAL;
         let stale = schedule_instant_backup(&mut runner);
         runner.on_timeout();
@@ -1519,7 +1519,7 @@ mod tests {
         runner.init();
 
         for backup_ts in [ts(200), ts(300)] {
-            pd.set_group_tso(0, backup_ts);
+            pd.set_fixed_min_tso(backup_ts.into());
             runner
                 .pending_reqs
                 .push(BackupRequest::new_periodic_backup());
@@ -1603,7 +1603,7 @@ mod tests {
         pd.set_tso_window_floor(None);
         let low_ts = TimeStamp::compose(2_000, 0).into_inner();
         let floor = TimeStamp::compose(5_000, 0).into_inner();
-        pd.set_group_tso(0, low_ts);
+        pd.set_fixed_min_tso(low_ts.into());
         let mut runner = delayed_periodic_runner(pd.clone());
         assert_eq!(runner.pinned_barrier, None);
 
@@ -1629,7 +1629,7 @@ mod tests {
         assert!(runner.pending_reqs.is_empty());
         assert_eq!(runner.last_backup_time, last_backup_time);
 
-        pd.set_group_tso(0, floor);
+        pd.set_fixed_min_tso(floor.into());
         runner.on_timeout();
         assert!(runner.pending_reqs.is_empty());
         assert_eq!(runner.pending_batches.len(), 1);
@@ -1647,7 +1647,7 @@ mod tests {
         let backup_ts = TimeStamp::compose(3_000, 0).into_inner();
         let new_floor = TimeStamp::compose(5_000, 0).into_inner();
         pd.set_tso_window_floor(Some(previous_ts));
-        pd.set_group_tso(0, backup_ts);
+        pd.set_fixed_min_tso(backup_ts.into());
         let mut runner = delayed_periodic_runner(pd.clone());
         let previous_path =
             backup::backup_file_full_path("test".to_owned(), String::new(), Some(previous_ts));
@@ -1693,7 +1693,7 @@ mod tests {
         assert!(BackupWorker::is_err_retryable(err.inner()));
         assert!(runner.pending_reqs.is_empty());
 
-        pd.set_group_tso(0, new_floor);
+        pd.set_fixed_min_tso(new_floor.into());
         assert_periodic_retry_waits_for_next_interval(&mut runner, new_floor);
     }
 
@@ -1702,7 +1702,7 @@ mod tests {
         let pd = Arc::new(TestPdClient::new(1, false));
         pd.set_bootstrap(true);
         pd.set_tso_window_floor(Some(ts(5)));
-        pd.set_group_tso(0, ts(2));
+        pd.set_fixed_min_tso(ts(2).into());
         let mut runner = delayed_periodic_runner(pd.clone());
         assert_confirmed_barrier(&runner, ts(5));
 
@@ -1717,7 +1717,7 @@ mod tests {
         }
 
         // Once TSO catches up, a long interval that is not due still gates capture.
-        pd.set_group_tso(0, ts(5));
+        pd.set_fixed_min_tso(ts(5).into());
         assert_periodic_retry_waits_for_next_interval(&mut runner, ts(5));
 
         runner.try_update_gc_barrier(ts(5), "current.meta").unwrap();
@@ -1733,7 +1733,7 @@ mod tests {
         let conflicting_ts = TimeStamp::compose(2_500, 0).into_inner();
         let new_floor = TimeStamp::compose(5_000, 0).into_inner();
         pd.set_tso_window_floor(Some(previous_ts));
-        pd.set_group_tso(0, conflicting_ts);
+        pd.set_fixed_min_tso(conflicting_ts.into());
         let mut runner = delayed_periodic_runner(pd.clone());
         runner.last_backup_ts = previous_ts;
 
@@ -1768,14 +1768,14 @@ mod tests {
         assert_eq!(runner.last_backup_ts, previous_ts);
 
         pd.set_tso_window_floor(Some(new_floor));
-        pd.set_group_tso(0, new_floor);
+        pd.set_fixed_min_tso(new_floor.into());
         assert_periodic_retry_waits_for_next_interval(&mut runner, new_floor);
     }
 
     #[test]
     fn test_delayed_batch_behind_repinned_barrier_fails_before_capture() {
         let pd = BarrierTestPd::new(PdGeneration::Nextgen, ts(2));
-        pd.inner.set_group_tso(0, ts(2));
+        pd.inner.set_fixed_min_tso(ts(2).into());
         let mut runner = pd.runner();
         assert_confirmed_barrier(&runner, ts(2));
 
@@ -1810,14 +1810,14 @@ mod tests {
         assert!(runner.pending_reqs.is_empty());
         assert!(runner.pending_batches.is_empty());
 
-        pd.inner.set_group_tso(0, ts(5));
+        pd.inner.set_fixed_min_tso(ts(5).into());
         assert_periodic_retry_waits_for_next_interval(&mut runner, ts(5));
     }
 
     #[test]
     fn test_delayed_batch_pin_failure_waits_for_next_periodic_interval() {
         let pd = BarrierTestPd::new(PdGeneration::Nextgen, ts(2));
-        pd.inner.set_group_tso(0, ts(2));
+        pd.inner.set_fixed_min_tso(ts(2).into());
         let mut runner = pd.runner();
 
         runner.last_backup_time = Instant::now_coarse() - runner.periodic_backup_interval;
@@ -1849,7 +1849,7 @@ mod tests {
 
         let new_floor = ts(5);
         pd.inner.set_tso_window_floor(Some(new_floor));
-        pd.inner.set_group_tso(0, new_floor);
+        pd.inner.set_fixed_min_tso(new_floor.into());
         assert_periodic_retry_waits_for_next_interval(&mut runner, new_floor);
     }
 
@@ -1858,7 +1858,7 @@ mod tests {
         let pd = Arc::new(TestPdClient::new(1, false));
         pd.set_bootstrap(true);
         pd.set_tso_window_floor(Some(ts(5)));
-        pd.set_group_tso(0, ts(2));
+        pd.set_fixed_min_tso(ts(2).into());
 
         let mut runner = BackupRunner::new(
             BackupConfig::default(),
@@ -1959,7 +1959,7 @@ mod tests {
         assert!(pd.global_gc_barrier("native_br").is_none());
 
         let backup_ts = TimeStamp::compose(2_000, 0).into_inner();
-        pd.set_group_tso(0, backup_ts);
+        pd.set_fixed_min_tso(backup_ts.into());
         runner.handle_instant_backup(cb);
         runner.gather_batch();
         let batch = runner.pending_batches.pop().unwrap();
