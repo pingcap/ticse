@@ -2219,22 +2219,20 @@ impl Applier {
                 self.clear_caches();
                 self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
                 self.discard_prepared_txn_files_le(self.apply_state.applied_index);
-                ctx.engine
-                    .ingest(cs, false)
-                    .map(|_| kvengine::ChangeSetApply::Skipped)
+                ctx.engine.ingest(cs, false)
             } else {
                 PEER_WRITE_CMD_COUNTER.change_set.inc();
-                ctx.engine.apply_change_set(&cs)
+                // Only the leader records the bytes its committed applies
+                // convert from row to columnar.
+                if self.is_leader() {
+                    ctx.engine.apply_change_set_with_metering(&cs)
+                } else {
+                    ctx.engine.apply_change_set(&cs)
+                }
             };
 
             match result {
-                Ok(applied) => {
-                    // Snapshot ingest is mapped to `Skipped` above. Only a real
-                    // leader apply of a row-to-columnar conversion adds bytes.
-                    ctx.engine
-                        .core
-                        .columnar_sync_bytes
-                        .record_leader_apply(self.is_leader(), applied);
+                Ok(()) => {
                     self.handle_apply_change_set_result(ctx, cs_pb, &mut exec_results);
                     if notify_storage_class_transition {
                         self.notify_storage_class_transition_applied(ctx, region_id);

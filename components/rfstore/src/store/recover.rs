@@ -436,7 +436,7 @@ fn recover_change_set(
                     ..Default::default()
                 },
             )?;
-            ctx.engine.apply_change_set(&cs1).map(|_| ())?;
+            ctx.engine.apply_change_set(&cs1)?;
             cs = cs1.into_inner();
         }
     }

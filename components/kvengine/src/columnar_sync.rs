@@ -14,9 +14,8 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
-use crate::{
-    apply::ChangeSetApply,
-    metrics::{ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL, ENGINE_COLUMNAR_SYNC_BYTES_TOTAL},
+use crate::metrics::{
+    ENGINE_COLUMNAR_SYNC_BYTES_BY_KEYSPACE_TOTAL, ENGINE_COLUMNAR_SYNC_BYTES_TOTAL,
 };
 
 /// Leader-apply bytes since this process started.
@@ -52,20 +51,6 @@ impl ColumnarSyncBytes {
             .inc_by(bytes);
     }
 
-    /// Record a successful apply when this peer is still the leader.
-    pub fn record_leader_apply(&self, is_leader: bool, applied: ChangeSetApply) {
-        if !is_leader {
-            return;
-        }
-        if let ChangeSetApply::Applied {
-            keyspace_id,
-            converted_kv_bytes,
-        } = applied
-        {
-            self.record(keyspace_id, converted_kv_bytes);
-        }
-    }
-
     /// Clone the current totals. The map is left unchanged.
     ///
     /// Returns an empty map when metering is off, so a heartbeat does not
@@ -83,48 +68,12 @@ mod tests {
     use std::sync::{Mutex, MutexGuard};
 
     use super::*;
-    use crate::test_engine::new_test_engine;
+    use crate::test_engine::{DEF_BLOCK_SIZE, new_test_engine_opt_with_custom_options};
 
     /// `record` updates process-wide counters, so these tests must not overlap.
     fn metric_lock() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         LOCK.lock().unwrap()
-    }
-
-    #[test]
-    fn leader_records_and_follower_does_not() {
-        let _guard = metric_lock();
-        let total_before = crate::metrics::ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get();
-        let keyspace_before = keyspace_metric(7);
-        let bytes = ColumnarSyncBytes::new(true);
-        bytes.record_leader_apply(
-            true,
-            ChangeSetApply::Applied {
-                keyspace_id: 7,
-                converted_kv_bytes: 100,
-            },
-        );
-        bytes.record_leader_apply(
-            false,
-            ChangeSetApply::Applied {
-                keyspace_id: 7,
-                converted_kv_bytes: 50,
-            },
-        );
-        bytes.record_leader_apply(true, ChangeSetApply::Skipped);
-        bytes.record_leader_apply(
-            true,
-            ChangeSetApply::Applied {
-                keyspace_id: 7,
-                converted_kv_bytes: 0,
-            },
-        );
-        assert_eq!(bytes.snapshot().get(&7), Some(&100));
-        assert_eq!(
-            crate::metrics::ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get(),
-            total_before + 100
-        );
-        assert_eq!(keyspace_metric(7), keyspace_before + 100);
     }
 
     #[test]
@@ -156,18 +105,63 @@ mod tests {
     }
 
     #[test]
-    fn duplicated_meta_seq_is_skipped_and_not_recorded() {
+    fn metered_apply_records_converted_bytes_once() {
         let _guard = metric_lock();
-        let (engine, _apply_tx) = new_test_engine();
+        let total_before = crate::metrics::ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get();
+        let (engine, _apply_tx) =
+            new_test_engine_opt_with_custom_options(false, DEF_BLOCK_SIZE, "", |opts| {
+                opts.enable_columnar_sync_metering = true
+            });
         let shard = engine.get_shard(1).expect("default test shard");
+        let keyspace_id = shard.keyspace_id;
+        let keyspace_before = keyspace_metric(keyspace_id);
+        let seq = shard.get_meta_sequence();
+
+        // A leader apply through the metered entry point records the bytes.
+        let cs = columnar_change_set(&shard, seq + 1, 100);
+        engine.apply_change_set_with_metering(&cs).unwrap();
+        assert_eq!(
+            engine.core.columnar_sync_bytes.snapshot().get(&keyspace_id),
+            Some(&100)
+        );
+
+        // Replaying the same sequence is skipped before metering.
+        engine.apply_change_set_with_metering(&cs).unwrap();
+        assert_eq!(
+            engine.core.columnar_sync_bytes.snapshot().get(&keyspace_id),
+            Some(&100)
+        );
+
+        // The plain entry point does not record.
+        engine
+            .apply_change_set(&columnar_change_set(&shard, seq + 2, 50))
+            .unwrap();
+        assert_eq!(
+            engine.core.columnar_sync_bytes.snapshot().get(&keyspace_id),
+            Some(&100)
+        );
+
+        assert_eq!(
+            crate::metrics::ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get(),
+            total_before + 100
+        );
+        assert_eq!(keyspace_metric(keyspace_id), keyspace_before + 100);
+    }
+
+    /// Builds a change set that only carries row-to-columnar conversion bytes.
+    fn columnar_change_set(
+        shard: &crate::Shard,
+        sequence: u64,
+        converted_kv_bytes: u64,
+    ) -> crate::apply::ChangeSet {
         let mut cs = kvenginepb::ChangeSet::default();
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
-        cs.set_sequence(shard.get_meta_sequence());
-        let applied = engine
-            .apply_change_set(&crate::apply::ChangeSet::new(cs))
-            .unwrap();
-        assert_eq!(applied, ChangeSetApply::Skipped);
+        cs.set_sequence(sequence);
+        let mut compaction = kvenginepb::ColumnarCompaction::default();
+        compaction.set_converted_kv_bytes(converted_kv_bytes);
+        cs.set_columnar_compaction(compaction);
+        crate::apply::ChangeSet::new(cs)
     }
 
     fn keyspace_metric(id: u32) -> u64 {

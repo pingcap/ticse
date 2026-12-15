@@ -5800,7 +5800,7 @@ impl MetaApplier {
                                 ..Default::default()
                             },
                         )
-                        .and_then(|cs| self.engine.apply_change_set(&cs).map(|_| ()))
+                        .and_then(|cs| self.engine.apply_change_set(&cs))
                     {
                         Ok(()) => debug!(
                             "Keyspace {} shard {} MetaApplier apply change set successfully",
