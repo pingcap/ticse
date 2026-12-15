@@ -12,13 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::HashMap, sync::Mutex};
 
 use crate::{
     apply::ChangeSetApply,
@@ -31,24 +25,20 @@ use crate::{
 /// not clear it, so an apply that arrives during the copy stays in the map
 /// for the next heartbeat.
 pub struct ColumnarSyncBytes {
-    enabled: AtomicBool,
+    enabled: bool,
     totals: Mutex<HashMap<u32, u64>>,
 }
 
 impl ColumnarSyncBytes {
     pub fn new(enabled: bool) -> Self {
         Self {
-            enabled: AtomicBool::new(enabled),
+            enabled,
             totals: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
-    }
-
     pub fn record(&self, keyspace_id: u32, bytes: u64) {
-        if bytes == 0 || !self.enabled() {
+        if bytes == 0 || !self.enabled {
             return;
         }
         let mut totals = self.totals.lock().unwrap();
@@ -76,30 +66,15 @@ impl ColumnarSyncBytes {
         }
     }
 
-    /// Copy every non-zero total. The map is left unchanged.
+    /// Clone the current totals. The map is left unchanged.
     ///
     /// Returns an empty map when metering is off, so a heartbeat does not
     /// attach a report.
     pub fn snapshot(&self) -> HashMap<u32, u64> {
-        if !self.enabled() {
+        if !self.enabled {
             return HashMap::new();
         }
-        self.totals
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, bytes)| **bytes > 0)
-            .map(|(keyspace_id, bytes)| (*keyspace_id, *bytes))
-            .collect()
-    }
-
-    pub fn get(&self, keyspace_id: u32) -> u64 {
-        self.totals
-            .lock()
-            .unwrap()
-            .get(&keyspace_id)
-            .copied()
-            .unwrap_or(0)
+        self.totals.lock().unwrap().clone()
     }
 }
 
@@ -144,7 +119,7 @@ mod tests {
                 converted_kv_bytes: 0,
             },
         );
-        assert_eq!(bytes.get(7), 100);
+        assert_eq!(bytes.snapshot().get(&7), Some(&100));
         assert_eq!(
             crate::metrics::ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get(),
             total_before + 100
@@ -159,7 +134,6 @@ mod tests {
         let bytes = ColumnarSyncBytes::new(false);
         bytes.record(1, 10);
         assert!(bytes.snapshot().is_empty());
-        assert_eq!(bytes.get(1), 0);
         assert_eq!(
             crate::metrics::ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get(),
             total_before
@@ -179,8 +153,6 @@ mod tests {
         assert_eq!(first.get(&9), Some(&50));
         assert_eq!(second.get(&7), Some(&120));
         assert_eq!(second.get(&9), Some(&50));
-        assert_eq!(bytes.get(7), 120);
-        assert_eq!(bytes.get(9), 50);
     }
 
     #[test]

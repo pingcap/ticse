@@ -4250,13 +4250,13 @@ mod tests {
         assert_eq!(report.get_stats().len(), 2);
         assert_eq!(report_bytes(&report, 7), 100);
         assert_eq!(report_bytes(&report, 9), 50);
-        assert_eq!(bytes.get(7), 100);
+        assert_eq!(bytes.snapshot().get(&7), Some(&100));
 
         bytes.record(7, 20);
         let again = columnar_sync_report(&bytes).unwrap();
         assert_eq!(report_bytes(&again, 7), 120);
         assert_eq!(report_bytes(&report, 7), 100);
-        assert_eq!(bytes.get(7), 120);
+        assert_eq!(bytes.snapshot().get(&7), Some(&120));
 
         let disabled = kvengine::ColumnarSyncBytes::new(false);
         disabled.record(1, 10);
