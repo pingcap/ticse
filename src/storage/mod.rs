@@ -8952,14 +8952,21 @@ mod tests {
         // In-memory mode waits for apply on fallback. Read the underlying engine
         // without TxnExt to verify the persisted lock independently of the table.
         let mut engine = storage.get_engine().engine;
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        let mut reader = mvcc::SnapshotReader::new(TimeStamp::zero(), snapshot, true);
-        let lock = reader.load_lock(&key).unwrap().unwrap().left().unwrap();
+        let mut load_persisted_lock = || {
+            let snapshot = engine.snapshot(Default::default()).unwrap();
+            let mut reader = mvcc::SnapshotReader::new(TimeStamp::zero(), snapshot, true);
+            reader.load_lock(&key).unwrap().unwrap().left().unwrap()
+        };
+        let lock = load_persisted_lock();
         assert_eq!(lock.for_update_ts, TimeStamp::from(20));
 
         // Applying the fallback lock must remove the old in-memory lock so the
         // newer lock in CF_LOCK is visible.
         assert!(txn_ext.pessimistic_locks.read().get(&key).is_none());
+
+        // A delayed rollback for the first acquisition must preserve the newer lock.
+        delete_pessimistic_lock(&storage, key.clone(), 10, 10);
+        assert_eq!(load_persisted_lock(), lock);
 
         let (tx, rx) = channel();
         storage
