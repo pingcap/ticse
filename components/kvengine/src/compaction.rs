@@ -71,10 +71,9 @@ use crate::{
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
         ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT, ENGINE_COMPACTION_TRIGGER_COUNTER,
     },
-    next_all_version_async,
     shard::DeletePrefixes,
     table::{
-        BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
+        self, BoundedDataSet, ChecksumType, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
         blobtable::{
             BlobTables,
             blobtable::BlobTable,
@@ -6961,13 +6960,13 @@ async fn compact_for_cf_internal(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
-    iter.seek_async(start).await?;
+    table::with_not_ready_retry(|| iter.seek(start)).await?;
     while iter.valid() && iter.key() < end {
         let key = iter.key();
         // See if we need to skip this key.
         if key.deref() == last_key {
             if skip_same_key {
-                next_all_version_async!(iter)?;
+                table::next_all_version_async(iter.as_mut()).await?;
                 continue;
             }
         } else {
@@ -7018,7 +7017,7 @@ async fn compact_for_cf_internal(
 
             if val.is_deleted() {
                 if !keep_latest_obsolete_tombstone {
-                    next_all_version_async!(iter)?;
+                    table::next_all_version_async(iter.as_mut()).await?;
                     continue;
                 }
             } else {
@@ -7034,11 +7033,11 @@ async fn compact_for_cf_internal(
                             )?;
                             output_rows += 1;
                         }
-                        next_all_version_async!(iter)?;
+                        table::next_all_version_async(iter.as_mut()).await?;
                         continue;
                     }
                     if cf == EXTRA_CF && um.start_ts < gc_safe_point {
-                        next_all_version_async!(iter)?;
+                        table::next_all_version_async(iter.as_mut()).await?;
                         continue;
                     }
                 }
@@ -7152,7 +7151,7 @@ async fn compact_for_cf_internal(
             sst_builder.add(key, &val, None)?;
             output_rows += 1;
         }
-        next_all_version_async!(iter)?;
+        table::next_all_version_async(iter.as_mut()).await?;
     }
     if !sst_builder.is_empty() {
         persist_sst(
@@ -7242,8 +7241,7 @@ async fn l0_compact(
             let iter = ConcatIterator::new_with_tables(l1_tbls, false, false);
             iters.push(Box::new(iter));
         }
-        let mut iter: Box<dyn table::Iterator> =
-            Box::new(table::AsyncMergeIterator::new(iters, false, false));
+        let mut iter = table::new_merge_iterator(iters, false);
         let (sst_creates, bt_creates) = compact_for_cf(
             ctx,
             &mut iter,
@@ -7310,11 +7308,7 @@ async fn l1_plus_compact(
         + lower_tables.iter().map(|t| t.entries as u64).sum::<u64>();
     let upper_iter = Box::new(ConcatIterator::new_with_tables(upper_tables, false, false));
     let lower_iter = Box::new(ConcatIterator::new_with_tables(lower_tables, false, false));
-    let mut iter: Box<dyn table::Iterator> = Box::new(table::AsyncMergeIterator::new(
-        vec![upper_iter, lower_iter],
-        false,
-        false,
-    ));
+    let mut iter = table::new_merge_iterator(vec![upper_iter, lower_iter], false);
 
     let (sst_creates, bt_creates) = compact_for_cf(
         ctx,
@@ -7427,8 +7421,7 @@ async fn major_compact(
         if iters.is_empty() {
             continue;
         }
-        let mut iter: Box<dyn table::Iterator> =
-            Box::new(table::AsyncMergeIterator::new(iters, false, false));
+        let mut iter = table::new_merge_iterator(iters, false);
         let (sst_creates, blob_table_creates) = compact_for_cf(
             ctx,
             &mut iter,

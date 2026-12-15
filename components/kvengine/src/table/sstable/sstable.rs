@@ -208,7 +208,9 @@ impl SsTable {
         let mut it = self.new_iterator(false, true);
         it.seek(data_bound.lower_bound)?;
         if !it.valid() {
-            return Ok(it.error().is_some());
+            // Keep the conservative result if the index suggested overlap
+            // but positioning reached EOF.
+            return Ok(true);
         }
         Ok(!data_bound.less_than_key(it.key()))
     }

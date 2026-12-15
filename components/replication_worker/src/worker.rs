@@ -2607,11 +2607,10 @@ impl RegisterHandler {
         let start_time = Instant::now_coarse();
         let mut write_iter = self
             .snap_access
-            .new_delta_write_iterator_async(self.checkpoint_ts)
-            .await;
+            .new_delta_write_iterator(self.checkpoint_ts);
+        // TODO: Handle cold iterator reads before supporting IA in CDC scans.
         write_iter
-            .seek_async(InnerKey::from_outer_key(&self.start_key))
-            .await
+            .seek(InnerKey::from_outer_key(&self.start_key))
             .map_err(|err| cdc::Error::Other(Box::new(err)))?;
         let end_key = self.end_key.clone();
         let inner_end_key = InnerKey::from_outer_end_key(&end_key);
@@ -2623,8 +2622,7 @@ impl RegisterHandler {
             let val = write_iter.value();
             if is_index_key(key.deref()) || val.is_deleted() || val.version <= self.checkpoint_ts {
                 write_iter
-                    .next_async()
-                    .await
+                    .next()
                     .map_err(|err| cdc::Error::Other(Box::new(err)))?;
                 continue;
             }
@@ -2675,8 +2673,7 @@ impl RegisterHandler {
                 entries_bytes = 0;
             }
             write_iter
-                .next_all_version_async()
-                .await
+                .next_all_version()
                 .map_err(|err| cdc::Error::Other(Box::new(err)))?;
         }
         let mut init_row = EventRow::new();
