@@ -1428,6 +1428,7 @@ impl Config {
             timeout_wait_flush: self.native_br.restore_timeout_wait_flush,
             timeout_restore_snapshot: self.native_br.restore_timeout_restore_snapshot,
             restore_snapshot_concurrency: self.native_br.restore_snapshot_concurrency,
+            restore_raft_log_concurrency: self.native_br.restore_raft_log_concurrency,
             timeout_fetch_wal: self.native_br.restore_timeout_fetch_wal,
             timeout_pd_control: self.native_br.restore_timeout_pd_control,
             max_retry: self.native_br.restore_max_retry,
@@ -1856,6 +1857,12 @@ mod tests {
         let toml = r#"cop-block-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
+    }
+
+    #[test]
+    fn test_restore_raft_log_concurrency_reaches_restore_config() {
+        let cfg: Config = toml::from_str("[native-br]\nrestore-raft-log-concurrency = 7").unwrap();
+        assert_eq!(cfg.to_restore_config().restore_raft_log_concurrency, 7);
     }
 
     #[test]

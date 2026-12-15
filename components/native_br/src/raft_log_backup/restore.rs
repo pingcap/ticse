@@ -12,7 +12,7 @@ use pd_client::{PdClient, pd_control::PdControl};
 use tempfile::Builder as TempDirBuilder;
 use tokio::runtime::Runtime;
 
-use super::{keyspace_region_range, manifest::load_backup_meta, source::discover_regions};
+use super::ResolvedBackupMeta;
 use crate::{
     error::{Error, Result},
     limiter::ThroughputLimiter,
@@ -68,32 +68,18 @@ pub fn restore_keyspace(
     };
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
-    let mut backup_meta = load_backup_meta(context.dfs.as_ref(), backup_name)?;
-    let (start, end) = keyspace_region_range(keyspace_id);
-    let regions = backup_meta
-        .take_regions()
-        .into_iter()
-        .filter(|region| {
-            region.start_key >= start
-                && (end.is_empty() || (!region.end_key.is_empty() && region.end_key <= end))
-        })
-        .collect::<Vec<_>>();
-    if regions.is_empty() {
-        return Err(Error::BackupEmptyForKeyspace(keyspace_id));
-    }
-    let regions = runtime.block_on(discover_regions(
+    let backup = runtime.block_on(ResolvedBackupMeta::load(
         context.dfs.as_ref(),
-        regions,
-        context.config.raft_log_backup_prefetch,
+        backup_name,
+        keyspace_id,
+        context.config.restore_raft_log_concurrency,
     ))?;
     reporter.report_step(RestoreStep::ReplayRaftLogBackup);
     let mut cluster = BackupCluster::of_raft_log_backup(
-        backup_meta.cluster_id,
+        backup,
         keyspace_id,
         target_keyspace_id,
         working_path,
-        backup_meta.backup_ts,
-        regions,
         &context,
         runtime,
         reporter.as_ref(),
@@ -127,11 +113,19 @@ mod tests {
     use crate::{
         common::RegionMetaGetter,
         lock::LockResolver,
-        raft_log_backup::testing::{archive::Archive, metadata::RegionBackup},
+        raft_log_backup::{
+            Replay,
+            stats::tests::backup,
+            testing::{archive::Archive, metadata::RegionBackup},
+        },
     };
 
-    #[test]
-    fn test_raft_log_backup_resolves_snapshot_secondary_from_replayed_primary() {
+    #[rstest::rstest]
+    #[case::default(RestoreConfig::default().restore_raft_log_concurrency)]
+    #[case::zero(0)]
+    fn test_raft_log_backup_resolves_snapshot_secondary_from_replayed_primary(
+        #[case] concurrency: usize,
+    ) {
         let (engine, _tasks) = new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
             opts.for_restore = true
         });
@@ -190,29 +184,35 @@ mod tests {
         }
         let left_snap = new_initial_snapshot(&left, &left_meta);
         let right_snap = new_initial_snapshot(&right, &ShardMeta::new(1, &right_cs));
-        let regions = [
-            RegionBackup::new(&left, left_snap).replay_to(target).into(),
-            RegionBackup::new(&right, right_snap).into(),
-        ];
+        let mut meta = backup([
+            RegionBackup::new(&left, left_snap).replay_to(target),
+            RegionBackup::new(&right, right_snap),
+        ]);
         let truncate_ts = 30;
-        let restored = archive
-            .restore_regions(regions, &engine, truncate_ts, &rt)
+        meta.backup_ts = truncate_ts;
+        let resolved = rt
+            .block_on(ResolvedBackupMeta::resolve(dfs.as_ref(), meta, concurrency))
             .unwrap();
+        let restored = Replay::run(resolved, engine.engine.clone(), concurrency, &rt).unwrap();
 
-        // Resolve the snapshot secondary using the primary commit from the tail.
+        // The resolver needs encoded Region bounds, including the open end.
         let getter = RegionMetaGetter {
             static_regions: Arc::new(
                 restored
                     .into_iter()
-                    .map(|(region, _)| {
-                        let peer = region.peers[0].clone();
-                        (region.id, (region, peer))
-                    })
+                    .map(|shard| (shard.region_id, shard.replay_region_meta()))
                     .collect(),
             ),
             shard_store_map: Default::default(),
             raft_engines: Default::default(),
         };
+        for source in [&left, &right] {
+            let (region, _) = &getter.static_regions[&source.id];
+            assert_eq!(region.start_key, source.start_key);
+            assert_eq!(region.end_key, source.end_key);
+        }
+
+        // Resolve the snapshot secondary using the primary commit from the tail.
         let resolver =
             LockResolver::new("archive", engine.engine.clone(), truncate_ts, 128, getter);
         let resolved = rt.block_on(resolver.resolve_locks()).unwrap();

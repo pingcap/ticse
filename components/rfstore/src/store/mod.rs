@@ -50,7 +50,6 @@ pub use peer::*;
 pub use peer_fsm::*;
 pub use peer_storage::*;
 pub(crate) use peer_worker::*;
-pub use raft_log_backup::replay::*;
 pub use read::*;
 pub use read_queue::*;
 pub use recover::*;

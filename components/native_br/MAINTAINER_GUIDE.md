@@ -719,15 +719,19 @@ pipeline. Architectural requirements for the replay/restore boundary:
 
 Raft-log replay uses the same engine as native BR lock resolution and flush
 ([implementation](src/raft_log_backup/restore.rs)):
-- Region identity belongs beside the group-scoped export state. Restore must
-  validate the selected snapshot against that identity before replay. Replay
-  boundaries follow the
+- A backup has one `RegionMeta` per Region ID. [ResolvedBackupMeta](src/raft_log_backup/manifest.rs)
+  resolves each selected snapshot and verifies log coverage from its index
+  (exclusive) through the same Region's `state.replay_index()` (inclusive).
+  RegionSource decodes the inline snapshot and checks its identity and data
+  sequence when the Region enters replay. Boundaries follow the
   [rfstore export contract](../rfstore/MAINTAINER_GUIDE.md#persistence-pipeline-rfengine-and-io-worker).
-- Leader changes can produce overlapping publications in different orders.
-  [Archive restore](src/raft_log_backup/replay.rs) selects one continuous range
+- Leader changes can produce overlapping log blocks across segments.
+  [ContinuousLogBlocks](src/raft_log_backup/source.rs) selects one continuous range
   per Region and block class before download. First-pass blocks share their
-  segment's compressed prefix until consumed in Region Raft order. Tail reads
-  still materialize one Region at a time for the synchronous recovery handler.
+  segment's compressed prefix until consumed in Region Raft order.
+  `restore-raft-log-concurrency` bounds both active Regions and archive reads
+  across all Regions. Each Region holds its decoded tail through synchronous
+  recovery, which must finish before the engine can close.
 - Restore expects the archive and its file dependencies in the restore worker's
   DFS namespace. Log discovery starts at the earliest snapshot meta ID among
   Regions with a replay tail. A Region's snapshot meta contains its original tail,

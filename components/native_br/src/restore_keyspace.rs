@@ -83,9 +83,10 @@ use slog_global::{debug, error, info, warn};
 use tempfile::Builder as TempDirBuilder;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
-    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, config::AbsoluteOrPercentSize,
-    defer, http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc,
-    retry::try_wait_result_async, sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try,
+    codec::bytes::encode_bytes_maybe_empty, config::AbsoluteOrPercentSize, defer,
+    http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
+    sys::thread::StdThreadBuildWrapper, time::Instant,
 };
 use tokio::{
     runtime::Runtime,
@@ -115,7 +116,7 @@ use crate::{
         NATIVE_BR_RESTORED_KV_SIZE,
     },
     packing::{DirectRestoreBackup, RestorePackEnv},
-    raft_log_backup::{ArchiveRegion, RestoreContext as RaftLogRestoreContext, replay_backup},
+    raft_log_backup::{Replay, ResolvedBackupMeta, RestoreContext as RaftLogRestoreContext},
     restore::RestoreConfig,
     step,
     tiflash::remove_tiflash_replica_of_keyspace,
@@ -1528,14 +1529,34 @@ impl PartialEq for BackupShard {
 
 impl BackupShard {
     /// Constructs the restore metadata for a shard loaded from a snapshot.
-    pub(crate) fn from_snapshot(meta: ShardMeta, peer_id: u64) -> Self {
+    /// Snapshot restore uses static Region metadata for lock resolution and
+    /// has no local Raft peer to look up by ID.
+    pub(crate) fn from_snapshot(meta: ShardMeta) -> Self {
         Self {
             region_id: meta.id,
             store_id: SNAPSHOT_RESTORE_STORE_ID,
-            peer_id,
+            peer_id: SNAPSHOT_RESTORE_PEER_ID,
             meta,
             ..Default::default()
         }
+    }
+
+    /// Reconstructs the local Region for lock resolution after Raft-log replay.
+    /// RegionMetaGetter installs the peer on the restore engine's Store.
+    pub(crate) fn replay_region_meta(&self) -> (metapb::Region, metapb::Peer) {
+        let mut region = metapb::Region::default();
+        region.set_id(self.region_id);
+        region.mut_region_epoch().set_version(self.ver());
+        region.set_start_key(encode_bytes_maybe_empty(self.start()));
+        if self.end() != GLOBAL_SHARD_END_KEY {
+            region.set_end_key(encode_bytes_maybe_empty(self.end()));
+        }
+        let peer = metapb::Peer {
+            id: self.region_id,
+            store_id: self.store_id,
+            ..Default::default()
+        };
+        (region, peer)
     }
 
     pub fn tag(&self) -> ShardTag {
@@ -2822,10 +2843,8 @@ impl BackupCluster {
     ) -> Result<()> {
         for cs in change_sets {
             let meta = ShardMeta::new(SNAPSHOT_RESTORE_STORE_ID, cs);
-            self.shards.insert(
-                meta.id,
-                BackupShard::from_snapshot(meta, SNAPSHOT_RESTORE_PEER_ID),
-            );
+            self.shards
+                .insert(meta.id, BackupShard::from_snapshot(meta));
             self.raw_metas.insert(cs.shard_id, cs.clone());
         }
         self.index_snapshot_shards()
@@ -2921,18 +2940,16 @@ impl BackupCluster {
     /// restore engine so lock resolution can use the entire keyspace before
     /// flush.
     pub(crate) fn of_raft_log_backup(
-        source_cluster_id: u64,
+        backup: ResolvedBackupMeta,
         keyspace_id: u32,
         target_keyspace_id: u32,
         path: PathBuf,
-        truncate_ts: u64,
-        regions: Vec<ArchiveRegion>,
         context: &RaftLogRestoreContext,
         runtime: &Runtime,
         reporter: &dyn ReportRestoreStepTrait,
     ) -> Result<Self> {
         let mut cluster = Self::new_snapshot_restore_cluster(
-            source_cluster_id,
+            backup.cluster_id,
             keyspace_id,
             path,
             context.pd_client.clone(),
@@ -2940,24 +2957,24 @@ impl BackupCluster {
             context.dfs.clone(),
             context.config.clone(),
             target_keyspace_id,
-            truncate_ts,
+            backup.backup_ts,
             context.master_key.clone(),
         )?;
         let store_id = SNAPSHOT_RESTORE_STORE_ID;
         let config = cluster.generate_store_config(store_id);
         let (sender, receiver) = cluster.open_kv_engine(store_id, &config)?;
-        let restored = replay_backup(
-            regions,
-            &cluster.get_kvengine(),
-            truncate_ts,
+        let shards = Replay::run(
+            backup,
+            cluster.get_kvengine(),
+            context.config.restore_raft_log_concurrency,
             runtime,
-            context.config.raft_log_backup_prefetch,
         )?;
         reporter.report_step(RestoreStep::ExtractBackupShards);
-        let mut regions = Vec::with_capacity(restored.len());
-        for (region, shard) in restored {
-            let peer = region.peers[0].clone();
-            regions.push((region.id, region, peer));
+        cluster.initialize_static_region_metas(shards.iter().map(|shard| {
+            let (region, peer) = shard.replay_region_meta();
+            (shard.region_id, region, peer)
+        }));
+        for shard in shards {
             if shard.need_flush {
                 cluster.shards_need_flush.insert(shard.region_id);
             }
@@ -2965,7 +2982,6 @@ impl BackupCluster {
         }
         cluster.index_snapshot_shards()?;
         cluster.verify_snapshot_shards()?;
-        cluster.initialize_static_region_metas(regions);
         cluster.start_meta_applier(sender, receiver)?;
         Ok(cluster)
     }

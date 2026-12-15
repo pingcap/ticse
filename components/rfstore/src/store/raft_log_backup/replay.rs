@@ -27,7 +27,7 @@ use crate::store::{
 
 /// Selects the archive SST layout and remembers how to interpret reread
 /// entries.
-pub struct ArchivePreprocessor {
+pub struct Preprocessor {
     raft: rfengine::RfEngine,
     cfg: Config,
     region: metapb::Region,
@@ -39,7 +39,7 @@ pub struct ArchivePreprocessor {
     stats: ReplayStats,
 }
 
-impl ArchivePreprocessor {
+impl Preprocessor {
     /// Starts the first pass at the source snapshot's persisted index.
     pub fn new(
         raft: rfengine::RfEngine,
@@ -132,10 +132,7 @@ impl ArchivePreprocessor {
 
     /// Pairs the retained SST layout with the downloaded entries for its
     /// loader.
-    pub fn finish(
-        mut self,
-        mut entries: Vec<eraftpb::Entry>,
-    ) -> (metapb::Region, ShardMeta, ArchiveRecovery) {
+    pub fn finish(mut self, mut entries: Vec<eraftpb::Entry>) -> Preprocessed {
         for entry in &mut entries {
             if !needs_preprocess(entry) {
                 self.stats.record_entry(entry);
@@ -144,37 +141,44 @@ impl ArchivePreprocessor {
                 clear_raft_group_entry(entry);
             }
         }
-        let tail = ArchiveTail {
-            region: self.region.clone(),
+        let tail = Tail {
+            region: self.region,
             entries,
             prepared: self.prepared,
             stats: self.stats,
         };
-        (
-            self.region,
-            self.meta,
-            ArchiveRecovery {
+        Preprocessed {
+            meta: self.meta,
+            recovery: Recovery {
                 tail: Arc::new(Mutex::new(Some(tail))),
             },
-        )
+        }
     }
 }
 
-/// Recovery input for one archive Region. The loader clones its handler for
-/// the worker that takes ownership of this Region's entries and messages.
-#[derive(Clone)]
-pub struct ArchiveRecovery {
-    tail: Arc<Mutex<Option<ArchiveTail>>>,
+/// A Region ready to load into the restore engine.
+pub struct Preprocessed {
+    /// Persisted SST layout selected during preprocessing.
+    pub meta: ShardMeta,
+    /// Applies the remaining Raft tail when the shard is loaded.
+    pub recovery: Recovery,
 }
 
-struct ArchiveTail {
+/// Recovery input for one Region. The loader clones its handler for
+/// the worker that takes ownership of this Region's entries and messages.
+#[derive(Clone)]
+pub struct Recovery {
+    tail: Arc<Mutex<Option<Tail>>>,
+}
+
+struct Tail {
     region: metapb::Region,
     entries: Vec<eraftpb::Entry>,
     prepared: Vec<(u64, ApplyMsg)>,
     stats: ReplayStats,
 }
 
-impl kvengine::RecoverHandler for ArchiveRecovery {
+impl kvengine::RecoverHandler for Recovery {
     fn recover(
         &self,
         engine: &Engine,
@@ -405,7 +409,7 @@ mod tests {
         let meta = ShardMeta::new(engine.get_engine_id(), &snapshot);
 
         tikv_util::init_task_local_sync(|| {
-            let mut pre = ArchivePreprocessor::new(raft, region, meta, target).unwrap();
+            let mut pre = Preprocessor::new(raft, region, meta, target).unwrap();
             for mut entry in entries
                 .iter()
                 .filter(|entry| needs_preprocess(entry))
@@ -413,7 +417,7 @@ mod tests {
             {
                 pre.preprocess_entry(&mut entry).unwrap();
             }
-            let (_, meta, recovery) = pre.finish(entries);
+            let Preprocessed { meta, recovery } = pre.finish(entries);
             assert!(engine.get_txn_chunk_manager().get(chunk_id).is_none());
             engine
                 .load_shards([(meta.id, meta)].into(), recovery, None)

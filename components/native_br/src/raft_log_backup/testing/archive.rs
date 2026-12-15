@@ -5,16 +5,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use kvengine::{
-    Engine, LOCK_CF,
+    LOCK_CF,
     dfs::{Dfs, FileType, Options},
     table::{ChecksumType, InnerKey, Value, sstable::builder::Builder},
 };
-use kvproto::metapb;
 use raft::eraftpb::Entry;
-use rfenginepb::RegionMeta;
 use rfstore::store::raft_log_backup::format::{SegmentMeta, SegmentWriter};
-
-use crate::raft_log_backup::{replay_backup, source::discover_regions};
 
 /// Publishes physical archive objects for reader tests.
 pub struct Archive {
@@ -122,18 +118,5 @@ impl Archive {
     fn write_segment(&mut self, id: u64, metadata: rfenginepb::RaftLogSegmentMeta) -> u64 {
         let encoded = SegmentMeta::encode(metadata).unwrap();
         self.file(FileType::RaftLogSegmentMeta, id, encoded)
-    }
-
-    /// Restores published Region histories through archive discovery and shard
-    /// recovery.
-    pub fn restore_regions(
-        &self,
-        regions: impl IntoIterator<Item = RegionMeta>,
-        engine: &Engine,
-        truncate_ts: u64,
-        runtime: &tokio::runtime::Runtime,
-    ) -> crate::error::Result<Vec<(metapb::Region, crate::restore_keyspace::BackupShard)>> {
-        let regions = runtime.block_on(discover_regions(self.dfs.as_ref(), regions, 2))?;
-        replay_backup(regions, engine, truncate_ts, runtime, 2)
     }
 }

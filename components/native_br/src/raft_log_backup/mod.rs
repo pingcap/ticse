@@ -17,11 +17,11 @@ mod stats;
 #[cfg(test)]
 mod testing;
 
+pub(crate) use manifest::ResolvedBackupMeta;
 pub use manifest::load_backup_meta;
-pub(crate) use replay::replay_backup;
+pub(crate) use replay::Replay;
 pub use restore::{RestoreContext, restore_keyspace};
 pub use rfstore::store::raft_log_backup::format::SegmentMeta;
-pub(crate) use source::ArchiveRegion;
 
 pub(crate) const BACKUP_DIR: &str = "raft_log_backup";
 
