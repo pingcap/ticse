@@ -29,7 +29,7 @@ use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
         mysql::VectorFloat32Decoder,
-        table::{decode_common_handle, decode_int_handle, decode_table_id},
+        table::{decode_common_handle, decode_table_id},
     },
 };
 use tikv_util::{
@@ -62,8 +62,8 @@ use crate::{
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
             HybridBatch, HybridMaterializationPlan, HybridMergeReader, HybridMvccReader,
-            HybridSourceReader, RowMvccReader, decode_exclusive_end_int_handle,
-            filter::TableScanCtx, is_version_column,
+            HybridSourceReader, RowMvccReader, decode_int_handle_range, filter::TableScanCtx,
+            is_version_column,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
@@ -4898,9 +4898,10 @@ impl CloudColumnarReader {
                 .unwrap_or(GLOBAL_COMMON_HANDLE_END);
             reader.set_handle_range(start, end).await?;
         } else {
-            let start =
-                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end = decode_exclusive_end_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]);
+            let (start, end) = decode_int_handle_range(
+                &range.get_low()[KEYSPACE_PREFIX_LEN..],
+                &range.get_high()[KEYSPACE_PREFIX_LEN..],
+            );
             reader.set_int_handle_range(start, end).await?;
         }
         Ok(true)
@@ -4948,13 +4949,11 @@ impl CloudColumnarReader {
                 .set_handle_range(start_handle, end_handle)
                 .await?;
         } else {
-            let start_handle =
-                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end_handle =
-                decode_exclusive_end_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]);
-            self.reader
-                .set_int_handle_range(start_handle, end_handle)
-                .await?;
+            let (start, end) = decode_int_handle_range(
+                &range.get_low()[KEYSPACE_PREFIX_LEN..],
+                &range.get_high()[KEYSPACE_PREFIX_LEN..],
+            );
+            self.reader.set_int_handle_range(start, end).await?;
         }
         Ok(true)
     }
