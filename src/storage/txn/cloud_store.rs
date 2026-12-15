@@ -1763,6 +1763,8 @@ impl CloudStoreScanner {
 impl super::Scanner for CloudStoreScanner {
     #[maybe_async]
     async fn advance_to(&mut self, boundary: &[u8]) -> Result<()> {
+        // A few next calls can be cheaper than a seek for short groups.
+        // Four is a heuristic that caps the extra work for long groups.
         const NEXTS_BEFORE_SEEK: usize = 4;
 
         debug_assert!(self.is_started);

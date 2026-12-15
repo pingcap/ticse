@@ -406,6 +406,8 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
     fn can_be_cached(&self) -> bool {
         // Columnar scans do not track uncacheable locks or newer MVCC versions.
         // The unused row scanner cannot provide that evidence for them.
+        // The cache key omits the read timestamp. Skip scans can miss newer
+        // writes that would otherwise prevent reuse at a later timestamp.
         self.columnar_scanner.is_none() && self.skip_scan.is_none() && self.scanner.can_be_cached()
     }
 }
