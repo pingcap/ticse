@@ -168,6 +168,7 @@ pub struct RemoteRequest {
     pub key: String,
     pub cop_req: Vec<u8>,
     pub req_body: Bytes,
+    pub worker_url: Arc<str>,
 }
 
 struct RemoteResponse {
@@ -253,12 +254,7 @@ pub async fn remote_handle_request(
 ) -> Result<Response> {
     info!("handle {} request, {}", req_type, tag);
     let req_body = remote_req.req_body.clone();
-    let worker_url = remote_ctx
-        .kvengine_config
-        .value()
-        .remote_worker_addr
-        .clone();
-    let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline)
+    let resp_body = remote_request(remote_ctx, &remote_req.worker_url, tag, req_body, deadline)
         .await?
         .body;
     let mut resp = Response::default();
@@ -368,7 +364,7 @@ impl Deref for RemoteContext {
 
 pub struct RemoteContextCore {
     pub kvengine_config: Arc<VersionTrack<KvEngineConfig>>,
-    pub cop_worker_provider: Arc<dyn CopWorkerProvider>,
+    pub remote_worker_provider: Arc<dyn RemoteWorkerProvider>,
     pub runtime: tokio::runtime::Handle,
     pub client: security::HttpClient,
     lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
@@ -404,21 +400,36 @@ struct RemoteDagCandidate<'a> {
     eligibility_reason: Option<RemoteDecisionReason>,
 }
 
-pub trait CopWorkerProvider: Send + Sync {
+pub trait RemoteWorkerProvider: Send + Sync {
+    /// Returns the ordinary cop worker for DAG and DB9 requests.
     fn get(&self, keyspace_id: u32, start_ts: u64) -> Option<String>;
+
+    /// Returns the worker for ANALYZE and CHECKSUM, preferring the TiKV worker
+    /// over the ordinary cop worker.
+    fn get_for_statistics(&self) -> Option<Arc<str>>;
 }
 
-pub struct StaticCopWorkerProvider {
+pub struct StaticRemoteWorkerProvider {
     config: Arc<VersionTrack<KvEngineConfig>>,
 }
 
-impl CopWorkerProvider for StaticCopWorkerProvider {
+impl RemoteWorkerProvider for StaticRemoteWorkerProvider {
     fn get(&self, _keyspace_id: u32, _start_ts: u64) -> Option<String> {
         let addr = self.config.value().remote_coprocessor_addr.clone();
         if addr.is_empty() {
             return None;
         }
         Some(addr)
+    }
+
+    fn get_for_statistics(&self) -> Option<Arc<str>> {
+        let config = self.config.value();
+        let addr = if config.remote_worker_addr.is_empty() {
+            config.remote_coprocessor_addr.as_str()
+        } else {
+            config.remote_worker_addr.as_str()
+        };
+        (!addr.is_empty()).then(|| Arc::from(addr))
     }
 }
 
@@ -433,14 +444,14 @@ impl RemoteContext {
         let client = security_mgr
             .http_client_with_options(HttpClientOptions::default().pool_max_idle_per_host(0))
             .unwrap();
-        let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
+        let remote_worker_provider = Arc::new(StaticRemoteWorkerProvider {
             config: kvengine_config.clone(),
         });
         let lazy_remote_patterns = dashmap::DashMap::new();
         Self {
             core: Arc::new(RemoteContextCore {
                 kvengine_config,
-                cop_worker_provider,
+                remote_worker_provider,
                 runtime,
                 client,
                 lazy_remote_patterns,
@@ -467,9 +478,9 @@ impl RemoteContext {
         }));
     }
 
-    pub fn active_worker_addr(&self) -> Option<String> {
-        let addr = self.core.kvengine_config.value().remote_worker_addr.clone();
-        (!addr.is_empty()).then_some(addr)
+    /// Resolves the worker for ANALYZE and CHECKSUM.
+    pub fn active_worker_addr(&self) -> Option<Arc<str>> {
+        self.remote_worker_provider.get_for_statistics()
     }
 
     #[cfg(test)]
@@ -678,7 +689,7 @@ pub(crate) fn try_remote_dag_handler(
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let load_state = remote_ctx.load_aware_state();
     let kv_cfg = remote_ctx.kvengine_config.value();
@@ -760,7 +771,7 @@ pub(crate) fn try_remote_db9_handler(
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let load_state = remote_ctx.load_aware_state();
     let kv_cfg = remote_ctx.kvengine_config.value();
@@ -969,7 +980,7 @@ pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
     // Mirror the dispatch gate: an empty remote cop URL (operator's local
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
@@ -992,7 +1003,7 @@ pub(crate) fn estimate_remote_db9_dispatch_extra_bytes(
     // Mirror the dispatch gate: an empty remote cop URL (operator's local
     // fallback signal) means the request runs local, so precharge nothing.
     if remote_ctx
-        .cop_worker_provider
+        .remote_worker_provider
         .get(req_ctx.context.get_keyspace_id(), 0)
         .is_none()
     {
@@ -1753,6 +1764,7 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeHandler<Snap> {
         request: Request,
         req_ctx: &ReqContext,
         remote_ctx: RemoteContext,
+        worker_url: Arc<str>,
         memory_quota: Arc<MemoryQuota>,
         resource_tag_factory: ResourceTagFactory,
     ) -> Result<Self> {
@@ -1783,6 +1795,7 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeHandler<Snap> {
                 _quota: quota,
                 _snapshot_lease: snapshot,
                 remote_ctx,
+                worker_url,
                 memory_quota,
                 deadline: req_ctx.deadline,
                 resource_tag_factory,
@@ -1831,6 +1844,7 @@ pub(super) struct RemoteAnalyzeRequest<Snap> {
     _quota: OwnedAllocated,
     _snapshot_lease: Snap,
     remote_ctx: RemoteContext,
+    worker_url: Arc<str>,
     memory_quota: Arc<MemoryQuota>,
     deadline: Deadline,
     resource_tag_factory: ResourceTagFactory,
@@ -1845,11 +1859,9 @@ impl<Snap: Snapshot + 'static> RemoteAnalyzeRequest<Snap> {
             "remote Analyze",
             async move {
                 let remote_ctx = &request.remote_ctx;
-                let worker_url = remote_ctx.active_worker_addr().ok_or_else(|| {
-                    Error::Other("remote Analyze worker is unavailable".to_owned())
-                })?;
+                let worker_url = request.worker_url.as_ref();
                 let tag = format!("is remote true url [{worker_url}] [{}]", request.key);
-                let (request, worker_url, tag) = (&*request, worker_url.as_str(), tag.as_str());
+                let (request, tag) = (&*request, tag.as_str());
                 let memory_quota = &request.memory_quota;
                 let start_time = Instant::now_coarse();
                 let result = retry_remote_analyze(tag, request.deadline, move || async move {
@@ -1928,15 +1940,11 @@ pub(super) async fn try_remote_analyze_batch<Snap: Snapshot + 'static>(
     children: &[(u64, Arc<RemoteAnalyzeRequest<Snap>>)],
 ) -> Result<std::result::Result<TracedResponse, AnalyzeBatchFallback>> {
     let (remote_ctx, memory_quota) = (&top.remote_ctx, &top.memory_quota);
-    // Like the unary route, read the worker address when sending. The batch
-    // route is the sibling of the worker's `/coprocessor` route; for another
-    // address the batch route is unknown, so the batch uses V1.
-    let Some(worker_url) = remote_ctx.active_worker_addr().and_then(|url| {
-        url.strip_suffix("/coprocessor")
-            .map(|base| format!("{base}/coprocessor/batch"))
-    }) else {
+    // V2 and its per-item fallback use the same worker selected at entry.
+    let Some(base) = top.worker_url.strip_suffix("/coprocessor") else {
         return Ok(Err(AnalyzeBatchFallback::Unsupported));
     };
+    let worker_url = format!("{base}/coprocessor/batch");
     let encode = || {
         let top = top.encode()?;
         let children = children
