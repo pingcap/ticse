@@ -1878,10 +1878,10 @@ Why:
   which pairs one memory observation with the existing rate curve and process
   pressure. Sampling starts before the memory scan; older samples are rejected,
   and snapshot/rate publication is serialized. Reads never renew freshness.
-  Refresh memory through
-  `Engine::refresh_store_memtable_pressure`, independently of slow disk/file
-  statistics; this is live usage, not per-tenant allocation/reclamation or an
-  estimate of unapplied writes. Disabled enforcement stays unlimited.
+  `Engine::refresh_store_memtable_pressure` combines live memtable usage with
+  GC's outstanding retirement charges. A busy retirement mutex or changed shard
+  set skips the sample. This Store-wide estimate excludes unapplied writes.
+  Disabled enforcement stays unlimited.
 
 Why:
 
