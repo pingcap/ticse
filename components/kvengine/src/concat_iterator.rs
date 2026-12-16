@@ -1,10 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{fmt, iter::Iterator as _};
+use std::fmt;
 
 use crate::{
-    LevelHandler, next, next_async, next_version, next_version_async,
+    LevelHandler,
     table::{
         InnerKey, Iterator, Value, search,
         sstable::{SsTable, TableIterator},
@@ -22,7 +22,6 @@ pub(crate) struct ConcatIterator {
     level: LevelHandler,
     reversed: bool,
     fill_cache: bool,
-    is_tables_sync: bool,
 }
 
 impl fmt::Debug for ConcatIterator {
@@ -37,27 +36,23 @@ impl fmt::Debug for ConcatIterator {
 
 impl ConcatIterator {
     pub(crate) fn new(level: LevelHandler, reversed: bool, fill_cache: bool) -> Self {
-        let is_tables_sync = level.tables.iter().all(|f| f.is_sync());
         ConcatIterator {
             idx: -1,
             iter: None,
             level,
             reversed,
             fill_cache,
-            is_tables_sync,
         }
     }
 
     pub(crate) fn new_with_tables(tables: Vec<SsTable>, reversed: bool, fill_cache: bool) -> Self {
         let level = LevelHandler::new(1, tables);
-        let is_tables_sync = level.tables.iter().all(|f| f.is_sync());
         ConcatIterator {
             idx: -1,
             iter: None,
             level,
             reversed,
             fill_cache,
-            is_tables_sync,
         }
     }
 
@@ -69,94 +64,71 @@ impl ConcatIterator {
         self.level.tables.len()
     }
 
-    #[maybe_async::both]
-    async fn set_idx(&mut self, idx: i32) -> crate::table::Result<()> {
+    // Install the new child and its index together. The caller then positions
+    // it with seek or rewind, which may suspend on an IA cache miss.
+    fn set_idx(&mut self, idx: i32) {
         if self.idx == idx {
-            return Ok(());
+            return;
         }
+        self.iter = self
+            .level
+            .tables
+            .get(idx as usize)
+            .map(|table| table.new_iterator(self.reversed, self.fill_cache));
         self.idx = idx;
-        if idx < 0 || idx as usize >= self.num_tables() {
-            self.iter = None;
-        } else {
-            let mut iter = self
-                .get_table(idx as usize)
-                .new_iterator(self.reversed, self.fill_cache);
-            iter.rewind().await?;
-            self.iter = Some(iter);
-        }
-        Ok(())
     }
 }
 
-#[maybe_async::async_trait]
 impl Iterator for ConcatIterator {
-    #[maybe_async]
-    async fn next(&mut self) -> crate::table::Result<()> {
-        if self.iter.is_none() {
+    fn next(&mut self) -> crate::table::Result<()> {
+        let Some(iter) = &mut self.iter else {
+            return Ok(());
+        };
+        iter.next()?;
+        if iter.valid() {
             return Ok(());
         }
-        if let Some(iter) = &mut self.iter {
-            next!(iter).await?;
-            if iter.valid() {
+        loop {
+            let idx = if self.reversed {
+                self.idx - 1
+            } else {
+                self.idx + 1
+            };
+            let Some(table) = self.level.tables.get(idx as usize) else {
+                self.set_idx(idx);
+                return Ok(());
+            };
+            // Publish the new child only after rewind succeeds. A streamed
+            // reader can retry this transition without seeking backwards.
+            let mut child = table.new_iterator(self.reversed, self.fill_cache);
+            child.rewind()?;
+            let valid = child.valid();
+            self.iter = Some(child);
+            self.idx = idx;
+            if valid {
                 return Ok(());
             }
         }
-        loop {
-            if !self.reversed {
-                self.set_idx(self.idx + 1).await?;
-            } else {
-                self.set_idx(self.idx - 1).await?;
-            }
-            match &mut self.iter {
-                None => return Ok(()),
-                Some(iter) => {
-                    iter.rewind().await?;
-                    if iter.valid() {
-                        return Ok(());
-                    }
-                }
-            }
-        }
     }
 
-    fn is_next_sync(&self) -> bool {
-        if self.is_tables_sync {
-            return true;
-        }
-        // Correctness depends on the assumption that when `self.iter.is_next_sync()` is
-        // true, the `self.iter` must have more data in current block, so the
-        // `self.iter.next()` must be valid.
-        self.iter.as_ref().is_none_or(|iter| iter.is_next_sync())
+    fn next_version(&mut self) -> crate::table::Result<bool> {
+        self.iter.as_mut().unwrap().next_version()
     }
 
-    #[maybe_async]
-    async fn next_version(&mut self) -> crate::table::Result<bool> {
-        next_version!(self.iter.as_mut().unwrap()).await
-    }
-
-    fn is_next_version_sync(&self) -> bool {
-        if self.is_tables_sync {
-            return true;
-        }
-        self.iter.as_ref().unwrap().is_next_version_sync()
-    }
-
-    #[maybe_async]
-    async fn rewind(&mut self) -> crate::table::Result<()> {
+    fn rewind(&mut self) -> crate::table::Result<()> {
         if self.num_tables() == 0 {
             return Ok(());
         }
         if !self.reversed {
-            self.set_idx(0).await?;
+            self.set_idx(0);
         } else {
-            self.set_idx(self.num_tables() as i32 - 1).await?;
+            self.set_idx(self.num_tables() as i32 - 1);
         }
-        self.iter.as_mut().unwrap().rewind().await?;
+        self.iter.as_mut().unwrap().rewind()?;
         Ok(())
     }
 
-    #[maybe_async]
-    async fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
+    fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
         use std::cmp::Ordering::*;
         let idx = if !self.reversed {
             search(self.num_tables(), |idx| {
@@ -169,9 +141,9 @@ impl Iterator for ConcatIterator {
             }) as i32;
             n as i32 - 1 - ridx
         };
-        self.set_idx(idx).await?;
+        self.set_idx(idx);
         if let Some(iter) = self.iter.as_mut() {
-            iter.seek(key).await?;
+            iter.seek(key)?;
         }
         Ok(())
     }
@@ -207,7 +179,7 @@ impl Iterator for ConcatIterator {
     fn rewind_and_dump(&mut self) -> Vec<(String, Vec<crate::table::DumpKv>)> {
         let mut kvs = vec![];
         for idx in 0..self.num_tables() {
-            self.set_idx(idx as i32).unwrap();
+            self.set_idx(idx as i32);
             kvs.extend(self.iter.as_mut().unwrap().rewind_and_dump());
         }
         kvs
@@ -229,79 +201,72 @@ mod tests {
 
     use crate::{
         concat_iterator::ConcatIterator,
-        next, next_async, next_version, next_version_async,
         table::{
-            InnerKey, Iterator,
+            self, InnerKey, Iterator,
             sstable::{SsTable, test_util::*},
         },
+        tests::ReadMode,
     };
 
-    #[maybe_async::test]
-    async fn test_concat_iterator_one_table() {
-        let t = build_test_table_with_kvs(&vec![
+    #[test]
+    fn test_concat_iterator_one_table() {
+        let t = build_test_table_with_kvs(&[
             ("k1".to_string(), "a1".to_string()),
             ("k2".to_string(), "a2".to_string()),
-        ])
-        .await;
+        ]);
         let tables = vec![t];
         let mut it = ConcatIterator::new_with_tables(tables, false, true);
-        it.rewind().await.unwrap();
+        it.rewind().unwrap();
         assert_eq!(it.valid(), true);
         assert_eq!(it.key().deref(), "k1".as_bytes());
         let v = it.value();
         assert_eq!(v.get_value(), "a1".as_bytes());
     }
 
-    #[maybe_async::test]
-    async fn test_concat_iterator() {
-        let (t1, _) = build_test_table_with_prefix("keya", 10000).await;
-        let (t2, _) = build_test_table_with_prefix("keyb", 10000).await;
-        let (t3, _) = build_test_table_with_prefix("keyc", 10000).await;
+    #[test]
+    fn test_concat_iterator() {
+        let (t1, _) = create_sst_table("keya", 10000, ReadMode::Sync);
+        let (t2, _) = create_sst_table("keyb", 10000, ReadMode::Sync);
+        let (t3, _) = create_sst_table("keyc", 10000, ReadMode::Sync);
         let tables = vec![t1, t2, t3];
         {
             let mut it = ConcatIterator::new_with_tables(tables.clone(), false, true);
-            it.rewind().await.unwrap();
+            it.rewind().unwrap();
             assert_eq!(it.valid(), true);
             let mut cnt = 0;
             while it.valid() {
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(cnt % 10000).as_bytes());
                 cnt += 1;
-                next!(it).await.unwrap();
+                it.next().unwrap();
             }
             assert_eq!(cnt, 30000);
-            it.seek(InnerKey::from_inner_buf("a".as_bytes()))
-                .await
-                .unwrap();
+            it.seek(InnerKey::from_inner_buf("a".as_bytes())).unwrap();
             assert_eq!(it.key().deref(), "keya0000".as_bytes());
             assert_eq!(it.value().get_value(), get_test_value(0).as_bytes());
 
             it.seek(InnerKey::from_inner_buf("keyb".as_bytes()))
-                .await
                 .unwrap();
             assert_eq!(it.key().deref(), "keyb0000".as_bytes());
             assert_eq!(it.value().get_value(), get_test_value(0).as_bytes());
 
             it.seek(InnerKey::from_inner_buf("keyb9999b".as_bytes()))
-                .await
                 .unwrap();
             assert_eq!(it.key().deref(), "keyc0000".as_bytes());
             assert_eq!(it.value().get_value(), get_test_value(0).as_bytes());
 
             it.seek(InnerKey::from_inner_buf("keyd".as_bytes()))
-                .await
                 .unwrap();
             assert_eq!(it.valid(), false);
 
             it.seek(InnerKey::from_inner_buf("keyb9999b".as_bytes()))
-                .await
                 .unwrap();
             assert_eq!(it.key().deref(), "keyc0000".as_bytes());
             assert_eq!(it.value().get_value(), get_test_value(0).as_bytes());
         }
         {
             let mut it = ConcatIterator::new_with_tables(tables, true, true);
-            it.rewind().await.unwrap();
+            it.rewind().unwrap();
             assert_eq!(it.valid(), true);
             let mut cnt = 0;
             while it.valid() {
@@ -311,29 +276,24 @@ mod tests {
                     get_test_value(10000 - (cnt % 10000) - 1).as_bytes()
                 );
                 cnt += 1;
-                next!(it).await.unwrap();
+                it.next().unwrap();
             }
             assert_eq!(cnt, 30000);
 
-            it.seek(InnerKey::from_inner_buf("a".as_bytes()))
-                .await
-                .unwrap();
+            it.seek(InnerKey::from_inner_buf("a".as_bytes())).unwrap();
             assert_eq!(it.valid(), false);
 
             it.seek(InnerKey::from_inner_buf("keyb".as_bytes()))
-                .await
                 .unwrap();
             assert_eq!(it.key().deref(), "keya9999".as_bytes());
             assert_eq!(it.value().get_value(), get_test_value(9999).as_bytes());
 
             it.seek(InnerKey::from_inner_buf("keyb9999b".as_bytes()))
-                .await
                 .unwrap();
             assert_eq!(it.key().deref(), "keyb9999".as_bytes());
             assert_eq!(it.value().get_value(), get_test_value(9999).as_bytes());
 
             it.seek(InnerKey::from_inner_buf("keyd".as_bytes()))
-                .await
                 .unwrap();
             assert_eq!(it.key().deref(), "keyc9999".as_bytes());
             assert_eq!(it.value().get_value(), get_test_value(9999).as_bytes());
@@ -371,6 +331,7 @@ mod tests {
     fn arb_sstables(
         max_tables: usize,
         max_rows: usize,
+        cold: bool,
     ) -> impl Strategy<
         Value = (
             Vec<SsTable>,
@@ -383,31 +344,12 @@ mod tests {
             let mut tables = Vec::with_capacity(kvs_vec.len());
             let mut vers_cnt = Vec::with_capacity(kvs_vec.len());
             for kvs in kvs_vec {
-                let (t, ver_cnt) = create_multi_version_sst(&kvs);
-                tables.push(t);
-                vers_cnt.push(ver_cnt);
-                total_kvs.extend(kvs);
-            }
-            (tables, vers_cnt, total_kvs)
-        })
-    }
-
-    fn arb_async_sstables(
-        max_tables: usize,
-        max_rows: usize,
-    ) -> impl Strategy<
-        Value = (
-            Vec<SsTable>,
-            Vec<usize>, // vers_cnt
-            Vec<(String, String)>,
-        ),
-    > {
-        arb_kvs_vec(max_tables, max_rows).prop_map(move |kvs_vec| {
-            let mut total_kvs = Vec::with_capacity(kvs_vec.iter().map(|x| x.len()).sum());
-            let mut tables = Vec::with_capacity(kvs_vec.len());
-            let mut vers_cnt = Vec::with_capacity(kvs_vec.len());
-            for kvs in kvs_vec {
-                let (t, ver_cnt) = block_on(create_multi_version_sst_async(&kvs));
+                let mode = if cold {
+                    ReadMode::Async
+                } else {
+                    ReadMode::Sync
+                };
+                let (t, ver_cnt) = create_multi_version_sst(&kvs, mode);
                 tables.push(t);
                 vers_cnt.push(ver_cnt);
                 total_kvs.extend(kvs);
@@ -417,24 +359,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false)]
-    #[case::reverse(true)]
-    fn test_concat_iterator_arb(#[case] reverse: bool) {
-        proptest!(|((tables, vers_cnt, total_kvs) in arb_sstables(5, 10), seek_keys in prop::collection::vec(0usize..=100, 20))| {
-            test_concat_iterator_arb_impl(tables, vers_cnt, total_kvs, reverse, seek_keys)?;
+    fn test_concat_iterator_arb(
+        #[values(false, true)] reverse: bool,
+        #[values(false, true)] cold: bool,
+    ) {
+        proptest!(|((tables, vers_cnt, total_kvs) in arb_sstables(5, 10, cold), seek_keys in prop::collection::vec(0usize..=100, 20))| {
+            block_on(test_concat_iterator_arb_impl(tables, vers_cnt, total_kvs, reverse, seek_keys))?;
         })
     }
 
-    #[rstest]
-    #[case(false)]
-    #[case::reverse(true)]
-    fn test_concat_iterator_arb_async(#[case] reverse: bool) {
-        proptest!(|((tables, vers_cnt, total_kvs) in arb_async_sstables(5, 10), seek_keys in prop::collection::vec(0usize..=100, 20))| {
-            block_on(test_concat_iterator_arb_impl_async(tables, vers_cnt, total_kvs, reverse, seek_keys))?;
-        })
-    }
-
-    #[maybe_async::both]
     async fn test_concat_iterator_arb_impl(
         tables: Vec<SsTable>,
         vers_cnt: Vec<usize>,
@@ -447,16 +380,16 @@ mod tests {
 
         let first_pos = if !reverse { 0 } else { total_kvs.len() };
 
-        it.rewind().await.unwrap();
+        table::with_not_ready_retry(|| it.rewind()).await.unwrap();
         verify_next(&mut it, first_pos, &total_kvs, reverse).await?;
 
-        it.rewind().await.unwrap();
+        table::with_not_ready_retry(|| it.rewind()).await.unwrap();
         verify_next_version(&mut it, first_pos, &total_kvs, reverse, Some(total_vers)).await?;
 
         for seek_only in [false, true] {
             for &i in &seek_keys {
                 let key = get_test_key("xkey", i);
-                it.seek(InnerKey::from_inner_buf(key.as_bytes()))
+                table::with_not_ready_retry(|| it.seek(InnerKey::from_inner_buf(key.as_bytes())))
                     .await
                     .unwrap();
 
@@ -477,9 +410,11 @@ mod tests {
                 } else {
                     verify_next(&mut it, ref_pos, &total_kvs, reverse).await?;
 
-                    it.seek(InnerKey::from_inner_buf(key.as_bytes()))
-                        .await
-                        .unwrap();
+                    table::with_not_ready_retry(|| {
+                        it.seek(InnerKey::from_inner_buf(key.as_bytes()))
+                    })
+                    .await
+                    .unwrap();
                     verify_next_version(&mut it, ref_pos, &total_kvs, reverse, None).await?;
                 }
             }
@@ -489,7 +424,6 @@ mod tests {
 
     // NOTE: the `ref_pos` is exclusive for reverse iterator, to avoid to handle
     // negative `ref_pos`.
-    #[maybe_async::both]
     async fn verify_next(
         it: &mut ConcatIterator,
         ref_pos: usize,
@@ -510,7 +444,7 @@ mod tests {
             prop_assert_eq!(k, InnerKey::from_inner_buf(ref_key.as_bytes()));
             prop_assert_eq!(v.get_value(), ref_val.as_bytes());
 
-            next!(it).await.unwrap();
+            table::with_not_ready_retry(|| it.next()).await.unwrap();
         }
         prop_assert!(!it.valid(), "{:?}", it);
         Ok(())
@@ -518,7 +452,6 @@ mod tests {
 
     // NOTE: the `ref_pos` is exclusive for reverse iterator, to avoid to handle
     // negative `ref_pos`.
-    #[maybe_async::both]
     async fn verify_next_version(
         it: &mut ConcatIterator,
         ref_pos: usize,
@@ -542,7 +475,10 @@ mod tests {
             prop_assert_eq!(v.get_value(), ref_val.as_bytes());
             total_vers += 1;
 
-            while next_version!(it).await.unwrap() {
+            while table::with_not_ready_retry(|| it.next_version())
+                .await
+                .unwrap()
+            {
                 let k = it.key();
                 let v = it.value();
 
@@ -553,7 +489,7 @@ mod tests {
                 total_vers += 1;
             }
 
-            next!(it).await.unwrap();
+            table::with_not_ready_retry(|| it.next()).await.unwrap();
         }
         prop_assert!(!it.valid(), "{:?}", it);
 

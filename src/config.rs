@@ -2041,6 +2041,8 @@ pub struct BackupConfig {
     pub enable_auto_tune: bool,
     pub auto_tune_remain_threads: usize,
     pub auto_tune_refresh_interval: ReadableDuration,
+    /// Size of the backup IO runtime, created at startup. Requires a restart.
+    #[online_config(skip)]
     pub io_thread_size: usize,
     // Do not expose this config to user.
     // It used to debug s3 503 error.
@@ -2463,6 +2465,11 @@ impl ConfigManager for LogConfigManager {
         info!("update log config"; "config" => ?changes);
         Ok(())
     }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // Both fields are stored in atomics that are read on every use.
+        change.clone()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
@@ -2676,7 +2683,7 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub resource_metering: ResourceMeteringConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub dfs: DFSConfig,
 
     #[online_config(submodule)]
@@ -2913,6 +2920,8 @@ impl TikvConfig {
             self.split.validate()?;
         }
         self.security.validate()?;
+        self.dfs
+            .validate_remote_compactor_addr(!self.security.ca_path.is_empty())?;
         self.import.validate()?;
         self.backup.validate()?;
         self.backup_stream.validate()?;
@@ -3736,9 +3745,11 @@ fn to_config_change(change: HashMap<String, String>) -> CfgResult<ConfigChange> 
         if let Some(field) = fields.pop() {
             return match typed.get(&field) {
                 None => Err(format!("unexpect fields: {}", field).into()),
-                Some(ConfigValue::Skip) => {
-                    Err(format!("config {} can not be changed", field).into())
-                }
+                Some(ConfigValue::Skip) => Err(format!(
+                    "config {} can not be changed online, restart required",
+                    field
+                )
+                .into()),
                 Some(ConfigValue::Module(m)) => {
                     if let ConfigValue::Module(n_dst) = dst
                         .entry(field)
@@ -3875,6 +3886,7 @@ pub enum Module {
     ResourceControl,
     BackupStream,
     Kvengine,
+    Dfs,
     Log,
     Memory,
     Unknown(String),
@@ -3906,6 +3918,7 @@ impl From<&str> for Module {
             "resource_metering" => Module::ResourceMetering,
             "resource_control" => Module::ResourceControl,
             "kvengine" => Module::Kvengine,
+            "dfs" => Module::Dfs,
             "log" => Module::Log,
             "memory" => Module::Memory,
             n => Module::Unknown(n.to_owned()),
@@ -4025,6 +4038,43 @@ impl ConfigController {
 
     pub fn get_current(&self) -> TikvConfig {
         self.inner.read().unwrap().current.clone()
+    }
+
+    /// Dry run of updating the config to `candidate`: returns the changes that
+    /// the registered config managers would apply at runtime, without applying
+    /// anything. Changes to modules without a registered manager, and changes
+    /// that a manager does not accept, are left out.
+    ///
+    /// `candidate` is first adjusted and validated as `update` does, so config
+    /// managers can rely on `TikvConfig::validate`. Returns an error if it is
+    /// invalid.
+    ///
+    /// A caller that applies only the returned changes must treat any
+    /// remaining difference from `candidate` as requiring a restart, and must
+    /// find it before applying anything: apply the returned changes to a copy
+    /// of the current config and compare that copy with `candidate`. Comparing
+    /// field names is not enough, as online values can lose precision (a
+    /// duration is encoded in whole milliseconds). The result holds only while
+    /// no other config update happens in between.
+    pub fn dry_run(&self, candidate: &TikvConfig) -> CfgResult<ConfigChange> {
+        let mut candidate = candidate.clone();
+        candidate.adjust_cpu_limited_worker_counts();
+        candidate.validate()?;
+
+        let inner = self.inner.read().unwrap();
+        let mut accepted = ConfigChange::new();
+        for (name, change) in inner.current.diff(&candidate) {
+            let (ConfigValue::Module(change), Some(mgr)) =
+                (change, inner.config_mgrs.get(&Module::from(name.as_str())))
+            else {
+                continue;
+            };
+            let change = mgr.dry_run(&change);
+            if !change.is_empty() {
+                accepted.insert(name, ConfigValue::Module(change));
+            }
+        }
+        Ok(accepted)
     }
 }
 
@@ -4548,7 +4598,7 @@ mod tests {
         );
         assert_eq!(
             to_config_change(change).unwrap_err().to_string(),
-            "config max_read_cpu_ratio can not be changed"
+            "config max_read_cpu_ratio can not be changed online, restart required"
         );
 
         let mut change = HashMap::new();
@@ -4878,6 +4928,52 @@ mod tests {
         fn dispatch(&mut self, _change: ConfigChange) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
+    }
+
+    /// Accepts every change in a dry run and must never be dispatched.
+    struct AcceptAllCfgMgr;
+
+    impl ConfigManager for AcceptAllCfgMgr {
+        fn dispatch(&mut self, _change: ConfigChange) -> Result<(), Box<dyn Error>> {
+            unreachable!("a dry run must not dispatch")
+        }
+
+        fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+            change.clone()
+        }
+    }
+
+    #[test]
+    fn test_dry_run_returns_only_changes_accepted_by_registered_managers() {
+        let (mut current, _dir) = TikvConfig::with_tmp().unwrap();
+        current.validate().unwrap();
+        let cfg_controller = ConfigController::new(current.clone());
+        cfg_controller.register(Module::Split, Box::new(AcceptAllCfgMgr));
+        cfg_controller.register(Module::Readpool, Box::new(DummyCfgMgr));
+
+        let mut candidate = current.clone();
+        // Accepted by the split manager.
+        candidate.split.qps_threshold += 1;
+        // Rejected because `DummyCfgMgr` does not override `dry_run`.
+        candidate.readpool.unified.auto_adjust_pool_size =
+            !current.readpool.unified.auto_adjust_pool_size;
+        // Rejected because no manager is registered for `gc`.
+        candidate.gc.batch_keys += 1;
+
+        let mut split = ConfigChange::new();
+        split.insert(
+            "qps_threshold".to_owned(),
+            ConfigValue::Usize(candidate.split.qps_threshold),
+        );
+        let mut expected = ConfigChange::new();
+        expected.insert("split".to_owned(), ConfigValue::Module(split));
+        assert_eq!(cfg_controller.dry_run(&candidate).unwrap(), expected);
+
+        // An invalid candidate is an error.
+        candidate.readpool.unified.min_thread_count = 0;
+        let err = cfg_controller.dry_run(&candidate).unwrap_err();
+        assert!(err.to_string().contains("min-thread-count"), "{}", err);
+        assert_eq!(cfg_controller.get_current(), current);
     }
 
     #[test]
@@ -6288,6 +6384,7 @@ mod tests {
             ("resolved_ts", Module::ResolvedTs),
             ("resource_metering", Module::ResourceMetering),
             ("kvengine", Module::Kvengine),
+            ("dfs", Module::Dfs),
             ("unknown", Module::Unknown("unknown".to_string())),
         ];
         for (name, module) in cases {

@@ -1750,9 +1750,10 @@ pub mod v1x {
         error::Error as NativeBrError,
         online_snapshot::pack_backups_from_online_snapshot_with_cfg,
         packing::{
-            CopyPackedRun, CopyStep, MigratePackEnv, NoopReporter, PackBackupStep, PackConfig,
-            PackContext, PackedRestoreSource, ReportCopyStepTrait, ReportPackBackupStepTrait,
-            ReportUnpackStepTrait, UnpackRun, UnpackStep, offline_pd::OfflinePd,
+            CopyPackedRun, CopyStep, MigratePackEnv, NoopReporter, OnlinePackTrigger,
+            PackBackupStep, PackConfig, PackContext, PackedRestoreSource, ReportCopyStepTrait,
+            ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun, UnpackStep,
+            offline_pd::OfflinePd,
         },
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreSource, RestoreStep},
     };
@@ -2362,7 +2363,8 @@ pub mod v1x {
             } else {
                 req.keyspaces
             };
-            let result = run_online_pack(br.clone(), names, reporter).await;
+            let result =
+                run_online_pack(br.clone(), names, OnlinePackTrigger::Manual, reporter).await;
             br_cx.finish_task(task_id, result);
         }
 
@@ -3773,12 +3775,19 @@ pub mod v1x {
         br: Arc<NativeBrManager>,
         keyspaces: Vec<String>,
     ) -> Result<Vec<PackKeyspaceResult>> {
-        run_online_pack(br, keyspaces, Arc::new(NoopReporter)).await
+        run_online_pack(
+            br,
+            keyspaces,
+            OnlinePackTrigger::Scheduled,
+            Arc::new(NoopReporter),
+        )
+        .await
     }
 
     async fn run_online_pack(
         br: Arc<NativeBrManager>,
         keyspaces: Vec<String>,
+        trigger: OnlinePackTrigger,
         reporter: Arc<dyn ReportPackBackupStepTrait>,
     ) -> Result<Vec<PackKeyspaceResult>> {
         let cfg = br.config.rl().clone();
@@ -3789,6 +3798,7 @@ pub mod v1x {
             dfs: cfg.dfs,
             security: cfg.security,
             data_dir: Some(br_cx.data_dir.clone()),
+            online_pack_trigger: trigger,
             ..Default::default()
         };
         let pd_client = br_cx.pd_client.clone();

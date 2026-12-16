@@ -158,6 +158,13 @@ impl ConfigManager for LockManagerConfigManager {
         }
         Ok(())
     }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // Atomics are read on every use. `wait_for_lock_timeout` goes to the
+        // waiter manager and deadlock detector, whose queues are unbounded and
+        // reject tasks only after they stop.
+        change.clone()
+    }
 }
 
 #[cfg(test)]

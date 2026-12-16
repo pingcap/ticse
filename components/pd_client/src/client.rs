@@ -60,6 +60,20 @@ pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
 const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
 
+fn decode_min_tso(resp: &pdpb::GetMinTsResponse) -> Result<TimeStamp> {
+    check_resp_header(resp.get_header())?;
+    let ts = resp.get_timestamp();
+    let ts = TimeStamp::compose(
+        ts.get_physical().try_into().unwrap(),
+        ts.get_logical().try_into().unwrap(),
+    );
+    // PD's embedded allocator can return an empty timestamp with a success header.
+    if ts.is_zero() {
+        return Err(box_err!("PD GetMinTS returned a zero timestamp"));
+    }
+    Ok(ts)
+}
+
 fn ttl_to_seconds_ceil(ttl: Duration) -> i64 {
     let secs = ttl
         .as_secs()
@@ -707,9 +721,16 @@ fn set_region_heartbeat_stats(req: &mut pdpb::RegionHeartbeatRequest, region_sta
     req.set_query_stats(region_stat.query_stats);
     req.set_approximate_size(region_stat.approximate_size);
     req.set_approximate_keys(region_stat.approximate_keys);
-    let approximate_kv_size = region_stat.approximate_kv_size;
+    // PD can identify an empty IA-capable region by a single byte of IA data.
+    // Apply the same floor to total KV size since IA bytes are a subset.
+    let min_ia_size = u64::from(region_stat.can_be_ia);
+    let approximate_kv_size = region_stat.approximate_kv_size.max(min_ia_size);
     req.set_approximate_kv_size(approximate_kv_size);
-    req.set_approximate_ia_kv_size(region_stat.approximate_ia_kv_size.min(approximate_kv_size));
+    req.set_approximate_ia_kv_size(
+        region_stat
+            .approximate_ia_kv_size
+            .clamp(min_ia_size, approximate_kv_size),
+    );
     req.set_approximate_columnar_kv_size(region_stat.approximate_columnar_kv_size);
     req.set_cpu_usage(region_stat.cpu_usage);
     req.set_cpu_stats(region_stat.cpu_stats);
@@ -1536,15 +1557,7 @@ impl PdClient for RpcClient {
                     })
             };
 
-            Box::pin(async move {
-                let resp = handler.await?;
-                check_resp_header(resp.get_header())?;
-                let ts: TimeStamp = TimeStamp::compose(
-                    resp.get_timestamp().get_physical().try_into().unwrap(),
-                    resp.get_timestamp().get_logical().try_into().unwrap(),
-                );
-                Ok(ts)
-            }) as PdFuture<_>
+            Box::pin(async move { decode_min_tso(&handler.await?) }) as PdFuture<_>
         };
 
         self.pd_client
@@ -2128,6 +2141,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_get_min_tso_rejects_a_zero_timestamp() {
+        let mut resp = pdpb::GetMinTsResponse::default();
+        resp.mut_header().set_cluster_id(1);
+        decode_min_tso(&resp).expect_err("missing timestamp must fail");
+        resp.set_timestamp(pdpb::Timestamp::default());
+        decode_min_tso(&resp).expect_err("zero timestamp must fail");
+
+        resp.mut_timestamp().set_physical(42);
+        assert_eq!(decode_min_tso(&resp).unwrap(), TimeStamp::compose(42, 0));
+    }
+
+    #[test]
     fn test_global_gc_barrier_ttl_rounds_up_and_saturates() {
         for (ttl, expected) in [
             (Duration::ZERO, 0),
@@ -2287,6 +2312,28 @@ mod tests {
         let mut malformed = pdpb::WatchGcStatesResponse::default();
         malformed.set_changes(vec![pdpb::GcStateChange::default()].into());
         decode_gc_states(malformed).unwrap_err();
+    }
+
+    #[test]
+    fn test_region_heartbeat_identifies_ia_regions_without_ia_data() {
+        for (can_be_ia, kv_size, expected_kv_size, expected_ia_size) in [
+            (false, 0, 0, 0),
+            (true, 0, 1, 1),
+            (false, 100, 100, 0),
+            (true, 100, 100, 1),
+        ] {
+            let mut req = pdpb::RegionHeartbeatRequest::default();
+            set_region_heartbeat_stats(
+                &mut req,
+                RegionStat {
+                    can_be_ia,
+                    approximate_kv_size: kv_size,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(req.get_approximate_kv_size(), expected_kv_size);
+            assert_eq!(req.get_approximate_ia_kv_size(), expected_ia_size);
+        }
     }
 
     #[test]

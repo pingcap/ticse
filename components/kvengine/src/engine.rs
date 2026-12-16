@@ -1597,6 +1597,28 @@ impl EngineCore {
         }
     }
 
+    /// Replace the configured route used for subsequent compaction attempts.
+    pub fn set_remote_compactor_addr(&self, url: String) {
+        if self.comp_client.set_configured_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
+    /// Register an independent endpoint for remote compaction.
+    pub fn register_remote_compactor(&self, url: String) {
+        if self.comp_client.add_remote_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
+    /// Remove a worker registration and reschedule work using the remaining
+    /// routes.
+    pub fn deregister_remote_compactor(&self, url: &str) {
+        if self.comp_client.remove_registered_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
     /// Get the compacting status of a shard.
     /// Returns None if shard not found, otherwise returns the compacting
     /// status.
@@ -2602,7 +2624,7 @@ mod tests {
         let (engine, _) = crate::test_engine::new_test_engine();
         let shard = engine.get_shard(1).unwrap();
         let meta = pending_legacy_ingest_l0_meta(&shard, 100);
-        let compacted_l1 = table::sstable::test_util::build_test_table_with_kvs(&vec![
+        let compacted_l1 = table::sstable::test_util::build_test_table_with_kvs(&[
             ("1000".to_owned(), "value".to_owned()),
             ("2000".to_owned(), "value".to_owned()),
         ]);

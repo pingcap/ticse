@@ -145,6 +145,9 @@ impl raftstore::store::FlowStatsReporter for FlowStatsReporter {
 }
 
 pub struct HeartbeatTask {
+    /// Whether the shard storage class allows IA, even before data reaches that
+    /// tier.
+    pub can_be_ia: bool,
     pub term: u64,
     pub region: metapb::Region,
     pub peer: metapb::Peer,
@@ -3729,6 +3732,7 @@ impl Runnable for PdRunner {
                         approximate_size: hb_task.approximate_size,
                         approximate_keys: hb_task.approximate_keys,
                         approximate_kv_size: hb_task.approximate_kv_size,
+                        can_be_ia: hb_task.can_be_ia,
                         approximate_ia_kv_size: hb_task.approximate_ia_kv_size,
                         approximate_columnar_size: hb_task.approximate_columnar_size,
                         approximate_columnar_kv_size: hb_task.approximate_columnar_kv_size,
@@ -4243,11 +4247,9 @@ mod tests {
     fn hot_read_stats(peer: RegionPeerId) -> ReadStats {
         let mut read_stats = ReadStats::with_sample_num(2);
         for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
-            read_stats.add_query_num(
-                peer,
-                util::build_key_range(start, end, false),
-                pdpb::QueryKind::Get,
-            );
+            read_stats.add_sampled_queries(peer, pdpb::QueryKind::Get, std::iter::once(()), |_| {
+                util::build_key_range(start, end, false)
+            });
         }
         read_stats
             .region_infos
@@ -4677,7 +4679,10 @@ mod tests {
                     runner.store_id,
                     region_id,
                     peer_id,
-                    vec![(b"a".to_vec(), b"z".to_vec())],
+                    resource_metering::ReadCpuTag::Span(
+                        b"a".as_slice().into(),
+                        b"z".as_slice().into(),
+                    ),
                     Arc::default(),
                 ))
             };
