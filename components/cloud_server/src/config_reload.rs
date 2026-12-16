@@ -315,7 +315,12 @@ fn supplied_fields(value: &toml::Value, path: &str, fields: &mut BTreeSet<String
 
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, process::Command};
+    use std::{
+        path::Path,
+        process::Command,
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
 
     use kvengine::ia::util::IaConfig;
     use tikv_util::config::{ReadableDuration, ReadableSize};
@@ -502,6 +507,75 @@ mod tests {
             context.reload(&controller, &digest),
             ReloadOutcome::RuntimeStateUncertain
         );
+    }
+
+    /// Blocks its first dispatch until `release` is dropped, after reporting
+    /// on `entered` that it holds the update lock.
+    struct BlockingSplitCfgMgr {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl online_config::ConfigManager for BlockingSplitCfgMgr {
+        fn dispatch(&mut self, _: online_config::ConfigChange) -> online_config::Result<()> {
+            let _ = self.entered.send(());
+            // Returns at once after the sender is dropped.
+            let _ = self.release.lock().unwrap().recv();
+            Ok(())
+        }
+
+        fn dry_run(&self, change: &online_config::ConfigChange) -> online_config::ConfigChange {
+            change.clone()
+        }
+    }
+
+    #[test]
+    fn test_reload_reads_the_file_after_a_concurrent_persisting_update() {
+        let (context, controller, dir) = reload_fixture(false);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        controller.register(
+            tikv::config::Module::Split,
+            Box::new(BlockingSplitCfgMgr {
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            }),
+        );
+        let old_digest = sha256(file_in(&dir, "").as_bytes());
+
+        let (update, reload) = std::thread::scope(|s| {
+            // A persisting `POST /config` holds the update lock in dispatch.
+            let update = s.spawn(|| {
+                controller
+                    .update_config("split.qps-threshold", "12345")
+                    .map_err(|e| e.to_string())
+            });
+            entered_rx.recv().unwrap();
+            // A reload of the file as it was before the update starts meanwhile.
+            let reload = s.spawn(|| context.reload(&controller, &old_digest));
+            // Only widens the window in which a reload that reads the file
+            // before taking the lock would see the old bytes.
+            std::thread::sleep(Duration::from_millis(100));
+            drop(release_tx);
+            (update.join().unwrap(), reload.join().unwrap())
+        });
+
+        // The reload sees the file the update wrote, and does not revert it.
+        update.unwrap();
+        let written = std::fs::read(&context.config_path).unwrap();
+        assert_eq!(
+            reload,
+            ReloadOutcome::ConfigContentMismatch {
+                expected_sha256: old_digest,
+                observed_sha256: sha256(&written),
+            }
+        );
+        assert!(
+            String::from_utf8(written)
+                .unwrap()
+                .contains("qps-threshold = 12345")
+        );
+        assert_eq!(controller.get_current().split.qps_threshold, 12345);
     }
 
     #[test]
