@@ -1100,12 +1100,11 @@ Why:
 
 Fallback behavior:
 
-- In legacy routing, the configured URL and periodic worker registrations
-  independently supply endpoints. Clearing the URL or deregistering a worker
-  removes only that source, even when both use the same URL. New work runs
-  locally when there are no endpoints at background task admission. The client
-  selects the worker when it sends the first request. If the endpoints are
-  cleared before that selection, the client executes locally.
+- The configured URL and periodic worker registrations supply endpoints to
+  both routing modes. Clearing the URL or deregistering a worker removes only
+  that source, even when both use the same URL. The client picks a worker when
+  it sends the first request. An empty pool at dispatch sends legacy work to
+  the local executor and returns local-first overflow to the pending queue.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff. Each retry
   selects an eligible endpoint after its delay; changing the route does not
@@ -1117,10 +1116,11 @@ Fallback behavior:
   reports completion even if the future is dropped before polling, allowing
   the runner to release the slot exactly once.
 - `kvengine.num-local-compactors` caps scheduler-assigned local work at the
-  total limit and sends overflow to the configured URL. The background task
-  carries its destination in `BACKGROUND_COMPACTION`. Restore compaction
-  runs locally. Other unscoped calls use legacy routing. Remote tasks keep
-  their slot through inline fallback.
+  total limit. Overflow waits for capacity or an eligible endpoint. The task
+  carries its destination in `BACKGROUND_COMPACTION`. Both routing modes apply
+  the configured local fallback policy after remote errors and retain the
+  remote slot through inline fallback. Restore compaction runs locally. Other
+  unscoped calls use legacy routing.
 
 Why:
 
