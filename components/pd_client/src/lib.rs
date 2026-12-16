@@ -78,6 +78,9 @@ pub struct RegionStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    /// Whether PD should recognize this region as IA-capable even when its IA
+    /// size is zero.
+    pub can_be_ia: bool,
     pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
@@ -618,11 +621,9 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
-    /// Subscribes with initial loading. Errors may arrive on the first receive;
-    /// creating a stream does not establish remote capability support.
-    ///
-    /// Initial state may span multiple responses; a received batch must not be
-    /// treated as a complete snapshot.
+    /// Subscribes to live changes without loading an initial snapshot. Errors
+    /// may arrive on the first receive. The stream can remain silent until a
+    /// GC state changes.
     ///
     /// Keyspace and global GC barrier details are omitted. Empty barrier lists
     /// do not mean protection is absent. Use the effective safe points returned
@@ -664,6 +665,25 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
 
     fn get_min_tso(&self) -> PdFuture<TimeStamp> {
         unimplemented!()
+    }
+
+    /// Set or update a global GC barrier and return the timestamp stored by PD.
+    ///
+    /// Passing `TimeStamp::zero()` asks PD to select the protection timestamp.
+    /// Fractional TTLs are rounded up to whole seconds.
+    /// Returns `Error::Incompatible` when PD reports an incompatible version
+    /// or returns gRPC `UNIMPLEMENTED` for this RPC.
+    fn set_global_gc_barrier(
+        &self,
+        _barrier_id: String,
+        _barrier_ts: TimeStamp,
+        _ttl: Duration,
+    ) -> PdFuture<TimeStamp> {
+        Box::pin(async {
+            Err(tikv_util::box_err!(
+                "set_global_gc_barrier is not implemented for this PdClient"
+            ))
+        })
     }
 
     /// Set a service safe point.

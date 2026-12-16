@@ -390,7 +390,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             reschedule,
         )?;
         if let Some(rate) = ndv_rate {
-            table_scanner.sample_rows(rate);
+            table_scanner.sample_rows(rate)?;
         }
         Ok(Self {
             data: table_scanner,

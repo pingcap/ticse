@@ -152,6 +152,27 @@ pub struct PackContext {
     _temp_dir: Option<TempDir>,
 }
 
+/// Trigger that determines the DFS directory for an online pack.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum OnlinePackTrigger {
+    #[default]
+    Manual,
+    Scheduled,
+}
+
+impl OnlinePackTrigger {
+    /// All trigger directories scanned by the online backup catalog.
+    pub const ALL: [Self; 2] = [Self::Manual, Self::Scheduled];
+
+    /// Directory prefix relative to the online manifest root.
+    pub fn directory_prefix(self) -> &'static str {
+        match self {
+            Self::Manual => "manual/",
+            Self::Scheduled => "scheduled/",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct PackConfig {
     pub dfs: DFSConfig,
@@ -161,6 +182,10 @@ pub struct PackConfig {
     pub backup_name: String,
 
     pub keyspace_name: String,
+
+    /// Set by the caller that starts the online pack.
+    #[serde(skip)]
+    pub online_pack_trigger: OnlinePackTrigger,
 }
 
 pub struct PackedBackupMeta {
@@ -275,7 +300,7 @@ pub fn pack_backup_with_cfg(
         .enable_all()
         .build()
         .unwrap();
-    let mut ctx = PackContext::create_from_config(&cfg)?;
+    let mut ctx = PackContext::create_from_config(&cfg, None)?;
     ctx.set_reporter(reporter);
 
     let (path, content) = runtime.block_on(ctx.execute(&cfg.backup_name))?;
@@ -294,6 +319,8 @@ pub struct PackEnv {
     pub _temp_dir: Option<TempDir>,
 
     pub restore_conf: RestoreConfig,
+    /// A resolved process master key, if the caller already has one.
+    pub master_key: Option<MasterKey>,
     pub reporter: Arc<dyn ReportPackBackupStepTrait>,
 }
 
@@ -324,7 +351,9 @@ impl PackContext {
         )
     }
 
-    pub fn create_from_config(config: &PackConfig) -> Result<Self> {
+    /// Creates an offline packing context, resolving the master key from config
+    /// only if the caller has no cached key.
+    pub fn create_from_config(config: &PackConfig, master_key: Option<MasterKey>) -> Result<Self> {
         let dfs = new_dfs_from_config(config.dfs.clone());
         let hnd = dfs.get_runtime().handle();
 
@@ -364,6 +393,7 @@ impl PackContext {
             work_path,
             _temp_dir,
             restore_conf,
+            master_key,
             reporter: Arc::new(NoopReporter),
         };
         Self::create_from_env(env, backup_meta, archive_reader, keyspace_meta)
@@ -400,7 +430,7 @@ impl PackContext {
             load_all_tables: false,
             override_dfs: Some(Arc::clone(&overlay_fs) as Arc<dyn Dfs>),
             offline_packing: true,
-            master_key: None,
+            master_key: env.master_key,
         };
         let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
 

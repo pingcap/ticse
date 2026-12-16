@@ -220,6 +220,11 @@ impl ConfigManager for SplitConfigManager {
         );
         Ok(())
     }
+
+    fn dry_run(&self, change: &ConfigChange) -> ConfigChange {
+        // The auto split controller tracks the shared config on every tick.
+        change.clone()
+    }
 }
 
 impl std::ops::Deref for SplitConfigManager {

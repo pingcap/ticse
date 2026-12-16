@@ -456,7 +456,7 @@ fn test_mapped_blob_refs_survive_snapshot_reload_and_major_compaction() {
                 physical_id
             );
         }
-        let mut iter = block_on(snap.new_iterator_async(WRITE_CF, false, false, None, false));
+        let mut iter = snap.new_iterator(WRITE_CF, false, false, None, false);
         block_on(iter.seek_async(&engine.key_builder.i_to_outer_key(0))).unwrap();
         for i in 0..75 {
             assert!(iter.valid());
@@ -593,7 +593,7 @@ fn test_l0_compaction_writes_checksummed_blob_tables() {
         .find(|t| t.get_cf() == WRITE_CF as i32)
         .unwrap();
     let mut iter = load_sst(&engine, sst_create.get_id()).new_iterator(false, false);
-    iter.rewind();
+    iter.rewind().unwrap();
     let blob_ref = iter.value().get_blob_ref();
     let fs = engine.fs.as_ref();
     let blob_opts = dfs::Options::default().with_type(FileType::Blob);

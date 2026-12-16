@@ -479,7 +479,7 @@ impl Engine {
         );
     }
 
-    /// Refreshes the Store limiter from live memtable memory accounting.
+    /// Refreshes the Store limiter from live and GC-retained memtable usage.
     ///
     /// This deliberately avoids disk inspection and per-file statistics so a
     /// foreground controller can refresh memory pressure independently of the
@@ -504,6 +504,12 @@ impl Engine {
                 usage = usage.saturating_add(memtable.memory_usage());
             }
         }
+        // Read the retirement charge before rechecking the live set. If a
+        // scanned shard was transferred to GC, discard the overlapping sample.
+        let retired_usage = match self.retired_files.try_lock() {
+            Ok(retired) => retired.memory_usage.used(),
+            Err(_) => return,
+        };
         let shards = self.shards.pin();
         if versions.iter().any(|id_ver| {
             shards
@@ -514,7 +520,7 @@ impl Engine {
             return;
         }
         drop(shards);
-        self.update_memtables_usage(usage, observed_at);
+        self.update_memtables_usage(usage.saturating_add(retired_usage), observed_at);
     }
 
     /// Returns the hard limit of the memory usage of memtables.
@@ -1137,7 +1143,7 @@ impl EngineCore {
                         "data_seq" => data_sequence,
                         "base_ver" => base_version);
                 }
-                if mem_tbl.has_data_in_bound(shard.data_bound()) {
+                if mem_tbl.has_data_in_bound(shard.data_bound())? {
                     max_ts = std::cmp::max(max_ts, mem_tbl.data_max_ts());
                     mem_tbls.push(mem_tbl.clone());
                 }
@@ -1266,7 +1272,7 @@ impl EngineCore {
         // never splits a key's versions across two files (see fn doc).
         #[cfg(debug_assertions)]
         let mut prev_file_biggest: Option<Vec<u8>> = None;
-        iter.rewind();
+        iter.rewind()?;
         while iter.valid() {
             if fids.is_empty() {
                 fids = self.id_allocator.alloc_id(10)?;
@@ -1275,7 +1281,7 @@ impl EngineCore {
             builder.reset(id);
             while iter.valid() {
                 builder.add(iter.key(), &iter.value(), None)?;
-                iter.next();
+                iter.next()?;
                 // Cut by size only — safe because the source is single-version
                 // per key (see fn doc); a cut never splits a key's versions.
                 if builder.estimated_size() > max_table_size || !iter.valid() {
@@ -1588,6 +1594,28 @@ impl EngineCore {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
         if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());
+        }
+    }
+
+    /// Replace the configured route used for subsequent compaction attempts.
+    pub fn set_remote_compactor_addr(&self, url: String) {
+        if self.comp_client.set_configured_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
+    /// Register an independent endpoint for remote compaction.
+    pub fn register_remote_compactor(&self, url: String) {
+        if self.comp_client.add_remote_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
+        }
+    }
+
+    /// Remove a worker registration and reschedule work using the remaining
+    /// routes.
+    pub fn deregister_remote_compactor(&self, url: &str) {
+        if self.comp_client.remove_registered_compactor(url) {
+            self.send_compact_msg(CompactMsg::RouteChanged);
         }
     }
 
@@ -2140,7 +2168,15 @@ mod tests {
         batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
         table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
         let bytes = table.memory_usage();
-        let usage = || engine.collect_store_usage_stats().mem_tables_memory_usage;
+        let usage = || {
+            engine.refresh_store_memtable_pressure();
+            let sampled = engine.store_limiter.pressure_snapshot().unwrap().usage;
+            assert_eq!(
+                sampled,
+                engine.collect_store_usage_stats().mem_tables_memory_usage
+            );
+            sampled
+        };
         assert!(bytes > 0);
         assert_eq!(usage(), bytes);
 
@@ -2274,6 +2310,24 @@ mod tests {
 
         engine.refresh_store_memtable_pressure();
         assert!(engine.store_limiter.pressure_snapshot().unwrap().usage > before.usage);
+    }
+
+    #[test]
+    fn test_refresh_store_memtable_pressure_skips_busy_retirement() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        engine.refresh_store_memtable_pressure();
+        let before = engine.store_limiter.pressure_snapshot().unwrap();
+
+        let _retiring = engine.retired_files.lock().unwrap();
+        engine.refresh_store_memtable_pressure();
+        assert_eq!(
+            engine
+                .store_limiter
+                .pressure_snapshot()
+                .unwrap()
+                .observed_at,
+            before.observed_at
+        );
     }
 
     #[test]
@@ -2570,7 +2624,7 @@ mod tests {
         let (engine, _) = crate::test_engine::new_test_engine();
         let shard = engine.get_shard(1).unwrap();
         let meta = pending_legacy_ingest_l0_meta(&shard, 100);
-        let compacted_l1 = table::sstable::test_util::build_test_table_with_kvs(&vec![
+        let compacted_l1 = table::sstable::test_util::build_test_table_with_kvs(&[
             ("1000".to_owned(), "value".to_owned()),
             ("2000".to_owned(), "value".to_owned()),
         ]);

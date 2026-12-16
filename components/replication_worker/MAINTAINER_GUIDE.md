@@ -284,8 +284,10 @@
   subsequent apply-driven events.
 
 ### Incremental scan handler details
-- Uses `new_delta_write_iterator_async(checkpoint_ts)` over the write CF.
+- Uses `new_delta_write_iterator(checkpoint_ts)` over the write CF.
 - Skips index keys and deletes, and ignores versions <= `checkpoint_ts`.
+- Resolves the selected version's blob reference before emitting its value.
+  An unreadable current blob fails registration.
 - Computes `old_value` by reading at `commit_ts - 1` to match TiCDC semantics.
 - Batches share a cancellation flag so the drain drops queued rows from a
   failed initialization. A successful scan waits for the final barrier.

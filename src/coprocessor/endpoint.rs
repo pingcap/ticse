@@ -130,7 +130,7 @@ fn new_cop_resource_tag(
             (None, _) => ReadCpuTag::Excluded,
             (Some((start, end)), [range])
                 if is_raw_point_range(start, end)
-                    || (req_tag == ReqTag::select && is_int_handle_point(range)) =>
+                    || (req_ctx.is_int_handle_table_scan && is_int_handle_point(range)) =>
             {
                 ReadCpuTag::Point
             }
@@ -1029,10 +1029,13 @@ impl<E: Engine> Endpoint<E> {
                 box_try!(dag.merge_from(&mut input));
                 let mut table_scan = false;
                 let mut is_desc_scan = false;
-                if let Some(scan) = dag.get_executors().iter().next() {
+                let mut is_int_handle_table_scan = false;
+                if let Some(scan) = dag.get_executors().first() {
                     table_scan = scan.get_tp() == ExecType::TypeTableScan;
                     if table_scan {
-                        is_desc_scan = scan.get_tbl_scan().get_desc();
+                        let table_scan = scan.get_tbl_scan();
+                        is_desc_scan = table_scan.get_desc();
+                        is_int_handle_table_scan = table_scan.get_primary_column_ids().is_empty();
                     } else {
                         is_desc_scan = scan.get_idx_scan().get_desc();
                     }
@@ -1063,7 +1066,7 @@ impl<E: Engine> Endpoint<E> {
                             .is_some()
                     })
                     .and_then(|ctx| ctx.extract(context.get_keyspace_id(), &ranges, &dag));
-                req_ctx = ReqContext::new(
+                let mut dag_ctx = ReqContextInner::new(
                     context,
                     ranges,
                     self.max_handle_duration,
@@ -1073,6 +1076,8 @@ impl<E: Engine> Endpoint<E> {
                     cache_match_version,
                     lazy_remote_pattern,
                 );
+                dag_ctx.is_int_handle_table_scan = is_int_handle_table_scan;
+                req_ctx = dag_ctx.into();
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorDag;
                     tracker.req_info.start_ts = start_ts;
@@ -2893,7 +2898,12 @@ mod tests {
     use test_coprocessor::ProductTable;
     use tidb_query_common::util::convert_to_prefix_next;
     use tidb_query_datatype::{
-        codec::{Datum, table},
+        codec::{
+            Datum,
+            datum::DECIMAL_FLAG,
+            mysql::{Decimal, DecimalEncoder},
+            table,
+        },
         expr::EvalContext,
     };
     use tikv_kv::{MockEngine, MockEngineBuilder, destroy_tls_engine, set_tls_engine};
@@ -8637,22 +8647,7 @@ mod tests {
             enabled.read_cpu_tag(),
             &ReadCpuTag::Span(b"a".as_slice().into(), b"z".as_slice().into())
         );
-        let row_42 = table::encode_row_key(1, 42);
-        let row_43 = table::encode_row_key(1, 43);
-        let row_44 = table::encode_row_key(1, 44);
-        let prefix = ApiV2::get_txn_keyspace_prefix(7);
-        let scoped_row_42 = [prefix.as_slice(), &row_42].concat();
-        let scoped_row_43 = [prefix.as_slice(), &row_43].concat();
         for (bounds, expected) in [
-            (&[(&row_42[..], &row_43[..])][..], ReadCpuTag::Point),
-            (
-                &[(&scoped_row_42[..], &scoped_row_43[..])][..],
-                ReadCpuTag::Point,
-            ),
-            (
-                &[(&row_42[..], &row_44[..])][..],
-                ReadCpuTag::Span(row_42.as_slice().into(), row_44.as_slice().into()),
-            ),
             (
                 &[(b"k".as_slice(), b"k\0".as_slice())][..],
                 ReadCpuTag::Point,
@@ -8675,6 +8670,93 @@ mod tests {
                 crate::coprocessor::tests::req_ctx(req_ctx.context.clone(), bounds, false);
             assert_eq!(
                 new_cop_resource_tag(&req_ctx, ReqTag::select, true).read_cpu_tag(),
+                &expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_cop_read_cpu_tag_gates_prefix_next_on_integer_handle_table_scan() {
+        let endpoint = build_db9_test_endpoint_with_config(
+            TestEngineBuilder::new().build().unwrap(),
+            Config::default(),
+            ConcurrencyManager::new(1.into()),
+            None,
+        );
+        let row_42 = table::encode_row_key(1, 42);
+        let row_43 = table::encode_row_key(1, 43);
+        let row_44 = table::encode_row_key(1, 44);
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(7);
+        let scoped_row_42 = [keyspace_prefix.as_slice(), &row_42].concat();
+        let scoped_row_43 = [keyspace_prefix.as_slice(), &row_43].concat();
+
+        let mut decimal = vec![DECIMAL_FLAG];
+        decimal
+            .write_decimal(&Decimal::from(1_234_567_890_i64), 10, 0)
+            .unwrap()
+            .unwrap();
+        let common_handle_prefix = table::encode_common_handle_row_key(1, &decimal);
+        assert_eq!(common_handle_prefix.len(), RECORD_ROW_KEY_LEN);
+        let mut common_handle_end = common_handle_prefix.clone();
+        convert_to_prefix_next(&mut common_handle_end);
+
+        let mut table_scan = Executor::default();
+        table_scan.set_tp(ExecType::TypeTableScan);
+        table_scan.mut_tbl_scan().set_table_id(1);
+        let mut common_handle_scan = table_scan.clone();
+        common_handle_scan
+            .mut_tbl_scan()
+            .set_primary_column_ids(vec![1, 2]);
+        let mut index_scan = Executor::default();
+        index_scan.set_tp(ExecType::TypeIndexScan);
+        index_scan.mut_idx_scan().set_table_id(1);
+
+        for (scan, api_version, start, end, expected_point) in [
+            (&table_scan, ApiVersion::V1, &row_42, &row_43, true),
+            (
+                &table_scan,
+                ApiVersion::V2,
+                &scoped_row_42,
+                &scoped_row_43,
+                true,
+            ),
+            (
+                &common_handle_scan,
+                ApiVersion::V1,
+                &common_handle_prefix,
+                &common_handle_end,
+                false,
+            ),
+            (&index_scan, ApiVersion::V1, &row_42, &row_43, false),
+            (&table_scan, ApiVersion::V1, &row_42, &row_44, false),
+        ] {
+            let mut dag = DagRequest::default();
+            dag.mut_executors().push(scan.clone());
+            let mut request = coppb::Request::default();
+            request.set_tp(REQ_TYPE_DAG);
+            request.set_start_ts(10);
+            request.set_data(dag.write_to_bytes().unwrap());
+            request.mut_context().set_api_version(api_version);
+            let mut range = coppb::KeyRange::default();
+            range.set_start(start.clone());
+            range.set_end(end.clone());
+            request.mut_ranges().push(range);
+
+            let parsed = endpoint
+                .parse_request_and_check_memory_locks(
+                    request,
+                    None,
+                    CopRequestMode::Unary,
+                    u64::MAX,
+                )
+                .unwrap();
+            let expected = if expected_point {
+                ReadCpuTag::Point
+            } else {
+                ReadCpuTag::Span(start.as_slice().into(), end.as_slice().into())
+            };
+            assert_eq!(
+                new_cop_resource_tag(&parsed.req_ctx, parsed.req_tag, true).read_cpu_tag(),
                 &expected
             );
         }

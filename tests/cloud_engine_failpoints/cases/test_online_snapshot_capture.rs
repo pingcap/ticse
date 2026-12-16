@@ -175,6 +175,7 @@ fn check_capture_keeps_lock_or_record(resolve_time: ResolveTime) {
         restored[0]
             .get_cf(cf)
             .get(InnerKey::from_outer_key(key), u64::MAX, &mut Vec::new())
+            .unwrap()
             .version
     };
     assert!(

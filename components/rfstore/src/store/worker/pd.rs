@@ -146,6 +146,9 @@ impl raftstore::store::FlowStatsReporter for FlowStatsReporter {
 }
 
 pub struct HeartbeatTask {
+    /// Whether the shard storage class allows IA, even before data reaches that
+    /// tier.
+    pub can_be_ia: bool,
     pub term: u64,
     pub region: metapb::Region,
     pub peer: metapb::Peer,
@@ -3721,6 +3724,7 @@ impl Runnable for PdRunner {
                         approximate_size: hb_task.approximate_size,
                         approximate_keys: hb_task.approximate_keys,
                         approximate_kv_size: hb_task.approximate_kv_size,
+                        can_be_ia: hb_task.can_be_ia,
                         approximate_ia_kv_size: hb_task.approximate_ia_kv_size,
                         approximate_columnar_size: hb_task.approximate_columnar_size,
                         approximate_columnar_kv_size: hb_task.approximate_columnar_kv_size,
@@ -5393,12 +5397,12 @@ mod tests {
         let label = "<unknown_810001>";
 
         for include_null in [false, true] {
-            for (points, expected) in [
-                (vec![(810_001, 11)], vec![label]),
-                (vec![(810_001, 11), (0, 0)], vec![label]),
-                (vec![(810_001, 11), (0, 0), (0xFFFFFE, 0)], vec![]),
-                (vec![(810_001, 11), (0, 0)], vec![label]),
-                (vec![], vec![]),
+            for (points, removed, expected) in [
+                (vec![(810_001, 11)], vec![], vec![label]),
+                (vec![(810_001, 11), (0, 0)], vec![], vec![label]),
+                (vec![(810_001, 11), (0, 0), (0xFFFFFE, 0)], vec![], vec![]),
+                (vec![(810_001, 11), (0, 0)], vec![0xFFFFFE], vec![label]),
+                (vec![], vec![810_001, 0], vec![]),
             ] {
                 let mut points = points;
                 if include_null {
@@ -5406,12 +5410,13 @@ mod tests {
                 }
                 let states = metric_gc_states(&points);
                 if let Some(engine) = &engine {
+                    use txn_types::GcStateChange::{Removed, Upsert};
+
                     engine.apply_gc_states_changes(
-                        true,
-                        states
-                            .keyspace_gc_states
-                            .into_values()
-                            .map(txn_types::GcStateChange::Upsert)
+                        removed
+                            .into_iter()
+                            .map(Removed)
+                            .chain(states.keyspace_gc_states.into_values().map(Upsert))
                             .collect(),
                     );
                     update_watched_gc_safe_point_metrics(engine, &storage, 123, 2, &reported);
@@ -5495,7 +5500,6 @@ mod tests {
         let states = metric_gc_states(&points);
         if let Some(engine) = &engine {
             engine.apply_gc_states_changes(
-                true,
                 states
                     .keyspace_gc_states
                     .values()
@@ -5590,7 +5594,6 @@ mod tests {
         for count_threshold in [0, 1] {
             let states = metric_gc_states(&[(NULL_KEYSPACE_ID, 99), (0xFFFFFE, 42)]);
             engine.apply_gc_states_changes(
-                true,
                 states
                     .keyspace_gc_states
                     .into_values()
@@ -5608,7 +5611,6 @@ mod tests {
 
             let states = metric_gc_states(&[(NULL_KEYSPACE_ID, 0), (0xFFFFFE, 0)]);
             engine.apply_gc_states_changes(
-                false,
                 states
                     .keyspace_gc_states
                     .into_values()
@@ -5627,7 +5629,6 @@ mod tests {
 
             let states = metric_gc_states(&[(0xFFFFFE, 43)]);
             engine.apply_gc_states_changes(
-                false,
                 states
                     .keyspace_gc_states
                     .into_values()
@@ -5642,8 +5643,7 @@ mod tests {
                 &reported,
             );
             assert_eq!(metric.with_label_values(&["SYSTEM"]).get(), 43);
-            engine
-                .apply_gc_states_changes(false, vec![Removed(0xFFFFFE), Removed(NULL_KEYSPACE_ID)]);
+            engine.apply_gc_states_changes(vec![Removed(0xFFFFFE), Removed(NULL_KEYSPACE_ID)]);
             update_watched_gc_safe_point_metrics(
                 &engine,
                 &storage,

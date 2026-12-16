@@ -130,23 +130,19 @@ impl File for IaAutoFile {
         }
     }
 
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        if let Some(local_file) = self.local_file() {
-            local_file.read_at(buf, offset)
-        } else {
-            self.ia_file.read_at(buf, offset)
-        }
-    }
-
-    fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
-        self.ia_file.read_table_meta(off, length)
-    }
-
     async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
         if let Some(local_file) = self.local_file() {
             local_file.read(off, length)
         } else {
             self.ia_file.read_async(off, length).await
+        }
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        if let Some(local_file) = self.local_file() {
+            local_file.read_at(buf, offset)
+        } else {
+            self.ia_file.read_at(buf, offset)
         }
     }
 
@@ -158,6 +154,19 @@ impl File for IaAutoFile {
         }
     }
 
+    fn try_read_cached(&self, buf: &mut [u8], offset: u64) -> Result<bool> {
+        if let Some(local) = self.local_file() {
+            local.read_at(buf, offset)?;
+            Ok(true)
+        } else {
+            self.ia_file.try_read_cached(buf, offset)
+        }
+    }
+
+    fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
+        self.ia_file.read_table_meta(off, length)
+    }
+
     fn mmap(&self) -> Result<MmapData> {
         if let Some(file) = self.local_file() {
             file.mmap()
@@ -166,16 +175,16 @@ impl File for IaAutoFile {
         }
     }
 
+    async fn mmap_async(&self) -> Result<MmapData> {
+        self.ia_file.mmap_async().await
+    }
+
     fn mmap2(&self) -> Result<Bytes> {
         if let Some(file) = self.local_file() {
             file.mmap2()
         } else {
             self.ia_file.mmap2()
         }
-    }
-
-    async fn mmap_async(&self) -> Result<MmapData> {
-        self.ia_file.mmap_async().await
     }
 
     async fn mmap_range(&self, offset: u64, length: usize) -> Result<(Bytes, FileMmapGuard)> {

@@ -178,10 +178,6 @@ pub(crate) fn tls_maybe_take_sync_read_stats() -> Option<ReadStats> {
         }
         m.read_stats_window_start = now;
         let mut read_stats = mem::take(&mut m.local_read_stats);
-        // Preserve the previous sync-read behavior: bucket aggregation is
-        // intentionally left to ticker-driven read-pool observations because
-        // merging per-gRPC-thread bucket samples is comparatively expensive.
-        read_stats.region_buckets.clear();
         read_stats.source_id = Some(m.source_id);
         read_stats.set_report_interval(report_interval);
         Some(read_stats)
@@ -196,6 +192,21 @@ pub fn tls_collect_scan_details(cmd: CommandKind, stats: &Statistics) {
             .or_default()
             .add(stats);
     });
+}
+
+/// Collects Get flow on both caller threads and ticker-driven read workers.
+pub(super) fn tls_collect_get_flow(
+    peer: RegionPeerId,
+    key: &[u8],
+    statistics: &Statistics,
+    buckets: Option<&Arc<BucketMeta>>,
+) {
+    let buckets = if tls_has_read_stats_ticker() {
+        buckets
+    } else {
+        None
+    };
+    tls_collect_read_flow(peer, Some(key), Some(key), statistics, buckets);
 }
 
 pub fn tls_collect_read_flow(
@@ -260,13 +271,24 @@ mod tests {
         reset_tls_storage_metrics();
         let _guard = tikv_util::DeferContext::new(reset_tls_storage_metrics);
 
+        let mut region = kvproto::metapb::Region::default();
+        region.set_id(1);
+        let buckets = Arc::new(BucketMeta::new(
+            &region,
+            vec![b"a".to_vec(), b"z".to_vec()],
+            1024,
+        ));
         for _ in 0..4 {
-            tls_collect_query(peer, b"a", b"z", QueryKind::Get);
+            tls_collect_query(peer, b"b", b"b", QueryKind::Get);
         }
         let mut statistics = Statistics::default();
         statistics.write.flow_stats.read_keys = 3;
         statistics.write.flow_stats.read_bytes = 128;
-        tls_collect_read_flow(peer, Some(b"a"), Some(b"z"), &statistics, None);
+        tls_collect_get_flow(peer, b"b", &statistics, Some(&buckets));
+        TLS_STORAGE_METRICS.with(|m| {
+            assert!(m.borrow().local_read_stats.region_buckets.is_empty());
+        });
+        assert_eq!(Arc::strong_count(&buckets), 1);
 
         backdate_tls_read_stats_window_for_test(Duration::from_secs(2));
         let read_stats = tls_maybe_take_sync_read_stats().unwrap();
@@ -279,7 +301,7 @@ mod tests {
             region_info
                 .key_ranges
                 .iter()
-                .all(|range| range == &build_key_range(b"a", b"z", false))
+                .all(|range| range == &build_key_range(b"b", b"b", false))
         );
         assert_eq!(region_info.flow.read_keys, 3);
         assert_eq!(region_info.flow.read_bytes, 128);

@@ -2,12 +2,13 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     convert::TryFrom,
     fmt::{Debug, Formatter},
     iter::Iterator as _,
     marker::PhantomData,
-    ops::Deref,
+    ops::{ControlFlow, Deref},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -51,7 +52,7 @@ use crate::{
     limiter::RegionLimiter,
     metrics::*,
     table::{
-        AsyncMergeIterator, BoundedDataSet, DataBound, EntryChecker, InnerKey, IterStats,
+        self, BoundedDataSet, DataBound, EntryChecker, InnerKey, IterStats,
         Iterator as TableIterator, OwnedInnerKey, SkipOpTxnFileIterator, SnapVersion,
         TxnChunkIterator, TxnFile, TxnFileIterator, Value,
         blobtable::{
@@ -73,7 +74,6 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch, skl_ext::SkipListExt},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
-        table,
         txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT},
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
@@ -692,8 +692,9 @@ impl SnapAccessCore {
         Ok(ret)
     }
 
-    #[maybe_async::both]
-    pub async fn new_iterator_skip_blob(
+    /// Builds an unpositioned row iterator that leaves blob references
+    /// unresolved.
+    pub fn new_iterator_skip_blob(
         &self,
         cf: usize,
         reversed: bool,
@@ -712,7 +713,6 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
             read_ts,
@@ -720,22 +720,17 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
-            inner: self
-                .new_table_iterator(cf, reversed, fill_cache, None)
-                .await,
+            cursor_state: CursorState::NeedsPosition,
+            inner: self.new_table_iterator(cf, reversed, fill_cache, None),
             iter_stats: IterStats::default(),
-            is_blob_value_record: false,
-            blob_prefetcher: None,
-            owned_blob: None,
-            encryption_key: self.encryption_key.clone(),
-            skip_blob: true,
+            blob_resolver: BlobResolver::Skip,
             data,
             range: None,
         }
     }
 
-    #[maybe_async::both]
-    pub async fn new_iterator(
+    /// Builds an unpositioned row iterator for local and IA tables.
+    pub fn new_iterator(
         &self,
         cf: usize,
         reversed: bool,
@@ -743,12 +738,10 @@ impl SnapAccessCore {
         read_ts: Option<u64>,
         fill_cache: bool,
     ) -> Iterator {
-        let blob_prefetcher = self.new_blob_prefetcher(reversed);
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -756,15 +749,10 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
-            inner: self
-                .new_table_iterator(cf, reversed, fill_cache, None)
-                .await,
+            cursor_state: CursorState::NeedsPosition,
+            inner: self.new_table_iterator(cf, reversed, fill_cache, None),
             iter_stats: IterStats::default(),
-            is_blob_value_record: false,
-            blob_prefetcher,
-            owned_blob: None,
-            encryption_key: self.encryption_key.clone(),
-            skip_blob: false,
+            blob_resolver: self.new_blob_resolver(reversed),
             data,
             range: None,
         }
@@ -781,7 +769,6 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            seek_version: SnapVersion::zero(),
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -789,42 +776,43 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
+            cursor_state: CursorState::NeedsPosition,
             inner: self.new_mem_table_iterator(cf, reversed),
             iter_stats: IterStats::default(),
-            is_blob_value_record: false,
-            blob_prefetcher: None,
-            owned_blob: None,
-            encryption_key: self.encryption_key.clone(),
-            skip_blob: true,
+            blob_resolver: BlobResolver::Skip,
             data,
             range: None,
         }
     }
 
-    /// Returns a prefetcher for blob values of an iterator, or `None` if any
-    /// blob table is async: prefetching reads synchronously and would block on
-    /// remote IO.
-    fn new_blob_prefetcher(&self, reversed: bool) -> Option<BlobPrefetcher> {
-        let blob_tbl_map = &self.data.blob_tbl_map;
-        if blob_tbl_map.files.is_empty() || blob_tbl_map.files.values().any(|tbl| !tbl.is_sync()) {
-            return None;
+    fn new_blob_resolver(&self, reversed: bool) -> BlobResolver {
+        let tables = &self.data.blob_tbl_map;
+        if !tables.files.is_empty() && tables.files.values().all(|table| table.is_sync()) {
+            BlobResolver::Deferred {
+                prefetcher: BlobPrefetcher::new(
+                    tables.clone(),
+                    self.blob_table_prefetch_size,
+                    self.encryption_key.clone(),
+                    reversed,
+                ),
+                stats_recorded: false,
+            }
+        } else {
+            // An empty map must still report dangling references.
+            BlobResolver::Eager {
+                owned_blob: None,
+                encryption_key: self.encryption_key.clone(),
+            }
         }
-        Some(BlobPrefetcher::new(
-            blob_tbl_map.clone(),
-            self.blob_table_prefetch_size,
-            self.encryption_key.clone(),
-            reversed,
-        ))
     }
 
-    #[maybe_async::both]
-    pub async fn new_delta_iterator(&self, reversed: bool, since_ts: u64) -> Iterator {
-        let blob_prefetcher = self.new_blob_prefetcher(reversed);
+    /// Builds an unpositioned row iterator over WRITE_CF sources newer than the
+    /// threshold.
+    pub fn new_delta_iterator(&self, reversed: bool, since_ts: u64) -> Iterator {
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
-            seek_version: SnapVersion::zero(),
             all_versions: true,
             reversed,
             read_ts: self.get_read_ts(WRITE_CF, None),
@@ -832,13 +820,10 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
-            inner: self.new_delta_write_iterator(since_ts).await,
+            cursor_state: CursorState::NeedsPosition,
+            inner: self.new_delta_write_iterator(since_ts),
             iter_stats: IterStats::default(),
-            is_blob_value_record: false,
-            blob_prefetcher,
-            owned_blob: None,
-            encryption_key: self.encryption_key.clone(),
-            skip_blob: false,
+            blob_resolver: self.new_blob_resolver(reversed),
             data,
             range: None,
         }
@@ -893,7 +878,7 @@ impl SnapAccessCore {
                 item.owned_val.as_mut().unwrap(),
                 &self.data.lock_txn_files,
             )
-            .await;
+            .await?;
         if item.val.is_blob_ref() {
             item.owned_blob = Some(
                 self.fetch_blob(BlobRef::try_deserialize(item.val.get_value())?)
@@ -905,7 +890,7 @@ impl SnapAccessCore {
         Ok(item)
     }
 
-    pub fn get_non_txn_file_lock(&self, key: &[u8]) -> Item<'_> {
+    pub fn get_non_txn_file_lock(&self, key: &[u8]) -> table::Result<Item<'_>> {
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
@@ -916,8 +901,8 @@ impl SnapAccessCore {
             &mut item.path,
             item.owned_val.as_mut().unwrap(),
             &[],
-        );
-        item
+        )?;
+        Ok(item)
     }
 
     #[maybe_async::both]
@@ -929,16 +914,16 @@ impl SnapAccessCore {
         path: &mut AccessPath,
         out_val_owner: &mut Vec<u8>,
         with_lock_txn_files: &[TxnFile],
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         self.check_sync(cf).await;
         if cf == LOCK_CF {
             for txn_file in with_lock_txn_files {
                 if txn_file.version() > version {
                     continue;
                 }
-                let (_, val) = txn_file.get_value(inner_key, out_val_owner);
+                let (_, val) = txn_file.get_value(inner_key, out_val_owner)?;
                 if val.is_valid() {
-                    return val;
+                    return Ok(val);
                 }
             }
         }
@@ -949,10 +934,10 @@ impl SnapAccessCore {
                 tbl.get_with_hint(inner_key, version, &mut hint, out_val_owner)
             } else {
                 tbl.get(inner_key, version, out_val_owner)
-            };
+            }?;
             path.mem_table = path.mem_table.saturating_add(1);
             if v.is_valid() {
-                return v;
+                return Ok(v);
             }
         }
         let key_hash = farmhash::fingerprint64(inner_key.deref());
@@ -961,10 +946,10 @@ impl SnapAccessCore {
                 if inner_key < tbl.smallest() || tbl.biggest() < inner_key {
                     continue;
                 }
-                let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
+                let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0)?;
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
-                    return v;
+                    return Ok(v);
                 }
             }
         }
@@ -975,13 +960,13 @@ impl SnapAccessCore {
                 lh.get(inner_key, version, key_hash, out_val_owner).await
             } else {
                 lh.get(inner_key, version, key_hash, out_val_owner)
-            };
+            }?;
             path.ln += 1;
             if v.is_valid() {
-                return v;
+                return Ok(v);
             }
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     #[maybe_async::both]
@@ -1010,7 +995,6 @@ impl SnapAccessCore {
         fill_cache: bool,
         skip_txn_file_with_start_ts: Option<u64>,
     ) -> Box<dyn table::Iterator> {
-        self.check_sync(cf);
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
             for txn_file in &self.data.lock_txn_files {
@@ -1050,53 +1034,6 @@ impl SnapAccessCore {
         table::new_merge_iterator(iters, reversed)
     }
 
-    // This method is actually sync but mark as async to corporate with
-    // `maybe_async`.
-    async fn new_table_iterator_async(
-        &self,
-        cf: usize,
-        reversed: bool,
-        fill_cache: bool,
-        skip_txn_file_with_start_ts: Option<u64>,
-    ) -> Box<dyn table::Iterator> {
-        if cf != WRITE_CF {
-            return self.new_table_iterator(cf, reversed, fill_cache, skip_txn_file_with_start_ts);
-        }
-
-        let sync_merge_iter: Box<dyn table::Iterator> = {
-            let mut sync_iters: Vec<Box<dyn table::Iterator>> =
-                Vec::with_capacity(self.data.mem_tbls.len() + self.data.l0_tbls.len());
-            for mem_tbl in &self.data.mem_tbls {
-                sync_iters.push(mem_tbl.get_cf(cf).new_iterator(reversed));
-            }
-            for l0 in &self.data.l0_tbls {
-                if let Some(tbl) = &l0.get_cf(cf) {
-                    sync_iters.push(tbl.new_iterator(reversed, fill_cache));
-                }
-            }
-            Box::new(AsyncMergeIterator::new(sync_iters, reversed, true)) as _
-        };
-
-        let mut iters = vec![sync_merge_iter];
-
-        let scf = self.data.get_cf(cf);
-        for lh in scf.levels.as_slice() {
-            if lh.tables.is_empty() {
-                continue;
-            }
-            if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator(reversed, fill_cache));
-                continue;
-            }
-            iters.push(Box::new(ConcatIterator::new(
-                lh.clone(),
-                reversed,
-                fill_cache,
-            )));
-        }
-        Box::new(AsyncMergeIterator::new(iters, reversed, false))
-    }
-
     pub fn new_mem_table_iterator(&self, cf: usize, reversed: bool) -> Box<dyn table::Iterator> {
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         for mem_tbl in &self.data.mem_tbls {
@@ -1105,14 +1042,28 @@ impl SnapAccessCore {
         table::new_merge_iterator(iters, reversed)
     }
 
+    /// Reads the logical value of a blob reference returned by a table
+    /// iterator.
+    pub async fn read_blob_value_async(&self, encoded_ref: &[u8]) -> table::Result<Vec<u8>> {
+        let blob_ref = BlobRef::try_deserialize(encoded_ref)?;
+        let table = self
+            .data
+            .blob_tbl_map
+            .get_by_ref(&blob_ref)
+            .ok_or_else(|| {
+                table::Error::Other(format!("{} missing blob table {}", self.tag, blob_ref.fid))
+            })?;
+        table
+            .get_by_ref_async(&blob_ref, &mut Vec::new(), self.encryption_key.clone())
+            .await
+    }
+
     /// Create a delta iterator of WRITE_CF that iterates over all entries with
     /// ts > since_ts.
     ///
     /// NOTE: The iterator will still contain entries with ts <= since_ts.
     /// Callers need to filter them out.
-    #[maybe_async::both]
-    pub async fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
-        self.check_sync(WRITE_CF).await;
+    pub fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
         let mut stats = TsFilterStats::default();
         let TsFilteredCfIters {
             sync_iters,
@@ -1127,11 +1078,11 @@ impl SnapAccessCore {
         );
 
         let sync_merge_iter: Box<dyn table::Iterator> =
-            Box::new(AsyncMergeIterator::new(sync_iters, false, true));
+            table::new_merge_iterator(sync_iters, false);
         let mut iters = Vec::with_capacity(stable_iters.len() + 1);
         iters.push(sync_merge_iter);
         iters.extend(stable_iters);
-        Box::new(AsyncMergeIterator::new(iters, false, false))
+        table::new_merge_iterator(iters, false)
     }
 
     /// Build a key-bound EXTRA_CF iterator over records whose value version
@@ -1368,14 +1319,18 @@ impl SnapAccessCore {
     }
 
     // Sync only.
-    pub(crate) fn contains_in_older_table(&self, key: InnerKey<'_>, cf: usize) -> bool {
+    pub(crate) fn contains_in_older_table(
+        &self,
+        key: InnerKey<'_>,
+        cf: usize,
+    ) -> table::Result<bool> {
         self.check_sync(cf);
         let key_hash = farmhash::fingerprint64(key.deref());
         let mut outer_val_owner = vec![];
         for tbl in &self.data.mem_tbls[1..] {
-            let val = tbl.get_cf(cf).get(key, u64::MAX, &mut outer_val_owner);
+            let val = tbl.get_cf(cf).get(key, u64::MAX, &mut outer_val_owner)?;
             if val.is_valid() {
-                return !val.is_deleted();
+                return Ok(!val.is_deleted());
             }
         }
         for l0 in &self.data.l0_tbls {
@@ -1385,21 +1340,21 @@ impl SnapAccessCore {
             }
             let l0_cf = l0_cf.as_ref().unwrap();
             let mut owned_val = vec![];
-            let val = l0_cf.get(key, u64::MAX, key_hash, &mut owned_val, 0);
+            let val = l0_cf.get(key, u64::MAX, key_hash, &mut owned_val, 0)?;
             if val.is_valid() {
-                return !val.is_deleted();
+                return Ok(!val.is_deleted());
             }
         }
         for l in self.data.get_cf(cf).levels.as_slice() {
             if let Some(tbl) = l.get_table(key) {
                 let mut owned_val = vec![];
-                let val = tbl.get(key, u64::MAX, key_hash, &mut owned_val, l.level);
+                let val = tbl.get(key, u64::MAX, key_hash, &mut owned_val, l.level)?;
                 if val.is_valid() {
-                    return !val.is_deleted();
+                    return Ok(!val.is_deleted());
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], write_cf_only: bool) -> pb::ChangeSet {
@@ -1764,7 +1719,9 @@ impl SnapAccessCore {
 
         let inner_start = self.get_inner_start();
         let inner_end = self.get_inner_end();
-        merge_iter.seek(inner_start);
+        merge_iter
+            .seek(inner_start)
+            .expect("in-memory skiplist navigation");
         while merge_iter.valid() && merge_iter.key() < inner_end {
             let key = merge_iter.key().to_vec();
             let mut versions = Vec::new();
@@ -1779,13 +1736,16 @@ impl SnapAccessCore {
                         value: value.get_value().to_vec(),
                     });
                 }
-                if !merge_iter.next_version() {
+                if !merge_iter
+                    .next_version()
+                    .expect("in-memory skiplist navigation")
+                {
                     break;
                 }
             }
             versions.reverse();
             rows.extend(versions);
-            merge_iter.next();
+            merge_iter.next().expect("in-memory skiplist navigation");
         }
 
         let mem_size = bincode::serialized_size(&rows)
@@ -1812,7 +1772,6 @@ impl SnapAccessCore {
         // If start_ts is u64::MAX, it means all versions are needed.
         let all_versions = start_ts == u64::MAX;
         let mut mem_iterator = Iterator {
-            seek_version: SnapVersion::zero(),
             all_versions,
             reversed: false,
             read_ts: start_ts,
@@ -1820,13 +1779,10 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
+            cursor_state: CursorState::NeedsPosition,
             inner: merge_iter,
             iter_stats: IterStats::default(),
-            is_blob_value_record: false,
-            blob_prefetcher: None,
-            owned_blob: None,
-            encryption_key: self.encryption_key.clone(),
-            skip_blob: true,
+            blob_resolver: BlobResolver::Skip,
             data,
             range: None,
         };
@@ -1932,7 +1888,7 @@ impl SnapAccessCore {
         item.owned_val = Some(vec![]);
         item.val = self
             .get_newer_val(cf, inner_key, version, item.owned_val.as_mut().unwrap())
-            .await;
+            .await?;
         if item.val.is_blob_ref() {
             item.owned_blob = Some(
                 self.fetch_blob(BlobRef::try_deserialize(item.val.get_value())?)
@@ -1949,12 +1905,13 @@ impl SnapAccessCore {
     /// Callers that only need version existence must not pay the object-store
     /// IO or failure cost of materializing an invisible blob value.
     #[maybe_async::both]
-    pub async fn has_newer(&self, cf: usize, key: &[u8], version: u64) -> bool {
+    pub async fn has_newer(&self, cf: usize, key: &[u8], version: u64) -> table::Result<bool> {
         let inner_key = InnerKey::from_outer_key(key);
         let mut value_owner = vec![];
-        self.get_newer_val(cf, inner_key, version, &mut value_owner)
-            .await
-            .is_valid()
+        Ok(self
+            .get_newer_val(cf, inner_key, version, &mut value_owner)
+            .await?
+            .is_valid())
     }
 
     #[maybe_async::both]
@@ -1964,21 +1921,21 @@ impl SnapAccessCore {
         inner_key: InnerKey<'_>,
         version: u64,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         self.check_sync(cf).await;
         let key_hash = farmhash::fingerprint64(inner_key.deref());
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
-            let v = tbl.get_newer(inner_key, version, out_val_owner);
+            let v = tbl.get_newer(inner_key, version, out_val_owner)?;
             if v.is_valid() {
-                return v;
+                return Ok(v);
             }
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let v = tbl.get_newer(inner_key, version, key_hash, out_val_owner, 0);
+                let v = tbl.get_newer(inner_key, version, key_hash, out_val_owner, 0)?;
                 if v.is_valid() {
-                    return v;
+                    return Ok(v);
                 }
             }
         }
@@ -1986,12 +1943,12 @@ impl SnapAccessCore {
         for lh in &scf.levels {
             let v = lh
                 .get_newer(inner_key, version, key_hash, out_val_owner)
-                .await;
+                .await?;
             if v.is_valid() {
-                return v;
+                return Ok(v);
             }
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     #[maybe_async::both]
@@ -2015,9 +1972,7 @@ impl SnapAccessCore {
         if self.deleting_prefixes.cover_prefix(inner_prefix) {
             return Ok(false);
         }
-        let mut it = self
-            .new_iterator(WRITE_CF, false, false, Some(u64::MAX), true)
-            .await;
+        let mut it = self.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
         it.seek(prefix).await?;
         if !it.valid() {
             return Ok(false);
@@ -2055,13 +2010,29 @@ impl SnapAccessCore {
         (start == self.data.range.get_end_keyspace_id()).then_some(start)
     }
 
-    #[maybe_async::both]
-    async fn seek_txn_file(&self, iter: &mut Box<dyn table::Iterator>, txn_file: &TxnFile) {
-        if txn_file.smallest() < self.data.inner_start() {
-            iter.seek(self.data.inner_start()).await;
-        } else {
-            iter.seek(txn_file.smallest()).await;
-        }
+    fn seek_txn_file(
+        &self,
+        iter: &mut dyn table::Iterator,
+        txn_file: &TxnFile,
+    ) -> table::Result<()> {
+        iter.seek(txn_file.smallest().max(self.data.inner_start()))
+    }
+
+    async fn seek_txn_file_async(
+        &self,
+        iter: &mut dyn table::Iterator,
+        txn_file: &TxnFile,
+    ) -> table::Result<()> {
+        let key = txn_file.smallest().max(self.data.inner_start());
+        table::with_not_ready_retry(|| iter.seek(key)).await
+    }
+
+    fn next_txn_file(iter: &mut dyn table::Iterator) -> table::Result<()> {
+        iter.next()
+    }
+
+    async fn next_txn_file_async(iter: &mut dyn table::Iterator) -> table::Result<()> {
+        table::with_not_ready_retry(|| iter.next()).await
     }
 
     fn get_upper_bound<'a>(&'a self, buf: &'a mut Vec<u8>, txn_file: &TxnFile) -> InnerKey<'a> {
@@ -2077,16 +2048,16 @@ impl SnapAccessCore {
     pub fn get_txn_file_conflict_lock(
         &self,
         txn_file: &TxnFile,
-    ) -> Option<(Vec<u8>, LockOrSharedLocks)> {
+    ) -> table::Result<Option<(Vec<u8>, LockOrSharedLocks)>> {
         if txn_file.is_empty() {
-            return None;
+            return Ok(None);
         }
         if txn_file.size() < self.data.get_cf(LOCK_CF).size() as usize {
             // It is more efficient to iterate the txn file when it is small.
             let mut other_lock_txn_files = self.data.lock_txn_files.clone();
             other_lock_txn_files.retain(|f| f.start_ts() != txn_file.start_ts());
             let bounds = DataBound::new(txn_file.lower_bound(), txn_file.upper_bound(), false);
-            return txn_file
+            return Ok(txn_file
                 .find_map_key(bounds, |txn_file_key| {
                     let mut val = vec![];
                     let version = self.get_mem_table_snap_version().into_inner();
@@ -2097,38 +2068,39 @@ impl SnapAccessCore {
                         &mut AccessPath::default(),
                         &mut val,
                         &other_lock_txn_files,
-                    );
+                    )?;
                     if lock_val.is_valid() && !lock_val.is_deleted() {
                         let conflict_lock = txn_types::parse_lock(lock_val.get_value()).unwrap();
                         // Return outer key.
                         let mut key = self.data.keyspace_prefix().to_vec();
                         key.extend_from_slice(txn_file_key.deref());
-                        return Some((key, conflict_lock));
+                        return Ok(Some((key, conflict_lock)));
                     }
-                    None
+                    Ok(None)
                 })
-                .expect("failed to read txn file keys for lock conflict check");
+                .expect("failed to read txn file keys for lock conflict check"));
         }
         let mut lock_iter =
             self.new_table_iterator(LOCK_CF, false, true, Some(txn_file.start_ts()));
-        self.seek_txn_file(&mut lock_iter, txn_file);
+        self.seek_txn_file(lock_iter.as_mut(), txn_file)
+            .expect("read table iterator");
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         while lock_iter.valid() {
             if lock_iter.key() >= upper_bound {
-                return None;
+                return Ok(None);
             }
-            if !table::is_deleted(lock_iter.meta()) && txn_file.contains_key(lock_iter.key()) {
+            if !table::is_deleted(lock_iter.meta()) && txn_file.contains_key(lock_iter.key())? {
                 let lock_iter_val = lock_iter.value();
                 let conflict_lock = txn_types::parse_lock(lock_iter_val.get_value()).unwrap();
                 // Return outer key.
                 let mut key = self.data.keyspace_prefix().to_vec();
                 key.extend_from_slice(lock_iter.key().as_ref());
-                return Some((key, conflict_lock));
+                return Ok(Some((key, conflict_lock)));
             }
-            lock_iter.next();
+            lock_iter.next().expect("read table iterator");
         }
-        None
+        Ok(None)
     }
 
     // Get writes with `commit_ts` LARGER than `txn_file.start_ts()`.
@@ -2138,20 +2110,22 @@ impl SnapAccessCore {
     pub async fn get_txn_file_conflict_write(
         &self,
         txn_file: &TxnFile,
-    ) -> Option<(Vec<u8>, UserMeta)> {
+    ) -> table::Result<Option<(Vec<u8>, UserMeta)>> {
         self.check_sync(WRITE_CF).await;
         if txn_file.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let mut write_iter = self.new_delta_write_iterator(txn_file.start_ts()).await;
-        self.seek_txn_file(&mut write_iter, txn_file).await;
+        let mut write_iter = self.new_delta_write_iterator(txn_file.start_ts());
+        self.seek_txn_file(write_iter.as_mut(), txn_file)
+            .await
+            .expect("read table iterator");
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         while write_iter.valid() {
             if write_iter.key() >= upper_bound {
                 break;
             }
-            if !table::is_deleted(write_iter.meta()) && txn_file.contains_key(write_iter.key()) {
+            if !table::is_deleted(write_iter.meta()) && txn_file.contains_key(write_iter.key())? {
                 let write_iter_val = write_iter.value();
                 debug_assert!(
                     !write_iter_val.user_meta().is_empty(),
@@ -2163,20 +2137,21 @@ impl SnapAccessCore {
                     // Return outer key.
                     let mut key = self.data.keyspace_prefix().to_vec();
                     key.extend_from_slice(write_iter.key().as_ref());
-                    return Some((key, um));
+                    return Ok(Some((key, um)));
                 }
             }
-            next!(write_iter).await;
+            Self::next_txn_file(write_iter.as_mut())
+                .await
+                .expect("read table iterator");
         }
-        self.get_txn_file_extra_cf_conflict_write(txn_file).await
+        self.get_txn_file_extra_cf_conflict_write(txn_file)
     }
 
-    #[maybe_async::both]
-    async fn get_txn_file_extra_cf_conflict_write(
+    fn get_txn_file_extra_cf_conflict_write(
         &self,
         txn_file: &TxnFile,
-    ) -> Option<(Vec<u8>, UserMeta)> {
-        self.check_sync(EXTRA_CF).await;
+    ) -> table::Result<Option<(Vec<u8>, UserMeta)>> {
+        self.check_sync(EXTRA_CF);
         let mut stats = TsFilterStats::default();
         let iters = self
             .collect_cf_iters_above_ts(
@@ -2188,36 +2163,36 @@ impl SnapAccessCore {
                 &mut stats,
             )
             .into_iters();
-        let mut iter = AsyncMergeIterator::new(iters, false, false);
+        let mut iter = table::new_merge_iterator(iters, false);
         let lower_bound = txn_file
             .smallest()
             .max(txn_file.lower_bound())
             .max(self.data.inner_start());
         let upper_bound = txn_file.upper_bound().min(self.data.inner_end());
-        iter.seek(lower_bound).await;
+        iter.seek(lower_bound).expect("read table iterator");
         while iter.valid() {
             let status_key = iter.key();
             let value = iter.value();
             if value.is_deleted() {
-                next!(iter).await;
+                iter.next().expect("read table iterator");
                 continue;
             }
             if status_key.len() < U64_SIZE {
                 ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
-                next!(iter).await;
+                iter.next().expect("read table iterator");
                 continue;
             }
             let (raw_key, mut start_ts_suffix) = status_key.split_at(status_key.len() - U64_SIZE);
             let meta = value.user_meta();
             if meta.len() != USER_META_SIZE || meta[0] != USER_META_FORMAT_V1 {
                 ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
-                next!(iter).await;
+                iter.next().expect("read table iterator");
                 continue;
             }
             let user_meta = UserMeta::from_slice(meta);
             if user_meta.start_ts != !start_ts_suffix.get_u64() {
                 ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
-                next!(iter).await;
+                iter.next().expect("read table iterator");
                 continue;
             }
             let raw_key = InnerKey::from_inner_buf(raw_key);
@@ -2226,15 +2201,15 @@ impl SnapAccessCore {
             }
             if raw_key >= lower_bound
                 && user_meta.commit_ts > txn_file.start_ts()
-                && txn_file.contains_key(raw_key)
+                && txn_file.contains_key(raw_key)?
             {
                 let mut outer_key = self.data.keyspace_prefix().to_vec();
                 outer_key.extend_from_slice(raw_key.as_ref());
-                return Some((outer_key, user_meta));
+                return Ok(Some((outer_key, user_meta)));
             }
-            next!(iter).await;
+            iter.next().expect("read table iterator");
         }
-        None
+        Ok(None)
     }
 
     #[maybe_async::both]
@@ -2870,7 +2845,6 @@ impl SnapAccessCore {
 
     fn new_fts_reader_inner(
         &self,
-        runtime: &Handle,
         table_id: i64,
         query: Query,
         tracked_index_layout: TrackedIndexLayout,
@@ -2953,9 +2927,10 @@ impl SnapAccessCore {
         let cond =
             FtsBruteForceCondReader::new(mvcc, &query)?.with_prepared_doc_cache(prepared_doc_scope);
 
-        let row_iter = runtime.block_on(columnar_cancel::cancellable(
-            self.new_table_iterator_async(WRITE_CF, false, false, None),
-        ))?;
+        let cancellation = columnar_cancel::Cancellation::current();
+        cancellation.check()?;
+        let row_iter = self.new_table_iterator(WRITE_CF, false, false, None);
+        cancellation.check()?;
         let join = FtsJoinReader::new(
             cond,
             vec![row_iter],
@@ -2975,7 +2950,7 @@ impl SnapAccessCore {
     /// are scoped to this reader construction.
     pub fn new_fts_reader(
         &self,
-        runtime: &Handle,
+        _runtime: &Handle,
         table_id: i64,
         query_info: &tipb::FtsQueryInfo,
         schema: Schema,
@@ -3013,7 +2988,6 @@ impl SnapAccessCore {
             Error::Other(format!("fts query: output schema validation failed: {e}").into())
         })?;
         if let Some(fts_reader) = self.new_fts_reader_inner(
-            runtime,
             table_id,
             query.clone(),
             tracked_index_layout,
@@ -3072,6 +3046,7 @@ impl SnapAccessCore {
             read_ts,
             start_handle,
             end_handle,
+            DataBound::new(self.get_inner_start(), self.get_inner_end(), false),
             &self.data.col_levels,
             self.encryption_key.clone(),
             metric,
@@ -3239,9 +3214,12 @@ impl SnapAccessCore {
     // Returns the list of columnar table ids that are not empty. If the table_id is
     // not in the snapshot, it will be filtered out.
     // NOTE: The caller should guarantee that table_ids is sorted.
-    pub fn filter_columnar_table_ids_not_empty(&self, table_ids: &[i64]) -> HashSet<i64> {
+    pub fn filter_columnar_table_ids_not_empty(
+        &self,
+        table_ids: &[i64],
+    ) -> table::Result<HashSet<i64>> {
         if table_ids.is_empty() {
-            return HashSet::new();
+            return Ok(HashSet::new());
         }
         let columnar_table_ids = self
             .data
@@ -3261,7 +3239,8 @@ impl SnapAccessCore {
             if table_id >= delta_data_table_id {
                 // Check data exists in the snapshot delta data.
                 let table_key_prefix = encode_table_prefix_key(table_id);
-                iter.seek(table_key_prefix.as_ref());
+                iter.seek(table_key_prefix.as_ref())
+                    .expect("read table iterator");
                 if iter.valid() {
                     let key = iter.key();
                     delta_data_table_id = decode_table_id(key.deref()).unwrap_or(i64::MAX);
@@ -3279,7 +3258,7 @@ impl SnapAccessCore {
                 filtered_table_ids.insert(table_id);
             }
         }
-        filtered_table_ids
+        Ok(filtered_table_ids)
     }
 
     fn new_memtable_unconverted_l0_iterator(&self) -> Box<dyn table::Iterator> {
@@ -3326,7 +3305,9 @@ impl SnapAccessCore {
                 return Some(Value::new());
             }
             let tbl = cf_tbl.get_cf(WRITE_CF);
-            let v = tbl.get(inner_key, u64::MAX, out_val_owner);
+            let v = tbl
+                .get(inner_key, u64::MAX, out_val_owner)
+                .expect("read cached memtable value");
             if v.is_valid() {
                 return Some(v);
             }
@@ -3376,11 +3357,86 @@ impl ExtraCfPrefixBound {
     }
 }
 
-/// MVCC scan cursor. Stop scanning when positioning, advancing, or reading a
-/// value returns an error.
+enum CursorState {
+    // The sources need positioning before they can be reused for a new range.
+    NeedsPosition,
+    // The child cursors are consistent, even at EOF. Range reuse must
+    // check for writes since the last full positioning.
+    Positioned { write_checkpoint: SnapVersion },
+    Pending(Box<PendingScan>),
+}
+
+#[derive(PartialEq)]
+enum ScanOp<'a> {
+    Next,
+    AdvanceTo(Cow<'a, [u8]>, usize),
+    Seek(Cow<'a, [u8]>),
+    Rewind,
+    SetRange(Bytes, Bytes),
+}
+
+impl ScanOp<'_> {
+    fn into_owned(self) -> ScanOp<'static> {
+        match self {
+            Self::Next => ScanOp::Next,
+            Self::AdvanceTo(boundary, limit) => {
+                ScanOp::AdvanceTo(Cow::Owned(boundary.into_owned()), limit)
+            }
+            Self::Seek(key) => ScanOp::Seek(Cow::Owned(key.into_owned())),
+            Self::Rewind => ScanOp::Rewind,
+            Self::SetRange(lower, upper) => ScanOp::SetRange(lower, upper),
+        }
+    }
+}
+
+struct PendingScan {
+    op: ScanOp<'static>,
+    progress: ScanProgress,
+    fills: table::FillOwner,
+}
+
+type InnerRange = (OwnedInnerKey, OwnedInnerKey);
+
+struct ScanProgress {
+    step: ScanStep,
+    started: Option<Instant>,
+    // Publish the bounds only after every step succeeds.
+    staged_range: Option<InnerRange>,
+    // Sample before positioning any source. A write finishing during a
+    // fill must still force a fresh seek on the next range.
+    write_checkpoint: SnapVersion,
+    did_seek: bool,
+}
+
+enum ScanStep {
+    Position,
+    // Remaining distinct-key probes before falling back to a seek.
+    Probe(usize),
+    NextKey,
+    // Continue a published key in all-versions mode.
+    NextVersion,
+    CheckCurrent,
+}
+
+enum BlobResolver {
+    /// Expose the encoded reference to the caller.
+    Skip,
+    /// Local files can wait until `val()` requests the payload.
+    Deferred {
+        prefetcher: BlobPrefetcher,
+        stats_recorded: bool,
+    },
+    /// Resolve during navigation so a cold file can suspend the current step.
+    Eager {
+        owned_blob: Option<Vec<u8>>,
+        encryption_key: Option<EncryptionKey>,
+    },
+}
+
+/// MVCC scan cursor. After `NotReady`, repeat the same navigation call to
+/// resume it. A different positioning request supersedes unfinished work.
+/// Discard the cursor on a terminal read or fill error.
 pub struct Iterator {
-    // Completed memtable write version sampled before the last full seek.
-    seek_version: SnapVersion,
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
@@ -3389,15 +3445,12 @@ pub struct Iterator {
     pub(crate) key: BytesMut,
     val: table::Value,
     skipped_tombstones: usize,
+    cursor_state: CursorState,
     pub(crate) inner: Box<dyn table::Iterator>,
-    is_blob_value_record: bool,
     iter_stats: IterStats,
-    blob_prefetcher: Option<BlobPrefetcher>,
-    owned_blob: Option<Vec<u8>>,
-    encryption_key: Option<EncryptionKey>,
-    skip_blob: bool,
+    blob_resolver: BlobResolver,
     data: ShardData,
-    range: Option<(OwnedInnerKey, OwnedInnerKey)>, // [inner_lower_bound, inner_upper_bound)
+    range: Option<InnerRange>, // [inner_lower_bound, inner_upper_bound)
 }
 
 impl Iterator {
@@ -3421,8 +3474,12 @@ impl Iterator {
     /// Reads the current value. A deferred blob read error invalidates the
     /// cursor.
     pub fn val(&mut self) -> table::Result<&[u8]> {
-        if !self.skip_blob && self.val.is_blob_ref() {
-            if let Some(prefetcher) = &mut self.blob_prefetcher {
+        if self.val.is_blob_ref() {
+            if let BlobResolver::Deferred {
+                prefetcher,
+                stats_recorded,
+            } = &mut self.blob_resolver
+            {
                 let blob =
                     BlobRef::try_deserialize(self.val.get_value()).and_then(move |blob_ref| {
                         Ok((prefetcher.get(&blob_ref)?, blob_ref.original_len))
@@ -3431,11 +3488,12 @@ impl Iterator {
                     Ok(blob) => blob,
                     Err(err) => {
                         self.val = table::Value::new();
+                        self.cursor_state = CursorState::NeedsPosition;
                         return Err(err);
                     }
                 };
-                if !self.is_blob_value_record {
-                    self.is_blob_value_record = true;
+                if !*stats_recorded {
+                    *stats_recorded = true;
                     self.iter_stats.total_size += original_len as usize;
                 }
                 return Ok(value);
@@ -3470,35 +3528,62 @@ impl Iterator {
         std::mem::take(&mut self.skipped_tombstones)
     }
 
-    #[maybe_async::both]
-    pub async fn next(&mut self) -> crate::table::Result<()> {
-        let timer = Instant::now();
-
-        let was_valid = self.valid();
-        self.val = table::Value::new();
-        if self.all_versions
-            && was_valid
-            && next_version!(self.inner, &mut self.iter_stats).await
-            && !table::is_deleted(self.inner.meta())
-        {
-            self.update_item();
-            self.maybe_resolve_blob_ref().await?;
-            return Ok(());
-        }
-        next!(self.inner, &mut self.iter_stats).await;
-        self.parse_item().await?;
-
-        ENGINE_SEEK_DURATION_STATIC
-            .next
-            .observe(duration_to_sec(timer.saturating_elapsed()));
-        Ok(())
+    /// Advances to the next visible entry, resuming in place after a cache
+    /// miss.
+    pub fn next(&mut self) -> table::Result<()> {
+        self.navigate(ScanOp::Next).map(|_| ())
     }
 
-    fn update_item(&mut self) {
-        self.is_blob_value_record = false;
+    /// Fills missing ranges one navigation step at a time.
+    pub async fn next_async(&mut self) -> table::Result<()> {
+        table::with_not_ready_retry(|| self.next())
+            .await
+            .inspect_err(|_| self.invalidate_position())
+    }
+
+    /// Advances within the current range to a raw outer-key boundary, inclusive
+    /// forward and exclusive backward. The boundary must use this snapshot's
+    /// keyspace. Probes at most `max_nexts` distinct keys before seeking, and
+    /// resolves visibility and values only on the remaining side. Returns
+    /// whether a seek was performed.
+    pub fn advance_to(&mut self, outer_boundary: &[u8], max_nexts: usize) -> table::Result<bool> {
+        self.navigate(ScanOp::AdvanceTo(Cow::Borrowed(outer_boundary), max_nexts))
+    }
+
+    /// Advances to a skip-scan boundary, filling missing data at each step.
+    pub async fn advance_to_async(
+        &mut self,
+        outer_boundary: &[u8],
+        max_nexts: usize,
+    ) -> table::Result<bool> {
+        table::with_not_ready_retry(|| self.advance_to(outer_boundary, max_nexts)).await
+    }
+
+    fn update_item(&mut self) -> table::Result<()> {
+        let mut val = self.inner.value();
+        if val.is_blob_ref() {
+            if let BlobResolver::Eager {
+                owned_blob,
+                encryption_key,
+            } = &mut self.blob_resolver
+            {
+                let blob_ref = BlobRef::try_deserialize(val.get_value())?;
+                let table = self
+                    .data
+                    .blob_tbl_map
+                    .get_by_ref(&blob_ref)
+                    .ok_or_else(|| {
+                        table::Error::Other(format!("missing blob table {}", blob_ref.fid))
+                    })?;
+                let blob = table.get_by_ref(&blob_ref, &mut Vec::new(), encryption_key.clone())?;
+                self.iter_stats.total_size += blob.len();
+                val.fill_in_blob(owned_blob.insert(blob));
+            }
+        }
+        self.val = val;
         self.key.truncate(self.data.keyspace_prefix_len());
         self.key.extend_from_slice(self.inner.key().deref());
-        self.val = self.inner.value();
+        Ok(())
     }
 
     fn record_inner_kv(&mut self) {
@@ -3508,157 +3593,345 @@ impl Iterator {
         }
     }
 
-    #[maybe_async::both]
-    async fn maybe_resolve_blob_ref(&mut self) -> table::Result<()> {
-        if self.skip_blob || self.blob_prefetcher.is_some() || !self.val.is_blob_ref() {
-            self.owned_blob = None;
-            return Ok(());
+    fn invalidate_position(&mut self) {
+        // Drop the borrowed view before releasing its backing bytes.
+        self.val = table::Value::new();
+        match &mut self.blob_resolver {
+            BlobResolver::Skip => {}
+            BlobResolver::Deferred { stats_recorded, .. } => *stats_recorded = false,
+            BlobResolver::Eager { owned_blob, .. } => *owned_blob = None,
         }
-        let mut val = std::mem::replace(&mut self.val, table::Value::new());
-        let blob_ref = BlobRef::try_deserialize(val.get_value())?;
-        let blob_table = self
-            .data
-            .blob_tbl_map
-            .get_by_ref(&blob_ref)
-            .ok_or_else(|| table::Error::Other(format!("missing blob table {}", blob_ref.fid)))?;
-        let blob = blob_table
-            .get_by_ref(&blob_ref, &mut Vec::new(), self.encryption_key.clone())
-            .await?;
-        self.iter_stats.total_size += blob.len();
-        val.fill_in_blob(self.owned_blob.insert(blob));
-        self.val = val;
-        Ok(())
+        // Keep the bounds for seek and rewind while invalidating range reuse.
+        self.cursor_state = CursorState::NeedsPosition;
     }
 
-    #[maybe_async::both]
-    async fn parse_item(&mut self) -> crate::table::Result<()> {
-        while self.inner.valid() {
-            if self.is_inner_key_over_bound() {
-                break;
+    fn navigate(&mut self, op: ScanOp<'_>) -> table::Result<bool> {
+        if let CursorState::Pending(pending) = &self.cursor_state {
+            if pending.op == op {
+                return self.resume_scan();
             }
-            if self.inner.version() > self.read_ts {
-                self.met_newer_ts = true;
-                if !self
-                    .inner
-                    .seek_to_version(self.read_ts, &mut self.iter_stats)
-                    .await
-                {
-                    next!(self.inner, &mut self.iter_stats).await;
-                    continue;
+        }
+        // A no-op at EOF must not invalidate range reuse or an unfinished seek.
+        match &op {
+            ScanOp::Next if !self.valid() => return Ok(false),
+            ScanOp::AdvanceTo(boundary, _) if !self.valid() || !self.before_boundary(boundary) => {
+                return Ok(false);
+            }
+            _ => {}
+        }
+
+        let mut progress = self.begin_scan(&op);
+        self.invalidate_position();
+        let mut result = self.run_scan(&op, &mut progress, None);
+        if let Err(table::Error::NotReady(range)) = &mut result {
+            let fills = table::FillOwner::default();
+            fills.track(range);
+            self.cursor_state = CursorState::Pending(Box::new(PendingScan {
+                op: op.into_owned(),
+                progress,
+                fills,
+            }));
+        }
+        result
+    }
+
+    #[cold]
+    fn resume_scan(&mut self) -> table::Result<bool> {
+        let CursorState::Pending(mut pending) =
+            std::mem::replace(&mut self.cursor_state, CursorState::NeedsPosition)
+        else {
+            unreachable!()
+        };
+        let mut result = self.run_scan(&pending.op, &mut pending.progress, Some(&pending.fills));
+        if let Err(table::Error::NotReady(range)) = &mut result {
+            pending.fills.track(range);
+            self.cursor_state = CursorState::Pending(pending);
+        }
+        result
+    }
+
+    fn begin_scan(&self, op: &ScanOp<'_>) -> ScanProgress {
+        match op {
+            ScanOp::Next | ScanOp::AdvanceTo(..) => {
+                let CursorState::Positioned { write_checkpoint } = self.cursor_state else {
+                    unreachable!("advancing requires a positioned cursor")
+                };
+                let (step, started) = if let ScanOp::AdvanceTo(_, limit) = op {
+                    (ScanStep::Probe(*limit), None)
+                } else {
+                    let step = if self.all_versions {
+                        ScanStep::NextVersion
+                    } else {
+                        ScanStep::NextKey
+                    };
+                    (step, Some(Instant::now()))
+                };
+                ScanProgress {
+                    step,
+                    started,
+                    staged_range: None,
+                    write_checkpoint,
+                    did_seek: false,
                 }
             }
-            if table::is_deleted(self.inner.meta()) {
-                self.skipped_tombstones += 1;
-                next!(self.inner, &mut self.iter_stats).await;
-                continue;
+            ScanOp::Seek(_) | ScanOp::Rewind => ScanProgress {
+                step: ScanStep::Position,
+                write_checkpoint: self
+                    .data
+                    .get_writable_mem_table()
+                    .get_write_completed_version(),
+                started: Some(Instant::now()),
+                staged_range: None,
+                did_seek: true,
+            },
+            ScanOp::SetRange(lower, upper) => {
+                let range = self.clamped_inner_range(lower, upper);
+                let (lower, upper) = (range.0.as_ref(), range.1.as_ref());
+                let memtable = self.data.get_writable_mem_table();
+                let (step, write_checkpoint, did_seek) = match self.cursor_state {
+                    CursorState::Positioned { write_checkpoint }
+                        if self.is_reset_monotonic_range(lower, upper)
+                            && !memtable.has_write_started_after(write_checkpoint)
+                            && !self.needs_range_seek(lower, upper) =>
+                    {
+                        (self.range_start_step(upper), write_checkpoint, false)
+                    }
+                    _ => (
+                        ScanStep::Position,
+                        memtable.get_write_completed_version(),
+                        true,
+                    ),
+                };
+                ScanProgress {
+                    step,
+                    started: None,
+                    staged_range: Some(range),
+                    write_checkpoint,
+                    did_seek,
+                }
             }
-            self.update_item();
-            self.maybe_resolve_blob_ref().await?;
-            return Ok(());
         }
-        self.owned_blob = None;
-        self.val = table::Value::new();
-        Ok(())
     }
 
-    // seek would seek to the provided key if present. If absent, it would seek to
-    // the next smallest key greater than provided if iterating in the forward
-    // direction. Behavior would be reversed is iterating backwards.
-    #[maybe_async::both]
-    pub async fn seek(&mut self, key: &[u8]) -> crate::table::Result<()> {
-        self.val = table::Value::new();
-        let timer = Instant::now();
-        let completed_version = self
+    // Initial positioning can be repeated. Once scanning starts, resume the
+    // interrupted movement or value read without revisiting skipped keys.
+    fn run_scan(
+        &mut self,
+        op: &ScanOp<'_>,
+        progress: &mut ScanProgress,
+        mut resumed_fills: Option<&table::FillOwner>,
+    ) -> table::Result<bool> {
+        loop {
+            let flow = self.scan_step(op, progress)?;
+            // Only the resumed step owns fills. A new miss exits this loop
+            // before the caller can load more data.
+            if let Some(owner) = resumed_fills.take() {
+                owner.release();
+            }
+            match flow {
+                ControlFlow::Continue(next) => progress.step = next,
+                ControlFlow::Break(()) => break,
+            }
+        }
+
+        self.finish_scan(op, progress);
+        Ok(progress.did_seek)
+    }
+
+    #[inline]
+    fn finish_scan(&mut self, op: &ScanOp<'_>, progress: &mut ScanProgress) {
+        if let Some(range) = progress.staged_range.take() {
+            self.range = Some(range);
+        }
+        self.cursor_state = match op {
+            ScanOp::Seek(key) if !self.valid() && self.seek_past_end(key) => {
+                CursorState::NeedsPosition
+            }
+            _ => CursorState::Positioned {
+                write_checkpoint: progress.write_checkpoint,
+            },
+        };
+        if let Some(started) = progress.started {
+            let metric = if matches!(op, ScanOp::Next) {
+                &ENGINE_SEEK_DURATION_STATIC.next
+            } else {
+                &ENGINE_SEEK_DURATION_STATIC.seek
+            };
+            metric.observe(duration_to_sec(started.saturating_elapsed()));
+        }
+    }
+
+    // Seeking strictly past the boundary can skip keys in the adjacent
+    // range, even at EOF. Seeking exactly to the boundary permits reuse.
+    fn seek_past_end(&self, key: &[u8]) -> bool {
+        if key.len() <= self.data.inner_key_off {
+            return false;
+        }
+        let key = InnerKey::from_outer_key(key);
+        let (lower, upper) = self.inner_range(None);
+        if self.reversed {
+            key < lower
+        } else {
+            key > upper
+        }
+    }
+
+    // Keep one retry boundary per step. After a move succeeds, commit the
+    // next step before resolving a blob so a miss cannot repeat the move.
+    fn scan_step(
+        &mut self,
+        op: &ScanOp<'_>,
+        progress: &mut ScanProgress,
+    ) -> table::Result<ControlFlow<(), ScanStep>> {
+        let next = match progress.step {
+            ScanStep::Position => self.position(op, progress.staged_range.as_ref())?,
+            ScanStep::Probe(remaining) => {
+                let ScanOp::AdvanceTo(boundary, _) = op else {
+                    unreachable!()
+                };
+                self.probe_step(boundary, remaining, progress)?
+            }
+            ScanStep::NextKey => {
+                self.inner.next_with_stats(&mut self.iter_stats)?;
+                ScanStep::CheckCurrent
+            }
+            ScanStep::NextVersion => {
+                // A historical tombstone ends this key's version stream. It
+                // does not count as a skipped key or end next-key timing.
+                if self.inner.next_version_with_stats(&mut self.iter_stats)?
+                    && !table::is_deleted(self.inner.meta())
+                {
+                    // Only moves to another key count towards next-key latency.
+                    progress.started = None;
+                    ScanStep::CheckCurrent
+                } else {
+                    ScanStep::NextKey
+                }
+            }
+            ScanStep::CheckCurrent => {
+                if self.is_inner_key_over_bound(progress.staged_range.as_ref()) {
+                    return Ok(ControlFlow::Break(()));
+                }
+                if self.inner.version() > self.read_ts {
+                    self.met_newer_ts = true;
+                    if self
+                        .inner
+                        .seek_to_version(self.read_ts, &mut self.iter_stats)?
+                    {
+                        ScanStep::CheckCurrent
+                    } else {
+                        ScanStep::NextKey
+                    }
+                } else if table::is_deleted(self.inner.meta()) {
+                    self.skipped_tombstones += 1;
+                    ScanStep::NextKey
+                } else {
+                    self.update_item()?;
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+        };
+        Ok(ControlFlow::Continue(next))
+    }
+
+    fn before_boundary(&self, outer_boundary: &[u8]) -> bool {
+        let boundary = InnerKey::from_outer_key(outer_boundary);
+        if self.reversed {
+            self.inner.key() >= boundary
+        } else {
+            self.inner.key() < boundary
+        }
+    }
+
+    fn probe_step(
+        &mut self,
+        outer_boundary: &[u8],
+        remaining: usize,
+        progress: &mut ScanProgress,
+    ) -> table::Result<ScanStep> {
+        if remaining > 0 {
+            // Count raw keys, even when every version is invisible. Only
+            // consume a probe after the whole heap has advanced.
+            self.inner.next_with_stats(&mut self.iter_stats)?;
+            if self.is_inner_key_over_bound(None) || !self.before_boundary(outer_boundary) {
+                return Ok(ScanStep::CheckCurrent);
+            }
+            return Ok(ScanStep::Probe(remaining - 1));
+        }
+
+        // Narrow the current range only on fallback. A cold seek must retry
+        // with the same bounds and write checkpoint, without probing again.
+        let boundary = InnerKey::from_outer_key(outer_boundary);
+        let (lower, upper) = self.inner_range(None);
+        progress.staged_range = Some(if self.reversed {
+            (lower.into(), upper.min(boundary).into())
+        } else {
+            (lower.max(boundary).into(), upper.into())
+        });
+        progress.write_checkpoint = self
             .data
             .get_writable_mem_table()
             .get_write_completed_version();
-
-        let (inner_lower_bound, inner_upper_bound) = self.current_inner_range_owned();
-        if key.len() <= self.data.inner_key_off {
-            self.inner.rewind().await;
-        } else {
-            self.inner.seek(InnerKey::from_outer_key(key)).await;
-        }
-        self.record_inner_kv();
-        self.clamp_cursor_to_bounds(inner_lower_bound.as_ref(), inner_upper_bound.as_ref())
-            .await;
-        self.parse_item().await?;
-        self.seek_version = completed_version;
-
-        ENGINE_SEEK_DURATION_STATIC
-            .seek
-            .observe(duration_to_sec(timer.saturating_elapsed()));
-        Ok(())
+        progress.did_seek = true;
+        Ok(ScanStep::Position)
     }
 
-    fn current_inner_range(&self) -> (InnerKey<'_>, InnerKey<'_>) {
-        if let Some((inner_lower, inner_upper)) = &self.range {
+    fn position(&mut self, op: &ScanOp<'_>, range: Option<&InnerRange>) -> table::Result<ScanStep> {
+        let (lower, upper) = match range.or(self.range.as_ref()) {
+            Some((lower, upper)) => (lower.as_ref(), upper.as_ref()),
+            None => (self.data.inner_start(), self.data.inner_end()),
+        };
+        // Clamp the requested start before touching any child. A retry then
+        // repeats just one heap seek, even for a rewind inside a narrow range.
+        match op {
+            ScanOp::Seek(key) if key.len() > self.data.inner_key_off => {
+                let key = InnerKey::from_outer_key(key);
+                self.inner.seek(if self.reversed {
+                    key.min(upper)
+                } else {
+                    key.max(lower)
+                })?;
+            }
+            ScanOp::Next => unreachable!(),
+            ScanOp::Seek(_) | ScanOp::Rewind
+                if (!self.reversed && lower.is_empty())
+                    || (self.reversed && upper.deref() == GLOBAL_SHARD_END_KEY) =>
+            {
+                self.inner.rewind()?;
+            }
+            _ => self.inner.seek(if self.reversed { upper } else { lower })?,
+        }
+        let step = self.range_start_step(upper);
+        self.record_inner_kv();
+        Ok(step)
+    }
+
+    fn range_start_step(&self, upper: InnerKey<'_>) -> ScanStep {
+        // Forward scans leave the exclusive upper bound parked for the next range.
+        if self.reversed && self.inner.valid() && self.inner.key() == upper {
+            ScanStep::NextKey
+        } else {
+            ScanStep::CheckCurrent
+        }
+    }
+
+    fn inner_range<'a>(&'a self, pending: Option<&'a InnerRange>) -> (InnerKey<'a>, InnerKey<'a>) {
+        if let Some((inner_lower, inner_upper)) = pending.or(self.range.as_ref()) {
             (inner_lower.as_ref(), inner_upper.as_ref())
         } else {
             (self.data.inner_start(), self.data.inner_end())
         }
     }
 
-    fn current_inner_range_owned(&self) -> (OwnedInnerKey, OwnedInnerKey) {
-        if let Some((inner_lower, inner_upper)) = &self.range {
-            (inner_lower.clone(), inner_upper.clone())
-        } else {
-            (self.data.inner_start().into(), self.data.inner_end().into())
-        }
-    }
-
-    #[maybe_async::both]
-    async fn clamp_cursor_to_bounds(
-        &mut self,
-        inner_lower_bound: InnerKey<'_>,
-        inner_upper_bound: InnerKey<'_>,
-    ) {
-        // The upper bound is exclusive.
-        if self.inner.valid() && self.inner.key() == inner_upper_bound {
-            next!(self.inner, &mut self.iter_stats).await;
-        }
+    fn needs_range_seek(&self, lower: InnerKey<'_>, upper: InnerKey<'_>) -> bool {
         if !self.inner.valid() {
-            return;
+            return false;
         }
         if self.reversed {
-            if self.inner.key() >= inner_upper_bound {
-                self.inner.seek(inner_upper_bound).await;
-                self.record_inner_kv();
-                if self.inner.valid() && self.inner.key() == inner_upper_bound {
-                    next!(self.inner, &mut self.iter_stats).await;
-                }
-            }
-        } else if self.inner.key() < inner_lower_bound {
-            self.inner.seek(inner_lower_bound).await;
-            self.record_inner_kv();
+            self.inner.key() > upper
+        } else {
+            self.inner.key() < lower
         }
-    }
-
-    // rewind would rewind the iterator cursor all the way to zero-th position,
-    // which would be the smallest key if iterating forward, and largest if
-    // iterating backward. It does not keep track of whether the cursor started
-    // with a seek().
-    #[maybe_async::both]
-    pub async fn rewind(&mut self) -> crate::table::Result<()> {
-        self.val = table::Value::new();
-        let timer = Instant::now();
-        let completed_version = self
-            .data
-            .get_writable_mem_table()
-            .get_write_completed_version();
-
-        let (inner_lower_bound, inner_upper_bound) = self.current_inner_range_owned();
-        self.inner.rewind().await;
-        self.record_inner_kv();
-        self.clamp_cursor_to_bounds(inner_lower_bound.as_ref(), inner_upper_bound.as_ref())
-            .await;
-        self.parse_item().await?;
-        self.seek_version = completed_version;
-
-        ENGINE_SEEK_DURATION_STATIC
-            .seek
-            .observe(duration_to_sec(timer.saturating_elapsed()));
-        Ok(())
     }
 
     pub fn set_all_versions(&mut self, all_versions: bool) {
@@ -3669,83 +3942,49 @@ impl Iterator {
         self.reversed
     }
 
-    // set the new range of the iterator, it the range is monotonic, we can avoid
-    // seek. return true if seek is performed.
-    #[maybe_async::both]
-    #[allow(clippy::collapsible_else_if)]
-    pub async fn set_range(
+    /// Sets half-open bounds and returns whether the cursor performed a seek.
+    pub fn set_range(
         &mut self,
         outer_lower_bound_include: Bytes,
         outer_upper_bound_exclude: Bytes,
     ) -> crate::table::Result<bool> {
-        self.val = table::Value::new();
-        // Restrict the iterator range to the snapshot bounds, it's important to
-        // ensure the iterator is within the snapshot range.
-        // Own the clamped bounds before mutating the iterator, avoiding reference
-        // count contention on the snapshot's shared outer bounds.
-        let range = (
-            OwnedInnerKey::from(std::cmp::max(
-                self.data.inner_start(),
-                InnerKey::from_outer_key(&outer_lower_bound_include),
-            )),
-            OwnedInnerKey::from(std::cmp::min(
-                self.data.inner_end(),
-                InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
-            )),
-        );
-        let (inner_lower_bound, inner_upper_bound) = (range.0.as_ref(), range.1.as_ref());
-        let mut seeked = false;
-        // Sample completion before positioning any source. A batch that is still
-        // applying must not become a reusable cursor checkpoint.
-        let memtable = self.data.get_writable_mem_table();
-        let completed_version = memtable.get_write_completed_version();
-        let has_newer_write = memtable.has_write_started_after(self.seek_version);
-        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound) && !has_newer_write {
-            // With no newer write, EOF remains final and positioned children
-            // can be reused subject to the new bounds.
-            if self.inner.valid() {
-                if self.reversed {
-                    // If the new inner_upper_bound is greater than the current key, we can
-                    // continue to use the current key to iterate backward, avoid the seek.
-                    if self.inner.key() > inner_upper_bound {
-                        self.inner.seek(inner_upper_bound).await;
-                        self.record_inner_kv();
-                        seeked = true;
-                    }
-                    // the upper bound is exclusive, so we need to skip the current key.
-                    if self.inner.key() == inner_upper_bound {
-                        next!(self.inner, &mut self.iter_stats).await;
-                    }
-                } else {
-                    // If the new inner_lower_bound is greater than or equal to the current key,
-                    // we can continue to use the current key to iterate forward, avoid the seek.
-                    if self.inner.key() < inner_lower_bound {
-                        self.inner.seek(inner_lower_bound).await;
-                        self.record_inner_kv();
-                        seeked = true;
-                    }
-                }
-            }
-        } else {
-            // always seek if not reset monotonic range.
-            if self.reversed {
-                self.inner.seek(inner_upper_bound).await;
-                self.record_inner_kv();
-                if self.inner.valid() && self.inner.key() == inner_upper_bound {
-                    next!(self.inner, &mut self.iter_stats).await;
-                }
-            } else {
-                self.inner.seek(inner_lower_bound).await;
-                self.record_inner_kv();
-            }
-            seeked = true;
-        }
-        if seeked {
-            self.seek_version = completed_version;
-        }
-        self.range = Some(range);
-        self.parse_item().await?;
-        Ok(seeked)
+        self.navigate(ScanOp::SetRange(
+            outer_lower_bound_include,
+            outer_upper_bound_exclude,
+        ))
+    }
+
+    /// Positions in the half-open range, filling missing data for each step.
+    pub async fn set_range_async(&mut self, lower: Bytes, upper: Bytes) -> table::Result<bool> {
+        table::with_not_ready_retry(|| self.set_range(lower.clone(), upper.clone())).await
+    }
+
+    fn clamped_inner_range(&self, lower: &[u8], upper: &[u8]) -> InnerRange {
+        // Own the bounds without contending on the snapshot's shared bounds.
+        (
+            std::cmp::max(self.data.inner_start(), InnerKey::from_outer_key(lower)).into(),
+            std::cmp::min(self.data.inner_end(), InnerKey::from_outer_end_key(upper)).into(),
+        )
+    }
+
+    /// Positions at the given key or the next visible key in scan order.
+    pub fn seek(&mut self, key: &[u8]) -> table::Result<()> {
+        self.navigate(ScanOp::Seek(Cow::Borrowed(key))).map(|_| ())
+    }
+
+    /// Positions at the given key or next visible key, filling missing data.
+    pub async fn seek_async(&mut self, key: &[u8]) -> table::Result<()> {
+        table::with_not_ready_retry(|| self.seek(key)).await
+    }
+
+    /// Positions at the first visible entry in the current range and direction.
+    pub fn rewind(&mut self) -> table::Result<()> {
+        self.navigate(ScanOp::Rewind).map(|_| ())
+    }
+
+    /// Positions at the start of the current range, filling missing data.
+    pub async fn rewind_async(&mut self) -> table::Result<()> {
+        table::with_not_ready_retry(|| self.rewind()).await
     }
 
     fn is_reset_monotonic_range(
@@ -3764,11 +4003,11 @@ impl Iterator {
         }
     }
 
-    pub(crate) fn is_inner_key_over_bound(&self) -> bool {
+    fn is_inner_key_over_bound(&self, pending: Option<&InnerRange>) -> bool {
         if !self.inner.valid() {
             return true;
         }
-        let (inner_lower_bound, inner_upper_bound) = self.current_inner_range();
+        let (inner_lower_bound, inner_upper_bound) = self.inner_range(pending);
         self.inner.key() < inner_lower_bound || self.inner.key() >= inner_upper_bound
     }
 
@@ -3891,7 +4130,7 @@ impl CloudColumnarReaders {
             .map(|table| table.table_id)
             .collect::<Vec<_>>();
         table_ids.sort_unstable();
-        let filtered_table_ids = snap_access.filter_columnar_table_ids_not_empty(&table_ids);
+        let filtered_table_ids = snap_access.filter_columnar_table_ids_not_empty(&table_ids)?;
         let tables = tables
             .into_iter()
             .filter(|table| filtered_table_ids.contains(&table.table_id))
@@ -5780,7 +6019,7 @@ impl EntryChecker for TxnFileConstraintChecker<'_> {
     }
 
     #[maybe_async]
-    async fn check(&mut self, entry: &TxnChunkIterator) -> bool {
+    async fn check(&mut self, entry: &TxnChunkIterator) -> table::Result<bool> {
         let key = entry.key();
         self.item.path = AccessPath::default();
         self.item.val = self
@@ -5793,15 +6032,15 @@ impl EntryChecker for TxnFileConstraintChecker<'_> {
                 self.item.owned_val.as_mut().unwrap(),
                 &[],
             )
-            .await;
+            .await?;
         // Blob value is not needed here.
 
         if self.item.value_len() > 0 {
             let outer_key = self.snap.data.to_outer_key(key);
             self.already_exist_key = Some(outer_key);
-            return false; // Return false to stop iteration.
+            return Ok(false); // Return false to stop iteration.
         }
-        true
+        Ok(true)
     }
 }
 
@@ -5958,10 +6197,10 @@ mod tests {
 
         assert_eq!(memtable.implementation(), MemTableImplementation::Crossbeam);
         let mut owner = Vec::new();
-        let stored =
-            memtable
-                .get_cf(WRITE_CF)
-                .get(InnerKey::from_outer_key(b"large"), u64::MAX, &mut owner);
+        let stored = memtable
+            .get_cf(WRITE_CF)
+            .get(InnerKey::from_outer_key(b"large"), u64::MAX, &mut owner)
+            .unwrap();
         assert_eq!(stored.get_value(), value);
     }
 
@@ -6139,14 +6378,14 @@ mod tests {
         }
 
         let mut write_iter = restored[0].get_cf(WRITE_CF).new_iterator(false);
-        write_iter.rewind();
+        write_iter.rewind().unwrap();
         assert!(write_iter.valid());
         assert_eq!(write_iter.value().version, 20);
         assert!(write_iter.value().is_deleted());
-        assert!(write_iter.next_version());
+        assert!(write_iter.next_version().unwrap());
         assert_eq!(write_iter.value().version, 10);
         assert_eq!(write_iter.value().get_value(), b"value");
-        write_iter.next();
+        write_iter.next().unwrap();
         assert!(!write_iter.valid(), "out-of-range row was captured");
 
         for (cf, version, value) in [
@@ -6154,7 +6393,7 @@ mod tests {
             (EXTRA_CF, 40, b"extra-value".as_slice()),
         ] {
             let mut iter = restored[0].get_cf(cf).new_iterator(false);
-            iter.rewind();
+            iter.rewind().unwrap();
             assert!(iter.valid());
             assert_eq!(iter.value().version, version);
             assert_eq!(iter.value().get_value(), value);
@@ -6241,21 +6480,27 @@ mod tests {
         assert_eq!(restored.len(), 1);
 
         let mut value_owner = Vec::new();
-        let retained = restored[0].get_cf(LOCK_CF).get(
-            InnerKey::from_outer_key(&retained_key),
-            u64::MAX,
-            &mut value_owner,
-        );
+        let retained = restored[0]
+            .get_cf(LOCK_CF)
+            .get(
+                InnerKey::from_outer_key(&retained_key),
+                u64::MAX,
+                &mut value_owner,
+            )
+            .unwrap();
         assert!(retained.is_valid());
         assert_eq!(retained.version, 1_090);
         assert_eq!(retained.get_value(), b"lock-before-capture");
 
         value_owner.clear();
-        let future_only = restored[0].get_cf(LOCK_CF).get(
-            InnerKey::from_outer_key(&future_only_key),
-            u64::MAX,
-            &mut value_owner,
-        );
+        let future_only = restored[0]
+            .get_cf(LOCK_CF)
+            .get(
+                InnerKey::from_outer_key(&future_only_key),
+                u64::MAX,
+                &mut value_owner,
+            )
+            .unwrap();
         assert!(!future_only.is_valid());
     }
 
@@ -6830,7 +7075,7 @@ mod tests {
 
     #[test]
     fn test_async_blob_prefetch_selects_only_overlapping_tables() {
-        let sst = build_test_table_with_kvs(&vec![("key00".to_owned(), "value".to_owned())]);
+        let sst = build_test_table_with_kvs(&[("key00".to_owned(), "value".to_owned())]);
         let first_id = TEST_ID_ALLOC.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
 
         // Three disjoint async tables and a sync table overlapping the middle.
@@ -6857,7 +7102,7 @@ mod tests {
             let file = if is_sync {
                 InMemFile::new(id, data)
             } else {
-                block_on(InMemFile::new_async(id, data))
+                InMemFile::new_async_only(id, data)
             };
             blobs.push(BlobTable::new(Arc::new(file)).unwrap());
         }
@@ -6898,10 +7143,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_delta_iterator_reads_async_blob_tables_asynchronously() {
+    #[rstest::rstest]
+    fn test_delta_iterator_counts_blob_bytes_once_per_row(#[values(false, true)] local_blob: bool) {
         // IA files are async-only: a sync read blocks the caller on remote IO.
-        // `InMemFile::new_async` asserts that only async reads reach it.
+        // `InMemFile::new_async_only` asserts that only async reads reach it.
         let sst_id = TEST_ID_ALLOC.fetch_add(2, std::sync::atomic::Ordering::Relaxed) + 1;
         let blob_id = sst_id + 1;
         let mut blob_builder = BlobTableBuilder::new(blob_id, NO_COMPRESSION, 0, 0, 1024, None);
@@ -6922,29 +7167,43 @@ mod tests {
         }
         let mut sst_buf = vec![];
         sst_builder.finish(0, &mut sst_buf).unwrap();
-        let sst_file = block_on(InMemFile::new_async(sst_id, sst_buf.into()));
+        let sst_file = InMemFile::new_async_only(sst_id, sst_buf.into());
         let sst = SsTable::new(
             Arc::new(sst_file),
             new_test_cache(),
             EncryptionState::Disabled,
         )
         .unwrap();
-        let blob_file = block_on(InMemFile::new_async(blob_id, blob_builder.finish()));
+        let blob_file = if local_blob {
+            InMemFile::new(blob_id, blob_builder.finish())
+        } else {
+            InMemFile::new_async_only(blob_id, blob_builder.finish())
+        };
         let blob_table = BlobTable::new(Arc::new(blob_file)).unwrap();
         let snap = new_snap_access_with_sst_and_blobs(sst, vec![blob_table]);
 
-        let got = block_on(async {
-            let mut iter = snap.new_delta_iterator_async(false, 0).await;
-            let mut got = vec![];
+        block_on(async {
+            let mut iter = snap.new_delta_iterator(false, 0);
             iter.rewind_async().await.unwrap();
-            while iter.valid() {
-                got.push((iter.key().to_vec(), iter.val().unwrap().to_vec()));
+            for (key, value) in expected {
+                assert!(iter.valid());
+                assert_eq!(iter.key(), key);
+                let entry_size = iter.inner.key().len() + iter.inner.value_len();
+                let total_size = entry_size + value.len();
+                // Local blobs are charged on first access. IA blobs were
+                // already charged during navigation.
+                assert_eq!(
+                    iter.iter_stats().total_size,
+                    if local_blob { entry_size } else { total_size }
+                );
+                assert_eq!(iter.val().unwrap(), value);
+                assert_eq!(iter.iter_stats().total_size, total_size);
+                assert_eq!(iter.val().unwrap(), value);
+                assert_eq!(iter.take_iter_stats().total_size, total_size);
                 iter.next_async().await.unwrap();
             }
-            got
+            assert!(!iter.valid());
         });
-
-        assert_eq!(got, expected);
     }
 
     #[test]
@@ -6976,22 +7235,23 @@ mod tests {
         assert_eq!(visible.version, 20);
         assert_eq!(visible.get_value(), b"visible");
 
-        assert!(snap.has_newer(WRITE_CF, b"blob-key", 20));
-        assert!(!snap.has_newer(WRITE_CF, b"blob-key", 30));
+        assert!(snap.has_newer(WRITE_CF, b"blob-key", 20).unwrap());
+        assert!(block_on(snap.has_newer_async(WRITE_CF, b"blob-key", 20)).unwrap());
+        assert!(!snap.has_newer(WRITE_CF, b"blob-key", 30).unwrap());
         assert!(matches!(
             snap.get(WRITE_CF, b"blob-key", 30),
             Err(table::Error::Other(_))
         ));
         assert!(matches!(
-            block_on(snap.multi_get_async(
-                WRITE_CF,
-                &[b"absent".to_vec(), b"blob-key".to_vec()],
-                30
-            )),
+            block_on(snap.get_async(WRITE_CF, b"blob-key", 30)),
             Err(table::Error::Other(_))
         ));
         assert!(matches!(
             snap.get_newer(WRITE_CF, b"blob-key", 20),
+            Err(table::Error::Other(_))
+        ));
+        assert!(matches!(
+            block_on(snap.get_newer_async(WRITE_CF, b"blob-key", 20)),
             Err(table::Error::Other(_))
         ));
 
@@ -6999,13 +7259,23 @@ mod tests {
         iter.seek(b"blob-key").unwrap_err();
         assert!(!iter.valid());
 
+        let mut raw = snap.new_iterator_skip_blob(WRITE_CF, false, false, Some(30), false);
+        raw.rewind().unwrap();
+        assert_eq!(
+            BlobRef::try_deserialize(raw.val().unwrap()).unwrap(),
+            missing_blob_ref
+        );
+
         // Local prefetch defers the same error until the projected value is read.
-        iter.blob_prefetcher = Some(super::BlobPrefetcher::new(
-            snap.data.blob_tbl_map.clone(),
-            4096,
-            None,
-            false,
-        ));
+        iter.blob_resolver = super::BlobResolver::Deferred {
+            prefetcher: super::BlobPrefetcher::new(
+                snap.data.blob_tbl_map.clone(),
+                4096,
+                None,
+                false,
+            ),
+            stats_recorded: false,
+        };
         iter.rewind().unwrap();
         assert!(iter.valid());
         iter.val().unwrap_err();
@@ -7481,7 +7751,7 @@ mod tests {
         let mut iter = table::new_merge_iterator(mem_iters, false);
         let mut count = 0;
         for &(start, end) in ranges {
-            iter.seek(start);
+            iter.seek(start).unwrap();
             while iter.valid() && iter.key() < end {
                 count += 1;
                 let expect = ref_store.get_value(iter.key(), iter.value().version);
@@ -7489,7 +7759,7 @@ mod tests {
                 let val = iter.value();
                 prop_assert_eq!(val.get_value(), expect.unwrap().as_bytes());
 
-                iter.next_all_version();
+                iter.next_all_version().unwrap();
             }
         }
         prop_assert_eq!(count, ref_store.len());

@@ -10,7 +10,7 @@ use std::{
     iter::Iterator,
     ops::Deref,
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock, RwLock, TryLockError,
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
     },
     time::Duration,
@@ -1154,7 +1154,7 @@ impl Shard {
                             // ignore small l0 table.
                             continue;
                         }
-                        let idx = tbl.load_index(true);
+                        let idx = tbl.try_load_index(true).expect("load index");
                         if idx.num_blocks() <= step {
                             continue;
                         }
@@ -1647,7 +1647,11 @@ impl Shard {
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
         let mut new_mem_tbls = vec![self.get_writable_mem_table().new_empty_like()];
         for old_mem_tbl in parent_mem_tbls {
-            if old_mem_tbl.is_force_switch() || old_mem_tbl.has_data_in_bound(self.data_bound()) {
+            if old_mem_tbl.is_force_switch()
+                || old_mem_tbl
+                    .has_data_in_bound(self.data_bound())
+                    .expect("select inherited memtable during split or recovery")
+            {
                 new_mem_tbls.push(old_mem_tbl.new_split());
             }
         }
@@ -1736,14 +1740,18 @@ impl Shard {
     pub(crate) fn ready_to_destroy_range(
         del_prefixes: &DeletePrefixes,
         shard_data: &ShardData,
-    ) -> bool {
-        !del_prefixes.is_empty() && del_prefixes.after_scheduled_time()
-        // No memtable contains data covered by deleted prefixes.
-        && !shard_data.mem_tbls.iter().any(|mem_tbl| {
-            del_prefixes
-                .inner_delete_bounds()
-                .any(|bound| mem_tbl.has_data_in_bound(bound))
-        })
+    ) -> table::Result<bool> {
+        if del_prefixes.is_empty() || !del_prefixes.after_scheduled_time() {
+            return Ok(false);
+        }
+        for mem_tbl in &shard_data.mem_tbls {
+            for bound in del_prefixes.inner_delete_bounds() {
+                if mem_tbl.has_data_in_bound(bound)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn ready_to_truncate_ts(truncate_ts: &Option<u64>, shard_data: &ShardData) -> bool {
@@ -1817,7 +1825,9 @@ impl Shard {
                 })
             };
             return;
-        } else if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data) {
+        } else if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+            .expect("check destroy-range readiness")
+        {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
             return;
         } else if Self::ready_to_truncate_ts(&pending_ops.truncate_ts, &data) {
@@ -3911,7 +3921,6 @@ impl fmt::Debug for ShardData {
             .field("schema_version", &self.schema_version)
             .field("restore_version", &self.restore_version)
             .field("schema_file", &self.schema_file_id())
-            .field("columnar_table_ids", &self.columnar_table_ids)
             .finish()
     }
 }
@@ -4813,13 +4822,13 @@ impl LevelHandler {
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         match self.get_table(key) {
             Some(t) => {
                 self.get_in_table(key, version, key_hash, t, out_val_owner)
                     .await
             }
-            None => table::Value::new(),
+            None => Ok(table::Value::new()),
         }
     }
 
@@ -4831,7 +4840,7 @@ impl LevelHandler {
         key_hash: u64,
         tbl: &SsTable,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         tbl.get(key, version, key_hash, out_val_owner, self.level)
             .await
     }
@@ -4889,16 +4898,16 @@ impl LevelHandler {
         version: u64,
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
-    ) -> table::Value {
+    ) -> table::Result<table::Value> {
         if self.max_ts <= version {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         if let Some(tbl) = self.get_table(key) {
             return tbl
                 .get_newer(key, version, key_hash, out_val_owner, self.level)
                 .await;
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     pub(crate) fn get_data_bound(&self) -> Option<DataBound<'_>> {
@@ -4964,9 +4973,20 @@ impl LevelHandler {
     }
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone)]
 pub struct Properties {
     m: Arc<RwLock<HashMap<String, Bytes>>>,
+}
+
+impl fmt::Debug for Properties {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Keep formatting non-blocking, as with RwLock's Debug implementation.
+        match self.m.try_read() {
+            Ok(m) => fmt::Debug::fmt(&*m, f),
+            Err(TryLockError::Poisoned(err)) => fmt::Debug::fmt(&*err.into_inner(), f),
+            Err(TryLockError::WouldBlock) => f.write_str("<locked>"),
+        }
+    }
 }
 
 impl Properties {
@@ -6419,6 +6439,22 @@ mod tests {
         assert!(del_prefix.prefixes.contains(&"1111-01".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-10".as_bytes().to_vec()));
         assert!(del_prefix.prefixes.contains(&"1111-21".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn test_properties_debug_prints_map_without_lock_details() {
+        let properties = Properties::new();
+        assert_eq!(format!("{:?}", properties), "{}");
+
+        properties.set(TERM_KEY, b"term-value");
+        assert_eq!(format!("{:?}", properties), r#"{"term": b"term-value"}"#);
+    }
+
+    #[test]
+    fn test_properties_debug_does_not_wait_for_write_lock() {
+        let properties = Properties::new();
+        let _guard = properties.m.write().unwrap();
+        assert_eq!(format!("{:?}", properties), "<locked>");
     }
 
     #[test]

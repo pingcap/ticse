@@ -48,7 +48,7 @@ fn test_set_block_panics_on_io_failure() {
     let mut iter = sst.new_iterator(false, false);
 
     fail::cfg("local_file_read_io_error", "return").unwrap();
-    iter.rewind();
+    iter.rewind().unwrap();
 }
 
 // Build a NO_COMPRESSION SST whose keys span multiple data blocks.
@@ -92,9 +92,9 @@ fn test_scan_panics_on_block_io_error_no_silent_truncation() {
 
     // First data-block read succeeds; every later one fails.
     fail::cfg("local_file_read_io_error", "1*off->return").unwrap();
-    iter.rewind();
+    iter.rewind().unwrap();
     while iter.valid() {
-        iter.next();
+        iter.next().unwrap();
     }
 }
 
@@ -123,13 +123,13 @@ fn test_next_version_panics_on_old_block_io_failure() {
     let cache = BlockCache::new(BlockCacheType::Quick, 1024 * 1024, 16);
     let table = SsTable::new(Arc::new(file), cache, EncryptionState::Disabled).unwrap();
     // Cache only the old index so the injected failure reaches the data block.
-    table.load_old_index(true);
+    table.try_load_old_index(true).unwrap();
     let mut iter = table.new_iterator(false, false);
 
     // Load the latest value before injecting the old-section read failure.
-    iter.rewind();
+    iter.rewind().unwrap();
     assert!(iter.valid());
     assert_eq!(iter.version(), 2);
     fail::cfg("local_file_read_io_error", "return").unwrap();
-    iter.next_version();
+    iter.next_version().unwrap();
 }
