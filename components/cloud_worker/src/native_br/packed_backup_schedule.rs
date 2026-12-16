@@ -14,7 +14,7 @@
 
 use std::{collections::BTreeMap, ops::Bound, sync::Arc, time::Duration};
 
-use chrono::{DateTime, FixedOffset, Timelike, Utc};
+use chrono::{DateTime, FixedOffset, TimeZone, Timelike, Utc};
 use hyper::{Body, Method, Request, Response, StatusCode, body::HttpBody};
 use kvengine::dfs::{self, Dfs};
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,9 @@ impl ScheduleConfig {
                 "interval_minutes must be at least 1".into(),
             ));
         }
-        chrono::Duration::try_minutes(self.interval_minutes)
+        self.interval_minutes
+            .checked_mul(60_000)
+            .map(chrono::Duration::milliseconds)
             .ok_or_else(|| Error::CheckError("interval_minutes is out of range".into()))
     }
 }
@@ -209,10 +211,12 @@ impl ScheduleState {
                     if let Some(job) = self.keyspaces.get_mut(name) {
                         if job.config == *config {
                             // The TSO's physical component is milliseconds since the epoch.
-                            let backup_time = DateTime::from_timestamp_millis(
-                                TimeStamp::new(backup.backup_ts).physical() as i64,
-                            )
-                            .expect("PD physical timestamp fits a UTC datetime");
+                            let backup_time = Utc
+                                .timestamp_millis_opt(
+                                    TimeStamp::new(backup.backup_ts).physical() as i64
+                                )
+                                .single()
+                                .expect("PD physical timestamp fits a UTC datetime");
                             if job.claim(backup_time)?.is_some() {
                                 self.changed = true;
                             }

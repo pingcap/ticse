@@ -2940,8 +2940,6 @@ pub mod v1x {
         }
 
         fn spawn_task(self: &Arc<Self>, request: TaskRequest) -> Result<Task> {
-<<<<<<< HEAD
-=======
             let id = request.id();
             self.register_task(&request)?;
             self.context.runtime.spawn(request.run(self.clone()));
@@ -2949,16 +2947,6 @@ pub mod v1x {
         }
 
         fn register_task(&self, request: &TaskRequest) -> Result<()> {
-            // Batch keyspace lists can be very large; do not dump them to logs.
-            if let TaskRequest::PackBackup(req) = request {
-                info!("API V1X: about to start a pack task.";
-                    "task_id" => req.id,
-                    "keyspace_count" => req.keyspace_names().len(),
-                    "backup_name" => &req.backup_name);
-            } else {
-                info!("API V1X: about to start a new task."; "request" => ?request);
-            }
->>>>>>> 6b035b1982 (native_br: support schedule online pack backup and dfsgc (#7288))
             let task_id = request.id();
             let mut tasks = self.context.v1x_tasks.wl();
             if let Some(task) = tasks.get(&task_id) {
@@ -3959,8 +3947,6 @@ pub mod v1x {
             }
         }
 
-<<<<<<< HEAD
-=======
         #[test]
         fn test_dfs_gc_verification_rejects_mutating_methods() {
             let (br, _dir) = super::super::tests::new_test_br_manager("1h");
@@ -3980,61 +3966,6 @@ pub mod v1x {
             });
         }
 
-        #[tokio::test]
-        async fn test_backup_details_filter_keyspaces_and_count_parse_errors() {
-            let mut backup_meta = ClusterBackupMeta::default();
-            backup_meta.set_cluster_id(42);
-            for (id, state) in [
-                (1, kvproto::keyspacepb::KeyspaceState::Enabled),
-                (2, kvproto::keyspacepb::KeyspaceState::Disabled),
-                (3, kvproto::keyspacepb::KeyspaceState::Archived),
-                (4, kvproto::keyspacepb::KeyspaceState::Tombstone),
-            ] {
-                let mut keyspace = kvproto::keyspacepb::KeyspaceMeta::default();
-                keyspace.set_id(id);
-                keyspace.set_name(format!("ks{id}"));
-                keyspace.set_state(state);
-                backup_meta.mut_keyspace_meta().insert(
-                    format!("/pd/42/keyspaces/meta/{id:08}").into_bytes(),
-                    keyspace.write_to_bytes().unwrap(),
-                );
-            }
-            backup_meta
-                .mut_keyspace_meta()
-                .insert(b"/pd/42/keyspaces/meta/00000006".to_vec(), vec![0xff]);
-            let mut negative_timestamp = kvproto::keyspacepb::KeyspaceMeta::default();
-            negative_timestamp.set_id(7);
-            negative_timestamp.set_name("ks7".to_owned());
-            negative_timestamp.set_created_at(-1);
-            backup_meta.mut_keyspace_meta().insert(
-                b"/pd/42/keyspaces/meta/00000007".to_vec(),
-                negative_timestamp.write_to_bytes().unwrap(),
-            );
-
-            for sizes in [
-                [(1, 10), (2, 20), (5, 50), (6, 60)],
-                [(1, 11), (3, 30), (4, 40), (7, 70)],
-            ] {
-                let mut store = rfenginepb::StoreBackupMeta::default();
-                for (id, size) in sizes {
-                    let mut backup_size = rfenginepb::BackupSize::default();
-                    backup_size.set_size(size);
-                    store.mut_keyspace_size().insert(id, backup_size);
-                }
-                backup_meta.mut_stores().push(store);
-            }
-
-            let details = build_backup_details(backup_meta).await.unwrap();
-            assert_eq!(details.keyspaces.len(), 1);
-            let keyspace = &details.keyspaces[0];
-            assert_eq!(keyspace.keyspace_id, 1);
-            assert_eq!(keyspace.keyspace_name, "ks1");
-            assert_eq!(keyspace.keyspace_state, "ENABLED");
-            assert_eq!(keyspace.size, 21);
-            assert_eq!(details.skipped_keyspace_count, 2);
-        }
-
->>>>>>> 6b035b1982 (native_br: support schedule online pack backup and dfsgc (#7288))
         #[test]
         fn test_requests_accept_canonical_override_names() -> Result<()> {
             // list and pack use use_endpoint (full local DFS redirect)
