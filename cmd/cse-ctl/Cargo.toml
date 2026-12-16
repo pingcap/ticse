@@ -29,6 +29,7 @@ clap = { version = "3.2", features = ["derive"] }
 cloud_encryption = { workspace = true }
 cloud_worker = { workspace = true }
 colored = { workspace = true }
+dfs_gc = { workspace = true }
 encryption_conf_change = { workspace = true }
 engine_traits = { workspace = true }
 futures = { workspace = true }
@@ -72,4 +73,5 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 chrono = { workspace = true }
 
 [dev-dependencies]
+kvengine = { workspace = true, features = ["testexport"] }
 tempfile = { workspace = true }

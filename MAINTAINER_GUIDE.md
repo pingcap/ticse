@@ -1023,13 +1023,14 @@ interpreted or written as destination PD state. Compatibility identity fields
 are views of the same source identity and must remain consistent with it.
 
 Online packed backup instead captures live leader snapshots for multiple
-keyspaces at one PD timestamp. A commit barrier covers all potential leader
-Stores before capture; membership is revalidated afterward, and changes
-invalidate the attempt. It captures concurrently across leader Stores,
+keyspaces at the minimum timestamp across PD TSO groups. A commit barrier covers
+all potential leader Stores before capture. A membership change detected after
+capture invalidates the attempt. Capture runs concurrently across leader Stores,
 with serial batches within each Store. It resolves locks and flushes new files
 using online PD IDs into canonical cluster DFS paths. Each independently
-published manifest retains all typed file refs;
-callers must exclude concurrent DFS GC, and future GC must honor those refs.
+published manifest retains all typed file refs. The scheduling worker excludes
+local online packs while scheduled DFS GC collects these refs and sweeps.
+Callers coordinate GC and packing across processes.
 Restore skips unpack only when physical cluster, bucket, canonical paths, and
 complete snapshot references match local DFS. See the
 [native_br guide](components/native_br/MAINTAINER_GUIDE.md#online-packed-backup)

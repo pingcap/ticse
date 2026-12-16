@@ -78,7 +78,11 @@ impl Debug for ChangeSet {
         if !self.lock_txn_files.is_empty() {
             de.field(
                 "lock_txn_files",
-                &self.lock_txn_files.iter().map(|x| x.id()),
+                &self
+                    .lock_txn_files
+                    .iter()
+                    .map(|x| x.id())
+                    .collect::<Vec<_>>(),
             );
         }
         if let Some(schema_file) = &self.schema_file {
@@ -656,7 +660,11 @@ impl EngineCore {
             // It's possible that the mem-table is not empty but doesn't have any data.
             // So we need to use has_data_in_range to check.
             let last = new_mem_tbls.last().unwrap();
-            if new_mem_tbls.len() > 1 && !last.has_data_in_bound(shard.data_bound()) {
+            if new_mem_tbls.len() > 1
+                && !last
+                    .has_data_in_bound(shard.data_bound())
+                    .expect("check empty flush during committed apply")
+            {
                 let last = new_mem_tbls.pop().unwrap();
                 let mut builder = ShardDataBuilder::new(old_data);
                 builder.set_mem_tbls(new_mem_tbls);
@@ -1621,6 +1629,28 @@ fn try_pack_sstable_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_changeset_debug_prints_lock_txn_file_ids() {
+        use crate::table::txn_file::{TxnCtx, TxnFileId};
+
+        let mut cs = ChangeSet::new(pb::ChangeSet::default());
+        for start_ts in [3, 4] {
+            let id = TxnFileId::new(1, 2, start_ts);
+            let ctx = TxnCtx::from_txn_file_ref(&pb::TxnFileRef {
+                inner_upper_bound: b"z".to_vec(),
+                ..Default::default()
+            });
+            cs.lock_txn_files
+                .push(TxnFile::new(id, vec![], ctx).unwrap());
+        }
+        let debug = format!("{:?}", cs);
+        assert!(debug.contains(
+            "lock_txn_files: [TxnFileId { shard_id: 1, shard_ver: 2, start_ts: 3 }, \
+             TxnFileId { shard_id: 1, shard_ver: 2, start_ts: 4 }]"
+        ));
+        assert!(!debug.contains("txn_ctx"));
+    }
 
     #[test]
     fn test_estimate_tables_size_from_snapshot() {

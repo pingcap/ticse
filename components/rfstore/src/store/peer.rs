@@ -251,6 +251,7 @@ impl ProposalQueue {
 pub(super) enum ProposalSource {
     Other,
     InlineMvcc,
+    LoadSplit,
     /// The typed ChangeSet was already known to require a Store barrier.
     IneligibleChangeSet,
 }
@@ -1271,8 +1272,7 @@ impl Peer {
     }
 
     pub(crate) fn has_cold_tick_obligation(&self) -> bool {
-        self.pending_merge_state.is_some()
-            || self.encryption_paused_index.is_some()
+        self.encryption_paused_index.is_some()
             || !self.pending_snapshot_acks.is_empty()
             || (self.is_leader()
                 && (self.has_pending_reads()
@@ -1392,7 +1392,7 @@ impl Peer {
             .raft
             .with_dependents(self.region_id, |dependents| {
                 empty_or_only_self = dependents.is_empty()
-                    || (dependents.len() == 1 && dependents.contains(&self.region_id))
+                    || (dependents.len() == 1 && dependents.contains_key(&self.region_id))
             });
         empty_or_only_self
     }
@@ -2280,30 +2280,26 @@ impl Peer {
                 create_time: buckets.create_time,
             }
         });
-        // If the number of columnar tables in the shard is greater than
-        // MAX_COLUMNAR_TABLES_IN_SHARD, set the approximate keys to (table_count *
-        // 100_000) to avoid pd scheduling merge region.
-        // NOTE: as a side effect, if the table count is greater than
-        // MAX_COLUMNAR_TABLES_IN_SHARD, the approximate keys is inaccurate.
-        let approximate_keys = self
-            .raft_group
-            .store()
-            .shard_meta
-            .as_ref()
-            .map(|shard_meta| {
-                if shard_meta.columnar_table_ids.len() > LARGE_NUM_COLUMNAR_TABLES_IN_SHARD {
-                    estimated_entries_by_table_count(shard_meta.columnar_table_ids.len())
-                } else {
-                    self.peer_stat.approximate_keys
-                }
-            })
-            .unwrap_or(self.peer_stat.approximate_keys);
+        let (approximate_keys, can_be_ia) = if let Some(meta) = &self.get_store().shard_meta {
+            let table_count = meta.columnar_table_ids.len();
+            // Inflate the key estimate to discourage PD from merging shards with many
+            // columnar tables.
+            let approximate_keys = if table_count > LARGE_NUM_COLUMNAR_TABLES_IN_SHARD {
+                estimated_entries_by_table_count(table_count)
+            } else {
+                self.peer_stat.approximate_keys
+            };
+            (approximate_keys, meta.get_storage_class_spec().can_be_ia())
+        } else {
+            (self.peer_stat.approximate_keys, false)
+        };
         let down_peers = if self.cold_state() != ColdPeerState::Regular {
             self.collect_cold_down_peers(&ctx.global.cold_store_liveness)
         } else {
             self.collect_down_peers(ctx.cfg.max_peer_down_duration.0)
         };
         let task = PdTask::Heartbeat(HeartbeatTask {
+            can_be_ia,
             term: self.term(),
             region: self.region().clone(),
             peer: self.peer.clone(),
@@ -3422,13 +3418,10 @@ impl PreprocessRef<'_> {
                     keyspace_id,
                 );
             }
-            if ctx
-                .raft
-                .add_dependent(self.region_id(), new_region.get_id())
-            {
-                if let Some(edge) = RecoveryDependency::from_meta(new_meta, new_region.get_id()) {
-                    edge.log(ctx.store_id, "established", "split");
-                }
+            let edge = RecoveryDependency::from_meta(new_meta, new_region.id)
+                .expect("split metadata carries its parent");
+            if ctx.raft.add_dependent(edge.split_dependency()) {
+                edge.log(ctx.store_id, "established", "split");
             }
         }
         ctx.apply_msgs
@@ -6067,7 +6060,7 @@ enum PreprocessWriteTarget<'a> {
     Online(&'a mut PersistBatch),
     Offline {
         batch: &'a mut rfengine::WriteBatch,
-        remove_dependents: &'a mut Vec<(u64, u64)>,
+        remove_dependents: &'a mut Vec<rfengine::SplitDependency>,
     },
 }
 
@@ -6081,7 +6074,7 @@ impl<'a> PreprocessWrites<'a> {
     /// Borrows an offline replay batch; it cannot authorize live reordering.
     pub fn offline(
         batch: &'a mut rfengine::WriteBatch,
-        remove_dependents: &'a mut Vec<(u64, u64)>,
+        remove_dependents: &'a mut Vec<rfengine::SplitDependency>,
     ) -> Self {
         Self {
             target: PreprocessWriteTarget::Offline {
@@ -6102,7 +6095,7 @@ impl<'a> PreprocessWrites<'a> {
             PreprocessWriteTarget::Online(batch) => batch.defer_remove_dependent(release),
             PreprocessWriteTarget::Offline {
                 remove_dependents, ..
-            } => remove_dependents.push((release.edge.parent.id, release.edge.dependent.id)),
+            } => remove_dependents.push(release.edge.split_dependency()),
         }
     }
 
@@ -6118,7 +6111,7 @@ impl<'a> PreprocessWrites<'a> {
     /// Takes dependency cleanup produced by offline replay.
     ///
     /// Live cleanup is owned by the IO worker and cannot be removed here.
-    pub fn take_offline_remove_dependents(&mut self) -> Vec<(u64, u64)> {
+    pub fn take_offline_remove_dependents(&mut self) -> Vec<rfengine::SplitDependency> {
         match &mut self.target {
             PreprocessWriteTarget::Offline {
                 remove_dependents, ..
@@ -6503,9 +6496,11 @@ mod tests {
             meta.parent = Some(Box::default());
             assert!(!check(cs, &meta));
             meta.parent = None;
-            engines.raft.add_dependent(meta.id, 21);
+            engines
+                .raft
+                .add_dependent(rfengine::SplitDependency::new(meta.id, 21, meta.ver));
             assert!(!check(cs, &meta));
-            engines.raft.remove_dependent(meta.id, 21);
+            engines.raft.force_remove_dependent(meta.id, 21);
             let mut mixed = cs.clone();
             mixed.mut_initial_flush();
             assert!(!check(&mixed, &meta));

@@ -22,15 +22,13 @@ pub async fn has_data_in_range<S: Snapshot>(
     if let Some(snap) = snapshot.get_kvengine_snap() {
         let raw_left = std::cmp::max(left.to_raw().unwrap(), snap.clone_start_key().to_vec());
         let mut raw_right = std::cmp::min(right.to_raw().unwrap(), snap.clone_end_key().to_vec());
-        let mut iter = snap
-            .new_iterator(WRITE_CF, false, false, Some(u64::MAX), true)
-            .await;
-        iter.seek(&raw_left).await;
+        let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
+        iter.seek(&raw_left).await?;
         if iter.valid() && iter.key() < raw_right.as_slice() {
             return Ok(true);
         }
         let mut extra_iter = snap.new_iterator(EXTRA_CF, false, false, Some(u64::MAX), true);
-        extra_iter.seek(&raw_left);
+        extra_iter.seek(&raw_left)?;
         raw_right.put_u64(u64::MAX);
         return Ok(extra_iter.valid() && extra_iter.key() < raw_right.as_slice());
     }
@@ -145,7 +143,7 @@ mod tests {
         apply_kvengine_write(&applier_tx, &key);
 
         let shard = engine.get_shard(1).unwrap();
-        let snap = kvengine::SnapAccess::new(&shard);
+        let snap = kvengine::SnapAccess::new(&shard).unwrap();
         let end_key = snap.get_end_key().to_vec();
         let snapshot = KvEngineSnapshot { snap };
         let left = Key::from_raw(&key);

@@ -1962,6 +1962,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "tempfile",
  "tidb_query_datatype",
  "tikv_util",
  "tokio",
@@ -2341,7 +2342,9 @@ dependencies = [
  "crc32c",
  "crc32fast",
  "dashmap 5.5.3",
+ "dfs_gc",
  "encryption_conf_change",
+ "engine_traits",
  "fail 0.5.0",
  "file_system",
  "flate2",
@@ -2395,6 +2398,7 @@ dependencies = [
  "toml",
  "tracker",
  "url",
+ "uuid 0.8.2",
  "workspace-hack",
  "yatp",
 ]
@@ -2858,6 +2862,7 @@ dependencies = [
  "cloud_encryption",
  "cloud_worker",
  "colored",
+ "dfs_gc",
  "encryption_conf_change",
  "engine_traits",
  "futures 0.3.28",
@@ -3175,6 +3180,33 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.107",
+]
+
+[[package]]
+name = "dfs_gc"
+version = "0.0.1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "engine_traits",
+ "futures 0.3.28",
+ "hyper 0.14.26",
+ "kvengine",
+ "kvenginepb",
+ "kvproto",
+ "native_br",
+ "pd_client",
+ "protobuf 2.8.0",
+ "security",
+ "serde",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "tempfile",
+ "tikv_util",
+ "tokio",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -11643,7 +11675,7 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 [[package]]
 name = "tipb"
 version = "0.0.1"
-source = "git+https://github.com/pingcap/tipb.git#59b678398b175538bba2599a1aefd3b4ecb1fd3d"
+source = "git+https://github.com/pingcap/tipb.git#50c2ce536d1acfea10fbb0c0e895f31f6719eb26"
 dependencies = [
  "futures 0.3.28",
  "grpcio",

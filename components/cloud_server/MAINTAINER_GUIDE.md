@@ -336,6 +336,9 @@ Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
 - Resource control config manager updates resource controller policy.
 - Backup endpoint config manager allows runtime tuning of backup settings.
+- The DFS manager replaces the configured compaction endpoint on the open
+  engine. The dedicated Analyze and SQL Checksum route is updated separately
+  by the kvengine config manager.
 
 Why this matters.
 - Cloud workloads require safe online tuning without restarts.
@@ -375,7 +378,9 @@ Why this design.
 ### Store start
 Once identity is established, the Raft store is started.
 `Node::start` spawns rfstore workers via `RaftBatchSystem`.
-It also registers the store to PD and loads existing store list.
+After PD registers the Store and before Raft starts, a Store with backup-ts
+checks enabled advances its minimum commit timestamp using a fresh default-group
+TSO. This covers snapshots whose membership scans preceded registration.
 
 Important invariants.
 - `Node::start` must run after store id and cluster id are set.
@@ -958,7 +963,8 @@ Key behaviors.
   replaced on online updates.
   Stream placement is selected at creation, so changes apply to new streams.
   `handle_batch_commands` accepts request and response `CodecMethod` strategies
-  and routes both directions through `CodecHandle::codec_stream`. The dispatcher
+  and routes both directions through `CodecHandle::codec_stream` only when
+  heavy codec is enabled at RPC entry. The dispatcher
   uses the `RpcWorkerPool` submission/metrics interface, with `ReadPoolHandle` as
   its default backend. Codec handles retain submission state weakly and upgrade
   only around submission; single
@@ -967,17 +973,18 @@ Key behaviors.
   The raw handler decodes `MessageReader` and encodes `GrpcSlice`; the generated
   protobuf handler uses inline passthrough strategies because its marshallers
   perform serialization. Both preserve gRPC errors and response write flags.
-  With a keyspace and `heavy-codec` enabled, each raw message's estimated size
-  is compared with the current `heavy-codec-threshold`. Other messages run inline.
+  A stream created with `heavy-codec` disabled runs every message inline.
+  A stream created with it enabled checks the current task setting and size
+  threshold per message. Offload also requires a keyspace ID.
   Requests use raw body length; responses reuse the batch's payload estimate.
   The codec returns actual processed bytes for scheduling: raw input length for
   decoding and serialized output length for encoding. Only inline work counts
   toward the accumulated 256 KiB checkpoint in each direction.
 
-  All streams and both codec directions for a keyspace share a semaphore
+  Heavy codec offloads for a keyspace share a semaphore across streams and directions
   controlled by `heavy-codec-backlog-limit-per-keyspace` (default 16).
-  The registry holds only weak references to keyspace contexts. A stream with a
-  keyspace ID holds a strong reference from creation until input EOF or stream
+  The registry holds only weak references to keyspace contexts. A heavy-codec
+  stream with a keyspace ID holds a strong reference until input EOF or stream
   drop, even if it processes every message inline. Successive single-call heavy
   codec offloads for that keyspace can then reuse the context and its limiters,
   avoiding repeated allocation between calls. Pending offloads also hold a
@@ -1302,7 +1309,7 @@ workers.
 
 Online snapshot control endpoints:
 - `POST /kvengine/online-snapshot/prepare` advances the Store backup-ts
-  boundary and returns success only after old tracked transactions drain.
+  boundary to `branch_ts.next()` and waits for markers at or below `branch_ts` to drain.
   Branch timestamps must exclude the zero and maximum sentinels.
 - `GET /kvengine/online-snapshot/capture/<region>` requires that Store prepare
   and returns V3 full-CF memtable data without entering the legacy snapshot

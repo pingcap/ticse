@@ -211,7 +211,7 @@ impl Filter for EraseHeartbeatCommit {
 
 fn get_key(engine: &kvengine::Engine, region_id: u64, key: &[u8]) -> Option<Vec<u8>> {
     if let Some(snapshot) = engine.get_snap_access(region_id) {
-        let item = snapshot.get(kvengine::WRITE_CF, key, 0);
+        let item = snapshot.get(kvengine::WRITE_CF, key, 0).unwrap();
         let res = item.get_value();
         if !res.is_empty() {
             return Some(res.into());

@@ -551,7 +551,8 @@ impl super::Engine {
                 let pending_ops = shard.pending_ops.read().unwrap();
                 (
                     !pending_ops.del_prefixes.is_empty(),
-                    super::Shard::ready_to_destroy_range(&pending_ops.del_prefixes, &data),
+                    super::Shard::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+                        .expect("check destroy-range readiness"),
                 )
             };
             store_stats.num_has_del_prefixes_shards += usize::from(has_del_prefixes);
@@ -1497,7 +1498,8 @@ impl super::Shard {
             compaction_score,
             has_over_bound_data: data.has_over_bound_data(),
             has_del_prefixes: !pending_ops.del_prefixes.is_empty(),
-            ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data),
+            ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data)
+                .expect("check destroy-range readiness"),
             trim_over_bound: pending_ops.trim_over_bound,
             manual_major_compaction: pending_ops.manual_major_compaction
                 != MajorCompactionType::Disable,

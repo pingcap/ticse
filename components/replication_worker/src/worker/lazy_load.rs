@@ -839,8 +839,6 @@ impl ReplicationWorker {
                 if !self.conns.contains_key(&conn_id) {
                     continue;
                 }
-                // Note: Multiple SpawnScanLocks messages can be queued, but typically only
-                // one real scan runs.
                 let request_id = request.request_id;
                 info!("{} lazy_load: resume register", shard.tag();
                     "conn" => ?conn_id, "request" => request_id);

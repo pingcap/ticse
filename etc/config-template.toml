@@ -291,8 +291,9 @@
 ## and sends responses. Task names are comma-separated, for example:
 ## "stream-recv,stream-send".
 ## "heavy-codec" runs large BatchCommands codecs and remote coprocessor
-## response decoding on the unified read pool. This selection is independent
-## of stream placement and is checked for each codec operation.
+## response decoding on the unified read pool, independently of stream placement.
+## BatchCommands streams created with "heavy-codec" disabled stay inline for
+## their lifetime. Other streams and remote responses check it per message.
 ## An empty string disables offloading. Whitespace around each name is ignored,
 ## as are duplicate names. "all" enables all current and future task categories
 ## and can be combined with other valid names. Unknown names and empty entries
@@ -579,8 +580,10 @@
 
 [raftstore]
 ## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
-## Requires restart and a PD version supporting WatchGCStates. When enabled,
-## failures retry Watch without falling back to full polling or legacy GC.
+## Requires a restart and NextGen PD with incremental WatchGCStates support.
+## Enable only when every keyspace uses keyspace-level GC. PD publishes unified GC
+## updates under the null scope, so a cold store can keep using zero for a unified keyspace.
+## When enabled, failures retry Watch without falling back to full polling or legacy GC.
 ## Disable this option and restart CSE before downgrading PD to a version without Watch support.
 # enable-watch-gc-states = false
 

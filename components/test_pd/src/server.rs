@@ -218,6 +218,27 @@ impl<C: PdMocker + Send + Sync + 'static> Pd for PdMock<C> {
         })
     }
 
+    fn watch_gc_states(
+        &mut self,
+        ctx: RpcContext<'_>,
+        req: WatchGcStatesRequest,
+        mut sink: ServerStreamingSink<WatchGcStatesResponse>,
+    ) {
+        let Some(response) = self
+            .case
+            .as_ref()
+            .and_then(|case| case.watch_gc_states(&req))
+        else {
+            grpcio::unimplemented_call!(ctx, sink);
+            return;
+        };
+        ctx.spawn(async move {
+            if sink.send((response, WriteFlags::default())).await.is_ok() {
+                let _ = sink.close().await;
+            }
+        });
+    }
+
     fn get_members(
         &mut self,
         ctx: RpcContext<'_>,
@@ -475,6 +496,15 @@ impl<C: PdMocker + Send + Sync + 'static> Pd for PdMock<C> {
         _sink: UnarySink<ScanRegionsResponse>,
     ) {
         unimplemented!()
+    }
+
+    fn set_global_gc_barrier(
+        &mut self,
+        ctx: RpcContext<'_>,
+        req: SetGlobalGcBarrierRequest,
+        sink: UnarySink<SetGlobalGcBarrierResponse>,
+    ) {
+        hijack_unary(self, ctx, sink, |c| c.set_global_gc_barrier(&req))
     }
 
     fn update_service_gc_safe_point(

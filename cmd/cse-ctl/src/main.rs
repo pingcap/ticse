@@ -79,7 +79,7 @@ use crate::{
     unsafe_recover::{UnsafeRecoverArgs, execute_unsafe_recover},
 };
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Suppress logs for encryption command if LOG_LEVEL is not explicitly set
     if std::env::args().any(|arg| arg == "encryption") && std::env::var("LOG_LEVEL").is_err() {
         std::env::set_var("LOG_LEVEL", "error");
@@ -129,11 +129,11 @@ fn main() {
             execute_resolve_lock(arg);
         }
         CheckTable(args) => {
-            execute_check_table(args);
+            execute_check_table(args)?;
         }
-        Mvcc(args) => execute_mvcc(args),
+        Mvcc(args) => execute_mvcc(args)?,
         Show(args) => {
-            execute_show(args);
+            execute_show(args)?;
         }
         Http(args) => {
             http::execute_http(args);
@@ -157,6 +157,7 @@ fn main() {
             execute_encryption_command(encryption_cmd);
         }
     }
+    Ok(())
 }
 
 impl Cli {
@@ -316,7 +317,7 @@ enum ShowCommands {
     Schema(ShowSchemaArgs),
 }
 
-fn execute_show(args: ShowArgs) {
+fn execute_show(args: ShowArgs) -> kvengine::table::Result<()> {
     match args.command {
         ShowCommands::Backup(args) => {
             execute_show_backup(args);
@@ -328,7 +329,7 @@ fn execute_show(args: ShowArgs) {
             execute_show_sst(args);
         }
         ShowCommands::Columnar(args) => {
-            execute_show_columnar(args);
+            execute_show_columnar(args)?;
         }
         ShowCommands::Fts(args) => {
             execute_show_fts(args);
@@ -340,13 +341,14 @@ fn execute_show(args: ShowArgs) {
             execute_show_archive(args);
         }
         ShowCommands::TxnChunk(args) => {
-            execute_show_txn_chunk(args);
+            execute_show_txn_chunk(args)?;
         }
         ShowCommands::TxnLog(args) => execute_show_txn_log(args),
         ShowCommands::Schema(args) => {
             execute_show_schema(args);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
