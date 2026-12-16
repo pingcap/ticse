@@ -31,7 +31,7 @@ fn test_merge_with_concurrent_pessimistic_locking() {
 
     let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     cluster.get_pd_client().disable_default_operator();
@@ -170,7 +170,7 @@ fn test_merge_pessimistic_locks_with_concurrent_prewrite() {
 
     let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
         // Adjust these raft tick & lease related configs to default to avoid unexpected
         // leader transferring during the test while not making the test execution
         // too long.
@@ -327,7 +327,7 @@ fn test_merge_pessimistic_locks_proposal_failure() {
 
     let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     cluster.get_pd_client().disable_default_operator();
@@ -425,7 +425,7 @@ fn test_split_with_concurrent_pessimistic_locking() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     // Avoid background operators changing epochs/leaders unexpectedly.
@@ -578,7 +578,7 @@ fn test_split_pessimistic_locks_with_concurrent_prewrite() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -786,7 +786,7 @@ fn test_split_pessimistic_locks_with_concurrent_rollback() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
@@ -920,7 +920,7 @@ fn test_in_memory_pessimistic_lock_mark_deleted_and_removes_after_apply() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
         cfg.pessimistic_txn.pipelined = true;
-        cfg.pessimistic_txn.in_memory = true;
+        cfg.pessimistic_txn.in_memory = Some(true);
     });
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();

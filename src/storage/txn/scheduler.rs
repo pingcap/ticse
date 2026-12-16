@@ -98,7 +98,8 @@ use crate::{
             Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock, SharedLockUpgradeHint,
         },
         txn::{
-            Error, ProcessResult,
+            AtomicInMemoryPessimisticLockSetting, Error, InMemoryPessimisticLockSetting,
+            ProcessResult,
             async_batch_resolve_lock::{
                 AsyncResolveLockTask, BatchAsyncResolveWorker, duration_to_micros,
             },
@@ -137,6 +138,10 @@ fn per_keyspace_pending_write_threshold(global_threshold: usize) -> usize {
     std::cmp::max(1, threshold)
 }
 
+// Preserve the historical requirement for an explicit true.
+const IN_MEMORY_PESSIMISTIC_LOCK_EXPLICIT_REQUIREMENT: Feature = Feature::require(6, 0, 0);
+// The automatic default policy requires the agreed CSE mem-lock GA version.
+const IN_MEMORY_PESSIMISTIC_LOCK_AUTO_REQUIREMENT: Feature = Feature::require(26, 3, 11);
 /// Charges request-scoped V2 writes to their context. In a spanning Region,
 /// other point writes use the common prepared prefix when one exists.
 fn prepared_write_charge(
@@ -188,7 +193,6 @@ fn prepared_write_charge(
     (bytes, if common { keyspace } else { region })
 }
 
-const IN_MEMORY_PESSIMISTIC_LOCK: Feature = Feature::require(6, 0, 0);
 pub const LAST_CHANGE_TS: Feature = Feature::require(6, 5, 0);
 
 type SVec<T> = SmallVec<[T; 4]>;
@@ -460,7 +464,7 @@ struct SchedulerInner<L: LockManager> {
 
     pipelined_pessimistic_lock: Arc<AtomicBool>,
 
-    in_memory_pessimistic_lock: Arc<AtomicBool>,
+    in_memory_pessimistic_lock: Arc<AtomicInMemoryPessimisticLockSetting>,
 
     enable_async_apply_prewrite: bool,
     max_txn_file_locks_per_region: Arc<AtomicUsize>,
@@ -2526,20 +2530,20 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .inner
             .pipelined_pessimistic_lock
             .load(Ordering::Relaxed);
-        let in_memory = self
-            .inner
-            .in_memory_pessimistic_lock
-            .load(Ordering::Relaxed)
-            && self
-                .inner
-                .feature_gate
-                .can_enable(IN_MEMORY_PESSIMISTIC_LOCK);
-        if pipelined && in_memory {
+        if !pipelined {
+            return PessimisticLockMode::Sync;
+        }
+        let requirement = match self.inner.in_memory_pessimistic_lock.load() {
+            InMemoryPessimisticLockSetting::Disabled => return PessimisticLockMode::Pipelined,
+            InMemoryPessimisticLockSetting::Enabled => {
+                IN_MEMORY_PESSIMISTIC_LOCK_EXPLICIT_REQUIREMENT
+            }
+            InMemoryPessimisticLockSetting::Auto => IN_MEMORY_PESSIMISTIC_LOCK_AUTO_REQUIREMENT,
+        };
+        if self.inner.feature_gate.can_enable(requirement) {
             PessimisticLockMode::InMemory
-        } else if pipelined {
-            PessimisticLockMode::Pipelined
         } else {
-            PessimisticLockMode::Sync
+            PessimisticLockMode::Pipelined
         }
     }
 
@@ -3053,7 +3057,9 @@ mod tests {
             &config,
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
@@ -3185,7 +3191,9 @@ mod tests {
             &config,
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
@@ -3279,7 +3287,11 @@ mod tests {
                 &config,
                 DynamicConfigs {
                     pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                    in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                    in_memory_pessimistic_lock: Arc::new(
+                        AtomicInMemoryPessimisticLockSetting::new(
+                            InMemoryPessimisticLockSetting::Disabled,
+                        ),
+                    ),
                     wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                     in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                     in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
@@ -4049,7 +4061,9 @@ mod tests {
             &config,
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
@@ -4187,7 +4201,9 @@ mod tests {
             &config,
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
@@ -4257,7 +4273,11 @@ mod tests {
                 &config,
                 DynamicConfigs {
                     pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                    in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                    in_memory_pessimistic_lock: Arc::new(
+                        AtomicInMemoryPessimisticLockSetting::new(
+                            InMemoryPessimisticLockSetting::Disabled,
+                        ),
+                    ),
                     wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                     in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                     in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
@@ -4440,7 +4460,9 @@ mod tests {
             &config,
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
@@ -4639,7 +4661,9 @@ mod tests {
             &config,
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
@@ -4708,7 +4732,9 @@ mod tests {
             &config,
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
@@ -4780,7 +4806,9 @@ mod tests {
             &config,
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
@@ -4982,7 +5010,9 @@ mod tests {
             &config,
             DynamicConfigs {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(false)),
-                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                in_memory_pessimistic_lock: Arc::new(AtomicInMemoryPessimisticLockSetting::new(
+                    InMemoryPessimisticLockSetting::Disabled,
+                )),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
                 in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
                 in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
@@ -4990,36 +5020,51 @@ mod tests {
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
-            latest_feature_gate(),
+            FeatureGate::default(),
             SchedulerPool::Merged(read_pool),
             None,
         );
-        // Use sync mode if pipelined_pessimistic_lock is false.
-        assert_eq!(scheduler.pessimistic_lock_mode(), PessimisticLockMode::Sync);
-        // Use sync mode even when in_memory is true but pipelined is false.
-        scheduler
-            .inner
-            .in_memory_pessimistic_lock
-            .store(true, Ordering::SeqCst);
-        assert_eq!(scheduler.pessimistic_lock_mode(), PessimisticLockMode::Sync);
-        // Mode is InMemory when both pipelined and in_memory is true.
-        scheduler
-            .inner
-            .pipelined_pessimistic_lock
-            .store(true, Ordering::SeqCst);
-        assert_eq!(
-            scheduler.pessimistic_lock_mode(),
-            PessimisticLockMode::InMemory
-        );
-        // Mode is Pipelined when only pipelined is true.
-        scheduler
-            .inner
-            .in_memory_pessimistic_lock
-            .store(false, Ordering::SeqCst);
-        assert_eq!(
-            scheduler.pessimistic_lock_mode(),
-            PessimisticLockMode::Pipelined
-        );
+        use InMemoryPessimisticLockSetting::{Auto, Disabled, Enabled};
+
+        for (version, explicit_enabled, auto_enabled) in [
+            (None, false, false),
+            (Some("5.9.9"), false, false),
+            (Some("6.0.0"), true, false),
+            (Some("8.5.0"), true, false),
+            (Some("8.5.4+branch-HEAD"), true, false),
+            (Some("26.3.10"), true, false),
+            (Some("26.3.11"), true, true),
+            (Some("26.3.99"), true, true),
+        ] {
+            if let Some(version) = version {
+                scheduler.inner.feature_gate.set_version(version).unwrap();
+            }
+            for pipelined in [false, true] {
+                scheduler
+                    .inner
+                    .pipelined_pessimistic_lock
+                    .store(pipelined, Ordering::Relaxed);
+                for (setting, enabled) in [
+                    (Auto, auto_enabled),
+                    (Disabled, false),
+                    (Enabled, explicit_enabled),
+                ] {
+                    scheduler.inner.in_memory_pessimistic_lock.store(setting);
+                    let expected = if !pipelined {
+                        PessimisticLockMode::Sync
+                    } else if enabled {
+                        PessimisticLockMode::InMemory
+                    } else {
+                        PessimisticLockMode::Pipelined
+                    };
+                    assert_eq!(
+                        scheduler.pessimistic_lock_mode(),
+                        expected,
+                        "{version:?} {setting:?} {pipelined}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
