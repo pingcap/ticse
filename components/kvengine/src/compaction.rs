@@ -9389,10 +9389,11 @@ impl CompactRunner {
                 "shard {} discard obsolete compaction result {:?}",
                 tag, result
             );
-            // Clear may drop a reactivation request while the old task still runs.
+            // Reactivation can lose its request while the old task owns the slot.
+            // Recomputing priority here could overwrite a concurrent flush's decision.
             if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                 store_bool(&shard.compacting, false);
-                self.engine.refresh_shard_states(&shard);
+                self.engine.try_trigger_compact(&shard);
             }
             self.schedule_pending_compaction();
             return;
@@ -11600,6 +11601,37 @@ mod tests {
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
         assert!(!load_bool(&shard.compacting));
+    }
+
+    #[test]
+    fn test_obsolete_completion_preserves_published_priority() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+        shard.set_active(true);
+        // Keep the background runner from consuming the test priority.
+        engine.pause_compaction(id_ver, u64::MAX);
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        runner.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id: 1,
+                obsolete: true,
+            },
+        );
+
+        // Like a concurrent flush, publish work independently of Finish. A
+        // state refresh on this empty shard would erase the file-GC candidate.
+        assert!(shard.try_set_file_gc_triggered_l0_priority(42, 0.5));
+        runner.compaction_finished(id_ver, 1, None);
+        assert!(matches!(
+            shard.get_compaction_priority(),
+            Some(CompactionPriority::L0 {
+                file_candidate: Some(42),
+                ..
+            })
+        ));
     }
 
     #[test]
