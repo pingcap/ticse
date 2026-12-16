@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use collections::HashMap;
+use collections::{HashMap, HashMapEntry};
 use kvproto::kvrpcpb::KeyRange;
 use raftstore::store::{
     ReadStats, RegionInfo, RegionPeerId, SplitConfig, SplitConfigChange, SplitConfigManager,
@@ -719,7 +719,13 @@ impl AutoSplitController {
             if is_grpc_poll_busy {
                 LOAD_BASE_SPLIT_EVENT.unable_to_split_cpu_top.inc();
                 for peer in top_cpu_usage {
-                    self.recorders.remove(&peer);
+                    if let HashMapEntry::Occupied(mut entry) = self.recorders.entry(peer) {
+                        let recorder = entry.get_mut();
+                        recorder.cpu_busy_rounds = 0;
+                        if recorder.total_ranges == 0 {
+                            entry.remove();
+                        }
+                    }
                 }
             } else {
                 let cpu_for =
@@ -1168,6 +1174,80 @@ mod tests {
                 }] if *actual == peer && *key.as_encoded() == b));
             }
         }
+    }
+
+    #[test]
+    fn test_busy_grpc_cpu_suppression_preserves_read_samples() {
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut hub = AutoSplitController::new(SplitConfigManager::default(), 1, 1, None);
+        hub.cfg.enable_load_based_split = true;
+        hub.cfg.detect_times = 2;
+        hub.cfg.sample_threshold = 4;
+        hub.cfg.qps_threshold = 2;
+
+        let peer = RegionPeerId::new(1, 1);
+        let cpu_only_peer = RegionPeerId::new(2, 2);
+        let a = Key::from_raw(b"a").into_encoded();
+        let b = Key::from_raw(b"b").into_encoded();
+        let mut read_stats = gen_read_stats(
+            peer.region_id,
+            vec![
+                build_key_range(&a, &a, false),
+                build_key_range(&b, &b, false),
+            ],
+        );
+        read_stats.set_report_interval(Duration::from_secs(1));
+        let span = build_key_range(b"a", b"z", false);
+        let peer_cpu = gen_cpu_stats(peer.region_id, vec![span.clone()], vec![100]);
+        let other_cpu = gen_cpu_stats(cpu_only_peer.region_id, vec![span], vec![100]);
+        let validator = SplitValidator::new();
+        let flush = |hub: &mut AutoSplitController, reads, cpus| {
+            let (mut ctx, read_rx, cpu_rx) = new_auto_split_controller_ctx(reads, cpus);
+            hub.flush_with_thread_usage(
+                &mut ctx,
+                &read_rx,
+                &cpu_rx,
+                &validator,
+                ThreadUsage(1.0),
+                ThreadUsage(1.0),
+            )
+            .1
+        };
+
+        assert!(
+            flush(
+                &mut hub,
+                vec![read_stats.clone()],
+                vec![peer_cpu.clone(), other_cpu.clone()],
+            )
+            .is_empty()
+        );
+        assert_eq!(hub.recorders[&peer].total_ranges, 2);
+        assert_eq!(hub.recorders[&peer].cpu_busy_rounds, 1);
+        assert_eq!(hub.recorders[&cpu_only_peer].cpu_busy_rounds, 1);
+
+        let unable_to_split = LOAD_BASE_SPLIT_EVENT.unable_to_split_cpu_top.get();
+        let grpc_busy = LOAD_BASE_SPLIT_EVENT.cpu_fallback_grpc_busy.get();
+        assert!(flush(&mut hub, vec![], vec![peer_cpu.clone(), other_cpu]).is_empty());
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.unable_to_split_cpu_top.get(),
+            unable_to_split + 1,
+        );
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.cpu_fallback_grpc_busy.get(),
+            grpc_busy + 2,
+        );
+        assert_eq!(hub.recorders[&peer].total_ranges, 2);
+        assert_eq!(hub.recorders[&peer].cpu_busy_rounds, 0);
+        assert!(!hub.recorders.contains_key(&cpu_only_peer));
+
+        let candidates = flush(&mut hub, vec![read_stats], vec![peer_cpu]);
+        assert!(matches!(candidates.as_slice(), [SplitInfo {
+            peer: actual, target: SplitTarget::Key(key)
+        }] if *actual == peer && *key.as_encoded() == b));
+        assert!(!hub.recorders.contains_key(&peer));
     }
 
     #[test]
