@@ -93,6 +93,10 @@ impl RemoteCompactors {
             .collect()
     }
 
+    pub(crate) fn has_eligible_compactor(&self) -> bool {
+        self.eligible().next().is_some()
+    }
+
     /// Uses the preferred endpoint if it is still eligible, or rotates.
     pub(crate) fn select(
         &mut self,

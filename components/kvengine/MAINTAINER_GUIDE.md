@@ -1103,7 +1103,9 @@ Fallback behavior:
 - In legacy routing, the configured URL and periodic worker registrations
   independently supply endpoints. Clearing the URL or deregistering a worker
   removes only that source, even when both use the same URL. New work runs
-  locally when there are no endpoints.
+  locally when there are no endpoints at background task admission. The client
+  selects the worker when it sends the first request. If the endpoints are
+  cleared before that selection, the client executes locally.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff. Each retry
   selects an eligible endpoint after its delay; changing the route does not
@@ -1116,8 +1118,9 @@ Fallback behavior:
   the runner to release the slot exactly once.
 - `kvengine.num-local-compactors` caps scheduler-assigned local work at the
   total limit and sends overflow to the configured URL. The background task
-  carries its destination in `BACKGROUND_COMPACTION`. Restore and unscoped
-  calls use legacy routing. Remote tasks keep their slot through inline fallback.
+  carries its destination in `BACKGROUND_COMPACTION`. Restore compaction
+  runs locally. Other unscoped calls use legacy routing. Remote tasks keep
+  their slot through inline fallback.
 
 Why:
 
@@ -2086,7 +2089,11 @@ Why:
 
 ### 26.1 Metrics
 
-- Compaction trigger and result counters track scheduler behavior.
+- Compaction trigger and result counters track scheduler behavior. The store
+  status endpoint samples the runner's pending queue and occupied slots.
+  A running task keeps its destination label during client retry backoff and
+  local fallback. Pending age is computed from the oldest enqueue time at
+  scrape time.
 - Block-cache lookup and miss counters cover data blocks, filters, and indexes.
   Quick-cache probes increment lookup once, backing initialization increments
   miss once, and disabled caches increment neither, so interval deltas preserve
