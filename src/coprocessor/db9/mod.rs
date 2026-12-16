@@ -1679,9 +1679,9 @@ impl Db9ExecStats {
 }
 
 /// Minimal DB9 cop handler for the MVP table scan path.
-pub struct Db9DagHandler<S: Snapshot, A = StubAccessor<CloudStore<S>>>
+pub struct Db9DagHandler<S: Snapshot, A = StubAccessor<CloudStore>>
 where
-    A: RegionStorageAccessor<Storage = CloudStore<S>>,
+    A: RegionStorageAccessor<Storage = CloudStore>,
 {
     req: Db9DagRequest,
     scan_prefix: Vec<u8>,
@@ -1691,14 +1691,14 @@ where
     row_fetch_snap: Option<S>,
     req_ctx: ReqContext,
     storage_runtime_config: StorageRuntimeConfig,
-    row_fetch_store: Option<CloudStore<S>>,
-    scanner: Option<RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>>,
+    row_fetch_store: Option<CloudStore>,
+    scanner: Option<RangesScanner<TikvStorage<CloudStore>, ApiV1>>,
     exec_stats: Db9ExecStats,
 }
 
 impl<S: Snapshot, A> Db9DagHandler<S, A>
 where
-    A: RegionStorageAccessor<Storage = CloudStore<S>>,
+    A: RegionStorageAccessor<Storage = CloudStore>,
 {
     pub fn new(
         req: Db9DagRequest,
@@ -1772,14 +1772,14 @@ where
         max_stored_row_decode_bytes_for_response(self.max_resp_size)
     }
 
-    fn scanner(&mut self) -> Result<&mut RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>> {
+    fn scanner(&mut self) -> Result<&mut RangesScanner<TikvStorage<CloudStore>, ApiV1>> {
         if self.scanner.is_none() {
             let snap = self
                 .scanner_snap
                 .take()
                 .ok_or_else(|| Error::Other("DB9 scanner was already initialized".to_owned()))?;
             let store = CloudStore::new(
-                snap,
+                snap.get_kvengine_snap().unwrap().clone(),
                 self.req_ctx.txn_start_ts.into_inner(),
                 self.req_ctx.bypass_locks.clone(),
                 self.req_ctx.access_locks.clone(),
@@ -1805,14 +1805,14 @@ where
             && self.req.get_scan().get_require_row_fetch()
     }
 
-    fn row_fetch_store(&mut self) -> Result<&mut CloudStore<S>> {
+    fn row_fetch_store(&mut self) -> Result<&mut CloudStore> {
         if self.row_fetch_store.is_none() {
             let snap = self.row_fetch_snap.take().ok_or_else(|| {
                 Error::Other("DB9 row fetch store was already initialized".to_owned())
             })?;
 
             self.row_fetch_store = Some(CloudStore::new(
-                snap,
+                snap.get_kvengine_snap().unwrap().clone(),
                 self.req_ctx.txn_start_ts.into_inner(),
                 self.req_ctx.bypass_locks.clone(),
                 self.req_ctx.access_locks.clone(),
@@ -5282,7 +5282,7 @@ fn with_db9_string_output_byte_limit_for<T>(
 #[async_trait]
 impl<S: Snapshot, A> RequestHandler for Db9DagHandler<S, A>
 where
-    A: RegionStorageAccessor<Storage = CloudStore<S>> + Send + Sync,
+    A: RegionStorageAccessor<Storage = CloudStore> + Send + Sync,
 {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let begin = Instant::now();
@@ -5332,7 +5332,7 @@ fn db9_scanner_ranges(req_ranges: &[KeyRange], desc: bool) -> Vec<Range> {
 
 impl<S: Snapshot, A> Db9DagHandler<S, A>
 where
-    A: RegionStorageAccessor<Storage = CloudStore<S>>,
+    A: RegionStorageAccessor<Storage = CloudStore>,
 {
     async fn handle_request_inner(&mut self) -> Result<MemoryTraceGuard<Response>> {
         self.validate_request()?;

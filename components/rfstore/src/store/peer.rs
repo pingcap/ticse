@@ -250,8 +250,9 @@ impl ProposalQueue {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProposalSource {
     Other,
-    InlineMvcc,
     LoadSplit,
+    SizeSplit,
+    InlineMvcc,
     /// The typed ChangeSet was already known to require a Store barrier.
     IneligibleChangeSet,
 }
@@ -5805,13 +5806,9 @@ impl ReadExecutor for RaftContext {
             .global
             .engines
             .kv
-            .try_get_snap_access(region_id, region_ver)?
+            .try_get_read_snapshot(region_id, Some(region_ver))?
         {
-            return Ok(RegionSnapshot::from_snapshot(
-                snap,
-                self.global.engines.kv.get_value_cache(),
-                None,
-            ));
+            return Ok(RegionSnapshot::from_snapshot(snap, None));
         }
         Err(Error::StaleCommand)
     }

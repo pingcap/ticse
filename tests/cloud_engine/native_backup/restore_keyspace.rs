@@ -1019,7 +1019,7 @@ fn test_restore_keyspace_with_leftover_pessimistic_lock(#[case] async_commit: bo
             conf.rfengine.lightweight_backup = true;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
             // Persist the leftover lock so restore must replay it.
-            conf.pessimistic_txn.in_memory = false;
+            conf.pessimistic_txn.in_memory = Some(false);
         })
         .pd(pd_wrapper)
         .build();
@@ -3779,7 +3779,7 @@ fn test_online_pack_preserves_secondary_after_primary_change(
     let mut source = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
         conf.dfs = dfs.cfg.clone();
         conf.security = security.clone();
-        conf.pessimistic_txn.in_memory = false;
+        conf.pessimistic_txn.in_memory = Some(false);
         conf.rfengine.lightweight_backup = false;
         conf.raft_store.enable_inner_key_offset = true;
     })
@@ -3898,7 +3898,7 @@ fn test_online_pack_excludes_partial_prewrite_after_primary_change(
     let mut source = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
         conf.dfs = dfs.cfg.clone();
         conf.security = security.clone();
-        conf.pessimistic_txn.in_memory = false;
+        conf.pessimistic_txn.in_memory = Some(false);
         conf.rfengine.lightweight_backup = false;
         conf.raft_store.enable_inner_key_offset = true;
     })
@@ -3967,7 +3967,7 @@ fn test_online_pack_reused_primary_does_not_commit_stale_pessimistic_lock(
     let mut source = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
         conf.dfs = dfs.cfg.clone();
         conf.security = security.clone();
-        conf.pessimistic_txn.in_memory = false;
+        conf.pessimistic_txn.in_memory = Some(false);
         conf.rfengine.lightweight_backup = false;
         conf.raft_store.enable_inner_key_offset = true;
     })

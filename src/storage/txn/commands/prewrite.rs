@@ -598,7 +598,7 @@ impl<K: PrewriteKind> Prewriter<K> {
     async fn prewrite(
         &mut self,
         txn: &mut MvccTxn,
-        reader: &mut SnapshotReader<impl Snapshot>,
+        reader: &mut SnapshotReader,
         extra_op: ExtraOp,
     ) -> Result<(Vec<std::result::Result<(), StorageError>>, TimeStamp)> {
         let commit_kind = match (&self.secondary_keys, self.try_one_pc) {
@@ -642,7 +642,7 @@ impl<K: PrewriteKind> Prewriter<K> {
         async fn check_committed_record_on_err(
             prewrite_result: MvccResult<(TimeStamp, OldValue)>,
             txn: &mut MvccTxn,
-            reader: &mut SnapshotReader<impl Snapshot>,
+            reader: &mut SnapshotReader,
             key: &Key,
         ) -> Result<(Vec<std::result::Result<(), StorageError>>, TimeStamp)> {
             match reader.get_txn_commit_record(key).await? {

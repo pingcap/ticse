@@ -1,12 +1,12 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{collections::VecDeque, marker::PhantomData};
+use std::collections::VecDeque;
 
 use bytes::{Buf, Bytes};
 use kvengine::{Item, LOCK_CF, SnapAccess, UserMeta, ValueCacheValue, WRITE_CF, read};
 use kvproto::kvrpcpb::IsolationLevel;
-use tikv_kv::{Snapshot, Statistics};
+use tikv_kv::Statistics;
 use tikv_util::{Either, txn_debug};
 use txn_types::{
     Key, Lock, LockType, OldValue, ReadLockAction, SHORT_VALUE_MAX_LEN, TimeStamp, TsSet, Value,
@@ -59,10 +59,8 @@ impl<'a> PointGetResult<'a> {
     }
 }
 
-pub struct CloudStore<S: Snapshot> {
-    marker: PhantomData<S>,
-    snapshot: kvengine::SnapAccess,
-    value_cache: Option<kvengine::ValueCache>,
+pub struct CloudStore {
+    snapshot: SnapAccess,
     start_ts: u64,
     bypass_locks: TsSet,
     access_locks: TsSet,
@@ -74,7 +72,7 @@ pub struct CloudStore<S: Snapshot> {
 }
 
 #[maybe_async::async_trait]
-impl<S: Snapshot> super::Store for CloudStore<S> {
+impl super::Store for CloudStore {
     type Scanner = CloudStoreScanner;
 
     #[maybe_async]
@@ -98,7 +96,6 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             &self.access_locks,
             false,
             statistics,
-            self.value_cache.as_ref(),
             &mut disable_newer_ts_check,
         )
         .await?
@@ -137,7 +134,6 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             &self.access_locks,
             false,
             stat,
-            self.value_cache.as_ref(),
             &mut self.incremental_get_met_newer_ts_data,
         )
         .await?
@@ -179,7 +175,6 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             &self.access_locks,
             load_commit_ts,
             &mut self.stats,
-            self.value_cache.as_ref(),
             &mut self.incremental_get_met_newer_ts_data,
         )
         .await?;
@@ -291,8 +286,8 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     }
 }
 
-impl<S: Snapshot> CloudStore<S> {
-    /// Creates a CloudStore over a region snapshot.
+impl CloudStore {
+    /// Creates a CloudStore over a KVEngine snapshot.
     ///
     /// `check_has_newer_ts_data` must only be enabled for coprocessor requests
     /// whose response may be returned as cacheable. A checked incremental
@@ -306,7 +301,7 @@ impl<S: Snapshot> CloudStore<S> {
     /// Each operation snapshots the settings it needs from `runtime_config` so
     /// an online update cannot change that operation while it is running.
     pub fn new(
-        snapshot: S,
+        snapshot: SnapAccess,
         start_ts: u64,
         bypass_locks: TsSet,
         access_locks: TsSet,
@@ -315,9 +310,7 @@ impl<S: Snapshot> CloudStore<S> {
         runtime_config: StorageRuntimeConfig,
     ) -> Self {
         Self {
-            marker: PhantomData,
-            snapshot: snapshot.get_kvengine_snap().unwrap().clone(),
-            value_cache: snapshot.get_value_cache().cloned(),
+            snapshot,
             start_ts,
             bypass_locks,
             access_locks,
@@ -370,7 +363,6 @@ impl<S: Snapshot> CloudStore<S> {
         access_locks: &TsSet,
         require_commit_ts: bool,
         statistics: &mut Statistics,
-        value_cache: Option<&'a kvengine::ValueCache>,
         met_newer_ts_data: &mut NewerTsCheckState,
     ) -> mvcc::Result<PointGetResult<'a>> {
         tikv_util::set_current_region(snap.get_id());
@@ -451,7 +443,7 @@ impl<S: Snapshot> CloudStore<S> {
                 mark_met_newer_ts_data(met_newer_ts_data);
             }
         }
-        let item = if let Some(cache) = value_cache {
+        let item = if let Some(cache) = snap.value_cache() {
             if let Some(val) = cache.get(snap, &raw_key, start_ts, has_lock) {
                 let hit_item = if cache.is_double_check() {
                     let origin_item = snap.get(WRITE_CF, &raw_key, start_ts).await?;
@@ -1947,7 +1939,7 @@ impl super::TxnEntryScanner for CloudStoreScanner {
     }
 }
 
-impl<S: Snapshot> TxnEntryStore for CloudStore<S> {
+impl TxnEntryStore for CloudStore {
     type Scanner = CloudStoreScanner;
     fn entry_scanner(
         &self,
@@ -1982,7 +1974,6 @@ mod tests {
             new_test_engine_opt,
         },
     };
-    use rfstore::store::RegionSnapshot;
     use tikv_util::{
         mpsc,
         yatp_pool::{
@@ -3119,14 +3110,12 @@ mod tests {
     }
 
     fn cloud_store_with_cache_check(
-        engine: &TestEngine,
+        snap: SnapAccess,
         start_ts: u64,
         check_has_newer_ts_data: bool,
-    ) -> CloudStore<RegionSnapshot> {
-        let snap = engine.get_shard(1).unwrap().new_snap_access();
-        let region_snapshot = RegionSnapshot::from_snapshot(snap, None, None);
+    ) -> CloudStore {
         CloudStore::new(
-            region_snapshot,
+            snap,
             start_ts,
             TsSet::Empty,
             TsSet::Empty,
@@ -3142,8 +3131,8 @@ mod tests {
         StorageRuntimeConfig::new(&config)
     }
 
-    fn cloud_store(engine: &TestEngine, start_ts: u64) -> CloudStore<RegionSnapshot> {
-        cloud_store_with_cache_check(engine, start_ts, true)
+    fn cloud_store(engine: &TestEngine, start_ts: u64) -> CloudStore {
+        cloud_store_with_cache_check(engine.get_snap_access(1).unwrap(), start_ts, true)
     }
 
     fn scanner_with_cache_check(
@@ -3297,7 +3286,7 @@ mod tests {
                     let mut newer = NewerTsCheckState::Unknown;
                     let user_key = Key::from_raw(&key);
                     let result = if use_async {
-                        block_on(CloudStore::<RegionSnapshot>::get_inner_async(
+                        block_on(CloudStore::get_inner_async(
                             &user_key,
                             &snap,
                             read_ts,
@@ -3305,11 +3294,10 @@ mod tests {
                             &access_locks,
                             false,
                             &mut stats,
-                            None,
                             &mut newer,
                         ))
                     } else {
-                        CloudStore::<RegionSnapshot>::get_inner(
+                        CloudStore::get_inner(
                             &user_key,
                             &snap,
                             read_ts,
@@ -3317,7 +3305,6 @@ mod tests {
                             &access_locks,
                             false,
                             &mut stats,
-                            None,
                             &mut newer,
                         )
                     };
@@ -4335,9 +4322,10 @@ mod tests {
         let (engine, applier) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let key = engine.key_builder().i_to_outer_key(1);
         let cache = kvengine::ValueCache::new(4096, false);
+        let shard = engine.get_shard(1).unwrap();
         let read = |ts, cache: &kvengine::ValueCache| {
-            let mut store = cloud_store(&engine, ts);
-            store.value_cache = Some(cache.clone());
+            let snap = SnapAccess::new_with_value_cache(&shard, Some(cache.clone())).unwrap();
+            let mut store = cloud_store_with_cache_check(snap, ts, true);
             store.incremental_get(&Key::from_raw(&key))
         };
 
@@ -4406,7 +4394,8 @@ mod tests {
 
         // When cache checking is disabled, the state is deliberately unknown
         // and the response layer will not mark the result cacheable.
-        let mut unchecked_store = cloud_store_with_cache_check(&engine, 200, false);
+        let mut unchecked_store =
+            cloud_store_with_cache_check(engine.get_snap_access(1).unwrap(), 200, false);
         assert_eq!(
             unchecked_store
                 .incremental_get(&Key::from_raw(&key))

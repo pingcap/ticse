@@ -2828,17 +2828,14 @@ impl Applier {
             true,  // include_region
         )
         .and_then(|_| {
-            let shard = ctx
-                .engine
-                .get_shard(region_id)
-                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))?;
-            shard.try_new_snap_access().map_err(Error::from)
+            ctx.engine
+                .try_get_read_snapshot(region_id, None)?
+                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))
         }) {
             Ok(s) => ReadResponse {
                 response: Default::default(),
                 snapshot: Some(RegionSnapshot::from_snapshot(
                     s,
-                    ctx.engine.get_value_cache(),
                     Some(Arc::new(self.region.clone())),
                 )),
                 txn_extra_op: TxnExtraOp::Noop,

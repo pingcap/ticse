@@ -30,7 +30,7 @@ use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
         mysql::VectorFloat32Decoder,
-        table::{decode_common_handle, decode_int_handle, decode_table_id},
+        table::{decode_common_handle, decode_table_id},
     },
 };
 use tikv_util::{
@@ -64,8 +64,8 @@ use crate::{
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
             HybridBatch, HybridMaterializationPlan, HybridMergeReader, HybridMvccReader,
-            HybridSourceReader, RowMvccReader, decode_exclusive_end_int_handle,
-            filter::TableScanCtx, is_version_column,
+            HybridSourceReader, RowMvccReader, decode_int_handle_range, filter::TableScanCtx,
+            is_version_column,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
@@ -209,7 +209,13 @@ pub struct SnapAccess {
 impl SnapAccess {
     /// Captures the shard read view and resolves its encryption key.
     pub fn new(shard: &Shard) -> Result<Self> {
-        let core = Arc::new(SnapAccessCore::new(shard)?);
+        Self::new_with_value_cache(shard, None)
+    }
+
+    /// Captures a local read view with the owning engine's optional value
+    /// cache.
+    pub fn new_with_value_cache(shard: &Shard, value_cache: Option<ValueCache>) -> Result<Self> {
+        let core = Arc::new(SnapAccessCore::new(shard, value_cache)?);
         Ok(Self { core })
     }
 
@@ -217,7 +223,7 @@ impl SnapAccess {
     /// snapshot.
     #[cfg(test)]
     pub fn new_with_fts_delta_cache(shard: &Shard, fts_delta_cache: FtsDeltaCache) -> Self {
-        let mut core = SnapAccessCore::new(shard).unwrap();
+        let mut core = SnapAccessCore::new(shard, None).unwrap();
         core.fts_delta_cache = fts_delta_cache;
         Self {
             core: Arc::new(core),
@@ -231,7 +237,7 @@ impl SnapAccess {
         delta_cache: FtsDeltaCache,
         prepared_cache: FtsPreparedDocCache,
     ) -> Self {
-        let mut core = SnapAccessCore::new(shard).unwrap();
+        let mut core = SnapAccessCore::new(shard, None).unwrap();
         core.fts_delta_cache = delta_cache;
         core.fts_prepared_doc_cache = prepared_cache;
         Self {
@@ -632,6 +638,7 @@ pub struct SnapAccessCore {
     encryption_key: Option<EncryptionKey>,
     encryption_meta_bytes: Option<Bytes>,
     storage_class_spec: StorageClassSpec,
+    value_cache: Option<ValueCache>,
     fts_delta_cache: FtsDeltaCache,
     fts_prepared_doc_cache: FtsPreparedDocCache,
     is_sync: bool,
@@ -639,7 +646,7 @@ pub struct SnapAccessCore {
 }
 
 impl SnapAccessCore {
-    fn new(shard: &Shard) -> Result<Self> {
+    fn new(shard: &Shard, value_cache: Option<ValueCache>) -> Result<Self> {
         let base_version = shard.get_base_version();
         let (meta_seq, write_sequence, data) = loop {
             let meta_seq = shard.get_meta_sequence();
@@ -671,6 +678,7 @@ impl SnapAccessCore {
             encryption_key: shard.try_get_encryption_key()?,
             encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
             storage_class_spec,
+            value_cache,
             fts_delta_cache: FtsDeltaCache::disabled(),
             fts_prepared_doc_cache: FtsPreparedDocCache::disabled(),
             is_sync,
@@ -686,10 +694,16 @@ impl SnapAccessCore {
         write_cf_only: bool,
     ) -> Result<Self> {
         let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, write_cf_only).await?;
-        let mut ret = Self::new(&shard)?;
+        let mut ret = Self::new(&shard, None)?;
         ret.fts_delta_cache = ctx.fts_delta_cache.clone();
         ret.fts_prepared_doc_cache = ctx.fts_prepared_doc_cache.clone();
         Ok(ret)
+    }
+
+    /// Returns the shared value cache for local transactional reads, if
+    /// enabled.
+    pub fn value_cache(&self) -> Option<&ValueCache> {
+        self.value_cache.as_ref()
     }
 
     /// Builds an unpositioned row iterator that leaves blob references
@@ -5237,9 +5251,10 @@ impl CloudColumnarReader {
                 .unwrap_or(GLOBAL_COMMON_HANDLE_END);
             reader.set_handle_range(start, end).await?;
         } else {
-            let start =
-                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end = decode_exclusive_end_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]);
+            let (start, end) = decode_int_handle_range(
+                &range.get_low()[KEYSPACE_PREFIX_LEN..],
+                &range.get_high()[KEYSPACE_PREFIX_LEN..],
+            );
             reader.set_int_handle_range(start, end).await?;
         }
         Ok(true)
@@ -5287,13 +5302,11 @@ impl CloudColumnarReader {
                 .set_handle_range(start_handle, end_handle)
                 .await?;
         } else {
-            let start_handle =
-                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end_handle =
-                decode_exclusive_end_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]);
-            self.reader
-                .set_int_handle_range(start_handle, end_handle)
-                .await?;
+            let (start, end) = decode_int_handle_range(
+                &range.get_low()[KEYSPACE_PREFIX_LEN..],
+                &range.get_high()[KEYSPACE_PREFIX_LEN..],
+            );
+            self.reader.set_int_handle_range(start, end).await?;
         }
         Ok(true)
     }
