@@ -169,20 +169,6 @@ impl ReloadContext {
     }
 }
 
-impl ResolvedConfig {
-    /// Serde-visible differences plus separately captured early startup
-    /// settings.
-    pub fn changed_fields(
-        &self,
-        current: &TikvConfig,
-        startup: &StartupEffectiveSettings,
-    ) -> Result<Vec<String>, ComparisonError> {
-        let mut fields: BTreeSet<_> = changed_fields(current, &self.config)?.into_iter().collect();
-        fields.extend(startup.changed_fields(&self.startup));
-        Ok(fields.into_iter().collect())
-    }
-}
-
 /// The result of one reload attempt, serialized as the response body with
 /// `code` naming the variant. Holds digests and field names only, never config
 /// values. The operator contract is in `doc/features/config-hot-reload.md`.
@@ -375,6 +361,20 @@ mod tests {
         let controller = ConfigController::new(context.resolve(&text).unwrap().config);
         controller.register(tikv::config::Module::Split, Box::new(SplitCfgMgr { fail }));
         (context, controller, dir)
+    }
+
+    /// The serde-visible fields and the early startup settings that differ
+    /// between `resolved` and `current` with its `startup` settings.
+    fn all_changed_fields(
+        resolved: &ResolvedConfig,
+        current: &TikvConfig,
+        startup: &StartupEffectiveSettings,
+    ) -> Vec<String> {
+        let mut fields = changed_fields(current, &resolved.config).unwrap();
+        fields.extend(startup.changed_fields(&resolved.startup));
+        fields.sort_unstable();
+        fields.dedup();
+        fields
     }
 
     fn sha256(contents: &[u8]) -> String {
@@ -653,12 +653,7 @@ mod tests {
         cold.compatible_adjust();
         cold.adjust_cpu_limited_worker_counts();
         cold.validate().unwrap();
-        assert!(
-            resolved
-                .changed_fields(&cold, &context.startup)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(all_changed_fields(&resolved, &cold, &context.startup).is_empty());
         assert!(!dir.path().join("data").exists());
         assert!(!context.config_path.exists());
         assert!(!dir.path().join("last_tikv.toml").exists());
@@ -804,19 +799,13 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            explicit
-                .changed_fields(&omitted.config, &omitted.startup)
-                .unwrap(),
+            all_changed_fields(&explicit, &omitted.config, &omitted.startup),
             ["memory-usage-limit"]
         );
         let zero = context
             .resolve(&format!("memory-usage-limit = '0B'\n{omitted_text}"))
             .unwrap();
-        assert!(
-            zero.changed_fields(&omitted.config, &omitted.startup)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(all_changed_fields(&zero, &omitted.config, &omitted.startup).is_empty());
     }
 
     #[test]
@@ -895,12 +884,7 @@ mod tests {
         let masked = context
             .resolve(&text.replace("'error'", "'warn'").replace("'60s'", "'90s'"))
             .unwrap();
-        assert!(
-            masked
-                .changed_fields(&resolved.config, &resolved.startup)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(all_changed_fields(&masked, &resolved.config, &resolved.startup).is_empty());
         // Current names still identify the effective field.
         let modern = context
             .resolve(&text.replace("log-level = 'error'", "[log]\nlevel = 'error'"))
@@ -1040,22 +1024,14 @@ mod tests {
                     .replace("file-cipher", "another-file-cipher"),
             )
             .unwrap();
-        assert!(
-            masked
-                .changed_fields(&resolved.config, &resolved.startup)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(all_changed_fields(&masked, &resolved.config, &resolved.startup).is_empty());
         // Environment-masked TLS file changes do not change startup behavior.
         for field in ["file-ca", "file-cert", "file-key"] {
             let masked_tls = context
                 .resolve(&text.replace(field, "another-file-path"))
                 .unwrap();
             assert!(
-                masked_tls
-                    .changed_fields(&resolved.config, &resolved.startup)
-                    .unwrap()
-                    .is_empty()
+                all_changed_fields(&masked_tls, &resolved.config, &resolved.startup).is_empty()
             );
         }
         // Unmasked TLS settings are compared through the effective config.
@@ -1063,9 +1039,7 @@ mod tests {
             .resolve(&text.replace("[security]\n", "[security]\ncert-allowed-cn = ['client']\n"))
             .unwrap();
         assert_eq!(
-            changed_tls
-                .changed_fields(&resolved.config, &resolved.startup)
-                .unwrap(),
+            all_changed_fields(&changed_tls, &resolved.config, &resolved.startup),
             ["security.cert-allowed-cn"]
         );
         // Numeric startup helpers reuse the fixed process resource readers.
