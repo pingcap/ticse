@@ -653,6 +653,28 @@ Why remote cop exists:
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
 
+<<<<<<< HEAD
+=======
+Analyze and SQL Checksum select `kvengine.remote-worker-addr` at request entry,
+then `kvengine.remote-coprocessor-addr` if the dedicated address is empty.
+Both run locally when neither address is set. Retries and all items of an
+Analyze batch keep the selected address across online config changes.
+
+Full-sampling Analyze batching uses the worker's sibling `/coprocessor/batch`
+route, and only the worker merges. For a full-sampling request that asks for
+merged results while a remote worker is active, each batch task keeps one store
+read-pool task from snapshot to statistics: it prepares its remote request,
+waits for its result while the route sends one V2 envelope, and records the same
+metrics as V1, with the batch's duration. The wait does not block a read-pool
+thread, but it keeps the task's admission and memory. One deadline from the
+request bounds preparation, the batch call, the wait, and any fallback. A 404 or
+422, or a request quota that cannot hold the first envelope, sends each prepared
+request alone over V1 without preparing it again; a task that cannot be prepared
+returns its own error. The store keeps no per-worker V2 state, so each batch
+tries V2 again. A network or worker-service failure returns an error and never
+runs locally.
+
+>>>>>>> 424ac4e5c5 (coprocessor: fall back to the coprocessor worker for ANALYZE and CHECKSUM (#7357))
 ## 9. Background IO, ChangeSets, and determinism
 
 Most performance-critical work happens in background IO.
