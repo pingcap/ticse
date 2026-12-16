@@ -8,7 +8,10 @@ use std::{
 };
 
 use futures::executor::block_on;
-use kvproto::metapb::{Peer, Region};
+use kvproto::{
+    kvrpcpb::Op,
+    metapb::{Peer, Region},
+};
 use pd_client::PdClient;
 use raftstore::coprocessor::RegionInfoProvider;
 use rfstore::{
@@ -20,14 +23,15 @@ use rfstore::{
 };
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, alloc_node_id_vec,
-    client::ClusterClient,
+    client::{ClusterClient, TxnMutations},
     keyspace::{CreateKeyspaceOptions, make_row_key},
+    util::Mutation,
 };
 use test_raftstore::{new_admin_request, new_prepare_merge, new_read_index_cmd, new_request};
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableDuration;
 
-use crate::cases::{FailpointGuard, cfg_notify_once, i_to_key, prewrite_once};
+use crate::cases::{FailpointGuard, cfg_notify_once, i_to_key};
 
 const NODE_COUNT: usize = 3;
 const BASE_TICK: Duration = Duration::from_millis(50);
@@ -173,6 +177,22 @@ fn wait_all_peers_cold(
     );
 }
 
+fn prewrite(client: &mut ClusterClient, key: Vec<u8>) -> kvproto::kvrpcpb::PrewriteResponse {
+    let mut mutation = Mutation::default();
+    mutation.set_op(Op::Put);
+    mutation.set_key(key.clone());
+    mutation.set_value(b"value".to_vec());
+    let start_ts = client.get_ts();
+    client
+        .kv_prewrite_single_region_without_retry(
+            key.into(),
+            None,
+            TxnMutations::from_normal(vec![mutation]),
+            start_ts,
+        )
+        .unwrap()
+}
+
 fn send_read_index(
     router: &RaftRouter,
     region: &Region,
@@ -213,7 +233,7 @@ fn test_scheduler_accepts_cold_leader() {
     let mut client = cluster.new_client();
     let _guard = FailpointGuard::new().cfg("check_leader_peer_is_leader", "return(false)");
 
-    let response = prewrite_once(&mut client, i_to_key(1));
+    let response = prewrite(&mut client, i_to_key(1));
     let error = response.get_region_error();
     assert!(error.has_not_leader(), "{:?}", error);
     assert!(error.get_not_leader().has_leader(), "{:?}", error);
@@ -222,7 +242,7 @@ fn test_scheduler_accepts_cold_leader() {
     wait_all_peers_cold(&cluster, &nodes, &routers, region.get_id());
     client.clear_region_cache();
 
-    let response = prewrite_once(&mut client, key);
+    let response = prewrite(&mut client, key);
     assert!(!response.has_region_error(), "{:?}", response);
     assert!(response.get_errors().is_empty(), "{:?}", response);
 }

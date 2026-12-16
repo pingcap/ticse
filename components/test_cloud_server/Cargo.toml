@@ -49,7 +49,6 @@ protobuf = { workspace = true }
 quick-xml = { workspace = true }
 raftstore = { workspace = true }
 rand = { workspace = true }
-rcgen = { workspace = true }
 regex = { workspace = true }
 replication_worker = { workspace = true, features = ["testexport"] }
 reqwest = { workspace = true }

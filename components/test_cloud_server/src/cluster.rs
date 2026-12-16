@@ -157,9 +157,9 @@ impl ServerCluster {
             servers: HashMap::new(),
             tmp_dir,
             env: Arc::new(EnvBuilder::new().cq_count(2).build()),
-            security_mgr: pd_client.get_security_mgr(),
             pd_client,
             pd: pd_wrapper,
+            security_mgr: Arc::new(SecurityManager::new(&Default::default()).unwrap()),
             dfs: None,
             channels: HashMap::new(),
             ref_store: Arc::new(Mutex::new(RefStore::default())),
@@ -282,12 +282,12 @@ impl ServerCluster {
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
             let addr = node_addr(node_id);
-            let builder = ChannelBuilder::new(self.env.clone())
+            let channel = ChannelBuilder::new(self.env.clone())
                 .keepalive_time(Duration::from_secs(1))
                 .keepalive_timeout(Duration::from_secs(1))
                 .max_reconnect_backoff(Duration::from_secs(1))
-                .initial_reconnect_backoff(Duration::from_secs(1));
-            let channel = self.security_mgr.connect(builder, &addr);
+                .initial_reconnect_backoff(Duration::from_secs(1))
+                .connect(&addr);
             e.insert(channel);
         }
         self.servers.insert(node_id, server);
