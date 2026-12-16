@@ -1116,7 +1116,10 @@ Fallback behavior:
   task, regardless of whether that task executes remotely or falls back to local
   compaction. `Clear` marks a result obsolete. The worker's finish guard
   reports completion even if the future is dropped before polling, allowing
-  the runner to release the slot exactly once.
+  the runner to release the slot exactly once. On discarded completion, the
+  runner clears the compacting flag for the same shard version and retries its
+  published priority if the shard is ready. Reusing that priority preserves
+  work published by a concurrent flush.
 - `kvengine.num-local-compactors` caps scheduler-assigned local work at the
   total limit. Overflow waits for capacity or an eligible endpoint. The task
   carries its destination in `BACKGROUND_COMPACTION`. Both routing modes apply

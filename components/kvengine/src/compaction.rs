@@ -1803,6 +1803,7 @@ impl Engine {
             );
             return None;
         }
+        fail_point!("before_kvengine_compact");
         shard.set_compacting(true);
         fail_point!("kvengine_compact", |_| Some(Err(
             FallbackLocalCompactorDisabled
@@ -9487,8 +9488,11 @@ impl CompactRunner {
                 "shard {} discard obsolete compaction outcome {:?}",
                 tag, outcome
             );
+            // Retry the published priority in case the reactivation request was lost.
+            // Recomputing it here could overwrite a concurrent flush's decision.
             if let Some(shard) = shard {
                 shard.set_compacting(false);
+                self.engine.try_trigger_compact(&shard);
             }
             self.schedule_pending_compaction();
             return;
@@ -10036,8 +10040,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_clear_keeps_running_slot_until_finish() {
+    #[rstest]
+    #[case::active(true)]
+    #[case::inactive(false)]
+    fn test_clear_keeps_running_slot_until_finish(#[case] active: bool) {
         let (engine, _) =
             crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
                 opts.num_compactors = 1;
@@ -10047,6 +10053,7 @@ mod tests {
         let mut runner = CompactRunner::new(engine.engine.clone(), rx);
         let shard = engine.get_shard(1).unwrap();
         let id_ver = shard.id_ver();
+        shard.set_active(active);
         let task_id = 2;
 
         runner.running.insert(
@@ -10057,13 +10064,14 @@ mod tests {
                 destination: CompactionDestination::Local,
             },
         );
-        shard.set_compacting(true);
         assert!(runner.is_full());
 
         runner.clear(id_ver);
         assert!(runner.is_full());
         assert!(runner.running.get(&id_ver).unwrap().obsolete);
 
+        // The old worker can set this flag after the shard's activity changes.
+        shard.set_compacting(true);
         runner.compaction_finished(id_ver, 1, Completed(None));
         assert!(runner.is_full());
         assert!(shard.is_compacting());
@@ -10073,6 +10081,39 @@ mod tests {
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
         assert!(!shard.is_compacting());
+    }
+
+    #[test]
+    fn test_obsolete_completion_preserves_published_priority() {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                // Drive completion directly without a background runner consuming the priority.
+                opts.for_restore = true;
+            });
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        runner.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id: 1,
+                obsolete: true,
+                destination: CompactionDestination::Local,
+            },
+        );
+
+        // Like a concurrent flush, publish work independently of Finish.
+        // Refreshing the empty shard would erase this file-GC candidate.
+        assert!(shard.try_set_file_gc_triggered_l0_priority(42, 0.5));
+        runner.compaction_finished(id_ver, 1, Completed(None));
+        assert!(matches!(
+            shard.get_compaction_priority(),
+            Some(CompactionPriority::L0 {
+                file_candidate: Some(42),
+                ..
+            })
+        ));
     }
 
     #[test]
