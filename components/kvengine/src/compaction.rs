@@ -338,9 +338,10 @@ enum CompactionDestination {
     /// Legacy calls can execute locally when no worker is available at
     /// dispatch.
     LegacyRemote,
+    /// Runs compaction in the current process.
     Local,
-    /// Local-first overflow returns to the scheduler when its first lookup is
-    /// empty.
+    /// When local-first compaction is enabled, sends overflow to a remote
+    /// compactor.
     Remote,
 }
 
