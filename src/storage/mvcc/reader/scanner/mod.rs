@@ -37,7 +37,7 @@ pub async fn has_data_in_range<S: Snapshot>(
 
 #[cfg(test)]
 mod tests {
-    use engine_traits::{CF_WRITE as WRITE_CF_NAME, IterOptions, ReadOptions};
+    use engine_traits::CF_WRITE as WRITE_CF_NAME;
     use kvengine::{
         WriteBatch,
         test_engine::{ApplyTask, new_test_engine_api_v2},
@@ -45,77 +45,15 @@ mod tests {
     use tikv_util::mpsc;
 
     use super::*;
-    use crate::storage::kv::{DummySnapshotExt, Iterator, Result as KvResult};
+    use crate::storage::kv::DummySnapshotExt;
 
     #[derive(Clone)]
     struct KvEngineSnapshot {
         snap: kvengine::SnapAccess,
     }
 
-    struct NoopIterator;
-
-    impl Iterator for NoopIterator {
-        fn next(&mut self) -> KvResult<bool> {
-            unimplemented!()
-        }
-
-        fn prev(&mut self) -> KvResult<bool> {
-            unimplemented!()
-        }
-
-        fn seek(&mut self, _key: &Key) -> KvResult<bool> {
-            unimplemented!()
-        }
-
-        fn seek_for_prev(&mut self, _key: &Key) -> KvResult<bool> {
-            unimplemented!()
-        }
-
-        fn seek_to_first(&mut self) -> KvResult<bool> {
-            unimplemented!()
-        }
-
-        fn seek_to_last(&mut self) -> KvResult<bool> {
-            unimplemented!()
-        }
-
-        fn valid(&self) -> KvResult<bool> {
-            unimplemented!()
-        }
-
-        fn key(&self) -> &[u8] {
-            unimplemented!()
-        }
-
-        fn value(&self) -> &[u8] {
-            unimplemented!()
-        }
-    }
-
     impl Snapshot for KvEngineSnapshot {
-        type Iter = NoopIterator;
         type Ext<'a> = DummySnapshotExt;
-
-        fn get(&self, _key: &Key) -> KvResult<Option<Vec<u8>>> {
-            unimplemented!()
-        }
-
-        fn get_cf(&self, _cf: CfName, _key: &Key) -> KvResult<Option<Vec<u8>>> {
-            unimplemented!()
-        }
-
-        fn get_cf_opt(
-            &self,
-            _opts: ReadOptions,
-            _cf: CfName,
-            _key: &Key,
-        ) -> KvResult<Option<Vec<u8>>> {
-            unimplemented!()
-        }
-
-        fn iter(&self, _cf: CfName, _iter_opt: IterOptions) -> KvResult<Self::Iter> {
-            unimplemented!()
-        }
 
         fn ext(&self) -> DummySnapshotExt {
             DummySnapshotExt

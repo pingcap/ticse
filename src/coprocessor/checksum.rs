@@ -29,20 +29,20 @@ use crate::{
 };
 
 // `ChecksumContext` is used to handle `ChecksumRequest`
-pub struct ChecksumContext<S: Snapshot> {
+pub struct ChecksumContext {
     req: ChecksumRequest,
-    scanner: RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>,
+    scanner: RangesScanner<TikvStorage<CloudStore>, ApiV1>,
     remote_ctx: Option<RemoteContext>,
     remote_req: RemoteRequest,
     remote_exec_details: Option<ExecDetailsV2>,
 }
 
-impl<S: Snapshot> ChecksumContext<S> {
+impl ChecksumContext {
     pub fn new(
         req: ChecksumRequest,
         ranges: Vec<KeyRange>,
         start_ts: u64,
-        snap: S,
+        snap: impl Snapshot,
         req_ctx: &ReqContext,
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
@@ -73,7 +73,7 @@ impl<S: Snapshot> ChecksumContext<S> {
         }
         let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
         let store = CloudStore::new(
-            snap,
+            snap.get_kvengine_snap().unwrap().clone(),
             start_ts,
             req_ctx.bypass_locks.clone(),
             req_ctx.access_locks.clone(),
@@ -142,7 +142,7 @@ impl<S: Snapshot> ChecksumContext<S> {
 }
 
 #[async_trait]
-impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
+impl RequestHandler for ChecksumContext {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let start_time = Instant::now_coarse();
         let is_remote = self.remote_ctx.is_some();

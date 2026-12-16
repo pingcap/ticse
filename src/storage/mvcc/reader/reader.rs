@@ -1,7 +1,7 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
-use std::{marker::PhantomData, num::NonZeroU64, sync::Arc};
+use std::{num::NonZeroU64, sync::Arc};
 
 use kvproto::kvrpcpb::Context;
 use raftstore::store::TxnExt;
@@ -11,7 +11,7 @@ use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write,
 
 use crate::storage::{
     config::ExtraCfScanMode,
-    kv::{Error as KvError, Snapshot as EngineSnapshot, Statistics},
+    kv::{Error as KvError, Snapshot, Statistics},
     mvcc::{
         ErrorInner, Result,
         reader::{
@@ -21,17 +21,8 @@ use crate::storage::{
     },
 };
 
-/// Read from an MVCC snapshot, i.e., a logical view of the database at a
-/// specific timestamp (the start_ts).
-///
-/// This represents the view of the database from a single transaction.
-///
-/// Confusingly, there are two meanings of the word 'snapshot' here. In the name
-/// of the struct, 'snapshot' means an mvcc snapshot. In the type parameter
-/// bound (of `S`), 'snapshot' means a view of the underlying storage engine at
-/// a given point in time. This latter snapshot will include values for keys at
-/// multiple timestamps.
-pub struct SnapshotReader<S> {
+/// Reads MVCC records for a transaction from a multi-version engine snapshot.
+pub struct SnapshotReader {
     pub start_ts: TimeStamp,
     pub cloud_reader: CloudReader,
     /// In-memory pessimistic locks are stored on the raft peer extension.
@@ -42,11 +33,11 @@ pub struct SnapshotReader<S> {
     txn_ext: Option<Arc<TxnExt>>,
     term: u64,
     version: u64,
-    _phantom: PhantomData<S>,
 }
 
-impl<S: EngineSnapshot> SnapshotReader<S> {
-    pub fn new(start_ts: TimeStamp, snapshot: S, fill_cache: bool) -> Self {
+impl SnapshotReader {
+    /// Creates a reader without a request context.
+    pub fn new(start_ts: TimeStamp, snapshot: impl Snapshot, fill_cache: bool) -> Self {
         let txn_ext = snapshot.ext().get_txn_ext().cloned();
         let term = snapshot.ext().get_term().map_or(0, NonZeroU64::get);
         let snap = snapshot.get_kvengine_snap().unwrap();
@@ -57,11 +48,11 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
             txn_ext,
             term,
             version: 0,
-            _phantom: PhantomData,
         }
     }
 
-    pub fn new_with_ctx(start_ts: TimeStamp, snapshot: S, ctx: &Context) -> Self {
+    /// Uses the request's region version and cache settings.
+    pub fn new_with_ctx(start_ts: TimeStamp, snapshot: impl Snapshot, ctx: &Context) -> Self {
         Self::new_with_ctx_and_scan_mode(start_ts, snapshot, ctx, ExtraCfScanMode::default())
     }
 
@@ -71,7 +62,7 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     /// constructor so concurrent Storage instances cannot affect each other.
     pub fn new_with_ctx_and_scan_mode(
         start_ts: TimeStamp,
-        snapshot: S,
+        snapshot: impl Snapshot,
         ctx: &Context,
         extra_cf_scan_mode: ExtraCfScanMode,
     ) -> Self {
@@ -89,7 +80,6 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
             txn_ext,
             term,
             version: ctx.get_region_epoch().get_version(),
-            _phantom: PhantomData,
         }
     }
 

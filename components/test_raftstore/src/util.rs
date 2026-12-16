@@ -30,7 +30,7 @@ use raftstore::{Result, store::*};
 use test_pd_client::TestPdClient;
 use tikv::{
     config::*,
-    storage::{BTreeEngine, Engine, Snapshot, point_key_range},
+    storage::{BTreeEngine, Engine, point_key_range},
 };
 pub use tikv_util::store::{find_peer, new_learner_peer, new_peer};
 use tikv_util::{HandyRwLock, config::*, escape, time::ThreadReadId};

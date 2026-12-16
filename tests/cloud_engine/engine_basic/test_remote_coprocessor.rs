@@ -3364,7 +3364,8 @@ impl<'a> DagTest<'a> {
                         .1;
                     }
 
-                    let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+                    assert!(snap_access.value_cache().is_none());
+                    let snap = RegionSnapshot::from_snapshot(snap_access, None);
 
                     let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<
                         RegionSnapshot,
