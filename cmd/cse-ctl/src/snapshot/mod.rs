@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod codec;
+mod prepare;
 mod source;
 
 use std::{
@@ -26,7 +27,6 @@ use bytes::Bytes;
 use clap::{Args, Subcommand};
 use codec::{Encoder, for_each_record, invalid};
 use futures::{Stream, TryStreamExt};
-use kvengine::dfs::new_dfs_from_config;
 use kvenginepb::PackedBackup;
 use native_br::packed_reader::{PackedBackupReader, PackedReaderConfig};
 use protobuf::Message;
@@ -46,6 +46,8 @@ pub struct SnapshotArgs {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Pack a native backup for one keyspace into a local attempt directory.
+    Prepare(TaskArgs),
     /// Split selected spans at packed shard boundaries.
     Plan(TaskArgs),
     /// Export one planned range and publish its receipt after a complete scan.
@@ -63,6 +65,7 @@ struct TaskArgs {
 pub fn execute(args: SnapshotArgs) -> Result<()> {
     log_wrappers::set_redact_info_log(true);
     match args.command {
+        Command::Prepare(args) => prepare::run(&read_json(&args.task_spec)?),
         Command::Plan(args) => run(args, true),
         Command::MaterializeRange(args) => run(args, false),
     }
@@ -160,28 +163,12 @@ fn run(args: TaskArgs, planning: bool) -> Result<()> {
     let spec = &task["spec"];
     let output = PathBuf::from(field(&task, "output_dir")?);
     fs::create_dir_all(&output)?;
-    let source = parse_source(field(spec, "backup_uri")?)?;
-    let dfs = new_dfs_from_config(source.config.clone());
-    // Decode the same bytes whose checksum was verified; never hash a second
-    // fetch that could differ from the manifest actually scanned.
-    let bytes = dfs
-        .get_runtime()
-        .block_on(dfs.get_object(
-            source.metadata_key.clone(),
-            source.metadata_key,
-            Default::default(),
-        ))
-        .map_err(|_| invalid("cannot fetch packed backup manifest"))?;
-    let packed = verified_manifest(spec, &bytes)?;
+    let (packed, dfs) = prepare::open_manifest(spec)?;
     let master = load_legacy_master_key(
         dfs.as_ref(),
         task["legacy_encryption"].as_bool().unwrap_or(false),
     )
     .map_err(|_| invalid("cannot resolve backup encryption key"))?;
-    let mut content = source.config;
-    if !packed.content_bucket.is_empty() {
-        content.s3_bucket = packed.content_bucket.clone();
-    }
     if args.file_memory_limit_mib == 0 {
         return Err(invalid("file memory limit must be positive").into());
     }
@@ -191,7 +178,7 @@ fn run(args: TaskArgs, planning: bool) -> Result<()> {
         .ok_or_else(|| invalid("file memory limit exceeds usize"))?;
     let reader = PackedBackupReader::new(
         &packed,
-        new_dfs_from_config(content),
+        dfs.clone(),
         master,
         Some(packed.backup_ts),
         PackedReaderConfig {

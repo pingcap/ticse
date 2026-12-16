@@ -218,6 +218,14 @@ packed-export hooks.
 
 ### SnapshotKV export for native CDC bootstrap
 
+For native cluster backups, `cse-ctl snapshot prepare` reads the exact
+cluster manifest, validates the timestamp and enabled keyspace against offline
+PD, and calls `PackContext::create_pack` with a local overlay. Only newly
+created files live in the attempt directory. The packed manifest refers to
+them by typed ID and to unmodified files by object key. Publish `prepared.json`
+last. TiCDC keeps that directory until all scans finish. The original bucket
+remains read-only. Prepacked inputs skip preparation.
+
 `cse-ctl snapshot plan` uses `shard_ranges` to split selected inner-key spans
 and reject incomplete coverage before publishing a plan. `materialize-range`
 consumes the current lazy `scan_range` stream one batch at a time, validating

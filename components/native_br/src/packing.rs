@@ -448,7 +448,9 @@ impl PackContext {
         self.reporter = reporter;
     }
 
-    async fn create_pack(&mut self) -> Result<PackedBackup> {
+    /// Build a manifest without publishing it to the source bucket. The caller
+    /// owns the overlay files referenced by the returned manifest.
+    pub async fn create_pack(&mut self) -> Result<PackedBackup> {
         let resolved_ts = self
             .cluster
             .prepare_pack(None, Duration::MAX, self.reporter.as_ref())
