@@ -1517,7 +1517,8 @@ impl EngineCore {
         self.try_trigger_compact(shard);
     }
 
-    fn try_trigger_compact(&self, shard: &Shard) {
+    /// Queue eligible work using the priority already published by the shard.
+    pub(crate) fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
         if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
             self.trigger_compact(shard.id_ver());

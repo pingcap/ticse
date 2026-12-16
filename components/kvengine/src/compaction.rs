@@ -9389,10 +9389,18 @@ impl CompactRunner {
                 "shard {} discard obsolete compaction result {:?}",
                 tag, result
             );
+<<<<<<< HEAD
             // Clear may drop a reactivation request while the old task still runs.
             if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                 store_bool(&shard.compacting, false);
                 self.engine.refresh_shard_states(&shard);
+=======
+            // Reactivation can lose its request while the old task owns the slot.
+            // Recomputing priority here could overwrite a concurrent flush's decision.
+            if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                store_bool(&shard.compacting, false);
+                self.engine.try_trigger_compact(&shard);
+>>>>>>> 4d140e4b3f (kvengine: retry published compaction priority after obsolete completion (#7447))
             }
             self.schedule_pending_compaction();
             return;
@@ -9853,6 +9861,189 @@ mod tests {
         );
     }
 
+<<<<<<< HEAD
+=======
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    fn test_clear_keeps_running_slot_until_finish(#[case] active: bool) {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.num_compactors = 1;
+            });
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+        shard.set_active(active);
+
+        runner.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id: 1,
+                obsolete: false,
+            },
+        );
+        assert!(runner.is_full());
+
+        runner.clear(id_ver);
+        assert!(runner.is_full());
+        assert!(runner.running.get(&id_ver).unwrap().obsolete);
+
+        // The old future can first run after Clear reset this flag.
+        store_bool(&shard.compacting, true);
+        runner.compaction_finished(id_ver, 1, Some(Ok(pb::ChangeSet::new())));
+        assert!(!runner.is_full());
+        assert!(!runner.running.contains_key(&id_ver));
+        assert!(!runner.notified.contains(&id_ver));
+        assert!(!load_bool(&shard.compacting));
+    }
+
+    #[test]
+    fn test_obsolete_completion_preserves_published_priority() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+        shard.set_active(true);
+        // Keep the background runner from consuming the test priority.
+        engine.pause_compaction(id_ver, u64::MAX);
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        runner.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id: 1,
+                obsolete: true,
+            },
+        );
+
+        // Like a concurrent flush, publish work independently of Finish. A
+        // state refresh on this empty shard would erase the file-GC candidate.
+        assert!(shard.try_set_file_gc_triggered_l0_priority(42, 0.5));
+        runner.compaction_finished(id_ver, 1, None);
+        assert!(matches!(
+            shard.get_compaction_priority(),
+            Some(CompactionPriority::L0 {
+                file_candidate: Some(42),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_columnar_sync_metrics_gate_keyspace_breakdown() {
+        let total_before = ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get();
+        for enable_keyspace_metrics in [false, true] {
+            let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
+                true,
+                4096,
+                "",
+                |opts| {
+                    opts.enable_columnar_sync_keyspace_metrics = enable_keyspace_metrics;
+                },
+            );
+            let shard = engine.get_shard(1).unwrap();
+            let id_ver = shard.id_ver();
+            let (_tx, rx) = tikv_util::mpsc::unbounded();
+            let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+            let mut result = pb::ChangeSet::new();
+            result.shard_id = id_ver.id;
+            result.shard_ver = id_ver.ver;
+            result.mut_columnar_compaction().converted_kv_bytes = 123;
+            assert_eq!(
+                runner
+                    .columnar_sync_bytes_to_report(IdVer::new(id_ver.id, id_ver.ver + 1), &result),
+                None
+            );
+            shard.set_active(false);
+            assert_eq!(runner.columnar_sync_bytes_to_report(id_ver, &result), None);
+            shard.set_active(true);
+            for (task_id, obsolete) in [(1, true), (2, false)] {
+                runner
+                    .running
+                    .insert(id_ver, RunningCompaction { task_id, obsolete });
+                runner.compaction_finished(id_ver, task_id, Some(Ok(result.clone())));
+                let family = prometheus::gather().into_iter().find(|family| {
+                    family.get_name() == "kv_engine_columnar_sync_bytes_by_keyspace_total"
+                });
+                if enable_keyspace_metrics && !obsolete {
+                    let family = family.unwrap();
+                    let [metric] = family.get_metric() else {
+                        panic!("expected one keyspace series, got {:?}", family);
+                    };
+                    let label = &metric.get_label()[0];
+                    assert_eq!(label.get_name(), "keyspace_id");
+                    assert_eq!(label.get_value(), shard.keyspace_id.to_string());
+                    assert_eq!(metric.get_counter().get_value(), 123.0);
+                } else {
+                    assert!(family.is_none());
+                }
+            }
+        }
+        assert!(ENGINE_COLUMNAR_SYNC_BYTES_TOTAL.get() >= total_before + 246);
+    }
+
+    #[test]
+    fn test_remote_retry_uses_replacement_and_finishes_after_clear() {
+        use hyper::{
+            Body, Response, Server,
+            service::{make_service_fn, service_fn},
+        };
+
+        let (engine, _apply_tx) = crate::test_engine::new_test_engine();
+        let runtime = engine.fs.get_runtime();
+        runtime.block_on(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = Server::from_tcp(listener).unwrap();
+            let routes = engine.comp_client.clone();
+            let worker = server.serve(make_service_fn(move |_| {
+                let routes = routes.clone();
+                async move {
+                    Ok::<_, hyper::Error>(service_fn(move |req| {
+                        let routes = routes.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            hyper::body::to_bytes(req.into_body()).await?;
+                            let mut response = Response::new(Body::empty());
+                            match path.as_str() {
+                                "/old/compact" => {
+                                    assert!(routes.set_configured_compactor(format!(
+                                        "http://{addr}/new/compact"
+                                    )));
+                                    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                                }
+                                "/new/compact" => {
+                                    // The accepted retry completes even after its route is cleared.
+                                    assert!(routes.set_configured_compactor(String::new()));
+                                    let mut cs = pb::ChangeSet::new();
+                                    cs.set_shard_id(42);
+                                    *response.body_mut() = Body::from(cs.write_to_bytes().unwrap());
+                                }
+                                other => panic!("unexpected compaction path: {}", other),
+                            }
+                            Ok::<_, hyper::Error>(response)
+                        }
+                    }))
+                }
+            }));
+            let worker = runtime.spawn(worker);
+            engine.set_remote_compactor_addr(format!("http://{addr}/old/compact"));
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                engine.comp_client.compact(empty_compaction_request()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(result.shard_id, 42);
+            assert!(engine.comp_client.get_remote_compactors().is_empty());
+            worker.abort();
+        });
+    }
+
+>>>>>>> 4d140e4b3f (kvengine: retry published compaction priority after obsolete completion (#7447))
     fn empty_compaction_request() -> CompactionRequest {
         CompactionRequest {
             engine_id: 1,

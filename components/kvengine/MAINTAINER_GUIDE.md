@@ -1010,8 +1010,14 @@ Fallback behavior:
   task, regardless of whether that task executes remotely or falls back to local
   compaction. `Clear` can make a task's result obsolete, but it must not release
   that task's running slot until the spawned future finishes. Obsolete completion
+<<<<<<< HEAD
   resets the same-version shard's compacting flag and refreshes its state so
   reactivation requests dropped while the old task ran do not stall compaction.
+=======
+  resets the same-version shard's compacting flag and retries the published
+  priority if the shard is ready. This recovers dropped reactivation requests
+  without overwriting a concurrent flush's priority with a stale snapshot.
+>>>>>>> 4d140e4b3f (kvengine: retry published compaction priority after obsolete completion (#7447))
 
 Why:
 
