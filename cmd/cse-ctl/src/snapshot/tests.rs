@@ -201,5 +201,7 @@ fn chunk_creation_failure_does_not_publish_or_overwrite() {
 fn rejects_footer_larger_than_the_decoder_limit() {
     let mut encoder = Encoder::new(Vec::new(), &json!({})).unwrap();
     encoder.push(&vec![1; 32 * 1024], b"v").unwrap();
-    assert!(encoder.finish().is_err());
+    let err = encoder.finish().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "footer too large");
 }
