@@ -2986,7 +2986,7 @@ mod tests {
 
         fn async_snapshot(&mut self, _ctx: SnapContext<'_>) -> Self::SnapshotRes {
             let snap = self.engine.get_shard(1).unwrap().new_snap_access();
-            let mut snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap, None, None);
+            let mut snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap, None);
             let txn_ext = Arc::new(TxnExt::default());
             txn_ext.max_ts_sync_status.store(1, Ordering::SeqCst);
             snapshot.txn_ext = Some(txn_ext);

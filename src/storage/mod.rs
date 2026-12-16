@@ -79,7 +79,7 @@ use std::{
 use api_version::{ApiV1, ApiV2, KeyMode, KvFormat};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
-use engine_traits::{CfName, DATA_CFS};
+use engine_traits::DATA_CFS;
 use futures::prelude::*;
 use hex;
 use kvproto::{
@@ -116,9 +116,8 @@ use txn_types::{Key, KvPair, Lock, TimeStamp, TsSet, Value};
 pub use self::{
     errors::{Error, ErrorHeaderKind, ErrorInner, get_error_kind_from_header, get_tag_from_header},
     kv::{
-        BTreeEngine, CfStatistics, Cursor, CursorBuilder, Engine, FlowStatistics,
-        FlowStatsReporter, Iterator, ScanMode, Snapshot, StageLatencyStats, Statistics,
-        TestEngineBuilder,
+        BTreeEngine, CfStatistics, Engine, FlowStatistics, FlowStatsReporter, Snapshot,
+        StageLatencyStats, Statistics, TestEngineBuilder,
     },
     read_pool::{build_read_pool, build_read_pool_for_test},
     txn::{CloudStore, Latches, Lock as LatchLock, ProcessResult, Scanner, Store},
@@ -747,7 +746,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let mut statistics = Statistics::default();
                 let result = {
                     let snap_store = CloudStore::new(
-                        snapshot,
+                        snapshot.get_kvengine_snap().unwrap().clone(),
                         start_ts.into_inner(),
                         bypass_locks,
                         access_locks,
@@ -1056,10 +1055,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     set_tls_tracker_token(tracker);
                     match snap_res {
                         Ok(snapshot) => {
-                            if snapshot.get_kvengine_snap().is_some() {
+                            if let Some(snap) = snapshot.get_kvengine_snap() {
                                 let buckets = snapshot.ext().get_buckets();
                                 let cloud_store = CloudStore::new(
-                                    snapshot,
+                                    snap.clone(),
                                     start_ts.into_inner(),
                                     bypass_locks,
                                     access_locks,
@@ -1217,7 +1216,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let buckets = snapshot.ext().get_buckets();
                     let (result, stats) = {
                         let snap_store = CloudStore::new(
-                            snapshot,
+                            snapshot.get_kvengine_snap().unwrap().clone(),
                             start_ts.into_inner(),
                             bypass_locks,
                             access_locks,
@@ -1476,7 +1475,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let buckets = snapshot.ext().get_buckets();
 
                     let mut snap_store = CloudStore::new(
-                        snapshot,
+                        snapshot.get_kvengine_snap().unwrap().clone(),
                         start_ts.into_inner(),
                         bypass_locks,
                         access_locks,
@@ -2212,36 +2211,10 @@ pub struct TxnTestSnapshot<S: Snapshot> {
 }
 
 impl<S: Snapshot> Snapshot for TxnTestSnapshot<S> {
-    type Iter = S::Iter;
     type Ext<'a>
         = TxnTestSnapshotExt<'a>
     where
         S: 'a;
-
-    fn get(&self, key: &Key) -> tikv_kv::Result<Option<Value>> {
-        self.snapshot.get(key)
-    }
-
-    fn get_cf(&self, cf: CfName, key: &Key) -> tikv_kv::Result<Option<Value>> {
-        self.snapshot.get_cf(cf, key)
-    }
-
-    fn get_cf_opt(
-        &self,
-        opts: engine_traits::ReadOptions,
-        cf: CfName,
-        key: &Key,
-    ) -> tikv_kv::Result<Option<Value>> {
-        self.snapshot.get_cf_opt(opts, cf, key)
-    }
-
-    fn iter(
-        &self,
-        cf: CfName,
-        iter_opt: engine_traits::IterOptions,
-    ) -> tikv_kv::Result<Self::Iter> {
-        self.snapshot.iter(cf, iter_opt)
-    }
 
     fn ext(&self) -> Self::Ext<'_> {
         TxnTestSnapshotExt(&self.txn_ext)
@@ -3164,48 +3137,18 @@ mod tests {
     }
 
     impl<S: Snapshot> Snapshot for GetThreadRecorderSnapshot<S> {
-        type Iter = S::Iter;
         type Ext<'a>
             = S::Ext<'a>
         where
             S: 'a;
-
-        fn get(&self, key: &Key) -> tikv_kv::Result<Option<Value>> {
-            self.record_thread();
-            self.snapshot.get(key)
-        }
-
-        fn get_cf(&self, cf: CfName, key: &Key) -> tikv_kv::Result<Option<Value>> {
-            self.record_thread();
-            self.snapshot.get_cf(cf, key)
-        }
-
-        fn get_cf_opt(
-            &self,
-            opts: engine_traits::ReadOptions,
-            cf: CfName,
-            key: &Key,
-        ) -> tikv_kv::Result<Option<Value>> {
-            self.record_thread();
-            self.snapshot.get_cf_opt(opts, cf, key)
-        }
-
-        fn iter(
-            &self,
-            cf: CfName,
-            iter_opt: engine_traits::IterOptions,
-        ) -> tikv_kv::Result<Self::Iter> {
-            self.record_thread();
-            self.snapshot.iter(cf, iter_opt)
-        }
 
         fn ext(&self) -> Self::Ext<'_> {
             self.snapshot.ext()
         }
 
         fn get_kvengine_snap(&self) -> Option<&kvengine::SnapAccess> {
-            // `CloudStore::new` calls this immediately before executing the
-            // point read, so it observes the executor selected by `Storage::get`.
+            // Storage extracts the snapshot immediately before the point read,
+            // so this observes the executor selected by `Storage::get`.
             self.record_thread();
             Some(&self.snap_access)
         }

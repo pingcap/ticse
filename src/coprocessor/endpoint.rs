@@ -1146,7 +1146,7 @@ impl<E: Engine> Endpoint<E> {
                     let local_builder = move || {
                         let data_version = snap.ext().get_data_version();
                         let store = CloudStore::new(
-                            snap,
+                            snap.get_kvengine_snap().unwrap().clone(),
                             local_start_ts,
                             local_req_ctx.bypass_locks.clone(),
                             local_req_ctx.access_locks.clone(),
@@ -1315,7 +1315,7 @@ impl<E: Engine> Endpoint<E> {
                         )
                         .map(RequestExecution::RemoteAnalyze);
                     }
-                    statistics::analyze::AnalyzeContext::<_, F>::new(
+                    statistics::analyze::AnalyzeContext::<F>::new(
                         analyze,
                         req_ctx.ranges.clone(),
                         start_ts,
@@ -1783,9 +1783,9 @@ impl<E: Engine> Endpoint<E> {
                     let snapshot =
                         unsafe { with_tls_engine(|engine| Self::async_snapshot(engine, &req_ctx)) }
                             .await?;
-                    let snap_access = snapshot.get_kvengine_snap().unwrap().clone();
+                    let snap_access = snapshot.get_kvengine_snap().unwrap();
                     let cloud_store = CloudStore::new(
-                        snapshot,
+                        snap_access.clone(),
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
                         // This legacy path is no longer used in production. Keep access
@@ -2088,7 +2088,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
             // so refreshed responses are marked cacheable only when safe.
             let check_has_newer_ts_data = is_cache_enabled;
             let store = CloudStore::new(
-                snap,
+                snap.get_kvengine_snap().unwrap().clone(),
                 start_ts,
                 req_ctx.bypass_locks.clone(),
                 req_ctx.access_locks.clone(),
@@ -2212,7 +2212,7 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
                 tracker.req_info.start_ts = start_ts;
             });
             Box::new(
-                statistics::analyze::AnalyzeContext::<_, F>::new(
+                statistics::analyze::AnalyzeContext::<F>::new(
                     analyze,
                     req_ctx.ranges.clone(),
                     start_ts,
@@ -2749,7 +2749,7 @@ impl<E: Engine> ExtraSnapStoreAccessor<E> {
 
 #[async_trait]
 impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
-    type Storage = CloudStore<E::Snap>;
+    type Storage = CloudStore;
 
     /// find the region by the specified key.
     /// The argument `key` should be the comparable format, you should use
@@ -2800,13 +2800,13 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
         }
         .await?;
 
-        if snapshot.get_kvengine_snap().is_none() {
-            return Err(Self::err("unexpected snapshot"));
-        }
+        let snap_access = snapshot
+            .get_kvengine_snap()
+            .ok_or_else(|| Self::err("unexpected snapshot"))?;
 
         tikv_util::set_current_region(region.get_id());
         Ok(CloudStore::new(
-            snapshot,
+            snap_access.clone(),
             start_ts.into_inner(),
             self.req_ctx.bypass_locks.clone(),
             self.req_ctx.access_locks.clone(),
@@ -7806,9 +7806,7 @@ mod tests {
                 self.req_ranges.lock().unwrap().clone()
             }
 
-            fn get_local_region_storage_with_check(
-                &self,
-            ) -> StorageResult<CloudStore<<MockEngine as Engine>::Snap>> {
+            fn get_local_region_storage_with_check(&self) -> StorageResult<CloudStore> {
                 let accessor = &self.new_accessor();
                 assert!(!self.called.load(atomic::Ordering::SeqCst));
                 let result = block_on(
