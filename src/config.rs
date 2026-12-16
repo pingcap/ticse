@@ -3897,8 +3897,14 @@ impl Module {
     /// a worker, so a successful dispatch does not prove it was applied.
     fn queues_change(&self, field: &str) -> bool {
         match self {
-            Module::Readpool | Module::Cdc => true,
+            Module::Readpool | Module::Cdc | Module::ResourceMetering | Module::ResourceControl => {
+                true
+            }
             Module::PessimisticTxn => field == "wait_for_lock_timeout",
+            // The IO worker applies these when it handles its next task.
+            Module::Raftstore => {
+                field == "raft_worker_max_batch_size" || field == "io_worker_min_write_duration"
+            }
             _ => false,
         }
     }
@@ -5189,14 +5195,21 @@ mod tests {
         }
     }
 
-    /// Registers `split`, plus a manager for `Module::Cdc`, which only queues
-    /// the changes it accepts.
+    /// Registers `split`, plus managers for modules whose real managers only
+    /// queue some or all of the changes they accept.
     fn reload_fixture(split: RecordingCfgMgr) -> (ConfigController, TikvConfig, tempfile::TempDir) {
         let (mut current, dir) = TikvConfig::with_tmp().unwrap();
         current.validate().unwrap();
         let cfg_controller = ConfigController::new(current.clone());
         cfg_controller.register(Module::Split, Box::new(split));
-        cfg_controller.register(Module::Cdc, Box::new(RecordingCfgMgr::default()));
+        for module in [
+            Module::Cdc,
+            Module::Raftstore,
+            Module::ResourceMetering,
+            Module::ResourceControl,
+        ] {
+            cfg_controller.register(module, Box::new(RecordingCfgMgr::default()));
+        }
         (cfg_controller, current, dir)
     }
 
@@ -5264,6 +5277,21 @@ mod tests {
                 "change that its manager only queues for a worker",
                 |cfg| cfg.cdc.incremental_scan_speed_limit = ReadableSize::mb(73),
                 restart(&["cdc.incremental-scan-speed-limit"]),
+            ),
+            case(
+                "raftstore change that its manager only queues for the IO worker",
+                |cfg| cfg.raft_store.io_worker_min_write_duration = ReadableDuration::millis(73),
+                restart(&["raftstore.io-worker-min-write-duration"]),
+            ),
+            case(
+                "resource metering change that its manager only queues",
+                |cfg| cfg.resource_metering.max_resource_groups += 1,
+                restart(&["resource-metering.max-resource-groups"]),
+            ),
+            case(
+                "resource control change that its manager only queues",
+                |cfg| cfg.resource_control.debug = !cfg.resource_control.debug,
+                restart(&["resource-control.debug"]),
             ),
             Case {
                 rejected: vec!["byte_threshold"],
@@ -5376,13 +5404,13 @@ mod tests {
             /// Whether the split manager fails every dispatch.
             fail_split: bool,
             /// Runs the update that leaves the runtime state unproven.
-            update: fn(&ConfigController, &TikvConfig),
+            update: Box<dyn Fn(&ConfigController, &TikvConfig)>,
         }
-        let cases = vec![
+        let mut cases = vec![
             Case {
                 name: "reload that fails while applying",
                 fail_split: true,
-                update: |cfg_controller, current| {
+                update: Box::new(|cfg_controller, current| {
                     let mut candidate = current.clone();
                     candidate.server.max_grpc_send_msg_len += 1;
                     candidate.split.qps_threshold += 1;
@@ -5393,36 +5421,36 @@ mod tests {
                     // Modules dispatch in name order, so server applied
                     // before split failed.
                     assert_eq!(cfg_controller.get_current().server, candidate.server);
-                },
-            },
-            Case {
-                name: "online update queued by the CDC manager",
-                fail_split: false,
-                update: |cfg_controller, _| {
-                    // The CDC manager accepts the change, but only queues it.
-                    cfg_controller
-                        .update_config("cdc.incremental-scan-speed-limit", "73MB")
-                        .unwrap();
-                    assert_eq!(
-                        cfg_controller
-                            .get_current()
-                            .cdc
-                            .incremental_scan_speed_limit,
-                        ReadableSize::mb(73)
-                    );
-                },
+                }),
             },
             Case {
                 name: "online update that nothing applies",
                 fail_split: false,
-                update: |cfg_controller, _| {
+                update: Box::new(|cfg_controller, _| {
                     // No manager is registered for `gc`.
                     cfg_controller
                         .update_config("gc.batch-keys", "1234")
                         .unwrap();
-                },
+                }),
             },
         ];
+        // Online updates that the real managers accept, but only queue.
+        cases.extend(
+            [
+                ("cdc.incremental-scan-speed-limit", "73MB"),
+                ("raftstore.io-worker-min-write-duration", "73ms"),
+                ("resource-metering.max-resource-groups", "73"),
+                ("resource-control.debug", "true"),
+            ]
+            .map(|(name, value)| Case {
+                name,
+                fail_split: false,
+                update: Box::new(move |cfg_controller, current| {
+                    cfg_controller.update_config(name, value).unwrap();
+                    assert_ne!(&cfg_controller.get_current(), current, "{}", name);
+                }),
+            }),
+        );
 
         for case in cases {
             let (cfg_controller, current, _dir) = reload_fixture(RecordingCfgMgr {
