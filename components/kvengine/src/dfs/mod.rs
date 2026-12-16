@@ -104,7 +104,22 @@ pub trait Dfs: Any + Sync + Send {
     /// `file_len` is used to choose proper storage class for cost
     /// efficiency, in bytes.
     /// `None` if file_len is unknown when invoke this method.
-    async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options);
+    async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
+        if let Err(err) = self.mark_removed(file_id, file_len, opts).await {
+            error!("failed to mark DFS file removed"; "file_id" => file_id, "err" => ?err);
+        }
+    }
+
+    /// Apply the object-store deletion marker and return any write error so
+    /// DFS GC can checkpoint a page only after its marker writes succeed.
+    async fn mark_removed(
+        &self,
+        _file_id: u64,
+        _file_len: Option<u64>,
+        _opts: Options,
+    ) -> Result<()> {
+        Err(Error::Other("mark_removed is unsupported".to_owned()))
+    }
 
     /// Remove the file from DFS permanently.
     async fn permanently_remove(&self, file_id: u64, opts: Options) -> Result<()>;
@@ -965,16 +980,21 @@ pub fn try_parse_sst_file_id(key: &str) -> Option<(u64, FileType)> {
 
 // Expected file key format:
 // "/{prefix}/{file_type}/{idx}/{file_id}.{file_type}".
+// FTS files share the "fts" directory for both "ftspack" and "ftsded".
 pub fn try_parse_other_file_id(key: &str) -> Option<(u64, FileType)> {
     lazy_static::lazy_static! {
         static ref RE: Regex = Regex::new(r"/(?<subdir>[a-z]+)/[0-9a-f]{2}/(?<fileid>[0-9a-f]{16})\.(?<filetype>[a-z]+)$").unwrap();
     }
     let caps = RE.captures(key)?;
 
-    if caps["filetype"] != caps["subdir"] {
+    let file_type = FileType::try_from(&caps["filetype"]).ok()?;
+    let expected_subdir = match file_type {
+        FileType::FtsPackedFile | FileType::FtsDedicatedFile => "fts",
+        _ => file_type.suffix(),
+    };
+    if caps["subdir"] != *expected_subdir {
         return None;
     }
-    let file_type = FileType::try_from(&caps["filetype"]).ok()?;
     let file_id = u64::from_str_radix(&caps["fileid"], 16).ok()?;
     Some((file_id, file_type))
 }
@@ -1183,6 +1203,9 @@ mod tests {
             FileType::Schema,
             FileType::Columnar,
             FileType::VectorIndex,
+            FileType::FtsPackedFile,
+            FileType::FtsDedicatedFile,
+            FileType::EncryptionDict,
         ] {
             for file_key in [
                 "".to_string(),
@@ -1208,6 +1231,15 @@ mod tests {
             s3fs.file_key(42, FileType::Sst),
         ] {
             assert_eq!(try_parse_other_file_id(&file_key), None);
+        }
+
+        for file_key in [
+            "prefix/ftspack/01/0000000000000001.ftspack",
+            "prefix/ftsded/01/0000000000000001.ftsded",
+            "prefix/fts/01/0000000000000001.blob",
+            "prefix/blob/01/0000000000000001.ftspack",
+        ] {
+            assert_eq!(try_parse_all_file_id(file_key), None);
         }
     }
 }

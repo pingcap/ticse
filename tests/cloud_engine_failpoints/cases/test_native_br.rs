@@ -2491,6 +2491,25 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
     )
     .unwrap();
 
+    // Broken historical metadata must not prevent publishing new online packs.
+    let broken_ts = block_on(cluster.get_pd_client().batch_get_tso(1))
+        .unwrap()
+        .into_inner();
+    let broken_key = backup::packed_backup_prefixed(
+        &dfs.get_prefix(),
+        &format!(
+            "online/999/{broken_ts:020}-{}.packed.meta",
+            uuid::Uuid::new_v4()
+        ),
+    );
+    block_on(dfs.put_object(
+        broken_key.clone(),
+        Bytes::from_static(b"invalid manifest"),
+        broken_key.clone(),
+    ))
+    .unwrap();
+    block_on(api.list_packed_backups(&[], 0)).unwrap_err();
+
     // The worker publishes a complete single-keyspace manifest for each source.
     // Packing must validate capture epochs without a second source-file dump.
     let no_source_file_refs =
@@ -2523,7 +2542,62 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
     drop(no_source_file_refs);
     assert_eq!(packed.len(), 2);
     assert_eq!(packed[0].backup_ts, packed[1].backup_ts);
+    // Queries retry the complete historical scan after metadata is repaired.
+    block_on(api.list_packed_backups(&[], 0)).unwrap_err();
+    block_on(api.verify_dfs_gc()).unwrap_err();
+    block_on(dfs.delete_object(broken_key.clone(), broken_key)).unwrap();
+    let listed = block_on(api.list_packed_backups(&[1, 2], packed[0].backup_ts)).unwrap();
+    assert_eq!(listed.data.len(), 2);
+    // Flush one source Region so verification checks a live Store file as
+    // well as files materialized by the online pack.
+    let region = cluster
+        .get_pd_client()
+        .get_region(&i_to_keyspace_key(2)(0))
+        .unwrap();
+    cluster.flush_memtable(region.id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region.id, Duration::from_secs(30)));
+    let report = block_on(api.verify_dfs_gc()).unwrap();
+    assert!(report.passed);
+    assert!(report.cluster_referenced_files > 0);
+    assert!(report.packed_backup_referenced_files > 0);
+    assert!(report.checked_files > 0);
+
+    // Simulate GC marking a packed file deleted. Verification reports the tag
+    // without repairing it, even though the object is still readable.
+    let key = packed[0].path.split_once('/').unwrap().1.to_owned();
+    let bytes = block_on(dfs.get_object(key.clone(), key, Default::default())).unwrap();
+    let manifest: kvenginepb::PackedBackup = protobuf::parse_from_bytes(&bytes).unwrap();
+    let file = &manifest.content_file_refs[0];
+    let file_type = kvengine::dfs::FileType::from_u8(file.file_type as u8).unwrap();
+    block_on(dfs.remove(
+        file.file_id,
+        None,
+        kvengine::dfs::Options::default().with_type(file_type),
+    ));
+    assert!(block_on(dfs.is_removed(&file.file_abs_path)).unwrap());
+    let report = block_on(api.verify_dfs_gc()).unwrap();
+    assert!(!report.passed);
+    assert!(
+        report
+            .delete_tagged_files
+            .iter()
+            .any(|issue| issue.file_id == file.file_id && issue.referenced_by_packed_backup)
+    );
+    assert!(block_on(dfs.is_removed(&file.file_abs_path)).unwrap());
+    block_on(dfs.retain_file(&file.file_abs_path)).unwrap();
+    assert!(block_on(api.verify_dfs_gc()).unwrap().passed);
+    assert!(
+        block_on(api.list_packed_backups(&[1, 2], packed[0].backup_ts + 1))
+            .unwrap()
+            .data
+            .is_empty()
+    );
     for (backup, keyspace_id) in packed.iter().zip([1, 2]) {
+        let listed = block_on(api.list_packed_backups(&[keyspace_id], 0)).unwrap();
+        assert_eq!(listed.data.len(), 1);
+        assert_eq!(listed.data[0].path, backup.path);
+        let latest = block_on(api.latest_packed_backup(keyspace_id)).unwrap();
+        assert_eq!(latest.path, backup.path);
         let prefix = format!(
             "{}/{}",
             dfs.get_storage_name(),
@@ -2607,6 +2681,12 @@ fn test_worker_online_pack_backup_restores_without_unpack() {
         .filter(|o| o.key.ends_with(".packed.meta"))
         .collect::<Vec<_>>();
     assert_eq!(manifests.len(), 4);
+    let latest = block_on(api.latest_packed_backup(1)).unwrap();
+    assert!(latest.backup_ts > packed[0].backup_ts);
+    assert_eq!(
+        block_on(api.latest_packed_backup(2)).unwrap().path,
+        packed[1].path
+    );
     for object in manifests {
         let path = object.key.clone();
         let bytes = runtime
