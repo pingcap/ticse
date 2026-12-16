@@ -3,6 +3,7 @@
 mod authorization;
 mod encryption_meta;
 mod encryption_meta_sync;
+mod online_snapshot_batch;
 use std::{
     borrow::Cow,
     convert::{Infallible, TryInto},
@@ -55,6 +56,11 @@ use kvproto::{
     raft_serverpb::{PeerState, StoreIdent},
 };
 use online_config::OnlineConfig;
+pub use online_snapshot_batch::{
+    ONLINE_SNAPSHOT_BATCH_CONTENT_TYPE, ONLINE_SNAPSHOT_BATCH_HEADER_BYTES,
+    ONLINE_SNAPSHOT_BATCH_MAX_REGION_BYTES, ONLINE_SNAPSHOT_BATCH_MAX_REGIONS,
+    OnlineSnapshotBatchRegion, OnlineSnapshotBatchRequest,
+};
 use pd_client::PdClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
@@ -1194,6 +1200,14 @@ impl StatusServer {
                 "branch_ts is required and must be greater than zero",
             ));
         };
+        Self::capture_online_snapshot_region(ctx, request, branch_ts).await
+    }
+
+    async fn capture_online_snapshot_region(
+        ctx: Arc<StatusContext>,
+        request: OnlineSnapshotShardRequest,
+        branch_ts: u64,
+    ) -> hyper::Result<Response<Body>> {
         let access =
             match Self::open_online_snapshot_access(ctx.clone(), &request, Some(branch_ts)).await {
                 Ok(access) => access,
@@ -4464,6 +4478,9 @@ impl StatusServer {
                             }
                             (Method::POST, "/kvengine/online-snapshot/prepare") => {
                                 Self::prepare_online_snapshot(req, ctx.clone()).await
+                            }
+                            (Method::POST, "/kvengine/online-snapshot/capture-batch") => {
+                                Self::capture_online_snapshot_batch(req, ctx).await
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
                                 if path == "/rfengine/dfs_worker" {
