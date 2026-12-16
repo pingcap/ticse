@@ -96,7 +96,9 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
         ./docker-run-random.sh --test with_tidb --tpcc-command-timeout 600s
         ```
 
-    By default, Docker checks the registry for current component images and reuses cached build steps, including Rocky Linux package installation.
+    The build options below apply to `with_tidb`, `replication`, `cdc`, and `upgrade`. The default `all` scenario runs the base image directly and ignores both options.
+
+    For those builds, the default is to check the registry for current component images and reuse available cached layers, including the Rocky Linux package layer.
 
     - `--no-rebuild-image`: Build the testing image without passing `--pull` to Docker.
 
