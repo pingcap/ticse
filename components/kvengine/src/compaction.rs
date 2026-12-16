@@ -1803,7 +1803,7 @@ impl Engine {
             );
             return None;
         }
-        store_bool(&shard.compacting, true);
+        shard.set_compacting(true);
         fail_point!("kvengine_compact", |_| Some(Err(
             FallbackLocalCompactorDisabled
         )));
@@ -1964,7 +1964,7 @@ impl Engine {
             }
             None => {
                 info!("Shard {} is not urgent for compaction", tag);
-                store_bool(&shard.compacting, false);
+                shard.set_compacting(false);
                 None
             }
         }
@@ -9481,17 +9481,15 @@ impl CompactRunner {
             }
         };
         self.running.remove(&id_ver);
-        if obsolete
-            || (self.local_limit.is_some()
-                && !self
-                    .engine
-                    .get_shard_with_ver(id_ver.id, id_ver.ver)
-                    .is_ok_and(|shard| shard.is_active()))
-        {
+        let shard = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver).ok();
+        if obsolete || !shard.as_ref().is_some_and(|shard| shard.is_active()) {
             info!(
                 "shard {} discard obsolete compaction outcome {:?}",
                 tag, outcome
             );
+            if let Some(shard) = shard {
+                shard.set_compacting(false);
+            }
             self.schedule_pending_compaction();
             return;
         }
@@ -9580,9 +9578,8 @@ impl CompactRunner {
             }
         };
         if need_reset_compacting {
-            let shard = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver).ok();
             if let Some(shard) = shard {
-                store_bool(&shard.compacting, false);
+                shard.set_compacting(false);
             }
         }
         self.schedule_pending_compaction();
@@ -10044,29 +10041,74 @@ mod tests {
         let (engine, _) =
             crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
                 opts.num_compactors = 1;
+                opts.for_restore = true;
             });
         let (_tx, rx) = tikv_util::mpsc::unbounded();
         let mut runner = CompactRunner::new(engine.engine.clone(), rx);
-        let id_ver = IdVer::new(42, 7);
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+        let task_id = 2;
 
         runner.running.insert(
             id_ver,
             RunningCompaction {
-                task_id: 1,
+                task_id,
                 obsolete: false,
                 destination: CompactionDestination::Local,
             },
         );
+        shard.set_compacting(true);
         assert!(runner.is_full());
 
         runner.clear(id_ver);
         assert!(runner.is_full());
         assert!(runner.running.get(&id_ver).unwrap().obsolete);
 
-        runner.compaction_finished(id_ver, 1, Completed(Some(Ok(pb::ChangeSet::new()))));
+        runner.compaction_finished(id_ver, 1, Completed(None));
+        assert!(runner.is_full());
+        assert!(shard.is_compacting());
+
+        runner.compaction_finished(id_ver, task_id, Completed(Some(Ok(pb::ChangeSet::new()))));
         assert!(!runner.is_full());
         assert!(!runner.running.contains_key(&id_ver));
         assert!(!runner.notified.contains(&id_ver));
+        assert!(!shard.is_compacting());
+    }
+
+    #[test]
+    fn test_legacy_compaction_discards_inactive_shard_finish_before_clear() {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.num_compactors = 1;
+                opts.num_local_compactors = None;
+                opts.for_restore = true;
+            });
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+        runner.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id: 1,
+                obsolete: false,
+                destination: CompactionDestination::LegacyRemote,
+            },
+        );
+        assert!(runner.is_full());
+
+        // The worker sets the flag after deactivation, before the runner processes
+        // Clear.
+        shard.set_active(false);
+        shard.set_compacting(true);
+        let mut result = pb::ChangeSet::new();
+        result.set_shard_id(id_ver.id);
+        result.set_shard_ver(id_ver.ver);
+        runner.compaction_finished(id_ver, 1, Completed(Some(Ok(result))));
+
+        assert!(!runner.is_full());
+        assert!(!runner.notified.contains(&id_ver));
+        assert!(!shard.is_compacting());
     }
 
     #[rstest]
@@ -10083,7 +10125,7 @@ mod tests {
         let id_ver = shard.id_ver();
         let task_id = 1;
 
-        store_bool(&shard.compacting, true);
+        shard.set_compacting(true);
         runner.running.insert(
             id_ver,
             RunningCompaction {
