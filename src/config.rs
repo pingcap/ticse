@@ -3972,9 +3972,10 @@ pub enum ReloadError {
     /// A manager failed. Changes to other modules may have been applied.
     ApplyFailed,
     /// The live config no longer proves what the managers run, because a
-    /// manager failed, an update applied a change the dry runs leave out or
-    /// that a manager only queues, or a reload did not converge. Only a
-    /// restart recovers.
+    /// manager failed, a setting changed outside the config controller, or a
+    /// reload did not converge. Only a restart recovers. An update that only
+    /// queues a change, or changes a module without a manager, does not cause
+    /// this: reload treats such fields as requiring a restart.
     RuntimeStateUncertain,
 }
 
@@ -4030,12 +4031,9 @@ impl ConfigController {
         // Other config values might still be adjusted in `validate`.
         updated.validate()?;
         let diff = incoming.diff(&updated);
-        // A change the dry runs leave out, such as one to a module without a
-        // manager, is still dispatched and recorded, but may not take effect.
-        let mut admitted = incoming;
-        admitted.update(self.dry_run(&updated)?)?;
-        let unconfirmed = admitted.diff(&updated).into_keys().collect();
-        self.dispatch_validated(updates, diff, unconfirmed, change)
+        // A change to a module without a manager, or one a manager only
+        // queues, is still recorded; reload does not rely on it being applied.
+        self.dispatch_validated(updates, diff, change)
     }
 
     /// Dispatches the valid `diff` and records it, then writes `change` to the
@@ -4044,7 +4042,6 @@ impl ConfigController {
         &self,
         updates: &mut UpdateState,
         diff: HashMap<String, ConfigValue>,
-        unconfirmed: Vec<String>,
         change: Option<HashMap<String, String>>,
     ) -> CfgResult<()> {
         // Dispatch in a stable order, so a failure leaves a predictable state.
@@ -4066,23 +4063,11 @@ impl ConfigController {
                         inner.current.update(to_update).unwrap();
                         return Err(e);
                     }
-                    // Legacy updates can queue work. A later reload cannot
-                    // use their snapshot to confirm it has run.
-                    if change.keys().any(|field| module.queues_change(field)) {
-                        warn!("config change queued, reload disabled until restart";
-                            "module" => &name);
-                        updates.runtime_state_uncertain = true;
-                    }
                 }
             }
             to_update.insert(name, change);
         }
         debug!("all config change had been dispatched"; "change" => ?to_update);
-        if !unconfirmed.is_empty() {
-            warn!("config change may not take effect, reload disabled until restart";
-                "modules" => ?unconfirmed);
-            updates.runtime_state_uncertain = true;
-        }
         // we already verified the correctness at the beginning of this function.
         inner.current.update(to_update).unwrap();
         // Write change to the config file
@@ -4188,8 +4173,9 @@ impl UpdateGuard<'_> {
 
     /// Updates the config to the resolved `candidate` if every changed field
     /// can be applied at runtime, and returns the fields it changed. Any other
-    /// change rejects the whole candidate before anything is applied, and once
-    /// the runtime state is uncertain every reload fails. Nothing is written to
+    /// change rejects the whole candidate before anything is applied. Once the
+    /// runtime state is uncertain (see `ReloadError::RuntimeStateUncertain`)
+    /// every reload fails. Nothing is written to
     /// the config file.
     ///
     /// `restart_only_changes` are changed fields the caller found outside
@@ -4242,7 +4228,7 @@ impl UpdateGuard<'_> {
 
         // Apply exactly what was admitted above: admitting again could reject
         // a change only after other modules had applied theirs.
-        if let Err(e) = controller.dispatch_validated(&mut self.state, accepted, vec![], None) {
+        if let Err(e) = controller.dispatch_validated(&mut self.state, accepted, None) {
             // Admitted changes are dispatched as they are, so only a manager
             // can fail here.
             warn!("config reload failed to apply"; "err" => ?e);
@@ -5398,89 +5384,60 @@ mod tests {
     }
 
     #[test]
-    fn test_reload_reports_uncertain_runtime_state_after_each_unproven_update() {
-        struct Case {
-            name: &'static str,
-            /// Whether the split manager fails every dispatch.
-            fail_split: bool,
-            /// Runs the update that leaves the runtime state unproven.
-            update: Box<dyn Fn(&ConfigController, &TikvConfig)>,
-        }
-        let mut cases = vec![
-            Case {
-                name: "reload that fails while applying",
-                fail_split: true,
-                update: Box::new(|cfg_controller, current| {
-                    let mut candidate = current.clone();
-                    candidate.server.max_grpc_send_msg_len += 1;
-                    candidate.split.qps_threshold += 1;
-                    assert_eq!(
-                        cfg_controller.lock_updates().reload(&candidate, vec![]),
-                        Err(ReloadError::ApplyFailed)
-                    );
-                    // Modules dispatch in name order, so server applied
-                    // before split failed.
-                    assert_eq!(cfg_controller.get_current().server, candidate.server);
-                }),
-            },
-            Case {
-                name: "online update that nothing applies",
-                fail_split: false,
-                update: Box::new(|cfg_controller, _| {
-                    // No manager is registered for `gc`.
-                    cfg_controller
-                        .update_config("gc.batch-keys", "1234")
-                        .unwrap();
-                }),
-            },
-        ];
-        // Online updates that the real managers accept, but only queue.
-        cases.extend(
-            [
-                ("cdc.incremental-scan-speed-limit", "73MB"),
-                ("raftstore.io-worker-min-write-duration", "73ms"),
-                ("resource-metering.max-resource-groups", "73"),
-                ("resource-control.debug", "true"),
-            ]
-            .map(|(name, value)| Case {
-                name,
-                fail_split: false,
-                update: Box::new(move |cfg_controller, current| {
-                    cfg_controller.update_config(name, value).unwrap();
-                    assert_ne!(&cfg_controller.get_current(), current, "{}", name);
-                }),
-            }),
-        );
+    fn test_reload_reports_uncertain_runtime_state_only_after_failed_apply() {
+        let (cfg_controller, current, _dir) = reload_fixture(RecordingCfgMgr {
+            fail: true,
+            ..Default::default()
+        });
+        let server = RecordingCfgMgr::default();
+        cfg_controller.register(Module::Server, Box::new(server.clone()));
 
-        for case in cases {
-            let (cfg_controller, current, _dir) = reload_fixture(RecordingCfgMgr {
-                fail: case.fail_split,
-                ..Default::default()
-            });
-            let server = RecordingCfgMgr::default();
-            cfg_controller.register(Module::Server, Box::new(server.clone()));
-            (case.update)(&cfg_controller, &current);
-            let dispatched = server.dispatched.lock().unwrap().len();
-
-            // Neither the live config, nor the startup config, nor a new
-            // change can prove convergence, and none of them is applied.
-            let mut changed = current.clone();
-            changed.server.max_grpc_send_msg_len += 2;
-            for candidate in [cfg_controller.get_current(), current.clone(), changed] {
-                assert_eq!(
-                    cfg_controller.lock_updates().reload(&candidate, vec![]),
-                    Err(ReloadError::RuntimeStateUncertain),
-                    "{}",
-                    case.name
-                );
-            }
+        // Online updates that nothing applies, or that a manager only queues,
+        // do not stop later reloads.
+        for (name, value) in [
+            // No manager is registered for `gc`.
+            ("gc.batch-keys", "1234"),
+            ("cdc.incremental-scan-speed-limit", "73MB"),
+            ("raftstore.io-worker-min-write-duration", "73ms"),
+            ("resource-metering.max-resource-groups", "73"),
+            ("resource-control.debug", "true"),
+        ] {
+            cfg_controller.update_config(name, value).unwrap();
+            assert_ne!(cfg_controller.get_current(), current, "{}", name);
             assert_eq!(
-                server.dispatched.lock().unwrap().len(),
-                dispatched,
+                cfg_controller
+                    .lock_updates()
+                    .reload(&cfg_controller.get_current(), vec![]),
+                Ok(vec![]),
                 "{}",
-                case.name
+                name
             );
         }
+
+        // A reload that fails while applying leaves the runtime state unproven.
+        let current = cfg_controller.get_current();
+        let mut candidate = current.clone();
+        candidate.server.max_grpc_send_msg_len += 1;
+        candidate.split.qps_threshold += 1;
+        assert_eq!(
+            cfg_controller.lock_updates().reload(&candidate, vec![]),
+            Err(ReloadError::ApplyFailed)
+        );
+        // Modules dispatch in name order, so server applied before split failed.
+        assert_eq!(cfg_controller.get_current().server, candidate.server);
+        let dispatched = server.dispatched.lock().unwrap().len();
+
+        // Neither the live config, nor the earlier config, nor a new change
+        // can prove convergence, and none of them is applied.
+        let mut changed = current.clone();
+        changed.server.max_grpc_send_msg_len += 2;
+        for candidate in [cfg_controller.get_current(), current, changed] {
+            assert_eq!(
+                cfg_controller.lock_updates().reload(&candidate, vec![]),
+                Err(ReloadError::RuntimeStateUncertain)
+            );
+        }
+        assert_eq!(server.dispatched.lock().unwrap().len(), dispatched);
     }
 
     #[test]

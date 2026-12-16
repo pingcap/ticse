@@ -375,14 +375,14 @@ mod tests {
         );
         assert_eq!(wake_up_delay_ms.load(Ordering::Relaxed), 37);
 
-        // `POST /config` still queues the timeout, after which a reload with
-        // the same values cannot report it as applied.
+        // `POST /config` still queues the timeout, which does not stop later
+        // reloads.
         cfg_controller
             .update_config("pessimistic-txn.wait-for-lock-timeout", "2s")
             .unwrap();
         candidate.pessimistic_txn.wait_for_lock_timeout = ReadableDuration::secs(2);
         assert_eq!(cfg_controller.get_current(), candidate);
-        assert_eq!(reload(&candidate), Err(ReloadError::RuntimeStateUncertain));
+        assert_eq!(reload(&candidate), Ok(vec![]));
     }
 
     fn start_lock_manager() -> LockManager {

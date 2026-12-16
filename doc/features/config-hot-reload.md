@@ -28,7 +28,7 @@ route uses the status server's certificate policy, like `POST /config`.
 | 400 | `invalid_request` | Malformed request or digest. | Fix the request. |
 | 400 | `invalid_config` | Parse error, unknown field, or failed validation. | Fix the file. Nothing was applied. |
 | 409 | `restart_required` | `fields` changed but cannot change at runtime. | Restart the Pod. Nothing was applied. |
-| 409 | `runtime_state_uncertain` | An earlier update failed or could not be confirmed. | Restart the Pod. |
+| 409 | `runtime_state_uncertain` | An earlier update failed, or a setting changed outside the config controller. | Restart the Pod. |
 | 412 | `config_content_mismatch` | The mounted file is not the expected content yet. | Retry later. |
 | 500 | `config_read_failed` | The file cannot be read. | Check the mount. |
 | 500 | `apply_failed` | A manager failed; other modules may have changed. | Restart the Pod. |
@@ -65,10 +65,12 @@ Reload compares the file with the running config, including earlier
 `POST /config` also rewrites the file, so its digest changes; republish the
 desired bytes to revert it. Do not use `POST /config` with a read-only ConfigMap
 mount: it can apply the change and then fail to write the file. A
-`POST /config` that fails while applying, or that changes a setting without a
-confirmed runtime update (for example one without a config manager), disables
-reload until a restart: from then on every reload that reads a file with the
-expected digest returns `runtime_state_uncertain`. So does a change through
+`POST /config` change to a setting without a confirmed runtime update (one
+without a config manager, or one a manager only queues) is still recorded, so a
+reload that reverts it returns `restart_required`. A `POST /config` that fails
+while applying disables reload until a restart: from then on every reload that
+reads a file with the expected digest returns `runtime_state_uncertain`. So
+does a change through
 `POST /build_columnar` or `POST /build_fts_index`, which switch restart-only
 engine settings directly. `PUT /log-level` goes through the config controller,
 so a reload restores the file's level.
