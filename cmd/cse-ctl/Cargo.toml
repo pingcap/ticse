@@ -56,6 +56,7 @@ sha2 = "0.10"
 slog = { workspace = true }
 slog-global = { workspace = true }
 slog-term = { workspace = true }
+tempfile = { workspace = true }
 test_util = { workspace = true }
 tidb_query_datatype = { workspace = true }
 # TiKV default features include "jemalloc" and many others, we prefer disable
@@ -74,4 +75,3 @@ chrono = { workspace = true }
 
 [dev-dependencies]
 kvengine = { workspace = true, features = ["testexport"] }
-tempfile = { workspace = true }

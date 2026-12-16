@@ -231,7 +231,9 @@ Both commands verify the exact manifest SHA-256, keyspace and timestamp from
 the versioned JSON task spec. Chunks have mandatory headers, footers and
 checksums. Empty ranges publish a zero-row candidate without chunks. Only a
 successfully exhausted scan and complete, flushed files enter the candidate;
-the external BR controller owns winner publication, retries and discovery.
+TiCDC owns scheduling, retries and acceptance of a completed candidate.
+The exporter syncs each receipt to a temporary file before publishing it
+without replacement. TiCDC uses a new output directory for each attempt.
 The snapshot command has its own URI adapter; the dumper's DFS environment
 and relative metadata-path interface remain unchanged. CSE does not decode SQL
 rows, connect to a sink or own changefeed state.
