@@ -57,16 +57,9 @@ use crate::{
         },
         columnar::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
-<<<<<<< HEAD
             ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
-            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, RowMvccReader, filter::TableScanCtx,
-=======
-            ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
-            ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
-            HybridBatch, HybridMaterializationPlan, HybridMergeReader, HybridMvccReader,
-            HybridSourceReader, RowMvccReader, decode_int_handle_range, filter::TableScanCtx,
-            is_version_column,
->>>>>>> befece6747 (kvengine: preserve integer row ownership at columnar range boundaries (#7423))
+            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, RowMvccReader, decode_int_handle_range,
+            filter::TableScanCtx,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
@@ -4299,163 +4292,6 @@ impl CloudColumnarReader {
         Ok(())
     }
 
-<<<<<<< HEAD
-=======
-    /// Side-effect-free LM eligibility check for capability probes. Does not
-    /// construct or pin a hybrid reader; the first [`ensure_hybrid_reader`] on
-    /// the read path owns graph construction and early projection pinning.
-    fn check_hybrid_lm_eligible(&self, early_column_ids: &HashSet<i64>) -> Result<bool> {
-        if !self.lm_eligible {
-            return Ok(false);
-        }
-        if self.inited {
-            return Ok(false);
-        }
-        Ok(self
-            .lm_snap_access
-            .new_hybrid_columnar_mvcc_reader(
-                self.schema.table_id,
-                &self.lm_columns,
-                early_column_ids,
-                Some(&self.lm_scan_ctx),
-                self.lm_start_ts,
-            )?
-            .is_some())
-    }
-
-    /// Builds and pins the hybrid LM reader graph for the read path. Does not
-    /// seek key ranges or record segment stats; call [`init_hybrid_for_read`]
-    /// after this returns true. Must not be used for capability probes.
-    fn ensure_hybrid_reader(&mut self, early_column_ids: &HashSet<i64>) -> Result<bool> {
-        if !self.lm_eligible {
-            return Ok(false);
-        }
-        if self.inited {
-            return Err(crate::Error::Other(
-                "cannot switch an initialized legacy reader to late materialization"
-                    .to_string()
-                    .into(),
-            ));
-        }
-        if let Some(existing) = self.hybrid_early_column_ids.as_ref() {
-            if existing != early_column_ids {
-                return Err(crate::Error::Other(
-                    "late-materialization early projection changed after hybrid reader construction"
-                        .to_string()
-                        .into(),
-                ));
-            }
-            return Ok(self.hybrid_reader.is_some());
-        }
-        self.hybrid_reader = self.lm_snap_access.new_hybrid_columnar_mvcc_reader(
-            self.schema.table_id,
-            &self.lm_columns,
-            early_column_ids,
-            Some(&self.lm_scan_ctx),
-            self.lm_start_ts,
-        )?;
-        if self.hybrid_reader.is_none() {
-            info!(
-                "{} late materialization unavailable: reason=hybrid_reader_unavailable table_id={}",
-                self.tag, self.schema.table_id
-            );
-            return Ok(false);
-        }
-        self.hybrid_early_column_ids = Some(early_column_ids.clone());
-        Ok(true)
-    }
-
-    /// Seeks the first hybrid key range and records segment stats. Call only
-    /// from the LM read path after [`ensure_hybrid_reader`] returned true.
-    fn init_hybrid_for_read(&mut self) -> Result<bool> {
-        if self.hybrid_inited {
-            return Ok(true);
-        }
-        if self.hybrid_reader.is_none() {
-            return Ok(false);
-        }
-        if self.inited {
-            return Err(crate::Error::Other(
-                "cannot switch an initialized legacy reader to late materialization"
-                    .to_string()
-                    .into(),
-            ));
-        }
-        if self.hybrid_ranges.is_empty() {
-            self.hybrid_ranges = self.ranges.clone();
-        }
-        if self.hybrid_ranges.is_empty() {
-            info!(
-                "{} late materialization unavailable: reason=no_hybrid_ranges table_id={}",
-                self.tag, self.schema.table_id
-            );
-            return Ok(false);
-        }
-        let (remote_segments, total_segments) = self
-            .hybrid_reader
-            .as_ref()
-            .expect("hybrid reader is initialized")
-            .remote_segments()?;
-        self.runtime_stats.remote_segments = self
-            .runtime_stats
-            .remote_segments
-            .saturating_add(remote_segments as u64);
-        self.runtime_stats.total_segments = self
-            .runtime_stats
-            .total_segments
-            .saturating_add(total_segments as u64);
-        columnar_cancel::block_on(&self.runtime.clone(), self.update_hybrid_range_handle())?;
-        self.hybrid_inited = true;
-        Ok(true)
-    }
-
-    async fn update_hybrid_range_handle(&mut self) -> Result<bool> {
-        if self.hybrid_ranges.is_empty() {
-            return Ok(false);
-        }
-        let range = self.hybrid_ranges.remove(0);
-        let reader = self
-            .hybrid_reader
-            .as_mut()
-            .expect("hybrid reader is initialized");
-        if reader.schema().is_common_handle() {
-            let start =
-                decode_common_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(&[]);
-            let end = decode_common_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
-                .unwrap_or(GLOBAL_COMMON_HANDLE_END);
-            reader.set_handle_range(start, end).await?;
-        } else {
-            let (start, end) = decode_int_handle_range(
-                &range.get_low()[KEYSPACE_PREFIX_LEN..],
-                &range.get_high()[KEYSPACE_PREFIX_LEN..],
-            );
-            reader.set_int_handle_range(start, end).await?;
-        }
-        Ok(true)
-    }
-
-    async fn read_hybrid_batch_with_range(
-        &mut self,
-        batch: &mut HybridBatch,
-        read_limit: usize,
-    ) -> Result<usize> {
-        loop {
-            let reader = self
-                .hybrid_reader
-                .as_mut()
-                .expect("hybrid reader is initialized");
-            let rows = reader.read(batch, read_limit).await?;
-            if rows > 0 {
-                return Ok(rows);
-            }
-            reader.reset()?;
-            if !self.update_hybrid_range_handle().await? {
-                return Ok(0);
-            }
-        }
-    }
-
->>>>>>> befece6747 (kvengine: preserve integer row ownership at columnar range boundaries (#7423))
     // Set next range handle.
     // Return Ok(true) if next range handle is set, Ok(false) if no more range.
     async fn update_range_handle(&mut self) -> Result<bool> {
@@ -4477,22 +4313,11 @@ impl CloudColumnarReader {
                 .set_handle_range(start_handle, end_handle)
                 .await?;
         } else {
-<<<<<<< HEAD
-            let start_handle =
-                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end_handle = decode_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
-                .map(|h| Some(h))
-                .unwrap_or(None);
-            self.reader
-                .set_int_handle_range(start_handle, end_handle)
-                .await?;
-=======
             let (start, end) = decode_int_handle_range(
                 &range.get_low()[KEYSPACE_PREFIX_LEN..],
                 &range.get_high()[KEYSPACE_PREFIX_LEN..],
             );
             self.reader.set_int_handle_range(start, end).await?;
->>>>>>> befece6747 (kvengine: preserve integer row ownership at columnar range boundaries (#7423))
         }
         Ok(true)
     }
