@@ -13,184 +13,113 @@
 // limitations under the License.
 
 use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, HashSet},
-    num::NonZeroUsize,
-    ops::RangeInclusive,
+    cmp::Reverse, collections::HashSet, fmt, future::Future, ops::RangeInclusive, path::Path,
+    str::FromStr,
 };
 
 use bytes::Bytes;
 use engine_traits::ListObjectContent;
-use futures::{Stream, TryStreamExt, stream};
+use futures::{Stream, stream};
 use itertools::Itertools;
 use kvengine::{
     ShardMeta,
     dfs::{Dfs, FileType, Options, RAFT_LOG_SEGMENT_META_PREFIX},
 };
 use kvproto::metapb;
+use protobuf::Message;
 use raft::eraftpb::Entry;
 use rfenginepb::{
-    InitialSnapshot, RaftLogSegmentBlockRef, RaftLogSegmentBlockRefEntryType as BlockEntryType,
-    RegionMeta,
+    InitialSnapshot, RaftLogBackupMeta, RaftLogSegmentBlockRef,
+    RaftLogSegmentBlockRefEntryType as BlockEntryType, RegionMeta,
 };
 use rfstore::store::{needs_preprocess, peer_storage::decode_snap_data, raft_log_backup::format};
 use txn_types::Key;
 
-use super::{SegmentMeta, decode_error_source};
-use crate::error::{Error, RaftLogBackupError, Result};
+use super::decode_error_source;
+use crate::{
+    common::DfsObject,
+    error::{RaftLogBackupError, Result},
+};
 
 const LIST_PAGE_SIZE: u32 = 1_000;
+const BACKUP_DIR: &str = "raft_log_backup";
 
-struct RegionReplayRange {
-    indexes: RangeInclusive<u64>,
+/// Identifies a Raft-log manifest independently of the DFS namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupMetaRef {
+    /// Source keyspace recorded in the manifest name.
+    pub keyspace_id: u32,
+    /// Full TSO, including logical bits.
+    pub backup_ts: u64,
 }
 
-/// One inclusive replay range per Region. Gaps between backup ranges are
-/// extremely rare; any exports in those gaps are retained.
-#[derive(Default)]
-pub(super) struct ReplayRanges(BTreeMap<u64, RegionReplayRange>);
-
-impl ReplayRanges {
-    pub fn add_region(&mut self, region: &RegionMeta) -> Result<()> {
-        let end = replay_target(region)?;
-        let snapshot = region.get_state().get_initial_snapshot();
-        if snapshot.index < end {
-            let start = snapshot.index + 1;
-            self.0
-                .entry(region.region_id)
-                .and_modify(|range| {
-                    range.indexes =
-                        (*range.indexes.start()).min(start)..=(*range.indexes.end()).max(end);
-                })
-                .or_insert(RegionReplayRange {
-                    indexes: start..=end,
-                });
+impl BackupMetaRef {
+    /// Selects one manifest by keyspace and full backup timestamp.
+    pub fn new(keyspace_id: u32, backup_ts: u64) -> Self {
+        Self {
+            keyspace_id,
+            backup_ts,
         }
-        Ok(())
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Selects data files with any overlapping block, independently of
-    /// export order and duplicate coverage.
-    pub fn files<'a>(&'a self, segment: &'a SegmentMeta) -> impl Iterator<Item = u64> + 'a {
-        segment
-            .metadata
-            .segment_refs
-            .iter()
-            .filter(|file| {
-                file.block_refs.iter().any(|block| {
-                    self.0
-                        .get(&block.region_id)
-                        .and_then(|range| range.overlap(block))
-                        .is_some()
-                })
-            })
-            .map(|file| file.segment_id)
+    fn object_key(&self, prefix: &str) -> String {
+        format!("{}{self}", backup_root(prefix))
     }
 }
 
-impl RegionReplayRange {
-    fn overlap(&self, block: &RaftLogSegmentBlockRef) -> Option<RangeInclusive<u64>> {
-        let start = (*self.indexes.start()).max(block.first_index);
-        let end = (*self.indexes.end()).min(block.last_index);
-        (start <= end).then_some(start..=end)
+fn backup_root(prefix: &str) -> String {
+    Path::new(prefix)
+        .join(BACKUP_DIR)
+        .join("")
+        .display()
+        .to_string()
+}
+
+/// The relative name is part of the worker's backup query and restore API.
+impl fmt::Display for BackupMetaRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "k{:016X}/{:016X}.meta", self.keyspace_id, self.backup_ts)
     }
 }
 
-/// Checks the archive boundary before selecting files or starting Region
-/// replay.
-pub(super) fn replay_target(region: &RegionMeta) -> Result<u64> {
-    let state = region.get_state();
-    debug_assert!(state.exported_index >= state.get_initial_snapshot().index);
-    let target = state.replay_index();
-    if target > state.exported_index {
-        return Err(RaftLogBackupError::InvalidArchive(format!(
-            "Region {} has replay target {target} past exported index {}",
-            region.region_id, state.exported_index
-        ))
-        .into());
+impl FromStr for BackupMetaRef {
+    type Err = &'static str;
+
+    fn from_str(name: &str) -> std::result::Result<Self, Self::Err> {
+        const INVALID: &str = "invalid Raft-log backup name";
+        let (keyspace, ts) = name
+            .strip_prefix('k')
+            .and_then(|s| s.strip_suffix(".meta"))
+            .and_then(|s| s.split_once('/'))
+            .ok_or(INVALID)?;
+        // Only accept canonical keys: a listed reference must read back the
+        // same object when the storage adapter formats it.
+        for field in [keyspace, ts] {
+            if field.len() != 16
+                || !field
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F'))
+            {
+                return Err(INVALID);
+            }
+        }
+        let keyspace_id = u32::from_str_radix(keyspace, 16).map_err(|_| INVALID)?;
+        if keyspace_id > api_version::api_v2::MAX_KEYSPACE_ID {
+            return Err(INVALID);
+        }
+        let backup_ts = u64::from_str_radix(ts, 16).map_err(|_| INVALID)?;
+        Ok(Self::new(keyspace_id, backup_ts))
     }
-    Ok(target)
 }
 
-/// Archive listing and segment metadata reads extending a DFS backend.
-pub trait BackupStorageExt: Dfs {
-    /// Streams decoded segment metadata with at most `concurrency` concurrent
-    /// DFS reads.
-    /// Panics if `concurrency` cannot be converted to a nonzero `usize`.
-    fn read_segment_metadata<C>(
-        &self,
-        concurrency: C,
-    ) -> impl Stream<Item = Result<SegmentMeta>> + Send + '_
-    where
-        C: TryInto<NonZeroUsize>,
-        C::Error: std::fmt::Debug;
-
-    /// Streams objects under `prefix` using paginated DFS listing.
-    fn stream_objects<'s>(
-        &'s self,
-        prefix: impl Into<String>,
-    ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's {
-        self.stream_objects_after(prefix, String::new())
-    }
-
-    /// Streams objects starting after a key relative to `prefix`.
-    fn stream_objects_after<'s>(
-        &'s self,
-        prefix: impl Into<String>,
-        start_after: String,
-    ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's;
-}
-
-impl<T: Dfs + ?Sized> BackupStorageExt for T {
-    fn read_segment_metadata<C>(
-        &self,
-        concurrency: C,
-    ) -> impl Stream<Item = Result<SegmentMeta>> + Send + '_
-    where
-        C: TryInto<NonZeroUsize>,
-        C::Error: std::fmt::Debug,
-    {
-        let concurrency = concurrency
-            .try_into()
-            .expect("metadata concurrency must be a nonzero usize");
-        self.enumerate(FileType::RaftLogSegmentMeta, Default::default())
-            .err_into::<Error>()
-            .map_ok(move |segment_meta_id| async move {
-                SegmentMeta::read(self, segment_meta_id)
-                    .await
-                    .map_err(|source| {
-                        super::archive_read_error(format!("segment {segment_meta_id}"), source)
-                    })
-            })
-            .try_buffer_unordered(concurrency.get())
-    }
-
-    fn stream_objects_after<'s>(
-        &'s self,
-        prefix: impl Into<String>,
-        start_after: String,
-    ) -> impl Stream<Item = Result<ListObjectContent>> + Send + 's {
-        stream::try_unfold(
-            (Some(start_after), prefix.into()),
-            move |(cursor, prefix)| async move {
-                let Some(cursor) = cursor else {
-                    return Ok::<_, Error>(None);
-                };
-                let (objects, _, next) = self
-                    .list(&cursor, Some(&prefix), Some(LIST_PAGE_SIZE))
-                    .await?;
-                Ok(Some((
-                    stream::iter(objects.into_iter().map(Ok::<_, Error>)),
-                    (next, prefix),
-                )))
-            },
-        )
-        .try_flatten()
-    }
+/// Selects which Raft-log manifests to list.
+#[derive(Default)]
+pub enum EnumerateBackupMetasOptions {
+    /// List every keyspace's manifests.
+    #[default]
+    All,
+    /// List one keyspace's manifests from the given timestamp, inclusively.
+    Keyspace { keyspace_id: u32, min_ts: u64 },
 }
 
 /// Object-store operations specific to Raft-log backup archives.
@@ -198,6 +127,25 @@ pub trait BackupStorageExt: Dfs {
     /// Lists segment metadata IDs in ascending order from `min_id` inclusive.
     /// Unrelated keys are ignored. A listing error ends the stream.
     fn enumerate_segment_metas(&self, min_id: u64) -> impl Stream<Item = Result<u64>> + Send + '_;
+
+    /// Lists published manifests in DFS order.
+    fn enumerate_backup_metas(
+        &self,
+        opt: EnumerateBackupMetasOptions,
+    ) -> impl Stream<Item = Result<DfsObject<BackupMetaRef>>> + Send + '_;
+
+    /// Reads the exact manifest and validates its published timestamp.
+    fn read_backup_meta<'a>(
+        &'a self,
+        backup: &'a BackupMetaRef,
+    ) -> impl Future<Output = Result<RaftLogBackupMeta>> + Send + 'a;
+
+    /// Publishes a manifest under its keyspace and full backup timestamp.
+    fn write_backup_meta<'a>(
+        &'a self,
+        keyspace_id: u32,
+        meta: &'a RaftLogBackupMeta,
+    ) -> impl Future<Output = Result<BackupMetaRef>> + Send + 'a;
 }
 
 impl<T: Dfs + ?Sized> BackupStorageExt for T {
@@ -208,7 +156,7 @@ impl<T: Dfs + ?Sized> BackupStorageExt for T {
             let mut cursor = Some(format!("{min_id:016x}"));
             while let Some(start) = cursor {
                 let (objects, _, next) = self
-                    .list(&start, Some(RAFT_LOG_SEGMENT_META_PREFIX), Some(1_000))
+                    .list(&start, Some(RAFT_LOG_SEGMENT_META_PREFIX), Some(LIST_PAGE_SIZE))
                     .await?;
                 for object in objects {
                     if let Some(id) = object.key.strip_prefix(&root).and_then(segment_meta_id) {
@@ -219,6 +167,90 @@ impl<T: Dfs + ?Sized> BackupStorageExt for T {
             }
         }
     }
+
+    fn enumerate_backup_metas(
+        &self,
+        opt: EnumerateBackupMetasOptions,
+    ) -> impl Stream<Item = Result<DfsObject<BackupMetaRef>>> + Send + '_ {
+        let (prefix, start_after) = match opt {
+            EnumerateBackupMetasOptions::All => (format!("{BACKUP_DIR}/"), String::new()),
+            EnumerateBackupMetasOptions::Keyspace {
+                keyspace_id,
+                min_ts,
+            } => {
+                // Omitting the suffix includes a manifest at the exact timestamp.
+                let prefix = format!("{BACKUP_DIR}/k{keyspace_id:016X}/");
+                (prefix, format!("{min_ts:016X}"))
+            }
+        };
+        let root = backup_root(&self.get_prefix());
+        let page = std::vec::IntoIter::<ListObjectContent>::default();
+        stream::try_unfold(
+            (prefix, root, Some(start_after), page),
+            move |(prefix, root, mut cursor, mut page)| async move {
+                loop {
+                    if let Some(manifest) = page.find_map(|object| {
+                        let name = object.key.strip_prefix(&root)?;
+                        Some(DfsObject {
+                            value: name.parse::<BackupMetaRef>().ok()?,
+                            name: name.to_owned(),
+                            last_modified: object.last_modified,
+                        })
+                    }) {
+                        return Ok(Some((manifest, (prefix, root, cursor, page))));
+                    }
+                    let Some(start) = cursor else {
+                        return Ok(None);
+                    };
+                    let (objects, _, next) = self
+                        .list(&start, Some(&prefix), Some(LIST_PAGE_SIZE))
+                        .await?;
+                    cursor = next;
+                    page = objects.into_iter();
+                }
+            },
+        )
+    }
+
+    async fn read_backup_meta<'a>(
+        &'a self,
+        backup: &'a BackupMetaRef,
+    ) -> Result<RaftLogBackupMeta> {
+        let key = backup.object_key(&self.get_prefix());
+        let data = self
+            .get_object(key.clone(), key, Default::default())
+            .await?;
+        let meta: RaftLogBackupMeta = protobuf::parse_from_bytes(&data).map_err(|err| {
+            super::archive_read_error(format!("manifest {backup}"), Box::new(err))
+        })?;
+        if meta.version != RaftLogBackupMeta::VERSION {
+            return Err(RaftLogBackupError::InvalidArchive(format!(
+                "unsupported raft log backup manifest version {}",
+                meta.version
+            ))
+            .into());
+        }
+        if meta.backup_ts != backup.backup_ts {
+            return Err(RaftLogBackupError::InvalidArchive(format!(
+                "manifest {backup} contains backup timestamp {}",
+                meta.backup_ts
+            ))
+            .into());
+        }
+        Ok(meta)
+    }
+
+    async fn write_backup_meta<'a>(
+        &'a self,
+        keyspace_id: u32,
+        meta: &'a RaftLogBackupMeta,
+    ) -> Result<BackupMetaRef> {
+        let backup = BackupMetaRef::new(keyspace_id, meta.backup_ts);
+        let key = backup.object_key(&self.get_prefix());
+        let data = tikv_util::box_try!(meta.write_to_bytes());
+        self.put_object(key.clone(), data.into(), key).await?;
+        Ok(backup)
+    }
 }
 
 // Only canonical names preserve numeric order and round-trip through file_key.
@@ -228,6 +260,18 @@ fn segment_meta_id(name: &str) -> Option<u64> {
         return None;
     }
     u64::from_str_radix(id, 16).ok()
+}
+
+pub(super) fn decode_initial_snapshot(
+    snapshot: &InitialSnapshot,
+) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
+    decode_snap_data(snapshot.get_snapshot_data()).map_err(|source| {
+        RaftLogBackupError::Decode {
+            context: format!("initial snapshot at index {}", snapshot.index),
+            source: decode_error_source(source),
+        }
+        .into()
+    })
 }
 
 /// Replay inputs for one Region, excluding the export's dependency list.
@@ -265,13 +309,7 @@ impl RegionSource {
     /// Decode only when the Region is admitted to replay. Building all shard
     /// layouts during manifest resolution would retain them across downloads.
     pub(super) fn extract_snapshot(&self, store_id: u64) -> Result<(metapb::Region, ShardMeta)> {
-        let (region, change_set) =
-            decode_snap_data(self.snapshot.get_snapshot_data()).map_err(|source| {
-                RaftLogBackupError::Decode {
-                    context: format!("initial_snapshot for region {}", self.region_id),
-                    source: decode_error_source(source),
-                }
-            })?;
+        let (region, change_set) = decode_initial_snapshot(&self.snapshot)?;
         if self.region_id != region.id
             || self.epoch_version != region.get_region_epoch().version
             || self.start_key.as_encoded() != region.get_start_key()
@@ -571,13 +609,12 @@ pub(super) async fn read_preprocess_batch(
 mod tests {
     use futures::TryStreamExt;
     use kvengine::dfs::{FileType::RaftLogSegmentMeta, new_dfs_from_config};
-    use protobuf::Message;
     use rfstore::store::raft_log_backup::testing::history::History;
     use test_cloud_server::oss::prepare_dfs;
 
     use super::*;
     use crate::raft_log_backup::{
-        BACKUP_DIR, ResolvedBackupMeta,
+        ResolvedBackupMeta,
         testing::{exporter, region},
     };
 
@@ -683,15 +720,9 @@ mod tests {
         ))
         .unwrap();
         // Exercise the persisted manifest and the default keyspace's empty start key.
-        let key = std::path::Path::new(&dfs.get_prefix())
-            .join(BACKUP_DIR)
-            .join("backup")
-            .display()
-            .to_string();
-        rt.block_on(dfs.put_object(key.clone(), meta.write_to_bytes().unwrap().into(), key))
-            .unwrap();
+        let backup = rt.block_on(dfs.write_backup_meta(0, &meta)).unwrap();
         let resolved = rt
-            .block_on(ResolvedBackupMeta::load(dfs.as_ref(), "backup", 0, 2))
+            .block_on(ResolvedBackupMeta::load(dfs.as_ref(), &backup, 2))
             .unwrap();
         assert_eq!(resolved.sources[0].logs.range().is_some(), with_tail);
         assert_eq!(

@@ -1764,7 +1764,8 @@ pub mod v1x {
         archive::get_latest_archive_date,
         backup::{IncrementalBackupFile, backup_file_full_path},
         common::{
-            INCREMENTAL_BACKUP_FOLDER_FORMAT, get_all_incremental_backups, send_request_to_store,
+            DfsObject, INCREMENTAL_BACKUP_FOLDER_FORMAT, get_all_incremental_backups,
+            send_request_to_store,
         },
         error::Error as NativeBrError,
         online_snapshot::pack_backups_from_online_snapshot_with_cfg,
@@ -1772,7 +1773,7 @@ pub mod v1x {
             CopyPackedRun, CopyStep, MigratePackEnv, NoopReporter, OnlinePackTrigger,
             PackBackupStep, PackConfig, PackContext, PackedRestoreSource, ReportCopyStepTrait,
             ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun, UnpackStep,
-            offline_pd::OfflinePd,
+            offline_pd::OfflinePd, pack_raft_log_backup,
         },
         raft_log_backup,
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreSource, RestoreStep},
@@ -1797,7 +1798,7 @@ pub mod v1x {
         common::make_json_response,
         error::Error,
         metrics::{self, NATIVE_BR_HISTOGRAM_VEC, NATIVE_BR_V1X_COUNTER_VEC},
-        native_br::{BACKUP_NAME_FORMAT, BackupItem, BrContext, NativeBrManager},
+        native_br::{BACKUP_NAME_FORMAT, BrContext, NativeBrManager},
     };
 
     pub(crate) const API_V1X: &str = "/api/v1/x/";
@@ -2018,15 +2019,6 @@ pub mod v1x {
         }
     }
 
-    fn v1_compat_info(key: &str) -> Option<(u64, String)> {
-        IncrementalBackupFile::try_from_full_path(key).map(|file| {
-            (
-                file.id(),
-                file.created_at().format(BACKUP_NAME_FORMAT).to_string(),
-            )
-        })
-    }
-
     #[derive(Deserialize, Serialize)]
     pub struct ListBackupRequest {
         #[serde(default)]
@@ -2053,10 +2045,12 @@ pub mod v1x {
         pub has_more: bool,
     }
 
+    /// A backup returned by the v1x list and query APIs.
+    pub type Backup = DfsObject<BackupInfo>;
+
+    /// Backup-specific fields in a v1x response.
     #[derive(Debug, Serialize, Deserialize)]
-    pub struct Backup {
-        pub name: String,
-        pub last_modify_time: String,
+    pub struct BackupInfo {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub details: Option<BackupDetails>,
 
@@ -2064,10 +2058,14 @@ pub mod v1x {
         pub v1_compat_name: Option<String>,
     }
 
-    impl Backup {
-        pub fn try_to_backup_item(&self) -> Option<BackupItem> {
-            IncrementalBackupFile::try_from_full_path(&format!("/backup/{}", self.name))
-                .map(From::from)
+    impl BackupInfo {
+        fn new(details: Option<BackupDetails>, v1: Option<&IncrementalBackupFile>) -> Self {
+            Self {
+                details,
+                v1_compat_id: v1.map(IncrementalBackupFile::id),
+                v1_compat_name: v1
+                    .map(|file| file.created_at().format(BACKUP_NAME_FORMAT).to_string()),
+            }
         }
     }
 
@@ -2076,7 +2074,7 @@ pub mod v1x {
         pub keyspace_id: u32,
         // Skip this field when failed to fetch it.
         // So the caller knows there are something wrong...
-        #[serde(skip_serializing_if = "String::is_empty")]
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         pub keyspace_name: String,
         pub keyspace_state: String,
         pub size: u64,
@@ -2236,6 +2234,11 @@ pub mod v1x {
             match self {
                 TaskRequest::PackBackup(req) if req.pack_mode == PackMode::OnlineSnapshot => {
                     Self::run_online_pack_backup(br_mgr, req).await
+                }
+                TaskRequest::PackBackup(req) if req.pack_mode == PackMode::RaftLog => {
+                    let id = req.id;
+                    let result = Self::run_raft_log_pack(&br_mgr, req).await;
+                    br_mgr.context.finish_task(id, result);
                 }
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
@@ -2423,9 +2426,7 @@ pub mod v1x {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
             let CreateRestoreRaftLogBackupRequest {
-                restore,
-                source_keyspace_id,
-                backup_name,
+                restore, backup, ..
             } = req;
             let truncate_ts = restore.point_in_time_ts()?.map(TimeStamp::into_inner);
             let reporter = Arc::new(ApiV1xReporter {
@@ -2453,11 +2454,10 @@ pub mod v1x {
             let context = br_cx.clone();
             let restored = spawn_blocking(move || {
                 raft_log_backup::restore_keyspace(
-                    source_keyspace_id,
+                    &backup,
                     target.id,
-                    &backup_name,
                     truncate_ts,
-                    Some(working_path),
+                    working_path,
                     raft_log_backup::RestoreContext {
                         dfs: context.dfs.clone(),
                         config: restore_cfg,
@@ -2481,6 +2481,35 @@ pub mod v1x {
                 restore_bytes: restored.restore_bytes,
                 tolerated_err: restored.tolerated_err,
             })
+        }
+
+        async fn run_raft_log_pack(
+            br: &NativeBrManager,
+            req: CreatePackBackupRequest,
+        ) -> Result<PackedBackupView> {
+            let source = req.raft_log_source()?;
+            let cx = br.context.clone();
+            cx.with_task(req.id, |task| task.with_mut_state(|s| s.init()));
+            let guard = cx.online_pack_gc_lock.clone().read_owned().await;
+            let context = raft_log_backup::RestoreContext {
+                dfs: cx.dfs.clone(),
+                config: br.config.rl().to_restore_config(),
+                pd_client: cx.pd_client.clone(),
+                pd_control: None,
+                master_key: Some(cx.master_key.clone()),
+                limiter: None,
+            };
+            let reporter = ApiV1xReporter {
+                cx: cx.clone(),
+                id: req.id,
+            };
+            let (path, packed) = spawn_blocking(move || {
+                let _guard = guard;
+                pack_raft_log_backup(context, &source, &cx.data_dir, &cx.runtime, &reporter)
+            })
+            .await
+            .unwrap()?;
+            Ok(PackedBackupView::from_manifest(&packed, path))
         }
 
         async fn run_create_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
@@ -2563,6 +2592,7 @@ pub mod v1x {
     enum PackMode {
         #[default]
         Backup,
+        RaftLog,
         OnlineSnapshot,
     }
 
@@ -2572,6 +2602,7 @@ pub mod v1x {
         fn try_from(mode: String) -> std::result::Result<Self, Self::Error> {
             match mode.as_str() {
                 "backup" => Ok(Self::Backup),
+                "raft_log" => Ok(Self::RaftLog),
                 "online_snapshot" => Ok(Self::OnlineSnapshot),
                 _ => Err(format!("unknown pack mode: {mode}")),
             }
@@ -2584,8 +2615,11 @@ pub mod v1x {
         id: u64,
         #[serde(default)]
         backup_name: String,
-        #[serde(default)]
+        // The task envelope already uses "type", so serialize the source as pack_mode.
+        #[serde(default, alias = "type")]
         pack_mode: PackMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts: Option<String>,
         #[serde(default)]
         keyspace: String,
         /// An array in JSON bodies and saved tasks, or a JSON-encoded array in
@@ -2622,8 +2656,46 @@ pub mod v1x {
             }
         }
 
+        fn raft_log_source(&self) -> Result<raft_log_backup::BackupMetaRef> {
+            let keyspace_id = self
+                .keyspace
+                .parse::<u32>()
+                .ok()
+                .filter(|id| *id <= api_version::api_v2::MAX_KEYSPACE_ID)
+                .ok_or_else(|| {
+                    Error::CheckError("raft_log requires a numeric keyspace ID".into())
+                })?;
+            let ts = self
+                .ts
+                .as_deref()
+                .and_then(|ts| ts.parse::<u64>().ok())
+                .filter(|ts| *ts != 0)
+                .ok_or_else(|| {
+                    Error::CheckError("raft_log requires the full backup TSO in ts".into())
+                })?;
+            Ok(raft_log_backup::BackupMetaRef::new(keyspace_id, ts))
+        }
+
         fn validate(&self) -> Result<()> {
+            if self.pack_mode != PackMode::RaftLog && self.ts.is_some() {
+                return Err(Error::CheckError(
+                    "ts is only valid for raft_log packing".into(),
+                ));
+            }
             match self.pack_mode {
+                PackMode::RaftLog => {
+                    if self.s3_override.enabled() {
+                        return Err(Error::CheckError(
+                            "raft_log packing rejects storage overrides".into(),
+                        ));
+                    }
+                    if !self.backup_name.is_empty() || !self.keyspaces.is_empty() {
+                        return Err(Error::CheckError(
+                            "raft_log packing rejects backup_name and keyspaces".into(),
+                        ));
+                    }
+                    return self.raft_log_source().map(|_| ());
+                }
                 PackMode::Backup if self.backup_name.is_empty() => {
                     return Err(Error::CheckError(
                         "backup_name is required for backup packing".to_owned(),
@@ -2699,7 +2771,7 @@ pub mod v1x {
     pub enum GetBackupQuery {
         #[serde(rename = "for-pitr")]
         ForPointInTimeRestore { point_in_time: DateTime<Utc> },
-        #[serde(rename = "for-raft-log-pitr")]
+        #[serde(rename = "for-pitr-from-raft-log")]
         ForRaftLogPointInTimeRestore {
             #[serde(with = "serde_with::rust::display_fromstr")]
             source_keyspace_id: u32,
@@ -2759,8 +2831,9 @@ pub mod v1x {
         restore: RestoreRequest,
         #[serde(with = "serde_with::rust::display_fromstr")]
         source_keyspace_id: u32,
-        /// Manifest name returned by the Raft-log backup lookup.
-        backup_name: String,
+        /// Manifest returned by the Raft-log backup lookup.
+        #[serde(rename = "backup_name", with = "serde_with::rust::display_fromstr")]
+        backup: raft_log_backup::BackupMetaRef,
     }
 
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -3009,25 +3082,25 @@ pub mod v1x {
         ) -> Result<Backup> {
             let timestamp = point_in_time_to_ts(point_in_time)?.into_inner();
             let dfs = self.overridden_storage_local(s3_override);
-            let backup = raft_log_backup::find_backup_for_pitr(dfs.as_ref(), source_keyspace_id, timestamp)
+            let (backup, safe_ts) = raft_log_backup::find_backup_for_pitr(dfs.as_ref(), source_keyspace_id, timestamp)
                 .await?
                 .ok_or_else(|| {
                     Error::noted_not_found("backup", format_args!(
                         "no raft-log backup covers {point_in_time} for keyspace {source_keyspace_id}"
                     ))
                 })?;
-            Ok(Backup {
-                name: backup.name,
-                last_modify_time: backup.last_modified,
-                details: Some(BackupDetails {
-                    backup_ts: backup.backup_ts,
-                    safe_ts: backup.safe_ts,
-                    keyspaces: Vec::new(),
+            Ok(backup.map(|source| {
+                let details = BackupDetails {
+                    backup_ts: source.backup_ts,
+                    safe_ts,
+                    keyspaces: vec![KeyspaceBackupInfo {
+                        keyspace_id: source.keyspace_id,
+                        ..Default::default()
+                    }],
                     skipped_keyspace_count: 0,
-                }),
-                v1_compat_id: None,
-                v1_compat_name: None,
-            })
+                };
+                BackupInfo::new(Some(details), None)
+            }))
         }
 
         /// Build a DFS that keeps the local bucket/prefix intact but enables
@@ -3582,8 +3655,10 @@ pub mod v1x {
         if req.restore.keyspace.is_empty() {
             return Err(Error::CheckError("target keyspace is required".into()).into());
         }
-        if req.backup_name.is_empty() {
-            return Err(Error::CheckError("backup_name is required".into()).into());
+        if req.backup.keyspace_id != req.source_keyspace_id {
+            return Err(
+                Error::CheckError("backup_name does not match source_keyspace_id".into()).into(),
+            );
         }
         req.restore.point_in_time_ts()?;
         ctx.br
@@ -3652,14 +3727,11 @@ pub mod v1x {
                     )).into());
                 }
 
-                Ok(Backup {
+                Ok(DfsObject {
                     name: backup.name().to_owned(),
-                    last_modify_time: backup.created_at().to_rfc3339(),
-                    details: Some(details),
-                    v1_compat_id: Some(backup.id()),
-                    v1_compat_name: Some(
-                        backup.created_at().format(BACKUP_NAME_FORMAT).to_string(),
-                    ),
+                    // Incremental lookup only returns the timestamp encoded in the name.
+                    last_modified: backup.created_at().to_rfc3339(),
+                    value: BackupInfo::new(Some(details), Some(&backup)),
                 })
             }
         }
@@ -3841,20 +3913,18 @@ pub mod v1x {
         let load_details = params.load_details;
         {
             let mut st = FuturesUnordered::new();
-            for v in files {
+            for file in files {
                 st.push(async move {
-                    let v1_compat = v1_compat_info(&v.key);
-                    let name = v.key.strip_prefix(full_prefix).unwrap().to_string();
-                    HttpResult::Ok(Backup {
-                        name: name.clone(),
-                        last_modify_time: v.last_modified,
-                        details: if load_details {
-                            Some(fetch_backup_details(dfs_ref, &v.key).await?)
-                        } else {
-                            None
-                        },
-                        v1_compat_id: v1_compat.as_ref().map(|(a, _)| *a),
-                        v1_compat_name: v1_compat.map(|(_, b)| b),
+                    let v1 = IncrementalBackupFile::try_from_full_path(&file.key);
+                    let details = if load_details {
+                        Some(fetch_backup_details(dfs_ref, &file.key).await?)
+                    } else {
+                        None
+                    };
+                    HttpResult::Ok(DfsObject {
+                        name: file.key.strip_prefix(full_prefix).unwrap().to_owned(),
+                        last_modified: file.last_modified,
+                        value: BackupInfo::new(details, v1.as_ref()),
                     })
                 });
 
@@ -4517,8 +4587,24 @@ pub mod v1x {
                 .unwrap(),
                 online
             );
+            let raft_log: CreatePackBackupRequest =
+                parse_query("id=2&type=raft_log&keyspace=7&ts=468123456789012345").unwrap();
+            raft_log.validate().unwrap();
+            let task = TaskRequest::PackBackup(raft_log);
+            let saved = serde_json::to_vec(&task).unwrap();
+            assert_eq!(serde_json::from_slice::<TaskRequest>(&saved).unwrap(), task);
             for query in [
                 "id=1&keyspace=ks1",
+                "id=1&type=raft_log&keyspace=7",
+                "id=1&type=raft_log&keyspace=ks1&ts=123",
+                "id=1&type=raft_log&keyspace=16777215&ts=123",
+                "id=1&type=raft_log&keyspace=7&ts=0",
+                "id=1&type=raft_log&keyspace=7&ts=123&backup_name=b.meta",
+                "id=1&type=raft_log&keyspace=7&ts=123&use_bucket=other",
+                "id=1&type=raft_log&keyspace=7&ts=123&use_s3_bucket=other",
+                "id=1&type=raft_log&keyspace=7&ts=123&use_prefix=other",
+                "id=1&type=raft_log&keyspace=7&ts=123&use_endpoint=http://other",
+                "id=1&backup_name=b.meta&keyspace=ks1&ts=123",
                 "id=1&backup_name=b.meta&keyspaces=%5B%22ks1%22,%22ks2%22%5D",
                 "id=1&pack_mode=online_snapshot&keyspace=ks1&backup_name=b.meta",
                 "id=1&pack_mode=online_snapshot&keyspace=ks1&use_prefix=other",
@@ -4862,6 +4948,19 @@ pub mod test_utils {
             .await
         }
 
+        /// Packs the exact source returned by the Raft-log backup query.
+        pub async fn pack_raft_log_backup(
+            &self,
+            id: u64,
+            keyspace_id: u32,
+            backup_ts: u64,
+        ) -> HttpResult<super::v1x::Task> {
+            self.inner.put(
+                format!("api/v1/x/task/pack_backup/{id}?type=raft_log&ts={backup_ts}&keyspace={keyspace_id}"),
+                &DummyRequest {},
+            ).await
+        }
+
         /// Starts an online packed backup for live keyspaces at one timestamp.
         pub async fn online_pack_backup(
             &self,
@@ -4994,7 +5093,7 @@ pub mod test_utils {
             point_in_time: DateTime<Utc>,
         ) -> HttpResult<super::v1x::Backup> {
             let query = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("query", "for-raft-log-pitr")
+                .append_pair("query", "for-pitr-from-raft-log")
                 .append_pair("source_keyspace_id", &source_keyspace_id.to_string())
                 .append_pair("point_in_time", &point_in_time.to_rfc3339())
                 .finish();

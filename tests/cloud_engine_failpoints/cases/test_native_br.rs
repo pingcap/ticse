@@ -510,16 +510,24 @@ fn test_native_br_service() {
         .unwrap();
     info!("backup v1x: {:?}", backup_x);
 
-    let backup_from_v1x = backup_x.try_to_backup_item().unwrap();
-    assert_eq!(Some(backup_from_v1x.id), backup_x.v1_compat_id);
+    let backup_from_v1x = BackupItem::from(
+        backup::IncrementalBackupFile::try_from_full_path(&format!("/backup/{}", backup_x.name))
+            .unwrap(),
+    );
+    assert_eq!(Some(backup_from_v1x.id), backup_x.value.v1_compat_id);
     assert_eq!(backup_v1.id, backup_from_v1x.id);
     assert!(
-        backup_x.details.as_ref().is_some_and(|v| v.backup_ts > 0),
+        backup_x
+            .value
+            .details
+            .as_ref()
+            .is_some_and(|v| v.backup_ts > 0),
         "{:?}",
         backup_x
     );
     assert!(
         backup_x
+            .value
             .details
             .as_ref()
             .is_some_and(|v| { !v.keyspaces.is_empty() }),
@@ -1160,6 +1168,10 @@ fn test_native_br_service_x(
 #[test]
 fn test_worker_schedules_raft_log_backup_from_pd_config() {
     use cloud_worker::native_br::v1x::RestoredRaftLogBackupView;
+    use futures::TryStreamExt;
+    use native_br::raft_log_backup::{
+        BackupMetaRef, BackupStorageExt, EnumerateBackupMetasOptions,
+    };
     use rfstore::store::raft_log_backup::policy::{
         RAFT_LOG_BACKUP_INITIAL_SNAPSHOT_INTERVAL, RAFT_LOG_BACKUP_INTERVAL,
     };
@@ -1221,22 +1233,16 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         Default::default(),
     )
     .unwrap();
-    let manifest_prefix = format!("{}/raft_log_backup/", dfs.get_prefix());
-    let backups = |keyspace: u32| {
-        let prefix = format!("raft_log_backup/k{keyspace:016X}/");
-        dfs.list_objects("", Some(&prefix), None)
+    let backups = |keyspace_id| {
+        runtime
+            .block_on(
+                dfs.enumerate_backup_metas(EnumerateBackupMetasOptions::Keyspace {
+                    keyspace_id,
+                    min_ts: 0,
+                })
+                .try_collect::<Vec<_>>(),
+            )
             .unwrap()
-            .0
-            .into_iter()
-            .filter(|object| object.key.ends_with(".meta"))
-            .map(|object| {
-                object
-                    .key
-                    .strip_prefix(&manifest_prefix)
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>()
     };
     let worker_id = alloc_node_id();
     let keyspace_manager = cluster.keyspace_manager().clone();
@@ -1270,9 +1276,10 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         || !backups(1).is_empty(),
         || "PD policy did not schedule backup".into(),
     );
-    let backup_name = backups(1)[0].clone();
-    let manifest =
-        native_br::raft_log_backup::load_backup_meta(dfs.as_ref(), &backup_name).unwrap();
+    let first = backups(1).remove(0);
+    let manifest = runtime
+        .block_on(dfs.read_backup_meta(&first.value))
+        .unwrap();
     assert_eq!(manifest.safe_ts, 100);
     assert!((manifest.safe_ts..manifest.backup_ts).contains(&truncate_ts.into_inner()));
     assert!(
@@ -1293,11 +1300,11 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     let baseline = runtime
         .block_on(backup_client.backup(2, client.get_ts().into_inner(), false))
         .unwrap();
-    let baseline = baseline.strip_prefix(&manifest_prefix).unwrap();
     let key_for_second_keyspace = i_to_keyspace_key(2);
     let region_id = client.get_region_by_key(&key_for_second_keyspace(0)).id;
-    let snapshot_index = |backup_name: &str| {
-        native_br::raft_log_backup::load_backup_meta(dfs.as_ref(), backup_name)
+    let snapshot_index = |backup: &BackupMetaRef| {
+        runtime
+            .block_on(dfs.read_backup_meta(backup))
             .unwrap()
             .regions
             .iter()
@@ -1307,7 +1314,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
             .get_initial_snapshot()
             .index
     };
-    let baseline_index = snapshot_index(baseline);
+    let baseline_index = snapshot_index(&baseline);
 
     // Flush new data so a scheduled refresh can advance the snapshot index.
     client.put_kv(10..11, key_for_second_keyspace, |_| vec![2; 64]);
@@ -1331,10 +1338,9 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         || backups(2).len() >= 3,
         || "updated PD policy did not schedule two backups".into(),
     );
-    let mut backup_names = backups(2);
-    backup_names.sort_unstable();
-    assert_eq!(snapshot_index(&backup_names[1]), baseline_index);
-    assert!(snapshot_index(&backup_names[2]) > baseline_index);
+    let checkpoints = backups(2);
+    assert_eq!(snapshot_index(&checkpoints[1].value), baseline_index);
+    assert!(snapshot_index(&checkpoints[2].value) > baseline_index);
     assert_eq!(backups(1), removed_backups);
 
     // Disabling backup releases the worker's GC barrier. A higher service safe
@@ -1373,12 +1379,14 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     let mut uncovered = manifest.clone();
     uncovered.backup_ts = too_new_safe_ts;
     uncovered.safe_ts = too_new_safe_ts;
-    let uncovered_name = format!("k{:016X}/{too_new_safe_ts:016X}.meta", 1);
-    let path = format!("{manifest_prefix}{uncovered_name}");
-    let data = Bytes::from(protobuf::Message::write_to_bytes(&uncovered).unwrap());
-    runtime
-        .block_on(dfs.put_object(path.clone(), data, path))
+    let uncovered = runtime
+        .block_on(dfs.write_backup_meta(1, &uncovered))
         .unwrap();
+
+    // The selected backup includes one write beyond the lookup cutoff.
+    let mut packed_expected = client.dump_ref_store();
+    packed_expected.retain(|key, _| ApiV2::get_u32_keyspace_id_by_key(key) == Some(1));
+    packed_expected.rewrite_keyspace_prefix(4);
 
     // Select a manifest by time and restore the exact state at the cutoff.
     client.put_kv(0..10, i_to_keyspace_key(1), |_| vec![9; 64]);
@@ -1392,10 +1400,94 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     let backup = runtime
         .block_on(br_client.get_raft_log_backup_for_pitr(1, point_in_time))
         .unwrap();
-    assert_eq!(backup.name, backup_name);
-    let details = backup.details.unwrap();
+    assert_eq!(backup.name, first.value.to_string());
+    let json = serde_json::to_value(&backup).unwrap();
+    assert_eq!(json["name"], first.name);
+    assert_eq!(json["last_modify_time"], first.last_modified);
+    assert!(json.get("last_modified").is_none());
+    assert_eq!(json["details"]["backup_ts"], manifest.backup_ts);
+    assert!(json.get("value").is_none());
+    // A valid name for another keyspace must be rejected before task creation.
+    let mismatch = runtime
+        .block_on(br_client.restore_raft_log_backup(1, 2, "ks5", &backup.name, None))
+        .unwrap_err();
+    assert!(matches!(
+        mismatch,
+        security::HttpClientError::Http(http::StatusCode::BAD_REQUEST, _)
+    ));
+    let details = backup.value.details.unwrap();
     assert_eq!(details.safe_ts, manifest.safe_ts);
     assert_eq!(details.backup_ts, manifest.backup_ts);
+
+    // Pack using only the query response, after the live keyspace has changed.
+    let [source] = details.keyspaces.as_slice() else {
+        panic!("expected exactly one Raft-log source");
+    };
+    runtime
+        .block_on(br_client.pack_raft_log_backup(3, source.keyspace_id, details.backup_ts))
+        .unwrap();
+    let packed = wait.must_wait_result(
+        || {
+            let task = runtime.block_on(br_client.get_task_status(3)).unwrap();
+            match task.state() {
+                TaskState::Done { info } => {
+                    Ok(serde_json::from_value::<PackedBackupView>(info.clone()).unwrap())
+                }
+                TaskState::Error { .. } => panic!("{:?}", task),
+                state => Err(state.state_string()),
+            }
+        },
+        || "Raft-log pack did not finish".into(),
+    );
+    assert_eq!(packed.keyspace_id, 1);
+    assert_eq!(packed.backup_ts, details.backup_ts);
+    assert_eq!(packed.safe_ts, details.safe_ts);
+
+    // Canonical files must be protected by DFS GC and directly restorable.
+    let report = runtime.block_on(br_client.verify_dfs_gc()).unwrap();
+    assert!(report.passed);
+    assert!(report.packed_backup_referenced_files > 0);
+    assert!(
+        runtime
+            .block_on(br_client.list_packed_backups(&[], 0))
+            .unwrap()
+            .data
+            .is_empty()
+    );
+
+    // Packed restore must include the write after the lookup cutoff.
+    runtime
+        .block_on(br_client.restore_packed_backup(4, &packed.path, "ks4", None))
+        .unwrap();
+    wait.must_wait(
+        || {
+            let task = runtime.block_on(br_client.get_task_status(4)).unwrap();
+            assert!(
+                !matches!(task.state(), TaskState::Error { .. }),
+                "{:?}",
+                task
+            );
+            if !task.state().is_done() {
+                return false;
+            }
+            let history = serde_json::to_string(&task).unwrap();
+            assert!(!history.contains("AllocateNewIds"), "{}", history);
+            assert!(!history.contains("MoveTableFiles"), "{}", history);
+            true
+        },
+        || "packed Raft-log restore did not finish".into(),
+    );
+    let mut scan_client = runtime.block_on(cluster.new_txn_client());
+    let start = ApiV2::get_keyspace_prefix_by_id(4);
+    let end = ApiV2::get_keyspace_prefix_by_id(5);
+    assert_eq!(
+        runtime
+            .block_on(scan_client.verify_data_by_scan(&packed_expected, Some((&start, &end))))
+            .unwrap(),
+        11
+    );
+
+    // Direct Raft-log restore still applies the earlier PiTR cutoff.
     runtime
         .block_on(br_client.restore_raft_log_backup(1, 1, "ks5", &backup.name, Some(point_in_time)))
         .unwrap();
@@ -1416,7 +1508,6 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
     assert_eq!(restored.source_keyspace_id, 1);
     assert_eq!(restored.target_keyspace_id, 5);
     assert_eq!(restored.point_in_time, point_in_time);
-    let mut scan_client = runtime.block_on(cluster.new_txn_client());
     let start = ApiV2::get_keyspace_prefix_by_id(5);
     let end = ApiV2::get_keyspace_prefix_by_id(6);
     assert_eq!(
@@ -1446,7 +1537,7 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
             2,
             1,
             "ks5",
-            &uncovered_name,
+            &uncovered.to_string(),
             Some(point_in_time),
         ))
         .unwrap();
@@ -1479,8 +1570,9 @@ fn test_worker_schedules_raft_log_backup_from_pd_config() {
         || !backups(3).is_empty(),
         || "PD policy did not schedule backup with independent TSO groups".into(),
     );
-    let manifest =
-        native_br::raft_log_backup::load_backup_meta(dfs.as_ref(), &backups(3)[0]).unwrap();
+    let manifest = runtime
+        .block_on(dfs.read_backup_meta(&backups(3)[0].value))
+        .unwrap();
     // GetMinTS allocates one timestamp from each group before taking the minimum.
     assert_eq!(manifest.backup_ts, slow_ts + 1);
     worker.shutdown();

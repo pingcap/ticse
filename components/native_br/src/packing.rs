@@ -47,9 +47,10 @@ use crate::{
     Result,
     archive::ArchiveReader,
     backup::packed_backup_prefixed,
-    common::{PACKED_META_NAME_FORMAT, TableFile},
+    common::{PACKED_META_NAME_FORMAT, TableFile, collect_snapshot_file_refs},
     error::Error,
     limiter::{ByteLimiter, TABLE_SIZE_MULTIPLIER},
+    raft_log_backup::{self, BackupMetaRef, ResolvedBackupMeta},
     restore::RestoreConfig,
     restore_keyspace::{
         self, BackupCluster, BackupClusterOptions, OnlinePackSnapshotShard, ReportRestoreStepTrait,
@@ -262,27 +263,45 @@ pub(crate) fn materialize_online_pack(
         master_key,
         deadline,
     )?;
-    let resolved_ts = runtime.block_on(cluster.prepare_pack(
-        Some(deadline),
-        config.timeout_wait_flush.0,
-        reporter,
-    ))?;
     let mut packed = PackedBackup::new();
     packed.set_cluster_id(cluster_id);
     packed.set_backup_ts(backup_ts);
     // Online exports promise one point in time, not historical PiTR coverage.
     packed.set_safe_ts(backup_ts);
-    packed.set_resolved_ts(resolved_ts.into_inner());
     packed.set_keyspace_id(keyspace.get_id());
     packed.set_keyspace_name(keyspace.name.clone());
     packed.set_keyspace_meta(box_try!(keyspace.write_to_bytes()));
+    runtime.block_on(finish_online_pack(
+        &mut cluster,
+        packed,
+        dfs.as_ref(),
+        config.timeout_wait_flush.0,
+        reporter,
+        Some(deadline),
+    ))
+}
+
+/// Both live captures and replayed Raft-log backups use canonical DFS paths
+/// and online PD file IDs. The caller excludes DFS GC through publication.
+async fn finish_online_pack(
+    cluster: &mut BackupCluster,
+    mut packed: PackedBackup,
+    dfs: &dyn Dfs,
+    flush_timeout: Duration,
+    reporter: &dyn ReportPackBackupStepTrait,
+    deadline: Option<RestoreDeadline>,
+) -> Result<PackedBackup> {
+    let resolved_ts = cluster
+        .prepare_pack(deadline, flush_timeout, reporter)
+        .await?;
+    packed.set_resolved_ts(resolved_ts.into_inner());
     packed.set_engine_size(cluster.get_kvengine().size());
     packed.set_content_bucket(dfs.get_storage_name());
     for shard in cluster.shards.values() {
         packed.mut_shards().push(shard.meta.to_change_set());
     }
     let (files, keyspace_size) =
-        collect_online_pack_files(cluster.get_all_shard_files(None, None), dfs.as_ref());
+        collect_online_pack_files(cluster.get_all_shard_files(None, None), dfs);
     packed.set_content_file_refs(files.into());
     packed.set_keyspace_size(keyspace_size);
     Ok(packed)
@@ -308,6 +327,80 @@ pub fn pack_backup_with_cfg(
         copyable_path: path,
         packed_content: content,
     })
+}
+
+/// Packs the exact Raft-log manifest selected by a backup query. Call from a
+/// blocking thread with the local cluster's PD and DFS, holding the pack GC
+/// guard.
+pub fn pack_raft_log_backup<R: ReportPackBackupStepTrait + ReportRestoreStepTrait>(
+    context: raft_log_backup::RestoreContext,
+    source: &BackupMetaRef,
+    data_dir: &Path,
+    runtime: &tokio::runtime::Runtime,
+    reporter: &R,
+) -> Result<(String, PackedBackup)> {
+    let dfs = context.dfs.as_ref();
+    let keyspace_id = source.keyspace_id;
+    let backup_ts = source.backup_ts;
+    let backup = runtime.block_on(ResolvedBackupMeta::load(
+        dfs,
+        source,
+        context.config.restore_raft_log_concurrency,
+    ))?;
+    if backup.cluster_id != context.pd_client.get_cluster_id()? {
+        return Err(Error::Incompatible(format!(
+            "Raft-log manifest {source} belongs to another cluster"
+        )));
+    }
+    if !backup.can_restore_to(backup_ts) {
+        return Err(Error::Incompatible(format!(
+            "Raft-log manifest {source} has unexpected timestamp range {}..={}",
+            backup.safe_ts, backup.backup_ts
+        )));
+    }
+
+    // Raft-log manifests identify the keyspace by ID and carry no PD metadata.
+    let mut header = PackedBackup::new();
+    header.set_cluster_id(backup.cluster_id);
+    header.set_keyspace_id(keyspace_id);
+    header.set_backup_ts(backup_ts);
+    header.set_safe_ts(backup.safe_ts);
+    let work_dir = box_try!(
+        TempDirBuilder::new()
+            .prefix(WORKING_PATH_PREFIX)
+            .tempdir_in(data_dir)
+    );
+    ReportPackBackupStepTrait::report_step(reporter, PackBackupStep::CreateAdHocKvEngine);
+    let mut cluster = BackupCluster::of_raft_log_backup(
+        backup,
+        keyspace_id,
+        keyspace_id,
+        work_dir.path().to_owned(),
+        backup_ts,
+        &context,
+        runtime,
+        reporter,
+    )?;
+    let packed = runtime.block_on(finish_online_pack(
+        &mut cluster,
+        header,
+        dfs,
+        context.config.timeout_wait_flush.0,
+        reporter,
+        None,
+    ))?;
+
+    // DFS GC scans the online prefix. A historical TSO must stay out of the
+    // live snapshot catalog, whose incremental frontier may already be newer.
+    let path = packed_backup_prefixed(
+        &dfs.get_prefix(),
+        &format!(
+            "online/raft_log/{keyspace_id}/{backup_ts:020}-{}.packed.meta",
+            Uuid::new_v4()
+        ),
+    );
+    ReportPackBackupStepTrait::report_step(reporter, PackBackupStep::CreateMeta);
+    runtime.block_on(publish_pack(dfs, path, packed))
 }
 
 pub struct PackEnv {
@@ -536,18 +629,19 @@ impl PackContext {
     pub async fn execute(&mut self, save_to: &str) -> Result<(String, PackedBackup)> {
         let manifest = self.create_pack().await?;
         let output_path = self.packed_backup_path(save_to);
-        let json_content = protobuf::Message::write_to_bytes(&manifest).unwrap();
-        self.dfs
-            .base_fs()
-            .put_object(
-                output_path.clone(),
-                json_content.into(),
-                output_path.clone(),
-            )
-            .await?;
-        let abs_output_path = format!("{}/{}", self.dfs.base_fs().get_storage_name(), output_path);
-        Ok((abs_output_path, manifest))
+        publish_pack(self.dfs.base_fs().as_ref(), output_path, manifest).await
     }
+}
+
+async fn publish_pack(
+    dfs: &dyn Dfs,
+    path: String,
+    manifest: PackedBackup,
+) -> Result<(String, PackedBackup)> {
+    let data = box_try!(manifest.write_to_bytes());
+    let absolute_path = format!("{}/{}", dfs.get_storage_name(), path);
+    dfs.put_object(path.clone(), data.into(), path).await?;
+    Ok((absolute_path, manifest))
 }
 
 pub struct MigratePackEnv {
@@ -725,87 +819,6 @@ pub fn can_restore_without_unpack(packed: &PackedBackup, cluster_id: u64, dfs: &
         required.remove(&(ftype, file.file_id));
     }
     required.is_empty()
-}
-
-// Keep file-type coverage aligned with BackupCluster::get_shard_files while
-// borrowing snapshot metadata and avoiding per-shard file lists.
-fn collect_snapshot_file_refs(
-    snapshot: &kvenginepb::Snapshot,
-    required: &mut HashSet<(FileType, u64)>,
-) -> bool {
-    required.extend(
-        snapshot
-            .get_l0_creates()
-            .iter()
-            .map(|file| (FileType::Sst, file.id))
-            .chain(
-                snapshot
-                    .get_table_creates()
-                    .iter()
-                    .map(|file| (FileType::Sst, file.id)),
-            ),
-    );
-    required.extend(
-        snapshot
-            .get_blob_creates()
-            .iter()
-            .map(|file| (FileType::Blob, file.id)),
-    );
-    required.extend(
-        snapshot
-            .get_columnar_creates()
-            .iter()
-            .map(|file| (FileType::Columnar, file.id)),
-    );
-    required.extend(snapshot.get_vector_indexes().iter().flat_map(|index| {
-        index
-            .get_files()
-            .iter()
-            .map(|file| (FileType::VectorIndex, file.id))
-    }));
-    required.extend(
-        snapshot
-            .get_fts_l0_files()
-            .iter()
-            .chain(snapshot.get_fts_l1_files())
-            .map(|file| (FileType::FtsPackedFile, file.id)),
-    );
-    required.extend(
-        snapshot
-            .get_fts_l2_files()
-            .iter()
-            .map(|file| (FileType::FtsDedicatedFile, file.id)),
-    );
-    let schema_id = snapshot.get_schema_meta().get_file_id();
-    if schema_id > 0 {
-        required.insert((FileType::Schema, schema_id));
-    }
-
-    let properties = snapshot.get_properties();
-    if properties.get_keys().len() != properties.get_values().len() {
-        return false;
-    }
-    // Properties::apply_pb keeps the last value of a repeated key. Borrow that
-    // value directly instead of copying all shard properties into a map.
-    if let Some(index) = properties
-        .get_keys()
-        .iter()
-        .rposition(|key| key == TXN_FILE_REF)
-    {
-        let mut txn_refs = kvenginepb::TxnFileRefs::new();
-        if txn_refs
-            .merge_from_bytes(&properties.get_values()[index])
-            .is_err()
-        {
-            return false;
-        }
-        required.extend(txn_refs.get_txn_file_refs().iter().flat_map(|txn| {
-            txn.get_chunk_ids()
-                .iter()
-                .map(|&id| (FileType::TxnChunk, id))
-        }));
-    }
-    true
 }
 
 /// Validates shard-local derived-index worklists before restoring or copying

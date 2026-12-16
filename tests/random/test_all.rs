@@ -930,6 +930,7 @@ struct WorkloadStats {
     backup_tolerated_err_count: usize,
     raft_log_backup_count: usize,
     raft_log_backup_restore_count: usize,
+    raft_log_backup_packed_restore_count: usize,
     raft_log_backup_snapshot_counts: BTreeMap<&'static str, u64>,
     restore_count: usize,
     online_snapshot_restore_count: usize,
@@ -960,6 +961,8 @@ impl WorkloadStats {
         let backup_tolerated_err_count = BACKUP_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
         let raft_log_backup_count = RAFT_LOG_BACKUP_COUNTER.load(Ordering::SeqCst);
         let raft_log_backup_restore_count = RAFT_LOG_BACKUP_RESTORE_COUNTER.load(Ordering::SeqCst);
+        let raft_log_backup_packed_restore_count =
+            RAFT_LOG_BACKUP_PACKED_RESTORE_COUNTER.load(Ordering::SeqCst);
         let raft_log_backup_snapshot_counts =
             ["initial", "state_reset", "log_gc", "forced_refresh"]
                 .iter()
@@ -1013,6 +1016,7 @@ impl WorkloadStats {
             backup_tolerated_err_count,
             raft_log_backup_count,
             raft_log_backup_restore_count,
+            raft_log_backup_packed_restore_count,
             raft_log_backup_snapshot_counts,
             restore_count,
             online_snapshot_restore_count,

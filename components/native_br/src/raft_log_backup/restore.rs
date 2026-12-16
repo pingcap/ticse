@@ -22,7 +22,7 @@ use kvengine::dfs::Dfs;
 use pd_client::{PdClient, pd_control::PdControl};
 use tokio::runtime::Runtime;
 
-use super::ResolvedBackupMeta;
+use super::{BackupMetaRef, ResolvedBackupMeta};
 use crate::{
     error::{Error, Result},
     limiter::ThroughputLimiter,
@@ -51,15 +51,15 @@ pub struct RestoreContext {
 /// The shared restore engine keeps replayed memtables available until native
 /// BR resolves locks and flushes the resulting data.
 pub fn restore_keyspace(
-    keyspace_id: u32,
+    source: &BackupMetaRef,
     target_keyspace_id: u32,
-    backup_name: &str,
     truncate_ts: Option<u64>,
     working_path: PathBuf,
     context: RestoreContext,
     runtime: &Runtime,
     reporter: Arc<dyn ReportRestoreStepTrait>,
 ) -> Result<RestoredKeyspace> {
+    let keyspace_id = source.keyspace_id;
     if target_keyspace_id != keyspace_id
         && (ApiV2::is_default_keyspace(keyspace_id)
             || ApiV2::is_default_keyspace(target_keyspace_id))
@@ -72,17 +72,24 @@ pub fn restore_keyspace(
     reporter.report_step(RestoreStep::LoadBackupMeta);
     let backup = runtime.block_on(ResolvedBackupMeta::load(
         context.dfs.as_ref(),
-        backup_name,
-        keyspace_id,
-        truncate_ts,
+        source,
         context.config.restore_raft_log_concurrency,
     ))?;
+    let truncate_ts = truncate_ts.unwrap_or(backup.backup_ts);
+    if !backup.can_restore_to(truncate_ts) {
+        return Err(Error::PitrTsError(
+            truncate_ts,
+            backup.safe_ts,
+            backup.backup_ts,
+        ));
+    }
     reporter.report_step(RestoreStep::ReplayRaftLogBackup);
     let mut cluster = BackupCluster::of_raft_log_backup(
         backup,
         keyspace_id,
         target_keyspace_id,
         working_path,
+        truncate_ts,
         &context,
         runtime,
         reporter.as_ref(),
@@ -197,14 +204,16 @@ mod tests {
         let truncate_ts = 30;
         meta.backup_ts = truncate_ts;
         let resolved = rt
-            .block_on(ResolvedBackupMeta::resolve(
-                dfs.as_ref(),
-                meta,
-                None,
-                concurrency,
-            ))
+            .block_on(ResolvedBackupMeta::resolve(dfs.as_ref(), meta, concurrency))
             .unwrap();
-        let restored = Replay::run(resolved, engine.engine.clone(), concurrency, &rt).unwrap();
+        let restored = Replay::run(
+            resolved,
+            engine.engine.clone(),
+            truncate_ts,
+            concurrency,
+            &rt,
+        )
+        .unwrap();
 
         // The resolver needs the original encoded Region bounds.
         let getter = RegionMetaGetter {

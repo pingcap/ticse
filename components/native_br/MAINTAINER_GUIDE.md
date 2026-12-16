@@ -378,11 +378,17 @@ legacy ID and name fields.
 Bulk metadata lookup for descriptive listing skips records that cannot be
 parsed and returns their count; exact-target lookup remains fail-closed.
 
-Offline file IDs come from a local TSO. New KVEngine files are written to the
+Lightweight pack file IDs come from a local TSO. New KVEngine files are written to the
 `new_tables` overlay, leaving source backup objects unchanged. For normal
 backups, packing disables online WAL fallback and aborts before publishing the
 manifest when DFS does not cover the backup offset. Archive-backed packing
 relies on the archive index's completeness invariant.
+
+Raft-log packing selects an exact keyspace ID and backup TSO. It reuses
+`BackupCluster::of_raft_log_backup` and the online pack lock resolution and
+flush path, allocating file IDs through live PD in the cluster DFS namespace.
+`packed_backup/online/raft_log/` protects canonical files through scheduled
+GC without adding historical timestamps to the live snapshot catalog.
 
 Unpacking allocates new physical IDs for blob files as well as SSTs. Snapshot
 `blob_id_map` preserves the IDs embedded in SST references and composes directly
@@ -783,17 +789,12 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
   would change restore semantics.
 - Replay needs a fresh WAL on each attempt. Keep it on the restore volume so
   concurrent jobs cannot fill the node's system temporary directory.
-- [Reference collection](src/raft_log_backup/stats.rs) keeps one inclusive replay
-  envelope per Region across the backup set. It conservatively retains exports
-  between disjoint intervals; rare holes justify this precision tradeoff and
-  keep selection simple and independent of the replay path.
-  Snapshots sharing a Region, epoch and index may name different physical files,
-  so that identity only deduplicates statistics. Restore owns continuity and
-  content validation separately from reference inventory. Keep reference evaluation
-  independent of statistics and DFS scheduling: callers need to choose metadata
-  sources and execution policy independently. Segment-backed snapshots retain
-  their selected segment and physical files even when no log replay is needed;
-  unselected snapshot entries in the same segment add no file references.
+- [GC reference collection](src/raft_log_backup/references.rs) retains every
+  segment metadata object at or above the oldest snapshot segment ID across
+  retained manifests. Each retained object protects all its data segments
+  regardless of their IDs or replay overlap.
+  Only manifest-selected snapshot ordinals contribute snapshot files, including
+  their parent chains. Callers own metadata I/O and concurrency.
 - Manifest construction validates only that selected Region states form one
   exact, gap-free keyspace tree. It must not read segments or add per-Region
   content preflight checks unless a concrete end-to-end failure can violate the
@@ -826,8 +827,8 @@ Raft-log replay uses the same engine as native BR lock resolution and flush
 - Exported-log state stays in the replay adapter. Online snapshots retain their
   captured Region metadata and memtables; `is_online_snapshot` gates source-voter
   placement, required scheduling guards, and target epoch fences.
-- The Raft-log backup timestamp is the default MVCC cutoff. Replay and archive
-  inventory end at `nop_after_index`, which equals `exported_index` for
+- The Raft-log backup timestamp is the default MVCC cutoff. Replay ends
+  at `nop_after_index`, which equals `exported_index` for
   Regions with an empty no-op suffix. An initial snapshot at or beyond this
   boundary can be restored directly. Lock resolution, flush, region alignment,
   snapshot delivery, and retained-file handling are shared with native BR.

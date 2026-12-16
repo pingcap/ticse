@@ -177,7 +177,11 @@ pub(crate) fn load_kv_engine_shards(
 }
 
 fn build_packed_restore_table_filter(shards_need_truncate: HashSet<u64>) -> LoadTableFilterFn {
-    Arc::new(move |shard_id, _: &_| shards_need_truncate.contains(&shard_id))
+    // BackupSchemaReader can access shards that need no truncation, and
+    // load_unloaded_tables cannot load schema files.
+    Arc::new(move |shard_id, table| {
+        table.is_schema_file() || shards_need_truncate.contains(&shard_id)
+    })
 }
 
 fn build_lock_resolving_restore_table_filter(
@@ -2944,6 +2948,7 @@ impl BackupCluster {
         keyspace_id: u32,
         target_keyspace_id: u32,
         path: PathBuf,
+        truncate_ts: u64,
         context: &RaftLogRestoreContext,
         runtime: &Runtime,
         reporter: &dyn ReportRestoreStepTrait,
@@ -2957,7 +2962,7 @@ impl BackupCluster {
             context.dfs.clone(),
             context.config.clone(),
             target_keyspace_id,
-            backup.truncate_ts,
+            truncate_ts,
             context.master_key.clone(),
         )?;
         let store_id = SNAPSHOT_RESTORE_STORE_ID;
@@ -2966,6 +2971,7 @@ impl BackupCluster {
         let shards = Replay::run(
             backup,
             cluster.get_kvengine(),
+            truncate_ts,
             context.config.restore_raft_log_concurrency,
             runtime,
         )?;
@@ -7833,6 +7839,45 @@ mod tests {
         .unwrap();
 
         assert_eq!(cluster.get_master_key().export(), injected.export());
+    }
+
+    #[test]
+    fn test_packed_restore_reads_schema_on_shard_without_truncation() {
+        test_util::init_log_for_test();
+        let mut packed = new_test_packed_backup(1);
+        // The shard has no rows to truncate, but the backup carries a schema
+        // file newer than the schema visible at the restore timestamp.
+        let schema = packed.mut_shards()[0].mut_snapshot().mut_schema_meta();
+        schema.set_file_id(10);
+        schema.set_version(1);
+        let dfs = Arc::new(dfs::InMemFs::new());
+        dfs.get_runtime()
+            .block_on(dfs.create(
+                10,
+                build_schema_file(1, 1, vec![], 0).into(),
+                dfs::Options::default().with_type(FileType::Schema),
+            ))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cluster = BackupCluster::of_packed(
+            &packed,
+            dir.path().to_owned(),
+            Arc::new(MockPdClient),
+            None,
+            dfs.clone(),
+            RestoreConfig::default(),
+            2,
+            packed.safe_ts,
+            None,
+        )
+        .unwrap();
+
+        cluster
+            .prepare_schema_at_truncate_ts(dfs.get_runtime())
+            .unwrap();
+        let restored = cluster.restored_schema.as_ref().unwrap();
+        assert_eq!(restored.version, 0);
+        assert!(restored.target_file.is_none());
     }
 
     #[test]

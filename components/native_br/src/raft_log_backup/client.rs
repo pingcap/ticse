@@ -20,17 +20,15 @@ use kvproto::{errorpb, metapb::Store};
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use protobuf::Message;
 use rfenginepb::{
-    RaftLogBackupResponse, RegionMeta, RegionMetaResult_oneof_result as RegionResult,
+    RaftLogBackupMeta, RaftLogBackupResponse, RegionMeta,
+    RegionMetaResult_oneof_result as RegionResult,
 };
 use rfstore::store::raft_log_backup::exporting;
 use security::{HttpClient, SecurityManager};
 use slog_global::{info, warn};
 use tikv_util::time::Instant;
 
-use super::{
-    keyspace_region_range,
-    manifest::{backup_file_full_path, backup_name, build_backup_meta},
-};
+use super::{BackupMetaRef, BackupStorageExt, keyspace_region_range};
 use crate::{
     backup::{BACKUP_TS_TTL_DEFAULT, BACKUP_TS_WAIT_TIMEOUT_DEFAULT},
     error::{Error, Result},
@@ -103,9 +101,9 @@ impl RaftLogBackupClient {
         })
     }
 
-    /// Collects a complete keyspace checkpoint and publishes its manifest.
-    /// The caller selects the backup timestamp and owns GC protection for
-    /// continuity between backups. The manifest records the
+    /// Publishes a complete keyspace checkpoint and returns its manifest
+    /// reference. The caller selects the backup timestamp and owns GC
+    /// protection for continuity between backups. The manifest records the
     /// effective GC boundary observed after capture as `safe_ts`.
     /// The force option refreshes snapshots from durable metadata without
     /// forcing a data flush; already covered snapshot indexes are reused.
@@ -114,7 +112,7 @@ impl RaftLogBackupClient {
         keyspace_id: u32,
         backup_ts: u64,
         force_generate_initial_snapshot: bool,
-    ) -> Result<String> {
+    ) -> Result<BackupMetaRef> {
         let begin = Instant::now();
         let regions = self
             .load_log_backup_state_for(
@@ -128,15 +126,15 @@ impl RaftLogBackupClient {
         // Read after capture: even if GC protection expired during an outage,
         // the manifest must not promise history that GC could have removed.
         let safe_ts = self.keyspace_gc_safe_point(keyspace_id).await?;
-        let backup_key = self
+        let backup = self
             .publish_backup_meta(backup_ts, safe_ts, regions, keyspace_id)
             .await?;
         info!("raft-log backup done";
             "cluster_id" => self.cluster_id,
             "keyspace_id" => keyspace_id, "backup_ts" => backup_ts,
             "force_generate_initial_snapshot" => force_generate_initial_snapshot,
-            "path" => &backup_key, "takes" => ?begin.saturating_elapsed());
-        Ok(backup_key)
+            "takes" => ?begin.saturating_elapsed());
+        Ok(backup)
     }
 
     /// Reads the effective GC boundary, including inherited cluster-level
@@ -169,8 +167,17 @@ impl RaftLogBackupClient {
         safe_ts: u64,
         regions: Vec<RegionMeta>,
         keyspace_id: u32,
-    ) -> Result<String> {
-        let meta = build_backup_meta(regions, self.cluster_id, backup_ts, safe_ts)?;
+    ) -> Result<BackupMetaRef> {
+        if safe_ts > backup_ts {
+            return Err(Error::TsError(safe_ts, backup_ts));
+        }
+        let mut meta = RaftLogBackupMeta::new();
+        meta.version = RaftLogBackupMeta::VERSION;
+        meta.cluster_id = self.cluster_id;
+        meta.backup_ts = backup_ts;
+        meta.safe_ts = safe_ts;
+        meta.set_regions(regions.into());
+
         let first_region = &meta.regions[0];
         let first_state = first_region.get_state();
         let mut min_exported_index = first_state.exported_index;
@@ -180,11 +187,7 @@ impl RaftLogBackupClient {
             min_exported_index = min_exported_index.min(state.exported_index);
             max_exported_index = max_exported_index.max(state.exported_index);
         }
-        let key =
-            backup_file_full_path(&self.dfs.get_prefix(), &backup_name(backup_ts, keyspace_id));
-        let data = Bytes::from(meta.write_to_bytes().unwrap());
-        let manifest_size = data.len();
-        self.dfs.put_object(key.clone(), data, key.clone()).await?;
+        let backup = self.dfs.write_backup_meta(keyspace_id, &meta).await?;
         let regions_with_missing_commit_record = meta
             .regions
             .iter()
@@ -193,18 +196,17 @@ impl RaftLogBackupClient {
         if !regions_with_missing_commit_record.is_empty() {
             NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD.inc();
             warn!("raft-log backup: has missing commit record";
-                "backup" => &key, "regions" => ?regions_with_missing_commit_record);
+                "backup" => %backup, "regions" => ?regions_with_missing_commit_record);
         }
         info!("published raft-log backup meta";
-            "path" => &key,
             "keyspace_id" => keyspace_id,
             "backup_ts" => backup_ts,
             "safe_ts" => safe_ts,
             "selected_region_count" => meta.regions.len(),
             "min_exported_index" => min_exported_index,
             "max_exported_index" => max_exported_index,
-            "manifest_size" => manifest_size);
-        Ok(key)
+            "manifest_size" => meta.get_cached_size());
+        Ok(backup)
     }
 }
 
@@ -291,7 +293,7 @@ impl RaftLogBackupClient {
         opts: BackupOptions,
     ) -> Result<Vec<RegionMeta>> {
         let (start, end) = keyspace_region_range(keyspace);
-        let keyspace_range = start..end;
+        let keyspace_range = Bytes::from(start.into_encoded())..Bytes::from(end.into_encoded());
         // A wrapped keyspace prefix must not look like complete empty coverage.
         if keyspace_range.is_empty() {
             return Err(Error::RangeRequestFailed(format!(
@@ -311,7 +313,7 @@ impl RaftLogBackupClient {
                     .map(|store| {
                         let request = self
                             .http_client
-                            .request(opts.build_request(self, store, &missing));
+                            .request(self.backup_range_request(&opts, store, &missing));
                         let request = tokio::time::timeout(config.request_timeout, request);
                         async move {
                             request.await.map_err(|error| {
@@ -356,27 +358,53 @@ struct BackupOptions {
     force_generate_initial_snapshot: bool,
 }
 
-impl BackupOptions {
+/// Retryable failures yield an empty message so uncovered ranges are retried.
+async fn succeed<T: Message>(req: http::Response<hyper::Body>) -> Result<T> {
+    let status = req.status();
+    if status.is_server_error()
+        || status == http::StatusCode::TOO_MANY_REQUESTS
+        || status == http::StatusCode::REQUEST_TIMEOUT
+    {
+        warn!("raft-log backup HTTP request failed"; "status" => %status);
+        return Ok(T::new());
+    }
+    let body = match hyper::body::to_bytes(req.into_body()).await {
+        Ok(body) => body,
+        Err(error) => {
+            warn!("raft-log backup response read failed"; "error" => ?error);
+            return Ok(T::new());
+        }
+    };
+    if !status.is_success() {
+        return Err(Error::HttpError(
+            status,
+            String::from_utf8_lossy(&body).into_owned(),
+        ));
+    }
+    protobuf::parse_from_bytes::<T>(&body)
+        .map_err(|error| Error::RangeRequestFailed(error.to_string()))
+}
+
+impl RaftLogBackupClient {
     /// Builds the Store HTTP request for these backup ranges.
-    /// TODO: move it to `RaftLogBackupClient`
-    fn build_request(
+    fn backup_range_request(
         &self,
-        client: &RaftLogBackupClient,
+        opts: &BackupOptions,
         store: &Store,
         ranges: &[Range<Bytes>],
     ) -> http::Request<hyper::Body> {
         let backup_range = exporting::BackupRange {
-            cluster_id: client.cluster_id,
+            cluster_id: self.cluster_id,
             ranges: ranges
                 .iter()
                 .map(|range| (range.start.clone(), range.end.clone()))
                 .collect(),
-            force_generate_initial_snapshot: self.force_generate_initial_snapshot,
-            backup_ts: client.config.check_backup_ts.then_some(self.backup_ts),
-            backup_ts_wait_secs: Some(client.config.backup_ts_wait_timeout.as_secs()),
-            backup_ts_ttl_secs: Some(client.config.backup_ts_ttl.as_secs()),
+            force_generate_initial_snapshot: opts.force_generate_initial_snapshot,
+            backup_ts: self.config.check_backup_ts.then_some(opts.backup_ts),
+            backup_ts_wait_secs: Some(self.config.backup_ts_wait_timeout.as_secs()),
+            backup_ts_ttl_secs: Some(self.config.backup_ts_ttl.as_secs()),
         };
-        let uri = client
+        let uri = self
             .security_mgr
             .build_uri(format!("{}/raft-log-backup/backup", store.status_address))
             .unwrap();
@@ -385,9 +413,7 @@ impl BackupOptions {
             .body(hyper::Body::from(body))
             .unwrap()
     }
-}
 
-impl RaftLogBackupClient {
     /// Merges complete Region captures from one Store's HTTP response.
     /// Retryable HTTP and preparation failures leave coverage missing.
     async fn handle_response(
@@ -395,29 +421,7 @@ impl RaftLogBackupClient {
         keyspace_range: &Range<Bytes>,
         regions: &mut RegionTree<RegionMeta>,
     ) -> Result<()> {
-        let status = response.status();
-        if status.is_server_error()
-            || status == http::StatusCode::TOO_MANY_REQUESTS
-            || status == http::StatusCode::REQUEST_TIMEOUT
-        {
-            warn!("raft-log backup HTTP request failed"; "status" => %status);
-            return Ok(());
-        }
-        let body = match hyper::body::to_bytes(response.into_body()).await {
-            Ok(body) => body,
-            Err(error) => {
-                warn!("raft-log backup response read failed"; "error" => ?error);
-                return Ok(());
-            }
-        };
-        if !status.is_success() {
-            return Err(Error::HttpError(
-                status,
-                String::from_utf8_lossy(&body).into_owned(),
-            ));
-        }
-        let response = protobuf::parse_from_bytes::<RaftLogBackupResponse>(&body)
-            .map_err(|error| Error::RangeRequestFailed(error.to_string()))?;
+        let response = succeed::<RaftLogBackupResponse>(response).await?;
         for result in response.results.into_iter() {
             match result.result {
                 Some(RegionResult::RegionMeta(region)) => {

@@ -1208,8 +1208,13 @@ The key correctness points are in the restore state machine.
   task API. The source keyspace is selected by ID because these
   manifests retain Region identities rather than PD keyspace-name metadata.
   Restore requires `backup_name` and accepts an optional `point_in_time`.
-  `GET /api/v1/x/backup` with `query=for-raft-log-pitr`, `source_keyspace_id`,
+  `GET /api/v1/x/backup` with `query=for-pitr-from-raft-log`, `source_keyspace_id`,
   and `point_in_time` returns the manifest name to pass to restore.
+  To pack that exact manifest, send `PUT /api/v1/x/task/pack_backup/<id>`
+  with `type=raft_log`, `keyspace=details.keyspaces[0].keyspace_id` and
+  `ts=details.backup_ts` from the query result. Use the full decimal TSO,
+  including its logical bits. The lookup time is a restore cutoff only.
+  Raft-log packing uses the worker's PD and DFS and rejects storage overrides.
 
 A PiTR request can select:
 - An existing incremental backup after the target time.

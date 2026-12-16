@@ -29,7 +29,6 @@ mod materialize_config;
 mod mvcc;
 mod pack_backup;
 mod packed_backup_dumper;
-mod raft_log_backup_stats;
 mod recovery;
 mod region;
 mod resolve_lock;
@@ -66,7 +65,6 @@ use crate::{
     materialize_config::{MaterializeConfigArgs, execute_materialize_config},
     mvcc::{MvccArgs, execute_mvcc},
     pack_backup::{PackBackupArgs, execute_pack_backup},
-    raft_log_backup_stats::{RaftLogBackupStatsArgs, execute_raft_log_backup_stats},
     recovery::{RecoveryArgs, execute_recovery},
     resolve_lock::{ResolveLockArgs, execute_resolve_lock},
     restore::{RestoreCommand, execute_restore_command},
@@ -119,9 +117,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Stats(stats_arg) => {
             execute_stats(stats_arg);
-        }
-        RaftLogBackupStats(args) => {
-            execute_raft_log_backup_stats(args);
         }
         ResolveLock(arg) => {
             execute_resolve_lock(arg);
@@ -267,8 +262,6 @@ pub enum Commands {
     UnpackBackup(UnpackBackupArgs),
     /// Stats s3 objects.
     Stats(StatsArgs),
-    /// Report raft-log backup and export segment storage statistics.
-    RaftLogBackupStats(RaftLogBackupStatsArgs),
     /// Resolve lock
     ResolveLock(ResolveLockArgs),
     /// CheckTable check data consistency on each table.

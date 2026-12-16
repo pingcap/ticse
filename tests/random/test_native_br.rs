@@ -35,7 +35,10 @@ use native_br::{
     error::Error,
     gc::GcService,
     limiter::ThroughputLimiter,
-    raft_log_backup::{self, RaftLogBackupClient, RaftLogBackupClientConfig},
+    packing::{
+        MigratePackEnv, PackedRestoreSource, ReportPackBackupStepTrait, pack_raft_log_backup,
+    },
+    raft_log_backup::{self, BackupMetaRef, RaftLogBackupClient, RaftLogBackupClientConfig},
     restore::{RestoreConfig, get_cluster_backup_meta, get_cluster_backup_meta_async},
     restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
 };
@@ -57,8 +60,9 @@ use tokio::{runtime::Runtime, sync::Semaphore};
 
 use crate::{
     BACKUP_COUNTER, BACKUP_TOLERATED_ERR_COUNTER, BROKEN_BACKUP_COUNTER, ON_DEMAND_BACKUP_COUNTER,
-    ONLINE_SNAPSHOT_RESTORE_COUNTER, RAFT_LOG_BACKUP_COUNTER, RAFT_LOG_BACKUP_RESTORE_COUNTER,
-    RESTORE_COUNTER, RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
+    ONLINE_SNAPSHOT_RESTORE_COUNTER, RAFT_LOG_BACKUP_COUNTER,
+    RAFT_LOG_BACKUP_PACKED_RESTORE_COUNTER, RAFT_LOG_BACKUP_RESTORE_COUNTER, RESTORE_COUNTER,
+    RESTORE_TOLERATED_ERR_COUNTER, create_new_keyspace, remaining_timeout,
 };
 
 const FETCH_WAL_TIMEOUT: ReadableDuration = ReadableDuration::secs(30);
@@ -81,6 +85,7 @@ enum RaftLogBackupEvent {
     Backup,
     BackupWithSnapshotRefresh,
     Restore,
+    PackThenRestorePacked,
     Noop,
 }
 
@@ -93,7 +98,8 @@ impl RaftLogBackupEvent {
                 (Stop, 5),
                 (Backup, if has_backups { 70 } else { 80 }),
                 (BackupWithSnapshotRefresh, 15),
-                (Restore, if can_restore { 10 } else { 0 }),
+                (Restore, if can_restore { 5 } else { 0 }),
+                (PackThenRestorePacked, if can_restore { 5 } else { 0 }),
                 // Leave time for the exporter timer once a restore point exists.
                 (Noop, if has_backups { 100 } else { 0 }),
             ]
@@ -103,7 +109,8 @@ impl RaftLogBackupEvent {
                 (Stop, 0),
                 (Backup, 0),
                 (BackupWithSnapshotRefresh, 0),
-                (Restore, if can_restore { 20 } else { 0 }),
+                (Restore, if can_restore { 10 } else { 0 }),
+                (PackThenRestorePacked, if can_restore { 10 } else { 0 }),
                 (Noop, 0),
             ]
         };
@@ -154,7 +161,7 @@ impl RaftLogBackupWorkload {
             .unwrap()
             .into_inner();
         assert!(backup_ts > truncate_ts);
-        let path = self
+        let backup = self
             .runtime
             .block_on(client.backup(self.keyspace_id, backup_ts, refresh_snapshot))
             .unwrap();
@@ -164,13 +171,18 @@ impl RaftLogBackupWorkload {
         RAFT_LOG_BACKUP_COUNTER.fetch_add(1, Ordering::Relaxed);
         info!("random raft-log backup published";
             "keyspace_id" => self.keyspace_id, "backup_ts" => backup_ts, "truncate_ts" => truncate_ts,
-            "path" => path, "refresh_snapshot" => refresh_snapshot);
+            "backup" => %backup, "refresh_snapshot" => refresh_snapshot);
         expected
     }
 
-    fn restore(&self, client: &mut ClusterKeyspaceClient, expected: KeyspaceBackup) {
+    fn restore(
+        &self,
+        client: &mut ClusterKeyspaceClient,
+        expected: KeyspaceBackup,
+        pack_first: bool,
+    ) {
         let truncate_ts = expected.backup_ts;
-        let backup = self
+        let (backup, _) = self
             .runtime
             .block_on(raft_log_backup::find_backup_for_pitr(
                 self.dfs.as_ref(),
@@ -195,23 +207,20 @@ impl RaftLogBackupWorkload {
         ));
         let _target_lock_guard = target_lock_guard.unwrap();
         assert_ne!(target_keyspace_id, self.keyspace_id);
-        let restored = raft_log_backup::restore_keyspace(
-            self.keyspace_id,
-            target_keyspace_id,
-            &backup.name,
-            Some(truncate_ts),
-            None,
-            raft_log_backup::RestoreContext {
-                dfs: self.dfs.clone(),
-                config: self.restore_config.clone(),
-                pd_client: self.pd_client.clone(),
-                pd_control: None,
-                master_key: None,
-                limiter: None,
-            },
-            &self.runtime,
-            Arc::new(DummyStepReporter::default()),
-        )
+        let restored = if pack_first {
+            self.pack_then_restore_packed(&backup.value, target_keyspace_id, truncate_ts)
+        } else {
+            let dir = tempfile::tempdir().unwrap();
+            raft_log_backup::restore_keyspace(
+                &backup.value,
+                target_keyspace_id,
+                Some(truncate_ts),
+                dir.path().to_path_buf(),
+                self.restore_context(),
+                &self.runtime,
+                Arc::new(DummyStepReporter::default()),
+            )
+        }
         .unwrap();
         assert_eq!(restored.keyspace_id, self.keyspace_id);
         assert_eq!(restored.target_keyspace_id, target_keyspace_id);
@@ -233,10 +242,67 @@ impl RaftLogBackupWorkload {
         .unwrap_or_else(|err| panic!("{} verify after restore: {:?}", tag, err));
         assert_eq!(verified_records, expected_records);
         RAFT_LOG_BACKUP_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        if pack_first {
+            RAFT_LOG_BACKUP_PACKED_RESTORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        }
         info!("raft-log backup PiTR restore success";
+            "packed" => pack_first,
             "source_keyspace" => self.keyspace_id, "target_keyspace" => target_keyspace_id,
-            "backup_name" => backup.name, "truncate_ts" => truncate_ts, "records" => verified_records,
+            "backup_ts" => backup.value.backup_ts, "truncate_ts" => truncate_ts, "records" => verified_records,
             "restore_bytes" => restored.restore_bytes);
+    }
+
+    fn restore_context(&self) -> raft_log_backup::RestoreContext {
+        raft_log_backup::RestoreContext {
+            dfs: self.dfs.clone(),
+            config: self.restore_config.clone(),
+            pd_client: self.pd_client.clone(),
+            pd_control: None,
+            master_key: None,
+            limiter: None,
+        }
+    }
+
+    fn pack_then_restore_packed(
+        &self,
+        source: &BackupMetaRef,
+        target_keyspace_id: u32,
+        truncate_ts: u64,
+    ) -> native_br::Result<restore_keyspace::RestoredKeyspace> {
+        // Pack at the manifest TSO, then reload the published object and restore
+        // at the earlier cutoff captured by the reference store.
+        let reporter = Arc::new(DummyStepReporter::default());
+        let (path, _) = pack_raft_log_backup(
+            self.restore_context(),
+            source,
+            &std::env::temp_dir(),
+            &self.runtime,
+            reporter.as_ref(),
+        )?;
+        let env = self
+            .runtime
+            .block_on(MigratePackEnv::load_exotic(self.dfs.clone(), &path))?;
+        let PackedRestoreSource::Direct(packed) =
+            env.prepare_restore(self.pd_client.get_cluster_id()?)
+        else {
+            panic!("local Raft-log pack requires unpacking: {}", path);
+        };
+        restore_keyspace::restore_keyspace(
+            self.keyspace_id,
+            target_keyspace_id,
+            restore_keyspace::RestoreSource::DirectPacked(Box::new(packed)),
+            None,
+            self.dfs.clone(),
+            self.restore_config.clone(),
+            self.pd_client.clone(),
+            None,
+            &self.runtime,
+            Some(truncate_ts),
+            None,
+            reporter,
+            None,
+            None,
+        )
     }
 }
 
@@ -285,7 +351,7 @@ pub(crate) fn spawn_raft_log_backup_restore(
         let mut backups = VecDeque::new();
         let mut restore_client = Some(client);
         let mut restore_task: Option<JoinHandle<ClusterKeyspaceClient>> = None;
-        let mut event_counts = [0usize; 6];
+        let mut event_counts = [0usize; RaftLogBackupEvent::Noop as usize + 1];
         let mut rng = rand::thread_rng();
         let start_time = Instant::now();
         while let Some(remaining) = remaining_timeout(start_time, timeout) {
@@ -340,7 +406,7 @@ pub(crate) fn spawn_raft_log_backup_restore(
                     }
                     backups.push_back(expected);
                 }
-                RaftLogBackupEvent::Restore => {
+                RaftLogBackupEvent::Restore | RaftLogBackupEvent::PackThenRestorePacked => {
                     // Another source can take the last permit after event selection.
                     let Ok(permit) = restore_permits.clone().try_acquire_owned() else {
                         continue;
@@ -351,7 +417,11 @@ pub(crate) fn spawn_raft_log_backup_restore(
                     restore_task = Some(std::thread::spawn(move || {
                         let _permit = permit;
                         let _runtime_guard = workload.runtime.enter();
-                        workload.restore(&mut client, expected);
+                        workload.restore(
+                            &mut client,
+                            expected,
+                            matches!(event, RaftLogBackupEvent::PackThenRestorePacked),
+                        );
                         client
                     }));
                 }
@@ -379,6 +449,7 @@ pub(crate) fn spawn_raft_log_backup_restore(
             "backups" => event_counts[RaftLogBackupEvent::Backup as usize],
             "snapshot_refreshes" => event_counts[RaftLogBackupEvent::BackupWithSnapshotRefresh as usize],
             "restores" => event_counts[RaftLogBackupEvent::Restore as usize],
+            "pack_then_restore_packed" => event_counts[RaftLogBackupEvent::PackThenRestorePacked as usize],
             "noops" => event_counts[RaftLogBackupEvent::Noop as usize]);
     })
 }
@@ -1270,6 +1341,8 @@ pub(crate) fn spawn_restore_keyspace(
 
 #[derive(Default)]
 pub(crate) struct DummyStepReporter {}
+
+impl ReportPackBackupStepTrait for DummyStepReporter {}
 
 impl ReportRestoreStepTrait for DummyStepReporter {
     fn report_step(&self, _step: RestoreStep) {}
