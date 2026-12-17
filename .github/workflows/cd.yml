@@ -26,15 +26,15 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Check out Code
-        uses: actions/checkout@v2
+        uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2
       - name: Login to Harbor
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: hub.pingcap.net
           username: ${{ secrets.HARBOR_USER }}
           password: ${{ secrets.HARBOR_TOKEN }}
       - name: Build Image Harbor
-        uses: docker/build-push-action@v2
+        uses: docker/build-push-action@ac9327eae2b366085ac7f6a2d02df8aa8ead720a # v2
         with:
           platforms: "linux/arm64"
           push: true
@@ -53,15 +53,15 @@ jobs:
       image: tikv-cse:${{ github.sha }}-amd64
     steps:
       - name: Check out Code
-        uses: actions/checkout@v2
+        uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2
       - name: Login to Harbor
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: hub.pingcap.net
           username: ${{ secrets.HARBOR_USER }}
           password: ${{ secrets.HARBOR_TOKEN }}
       - name: Build Image Harbor
-        uses: docker/build-push-action@v2
+        uses: docker/build-push-action@ac9327eae2b366085ac7f6a2d02df8aa8ead720a # v2
         with:
           platforms: "linux/amd64"
           push: true
@@ -80,7 +80,7 @@ jobs:
       IMAGE_TAG: ${{ inputs.daily_run_image_tag || 'v7.5.0' }}
     steps:
       - name: Login to Harbor
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: hub.pingcap.net
           username: ${{ secrets.HARBOR_USER }}
@@ -95,7 +95,7 @@ jobs:
           docker manifest push hub.pingcap.net/sunxiaoguang/serverless/tikv:${{ github.sha }}
       - name: Login to Harbor (keyspace)
         if: ${{ inputs.update_daily_run_image || inputs.update_dedicated_image || github.ref == 'refs/heads/cloud-engine' }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: hub.pingcap.net
           username: "robot$keyspace+cdbot"
