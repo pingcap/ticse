@@ -8,7 +8,7 @@ use azure_core::credentials::Secret;
 use azure_identity::ClientSecretCredential;
 use azure_storage_blob::{
     BlobContainerClient, BlobServiceClient, BlobServiceClientOptions,
-    models::{AccessTier, BlobClientDownloadOptions, BlockBlobClientUploadOptions},
+    models::{AccessTier, BlockBlobClientUploadOptions},
 };
 use cloud::blob::{
     BlobConfig, BlobStorage, BucketConf, PutResource, StringNonEmpty, none_to_empty,
@@ -24,6 +24,8 @@ use tikv_util::{
     stream::{RetryError, retry},
 };
 use tokio::time::{Duration, timeout};
+
+use crate::token_credentials::default_credentials::DefaultAzureCredential;
 
 const ENV_CLIENT_ID: &str = "AZURE_CLIENT_ID";
 const ENV_TENANT_ID: &str = "AZURE_TENANT_ID";
@@ -220,6 +222,8 @@ impl RetryError for RequestError {
 }
 
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(900);
+// Match restore's read budget (2 MiB at 8 KiB/s), independent of slow uploads.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(256);
 
 /// A helper for uploading a large file to Azure storage.
 struct AzureUploader {
@@ -271,10 +275,7 @@ impl AzureUploader {
     /// relatively cheap to retry the entire upload.
     async fn upload(&self, data: &azure_core::Bytes) -> Result<(), RequestError> {
         let timeout_res = timeout(Self::get_timeout(), async {
-            let blob = self
-                .container_client
-                .blob_client(&self.name)
-                .block_blob_client();
+            let blob = crate::blob_client(&self.container_client, &self.name).block_blob_client();
             let options = BlockBlobClientUploadOptions {
                 tier: Some(self.storage_class.clone()),
                 // Preserve a single Put Blob request rather than SDK-managed block uploads.
@@ -357,7 +358,7 @@ impl AzureStorage {
         .map_err(io::Error::other)?;
         let client = BlobServiceClient::new(
             endpoint,
-            Some(credential),
+            Some(DefaultAzureCredential::environment_only(credential)),
             Some(BlobServiceClientOptions {
                 client_options: crate::blob_client_options()?,
                 ..Default::default()
@@ -386,13 +387,9 @@ impl AzureStorage {
         let name = self.maybe_prefix_key(name);
         debug!("read file from Azure storage"; "key" => %name);
         let t = async move {
-            let blob_client = self.container_client.blob_client(&name);
-            let options = BlobClientDownloadOptions {
-                range: range.map(Into::into),
-                parallel: NonZero::new(1),
-                partition_size: NonZero::new(16 * 1024 * 1024),
-                ..Default::default()
-            };
+            let blob_client = crate::blob_client(&self.container_client, &name);
+            let options =
+                crate::download_options(range.map(Into::into), DOWNLOAD_TIMEOUT, DOWNLOAD_TIMEOUT);
             let response = blob_client
                 .download(Some(options))
                 .await
@@ -585,6 +582,66 @@ mod tests {
             storage.container_client.url().as_str(),
             "https://account.blob.core.windows.net/container",
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_dropped_backup_reader_releases_stalled_range_worker() {
+        use std::sync::Mutex;
+
+        use azure_core::http::{
+            AsyncRawResponse, HttpClient, Request, Transport, headers::Headers,
+        };
+        use tokio::sync::oneshot;
+
+        #[derive(Debug)]
+        struct StalledBody(Mutex<Option<oneshot::Sender<()>>>);
+
+        #[async_trait]
+        impl HttpClient for StalledBody {
+            async fn execute_request(
+                &self,
+                request: &Request,
+            ) -> azure_core::Result<AsyncRawResponse> {
+                assert_eq!(request.url().path(), "/container/backup%2Fdir%2F%2Ffile");
+                let mut headers = Headers::new();
+                // One byte beyond the first range forces an SDK background worker.
+                headers.insert("content-range", "bytes 0-16777215/16777217");
+                let guard = self.0.lock().unwrap().take().unwrap();
+                let body = stream::once(async move {
+                    let _guard = guard;
+                    std::future::pending().await
+                });
+                Ok(AsyncRawResponse::new(206.into(), headers, Box::pin(body)))
+            }
+        }
+
+        let (guard, dropped) = oneshot::channel();
+        let transport = StalledBody(Mutex::new(Some(guard)));
+        let mut options = crate::blob_client_options().unwrap();
+        options.transport = Some(Transport::new(Arc::new(transport)));
+        let container = container_client_from_connection_string(
+            "AccountName=account;SharedAccessSignature=sv=1&sig=test",
+            "container",
+            options,
+        )
+        .unwrap();
+        let mut config = identity_config();
+        config.bucket.prefix = Some(StringNonEmpty::static_str("/backup/"));
+        let storage = AzureStorage {
+            config,
+            container_client: Arc::new(container),
+        };
+        let mut reader = storage.get("dir//file/");
+        assert!(
+            timeout(Duration::from_secs(1), reader.read(&mut [0]))
+                .await
+                .is_err()
+        );
+        drop(reader);
+        timeout(DOWNLOAD_TIMEOUT, dropped)
+            .await
+            .expect("range worker retained the response")
+            .unwrap_err();
     }
 
     #[tokio::test]

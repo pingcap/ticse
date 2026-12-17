@@ -26,14 +26,14 @@ use std::{
 use async_trait::async_trait;
 use azure::{
     connection_string::container_client_from_connection_string,
-    token_credentials::default_credentials::{DefaultAzureCredential, blob_error_message},
+    token_credentials::default_credentials::DefaultAzureCredential,
 };
 use azure_core::{
     Error as AzureError,
     credentials::{AccessToken, Secret, TokenCredential},
     error::ErrorKind,
     http::{
-        AsyncRawResponse, ClientOptions, Context, ExponentialRetryOptions, Request, RetryOptions,
+        ClientOptions, Context, ExponentialRetryOptions, Request, RetryOptions,
         policies::{Policy, PolicyResult},
     },
     time::OffsetDateTime,
@@ -41,9 +41,9 @@ use azure_core::{
 use azure_storage_blob::{
     BlobClient, BlobContainerClient, BlobServiceClient, BlobServiceClientOptions,
     models::{
-        AccessTier, BlobClientDownloadOptions, BlobClientGetPropertiesResultHeaders,
-        BlobClientStartCopyFromUrlOptions, BlobContainerClientListBlobsOptions, BlobTag, BlobTags,
-        BlockBlobClientUploadOptions, HttpRange,
+        AccessTier, BlobClientGetPropertiesResultHeaders, BlobClientStartCopyFromUrlOptions,
+        BlobContainerClientListBlobsOptions, BlobTag, BlobTags, BlockBlobClientUploadOptions,
+        HttpRange,
     },
 };
 use bytes::{BufMut, Bytes, BytesMut};
@@ -80,27 +80,43 @@ struct CrossAccountSource {
 impl CrossAccountSource {
     // The SDK caches destination credentials only. Share a single refresh
     // across concurrent source copies, using the SDK's five-minute margin.
-    async fn authorization(&self) -> azure_core::Result<Secret> {
-        let mut cached = self.token.lock().await;
+    async fn authorization(&self, timeout: Duration) -> azure_core::Result<Secret> {
+        // Waiting for another copy's refresh consumes the same token budget.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let timed_out =
+            |_| AzureError::with_message(ErrorKind::Credential, "Azure copy source token timeout");
+        let mut cached = tokio::time::timeout_at(deadline, self.token.lock())
+            .await
+            .map_err(timed_out)?;
         let refresh_at = OffsetDateTime::now_utc() + azure_core::time::Duration::minutes(5);
         let token = match cached.as_ref() {
             Some(token) if token.expires_on > refresh_at => token,
-            _ => cached.insert(
-                self.credential
-                    .get_token(&["https://storage.azure.com/.default"], None)
-                    .await?,
-            ),
+            _ => {
+                let refresh = self
+                    .credential
+                    .get_token(&["https://storage.azure.com/.default"], None);
+                match tokio::time::timeout_at(deadline, refresh)
+                    .await
+                    .map_err(timed_out)
+                    .flatten()
+                {
+                    Ok(token) => cached.insert(token),
+                    Err(err) => {
+                        // Like the SDK's bearer policy, check expiry again after a failed refresh.
+                        let token = cached
+                            .as_ref()
+                            .filter(|t| t.expires_on > OffsetDateTime::now_utc())
+                            .ok_or(err)?;
+                        warn!(
+                            "Azure copy source token refresh failed, using unexpired cached token"
+                        );
+                        token
+                    }
+                }
+            }
         };
         Ok(Secret::new(format!("Bearer {}", token.token.secret())))
     }
-}
-
-// SDK-managed downloads issue multiple range requests. Keep separate header
-// and whole-response-body deadlines for each range, as in the legacy client.
-#[derive(Clone, Debug)]
-struct AzureDownloadTimeouts {
-    dispatch: Duration,
-    body: Duration,
 }
 
 #[derive(Debug)]
@@ -129,29 +145,7 @@ impl Policy for AzureRequestPolicy {
                 request.insert_header("x-ms-copy-source-authorization", auth.secret().to_owned());
             }
         }
-        let Some(timeouts) = ctx.value::<AzureDownloadTimeouts>() else {
-            return next[0].send(ctx, request, &next[1..]).await;
-        };
-        let response =
-            tokio::time::timeout(timeouts.dispatch, next[0].send(ctx, request, &next[1..]))
-                .await
-                .map_err(|_| {
-                    AzureError::with_message(ErrorKind::Io, "Azure range dispatch timeout")
-                })??;
-        let (status, headers, body) = response.deconstruct();
-        let deadline = tokio::time::Instant::now() + timeouts.body;
-        let stream =
-            futures::stream::try_unfold((body, deadline), |(mut body, deadline)| async move {
-                let chunk = tokio::time::timeout_at(deadline, body.next())
-                    .await
-                    .map_err(|_| {
-                        AzureError::with_message(ErrorKind::Io, "Azure range body timeout")
-                    })?;
-                chunk
-                    .transpose()
-                    .map(|chunk| chunk.map(|chunk| (chunk, (body, deadline))))
-            });
-        Ok(AsyncRawResponse::new(status, headers, Box::pin(stream)))
+        next[0].send(ctx, request, &next[1..]).await
     }
 }
 
@@ -268,11 +262,10 @@ impl AzureFsCore {
     }
 
     fn client_options(retry_options: &RetryOptions) -> std::io::Result<ClientOptions> {
-        Ok(ClientOptions {
-            retry: retry_options.clone(),
-            per_call_policies: vec![Arc::new(AzureRequestPolicy)],
-            ..azure::blob_client_options()?
-        })
+        let mut options = azure::blob_client_options()?;
+        options.retry = retry_options.clone();
+        options.per_call_policies.push(Arc::new(AzureRequestPolicy));
+        Ok(options)
     }
 
     fn build_container_client(
@@ -345,9 +338,7 @@ impl AzureFsCore {
                 format!("azure container {} does not exist", container_name),
             )),
             Ok(Err(err)) => Err(Error::Other(format!(
-                "azure container {} check error: {}",
-                container_name,
-                blob_error_message(&err)
+                "azure container {container_name} check error: {err}"
             ))),
             Err(_) => Err(Error::Other(format!(
                 "azure container {} check timeout after {:?}",
@@ -366,7 +357,7 @@ impl AzureFsCore {
     }
 
     fn blob_client(&self, key: &str) -> BlobClient {
-        self.container_client.blob_client(key)
+        azure::blob_client(&self.container_client, key)
     }
 
     async fn raw_copy_object_inner(
@@ -384,7 +375,7 @@ impl AzureFsCore {
                 .map_err(|e| Error::Other(format!("raw_copy_object source endpoint: {e}")))?;
             let url = build_source_url(&endpoint, source_key)?;
             let auth = source
-                .authorization()
+                .authorization(self.opts.dispatch_timeout.0)
                 .await
                 .map_err(|e| Error::Other(format!("raw_copy_object get_token: {e}")))?;
             (url, Some(auth))
@@ -485,18 +476,11 @@ impl AzureFsCore {
         let file_type = get_file_type_from_key(&key);
         let range = self.get_range(&key, opts).await?;
         let blob_client = self.blob_client(&key);
-        let options = BlobClientDownloadOptions {
+        let options = azure::download_options(
             range,
-            parallel: NonZero::new(1),
-            partition_size: NonZero::new(16 * 1024 * 1024),
-            method_options: azure_core::http::ClientMethodOptions {
-                context: Context::default().with_value(AzureDownloadTimeouts {
-                    dispatch: self.opts.dispatch_timeout.0,
-                    body: self.opts.read_body_timeout.0,
-                }),
-            },
-            ..Default::default()
-        };
+            self.opts.dispatch_timeout.0,
+            self.opts.read_body_timeout.0,
+        );
         let response = blob_client.download(Some(options)).await.map_err(|err| {
             if is_status_code(&err, StatusCode::NOT_FOUND) {
                 Error::NoSuchKey(key.clone())
@@ -1297,9 +1281,15 @@ mod tests {
 
     fn mock_azure_fs(transport: Arc<dyn HttpClient>) -> AzureFs {
         use azure::connection_string::container_client_from_connection_string;
-        use azure_core::http::{RetryOptions, Transport};
+        use azure_core::http::{ExponentialRetryOptions, RetryOptions, Transport};
 
-        let mut options = AzureFsCore::client_options(&RetryOptions::none()).unwrap();
+        // Exercise the retry wrappers that can hide range validation failures.
+        let mut options =
+            AzureFsCore::client_options(&RetryOptions::exponential(ExponentialRetryOptions {
+                max_retries: 1,
+                ..Default::default()
+            }))
+            .unwrap();
         options.transport = Some(Transport::new(transport));
         let container_client = container_client_from_connection_string(
             "AccountName=account;SharedAccessSignature=sv=1&sig=test",
@@ -1331,6 +1321,13 @@ mod tests {
                 self.2,
             ))
         }
+    }
+
+    #[test]
+    fn test_blob_client_preserves_legacy_slash_prefixed_keys() {
+        let dfs = mock_azure_fs(Arc::new(FixedResponse(200, Headers::new(), "")));
+        let client = dfs.core.blob_client("/prod/ab/file.sst");
+        assert_eq!(client.url(), dfs.core.blob_client("prod/ab/file.sst").url());
     }
 
     #[tokio::test]
@@ -1379,67 +1376,46 @@ mod tests {
 
     #[tokio::test]
     async fn test_download_policy_bounds_stalled_headers_and_response_bodies() {
-        use azure_core::http::{
-            AsyncRawResponse, Context, Method, Request,
-            headers::Headers,
-            policies::{Policy, PolicyResult},
-        };
-
-        use super::{AzureDownloadTimeouts, AzureRequestPolicy};
-
         #[derive(Debug)]
         struct StalledDownload {
             headers: bool,
         }
+
         #[async_trait::async_trait]
-        impl Policy for StalledDownload {
-            #[allow(elided_lifetimes_in_paths)]
-            async fn send(
-                &self,
-                _: &Context,
-                _: &mut Request,
-                _: &[Arc<dyn Policy>],
-            ) -> PolicyResult {
+        impl HttpClient for StalledDownload {
+            async fn execute_request(&self, _: &Request) -> azure_core::Result<AsyncRawResponse> {
                 if self.headers {
-                    futures::future::pending().await
+                    std::future::pending().await
                 } else {
+                    let mut headers = Headers::new();
+                    headers.insert("content-range", "bytes 0-3/4");
                     Ok(AsyncRawResponse::new(
                         206.into(),
-                        Headers::new(),
+                        headers,
                         Box::pin(futures::stream::pending()),
                     ))
                 }
             }
         }
+
         for headers in [true, false] {
-            let ctx = Context::default().with_value(AzureDownloadTimeouts {
-                dispatch: std::time::Duration::from_millis(10),
-                body: std::time::Duration::from_millis(10),
-            });
-            let mut request = Request::new(
-                "https://storage.example/container/blob".parse().unwrap(),
-                Method::Get,
-            );
-            let next: Vec<Arc<dyn Policy>> = vec![Arc::new(StalledDownload { headers })];
-            let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                AzureRequestPolicy
-                    .send(&ctx, &mut request, &next)
-                    .await?
-                    .into_body()
-                    .collect()
-                    .await
-            })
-            .await
-            .unwrap();
-            let error = result.unwrap_err().to_string();
+            let mut dfs = mock_azure_fs(Arc::new(StalledDownload { headers }));
+            let opts = &mut Arc::get_mut(&mut dfs.core).unwrap().opts;
+            opts.dispatch_timeout.0 = std::time::Duration::from_millis(10);
+            opts.read_body_timeout.0 = opts.dispatch_timeout.0;
+            let get = dfs.get_object("root/key".into(), String::new(), Default::default());
+            let err = tokio::time::timeout(std::time::Duration::from_secs(1), get)
+                .await
+                .unwrap()
+                .unwrap_err();
             assert!(
-                error.contains(if headers {
+                err.to_string().contains(if headers {
                     "dispatch timeout"
                 } else {
                     "body timeout"
                 }),
                 "{}",
-                error
+                err
             );
         }
     }
@@ -1584,13 +1560,57 @@ mod tests {
             credential: credential.clone(),
             token: Default::default(),
         };
+        let timeout = std::time::Duration::from_secs(5);
         for expected_calls in 1..=2 {
-            let (a, b) = tokio::try_join!(source.authorization(), source.authorization()).unwrap();
+            let (a, b) =
+                tokio::try_join!(source.authorization(timeout), source.authorization(timeout))
+                    .unwrap();
             assert_eq!(a.secret(), "Bearer fresh");
             assert_eq!(a, b);
             assert_eq!(credential.0.load(Ordering::SeqCst), expected_calls);
             source.token.lock().await.as_mut().unwrap().expires_on = OffsetDateTime::now_utc();
         }
+    }
+
+    #[tokio::test]
+    async fn test_copy_refresh_timeout_reuses_only_unexpired_tokens() {
+        use azure_core::credentials::TokenRequestOptions;
+
+        use super::{AccessToken, CrossAccountSource, OffsetDateTime, TokenCredential};
+
+        #[derive(Debug)]
+        struct StalledCredential;
+
+        #[async_trait::async_trait]
+        impl TokenCredential for StalledCredential {
+            async fn get_token(
+                &self,
+                _: &[&str],
+                _: Option<TokenRequestOptions<'_>>,
+            ) -> azure_core::Result<AccessToken> {
+                std::future::pending().await
+            }
+        }
+
+        let source = CrossAccountSource {
+            endpoint: String::new(),
+            credential: Arc::new(StalledCredential),
+            token: Default::default(),
+        };
+        let timeout = std::time::Duration::from_millis(10);
+        let mut cached = source.token.lock().await;
+        assert!(source.authorization(timeout).await.is_err());
+        *cached = Some(AccessToken::new(
+            "cached",
+            OffsetDateTime::now_utc() + azure_core::time::Duration::minutes(3),
+        ));
+        drop(cached);
+        assert_eq!(
+            source.authorization(timeout).await.unwrap().secret(),
+            "Bearer cached"
+        );
+        source.token.lock().await.as_mut().unwrap().expires_on = OffsetDateTime::now_utc();
+        assert!(source.authorization(timeout).await.is_err());
     }
 
     #[test]

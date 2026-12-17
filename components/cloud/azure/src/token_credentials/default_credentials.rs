@@ -14,7 +14,7 @@
 
 // Portions Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use azure_core::{
@@ -28,30 +28,7 @@ use azure_identity::{
 };
 
 use super::credential_error_summary;
-
-#[derive(Debug)]
-struct CredentialFailure(String);
-
-impl fmt::Display for CredentialFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Azure credential sources failed: {}", self.0)
-    }
-}
-
-impl std::error::Error for CredentialFailure {}
-
-/// Recover our redacted diagnostic through SDK retry wrappers. Other inner
-/// errors may contain credentials, so keep the SDK's outer message for those.
-pub fn blob_error_message(error: &azure_core::Error) -> &dyn fmt::Display {
-    let mut cause = std::error::Error::source(error);
-    while let Some(err) = cause {
-        if let Some(failure) = err.downcast_ref::<CredentialFailure>() {
-            return failure;
-        }
-        cause = err.source();
-    }
-    error
-}
+use crate::BlobDiagnostic;
 
 /// Preserves the legacy SDK's environment credentials, managed identity and CLI
 /// fallback. The SDK credentials and authentication policy cache tokens.
@@ -64,6 +41,17 @@ pub struct DefaultAzureCredential {
 }
 
 impl DefaultAzureCredential {
+    /// Redact backup authentication errors without enabling DFS credential
+    /// fallbacks.
+    pub(crate) fn environment_only(credential: Arc<dyn TokenCredential>) -> Arc<Self> {
+        Arc::new(Self {
+            environment: Some(credential),
+            managed: None,
+            cli: None,
+            initialization_errors: vec![],
+        })
+    }
+
     /// Build the supported identity sources in their fallback order.
     pub fn new() -> azure_core::Result<Arc<Self>> {
         // Preserve the legacy environment token's precedence over a token file.
@@ -172,7 +160,9 @@ impl TokenCredential for DefaultAzureCredential {
         }
         Err(azure_core::Error::new(
             ErrorKind::Credential,
-            CredentialFailure(errors.join("; ")),
+            BlobDiagnostic(
+                format!("Azure credential sources failed: {}", errors.join("; ")).into(),
+            ),
         ))
     }
 }
@@ -280,24 +270,27 @@ mod tests {
             cli: Some(Arc::new(FailingCredential)),
             initialization_errors: vec![],
         };
-        let service = azure_storage_blob::BlobServiceClient::new(
-            "https://account.blob.core.windows.net".parse().unwrap(),
-            Some(Arc::new(credential)),
-            None,
-        )
-        .unwrap();
-        let container = service.blob_container_client("container");
-        let error = container.get_properties(None).await.unwrap_err();
-        let message = blob_error_message(&error).to_string();
-        for source in [
-            "environment credential",
-            "managed identity",
-            "Azure CLI",
-            "AADSTS700027",
-        ] {
-            assert!(message.contains(source));
+        let backup = DefaultAzureCredential::environment_only(Arc::new(FailingCredential));
+        for (credential, with_fallback) in [(Arc::new(credential), true), (backup, false)] {
+            let service = azure_storage_blob::BlobServiceClient::new(
+                "https://account.blob.core.windows.net".parse().unwrap(),
+                Some(credential),
+                Some(azure_storage_blob::BlobServiceClientOptions {
+                    client_options: crate::blob_client_options().unwrap(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let container = service.blob_container_client("container");
+            let error = container.get_properties(None).await.unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("environment credential"));
+            assert!(message.contains("AADSTS700027"));
+            assert_eq!(message.contains("managed identity"), with_fallback);
+            assert_eq!(message.contains("Azure CLI"), with_fallback);
+            assert!(!message.contains("secret-token"));
+            assert!(!format!("{error:?}").contains("secret-token"));
         }
-        assert!(!message.contains("secret-token"));
     }
 
     #[tokio::test]

@@ -29,7 +29,6 @@ async-trait = { workspace = true }
 aws = { workspace = true }
 azure = { workspace = true }
 azure_core = { workspace = true, features = ["xml"] }
-azure_identity = { workspace = true }
 azure_storage_blob = { workspace = true }
 backtrace = { workspace = true }
 base64 = { workspace = true }

@@ -5477,7 +5477,6 @@ dependencies = [
  "aws",
  "azure",
  "azure_core",
- "azure_identity",
  "azure_storage_blob",
  "backtrace",
  "base64 0.13.0",
