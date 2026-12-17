@@ -155,6 +155,12 @@ impl ReloadContext {
         env_adjusted.apply_validation_environment_overrides();
         override_stages.push((config.clone(), env_adjusted, OverrideSource::Environment));
         normalize_and_validate_config(&mut config).map_err(|_| ResolutionError::Validation)?;
+        // The shared validator omits resource control. Validate the full candidate
+        // before manager dry runs classify unsupported changes as restart-only.
+        config
+            .resource_control
+            .validate()
+            .map_err(|_| ResolutionError::Validation)?;
         check_critical_config_for_reload(&config).map_err(|_| ResolutionError::CriticalConfig)?;
         // Validation failures take precedence over comparison/diagnostic work.
         let mut overrides = BTreeSet::new();

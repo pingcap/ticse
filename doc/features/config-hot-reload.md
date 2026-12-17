@@ -28,7 +28,7 @@ route uses the status server's certificate policy, like `POST /config`.
 | 400 | `invalid_request` | Malformed request or digest. | Fix the request. |
 | 400 | `invalid_config` | Parse error, unknown field, or failed validation. | Fix the file. Nothing was applied. |
 | 409 | `restart_required` | `fields` changed but cannot change at runtime. | Restart the Pod. Nothing was applied. |
-| 409 | `runtime_state_uncertain` | An earlier update failed, or a setting changed outside the config controller. | Restart the Pod. |
+| 409 | `runtime_state_uncertain` | An update failed during dispatch, recorded a change without a manager, or left the controller unable to confirm runtime state. | Restart the Pod. |
 | 412 | `config_content_mismatch` | The mounted file is not the expected content yet. | Retry later. |
 | 500 | `config_read_failed` | The file cannot be read. | Check the mount. |
 | 500 | `apply_failed` | A manager failed; other modules may have changed. | Restart the Pod. |
@@ -60,17 +60,26 @@ reload or a restart; change the override instead.
 
 ## Interaction with `POST /config`
 
-Reload compares the file with the running config, including earlier
-`POST /config` changes, so a reload of the same file reverts them. A persisting
-`POST /config` also rewrites the file, so its digest changes; republish the
-desired bytes to revert it. Do not use `POST /config` with a read-only ConfigMap
-mount: it can apply the change and then fail to write the file. A
-`POST /config` change to a setting without a confirmed runtime update (one
-without a config manager, or one a manager only queues) is still recorded, so a
-reload that reverts it returns `restart_required`. A `POST /config` that fails
-while applying disables reload until a restart: from then on every reload that
-reads a file with the expected digest returns `runtime_state_uncertain`. So
-does a change through
-`POST /build_columnar` or `POST /build_fts_index`, which switch restart-only
-engine settings directly. `PUT /log-level` goes through the config controller,
-so a reload restores the file's level.
+Use one configuration management method per Pod at a time. Both APIs remain
+available. With the legacy `POST /config` API, success can mean a manager
+queued an update for a worker. With ConfigMap management, the complete file
+defines the desired configuration. To switch to ConfigMap management, stop
+sending POST updates, publish the desired complete file, and restart the Pod
+once with that file to establish its baseline. Manage subsequent changes
+through the file and `PUT /config/reload`.
+
+If the methods are mixed, reload compares the file with the controller's
+snapshot, which includes earlier POST updates. Reload can revert a confirmed
+runtime update. For a queued POST update, a file with the same value can
+return `unchanged` even while the worker still has work pending. Changing
+that queued field through reload returns `restart_required`. A POST that
+changes a module without a registered manager still records the change. Every
+subsequent reload of a valid file with the expected digest then returns
+`runtime_state_uncertain` until restart, even if the file matches the snapshot.
+
+A persisting POST rewrites the file and can change its digest. Republish the
+desired bytes before reloading them. Avoid POST on a read-only ConfigMap mount
+because it can apply a change before the file write fails. A manager failure
+during dispatch or a direct engine setting change through `POST /build_columnar`
+or `POST /build_fts_index` also disables reload until restart. `PUT /log-level`
+uses the config controller, so reload can restore the file's level.

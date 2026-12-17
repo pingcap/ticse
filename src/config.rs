@@ -3972,10 +3972,11 @@ pub enum ReloadError {
     /// A manager failed. Changes to other modules may have been applied.
     ApplyFailed,
     /// The live config no longer proves what the managers run, because a
-    /// manager failed, a setting changed outside the config controller, or a
-    /// reload did not converge. Only a restart recovers. An update that only
-    /// queues a change, or changes a module without a manager, does not cause
-    /// this: reload treats such fields as requiring a restart.
+    /// manager failed, an update recorded a change without a manager, a
+    /// setting changed outside the controller, or a reload did not converge.
+    /// Only a restart recovers. A successful legacy dispatch may queue work
+    /// and leaves reload available. See `doc/features/config-hot-reload.md`
+    /// for switching from POST updates to file-based reloads.
     RuntimeStateUncertain,
 }
 
@@ -4031,8 +4032,6 @@ impl ConfigController {
         // Other config values might still be adjusted in `validate`.
         updated.validate()?;
         let diff = incoming.diff(&updated);
-        // A change to a module without a manager, or one a manager only
-        // queues, is still recorded; reload does not rely on it being applied.
         self.dispatch_validated(updates, diff, change)
     }
 
@@ -4063,6 +4062,10 @@ impl ConfigController {
                         inner.current.update(to_update).unwrap();
                         return Err(e);
                     }
+                } else {
+                    // Legacy updates still record the change, but no manager
+                    // received it. Even a matching file cannot confirm it.
+                    updates.runtime_state_uncertain = true;
                 }
             }
             to_update.insert(name, change);
@@ -5384,24 +5387,45 @@ mod tests {
     }
 
     #[test]
-    fn test_reload_reports_uncertain_runtime_state_only_after_failed_apply() {
-        let (cfg_controller, current, _dir) = reload_fixture(RecordingCfgMgr {
-            fail: true,
-            ..Default::default()
-        });
-        let server = RecordingCfgMgr::default();
-        cfg_controller.register(Module::Server, Box::new(server.clone()));
+    fn test_reload_reports_uncertain_state_after_unmanaged_online_change() {
+        let split = RecordingCfgMgr::default();
+        let (controller, current, _dir) = reload_fixture(split.clone());
+        let value = current.gc.batch_keys;
+        controller
+            .update_config("gc.batch-keys", &value.to_string())
+            .unwrap();
+        assert_eq!(
+            controller.lock_updates().reload(&current, vec![]),
+            Ok(vec![])
+        );
 
-        // Online updates that nothing applies, or that a manager only queues,
-        // do not stop later reloads.
+        controller
+            .update_config("gc.batch-keys", &(value + 1).to_string())
+            .unwrap();
+        let recorded = controller.get_current();
+        assert_eq!(recorded.gc.batch_keys, value + 1);
+        let mut mixed = recorded.clone();
+        mixed.split.qps_threshold += 1;
+        for candidate in [&recorded, &mixed] {
+            assert_eq!(
+                controller.lock_updates().reload(candidate, vec![]),
+                Err(ReloadError::RuntimeStateUncertain)
+            );
+        }
+        assert_eq!(controller.get_current(), recorded);
+        assert!(split.dispatched.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_reload_remains_available_after_queued_online_updates() {
+        let (cfg_controller, _, _dir) = reload_fixture(RecordingCfgMgr::default());
         for (name, value) in [
-            // No manager is registered for `gc`.
-            ("gc.batch-keys", "1234"),
             ("cdc.incremental-scan-speed-limit", "73MB"),
             ("raftstore.io-worker-min-write-duration", "73ms"),
             ("resource-metering.max-resource-groups", "73"),
             ("resource-control.debug", "true"),
         ] {
+            let current = cfg_controller.get_current();
             cfg_controller.update_config(name, value).unwrap();
             assert_ne!(cfg_controller.get_current(), current, "{}", name);
             assert_eq!(
@@ -5414,8 +5438,22 @@ mod tests {
             );
         }
 
-        // A reload that fails while applying leaves the runtime state unproven.
-        let current = cfg_controller.get_current();
+        let mut candidate = cfg_controller.get_current();
+        candidate.split.qps_threshold += 1;
+        assert_eq!(
+            cfg_controller.lock_updates().reload(&candidate, vec![]),
+            Ok(names(&["split.qps-threshold"]))
+        );
+    }
+
+    #[test]
+    fn test_reload_reports_uncertain_runtime_state_after_failed_apply() {
+        let (cfg_controller, current, _dir) = reload_fixture(RecordingCfgMgr {
+            fail: true,
+            ..Default::default()
+        });
+        let server = RecordingCfgMgr::default();
+        cfg_controller.register(Module::Server, Box::new(server.clone()));
         let mut candidate = current.clone();
         candidate.server.max_grpc_send_msg_len += 1;
         candidate.split.qps_threshold += 1;

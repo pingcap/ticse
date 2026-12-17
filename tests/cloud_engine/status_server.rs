@@ -22,7 +22,7 @@ use pd_client::PdClient;
 use protobuf::Message;
 use test_cloud_server::ServerCluster;
 use tikv_util::{
-    config::{AbsoluteOrPercentSize, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     logger::get_log_level,
     sys::SysQuota,
 };
@@ -249,9 +249,20 @@ fn test_config_reload_applies_the_published_file_with_the_expected_digest() {
         let reloaded_capacity = kvengine.block_cache_capacity().unwrap();
         assert!(reloaded_capacity < startup_capacity);
 
-        // A restart-only change rejects the whole file, including runtime changes.
+        // An invalid resource-control interval also rejects the block cache change.
         let mut mixed = config.clone();
         mixed.storage.block_cache.capacity = Some(AbsoluteOrPercentSize::Percent(5.0));
+        mixed.resource_control.stats_interval = ReadableDuration::millis(0);
+        let mixed_digest = publish_config(&config_path, &mixed);
+        let (status, body) =
+            put_config_reload(&http_client, &status_addr, reload_request(&mixed_digest)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, serde_json::json!({ "code": "invalid_config" }));
+        assert_eq!(kvengine.block_cache_capacity(), Some(reloaded_capacity));
+
+        // At the valid lower bound, the queued interval and restart-only raft
+        // setting go through normal admission. Neither can be applied by reload.
+        mixed.resource_control.stats_interval = ReadableDuration::millis(1);
         mixed.raft_store.raft_log_gc_threshold += 1;
         let mixed_digest = publish_config(&config_path, &mixed);
         let (status, body) =
@@ -261,7 +272,7 @@ fn test_config_reload_applies_the_published_file_with_the_expected_digest() {
             body,
             serde_json::json!({
                 "code": "restart_required",
-                "fields": ["raftstore.raft-log-gc-threshold"],
+                "fields": ["raftstore.raft-log-gc-threshold", "resource-control.stats-interval"],
             })
         );
         assert_eq!(kvengine.block_cache_capacity(), Some(reloaded_capacity));
