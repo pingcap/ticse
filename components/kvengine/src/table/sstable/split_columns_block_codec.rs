@@ -550,6 +550,7 @@ pub(super) struct SplitColumnsBlockView {
     row_present_count_width: usize,
     raw_value_count: usize,
     user_meta_mode: u8,
+    fixed_user_meta_width: u8,
     version_base: u64,
     common_prefix: Section,
     key_ends: Section,
@@ -701,11 +702,9 @@ impl SplitColumnsBlockView {
         let mut raw_value_count: usize = 0;
         let mut columnized_count: usize = 0;
         for tag in tags {
-            match *tag & ROW_TAG_KIND_MASK {
-                kind if kind == RecordKind::RawValue as u8 => raw_value_count += 1,
-                kind if kind == RecordKind::RowV2Columns as u8 => columnized_count += 1,
-                _ => {}
-            }
+            let kind = tag & ROW_TAG_KIND_MASK;
+            raw_value_count += usize::from(kind == RecordKind::RawValue as u8);
+            columnized_count += usize::from(kind == RecordKind::RowV2Columns as u8);
         }
         let raw_value_offsets_len = raw_value_count
             .checked_mul(raw_value_offset_width)
@@ -807,14 +806,16 @@ impl SplitColumnsBlockView {
         {
             return Err(invalid("old-version arena has an invalid length"));
         }
+        let mut fixed_user_meta_width = 0;
         if user_meta_mode == USER_META_FIXED {
             let user_len = offsets[6]
                 .checked_sub(offsets[5])
                 .ok_or(Error::InvalidFileSize)?;
-            if user_len == 0 || user_len % row_count != 0 || user_len / row_count > u8::MAX as usize
-            {
+            let width = user_len / row_count;
+            if width == 0 || !user_len.is_multiple_of(row_count) || width > u8::MAX as usize {
                 return Err(invalid("fixed user metadata arena is invalid"));
             }
+            fixed_user_meta_width = width as u8;
         } else if matches!(user_meta_mode, USER_META_OFFSETS16 | USER_META_OFFSETS32) {
             let user_len = offsets[6]
                 .checked_sub(offsets[5])
@@ -905,6 +906,7 @@ impl SplitColumnsBlockView {
             row_present_count_width,
             raw_value_count,
             user_meta_mode,
+            fixed_user_meta_width,
             version_base,
             common_prefix: Section::new(HEADER_LEN, expected_row_area),
             key_ends,
@@ -924,7 +926,8 @@ impl SplitColumnsBlockView {
         };
         view.validate_rank_checkpoint_extents()?;
         view.validate_raw_value_extents()?;
-        if has_row_summaries {
+        // Only non-columnized rows need their summaries checked for zero.
+        if has_row_summaries && columnized_count != row_count {
             for (row, tag) in view.row_tags.get(view.body()).iter().enumerate() {
                 if tag & ROW_TAG_KIND_MASK != RecordKind::RowV2Columns as u8
                     && (read_byte_plane_packed_at(
@@ -1464,13 +1467,7 @@ impl SplitColumnsBlockView {
         match self.user_meta_mode {
             USER_META_NONE => Ok(&bytes[..0]),
             USER_META_FIXED => {
-                if !bytes.len().is_multiple_of(self.row_count) {
-                    return Err(invalid("fixed user metadata arena is misaligned"));
-                }
-                let width = bytes.len() / self.row_count;
-                if width == 0 || width > u8::MAX as usize {
-                    return Err(invalid("fixed user metadata width is invalid"));
-                }
+                let width = usize::from(self.fixed_user_meta_width);
                 let start = entry.row.checked_mul(width).ok_or(Error::InvalidFileSize)?;
                 let end = start.checked_add(width).ok_or(Error::InvalidFileSize)?;
                 bytes.get(start..end).ok_or(Error::InvalidFileSize)

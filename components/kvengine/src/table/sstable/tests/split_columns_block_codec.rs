@@ -491,6 +491,29 @@ fn open_rejects_invalid_section_and_directory_extents() {
 }
 
 #[test]
+fn fixed_user_metadata_requires_whole_rows_and_a_byte_sized_width() {
+    let open = |len| {
+        let mut body = column_block(false);
+        let start = section_start(&body, HEADER_USER_METAS_OFFSET);
+        body.resize(start + len, 0xab);
+        mark(&mut body, HEADER_RAW_VALUES_OFFSET);
+        mark(&mut body, HEADER_BLOB_REFS_OFFSET);
+        mark(&mut body, HEADER_BODY_LEN_OFFSET);
+        SplitColumnsBlockView::open(body.into())
+    };
+    let max_width = usize::from(u8::MAX);
+    let view = open(ROWS * max_width).unwrap();
+    let last = view.row_entry(ROWS - 1).unwrap();
+    assert_eq!(
+        view.user_meta_for_entry(last).unwrap(),
+        [0xab; u8::MAX as usize]
+    );
+
+    open(ROWS * max_width - 1).unwrap_err();
+    open(ROWS * (max_width + 1)).unwrap_err();
+}
+
+#[test]
 fn malformed_fields_are_checked_on_access_without_blocking_metadata_reads() {
     let body = column_block(false);
     let area = section_start(&body, HEADER_MODE_SECTION_2_OFFSET);
@@ -580,7 +603,9 @@ fn hybrid_raw_row_keeps_checksum_bytes_and_occupies_no_column_value() {
         RecordKind::RawValue as u8,
         RecordKind::RowV2Columns as u8,
     ]);
+    let raw_length_offset = body.len() + 1;
     body.extend([10, 0, 10]); // logical lengths
+    let raw_count_offset = body.len() + 1;
     body.extend([1, 0, 1]); // present field counts
     body.extend((raw.len() as u16).to_le_bytes());
     append_row_rank_checkpoint(&mut body, [0; 3]);
@@ -596,6 +621,12 @@ fn hybrid_raw_row_keeps_checksum_bytes_and_occupies_no_column_value() {
     body.extend_from_slice(&raw);
     mark(&mut body, HEADER_BLOB_REFS_OFFSET);
     mark(&mut body, HEADER_BODY_LEN_OFFSET);
+
+    for index in [raw_length_offset, raw_count_offset] {
+        let mut corrupted = body.clone();
+        corrupted[index] = 1;
+        SplitColumnsBlockView::open(corrupted.into()).unwrap_err();
+    }
 
     let view = SplitColumnsBlockView::open(body.into()).unwrap();
     let mut buffer = RowV2MaterializationBuffer::default();
