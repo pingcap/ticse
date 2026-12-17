@@ -54,6 +54,17 @@ pub(crate) const DEFAULT_COMPACTION_OLD_DATA_SIZE: ReadableSize = ReadableSize::
 /// Minimum interval between per-node file-level GC compaction triggers. `0`
 /// disables the rate limit.
 pub(crate) const DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS: u64 = 5;
+/// Default reclaimable-rows ratio `(old_version_rows + latest_delete_rows) /
+/// total_rows` that triggers automatic columnar L2 in-place GC compaction.
+pub(crate) const DEFAULT_COLUMNAR_GC_RATIO: f64 = 0.3;
+/// Minimum interval between per-node automatic columnar GC triggers. `0`
+/// disables the store-level rate limit.
+pub(crate) const DEFAULT_COLUMNAR_GC_MIN_INTERVAL_SECS: u64 = 5;
+/// Per-shard cooldown between automatic columnar GC triggers. `0` disables
+/// per-shard cooldown.
+pub(crate) const DEFAULT_COLUMNAR_GC_SHARD_COOLDOWN_SECS: u64 = 30;
+/// Maximum input bytes for a single automatic columnar L2 GC compaction task.
+pub(crate) const DEFAULT_COLUMNAR_GC_MAX_INPUT_BYTES: ReadableSize = ReadableSize::mb(128);
 
 /// The maximum configured memtable target size. An individual write can exceed
 /// this target and will cause the memtable to be switched afterward.
@@ -150,6 +161,20 @@ pub struct Config {
     /// set that crashes peers whose `is_move_down` lacks the
     /// empty-`top_deletes` guard. Flip on once no such peer remains.
     pub file_gc_compaction_allow_l3: bool,
+    /// Enable automatic columnar L2 in-place GC compaction. Off by default.
+    pub enable_columnar_gc: bool,
+    /// Minimum reclaimable-rows ratio `(old_version_rows + latest_delete_rows)
+    /// / total_rows` required to trigger automatic columnar L2 GC
+    /// compaction.
+    pub columnar_gc_ratio: f64,
+    /// Minimum interval between automatic columnar GC triggers on a node. `0`
+    /// disables the store-level rate limit.
+    pub columnar_gc_min_interval: ReadableDuration,
+    /// Minimum per-shard cooldown between automatic columnar GC triggers. `0`
+    /// disables the per-shard cooldown.
+    pub columnar_gc_shard_cooldown: ReadableDuration,
+    /// Maximum total input bytes per automatic columnar L2 GC compaction task.
+    pub columnar_gc_max_input_bytes: ReadableSize,
 
     /// The remote worker address to run analyze and checksum requests.
     pub remote_worker_addr: String,
@@ -335,6 +360,13 @@ impl Default for Config {
                 DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS,
             ),
             file_gc_compaction_allow_l3: false,
+            enable_columnar_gc: false,
+            columnar_gc_ratio: DEFAULT_COLUMNAR_GC_RATIO,
+            columnar_gc_min_interval: ReadableDuration::secs(DEFAULT_COLUMNAR_GC_MIN_INTERVAL_SECS),
+            columnar_gc_shard_cooldown: ReadableDuration::secs(
+                DEFAULT_COLUMNAR_GC_SHARD_COOLDOWN_SECS,
+            ),
+            columnar_gc_max_input_bytes: DEFAULT_COLUMNAR_GC_MAX_INPUT_BYTES,
             table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
             keyspace_auto_blacklist_threshold: DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD,
             remote_worker_addr: "".to_string(),
@@ -488,6 +520,12 @@ impl Config {
             || self.file_gc_compaction_max_overlap_ratio <= 0.0
         {
             return Err("file-gc-compaction-max-overlap-ratio must be finite and > 0.0".into());
+        }
+        if !valid_ratio(self.columnar_gc_ratio) {
+            return Err("columnar-gc-ratio must be finite and in (0.0, 1.0]".into());
+        }
+        if self.columnar_gc_max_input_bytes.0 == 0 {
+            return Err("columnar-gc-max-input-bytes must be positive".into());
         }
         Ok(())
     }
@@ -726,5 +764,25 @@ mod tests {
             cfg.file_gc_compaction_max_overlap_ratio = valid_ratio;
             cfg.validate().unwrap();
         }
+    }
+
+    #[test]
+    fn test_validate_columnar_gc_config() {
+        let default_cfg = Config::default();
+        assert!(!default_cfg.enable_columnar_gc);
+        assert_eq!(default_cfg.columnar_gc_ratio, DEFAULT_COLUMNAR_GC_RATIO);
+        default_cfg.validate().unwrap();
+
+        for invalid_ratio in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut cfg = Config::default();
+            cfg.columnar_gc_ratio = invalid_ratio;
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("columnar-gc-ratio"));
+        }
+
+        let mut cfg = Config::default();
+        cfg.columnar_gc_max_input_bytes = ReadableSize(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("columnar-gc-max-input-bytes"));
     }
 }

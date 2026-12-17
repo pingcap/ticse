@@ -667,10 +667,27 @@ impl Engine {
             let mut schema_version = old_data.schema_version;
             let mut restore_version = old_data.restore_version;
             let mut schema_file = old_data.schema_file.clone();
-            // If the target shard has no schema file and the source has schema file, we
-            // should merge the schema file to target.
-            if schema_file.is_none() {
-                if let Some(source_schema_file) = source.schema_file.as_ref() {
+            if let Some(source_schema_file) = source.schema_file.as_ref() {
+                let (target_valid, target_file_id, target_ver, target_restore_ver) =
+                    match schema_file.as_ref() {
+                        Some(target_schema_file) => (
+                            true,
+                            target_schema_file.get_file_id(),
+                            target_schema_file.get_version(),
+                            target_schema_file.get_restore_version(),
+                        ),
+                        None => (false, 0, schema_version, restore_version),
+                    };
+                if meta::should_adopt_source_schema(
+                    target_valid,
+                    target_file_id,
+                    target_ver,
+                    target_restore_ver,
+                    true,
+                    source_schema_file.get_file_id(),
+                    source_schema_file.get_version(),
+                    source_schema_file.get_restore_version(),
+                ) {
                     schema_version = source_schema_file.get_version();
                     restore_version = source_schema_file.get_restore_version();
                     schema_file = source.schema_file.clone();

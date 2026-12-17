@@ -1563,6 +1563,15 @@ impl TikvServer {
             conf.kvengine.file_gc_compaction_min_interval.0.as_nanos() as u64,
         );
         kv_opts.set_file_gc_compaction_allow_l3(conf.kvengine.file_gc_compaction_allow_l3);
+        kv_opts.set_enable_columnar_gc(conf.kvengine.enable_columnar_gc);
+        kv_opts.set_columnar_gc_ratio(conf.kvengine.columnar_gc_ratio);
+        kv_opts.set_columnar_gc_min_interval_ns(
+            conf.kvengine.columnar_gc_min_interval.0.as_nanos() as u64,
+        );
+        kv_opts.set_columnar_gc_shard_cooldown_ns(
+            conf.kvengine.columnar_gc_shard_cooldown.0.as_nanos() as u64,
+        );
+        kv_opts.set_columnar_gc_max_input_bytes(conf.kvengine.columnar_gc_max_input_bytes.0);
         kv_opts.for_restore = for_restore;
 
         kv_opts.dfs_load_concurrency_per_request = conf.kvengine.dfs_load_concurrency_per_request;

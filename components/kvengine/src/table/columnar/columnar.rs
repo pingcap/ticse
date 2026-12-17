@@ -49,9 +49,80 @@ use crate::{
 pub const HANDLE_COL_ID: i32 = -1;
 pub(crate) const VERSION_COL_ID: i32 = -1024;
 pub(crate) const PROP_KEY_PACK_MVCC_STATS: &[u8] = b"pack_mvcc_stats_v1";
+pub const PROP_KEY_MVCC_STATS: &[u8] = b"mvcc_stats_v1";
 pub(crate) const PACK_HAS_DELETE: u8 = 1 << 0;
 pub(crate) const PACK_HAS_MULTI_VERSION: u8 = 1 << 1;
 const PACK_MVCC_STATS_VERSION: u8 = 1;
+const COLUMNAR_MVCC_STATS_VERSION: u8 = 1;
+const COLUMNAR_MVCC_STATS_ENCODED_LEN: usize = 1 + 8 * 3;
+
+/// Exact per-file MVCC row counters computed during columnar file build.
+///
+/// Within each table rows are sorted by `(handle ASC, version DESC)`:
+/// - `total_rows`: total physical rows in the file across all tables.
+/// - `old_version_rows`: rows whose handle equals the preceding row's handle
+///   within the same table (all non-latest MVCC versions, including old
+///   deletes).
+/// - `latest_delete_rows`: latest-version rows for a handle whose version is a
+///   delete tombstone.
+///
+/// `old_version_rows` and `latest_delete_rows` are strictly disjoint subsets of
+/// `total_rows`, so `old_version_rows + latest_delete_rows <= total_rows`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColumnarMvccStats {
+    pub total_rows: u64,
+    pub old_version_rows: u64,
+    pub latest_delete_rows: u64,
+}
+
+impl ColumnarMvccStats {
+    pub fn reclaimable_rows(&self) -> u64 {
+        self.old_version_rows
+            .saturating_add(self.latest_delete_rows)
+    }
+
+    pub fn reclaimable_ratio(&self) -> Option<f64> {
+        (self.total_rows > 0).then(|| self.reclaimable_rows() as f64 / self.total_rows as f64)
+    }
+
+    pub(crate) fn add(&mut self, other: Self) {
+        self.total_rows = self.total_rows.saturating_add(other.total_rows);
+        self.old_version_rows = self.old_version_rows.saturating_add(other.old_version_rows);
+        self.latest_delete_rows = self
+            .latest_delete_rows
+            .saturating_add(other.latest_delete_rows);
+    }
+
+    pub(crate) fn encode(&self) -> [u8; COLUMNAR_MVCC_STATS_ENCODED_LEN] {
+        let mut buf = [0u8; COLUMNAR_MVCC_STATS_ENCODED_LEN];
+        buf[0] = COLUMNAR_MVCC_STATS_VERSION;
+        buf[1..9].copy_from_slice(&self.total_rows.to_le_bytes());
+        buf[9..17].copy_from_slice(&self.old_version_rows.to_le_bytes());
+        buf[17..25].copy_from_slice(&self.latest_delete_rows.to_le_bytes());
+        buf
+    }
+
+    pub(crate) fn parse(mut buf: &[u8]) -> Option<Self> {
+        if buf.len() != COLUMNAR_MVCC_STATS_ENCODED_LEN {
+            return None;
+        }
+        let version = buf.get_u8();
+        if version != COLUMNAR_MVCC_STATS_VERSION {
+            return None;
+        }
+        let total_rows = buf.get_u64_le();
+        let old_version_rows = buf.get_u64_le();
+        let latest_delete_rows = buf.get_u64_le();
+        if old_version_rows.saturating_add(latest_delete_rows) > total_rows {
+            return None;
+        }
+        Some(Self {
+            total_rows,
+            old_version_rows,
+            latest_delete_rows,
+        })
+    }
+}
 
 /// Recognizes version read requests without changing the persisted column ID.
 pub fn is_version_column(col_id: i64) -> bool {
@@ -894,6 +965,7 @@ impl ColumnarFile {
         let mut encryption_ver = 0;
         let mut origin_fid = None;
         let mut estimated_kv_size = 0;
+        let mut mvcc_stats = None;
         let property_offset = table_offsets_offset
             .checked_sub(footer.properties_size as u64)
             .ok_or(Error::InvalidFileSize)?;
@@ -916,6 +988,8 @@ impl ColumnarFile {
                 origin_fid = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_ESTIMATED_KV_SIZE {
                 estimated_kv_size = parse_u64_property(val)? as usize;
+            } else if key == PROP_KEY_MVCC_STATS {
+                mvcc_stats = ColumnarMvccStats::parse(val);
             }
             prop_remain = remain;
         }
@@ -952,6 +1026,7 @@ impl ColumnarFile {
                 origin_fid,
                 index_offset,
                 estimated_kv_size,
+                mvcc_stats,
             }),
         };
         if let Some(ref cache) = cache {
@@ -1063,6 +1138,10 @@ impl ColumnarFile {
         self.core.max_version
     }
 
+    pub fn mvcc_stats(&self) -> Option<ColumnarMvccStats> {
+        self.core.mvcc_stats
+    }
+
     pub fn get_snap_version(&self) -> Option<SnapVersion> {
         self.core.snap_version
     }
@@ -1147,6 +1226,7 @@ struct ColumnarFileCore {
     origin_fid: Option<u64>,
     index_offset: u32,
     estimated_kv_size: usize,
+    mvcc_stats: Option<ColumnarMvccStats>,
 }
 
 #[derive(Clone)]

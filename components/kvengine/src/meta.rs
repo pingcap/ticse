@@ -1493,7 +1493,12 @@ impl ShardMeta {
 
     pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
         if comp.target_level == 2 {
-            self.columnar_l2_snap_version = comp.snap_version.into();
+            let snap_version: SnapVersion = comp.snap_version.into();
+            if snap_version.is_zero() {
+                self.columnar_l2_snap_version = SnapVersion::zero();
+            } else {
+                self.columnar_l2_snap_version = self.columnar_l2_snap_version.max(snap_version);
+            }
         }
 
         let col_change = comp.get_columnar_change();
@@ -1984,6 +1989,7 @@ impl ShardMeta {
             self.blob_id_map.clear();
             self.vector_indexes.clear();
             self.clear_fts();
+            self.schema = SchemaFileMeta::default();
             // remove DEL_PREFIXES_KEY property if exists
             self.del_property(DEL_PREFIXES_KEY);
             self.del_property(STORAGE_CLASS_KEY);
@@ -2707,20 +2713,52 @@ impl SchemaFileMeta {
     }
 
     pub fn merge_from(&mut self, tag: &ShardTag, source: &SchemaFileMeta) {
-        if source.schema_restore_ver == self.schema_restore_ver
-            && source.schema_file_ver >= self.schema_file_ver
-        {
-            self.schema_file_id = source.schema_file_id;
-            self.schema_file_ver = source.schema_file_ver;
-        } else if source.schema_restore_ver != self.schema_restore_ver
-            && source.schema_file_id > self.schema_file_id
-        {
+        if !should_adopt_source_schema(
+            self.is_valid(),
+            self.schema_file_id,
+            self.schema_file_ver,
+            self.schema_restore_ver,
+            source.is_valid(),
+            source.schema_file_id,
+            source.schema_file_ver,
+            source.schema_restore_ver,
+        ) {
+            return;
+        }
+        if self.is_valid() && source.schema_restore_ver != self.schema_restore_ver {
             // Happens during restore and only one of the source/target has been restored.
             // The restored schema should have larger schema file id.
             info!("{} merge schema file meta with different restore ver", tag;
                 "current" => ?self, "source" => ?source);
-            *self = source.clone();
         }
+        *self = source.clone();
+    }
+}
+
+/// Shared Region Merge schema selection rule for both `ShardMeta` and live
+/// `ShardData` so merge never retains an older schema file over a newer source
+/// schema or overwrites a valid schema with a cleared one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_adopt_source_schema(
+    target_valid: bool,
+    target_file_id: u64,
+    target_ver: i64,
+    target_restore_ver: u64,
+    source_valid: bool,
+    source_file_id: u64,
+    source_ver: i64,
+    source_restore_ver: u64,
+) -> bool {
+    if !source_valid {
+        return false;
+    }
+    if !target_valid {
+        return true;
+    }
+    if source_restore_ver == target_restore_ver {
+        source_ver >= target_ver
+    } else {
+        source_file_id > target_file_id
     }
 }
 

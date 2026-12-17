@@ -3,6 +3,7 @@
 
 mod test_blob_store;
 mod test_columnar;
+mod test_columnar_l2_gc;
 mod test_fts;
 mod test_gc_lock_extra_cf;
 mod test_ia_auto_file;

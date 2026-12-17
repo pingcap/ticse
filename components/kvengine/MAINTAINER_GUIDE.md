@@ -1379,6 +1379,30 @@ Why:
 - Columnar data is derived;
 - It can be rebuilt from row data when needed.
 
+### 18.5 Automatic Columnar L2 In-Place GC
+
+- New columnar files persist exact per-file MVCC counters (`mvcc_stats_v1`:
+  `total_rows`, `old_version_rows`, `latest_delete_rows`). Legacy files without
+  this property are conservatively skipped by automatic L2 GC.
+- Automatic GC (`CompactionType::ColumnarL2Gc`, guarded by
+  `enable-columnar-gc`, default `false`) rewrites only shard-owned L2 files
+  (`L2 -> L2`) whose `max_version <= gc_safe_point`, grouping overlapping L2
+  files atomically and batching only contiguous L2 ranges within
+  `columnar-gc-max-input-bytes`. It never touches L0/L1 files, never advances
+  `l2_snap_version`, and keeps non-zero `l2_snap_version` monotonic on apply.
+- L2 file output splits never split versions of the same handle across adjacent
+  L2 files, and region merge uses one shared schema adoption rule
+  (`should_adopt_source_schema`) across `ShardMeta::merge_from` and live
+  `Engine::commit_merge`.
+- Stale L2 GC `ChangeSet`s are validated process-locally against leader/epoch,
+  shard `update_counter`, schema/restore versions, input file presence, and
+  non-regressing `gc_safe_point` before Raft propose, discarding stale outputs
+  via async DFS removal without adding persisted Raft fields.
+- Older remote workers that reject the `ColumnarL2Gc` variant (HTTP 400
+  `unknown variant`) are skipped per request without deregistration and fall
+  back cleanly to compatible workers or local compaction without bumping
+  `CURRENT_COMPACTOR_VERSION`.
+
 ## 19. Vector Index Pipeline
 
 ### 19.1 Vector Index Files

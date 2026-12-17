@@ -5301,3 +5301,169 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
+
+#[test]
+fn test_cold_leader_stop_writes_triggers_columnar_l2_gc_and_stale_discard_before_propose() {
+    use kvengine::{
+        columnar_gc::test_helpers::{
+            build_test_tombstone_l2_fixture, record_test_columnar_l2_gc_proof,
+        },
+        dfs::{self, FileType},
+        prepare::PrepareOpts,
+    };
+    use txn_types::{ClusterGcStates, GcState};
+
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_cold_test_env(TestConfig::default());
+    raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+    raft_ctx.cfg.cold_region.region_heartbeat_interval = ReadableDuration::minutes(5);
+    raft_ctx.cfg.cold_region.leader_heartbeat_interval = ReadableDuration::minutes(15);
+    fsm.peer.raft_group.raft.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+    fsm.peer.saturate_election_elapsed();
+    fsm.peer.set_cold_state(ColdPeerState::Cold, "test");
+
+    let kv = raft_ctx.global.engines.kv.clone();
+    kv.opts.set_build_columnar(true);
+    kv.opts.set_columnar_gc_ratio(0.3);
+    kv.opts.set_columnar_gc_min_interval_ns(0);
+    kv.opts.set_columnar_gc_shard_cooldown_ns(0);
+    assert!(!kv.opts.enable_columnar_gc());
+
+    let region_id = fsm.region_id();
+    let shard = kv.get_shard(region_id).unwrap();
+    let keyspace_id = shard.keyspace_id;
+    let table_id = 101i64;
+    let schema_file_id = 1001u64;
+    let l2_file_id = 1002u64;
+    let (schema_bytes, l2_bytes, col_create_pb) =
+        build_test_tombstone_l2_fixture(keyspace_id, 10, table_id, l2_file_id, 150, &[1, 2]);
+    kv.fs
+        .get_runtime()
+        .block_on(kv.fs.create(
+            schema_file_id,
+            schema_bytes,
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    kv.fs
+        .get_runtime()
+        .block_on(
+            kv.fs.create(
+                l2_file_id,
+                l2_bytes,
+                dfs::Options::default()
+                    .with_type(FileType::Columnar)
+                    .with_shard(shard.id, shard.ver),
+            ),
+        )
+        .unwrap();
+
+    // Install schema and L2 file through prepare + apply.
+    let mut schema_cs = kvengine::new_change_set(shard.id, shard.ver);
+    schema_cs.set_sequence(shard.get_meta_sequence() + 1);
+    let sm = schema_cs.mut_update_schema_meta();
+    sm.set_file_id(schema_file_id);
+    sm.set_version(10);
+    sm.set_restore_version(0);
+    let prepared_schema = kv
+        .prepare_change_set(schema_cs, PrepareOpts::default())
+        .unwrap();
+    kv.apply_change_set(&prepared_schema).unwrap();
+
+    let mut l2_cs = kvengine::new_change_set(shard.id, shard.ver);
+    l2_cs.set_sequence(shard.get_meta_sequence() + 1);
+    let cc = l2_cs.mut_columnar_compaction();
+    cc.set_target_level(2);
+    cc.set_snap_version(20);
+    cc.set_columnar_table_ids(vec![table_id]);
+    cc.mut_columnar_change()
+        .mut_columnar_creates()
+        .push(col_create_pb);
+    let prepared_l2 = kv
+        .prepare_change_set(l2_cs, PrepareOpts::default())
+        .unwrap();
+    kv.apply_change_set(&prepared_l2).unwrap();
+
+    kv.set_shard_active(region_id, true);
+    assert!(shard.ready_to_compact());
+    assert!(!shard.has_compaction_priority());
+
+    let mut gc_state = GcState::default(keyspace_id);
+    gc_state.txn_safe_point = TimeStamp::new(200);
+    gc_state.gc_safe_point = TimeStamp::new(200);
+    gc_state.is_keyspace_level_gc = true;
+    let mut gc_map = HashMap::default();
+    gc_map.insert(keyspace_id, gc_state);
+    kv.update_cluster_gc_states_cache(ClusterGcStates::new(
+        gc_map,
+        tikv_util::time::Instant::now_coarse(),
+    ));
+
+    // 1) Default enable-columnar-gc = false: cold leader tick does nothing.
+    handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![PeerMsg::ColdRegionTick(0)]);
+    assert!(!shard.has_compaction_priority());
+    assert!(!shard.is_compacting());
+
+    // 2) Stale L2 GC change set delivered to PeerFsm must be dropped before
+    // proposing to Raft without advancing raft_log.last_index().
+    let mut stale_cs = kvengine::new_change_set(shard.id, shard.ver);
+    let stale_cc = stale_cs.mut_columnar_compaction();
+    stale_cc.set_target_level(2);
+    stale_cc.set_snap_version(20);
+    stale_cc.set_is_manual_major_compaction(false);
+    let mut col_del = kvenginepb::ColumnarDelete::default();
+    col_del.set_id(l2_file_id);
+    col_del.set_level(2);
+    stale_cc
+        .mut_columnar_change()
+        .mut_columnar_deletes()
+        .push(col_del);
+    // Record a proof whose expected update_counter is stale (old value 0).
+    record_test_columnar_l2_gc_proof(
+        &kv,
+        shard.id,
+        shard.ver,
+        10,
+        0,
+        0,
+        vec![l2_file_id],
+        vec![],
+        200,
+    );
+    let last_index_before = fsm.peer.raft_group.raft.raft_log.last_index();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(stale_cs, Callback::None)],
+    );
+    assert_eq!(
+        fsm.peer.raft_group.raft.raft_log.last_index(),
+        last_index_before,
+        "stale columnar L2 GC change set must be discarded before Raft proposal"
+    );
+
+    // 3) Enable columnar GC and trigger a cold leader sweep: automatic L2 GC
+    // schedules on the stopped-write cold leader when safe point passes
+    // max_version.
+    kv.opts.set_enable_columnar_gc(true);
+    assert_eq!(
+        shard.find_columnar_l2_gc_candidate(200).unwrap().file_ids,
+        vec![l2_file_id]
+    );
+    handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![PeerMsg::ColdRegionTick(1)]);
+    let triggered = shard.has_compaction_priority()
+        || shard.is_compacting()
+        || shard.is_columnar_gc_in_cooldown(
+            tikv_util::time::timespec_to_ns(tikv_util::time::monotonic_raw_now()),
+            60_000_000_000,
+        );
+    assert!(
+        triggered,
+        "cold leader tick must schedule automatic columnar L2 GC when enabled"
+    );
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}

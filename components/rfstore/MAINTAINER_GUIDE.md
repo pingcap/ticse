@@ -1030,6 +1030,12 @@ Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - `check_gc_compaction` uses kvengine `is_critical_low_space()` to skip
   automatic GC compaction when available disk space is below 5% of capacity,
   avoiding temporary local-file growth while local file GC is still catching up.
+- Calls `check_columnar_gc_compaction` (also invoked on `on_cold_region_tick`
+  for cold leaders) to trigger low-priority automatic columnar L2 in-place GC
+  using only resident metadata. Before proposing a generated columnar L2 GC
+  `ChangeSet`, `on_generate_engine_change_set` validates leadership, region
+  epoch, and shard state via `kv.validate_columnar_l2_gc_before_propose` and
+  drops stale results without sync file I/O.
 
 Memtable switching rationale.
 - Memtable size is only known on the apply side.

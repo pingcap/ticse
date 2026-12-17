@@ -207,6 +207,9 @@ impl EngineCore {
             local_disk_sync_progress: std::sync::OnceLock::new(),
             worker_handles: Default::default(),
             file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
+            columnar_gc_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
+            columnar_gc_inflight: Arc::new(AtomicBool::new(false)),
+            pending_columnar_l2_gc_proofs: Mutex::new(HashMap::default()),
         }
     }
 

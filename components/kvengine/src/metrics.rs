@@ -751,6 +751,26 @@ lazy_static! {
     ).unwrap();
 }
 
+// Keep automatic columnar GC metrics in their own `lazy_static!` block to stay
+// within the default macro recursion limit.
+lazy_static! {
+    pub static ref ENGINE_COLUMNAR_GC_TRIGGER_SKIP_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_columnar_gc_trigger_skip_counter",
+        "Total number of automatic columnar L2 GC trigger checks skipped, by reason",
+        &["reason"]
+    ).unwrap();
+    pub static ref ENGINE_COLUMNAR_GC_STALE_DISCARD_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_columnar_gc_stale_discard_counter",
+        "Total number of automatic columnar L2 GC compaction results discarded as stale, by reason",
+        &["reason"]
+    ).unwrap();
+    pub static ref ENGINE_COLUMNAR_GC_RATIO_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_columnar_gc_ratio",
+        "Distribution of the reclaimable-rows ratio at the moment automatic columnar L2 GC is triggered",
+        linear_buckets(0.0, 0.05, 21).unwrap()
+    ).unwrap();
+}
+
 // Keep columnar meta cache metrics in their own `lazy_static!` block.
 // A separate block avoids a crate-wide `#![recursion_limit]` bump.
 lazy_static! {

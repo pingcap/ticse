@@ -175,6 +175,9 @@ pub struct Shard {
     // the WRITE_CF metadata walk with an O(1) compare. A refresh recomputes it
     // from the live layout, so a newly reclaimable file reopens the scan.
     pub(crate) file_gc_candidate_min_max_ts: AtomicU64,
+    // Monotonic-ns timestamp of the last automatic columnar L2 GC trigger for
+    // this shard (`0` = never triggered).
+    pub(crate) last_columnar_gc_trigger_ns: AtomicU64,
 
     // Used for gc lock cf files.
     pub(crate) lv1plus_min_lock_file_max_ts: AtomicU64, // the min max_ts of all lock cf sst files.
@@ -428,6 +431,7 @@ impl Shard {
             store_usage_stats: RwLock::new(ShardStoreUsageStats::default()),
             sst_max_ts: Default::default(),
             file_gc_candidate_min_max_ts: AtomicU64::new(u64::MAX),
+            last_columnar_gc_trigger_ns: AtomicU64::new(0),
             lv1plus_min_lock_file_max_ts: Default::default(),
             lv1_min_max_extra_ts: Default::default(),
             meta_seq: Default::default(),
@@ -2026,7 +2030,7 @@ impl Shard {
         None
     }
 
-    fn get_table_ids_need_columnar_major_compaction(
+    pub(crate) fn get_table_ids_need_columnar_major_compaction(
         &self,
         data: &ShardData,
     ) -> (

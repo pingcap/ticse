@@ -26,6 +26,7 @@ pub use config::{
     PerKeyspaceConfig as KvEnginePerKeyspaceConfig,
 };
 pub mod columnar_cancel;
+pub mod columnar_gc;
 pub mod context;
 pub mod dfs;
 pub mod engine;
@@ -69,6 +70,7 @@ mod value_cache;
 
 pub use apply::*;
 pub use cloud_encryption::{EncryptionState, ToEncryptionState};
+pub use columnar_gc::ColumnarL2GcCandidate;
 pub use compaction::*;
 use concat_iterator::ConcatIterator;
 #[cfg(test)]

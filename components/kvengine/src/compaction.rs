@@ -393,6 +393,17 @@ impl CompactionClient {
         self.remote_compactors.lock().unwrap().select(preferred)
     }
 
+    fn select_remote_compactor_excluding(
+        &self,
+        preferred: Option<&RemoteCompactor>,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Option<RemoteCompactor> {
+        self.remote_compactors
+            .lock()
+            .unwrap()
+            .select_excluding(preferred, excluded)
+    }
+
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
         #[cfg(debug_assertions)]
         req.debug_assert_input_files_match_inputs();
@@ -439,10 +450,23 @@ impl CompactionClient {
             let tag = ShardTag::from_comp_req(req.as_ref());
             let mut bo =
                 ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(10), 5);
+            let mut incompatible_urls = std::collections::HashSet::new();
             loop {
                 match self.remote_compact(req, &remote_compactor.remote_url).await {
                     result @ Ok(_) => break result,
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
+                        incompatible_urls.insert(remote_compactor.remote_url.clone());
+                        if let Some(next) =
+                            self.select_remote_compactor_excluding(None, &incompatible_urls)
+                        {
+                            warn!(
+                                "{} remote compactor is incompatible, try next compactor: {:?}",
+                                tag, e;
+                                "next_remote_compactor" => &next.remote_url,
+                            );
+                            remote_compactor = next;
+                            continue;
+                        }
                         if self.allow_fallback_local {
                             warn!("{} fall back to local compact: {:?}", tag, e);
                             break local_compact(&ctx).await;
@@ -489,7 +513,9 @@ impl CompactionClient {
                                 Some(&remote_compactor)
                             };
                             sleep_async(delay).await;
-                            if let Some(next) = self.select_remote_compactor(preferred) {
+                            if let Some(next) = self
+                                .select_remote_compactor_excluding(preferred, &incompatible_urls)
+                            {
                                 remote_compactor = next;
                                 continue;
                             }
@@ -544,12 +570,14 @@ pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 pub const SCHEMA_OUT_OF_DATE_ERROR_CODE: StatusCode = StatusCode::CONFLICT;
 
-fn decode_remote_compaction_error(
+pub(crate) fn decode_remote_compaction_error(
     status: StatusCode,
     err_msg: String,
     remote_url: &str,
 ) -> crate::Error {
-    if status == INCOMPATIBLE_COMPACTOR_ERROR_CODE {
+    if status == INCOMPATIBLE_COMPACTOR_ERROR_CODE
+        || (status == StatusCode::BAD_REQUEST && err_msg.contains("unknown variant"))
+    {
         IncompatibleRemoteCompactor {
             url: remote_url.to_string(),
             msg: err_msg,
@@ -1038,6 +1066,29 @@ pub struct ColumnarCompaction {
     metrics_type: String,
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn columnar_l2_gc_compaction_for_test(
+    gc_safe_point: u64,
+    snap_version: SnapVersion,
+    source_columnar_files: Vec<(u32, u64)>,
+    schema_file_id: u64,
+    columnar_table_ids: Vec<i64>,
+    columnar_config: ColumnarTableBuildOptions,
+) -> CompactionType {
+    CompactionType::ColumnarL2Gc(ColumnarCompaction {
+        level: 2,
+        gc_safe_point,
+        snap_version,
+        source_row_files: vec![],
+        source_columnar_files,
+        schema_file_id,
+        columnar_table_ids,
+        columnar_config,
+        metrics_type: COMPACTION_TYPE_COLUMNAR_L2_GC.to_string(),
+    })
+}
+
 /// Cross-format full columnar rebuild (Columnar Major Compaction).
 ///
 /// Triggered by schema changes (ALTER TABLE add/remove tiflash replica) or
@@ -1412,6 +1463,7 @@ pub enum CompactionType {
     L1Plus(L1PlusCompaction),
     InPlaceWithColumnar(InPlaceCompactionCtx),
     Columnar(ColumnarCompaction),
+    ColumnarL2Gc(ColumnarCompaction),
     ColumnarMajor(ColumnarMajorCompaction),
     VectorIndex(VectorIndexUpdate),
     FtsCreateL0(FtsCreateL0Update),
@@ -1844,6 +1896,27 @@ impl Engine {
                     .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L1])
                     .inc();
                 self.trigger_columnar_l1_compaction(&shard).await
+            }
+            Some(CompactionPriority::ColumnarL2Gc {
+                file_ids,
+                gc_safe_point,
+                schema_version,
+                restore_version,
+                update_counter,
+                ..
+            }) => {
+                ENGINE_COMPACTION_TRIGGER_COUNTER
+                    .with_label_values(&[COMPACTION_TYPE_COLUMNAR_L2_GC])
+                    .inc();
+                self.trigger_columnar_l2_gc_compaction(
+                    &shard,
+                    file_ids,
+                    gc_safe_point,
+                    schema_version,
+                    restore_version,
+                    update_counter,
+                )
+                .await
             }
             Some(CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
@@ -4466,6 +4539,175 @@ impl Engine {
         Some(self.comp_client.compact(req).await)
     }
 
+    pub(crate) async fn trigger_columnar_l2_gc_compaction(
+        &self,
+        shard: &Shard,
+        file_ids: Vec<u64>,
+        request_gc_safe_point: u64,
+        schema_version: i64,
+        restore_version: u64,
+        update_counter: u64,
+    ) -> Option<Result<pb::ChangeSet>> {
+        let tag = shard.tag();
+        if !shard.opt.enable_columnar_gc() || !shard.opt.build_columnar() || file_ids.is_empty() {
+            return None;
+        }
+        let Some(_slot_guard) = self.try_acquire_columnar_gc_slot() else {
+            metrics::ENGINE_COLUMNAR_GC_TRIGGER_SKIP_COUNTER
+                .with_label_values(&["slot_busy"])
+                .inc();
+            info!(
+                "{} skip columnar L2 GC compaction because node slot is busy",
+                tag
+            );
+            return None;
+        };
+
+        let data = shard.get_data();
+        let schema_file = data.schema_file.as_ref()?;
+        if data.schema_version != schema_version
+            || data.restore_version != restore_version
+            || data.update_counter != update_counter
+            || data.col_levels.l2_snap_version.is_zero()
+            || data.has_unconverted_l0s()
+        {
+            info!(
+                "{} skip stale columnar L2 GC before dispatch", tag;
+                "expected_schema_ver" => schema_version,
+                "current_schema_ver" => data.schema_version,
+                "expected_restore_ver" => restore_version,
+                "current_restore_ver" => data.restore_version,
+                "expected_update_counter" => update_counter,
+                "current_update_counter" => data.update_counter,
+            );
+            return None;
+        }
+        let current_safe_point = self.get_gc_safe_point(shard.keyspace_id).into_inner();
+        if current_safe_point == 0 || current_safe_point < request_gc_safe_point {
+            info!(
+                "{} skip columnar L2 GC because safe point regressed", tag;
+                "request_safe_point" => request_gc_safe_point,
+                "current_safe_point" => current_safe_point,
+            );
+            return None;
+        }
+
+        let shard_bound = data.data_bound();
+        let tracked_tables: HashSet<i64> = data.columnar_table_ids.iter().copied().collect();
+        let mut total_size = 0u64;
+        let mut l2_tbl_ids = Vec::with_capacity(file_ids.len());
+        let mut tables_in_inputs = HashSet::new();
+        for &fid in &file_ids {
+            let Some(file) = data.col_levels.levels[2]
+                .files
+                .iter()
+                .find(|f| f.id() == fid)
+            else {
+                info!(
+                    "{} skip columnar L2 GC because input file {} disappeared",
+                    tag, fid
+                );
+                return None;
+            };
+            if !shard_bound.contains_bound(file.data_bound()) {
+                info!(
+                    "{} skip columnar L2 GC because input file {} is shared",
+                    tag, fid
+                );
+                return None;
+            }
+            for &tid in file.iter_tables() {
+                if !tracked_tables.contains(&tid) || schema_file.get_table(tid).is_none() {
+                    info!(
+                        "{} skip columnar L2 GC because table {} is not tracked in schema",
+                        tag, tid
+                    );
+                    return None;
+                }
+                tables_in_inputs.insert(tid);
+            }
+            l2_tbl_ids.push((2u32, fid));
+            total_size = total_size.saturating_add(file.get_file().size());
+        }
+        let mut columnar_table_ids: Vec<i64> = tables_in_inputs.into_iter().collect();
+        columnar_table_ids.sort_unstable();
+        if columnar_table_ids.is_empty() {
+            return None;
+        }
+
+        let mut req = self.new_compact_request_with_shard(shard);
+        req.gc_safe_point = current_safe_point;
+        let columnar_config = self.opts.columnar_build_options;
+        let estimated_num_files =
+            (total_size as usize / columnar_config.max_columnar_table_size).max(l2_tbl_ids.len());
+        try_set_alloc_ids_for_request!(
+            &mut req,
+            self.id_allocator,
+            l2_tbl_ids.len(),
+            estimated_num_files
+        );
+        let snap_version = data.col_levels.l2_snap_version;
+        let schema_file_id = schema_file.get_file_id();
+        let columnar_compaction = ColumnarCompaction {
+            level: 2,
+            gc_safe_point: current_safe_point,
+            snap_version,
+            source_row_files: vec![],
+            source_columnar_files: l2_tbl_ids,
+            schema_file_id,
+            columnar_table_ids,
+            columnar_config,
+            metrics_type: COMPACTION_TYPE_COLUMNAR_L2_GC.to_string(),
+        };
+        shard.record_max_used_gc_safe_point(current_safe_point.into());
+        req.input_size = total_size;
+        req.compaction_tp = CompactionType::ColumnarL2Gc(columnar_compaction);
+        info!(
+            "{} start columnar L2 GC compaction, num_files: {}, input_size: {}, safe_point: {}",
+            tag,
+            file_ids.len(),
+            total_size,
+            current_safe_point,
+        );
+
+        match self.comp_client.compact(req).await {
+            Ok(cs) => {
+                let created_file_ids: Vec<u64> = cs
+                    .get_columnar_compaction()
+                    .get_columnar_change()
+                    .get_columnar_creates()
+                    .iter()
+                    .map(|c| c.get_id())
+                    .collect();
+                let proof = crate::columnar_gc::ColumnarL2GcProof::new(
+                    shard.id,
+                    shard.ver,
+                    schema_version,
+                    restore_version,
+                    update_counter,
+                    file_ids,
+                    created_file_ids,
+                    current_safe_point,
+                );
+                if let Err(reason) = self.validate_columnar_l2_gc_state(&proof) {
+                    metrics::ENGINE_COLUMNAR_GC_STALE_DISCARD_COUNTER
+                        .with_label_values(&[reason])
+                        .inc();
+                    warn!(
+                        "{} discard stale columnar L2 GC compaction result", tag;
+                        "reason" => reason,
+                        "input_files" => ?proof.input_file_ids,
+                    );
+                    self.spawn_cleanup_discarded_columnar_l2_gc(&cs);
+                    return None;
+                }
+                self.record_pending_columnar_l2_gc_proof(proof);
+                Some(Ok(cs))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     pub(crate) async fn trigger_vector_index_update(
         &self,
         shard: &Shard,
@@ -4726,6 +4968,14 @@ pub(crate) enum CompactionPriority {
     ColumnarL1 {
         score: f64,
     },
+    ColumnarL2Gc {
+        score: f64,
+        file_ids: Vec<u64>,
+        gc_safe_point: u64,
+        schema_version: i64,
+        restore_version: u64,
+        update_counter: u64,
+    },
     ColumnarMajor {
         table_ids_to_add: Vec<i64>,
         table_ids_to_clear: Vec<i64>,
@@ -4783,6 +5033,7 @@ impl CompactionPriority {
             CompactionPriority::L0ToColumnar => 2.0,
             CompactionPriority::ColumnarL0 { score } => *score,
             CompactionPriority::ColumnarL1 { score } => *score,
+            CompactionPriority::ColumnarL2Gc { score, .. } => *score,
             CompactionPriority::ColumnarMajor { .. } => 1.5,
             CompactionPriority::ColumnarClear => f64::MAX,
             CompactionPriority::UpdateVectorIndex { score, .. } => *score,
@@ -4809,6 +5060,7 @@ impl CompactionPriority {
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => 0,
             CompactionPriority::ColumnarL1 { .. } => 1,
+            CompactionPriority::ColumnarL2Gc { .. } => 2,
             CompactionPriority::ColumnarMajor { .. } => -1,
             CompactionPriority::ColumnarClear => -1,
             CompactionPriority::UpdateVectorIndex { .. } => -1,
@@ -4835,6 +5087,7 @@ impl CompactionPriority {
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => -1,
             CompactionPriority::ColumnarL1 { .. } => -1,
+            CompactionPriority::ColumnarL2Gc { .. } => -1,
             CompactionPriority::ColumnarMajor { .. } => -1,
             CompactionPriority::ColumnarClear => -1,
             CompactionPriority::UpdateVectorIndex { .. } => -1,
@@ -5396,6 +5649,11 @@ pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
         CompactionType::Columnar(columnar_compaction) => {
             cs.set_columnar_compaction(
                 columnar_compact(ctx, columnar_compaction, &mut id_allocator).await?,
+            );
+        }
+        CompactionType::ColumnarL2Gc(columnar_compaction) => {
+            cs.set_columnar_compaction(
+                columnar_l2_gc_compact(ctx, columnar_compaction, &mut id_allocator).await?,
             );
         }
         CompactionType::ColumnarMajor(columnar_major_compaction) => {
@@ -6650,6 +6908,7 @@ const COMPACTION_TYPE_COLUMNAR: &str = "columnar";
 const COMPACTION_TYPE_L0_TO_COLUMNAR: &str = "l0_to_columnar";
 const COMPACTION_TYPE_COLUMNAR_L0: &str = "columnar_l0";
 const COMPACTION_TYPE_COLUMNAR_L1: &str = "columnar_l1";
+const COMPACTION_TYPE_COLUMNAR_L2_GC: &str = "columnar_l2_gc";
 const COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_COL: &str = "columnar_major_from_col";
 const COMPACTION_TYPE_COLUMNAR_MAJOR_FROM_SST: &str = "columnar_major_from_sst";
 const COMPACTION_TYPE_COLUMNAR_CLEAR: &str = "columnar_clear";
@@ -7484,6 +7743,45 @@ async fn compact_table_for_columnar(
         block_offset = tbl_builder.append_block(&block, block_offset);
         let estimated_size = tbl_builder.get_estimated_size() + file_builder.estimated_size;
         if estimated_size > columnar_config.max_columnar_table_size {
+            // For L2 files, never split versions of the same handle across two adjacent
+            // output files. Ensure we observe the next row and drain any remaining rows
+            // sharing the trailing handle before rotating.
+            if target_lvl == crate::table::columnar::MAX_COLUMNAR_LEVEL as u32 {
+                if let Some(last_handle) = tbl_builder.last_handle().map(|h| h.to_vec()) {
+                    loop {
+                        if block_offset >= block.length() {
+                            block.reset();
+                            block_offset = 0;
+                            res = reader
+                                .read_block(&mut block, columnar_config.pack_max_row_count)
+                                .await?;
+                            if res == 0 {
+                                break;
+                            }
+                        }
+                        let mut same_handle_end = block_offset;
+                        while same_handle_end < block.length()
+                            && block.handles.get_not_null_value(same_handle_end)
+                                == last_handle.as_slice()
+                        {
+                            same_handle_end += 1;
+                        }
+                        if same_handle_end == block_offset {
+                            break;
+                        }
+                        while block_offset < same_handle_end {
+                            block_offset = tbl_builder.append_block_range(
+                                &block,
+                                block_offset,
+                                same_handle_end,
+                            );
+                        }
+                    }
+                    if res == 0 {
+                        break;
+                    }
+                }
+            }
             output_stats.output_rows_from_columnar += tbl_builder.row_count() as u64;
             file_builder.add_table(tbl_builder);
             *cnt += 1;
@@ -7504,6 +7802,10 @@ async fn compact_table_for_columnar(
                 file_builder.file_id,
                 target_lvl,
             );
+            if block_offset < block.length() {
+                res = block.length() - block_offset;
+                continue;
+            }
         }
         if block_offset < block.length() {
             res = block.length() - block_offset;
@@ -7996,6 +8298,205 @@ async fn columnar_compact(
         }
         Err(e) => Err(e),
     }
+}
+
+async fn columnar_l2_gc_compact(
+    ctx: &CompactionCtx,
+    columnar_compaction: &ColumnarCompaction,
+    id_allocator: &mut LocalIdAllocator,
+) -> Result<pb::ColumnarCompaction> {
+    let mut stats = CompactionFileStats::default();
+    let result =
+        compact_columnar_l2_gc_files(ctx, columnar_compaction, id_allocator, &mut stats).await;
+    match result {
+        Ok(ret) => {
+            let metrics_type = if columnar_compaction.metrics_type.is_empty() {
+                COMPACTION_TYPE_COLUMNAR_L2_GC
+            } else {
+                columnar_compaction.metrics_type.as_str()
+            };
+            stats.observe(metrics_type);
+            Ok(ret)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Dedicated L2-to-L2 in-place GC compaction.
+///
+/// Kept completely separate from `compact_all_columnar_files` so automatic L2
+/// GC never sets `is_manual_major_compaction`, never advances
+/// `l2_snap_version`, never touches L0/L1 files, and safely merges legacy
+/// boundary-overlapping L2 files via `ColumnarMergeReader`.
+async fn compact_columnar_l2_gc_files(
+    ctx: &CompactionCtx,
+    columnar_compaction: &ColumnarCompaction,
+    id_allocator: &mut LocalIdAllocator,
+    stats: &mut CompactionFileStats,
+) -> Result<pb::ColumnarCompaction> {
+    if columnar_compaction.snap_version.is_zero() {
+        return Err(CompactionNotRetryable(
+            "columnar L2 GC requires non-zero l2_snap_version".to_string(),
+        ));
+    }
+    let mut ret = pb::ColumnarCompaction::default();
+    ret.set_snap_version(columnar_compaction.snap_version.into_inner());
+    ret.set_target_level(2);
+    ret.set_is_manual_major_compaction(false);
+    let tag = ctx.req.get_tag();
+
+    let mut l2_col_file_ids = Vec::with_capacity(columnar_compaction.source_columnar_files.len());
+    for &(level, file_id) in &columnar_compaction.source_columnar_files {
+        if level != 2 {
+            return Err(CompactionNotRetryable(format!(
+                "columnar L2 GC only accepts level 2 files, got level {}",
+                level
+            )));
+        }
+        l2_col_file_ids.push(file_id);
+    }
+    if l2_col_file_ids.is_empty() || columnar_compaction.columnar_table_ids.is_empty() {
+        return Ok(ret);
+    }
+
+    let schema_file_data = load_table_files(
+        ctx,
+        &[columnar_compaction.schema_file_id],
+        dfs::Options::default().with_type(FileType::Schema),
+        false,
+        None,
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| -> Error {
+        box_err!("missing schema file {}", columnar_compaction.schema_file_id)
+    })?;
+    let schema_file = SchemaFile::open(schema_file_data)?;
+
+    let opts = dfs::Options::default()
+        .with_type(FileType::Columnar)
+        .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
+    let l2_tbl_files = load_table_files(ctx, &l2_col_file_ids, opts, false, None).await?;
+    let mut l2_tbls = files_to_columnar_tables(l2_tbl_files, ctx.columnar_meta_cache.clone())?;
+    l2_tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
+    {
+        let tbl_changes = ret.mut_columnar_change();
+        for col_tbl in &l2_tbls {
+            stats.input_kv_from_columnar += col_tbl.get_estimated_kv_size() as u64;
+            stats.input_rows_from_columnar += col_tbl.estimated_rows()? as u64;
+            let mut col_delete = pb::ColumnarDelete::default();
+            col_delete.set_id(col_tbl.get_file().id());
+            col_delete.set_level(2);
+            tbl_changes.mut_columnar_deletes().push(col_delete);
+        }
+    }
+
+    let safe_ts = if columnar_compaction.gc_safe_point > 0 {
+        columnar_compaction.gc_safe_point
+    } else {
+        ctx.req.gc_safe_point
+    };
+
+    let mut file_builder = ColumnarFileBuilder::new(
+        id_allocator.alloc_id().await?,
+        None,
+        ctx.encryption_key.clone(),
+    );
+    let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len().max(1));
+    let mut cnt = 0;
+
+    let mut columnar_table_ids = columnar_compaction.columnar_table_ids.to_vec();
+    columnar_table_ids.sort_unstable();
+    columnar_table_ids.dedup();
+    for table_id in columnar_table_ids {
+        let schema = schema_file.get_table(table_id).ok_or_else(|| {
+            CompactionNotRetryable(format!(
+                "missing schema for table {} in columnar L2 GC",
+                table_id
+            ))
+        })?;
+        let table_files: Vec<ColumnarFile> = l2_tbls
+            .iter()
+            .filter(|f| f.has_table(table_id))
+            .cloned()
+            .collect();
+        if table_files.is_empty() {
+            continue;
+        }
+        let has_overlap = table_files
+            .windows(2)
+            .any(|pair| pair[0].get_biggest() >= pair[1].get_smallest());
+        let src_reader: Box<dyn ColumnarReader> = if has_overlap {
+            let mut readers: Vec<Box<dyn ColumnarReader>> = Vec::with_capacity(table_files.len());
+            for col_file in &table_files {
+                let reader = ColumnarTableReader::new(
+                    col_file,
+                    schema.clone(),
+                    None,
+                    ctx.encryption_key.clone(),
+                )?;
+                readers.push(Box::new(reader));
+            }
+            Box::new(ColumnarMergeReader::new(schema.clone(), readers))
+        } else {
+            Box::new(ColumnarConcatReader::new(
+                &table_files,
+                schema.clone(),
+                None,
+                ctx.encryption_key.clone(),
+            ))
+        };
+        let mut compact_reader = ColumnarCompactReader::new(src_reader, 2, schema, safe_ts);
+        compact_reader.set_unbounded_handle_range().await?;
+        compact_table_for_columnar(
+            ctx,
+            &mut compact_reader,
+            &mut file_builder,
+            schema,
+            2,
+            &mut cnt,
+            tx.clone(),
+            &columnar_compaction.columnar_config,
+            id_allocator,
+            stats,
+            CompactionBytesSource::Columnar,
+        )
+        .await?;
+    }
+    if file_builder.num_tables() > 0 {
+        cnt += 1;
+        persist_columnar_file(
+            2,
+            &mut file_builder,
+            tx,
+            ctx.dfs.clone(),
+            opts,
+            stats,
+            CompactionBytesSource::Columnar,
+        );
+    }
+
+    let tbl_changes = ret.mut_columnar_change();
+    let mut errors = vec![];
+    for _ in 0..cnt {
+        match rx.recv().await.unwrap() {
+            Err(err) => errors.push(err),
+            Ok(col_create) => {
+                tbl_changes.mut_columnar_creates().push(col_create);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors.pop().unwrap().into());
+    }
+    info!(
+        "{} compact_columnar_l2_gc_files done, safe_ts: {}, deletes: {}, creates: {}",
+        tag,
+        safe_ts,
+        tbl_changes.get_columnar_deletes().len(),
+        tbl_changes.get_columnar_creates().len(),
+    );
+    Ok(ret)
 }
 
 async fn convert_row_file_to_columnar_file(
@@ -10504,6 +11005,7 @@ mod tests {
             CompactionType::Unknown,
             CompactionType::InPlaceWithColumnar(Default::default()),
             CompactionType::Columnar(Default::default()),
+            CompactionType::ColumnarL2Gc(Default::default()),
             CompactionType::ColumnarMajor(Default::default()),
             CompactionType::VectorIndex(Default::default()),
             CompactionType::FtsCreateL0(Default::default()),

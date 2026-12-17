@@ -25,9 +25,9 @@ use tipb::ColumnInfo;
 use crate::table::{
     ChecksumType, LZ4_COMPRESSION, SnapVersion, add_property,
     columnar::columnar::{
-        Block, COLUMNAR_MAGIC, ColumnBuffer, ColumnMeta, ColumnarFileFooter, HANDLE_COL_ID,
-        PACK_HAS_DELETE, PACK_HAS_MULTI_VERSION, PROP_KEY_PACK_MVCC_STATS, PackMvccStats,
-        VERSION_COL_ID, compress_pack, get_unsigned,
+        Block, COLUMNAR_MAGIC, ColumnBuffer, ColumnMeta, ColumnarFileFooter, ColumnarMvccStats,
+        HANDLE_COL_ID, PACK_HAS_DELETE, PACK_HAS_MULTI_VERSION, PROP_KEY_MVCC_STATS,
+        PROP_KEY_PACK_MVCC_STATS, PackMvccStats, VERSION_COL_ID, compress_pack, get_unsigned,
     },
     schema_file::Schema,
     sstable::PROP_KEY_ENCRYPTION_VER,
@@ -205,12 +205,14 @@ impl ColumnarFileBuilder {
             .sort_by(|a, b| a.schema.table_id.cmp(&b.schema.table_id));
 
         let mut max_version = 0;
+        let mut file_mvcc_stats = ColumnarMvccStats::default();
         let mut packs_total_size = 0;
         let mut index_total_size = 0;
         let mut tables_offsets = TableOffsets::new();
         for table in &mut self.tables {
             table.finish_table();
             max_version = max_version.max(table.max_version);
+            file_mvcc_stats.add(table.mvcc_stats());
             let table_size = table.compute_size();
             packs_total_size += table_size.packs_data_size;
             index_total_size += table_size.index_size;
@@ -250,6 +252,11 @@ impl ColumnarFileBuilder {
             &mut property_buf,
             PROP_KEY_ESTIMATED_KV_SIZE,
             &self.estimated_kv_size.to_le_bytes(),
+        );
+        add_property(
+            &mut property_buf,
+            PROP_KEY_MVCC_STATS,
+            &file_mvcc_stats.encode(),
         );
         let file_total_size = packs_total_size
             + index_total_size
@@ -338,6 +345,7 @@ struct PackMvccStatsBuilder {
     current_flags: u8,
     last_handle: Vec<u8>,
     current_rows: usize,
+    table_mvcc_stats: ColumnarMvccStats,
 }
 
 impl PackMvccStatsBuilder {
@@ -347,17 +355,27 @@ impl PackMvccStatsBuilder {
             current_flags: 0,
             last_handle: vec![],
             current_rows: 0,
+            table_mvcc_stats: ColumnarMvccStats::default(),
         }
     }
 
     fn append(&mut self, block: &Block, start_offset: usize, end_offset: usize) {
         for row_idx in start_offset..end_offset {
             let handle = block.handles.get_not_null_value(row_idx);
-            if self.current_rows > 0 && self.last_handle == handle {
+            let is_delete = block.versions.is_null(row_idx);
+            let same_as_prev =
+                self.table_mvcc_stats.total_rows > 0 && self.last_handle.as_slice() == handle;
+            if self.current_rows > 0 && same_as_prev {
                 self.current_flags |= PACK_HAS_MULTI_VERSION;
             }
-            if block.versions.is_null(row_idx) {
+            if is_delete {
                 self.current_flags |= PACK_HAS_DELETE;
+            }
+            self.table_mvcc_stats.total_rows += 1;
+            if same_as_prev {
+                self.table_mvcc_stats.old_version_rows += 1;
+            } else if is_delete {
+                self.table_mvcc_stats.latest_delete_rows += 1;
             }
             self.last_handle.clear();
             self.last_handle.extend_from_slice(handle);
@@ -371,7 +389,6 @@ impl PackMvccStatsBuilder {
         }
         self.flags.push(self.current_flags);
         self.current_flags = 0;
-        self.last_handle.clear();
         self.current_rows = 0;
     }
 
@@ -429,9 +446,18 @@ impl ColumnarTableBuilder {
     }
 
     pub(crate) fn append_block(&mut self, block: &Block, start_offset: usize) -> usize {
+        self.append_block_range(block, start_offset, block.length())
+    }
+
+    pub(crate) fn append_block_range(
+        &mut self,
+        block: &Block,
+        start_offset: usize,
+        limit_end_offset: usize,
+    ) -> usize {
         let (end_offset, finish_pack) =
             self.handle_builder
-                .append_handle(&block.handles, start_offset, block.length());
+                .append_handle(&block.handles, start_offset, limit_end_offset);
         self.pack_mvcc_stats_builder
             .append(block, start_offset, end_offset);
         if finish_pack {
@@ -613,6 +639,14 @@ impl ColumnarTableBuilder {
     pub(crate) fn row_count(&self) -> u32 {
         self.handle_builder.row_count
     }
+
+    pub(crate) fn mvcc_stats(&self) -> ColumnarMvccStats {
+        self.pack_mvcc_stats_builder.table_mvcc_stats
+    }
+
+    pub(crate) fn last_handle(&self) -> Option<&[u8]> {
+        self.handle_builder.last_handle()
+    }
 }
 
 pub struct ColumnarColumnBuilder {
@@ -753,6 +787,21 @@ impl ColumnarColumnBuilder {
             self.row_count += 1;
         }
         (row_end_off, false)
+    }
+
+    pub(crate) fn last_handle(&self) -> Option<&[u8]> {
+        debug_assert!(self.is_handle);
+        if self.row_count == 0 {
+            return None;
+        }
+        let current_len = self.pack_buffer.length();
+        if current_len > 0 {
+            Some(self.pack_buffer.get_not_null_value(current_len - 1))
+        } else if !self.max_handle.is_empty() {
+            Some(self.max_handle.as_slice())
+        } else {
+            None
+        }
     }
 
     fn finish_pack(&mut self, del_marks: Option<&[u8]>) {

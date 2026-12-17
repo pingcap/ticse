@@ -1372,6 +1372,7 @@ impl EngineCore {
     }
 
     fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet) {
+        self.clear_pending_columnar_l2_gc_proof_if_matches(cs);
         if self.opts.ignore_columnar_table_load {
             return;
         }
@@ -1381,7 +1382,12 @@ impl EngineCore {
         let old_data = shard.get_data();
         let mut new_col_levels = old_data.col_levels.clone();
         if col_comp.target_level == 2 {
-            new_col_levels.l2_snap_version = col_comp.get_snap_version().into();
+            let snap_version: SnapVersion = col_comp.get_snap_version().into();
+            if snap_version.is_zero() {
+                new_col_levels.l2_snap_version = SnapVersion::zero();
+            } else {
+                new_col_levels.l2_snap_version = new_col_levels.l2_snap_version.max(snap_version);
+            }
         }
         let deletes: HashSet<u64> = col_change
             .get_columnar_deletes()

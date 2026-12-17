@@ -239,6 +239,9 @@ impl Engine {
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
             file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
+            columnar_gc_trigger_limiter: FileGcCompactionTriggerLimiter::new(),
+            columnar_gc_inflight: Arc::new(AtomicBool::new(false)),
+            pending_columnar_l2_gc_proofs: Mutex::new(HashMap::default()),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -625,6 +628,10 @@ pub struct EngineCore {
     pub(crate) local_disk_sync_progress: OnceLock<Vec<LocalDiskSyncProgressRegistration>>,
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
     pub(crate) file_gc_compaction_trigger_limiter: FileGcCompactionTriggerLimiter,
+    pub(crate) columnar_gc_trigger_limiter: FileGcCompactionTriggerLimiter,
+    pub(crate) columnar_gc_inflight: Arc<AtomicBool>,
+    pub(crate) pending_columnar_l2_gc_proofs:
+        Mutex<HashMap<IdVer, crate::columnar_gc::ColumnarL2GcProof>>,
 }
 
 impl Drop for EngineCore {
@@ -968,6 +975,7 @@ impl EngineCore {
 
             self.encryption_key_manager
                 .deregister_current_key_for_shard(shard_id);
+            self.clear_pending_columnar_l2_gc_proof(shard.id_ver());
             return true;
         }
         false
@@ -1545,6 +1553,7 @@ impl EngineCore {
     // group.
     // Return `None` when the shard is not found.
     pub fn meta_committed(&self, cs: &kvenginepb::ChangeSet, rejected: bool) -> Option<()> {
+        self.clear_pending_columnar_l2_gc_proof_if_matches(cs);
         if cs.has_flush() || cs.has_initial_flush() {
             if rejected {
                 self.send_flush_msg(FlushMsg::Clear(cs.shard_id));
@@ -1587,6 +1596,7 @@ impl EngineCore {
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
             store_bool(&shard.compacting, false);
+            self.clear_pending_columnar_l2_gc_proof(IdVer::new(shard.id, shard.ver));
             self.send_flush_msg(FlushMsg::Clear(shard_id));
             self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
 
@@ -2126,7 +2136,8 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
         return false;
     }
 
-    available * PERCENT_DENOMINATOR < capacity * CRITICAL_LOW_SPACE_AVAILABLE_PERCENT
+    u128::from(available) * u128::from(PERCENT_DENOMINATOR)
+        < u128::from(capacity) * u128::from(CRITICAL_LOW_SPACE_AVAILABLE_PERCENT)
 }
 
 /// The fields needed to resolve a watched scope's GC boundary.

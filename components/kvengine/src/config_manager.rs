@@ -279,6 +279,11 @@ impl ConfigManager for KvEngineConfigManager {
         let update_file_gc_trigger_interval =
             change.contains_key("file_gc_compaction_min_interval");
         let update_file_gc_allow_l3 = change.contains_key("file_gc_compaction_allow_l3");
+        let update_columnar_gc_opts = change.contains_key("enable_columnar_gc")
+            || change.contains_key("columnar_gc_ratio")
+            || change.contains_key("columnar_gc_min_interval")
+            || change.contains_key("columnar_gc_shard_cooldown")
+            || change.contains_key("columnar_gc_max_input_bytes");
         if let Some(side_effects) = ia_side_effects {
             self.apply_ia_side_effects(side_effects)?;
         }
@@ -316,6 +321,18 @@ impl ConfigManager for KvEngineConfigManager {
         if update_file_gc_ratio_opts || update_file_gc_allow_l3 {
             self.opts
                 .set_file_gc_compaction_config_changed_at(timespec_to_ns(monotonic_raw_now()));
+        }
+        if update_columnar_gc_opts {
+            let cfg = self.config.value();
+            self.opts.set_enable_columnar_gc(cfg.enable_columnar_gc);
+            self.opts.set_columnar_gc_ratio(cfg.columnar_gc_ratio);
+            self.opts
+                .set_columnar_gc_min_interval_ns(cfg.columnar_gc_min_interval.0.as_nanos() as u64);
+            self.opts.set_columnar_gc_shard_cooldown_ns(
+                cfg.columnar_gc_shard_cooldown.0.as_nanos() as u64,
+            );
+            self.opts
+                .set_columnar_gc_max_input_bytes(cfg.columnar_gc_max_input_bytes.0);
         }
         Ok(())
     }
@@ -1076,5 +1093,34 @@ mod tests {
         let mut zero_mem = cfg.clone();
         zero_mem.ia.mem_cap = 0_u64.into();
         assert!(manager.dry_run(&cfg.diff(&zero_mem)).is_empty());
+    }
+
+    #[test]
+    fn test_dispatch_updates_columnar_gc_runtime_options() {
+        let cfg = KvEngineConfig::default();
+        let (track, opts, mut manager) = new_manager(cfg.clone());
+        assert!(!opts.enable_columnar_gc());
+
+        let mut new_cfg = cfg.clone();
+        new_cfg.enable_columnar_gc = true;
+        new_cfg.columnar_gc_ratio = 0.45;
+        new_cfg.columnar_gc_min_interval = ReadableDuration::secs(12);
+        new_cfg.columnar_gc_shard_cooldown = ReadableDuration::secs(45);
+        new_cfg.columnar_gc_max_input_bytes = ReadableSize::mb(64);
+        let change = cfg.diff(&new_cfg);
+        manager.dispatch(change).unwrap();
+
+        assert!(track.value().enable_columnar_gc);
+        assert!(opts.enable_columnar_gc());
+        assert_eq!(opts.columnar_gc_ratio(), 0.45);
+        assert_eq!(
+            opts.columnar_gc_min_interval_ns(),
+            ReadableDuration::secs(12).0.as_nanos() as u64
+        );
+        assert_eq!(
+            opts.columnar_gc_shard_cooldown_ns(),
+            ReadableDuration::secs(45).0.as_nanos() as u64
+        );
+        assert_eq!(opts.columnar_gc_max_input_bytes(), ReadableSize::mb(64).0);
     }
 }

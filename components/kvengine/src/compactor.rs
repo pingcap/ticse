@@ -94,13 +94,25 @@ impl RemoteCompactors {
         &mut self,
         preferred: Option<&RemoteCompactor>,
     ) -> Option<RemoteCompactor> {
+        self.select_excluding(preferred, &std::collections::HashSet::new())
+    }
+
+    /// Uses the preferred endpoint if eligible and not excluded, or rotates
+    /// across the remaining eligible endpoints.
+    pub(crate) fn select_excluding(
+        &mut self,
+        preferred: Option<&RemoteCompactor>,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Option<RemoteCompactor> {
+        let is_allowed = |entry: &&RemoteCompactor| !excluded.contains(&entry.remote_url);
         if let Some(current) = preferred.and_then(|preferred| {
             self.eligible()
+                .filter(is_allowed)
                 .find(|entry| entry.remote_url == preferred.remote_url)
         }) {
             return Some(current.clone());
         }
-        let count = self.eligible().count();
+        let count = self.eligible().filter(is_allowed).count();
         if count == 0 {
             return None;
         }
@@ -108,7 +120,7 @@ impl RemoteCompactors {
         if self.index >= count {
             self.index = 0;
         }
-        self.eligible().nth(self.index).cloned()
+        self.eligible().filter(is_allowed).nth(self.index).cloned()
     }
 
     fn eligible(&self) -> impl Iterator<Item = &RemoteCompactor> {

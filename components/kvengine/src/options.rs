@@ -20,11 +20,13 @@ use self::config::{
 };
 use crate::{
     config::{
-        DEFAULT_BASE_SIZE, DEFAULT_COMPACTION_OLD_DATA_RATIO, DEFAULT_COMPACTION_OLD_DATA_SIZE,
-        DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
-        DEFAULT_COMPACTION_TOMBS_RATIO, DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO,
-        DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS, DEFAULT_FILE_GC_COMPACTION_RATIO,
-        DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO,
+        DEFAULT_BASE_SIZE, DEFAULT_COLUMNAR_GC_MAX_INPUT_BYTES,
+        DEFAULT_COLUMNAR_GC_MIN_INTERVAL_SECS, DEFAULT_COLUMNAR_GC_RATIO,
+        DEFAULT_COLUMNAR_GC_SHARD_COOLDOWN_SECS, DEFAULT_COMPACTION_OLD_DATA_RATIO,
+        DEFAULT_COMPACTION_OLD_DATA_SIZE, DEFAULT_COMPACTION_REQUEST_VERSION,
+        DEFAULT_COMPACTION_TOMBS_COUNT, DEFAULT_COMPACTION_TOMBS_RATIO,
+        DEFAULT_FILE_GC_COMPACTION_MAX_OVERLAP_RATIO, DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS,
+        DEFAULT_FILE_GC_COMPACTION_RATIO, DEFAULT_FILE_GC_L1_INPUT_RECLAIM_RATIO,
     },
     ia::util::IaConfig,
     table::{
@@ -138,6 +140,18 @@ pub struct Options {
     /// Allow the last-level (L3) in-place file-level GC rewrite. Off by default
     /// for rolling-upgrade safety. Atomic so online config can update it.
     file_gc_compaction_allow_l3: AtomicBool,
+    /// Enable automatic columnar L2 in-place GC compaction. Off by default.
+    enable_columnar_gc: AtomicBool,
+    /// Reclaimable-rows ratio threshold for automatic columnar L2 GC
+    /// compaction.
+    columnar_gc_ratio: AtomicU64,
+    /// Store-level minimum interval (ns) between automatic columnar GC
+    /// triggers.
+    columnar_gc_min_interval_ns: AtomicU64,
+    /// Per-shard cooldown (ns) between automatic columnar GC triggers.
+    columnar_gc_shard_cooldown_ns: AtomicU64,
+    /// Maximum input bytes per automatic columnar L2 GC compaction task.
+    columnar_gc_max_input_bytes: AtomicU64,
 
     pub flow_control: FlowControlOptions,
 
@@ -220,6 +234,15 @@ impl Default for Options {
                 Duration::from_secs(DEFAULT_FILE_GC_COMPACTION_MIN_INTERVAL_SECS).as_nanos() as u64,
             ),
             file_gc_compaction_allow_l3: AtomicBool::new(false),
+            enable_columnar_gc: AtomicBool::new(false),
+            columnar_gc_ratio: AtomicU64::new(DEFAULT_COLUMNAR_GC_RATIO.to_bits()),
+            columnar_gc_min_interval_ns: AtomicU64::new(
+                Duration::from_secs(DEFAULT_COLUMNAR_GC_MIN_INTERVAL_SECS).as_nanos() as u64,
+            ),
+            columnar_gc_shard_cooldown_ns: AtomicU64::new(
+                Duration::from_secs(DEFAULT_COLUMNAR_GC_SHARD_COOLDOWN_SECS).as_nanos() as u64,
+            ),
+            columnar_gc_max_input_bytes: AtomicU64::new(DEFAULT_COLUMNAR_GC_MAX_INPUT_BYTES.0),
             flow_control: Default::default(),
             txn_file_worker_pool_size: 16,
             ia: IaConfig::disabled(),
@@ -327,6 +350,50 @@ impl Options {
     pub fn set_file_gc_compaction_allow_l3(&self, allow: bool) {
         self.file_gc_compaction_allow_l3
             .store(allow, Ordering::Relaxed);
+    }
+
+    pub fn enable_columnar_gc(&self) -> bool {
+        self.enable_columnar_gc.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enable_columnar_gc(&self, enable: bool) {
+        self.enable_columnar_gc.store(enable, Ordering::Relaxed);
+    }
+
+    pub fn columnar_gc_ratio(&self) -> f64 {
+        f64::from_bits(self.columnar_gc_ratio.load(Ordering::Relaxed))
+    }
+
+    pub fn set_columnar_gc_ratio(&self, ratio: f64) {
+        self.columnar_gc_ratio
+            .store(ratio.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn columnar_gc_min_interval_ns(&self) -> u64 {
+        self.columnar_gc_min_interval_ns.load(Ordering::Relaxed)
+    }
+
+    pub fn set_columnar_gc_min_interval_ns(&self, ns: u64) {
+        self.columnar_gc_min_interval_ns
+            .store(ns, Ordering::Relaxed);
+    }
+
+    pub fn columnar_gc_shard_cooldown_ns(&self) -> u64 {
+        self.columnar_gc_shard_cooldown_ns.load(Ordering::Relaxed)
+    }
+
+    pub fn set_columnar_gc_shard_cooldown_ns(&self, ns: u64) {
+        self.columnar_gc_shard_cooldown_ns
+            .store(ns, Ordering::Relaxed);
+    }
+
+    pub fn columnar_gc_max_input_bytes(&self) -> u64 {
+        self.columnar_gc_max_input_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_columnar_gc_max_input_bytes(&self, bytes: u64) {
+        self.columnar_gc_max_input_bytes
+            .store(bytes, Ordering::Relaxed);
     }
 }
 

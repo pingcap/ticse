@@ -1008,6 +1008,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
             self.maybe_clear_empty_keyspace_columnar();
+            self.check_columnar_gc_compaction();
             self.fsm.peer.check_peers();
             self.update_max_lag_metrics();
             self.fsm.peer.heartbeat_pd(self.ctx, true);
@@ -2836,6 +2837,7 @@ impl<'a> PeerMsgHandler<'a> {
             .msgs
             .push(ApplyMsg::Maintenance { region_id });
         self.check_gc_compaction();
+        self.check_columnar_gc_compaction();
         // A leader allocates an inflight buffer of `max_inflight_msgs` entries
         // for every follower and raft-rs never frees it by itself.
         self.fsm.peer.raft_group.raft.maybe_free_inflight_buffers();
@@ -3562,6 +3564,25 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
         let tag = self.peer.tag();
+        let kv = &self.ctx.global.engines.kv;
+        if let Err(reason) = kv.validate_columnar_l2_gc_before_propose(
+            &cs,
+            self.peer.is_leader(),
+            self.region().get_region_epoch().get_version(),
+            self.peer
+                .get_preprocessed_region()
+                .get_region_epoch()
+                .get_version(),
+        ) {
+            warn!(
+                "{} drop stale columnar L2 GC change set before propose",
+                tag;
+                "reason" => reason,
+                "shard_ver" => cs.get_shard_ver(),
+            );
+            kv.meta_committed(&cs, true);
+            return;
+        }
         info!("generate meta change event {:?}", &cs; "region" => tag);
         self.propose_change_set(cs, cb);
     }
@@ -4527,6 +4548,20 @@ impl<'a> PeerMsgHandler<'a> {
             if shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf) {
                 kv.trigger_compact(shard.id_ver());
             }
+        }
+    }
+
+    fn check_columnar_gc_compaction(&self) {
+        if !self.peer.is_leader() {
+            return;
+        }
+        let kv = &self.ctx.global.engines.kv;
+        if !kv.opts.enable_columnar_gc() {
+            return;
+        }
+        if let Some(shard) = kv.get_shard(self.region_id()) {
+            let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
+            kv.try_schedule_columnar_l2_gc(&shard, gc_safe_point);
         }
     }
 
