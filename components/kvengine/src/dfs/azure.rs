@@ -26,16 +26,17 @@ use std::{
 use async_trait::async_trait;
 use azure::{
     connection_string::container_client_from_connection_string,
-    token_credentials::default_credentials::DefaultAzureCredential,
+    token_credentials::default_credentials::{DefaultAzureCredential, blob_error_message},
 };
 use azure_core::{
     Error as AzureError,
-    credentials::{Secret, TokenCredential},
+    credentials::{AccessToken, Secret, TokenCredential},
     error::ErrorKind,
     http::{
         AsyncRawResponse, ClientOptions, Context, ExponentialRetryOptions, Request, RetryOptions,
         policies::{Policy, PolicyResult},
     },
+    time::OffsetDateTime,
 };
 use azure_storage_blob::{
     BlobClient, BlobContainerClient, BlobServiceClient, BlobServiceClientOptions,
@@ -50,7 +51,7 @@ use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, Ob
 use futures::StreamExt;
 use http::StatusCode;
 use tikv_util::time::Instant;
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::Mutex};
 
 use crate::dfs::{
     Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_THROUGHPUT, MetricsFileType, Options,
@@ -69,6 +70,30 @@ struct AzureListDelimiter(String);
 
 #[derive(Clone, Debug)]
 struct AzureSynchronousCopy(Option<Secret>);
+
+struct CrossAccountSource {
+    endpoint: String,
+    credential: Arc<dyn TokenCredential>,
+    token: Mutex<Option<AccessToken>>,
+}
+
+impl CrossAccountSource {
+    // The SDK caches destination credentials only. Share a single refresh
+    // across concurrent source copies, using the SDK's five-minute margin.
+    async fn authorization(&self) -> azure_core::Result<Secret> {
+        let mut cached = self.token.lock().await;
+        let refresh_at = OffsetDateTime::now_utc() + azure_core::time::Duration::minutes(5);
+        let token = match cached.as_ref() {
+            Some(token) if token.expires_on > refresh_at => token,
+            _ => cached.insert(
+                self.credential
+                    .get_token(&["https://storage.azure.com/.default"], None)
+                    .await?,
+            ),
+        };
+        Ok(Secret::new(format!("Bearer {}", token.token.secret())))
+    }
+}
 
 // SDK-managed downloads issue multiple range requests. Keep separate header
 // and whole-response-body deadlines for each range, as in the legacy client.
@@ -160,8 +185,7 @@ pub struct AzureFsCore {
     runtime: Option<Runtime>,
     read_only: bool,
     opts: ConnOptions,
-    exotic_endpoint: String,
-    exotic_token_credential: Option<Arc<dyn TokenCredential>>,
+    copy_source: Option<CrossAccountSource>,
 }
 
 impl AzureFsCore {
@@ -200,19 +224,18 @@ impl AzureFsCore {
         }
 
         let retry_options = Self::retry_options(&conn_options);
-        let exotic_endpoint = azure.exotic_endpoint.clone();
         let client_id = std::env::var("AZURE_CLIENT_ID").ok();
         let container_client =
             Self::build_container_client(&azure, &retry_options, client_id.as_deref())?;
-        let exotic_token_credential: Option<Arc<dyn TokenCredential>> = if !exotic_endpoint
-            .is_empty()
-        {
-            Some(
-                DefaultAzureCredential::new()
-                    .map_err(|e| Error::Other(format!("azure credential initialization: {e}")))?,
-            )
-        } else {
+        let copy_source = if azure.exotic_endpoint.is_empty() {
             None
+        } else {
+            Some(CrossAccountSource {
+                endpoint: azure.exotic_endpoint,
+                credential: DefaultAzureCredential::new()
+                    .map_err(|e| Error::Other(format!("azure credential initialization: {e}")))?,
+                token: Mutex::default(),
+            })
         };
 
         if prefix.is_empty() {
@@ -225,8 +248,7 @@ impl AzureFsCore {
             runtime,
             read_only,
             opts: conn_options,
-            exotic_endpoint,
-            exotic_token_credential,
+            copy_source,
         };
         core.ensure_container()?;
         Ok(core)
@@ -324,7 +346,8 @@ impl AzureFsCore {
             )),
             Ok(Err(err)) => Err(Error::Other(format!(
                 "azure container {} check error: {}",
-                container_name, err
+                container_name,
+                blob_error_message(&err)
             ))),
             Err(_) => Err(Error::Other(format!(
                 "azure container {} check timeout after {:?}",
@@ -346,25 +369,6 @@ impl AzureFsCore {
         self.container_client.blob_client(key)
     }
 
-    fn source_endpoint_url(&self) -> crate::dfs::Result<url::Url> {
-        if !self.exotic_endpoint.is_empty() {
-            return url::Url::parse(self.exotic_endpoint.trim_end_matches('/'))
-                .map_err(|e| Error::Other(format!("raw_copy_object source endpoint: {}", e)));
-        }
-
-        let mut endpoint = self.container_client.url().clone();
-        endpoint
-            .path_segments_mut()
-            .map_err(|_| Error::Other("invalid Azure endpoint".into()))?
-            .pop();
-        Ok(endpoint)
-    }
-
-    fn source_url(&self, source_key: &str) -> crate::dfs::Result<url::Url> {
-        let endpoint = self.source_endpoint_url()?;
-        build_source_url(&endpoint, source_key)
-    }
-
     async fn raw_copy_object_inner(
         &self,
         source_key: &str,
@@ -375,27 +379,23 @@ impl AzureFsCore {
         }
         let target_blob = self.blob_client(target_key);
 
-        let is_cross_account = !self.exotic_endpoint.is_empty();
-        let source_url = self.source_url(source_key)?;
-
-        let mut authorization = None;
-        if is_cross_account {
-            debug!(
-                "cross-account copy: {} -> {} via exotic endpoint {}",
-                source_key, target_key, self.exotic_endpoint
-            );
-            if let Some(ref cred) = self.exotic_token_credential {
-                let token = cred
-                    .get_token(&["https://storage.azure.com/.default"], None)
-                    .await
-                    .map_err(|e| Error::Other(format!("raw_copy_object get_token: {}", e)))?;
-                authorization = Some(Secret::new(format!("Bearer {}", token.token.secret())));
-            } else {
-                warn!(
-                    "cross-account copy without exotic token credential, source may reject the request"
-                );
-            }
-        }
+        let (source_url, authorization) = if let Some(source) = &self.copy_source {
+            let endpoint = url::Url::parse(source.endpoint.trim_end_matches('/'))
+                .map_err(|e| Error::Other(format!("raw_copy_object source endpoint: {e}")))?;
+            let url = build_source_url(&endpoint, source_key)?;
+            let auth = source
+                .authorization()
+                .await
+                .map_err(|e| Error::Other(format!("raw_copy_object get_token: {e}")))?;
+            (url, Some(auth))
+        } else {
+            let mut endpoint = self.container_client.url().clone();
+            endpoint
+                .path_segments_mut()
+                .map_err(|_| Error::Other("invalid Azure endpoint".into()))?
+                .pop();
+            (build_source_url(&endpoint, source_key)?, None)
+        };
 
         self.timeout_or_io_err(self.opts.dispatch_timeout.0, async {
             target_blob
@@ -1054,8 +1054,9 @@ impl Dfs for AzureFs {
                 #[serde(rename = "Blobs", default)]
                 blobs: Prefixes,
             }
-            let hierarchy: Hierarchy = quick_xml::de::from_reader(response.body().as_ref())
-                .map_err(|e| Error::Other(format!("azure folder response: {e}")))?;
+            // The SDK's decode error includes the full response body.
+            let hierarchy: Hierarchy = azure_core::xml::from_xml(response.body())
+                .map_err(|_| Error::Other("invalid Azure folder listing XML".into()))?;
             folders.extend(
                 hierarchy
                     .blobs
@@ -1293,8 +1294,7 @@ mod tests {
                 runtime: None,
                 read_only: false,
                 opts: Default::default(),
-                exotic_endpoint: String::new(),
-                exotic_token_credential: None,
+                copy_source: None,
             }),
         };
         assert_eq!(
@@ -1477,6 +1477,47 @@ mod tests {
         assert_eq!(build_list_request_max_keys(Some(3), false), Some(3));
         assert_eq!(build_list_request_max_keys(Some(3), true), Some(4));
         assert_eq!(build_list_request_max_keys(Some(0), true), Some(0));
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_copies_share_source_token_refresh() {
+        use azure_core::credentials::TokenRequestOptions;
+
+        use super::{AccessToken, CrossAccountSource, OffsetDateTime, TokenCredential};
+
+        #[derive(Debug)]
+        struct Credential(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl TokenCredential for Credential {
+            async fn get_token(
+                &self,
+                scopes: &[&str],
+                _: Option<TokenRequestOptions<'_>>,
+            ) -> azure_core::Result<AccessToken> {
+                assert_eq!(scopes, ["https://storage.azure.com/.default"]);
+                self.0.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok(AccessToken::new(
+                    "fresh",
+                    OffsetDateTime::now_utc() + azure_core::time::Duration::hours(1),
+                ))
+            }
+        }
+
+        let credential = Arc::new(Credential(AtomicUsize::new(0)));
+        let source = CrossAccountSource {
+            endpoint: "https://source.blob.core.windows.net".into(),
+            credential: credential.clone(),
+            token: Default::default(),
+        };
+        for expected_calls in 1..=2 {
+            let (a, b) = tokio::try_join!(source.authorization(), source.authorization()).unwrap();
+            assert_eq!(a.secret(), "Bearer fresh");
+            assert_eq!(a, b);
+            assert_eq!(credential.0.load(Ordering::SeqCst), expected_calls);
+            source.token.lock().await.as_mut().unwrap().expires_on = OffsetDateTime::now_utc();
+        }
     }
 
     #[test]

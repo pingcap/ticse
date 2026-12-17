@@ -153,6 +153,36 @@ impl Config {
             ))
         }
     }
+
+    // Backup requests supply both fields. Only send the process credential to
+    // the public Blob endpoint derived from a valid storage account name.
+    fn identity_endpoint(&self) -> io::Result<url::Url> {
+        let account = self.get_account_name()?;
+        if !(3..=24).contains(&account.len())
+            || !account
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Azure storage account name",
+            ));
+        }
+        let endpoint = url::Url::parse(&format!("https://{account}.blob.core.windows.net"))
+            .map_err(io::Error::other)?;
+        if self
+            .bucket
+            .endpoint
+            .as_ref()
+            .is_some_and(|requested| url::Url::parse(requested).as_ref() != Ok(&endpoint))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected the account's Azure Blob endpoint",
+            ));
+        }
+        Ok(endpoint)
+    }
 }
 
 impl BlobConfig for Config {
@@ -317,13 +347,7 @@ impl AzureStorage {
         let info = config.credential_info.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "credential info not found")
         })?;
-        let account = config.get_account_name()?;
-        let endpoint = config
-            .bucket
-            .endpoint
-            .as_ref()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
+        let endpoint = config.identity_endpoint()?;
         let credential = ClientSecretCredential::new(
             &info.tenant_id,
             info.client_id.clone(),
@@ -332,7 +356,7 @@ impl AzureStorage {
         )
         .map_err(io::Error::other)?;
         let client = BlobServiceClient::new(
-            url::Url::parse(&endpoint).map_err(io::Error::other)?,
+            endpoint,
             Some(credential),
             Some(BlobServiceClientOptions {
                 client_options: crate::blob_client_options()?,
@@ -516,6 +540,39 @@ mod tests {
             }),
             env_account_name: None,
             env_shared_key: None,
+        }
+    }
+
+    #[test]
+    fn test_backup_identity_is_bound_to_the_account_endpoint() {
+        for (account, endpoint, allowed) in [
+            ("acct1", "https://acct1.blob.core.windows.net/", true),
+            ("acct1", "https://other.blob.core.windows.net", false),
+            (
+                "acct1",
+                "https://acct1.blob.core.windows.net.example.org",
+                false,
+            ),
+            ("acct1", "http://acct1.blob.core.windows.net", false),
+            ("acct1", "https://acct1.blob.core.windows.net:8443", false),
+            ("example.org/path", "", false),
+        ] {
+            let mut input = InputConfig::default();
+            input.set_bucket("container".into());
+            input.set_account_name(account.into());
+            input.set_endpoint(endpoint.into());
+            for mut config in [
+                Config::from_input(input.clone()).unwrap(),
+                Config::from_cloud_dynamic(&cloud_dynamic_from_input(input)).unwrap(),
+            ] {
+                config.credential_info = identity_config().credential_info;
+                let result = AzureStorage::new(config);
+                if allowed {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+                }
+            }
         }
     }
 

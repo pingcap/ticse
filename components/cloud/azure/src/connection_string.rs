@@ -35,7 +35,7 @@ pub fn container_client_from_connection_string(
                 "invalid Azure connection string field",
             )
         })?;
-        fields.insert(name.trim(), value);
+        fields.insert(name.trim(), value.trim());
     }
     match fields.get("UseDevelopmentStorage") {
         Some(&"true") => {
@@ -120,6 +120,10 @@ mod tests {
     #[test]
     fn test_connection_string_preserves_sas_and_endpoint() {
         for (connection, expected) in [
+            (
+                " DefaultEndpointsProtocol = https ;AccountName= acct ;SharedAccessSignature= sv=1&sig=a%2Bb%3D ",
+                "https://acct.blob.core.windows.net/container?sv=1&sig=a%2Bb%3D",
+            ),
             (
                 "AccountName=acct;AccountKey=unused-secret;SharedAccessSignature=sv=1&sig=a%2Bb%3D",
                 "https://acct.blob.core.windows.net/container?sv=1&sig=a%2Bb%3D",

@@ -14,7 +14,7 @@
 
 // Portions Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use azure_core::{
@@ -28,6 +28,30 @@ use azure_identity::{
 };
 
 use super::credential_error_summary;
+
+#[derive(Debug)]
+struct CredentialFailure(String);
+
+impl fmt::Display for CredentialFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Azure credential sources failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for CredentialFailure {}
+
+/// Recover our redacted diagnostic through SDK retry wrappers. Other inner
+/// errors may contain credentials, so keep the SDK's outer message for those.
+pub fn blob_error_message(error: &azure_core::Error) -> &dyn fmt::Display {
+    let mut cause = std::error::Error::source(error);
+    while let Some(err) = cause {
+        if let Some(failure) = err.downcast_ref::<CredentialFailure>() {
+            return failure;
+        }
+        cause = err.source();
+    }
+    error
+}
 
 /// Preserves the legacy SDK's environment credentials, managed identity and CLI
 /// fallback. The SDK credentials and authentication policy cache tokens.
@@ -146,9 +170,9 @@ impl TokenCredential for DefaultAzureCredential {
                 Err(error) => errors.push(format!("{name}: {}", credential_error_summary(&error))),
             }
         }
-        Err(azure_core::Error::with_message(
+        Err(azure_core::Error::new(
             ErrorKind::Credential,
-            format!("Azure credential sources failed: {}", errors.join("; ")),
+            CredentialFailure(errors.join("; ")),
         ))
     }
 }
@@ -229,8 +253,20 @@ mod tests {
             _: &[&str],
             _: Option<TokenRequestOptions<'_>>,
         ) -> azure_core::Result<AccessToken> {
+            use azure_core::http::{RawResponse, StatusCode, headers::Headers};
+
+            let status = StatusCode::Unauthorized;
+            let response = RawResponse::from_bytes(
+                status,
+                Headers::new(),
+                r#"{"error_codes":[700027],"error_description":"secret-token"}"#,
+            );
             Err(azure_core::Error::with_message(
-                ErrorKind::Credential,
+                ErrorKind::HttpResponse {
+                    status,
+                    error_code: None,
+                    raw_response: Some(Box::new(response)),
+                },
                 "secret-token",
             ))
         }
@@ -244,9 +280,21 @@ mod tests {
             cli: Some(Arc::new(FailingCredential)),
             initialization_errors: vec![],
         };
-        let error = credential.get_token(&["scope"], None).await.unwrap_err();
-        let message = format!("{error:?}");
-        for source in ["environment credential", "managed identity", "Azure CLI"] {
+        let service = azure_storage_blob::BlobServiceClient::new(
+            "https://account.blob.core.windows.net".parse().unwrap(),
+            Some(Arc::new(credential)),
+            None,
+        )
+        .unwrap();
+        let container = service.blob_container_client("container");
+        let error = container.get_properties(None).await.unwrap_err();
+        let message = blob_error_message(&error).to_string();
+        for source in [
+            "environment credential",
+            "managed identity",
+            "Azure CLI",
+            "AADSTS700027",
+        ] {
             assert!(message.contains(source));
         }
         assert!(!message.contains("secret-token"));
