@@ -83,11 +83,38 @@ fn assert_same_files(mut files1: Vec<kvproto::brpb::File>, mut files2: Vec<kvpro
 }
 
 #[test]
+fn test_backup_rpc_disabled_by_default() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, _| {}).build();
+    let client = cluster.new_client();
+    let store_id = client.get_stores().pop().unwrap();
+    let backup_client = BackupClient::new(client.get_client_channel(store_id));
+    let tmp = Builder::new().tempdir().unwrap();
+    let storage_path = tmp.path().join("backup");
+    let mut req = BackupRequest::default();
+    req.set_cf(CF_WRITE.to_string());
+    req.set_end_version(client.get_ts().into_inner());
+    req.set_storage_backend(make_local_backend(&storage_path));
+
+    let mut stream = backup_client.backup(&req).unwrap();
+    let err = block_on(stream.next()).unwrap().unwrap_err();
+    assert!(
+        matches!(err, grpcio::Error::RpcFailure(ref status)
+            if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED),
+        "unexpected backup error: {:?}",
+        err
+    );
+    assert!(!storage_path.exists());
+    cluster.stop();
+}
+
+#[test]
 fn test_backup_and_import() {
     let node_id = alloc_node_id();
     // Keep the normal GC grace period: backup snapshots can still reference
     // SSTs that compaction has removed from the current shard version.
     let update_conf = |_, conf: &mut TikvConfig| {
+        conf.backup.enable = true;
         conf.backup.sst_max_size = ReadableSize::kb(32);
     };
     let pd1 = PdWrapper::new_test(0, &SecurityConfig::default(), Some(CLUSTER_ID));
