@@ -1317,6 +1317,16 @@ impl S3FsCore {
                 return Ok(());
             }
             let err = result.unwrap_err();
+            // Rusoto leaves DELETE errors untyped. GCS reports both a missing
+            // key and a missing bucket as 404, with distinct XML error codes.
+            if let RusotoError::Unknown(response) = &err {
+                if response.status == StatusCode::NOT_FOUND
+                    && quick_xml::de::from_reader::<_, DeleteErrorBody>(response.body.as_ref())
+                        .is_ok_and(|body| body.code == "NoSuchKey")
+                {
+                    return Err(Error::NoSuchKey(key));
+                }
+            }
             if self.is_err_retryable(&err) {
                 if retry_cnt < self.opts.max_retry_count {
                     KVENGINE_DFS_RETRY_COUNTER
@@ -2116,7 +2126,12 @@ impl Dfs for S3Fs {
     /// Logically remove the file on S3 by tagging with "deleted=true".
     /// And the file would be permanently removed after `gc_lifetime`. See
     /// `DfsGc`.
-    async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
+    async fn mark_removed(
+        &self,
+        file_id: u64,
+        file_len: Option<u64>,
+        opts: Options,
+    ) -> crate::dfs::Result<()> {
         // Only AWS / OSS / COS / TOS supports storage class.
         let target_storage_class = if self.is_on_aws()
             || self.is_on_aliyun()
@@ -2131,14 +2146,13 @@ impl Dfs for S3Fs {
         };
         let target_tagging = Tagging::new_single_deleted();
         let file_key = self.file_key(file_id, opts.file_type);
-        let _ = self
-            .copy_object(
-                &file_key,
-                &file_key,
-                Some(&target_tagging),
-                target_storage_class,
-            )
-            .await;
+        self.copy_object(
+            &file_key,
+            &file_key,
+            Some(&target_tagging),
+            target_storage_class,
+        )
+        .await
     }
 
     /// Permanently remove the file on S3.
@@ -2426,6 +2440,12 @@ impl Dfs for S3Fs {
             }
         }
     }
+}
+
+#[derive(Deserialize)]
+struct DeleteErrorBody {
+    #[serde(rename = "Code")]
+    code: String,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -2809,6 +2829,7 @@ mod tests {
     };
 
     use bytes::Buf;
+    use rusoto_mock::{MockCredentialsProvider, MockRequestDispatcher};
 
     use super::*;
     use crate::{
@@ -3450,6 +3471,35 @@ mod tests {
             CloudProvider::from_endpoint("http://127.0.0.1:9000"),
             CloudProvider::Unknown
         );
+    }
+
+    #[test]
+    fn test_delete_object_maps_only_missing_key_to_no_such_key() {
+        let key = "prefix/packed-backup-schedule/state.json";
+        for (status, code) in [
+            (404, "NoSuchKey"),
+            (404, "NoSuchBucket"),
+            (403, "AccessDenied"),
+        ] {
+            let body =
+                format!("<Error><Code>{code}</Code><Message>Delete failed</Message></Error>");
+            let dispatcher = MockRequestDispatcher::with_status(status).with_body(&body);
+            let client = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+            let dfs = S3Fs::new_for_test(client, "bucket".into(), "prefix".into());
+            let err = dfs
+                .get_runtime()
+                .block_on(dfs.delete_object(key.into(), key.into()))
+                .unwrap_err();
+            if code == "NoSuchKey" {
+                assert!(
+                    matches!(err, Error::NoSuchKey(ref missing) if missing == key),
+                    "{:?}",
+                    err
+                );
+            } else {
+                assert!(matches!(err, Error::S3(_)), "{:?}", err);
+            }
+        }
     }
 
     #[test]

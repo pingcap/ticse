@@ -353,6 +353,12 @@ fn start_server_impl(
         config.clone(),
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path, lifecycle.clone());
+    native_br::start_packed_backup_scheduler(br_manager.clone(), lifecycle.clone());
+    native_br::start_dfs_gc_worker(
+        br_manager.context.clone(),
+        config.dfsgc.clone(),
+        lifecycle.clone(),
+    );
 
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_size));
     let txn_chunk_limiter = WorkerLimiter::new(
@@ -963,6 +969,7 @@ fn spawn_br_background_worker(
                 }
 
                 br_manager.cleanup_expired_restores();
+                br_manager.prune_packed_backup_catalog();
 
                 if lifecycle.wait_closed_timeout(BACKGROUND_WORKER_INTERVAL) {
                     break;
@@ -1267,6 +1274,7 @@ pub struct Config {
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
     pub native_br: NativeBrConfig,
+    pub dfsgc: native_br::DfsGcConfig,
     pub worker_scaler: WorkerScalerConfig,
     /// Startup-only HTTP coprocessor scheduling. No worker CPU cap is
     /// supported.
@@ -1313,6 +1321,7 @@ impl Default for Config {
             data_dir: String::default(),
             register: false,
             native_br: NativeBrConfig::default(),
+            dfsgc: native_br::DfsGcConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
             cop_block_cache_size: ReadableSize(block_cache_size),
             ia_segment_store: IaSegmentStore::Disk,
@@ -1421,6 +1430,7 @@ impl Config {
         self.txn_chunk_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
+        self.dfsgc.validate()?;
         // Zero permits means `acquire().await` never returns, so every streaming
         // compaction would hang on its first segment.
         if self.compaction_streaming.enabled && self.ia.dfs_concurrency == 0 {
