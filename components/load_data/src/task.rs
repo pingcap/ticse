@@ -82,6 +82,8 @@ pub struct PutChunkResult {
 #[serde(rename_all = "kebab-case")]
 pub struct FlushResult {
     pub flushed_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+    /// Raw received KV counts at the returned chunk watermarks, if available.
+    pub received_kvs: Option<HashMap<u64 /* writer_id */, usize>>,
     pub canceled: bool,
     pub finished: bool,
     pub error: String,
@@ -100,6 +102,27 @@ pub struct LoadTaskStates {
     pub ingested_regions: usize,
     pub total_kvs: usize,
     pub duplicated_entries: Vec<DuplicateEntry>,
+}
+
+/// Counts from the last successfully written checkpoint, rather than live
+/// buffers. Worker IDs key the two deduplication maps. A missing count is
+/// unknown, not zero; a worker's count is only known after its output has been
+/// checkpointed.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct LoadDataKvStatistics {
+    pub version: u32,
+    pub senders: HashMap<u64, SenderKvStatistics>,
+    pub sort_dropped_kvs: HashMap<u64, Option<usize>>,
+    pub build_dropped_kvs: HashMap<u64, Option<usize>>,
+}
+
+/// A sender's received count and the chunk watermark from the same checkpoint.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct SenderKvStatistics {
+    pub flushed_chunk_id: u64,
+    pub received_kvs: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -238,6 +261,16 @@ impl LoadTaskScheduler {
     pub fn states(&self) -> LoadTaskStates {
         let states = self.states.read().unwrap();
         states.clone()
+    }
+
+    /// Returns persisted KV statistics on demand without enlarging progress
+    /// polls.
+    pub fn kv_statistics(&self) -> LoadDataKvStatistics {
+        self.checkpoint_store
+            .lock()
+            .unwrap()
+            .checkpoint_ctx
+            .kv_statistics()
     }
 
     pub(crate) fn add_ingested_regions(&self) {

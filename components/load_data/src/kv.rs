@@ -201,6 +201,8 @@ pub struct MergeIterator {
     outer_key_prefix: Vec<u8>,
     pub(crate) duplicated_entries: Vec<DuplicateEntry>,
     pub(crate) duplicated_entries_size: usize,
+    // Counts every KV skipped by deduplication, including repeated uploads.
+    pub(crate) dropped_kvs: usize,
     last_dup_entry_key: Vec<u8>,
     last_dup_entry_row_id: Vec<u8>,
 }
@@ -231,13 +233,16 @@ impl MergeIterator {
             outer_key_prefix: outer_key_prefix.to_vec(),
             duplicated_entries: vec![],
             duplicated_entries_size: 0,
+            dropped_kvs: 0,
             last_dup_entry_key: vec![],
             last_dup_entry_row_id: vec![],
         };
         it.init_heap();
-        it.prev_key = it.key().to_vec();
-        it.prev_val = it.value().to_vec();
-        it.prev_row_id = it.row_id().to_vec();
+        if it.valid() {
+            it.prev_key = it.key().to_vec();
+            it.prev_val = it.value().to_vec();
+            it.prev_row_id = it.row_id().to_vec();
+        }
         Ok(it)
     }
 
@@ -304,6 +309,7 @@ impl MergeIterator {
             if !dup {
                 return Ok(());
             }
+            self.dropped_kvs += 1;
         }
     }
 
@@ -499,6 +505,59 @@ mod tests {
             merge_iter.next().unwrap();
         }
         assert!(!merge_iter.valid());
+    }
+
+    #[test]
+    fn test_merge_counts_all_discarded_kvs_within_range() {
+        let dir = TempDir::new().unwrap();
+        let task = generate_mock_task_ctx();
+        let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        // Include both replayed records and unique-key conflicts across files.
+        let inputs = [
+            vec![(0, 0), (1, 1), (1, 1), (1, 2), (2, 2)],
+            vec![(1, 1), (1, 2), (1, 3), (2, 2), (3, 3)],
+        ];
+        let mut files = vec![];
+        for (i, input) in inputs.into_iter().enumerate() {
+            let pairs = input
+                .into_iter()
+                .map(|(key, row)| {
+                    KvPair::new(
+                        i_to_key(1, &key).into(),
+                        i_to_val(&row).into(),
+                        i_to_row_id(&row).into(),
+                    )
+                })
+                .collect();
+            files.push(generate_file_meta(&task, pairs, dir.path().join(i.to_string()), 64).0);
+        }
+        let readers = build_readers(
+            &task,
+            files,
+            0,
+            i_to_key(1, &1),
+            i_to_key(1, &3),
+            runtime.clone(),
+        );
+        let mut iter = MergeIterator::new(readers, &[]).unwrap();
+        let mut emitted = 0;
+        while iter.valid() {
+            emitted += 1;
+            iter.next().unwrap();
+        }
+        assert_eq!(emitted, 2);
+        assert_eq!(iter.dropped_kvs, 6);
+        assert_eq!(iter.duplicated_entries.len(), 1);
+        iter.next().unwrap();
+        assert_eq!(iter.dropped_kvs, 6);
+    }
+
+    #[test]
+    fn test_empty_merge_has_zero_discarded_kvs() {
+        let mut iter = MergeIterator::new(vec![], &[]).unwrap();
+        assert!(!iter.valid());
+        iter.next().unwrap();
+        assert_eq!(iter.dropped_kvs, 0);
     }
 
     fn generate_file_meta(

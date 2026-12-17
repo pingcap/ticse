@@ -108,6 +108,7 @@ pub enum KvPairsWorkerMsg {
 
 pub struct UnhandledFlushFile {
     pub handled_chunk_ids: HashMap<u64 /* writer_id */, u64 /* chunk_id */>,
+    pub received_kvs: Option<HashMap<u64 /* writer_id */, usize>>,
     pub file_idx: usize,
     pub key_comm_prefix: Vec<u8>,
     pub file_meta: FileMeta,
@@ -141,6 +142,10 @@ pub struct KvPairsWorker {
     key_comm_prefix: Vec<u8>,
     handled_chunk_ids: HashMap<u64, u64>,
     flushed_chunk_ids: HashMap<u64, u64>,
+    received_kvs: Option<HashMap<u64, usize>>,
+    flushed_received_kvs: Option<HashMap<u64, usize>>,
+    sort_dropped_kvs: Option<usize>,
+    kv_statistics_enabled: bool,
 }
 
 impl KvPairsWorker {
@@ -155,6 +160,7 @@ impl KvPairsWorker {
         checkpoint: Arc<Mutex<LocalFileCheckpointStorage>>,
     ) -> Self {
         let mut checkpoint_guard = checkpoint.lock().unwrap();
+        let kv_statistics_enabled = checkpoint_guard.checkpoint_ctx.kv_statistics_enabled();
         let worker_ctx = checkpoint_guard
             .checkpoint_ctx
             .get_kvpairs_worker_ctx(worker_id);
@@ -165,6 +171,9 @@ impl KvPairsWorker {
         let flushed_chunk_ids = worker_ctx.flushed_chunk_ids.clone();
         let l1_file_metas = worker_ctx.l1_file_metas.clone();
         let dup_entries = worker_ctx.duplicated_entries.clone();
+        let received_kvs = worker_ctx.received_kvs.clone();
+        let flushed_received_kvs = received_kvs.clone();
+        let sort_dropped_kvs = worker_ctx.sort_dropped_kvs;
 
         let mut key_comm_prefix = worker_ctx.key_comm_prefix.clone();
         if key_comm_prefix.is_empty() {
@@ -205,6 +214,10 @@ impl KvPairsWorker {
             handled_chunk_ids,
             flushed_chunk_ids,
             dup_entries,
+            received_kvs,
+            flushed_received_kvs,
+            sort_dropped_kvs,
+            kv_statistics_enabled,
         }
     }
 
@@ -399,6 +412,7 @@ impl KvPairsWorker {
 
         let inner_key_off = self.task_ctx.inner_key_off.unwrap();
         let mut offset = 0;
+        let mut received_kvs = 0;
         while offset < chunk_data.len() {
             let key_len = (&chunk_data[offset..]).get_u16_le();
             offset += 2;
@@ -428,8 +442,13 @@ impl KvPairsWorker {
             }
 
             let inner_key = key.slice(inner_key_off..);
+            received_kvs += 1;
             self.kv_pairs.push(KvPair::new(inner_key, val, row_id));
             self.in_mem_size += 2 + key_len as usize + 4 + val_len as usize;
+        }
+
+        if let Some(counts) = &mut self.received_kvs {
+            *counts.entry(writer_id).or_default() += received_kvs;
         }
 
         if self.in_mem_size > self.config.max_in_mem_size {
@@ -498,10 +517,12 @@ impl KvPairsWorker {
         );
 
         let mut handled_chunk_ids: HashMap<u64, u64> = HashMap::new();
+        let mut received_kvs = None;
         let mut file_metas = vec![];
         let mut last_key_comm_prefix = self.key_comm_prefix.clone();
         for mut unhandled_flush_file in self.unhandled_flush_files.drain(0..need_handled) {
             handled_chunk_ids = mem::take(&mut unhandled_flush_file.handled_chunk_ids);
+            received_kvs = unhandled_flush_file.received_kvs.take();
             last_key_comm_prefix =
                 get_common_prefix(&last_key_comm_prefix, &unhandled_flush_file.key_comm_prefix);
 
@@ -519,11 +540,13 @@ impl KvPairsWorker {
         checkpoint_guard.update_l0_flushed_info(
             self.worker_id,
             handled_chunk_ids.clone(),
+            received_kvs.clone(),
             file_metas.clone(),
             last_key_comm_prefix.clone(),
         )?;
 
         self.flushed_chunk_ids = handled_chunk_ids;
+        self.flushed_received_kvs = received_kvs;
         self.key_comm_prefix = last_key_comm_prefix;
         self.l0_file_metas.append(&mut file_metas);
 
@@ -542,6 +565,7 @@ impl KvPairsWorker {
         if self.scheduler.is_canceled() || self.scheduler.is_finished() {
             let flush_result = FlushResult {
                 flushed_chunk_ids: HashMap::default(),
+                received_kvs: None,
                 canceled: self.scheduler.is_canceled(),
                 finished: self.scheduler.is_finished(),
                 error: self.scheduler.error_msg(),
@@ -577,6 +601,7 @@ impl KvPairsWorker {
                     ));
                     let flush_result = FlushResult {
                         flushed_chunk_ids: HashMap::new(),
+                        received_kvs: None,
                         canceled: true,
                         finished: false,
                         error: self.scheduler.error_msg(),
@@ -609,6 +634,7 @@ impl KvPairsWorker {
             );
             let flush_result = FlushResult {
                 flushed_chunk_ids: self.flushed_chunk_ids.clone(),
+                received_kvs: self.flushed_received_kvs.clone(),
                 canceled: false,
                 finished: false,
                 error: self.scheduler.error_msg(),
@@ -667,6 +693,21 @@ impl KvPairsWorker {
             return Err(Error::Canceled);
         }
 
+        // Repeated requests reuse the committed output and count, even though the
+        // first request moved the worker's in-memory file list into its callback.
+        if self.sort_dropped_kvs.is_some() {
+            let mut checkpoint = self.checkpoint.lock().unwrap();
+            let worker = checkpoint
+                .checkpoint_ctx
+                .get_kvpairs_worker_ctx(self.worker_id);
+            let files = if worker.l1_file_metas.is_empty() {
+                worker.l0_file_metas.clone()
+            } else {
+                worker.l1_file_metas.clone()
+            };
+            return Ok((files, worker.duplicated_entries.clone()));
+        }
+
         if !self.kv_pairs.is_empty() {
             warn!(
                 "{} worker-{} has unflushed kv pairs: {} in memory, skip them",
@@ -692,6 +733,7 @@ impl KvPairsWorker {
         }
 
         if skip_sort {
+            self.checkpoint_empty_sort()?;
             return Ok((mem::take(&mut self.l0_file_metas), vec![]));
         }
 
@@ -707,6 +749,7 @@ impl KvPairsWorker {
                 "{} worker-{} skip sorting empty data",
                 self.task_ctx.task_id, self.worker_id
             );
+            self.checkpoint_empty_sort()?;
             return Ok((vec![], vec![]));
         }
 
@@ -833,11 +876,14 @@ impl KvPairsWorker {
         }
 
         let mut checkpoint_guard = self.checkpoint.lock().unwrap();
+        let sort_dropped_kvs = self.kv_statistics_enabled.then_some(merge_iter.dropped_kvs);
         checkpoint_guard.update_l1_flushed_info(
             self.worker_id,
             self.l1_file_metas.clone(),
             self.dup_entries.clone(),
+            sort_dropped_kvs,
         )?;
+        self.sort_dropped_kvs = sort_dropped_kvs;
         info!(
             "{} worker-{} finish sorting, takes {:?}",
             self.task_ctx.task_id,
@@ -851,6 +897,19 @@ impl KvPairsWorker {
         ))
     }
 
+    fn checkpoint_empty_sort(&mut self) -> Result<()> {
+        if self.kv_statistics_enabled {
+            self.checkpoint.lock().unwrap().update_l1_flushed_info(
+                self.worker_id,
+                vec![],
+                vec![],
+                Some(0),
+            )?;
+            self.sort_dropped_kvs = Some(0);
+        }
+        Ok(())
+    }
+
     fn flush_mem_buf(&mut self) {
         let kv_pairs = mem::take(&mut self.kv_pairs);
         let kv_count = kv_pairs.len();
@@ -859,6 +918,7 @@ impl KvPairsWorker {
         let file_path = self.l0_file_path(self.l0_file_idx);
         let batch_size = self.config.flush_batch_size;
         let handled_chunk_ids = self.handled_chunk_ids.clone();
+        let received_kvs = self.received_kvs.clone();
         let file_idx = self.l0_file_idx;
         let worker_id = self.worker_id;
         let in_mem_size = self.in_mem_size;
@@ -871,6 +931,7 @@ impl KvPairsWorker {
                 Ok((first_key, last_key, key_comm_prefix, kv_size)) => {
                     tx.send(Ok(UnhandledFlushFile {
                         handled_chunk_ids,
+                        received_kvs,
                         file_idx,
                         key_comm_prefix,
                         file_meta: FileMeta {
@@ -1108,6 +1169,8 @@ pub struct BuildingWorker {
     sst_metas: Vec<SstMeta>,
     dup_entries: Vec<DuplicateEntry>,
     ingested: bool,
+    build_dropped_kvs: Option<usize>,
+    kv_statistics_enabled: bool,
 }
 
 impl BuildingWorker {
@@ -1124,6 +1187,7 @@ impl BuildingWorker {
         checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
     ) -> Self {
         let mut checkpoint_guard = checkpoint_store.lock().unwrap();
+        let kv_statistics_enabled = checkpoint_guard.checkpoint_ctx.kv_statistics_enabled();
         let worker_ctx = checkpoint_guard
             .checkpoint_ctx
             .get_building_worker_ctx(worker_id);
@@ -1131,6 +1195,7 @@ impl BuildingWorker {
         let sst_metas = worker_ctx.sst_metas.clone();
         let ingested = worker_ctx.ingested;
         let dup_entries = worker_ctx.duplicated_entries.clone();
+        let build_dropped_kvs = worker_ctx.build_dropped_kvs;
         drop(checkpoint_guard);
 
         Self {
@@ -1148,6 +1213,8 @@ impl BuildingWorker {
             sst_metas,
             dup_entries,
             ingested,
+            build_dropped_kvs,
+            kv_statistics_enabled,
         }
     }
 
@@ -1304,7 +1371,7 @@ impl BuildingWorker {
             );
             return Err(Error::Canceled);
         }
-        if !self.sst_metas.is_empty() {
+        if self.ingested || self.build_dropped_kvs.is_some() || !self.sst_metas.is_empty() {
             return Ok(mem::take(&mut self.dup_entries));
         }
         if file_metas.is_empty() {
@@ -1312,6 +1379,15 @@ impl BuildingWorker {
                 "{} worker-{} skip building empty data",
                 self.task_ctx.task_id, self.worker_id
             );
+            if self.kv_statistics_enabled {
+                self.checkpoint_store.lock().unwrap().update_sst_metas(
+                    self.worker_id,
+                    vec![],
+                    vec![],
+                    Some(0),
+                )?;
+                self.build_dropped_kvs = Some(0);
+            }
             return Ok(vec![]);
         }
 
@@ -1411,11 +1487,14 @@ impl BuildingWorker {
         }
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        let build_dropped_kvs = self.kv_statistics_enabled.then_some(merge_iter.dropped_kvs);
         checkpoint_guard.update_sst_metas(
             self.worker_id,
             self.sst_metas.clone(),
             self.dup_entries.clone(),
+            build_dropped_kvs,
         )?;
+        self.build_dropped_kvs = build_dropped_kvs;
 
         info!(
             "{} worker-{} finish building, sst metas: {}, duplicated entries: {}, takes {:?}",
@@ -2243,11 +2322,357 @@ fn retry_sleep_duration(retry: usize) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::{path::Path, sync::RwLock};
+
+    use cloud_encryption::MasterKey;
+    use tempfile::TempDir;
     use tidb_query_datatype::codec::table::{
         ID_LEN, INDEX_PREFIX_SEP, TABLE_PREFIX_KEY_LEN, encode_index_seek_key, encode_row_key,
     };
 
     use super::*;
+
+    fn statistics_task() -> TaskContext {
+        TaskContext {
+            task_id: "kv-statistics".to_owned(),
+            inner_key_off: Some(KEYSPACE_PREFIX_LEN),
+            outer_key_prefix: vec![0; KEYSPACE_PREFIX_LEN],
+            ..Default::default()
+        }
+    }
+
+    fn statistics_chunk(ids: &[u64]) -> Bytes {
+        let mut buf = vec![];
+        for id in ids {
+            let mut key = vec![0; KEYSPACE_PREFIX_LEN];
+            key.extend_from_slice(&encode_index_seek_key(1, 1, &id.to_be_bytes()));
+            buf.put_u16_le(key.len() as u16);
+            buf.extend_from_slice(&key);
+            buf.put_u32_le(5);
+            buf.extend_from_slice(b"value");
+            buf.put_u16_le(8);
+            buf.extend_from_slice(&id.to_be_bytes());
+        }
+        buf.into()
+    }
+
+    fn statistics_worker(
+        dir: &Path,
+        checkpoint: Option<crate::checkpoint::LoadDataCheckpointCtx>,
+    ) -> KvPairsWorker {
+        let task = statistics_task();
+        let checkpoint = checkpoint
+            .unwrap_or_else(|| crate::checkpoint::LoadDataCheckpointCtx::new(task.clone()));
+        let mut storage = LocalFileCheckpointStorage::new(checkpoint, dir.to_owned()).unwrap();
+        if storage.checkpoint_ctx.get_first_key().is_empty() {
+            let mut key = vec![0; KEYSPACE_PREFIX_LEN];
+            key.extend_from_slice(&encode_index_seek_key(1, 1, &0u64.to_be_bytes()));
+            storage.update_first_key(key.into()).unwrap();
+        } else {
+            storage.flush_checkpoint_ctx().unwrap();
+        }
+        let checkpoint_store = Arc::new(Mutex::new(storage));
+        let (sender, _) = tikv_util::mpsc::unbounded();
+        let scheduler = LoadTaskScheduler {
+            sender,
+            states: Arc::new(RwLock::new(crate::task::LoadTaskStates::default())),
+            thread_handle: None,
+            checkpoint_store: checkpoint_store.clone(),
+            io_runtime: Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            ),
+        };
+        let (_, receiver) = tikv_util::mpsc::unbounded();
+        let mut worker = KvPairsWorker::new(
+            0,
+            LoadDataConfig {
+                max_in_mem_size: usize::MAX,
+                flush_batch_size: 64,
+                ..Default::default()
+            },
+            task,
+            dir.to_owned(),
+            2,
+            receiver,
+            scheduler,
+            checkpoint_store,
+        );
+        worker.init_task_dir();
+        worker
+    }
+
+    fn statistics_building_worker(dir: &Path, scheduler: LoadTaskScheduler) -> BuildingWorker {
+        let ctx = LoadDataContext {
+            dir: dir.to_owned(),
+            dfs: Arc::new(kvengine::dfs::InMemFs::new()),
+            pd: Arc::new(test_pd_client::TestPdClient::new(1, false)),
+            runtime: Arc::new(tikv_util::AsyncSafeRuntime::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            )),
+            master_key: MasterKey::new(&[0; 32]),
+            encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        };
+        let checkpoint = scheduler.checkpoint_store.clone();
+        let (_, receiver) = tikv_util::mpsc::unbounded();
+        let mut worker = BuildingWorker::new(
+            0,
+            LoadDataConfig {
+                sst_file_size: 64,
+                block_size: 1024,
+                ..Default::default()
+            },
+            ctx,
+            statistics_task(),
+            2,
+            1,
+            vec![],
+            receiver,
+            scheduler,
+            checkpoint,
+        );
+        worker.cached_file_ids = (1..100).rev().collect();
+        worker
+    }
+
+    fn add_statistics_chunk(worker: &mut KvPairsWorker, sender: u64, chunk: u64, ids: &[u64]) {
+        worker
+            .handle_add_chunk(sender, chunk, statistics_chunk(ids), Box::new(|_| {}))
+            .unwrap();
+    }
+
+    fn flush_statistics_worker(worker: &mut KvPairsWorker) {
+        worker.flush_mem_buf();
+        worker.recv_flush_files(1).unwrap();
+        worker.handle_flush_files().unwrap();
+    }
+
+    #[test]
+    fn test_received_counts_follow_flush_snapshot_and_survive_retransmission() {
+        for flush_before_add_chunk in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let mut worker = statistics_worker(dir.path(), None);
+            add_statistics_chunk(&mut worker, 7, 1, &[1, 2]);
+            add_statistics_chunk(&mut worker, 7, 1, &[1, 2]);
+            add_statistics_chunk(&mut worker, 7, 1, &[]);
+            assert_eq!(worker.received_kvs.as_ref().unwrap()[&7], 2);
+            worker.flush_mem_buf();
+            let flush_file = worker.file_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Control result delivery to cover both orders without relying on thread
+            // timing.
+            if flush_before_add_chunk {
+                worker.file_tx.send(flush_file).unwrap();
+                add_statistics_chunk(&mut worker, 7, 2, &[3]);
+                add_statistics_chunk(&mut worker, 8, 1, &[4, 5]);
+                assert_eq!(worker.l0_file_metas.len(), 1);
+            } else {
+                add_statistics_chunk(&mut worker, 7, 2, &[3]);
+                add_statistics_chunk(&mut worker, 8, 1, &[4, 5]);
+                assert!(worker.l0_file_metas.is_empty());
+                worker.file_tx.send(flush_file).unwrap();
+            }
+            worker.try_recv_flush_files().unwrap();
+            let stats = worker.scheduler.kv_statistics();
+            assert_eq!(stats.senders[&7].received_kvs, Some(2));
+            assert_eq!(stats.senders[&7].flushed_chunk_id, 1);
+            assert!(!stats.senders.contains_key(&8));
+
+            let (cb, fut) = tikv_util::future::paired_future_callback();
+            worker.handle_flush_msg(Some(1), cb);
+            let FlushStates::FlushResult { flush_result } = executor::block_on(fut).unwrap() else {
+                panic!("expected a completed flush");
+            };
+            assert_eq!(flush_result.flushed_chunk_ids[&7], 1);
+            assert_eq!(flush_result.received_kvs.unwrap()[&7], 2);
+
+            let checkpoint = worker.checkpoint.lock().unwrap().load_checkpoint_ctx();
+            drop(worker);
+            let mut recovered = statistics_worker(dir.path(), Some(checkpoint));
+            add_statistics_chunk(&mut recovered, 7, 1, &[1, 2]);
+            add_statistics_chunk(&mut recovered, 7, 2, &[3]);
+            add_statistics_chunk(&mut recovered, 8, 1, &[4, 5]);
+            flush_statistics_worker(&mut recovered);
+            let stats = recovered.scheduler.kv_statistics();
+            assert_eq!(stats.senders[&7].received_kvs, Some(3));
+            assert_eq!(stats.senders[&7].flushed_chunk_id, 2);
+            assert_eq!(stats.senders[&8].received_kvs, Some(2));
+            assert_eq!(
+                recovered
+                    .l0_file_metas
+                    .iter()
+                    .map(|f| f.kv_count)
+                    .sum::<usize>(),
+                5
+            );
+        }
+    }
+
+    #[test]
+    fn test_received_counts_wait_for_contiguous_l0_files() {
+        let dir = TempDir::new().unwrap();
+        let mut worker = statistics_worker(dir.path(), None);
+        worker.l0_file_idx = 2;
+        let file = |idx, chunk, count, kv_count| UnhandledFlushFile {
+            file_idx: idx,
+            handled_chunk_ids: HashMap::from([(7, chunk)]),
+            received_kvs: Some(HashMap::from([(7, count)])),
+            key_comm_prefix: vec![],
+            file_meta: FileMeta {
+                kv_count,
+                ..Default::default()
+            },
+        };
+        worker.unhandled_flush_files.push(file(1, 2, 3, 1));
+        worker.handle_flush_files().unwrap();
+        assert!(worker.scheduler.kv_statistics().senders.is_empty());
+        worker.unhandled_flush_files.push(file(0, 1, 2, 2));
+        worker.handle_flush_files().unwrap();
+        let stats = worker.scheduler.kv_statistics();
+        assert_eq!(stats.senders[&7].received_kvs, Some(3));
+        assert_eq!(stats.senders[&7].flushed_chunk_id, 2);
+        assert_eq!(worker.l0_file_metas.len(), 2);
+    }
+
+    #[test]
+    fn test_sort_and_build_counts_are_reused_with_their_outputs() {
+        let dir = TempDir::new().unwrap();
+        let mut worker = statistics_worker(dir.path(), None);
+        add_statistics_chunk(&mut worker, 7, 1, &[1, 1, 2]);
+        flush_statistics_worker(&mut worker);
+        add_statistics_chunk(&mut worker, 7, 2, &[1, 3]);
+        flush_statistics_worker(&mut worker);
+        let (files, _) = worker.collect_file_metas(false).unwrap();
+        assert_eq!(files.iter().map(|f| f.kv_count).sum::<usize>(), 3);
+        assert_eq!(
+            worker.scheduler.kv_statistics().sort_dropped_kvs[&0],
+            Some(2)
+        );
+        assert_eq!(worker.collect_file_metas(false).unwrap().0, files);
+        let checkpoint = worker.checkpoint.lock().unwrap().load_checkpoint_ctx();
+        for file in &checkpoint.clone().get_kvpairs_worker_ctx(0).l0_file_metas {
+            fs::remove_file(&file.file_path).unwrap();
+        }
+        let mut recovered = statistics_worker(dir.path(), Some(checkpoint));
+        assert_eq!(recovered.collect_file_metas(false).unwrap().0, files);
+
+        let mut builder = statistics_building_worker(dir.path(), recovered.scheduler.clone());
+        let mut inputs = files.clone();
+        inputs.extend(files.clone());
+        builder.build(inputs.clone(), vec![], vec![], 0).unwrap();
+        assert_eq!(builder.sst_metas.iter().map(|f| f.keys).sum::<usize>(), 3);
+        assert_eq!(
+            builder.scheduler.kv_statistics().build_dropped_kvs[&0],
+            Some(3)
+        );
+        builder.build(inputs.clone(), vec![], vec![], 0).unwrap();
+        for file in files {
+            fs::remove_file(file.file_path).unwrap();
+        }
+        let mut builder = statistics_building_worker(dir.path(), recovered.scheduler.clone());
+        builder.build(inputs, vec![], vec![], 0).unwrap();
+        assert_eq!(builder.build_dropped_kvs, Some(3));
+        assert_eq!(
+            builder.scheduler.kv_statistics().sort_dropped_kvs[&0],
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn test_uncommitted_sort_and_build_counts_are_recomputed_after_restart() {
+        let dir = TempDir::new().unwrap();
+        let mut worker = statistics_worker(dir.path(), None);
+        add_statistics_chunk(&mut worker, 7, 1, &[1, 1, 2]);
+        flush_statistics_worker(&mut worker);
+        let tmp = dir.path().join(
+            LocalFileCheckpointStorage::get_file_name_by_taskid(statistics_task().task_id)
+                + crate::checkpoint::CHECKPOINT_TMP_FILE_SUFFIX,
+        );
+        fs::create_dir(&tmp).unwrap();
+        worker.collect_file_metas(false).unwrap_err();
+        assert_eq!(worker.scheduler.kv_statistics().sort_dropped_kvs[&0], None);
+        fs::remove_dir(&tmp).unwrap();
+        let checkpoint = worker.checkpoint.lock().unwrap().load_checkpoint_ctx();
+        drop(worker);
+        let mut worker = statistics_worker(dir.path(), Some(checkpoint));
+        let (files, _) = worker.collect_file_metas(false).unwrap();
+        assert_eq!(
+            worker.scheduler.kv_statistics().sort_dropped_kvs[&0],
+            Some(1)
+        );
+
+        let mut builder = statistics_building_worker(dir.path(), worker.scheduler.clone());
+        let inputs = [files.clone(), files].concat();
+        fs::create_dir(&tmp).unwrap();
+        builder
+            .build(inputs.clone(), vec![], vec![], 0)
+            .unwrap_err();
+        assert_eq!(worker.scheduler.kv_statistics().build_dropped_kvs[&0], None);
+        fs::remove_dir(&tmp).unwrap();
+        let checkpoint = worker.checkpoint.lock().unwrap().load_checkpoint_ctx();
+        let worker = statistics_worker(dir.path(), Some(checkpoint));
+        let mut builder = statistics_building_worker(dir.path(), worker.scheduler.clone());
+        builder.build(inputs, vec![], vec![], 0).unwrap();
+        assert_eq!(
+            builder.scheduler.kv_statistics().build_dropped_kvs[&0],
+            Some(2)
+        );
+        assert_eq!(builder.sst_metas.iter().map(|f| f.keys).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn test_empty_and_skipped_sort_have_known_zero_counts() {
+        for skip_sort in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let mut worker = statistics_worker(dir.path(), None);
+            if skip_sort {
+                add_statistics_chunk(&mut worker, 7, 1, &[1, 1, 2]);
+                flush_statistics_worker(&mut worker);
+            }
+            let (files, _) = worker.collect_file_metas(skip_sort).unwrap();
+            assert_eq!(
+                worker.scheduler.kv_statistics().sort_dropped_kvs[&0],
+                Some(0)
+            );
+            let mut builder = statistics_building_worker(dir.path(), worker.scheduler.clone());
+            builder.build(files, vec![], vec![], 0).unwrap();
+            let expected = if skip_sort { 1 } else { 0 };
+            assert_eq!(
+                builder.scheduler.kv_statistics().build_dropped_kvs[&0],
+                Some(expected)
+            );
+            builder.build(vec![], vec![], vec![], 0).unwrap();
+            assert_eq!(builder.build_dropped_kvs, Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_legacy_task_does_not_start_partial_statistics() {
+        let dir = TempDir::new().unwrap();
+        let checkpoint = crate::checkpoint::LoadDataCheckpointCtx::new(statistics_task());
+        let mut json = serde_json::to_value(checkpoint).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("kv_statistics_version");
+        let checkpoint = serde_json::from_value(json).unwrap();
+        let mut worker = statistics_worker(dir.path(), Some(checkpoint));
+        add_statistics_chunk(&mut worker, 7, 1, &[1, 1, 2]);
+        flush_statistics_worker(&mut worker);
+        let (files, _) = worker.collect_file_metas(false).unwrap();
+        let mut builder = statistics_building_worker(dir.path(), worker.scheduler.clone());
+        builder.build(files, vec![], vec![], 0).unwrap();
+        let stats = worker.scheduler.kv_statistics();
+        assert_eq!(stats.version, 0);
+        assert_eq!(stats.senders[&7].received_kvs, None);
+        assert_eq!(stats.sort_dropped_kvs[&0], None);
+        assert_eq!(stats.build_dropped_kvs[&0], None);
+    }
 
     #[test]
     fn test_verify_regions_boundary() {
