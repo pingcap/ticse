@@ -1000,12 +1000,15 @@ impl StatusServer {
                     format!("failed to update max_ts: {err:?}"),
                 ));
             }
-            ctx.concurrency_manager.replace_backup_ts(branch_ts.into());
+            // A primary can commit at its marker. Drain markers through the
+            // inclusive snapshot timestamp and admit commits from its successor.
+            let min_commit_ts = TimeStamp::new(branch_ts).next();
+            ctx.concurrency_manager.replace_backup_ts(min_commit_ts);
             let wait_start = Instant::now_coarse();
             let complete = ctx
                 .concurrency_manager
                 .wait_old_backup_ts_released(
-                    branch_ts.into(),
+                    min_commit_ts,
                     wait_timeout,
                     ttl,
                     BACKUP_TS_WAIT_RETRY_INTERVAL,
