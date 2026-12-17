@@ -3180,7 +3180,7 @@ dependencies = [
  "bytes",
  "chrono",
  "engine_traits",
- "futures 0.3.28",
+ "futures 0.3.32",
  "hyper 0.14.26",
  "kvengine",
  "kvenginepb",
