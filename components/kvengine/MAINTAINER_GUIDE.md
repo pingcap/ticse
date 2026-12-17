@@ -744,9 +744,10 @@ disables only the Region-wide fallback, not the hot-span search.
   every row record. Its column state identifies Absent, explicit NULL, or Value
   for each row, and its non-NULL values remain in row order. Other present
   cells stay inline in sorted row records. The reader merges the two ID
-  streams to reconstruct one row. A separate test-only referenced layout keeps
-  present IDs in row records and marks its different interpretation with a wire
-  flag.
+  streams to reconstruct one row. Equal-length key suffixes need no end stream.
+  Two distinct column states share one bitmap. Three require separate value
+  and NULL bitmaps. Only value bitmaps carry `u16` ranks, with zero implicit
+  for the first group. Row ranks remain `u32`.
   No table ID or table-run directory is persisted. The writer selects Hybrid
   only when all keys have the same recognized table-record prefix;
   other blocks use Raw. The column representation is schema-blind.

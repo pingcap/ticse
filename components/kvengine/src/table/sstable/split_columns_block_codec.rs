@@ -3,15 +3,14 @@
 
 //! Wire codec and lazy shared view of a SplitColumnsBlock body.
 //!
-//! The wire separates row metadata by access frequency. Key ends, version
-//! deltas and record tags are fixed-width streams and remain directly
-//! addressable. RawValue cumulative ends, old-version links, user metadata,
-//! and payload ordinals are derived from sparse streams only when a selected
+//! The wire separates row metadata by access frequency. Fixed-length key
+//! suffixes use direct offsets; other keys store a checkpointed end stream.
+//! Version deltas and record tags remain directly addressable. RawValue
+//! cumulative ends, old-version links, user metadata, and payload ordinals are
+//! derived from sparse streams only when a selected
 //! row needs them. Each body chooses Raw or Hybrid. Hybrid row records list
 //! only present cells owned by the row area; selected column IDs are omitted
-//! there and located through the per-row state in the column directory. A
-//! test-only referenced layout retains row IDs and points some values into
-//! column arrays.
+//! there and located through the per-row state in the column directory.
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,20 +41,13 @@ const VALUE_END_CHECKPOINT_STRIDE: usize = 64;
 // old-version counts. Integrity follows the outer SST block-checksum contract,
 // matching Block V1.
 pub(super) const ROW_RANK_ENTRY_LEN: usize = 3 * std::mem::size_of::<u32>();
-pub(super) const COLUMN_RANK_ENTRY_LEN: usize = std::mem::size_of::<u32>();
+pub(super) const COLUMN_RANK_ENTRY_LEN: usize = std::mem::size_of::<u16>();
+// A zero key-end width omits the stream; suffix width follows the arena length.
+pub(super) const KEY_SUFFIX_FIXED: usize = 0;
 pub(super) const BLOB_REF_WIRE_LEN: usize = 20;
 pub(super) const MAX_COLUMNIZED_INPUT_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const MAX_COLUMN_STATE_CELLS: usize = 16 * 1024 * 1024;
 const ROW_V2_HEADER_LEN: usize = 6;
-// Keep common inline lengths in the token itself. Remaining non-escape tokens
-// encode small ordinals into the selected column's value array.
-pub(super) const HYBRID_INLINE_MAX_LEN: u8 = 7;
-pub(super) const HYBRID_LONG_INLINE_TOKEN: u8 = 8;
-pub(super) const HYBRID_EXTERNAL_BASE_TOKEN: u8 = 9;
-pub(super) const HYBRID_EXTERNAL_ESCAPE_TOKEN: u8 = u8::MAX;
-// This layout is retained only for test comparisons with the implicit-column
-// mixed layout. The lower bits keep the normal column-count/row-width fields.
-pub(super) const HYBRID_REFERENCED_FLAG: u32 = 1 << 31;
 
 pub(super) const HAS_COLUMNS_FLAG: u16 = 1 << 0;
 pub(super) const HAS_BLOB_REFS_FLAG: u16 = 1 << 1;
@@ -101,16 +93,12 @@ const ROW_TAG_KIND_MASK: u8 = 0b0000_0011;
 pub(super) const ROW_TAG_HAS_OLD_VERSION: u8 = 1 << 2;
 const ROW_TAG_KNOWN_BITS: u8 = ROW_TAG_KIND_MASK | ROW_TAG_HAS_OLD_VERSION;
 
-const COLUMN_STATE_MASK: u8 = 0b0000_0011;
+// The high bit extends the state code without moving value or payload flags.
+const COLUMN_STATE_MASK: u8 = 0b1000_0011;
 const COLUMN_VALUE_MASK: u8 = 0b0001_1100;
 pub(super) const COLUMN_VALUE_SHIFT: u8 = 2;
 pub(super) const COLUMN_INLINE_VALUE: u8 = 1 << 5;
 pub(super) const COLUMN_HAS_AUX: u8 = 1 << 6;
-const COLUMN_KNOWN_TAG_BITS: u8 =
-    COLUMN_STATE_MASK | COLUMN_VALUE_MASK | COLUMN_INLINE_VALUE | COLUMN_HAS_AUX;
-// Decoded entries reuse this bit after discarding the wire-only flags. Keep
-// malformed FixedWidth payload errors lazy without retaining a second length.
-const COLUMN_INVALID_FIXED_WIDTH_PAYLOAD: u8 = 1 << 5;
 
 pub(super) fn append_row_rank_checkpoint(output: &mut Vec<u8>, ranks: [u32; 3]) {
     for rank in ranks {
@@ -118,8 +106,17 @@ pub(super) fn append_row_rank_checkpoint(output: &mut Vec<u8>, ranks: [u32; 3]) 
     }
 }
 
-pub(super) fn append_column_rank_checkpoint(output: &mut Vec<u8>, rank: u32) {
+pub(super) fn append_column_rank_checkpoint(output: &mut Vec<u8>, rank: u16) {
     output.extend_from_slice(&rank.to_le_bytes());
+}
+
+/// Derives a fixed key suffix width, including the zero-width repeated-key
+/// case.
+pub(super) fn fixed_key_suffix_len(key_suffix_bytes: usize, row_count: usize) -> Result<usize> {
+    if row_count == 0 || !key_suffix_bytes.is_multiple_of(row_count) {
+        return Err(invalid("fixed key suffix arena is invalid"));
+    }
+    Ok(key_suffix_bytes / row_count)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -175,6 +172,10 @@ pub(super) enum RowV2ColumnStateEncoding {
     AllValue = 0,
     AllNull = 1,
     Bitmaps = 2,
+    // Single bitmaps set the bit for the first named state.
+    ValueOrNull = 3,
+    ValueOrAbsent = 0x80,
+    NullOrAbsent = 0x81,
 }
 
 impl RowV2ColumnStateEncoding {
@@ -183,8 +184,44 @@ impl RowV2ColumnStateEncoding {
             0 => Some(Self::AllValue),
             1 => Some(Self::AllNull),
             2 => Some(Self::Bitmaps),
+            3 => Some(Self::ValueOrNull),
+            0x80 => Some(Self::ValueOrAbsent),
+            0x81 => Some(Self::NullOrAbsent),
             _ => None,
         }
+    }
+
+    /// Missing cells include physical rows that have no column data.
+    pub(super) fn from_counts(row_count: usize, value_count: usize, null_count: usize) -> Self {
+        if value_count == row_count {
+            Self::AllValue
+        } else if null_count == row_count {
+            Self::AllNull
+        } else if value_count == 0 {
+            Self::NullOrAbsent
+        } else if null_count == 0 {
+            Self::ValueOrAbsent
+        } else if value_count + null_count == row_count {
+            Self::ValueOrNull
+        } else {
+            Self::Bitmaps
+        }
+    }
+
+    pub(super) fn bitmap_count(self) -> usize {
+        match self {
+            Self::AllValue | Self::AllNull => 0,
+            Self::ValueOrNull | Self::ValueOrAbsent | Self::NullOrAbsent => 1,
+            Self::Bitmaps => 2,
+        }
+    }
+
+    /// A value bitmap requires an explicit value count and per-stride ranks.
+    pub(super) fn has_ranks(self) -> bool {
+        matches!(
+            self,
+            Self::ValueOrNull | Self::ValueOrAbsent | Self::Bitmaps
+        )
     }
 }
 
@@ -475,34 +512,23 @@ struct ColumnDirectoryEntry {
     // FixedWidth keeps its width here; other encodings keep the payload length.
     // Keeping the width avoids a division for every cell during full-row reads.
     value_len_or_width: u32,
-    // Exact count in every state, including the test-only referenced layout.
+    // Decoded count, derived from row count for uniform states.
     value_count: u16,
-    // The low two bits encode state; the next three encode values. Bit 5
-    // preserves a lazy FixedWidth extent error found while parsing the wire.
-    tag: u8,
+    // Decode the wire tag once. Both enums fit in the last two bytes.
+    state_encoding: RowV2ColumnStateEncoding,
+    value_encoding: RowV2ColumnValueEncoding,
 }
 
 const _: () = assert!(std::mem::size_of::<ColumnDirectoryEntry>() == 16);
 
 impl ColumnDirectoryEntry {
-    fn state_encoding(self) -> RowV2ColumnStateEncoding {
-        RowV2ColumnStateEncoding::from_wire(self.tag & COLUMN_STATE_MASK)
-            .expect("validated column state encoding")
-    }
-
-    fn value_encoding(self) -> RowV2ColumnValueEncoding {
-        RowV2ColumnValueEncoding::from_wire((self.tag & COLUMN_VALUE_MASK) >> COLUMN_VALUE_SHIFT)
-            .expect("validated column value encoding")
-    }
-
     fn value_count(self) -> usize {
         usize::from(self.value_count)
     }
 
     fn value_len(self) -> usize {
-        if self.value_encoding() == RowV2ColumnValueEncoding::FixedWidth {
-            // Callers check the cached extent-error bit first. Valid products
-            // were checked against the wire payload length during decoding.
+        if self.value_encoding == RowV2ColumnValueEncoding::FixedWidth {
+            // The product and its arena bounds were checked during decoding.
             self.value_len_or_width as usize * self.value_count()
         } else {
             self.value_len_or_width as usize
@@ -927,6 +953,7 @@ pub(super) struct SplitColumnsBlockView {
     hybrid_row_area_len: usize,
     flags: u16,
     key_end_width: usize,
+    fixed_key_suffix_len: usize,
     version_width: usize,
     raw_value_offset_width: usize,
     row_value_len_width: usize,
@@ -1013,7 +1040,7 @@ impl SplitColumnsBlockView {
             ));
         }
         let user_meta_mode = data[HEADER_USER_META_MODE_OFFSET];
-        if !valid_width(key_end_width, &[2, 4])
+        if !valid_width(key_end_width, &[KEY_SUFFIX_FIXED, 2, 4])
             || !valid_width(version_width, &[1, 2, 4, 8])
             || !valid_width(raw_value_offset_width, &[2, 4])
             || !matches!(
@@ -1041,6 +1068,11 @@ impl SplitColumnsBlockView {
         {
             return Err(invalid("section offsets are invalid"));
         }
+        let fixed_key_suffix_len = if key_end_width == KEY_SUFFIX_FIXED {
+            fixed_key_suffix_len(offsets[4] - offsets[3], row_count)?
+        } else {
+            0
+        };
         let expected_row_area = HEADER_LEN
             .checked_add(common_prefix_len)
             .ok_or(Error::InvalidFileSize)?;
@@ -1136,16 +1168,14 @@ impl SplitColumnsBlockView {
             }
             BlockMode::Hybrid => {
                 let row_end_width = mode_parameter & 0xff;
-                let column_count = (mode_parameter & !(HYBRID_REFERENCED_FLAG as usize)) >> 8;
-                let referenced = mode_parameter & HYBRID_REFERENCED_FLAG as usize != 0;
+                let column_count = mode_parameter >> 8;
                 let row_ends_len = row_count
                     .checked_mul(row_end_width)
                     .ok_or(Error::InvalidFileSize)?;
                 if !matches!(row_end_width, 0 | 2 | 4)
                     || (column_count == 0 && row_end_width == 0)
-                    || (referenced && (column_count == 0 || row_end_width == 0))
                     || column_count > u16::MAX as usize
-                    || column_count > mode_section_1_len.saturating_sub(row_ends_len) / 3
+                    || column_count > mode_section_1_len.saturating_sub(row_ends_len) / 2
                     || columnized_count == 0
                     || flags & HAS_COLUMNS_FLAG == 0
                     || row_ends_len > mode_section_1_len
@@ -1279,6 +1309,7 @@ impl SplitColumnsBlockView {
             hybrid_row_area_len,
             flags,
             key_end_width,
+            fixed_key_suffix_len,
             version_width,
             raw_value_offset_width,
             row_value_len_width,
@@ -1333,7 +1364,7 @@ impl SplitColumnsBlockView {
     }
 
     fn hybrid_column_count(&self) -> usize {
-        (self.mode_parameter & !(HYBRID_REFERENCED_FLAG as usize)) >> 8
+        self.mode_parameter >> 8
     }
 
     fn hybrid_row_end_width(&self) -> usize {
@@ -1341,13 +1372,7 @@ impl SplitColumnsBlockView {
     }
 
     fn has_implicit_columns(&self) -> bool {
-        self.mode == BlockMode::Hybrid
-            && self.hybrid_column_count() != 0
-            && !self.is_referenced_layout()
-    }
-
-    fn is_referenced_layout(&self) -> bool {
-        self.mode == BlockMode::Hybrid && self.mode_parameter & HYBRID_REFERENCED_FLAG as usize != 0
+        self.mode == BlockMode::Hybrid && self.hybrid_column_count() != 0
     }
 
     fn has_row_records(&self) -> bool {
@@ -1366,11 +1391,9 @@ impl SplitColumnsBlockView {
     }
 
     /// Returns whether this row uses the production Hybrid representation.
-    /// Raw records and the test-only referenced layout retain byte reads.
+    /// Raw records retain byte reads.
     pub(super) fn supports_row_view(&self, entry: RowEntry) -> bool {
-        self.mode == BlockMode::Hybrid
-            && entry.kind == RecordKind::RowV2Columns
-            && !self.is_referenced_layout()
+        self.mode == BlockMode::Hybrid && entry.kind == RecordKind::RowV2Columns
     }
 
     /// Reads exact payload length and present-field count without decoding
@@ -1425,6 +1448,14 @@ impl SplitColumnsBlockView {
     }
 
     fn key_range_unchecked(&self, row: usize) -> Result<(usize, usize)> {
+        if self.key_end_width == KEY_SUFFIX_FIXED {
+            if row >= self.row_count {
+                return Err(Error::InvalidFileSize);
+            }
+            // Open validated that the arena is exactly row_count * suffix width.
+            let start = row * self.fixed_key_suffix_len;
+            return Ok((start, start + self.fixed_key_suffix_len));
+        }
         read_end_range(
             self.key_ends.get(self.body()),
             row,
@@ -1575,6 +1606,9 @@ impl SplitColumnsBlockView {
         if row >= self.row_count {
             return Err(Error::InvalidFileSize);
         }
+        if self.key_end_width == KEY_SUFFIX_FIXED {
+            return self.row_entry(row);
+        }
         let key_start = entry.key_end;
         let length_or_checkpoint = self.key_length_or_checkpoint_at(row)?;
         let key_end = if (row + 1).is_multiple_of(KEY_END_CHECKPOINT_STRIDE) {
@@ -1589,9 +1623,11 @@ impl SplitColumnsBlockView {
 
     pub(super) fn previous_row_entry(&self, entry: RowEntry) -> Result<RowEntry> {
         let row = entry.row.checked_sub(1).ok_or(Error::InvalidFileSize)?;
-        if (row + 1).is_multiple_of(KEY_END_CHECKPOINT_STRIDE) {
-            // A checkpoint stores its cumulative end rather than its length,
-            // so its start still requires the bounded random-access decoder.
+        if self.key_end_width == KEY_SUFFIX_FIXED
+            || (row + 1).is_multiple_of(KEY_END_CHECKPOINT_STRIDE)
+        {
+            // Fixed suffixes use direct arithmetic. A variable-length checkpoint
+            // stores its cumulative end, so it needs the bounded random decoder.
             return self.row_entry(row);
         }
         let key_end = entry.key_start;
@@ -1760,11 +1796,29 @@ impl SplitColumnsBlockView {
     /// Returns the first row whose key suffix is greater than or equal to
     /// `target`.
     ///
-    /// Key ends use one cumulative checkpoint per 64 rows. A conventional
-    /// block-wide binary search would rescan up to 63 lengths for every key it
+    /// Fixed suffixes use direct offsets. Variable key ends use one cumulative
+    /// checkpoint per 64 rows. A conventional block-wide binary search would
+    /// rescan up to 63 lengths for every key it
     /// probes. Locate the checkpoint stride first, decode that stride once, and
     /// then binary-search its validated ranges.
     pub(super) fn lower_bound_row(&self, target: &[u8]) -> Result<Option<RowEntry>> {
+        if self.key_end_width == KEY_SUFFIX_FIXED {
+            let mut left = 0;
+            let mut right = self.row_count;
+            while left < right {
+                let middle = left + (right - left) / 2;
+                if self.key_suffix_at(middle)? < target {
+                    left = middle + 1;
+                } else {
+                    right = middle;
+                }
+            }
+            return if left == self.row_count {
+                Ok(None)
+            } else {
+                self.row_entry(left).map(Some)
+            };
+        }
         let stride_count = self.row_count.div_ceil(KEY_END_CHECKPOINT_STRIDE);
         let mut left = 0usize;
         let mut right = stride_count;
@@ -2039,43 +2093,42 @@ impl SplitColumnsBlockView {
             .get(*cursor)
             .ok_or_else(|| invalid("column tag is truncated"))?;
         *cursor += 1;
-        if tag & !COLUMN_KNOWN_TAG_BITS != 0 {
-            return Err(invalid("column tag has unknown bits"));
-        }
         let state_encoding = RowV2ColumnStateEncoding::from_wire(tag & COLUMN_STATE_MASK)
             .ok_or_else(|| invalid("unknown column state encoding"))?;
         let value_encoding =
             RowV2ColumnValueEncoding::from_wire((tag & COLUMN_VALUE_MASK) >> COLUMN_VALUE_SHIFT)
                 .ok_or_else(|| invalid("unknown column value encoding"))?;
-        let value_count = decode_var_u32(directory, cursor)? as usize;
+        let value_count = if state_encoding.has_ranks() {
+            decode_var_u32(directory, cursor)? as usize
+        } else if state_encoding == RowV2ColumnStateEncoding::AllValue {
+            layout.row_count
+        } else {
+            0
+        };
         let aux = if tag & COLUMN_HAS_AUX != 0 {
             decode_var_u32(directory, cursor)?
         } else {
             0
         };
-        let state_start = match state_encoding {
-            RowV2ColumnStateEncoding::AllValue | RowV2ColumnStateEncoding::AllNull => 0,
-            RowV2ColumnStateEncoding::Bitmaps => {
-                let start = *area_cursor;
-                let state_len = decode_var_u32(directory, cursor)? as usize;
-                if state_len != layout.row_count.div_ceil(8) * 2 {
-                    return Err(invalid("column bitmap length is invalid"));
-                }
-                let rank_len = decode_var_u32(directory, cursor)? as usize;
-                if rank_len
-                    != layout.row_count.div_ceil(RANK_CHECKPOINT_STRIDE) * COLUMN_RANK_ENTRY_LEN
-                {
-                    return Err(invalid("column rank length is invalid"));
-                }
-                *area_cursor = area_cursor
-                    .checked_add(state_len)
-                    .and_then(|end| end.checked_add(rank_len))
-                    .ok_or(Error::InvalidFileSize)?;
-                self.mode_section_2
-                    .start
-                    .checked_add(start)
-                    .ok_or(Error::InvalidFileSize)?
-            }
+        let state_start = if state_encoding.bitmap_count() == 0 {
+            0
+        } else {
+            let start = *area_cursor;
+            let state_len = layout.row_count.div_ceil(8) * state_encoding.bitmap_count();
+            // The rank at row zero is implicit. NULL-only bitmaps have no ranks.
+            let rank_len = if state_encoding.has_ranks() {
+                (layout.row_count.div_ceil(RANK_CHECKPOINT_STRIDE) - 1) * COLUMN_RANK_ENTRY_LEN
+            } else {
+                0
+            };
+            *area_cursor = area_cursor
+                .checked_add(state_len)
+                .and_then(|end| end.checked_add(rank_len))
+                .ok_or(Error::InvalidFileSize)?;
+            self.mode_section_2
+                .start
+                .checked_add(start)
+                .ok_or(Error::InvalidFileSize)?
         };
         let inline = tag & COLUMN_INLINE_VALUE != 0;
         if inline && value_count == 0 {
@@ -2100,7 +2153,13 @@ impl SplitColumnsBlockView {
             )
         } else {
             let start = *area_cursor;
-            let len = decode_var_u32(directory, cursor)? as usize;
+            let len = if value_encoding == RowV2ColumnValueEncoding::FixedWidth {
+                (aux as usize)
+                    .checked_mul(value_count)
+                    .ok_or(Error::InvalidFileSize)?
+            } else {
+                decode_var_u32(directory, cursor)? as usize
+            };
             *area_cursor = area_cursor.checked_add(len).ok_or(Error::InvalidFileSize)?;
             (
                 self.mode_section_2
@@ -2115,20 +2174,6 @@ impl SplitColumnsBlockView {
         }
         if *area_cursor > layout.area_end {
             return Err(invalid("column area reference is out of range"));
-        }
-        if self.is_referenced_layout() {
-            if state_encoding != RowV2ColumnStateEncoding::AllValue || value_count == 0 {
-                return Err(invalid(
-                    "referenced column has an invalid state or value count",
-                ));
-            }
-        } else if state_encoding == RowV2ColumnStateEncoding::AllValue
-            && value_count != layout.row_count
-        {
-            return Err(invalid("all-value column has an invalid value count"));
-        }
-        if state_encoding == RowV2ColumnStateEncoding::AllNull && value_count != 0 {
-            return Err(invalid("all-null column has values"));
         }
         if (value_count == 0) != (value_encoding == RowV2ColumnValueEncoding::NoValues) {
             return Err(invalid("column value count and encoding disagree"));
@@ -2145,11 +2190,7 @@ impl SplitColumnsBlockView {
         if inline && value_encoding != RowV2ColumnValueEncoding::Constant {
             return Err(invalid("only constant values may be inline"));
         }
-        let mut decoded_tag = tag & (COLUMN_STATE_MASK | COLUMN_VALUE_MASK);
         let value_len_or_width = if value_encoding == RowV2ColumnValueEncoding::FixedWidth {
-            if (aux as usize).checked_mul(value_count) != Some(value_len) {
-                decoded_tag |= COLUMN_INVALID_FIXED_WIDTH_PAYLOAD;
-            }
             aux
         } else {
             u32::try_from(value_len).map_err(|_| Error::InvalidFileSize)?
@@ -2161,7 +2202,8 @@ impl SplitColumnsBlockView {
                 value_start: u32::try_from(value_start).map_err(|_| Error::InvalidFileSize)?,
                 value_len_or_width,
                 value_count: u16::try_from(value_count).map_err(|_| Error::InvalidFileSize)?,
-                tag: decoded_tag,
+                state_encoding,
+                value_encoding,
             },
         ))
     }
@@ -2193,23 +2235,78 @@ impl SplitColumnsBlockView {
         &self.column_directory
     }
 
-    fn column_rank_checkpoint(
-        &self,
-        column: &ColumnDirectoryEntry,
-        checkpoint: usize,
-    ) -> Result<usize> {
+    fn column_rank_checkpoint(&self, ranks_start: usize, checkpoint: usize) -> Result<usize> {
         let rank_count = self.row_count.div_ceil(RANK_CHECKPOINT_STRIDE);
         if checkpoint >= rank_count {
             return Err(Error::InvalidFileSize);
         }
-        let start = column.state_start as usize
-            + self.row_count.div_ceil(8) * 2
-            + checkpoint * COLUMN_RANK_ENTRY_LEN;
+        if checkpoint == 0 {
+            return Ok(0);
+        }
+        let start = ranks_start + (checkpoint - 1) * COLUMN_RANK_ENTRY_LEN;
         let entry = self
             .body()
             .get(start..start + COLUMN_RANK_ENTRY_LEN)
             .ok_or_else(invalid_file_size)?;
-        Ok(LittleEndian::read_u32(entry) as usize)
+        Ok(usize::from(LittleEndian::read_u16(entry)))
+    }
+
+    /// Decode one state and return the first bitmap for rank calculation.
+    /// A second bitmap is only present when all three states occur.
+    // Keep the single-bit lookup inside the per-field scan loop. Returning
+    // a Result containing a slice out of line spills it on every column.
+    #[inline(always)]
+    fn bitmap_state(
+        &self,
+        column: &ColumnDirectoryEntry,
+        row: usize,
+    ) -> Result<(RowV2CellState, &[u8])> {
+        use RowV2ColumnStateEncoding::*;
+
+        let bitmap_bytes = self.row_count.div_ceil(8);
+        let start = column.state_start as usize;
+        let end = start + bitmap_bytes;
+        let bits = self.body().get(start..end).ok_or_else(invalid_file_size)?;
+        let bit = 1u8 << (row % 8);
+        let set = bits[row / 8] & bit != 0;
+        let state = match column.state_encoding {
+            ValueOrNull => {
+                if set {
+                    RowV2CellState::Value
+                } else {
+                    RowV2CellState::Null
+                }
+            }
+            ValueOrAbsent => {
+                if set {
+                    RowV2CellState::Value
+                } else {
+                    RowV2CellState::Absent
+                }
+            }
+            NullOrAbsent => {
+                if set {
+                    RowV2CellState::Null
+                } else {
+                    RowV2CellState::Absent
+                }
+            }
+            Bitmaps => {
+                let null_bits = self
+                    .body()
+                    .get(end..end + bitmap_bytes)
+                    .ok_or_else(invalid_file_size)?;
+                let null = null_bits[row / 8] & bit != 0;
+                match (set, null) {
+                    (true, false) => RowV2CellState::Value,
+                    (false, true) => RowV2CellState::Null,
+                    (false, false) => RowV2CellState::Absent,
+                    (true, true) => return Err(invalid("column value and null bitmaps overlap")),
+                }
+            }
+            AllValue | AllNull => unreachable!("uniform columns have no bitmap"),
+        };
+        Ok((state, bits))
     }
 
     #[inline]
@@ -2222,33 +2319,22 @@ impl SplitColumnsBlockView {
         if local_row >= layout.row_count {
             return Err(invalid("column row is out of range"));
         }
-        match column.state_encoding() {
+        match column.state_encoding {
             RowV2ColumnStateEncoding::AllValue => Ok((RowV2CellState::Value, local_row)),
             RowV2ColumnStateEncoding::AllNull => Ok((RowV2CellState::Null, 0)),
-            RowV2ColumnStateEncoding::Bitmaps => {
-                let bitmap_bytes = layout.row_count.div_ceil(8);
-                let value_bits_start = column.state_start as usize;
-                let value_bits_end = value_bits_start + bitmap_bytes;
-                let value_bits = self
-                    .body()
-                    .get(value_bits_start..value_bits_end)
-                    .ok_or_else(invalid_file_size)?;
-                let null_bits = self
-                    .body()
-                    .get(value_bits_end..value_bits_end + bitmap_bytes)
-                    .ok_or_else(invalid_file_size)?;
-                let bit = 1u8 << (local_row % 8);
-                let value = value_bits[local_row / 8] & bit != 0;
-                let null = null_bits[local_row / 8] & bit != 0;
-                if value && null {
-                    return Err(invalid("column value and null bitmaps overlap"));
+            encoding => {
+                let (state, value_bits) = self.bitmap_state(column, local_row)?;
+                if encoding == RowV2ColumnStateEncoding::NullOrAbsent {
+                    return Ok((state, 0));
                 }
                 let checkpoint = local_row / RANK_CHECKPOINT_STRIDE;
                 let chunk_start = checkpoint * RANK_CHECKPOINT_STRIDE;
                 // The outer block checksum owns checkpoint integrity. Decode
                 // the selected checkpoint and count only values preceding the
                 // selected row within this stride.
-                let base = self.column_rank_checkpoint(column, checkpoint)?;
+                let ranks_start =
+                    column.state_start as usize + value_bits.len() * encoding.bitmap_count();
+                let base = self.column_rank_checkpoint(ranks_start, checkpoint)?;
                 let start_byte = chunk_start / 8;
                 let end_byte = local_row / 8;
                 let mut preceding = value_bits[start_byte..end_byte]
@@ -2260,13 +2346,6 @@ impl SplitColumnsBlockView {
                     preceding += (value_bits[end_byte] & mask).count_ones() as usize;
                 }
                 let rank = base.checked_add(preceding).ok_or_else(invalid_file_size)?;
-                let state = if value {
-                    RowV2CellState::Value
-                } else if null {
-                    RowV2CellState::Null
-                } else {
-                    RowV2CellState::Absent
-                };
                 if (state == RowV2CellState::Value && rank >= column.value_count())
                     || rank > column.value_count()
                 {
@@ -2287,7 +2366,7 @@ impl SplitColumnsBlockView {
         if local_row >= layout.row_count {
             return Err(invalid("column row is out of range"));
         }
-        let state = match column.state_encoding() {
+        let state = match column.state_encoding {
             RowV2ColumnStateEncoding::AllValue => {
                 if cursor.rank != local_row {
                     return Err(invalid("all-value column rank is inconsistent"));
@@ -2300,32 +2379,7 @@ impl SplitColumnsBlockView {
                 }
                 RowV2CellState::Null
             }
-            RowV2ColumnStateEncoding::Bitmaps => {
-                let bitmap_bytes = layout.row_count.div_ceil(8);
-                let value_bits_start = column.state_start as usize;
-                let value_bits_end = value_bits_start + bitmap_bytes;
-                let value_bits = self
-                    .body()
-                    .get(value_bits_start..value_bits_end)
-                    .ok_or_else(invalid_file_size)?;
-                let null_bits = self
-                    .body()
-                    .get(value_bits_end..value_bits_end + bitmap_bytes)
-                    .ok_or_else(invalid_file_size)?;
-                let bit = 1u8 << (local_row % 8);
-                let value = value_bits[local_row / 8] & bit != 0;
-                let null = null_bits[local_row / 8] & bit != 0;
-                if value && null {
-                    return Err(invalid("column value and null bitmaps overlap"));
-                }
-                if value {
-                    RowV2CellState::Value
-                } else if null {
-                    RowV2CellState::Null
-                } else {
-                    RowV2CellState::Absent
-                }
-            }
+            _ => self.bitmap_state(column, local_row)?.0,
         };
         if (state == RowV2CellState::Value && cursor.rank >= column.value_count())
             || cursor.rank > column.value_count()
@@ -2336,9 +2390,6 @@ impl SplitColumnsBlockView {
     }
 
     fn column_value_bytes(&self, column: &ColumnDirectoryEntry) -> Result<(&[u8], usize)> {
-        if column.tag & COLUMN_INVALID_FIXED_WIDTH_PAYLOAD != 0 {
-            return Err(invalid("fixed-width column payload is invalid"));
-        }
         let start = column.value_start as usize;
         let bytes = self
             .body()
@@ -2348,7 +2399,7 @@ impl SplitColumnsBlockView {
     }
 
     fn variable_end_before(&self, column: &ColumnDirectoryEntry, rank: usize) -> Result<usize> {
-        let width = match column.value_encoding() {
+        let width = match column.value_encoding {
             RowV2ColumnValueEncoding::Offset16 => 2,
             RowV2ColumnValueEncoding::Offset32 => 4,
             _ => return Ok(0),
@@ -2378,13 +2429,12 @@ impl SplitColumnsBlockView {
         variable_start: usize,
     ) -> Result<(MaterializedValue, usize)> {
         let (bytes, body_start) = self.column_value_bytes(column)?;
-        let (local, variable_end) = match column.value_encoding() {
+        let (local, variable_end) = match column.value_encoding {
             RowV2ColumnValueEncoding::NoValues => {
                 return Err(invalid("NoValues column has a value state"));
             }
             RowV2ColumnValueEncoding::FixedWidth => {
                 let width = column.value_len_or_width as usize;
-                // column_value_bytes has already checked the cached extent error.
                 if rank >= column.value_count() {
                     return Err(invalid("column value rank is out of range"));
                 }
@@ -2409,7 +2459,7 @@ impl SplitColumnsBlockView {
                 ((0, bytes.len()), variable_start)
             }
             RowV2ColumnValueEncoding::Offset16 | RowV2ColumnValueEncoding::Offset32 => {
-                let width = if column.value_encoding() == RowV2ColumnValueEncoding::Offset16 {
+                let width = if column.value_encoding == RowV2ColumnValueEncoding::Offset16 {
                     2
                 } else {
                     4
@@ -2555,9 +2605,6 @@ impl SplitColumnsBlockView {
         }
         match self.mode {
             BlockMode::Raw => Err(invalid("Raw block contains a columnized row")),
-            BlockMode::Hybrid if self.is_referenced_layout() => {
-                self.collect_referenced_row_for_entry(entry, buffer)
-            }
             BlockMode::Hybrid if self.has_implicit_columns() => {
                 self.collect_implicit_row_for_entry(entry, buffer)
             }
@@ -2709,98 +2756,6 @@ impl SplitColumnsBlockView {
         Ok((SparseRowCursor::new(record, body_start)?, end))
     }
 
-    fn collect_referenced_row_for_entry(
-        &self,
-        entry: RowEntry,
-        buffer: &mut RowV2MaterializationBuffer,
-    ) -> Result<RowV2Layout> {
-        let (start, end) = self.sparse_row_range(entry.row, None)?;
-        if start == end {
-            return Err(invalid("columnized row has no referenced record"));
-        }
-        let record = self
-            .mode_section_2
-            .get(self.body())
-            .get(start..end)
-            .ok_or_else(|| invalid("referenced row range is invalid"))?;
-        let mut cursor = 0usize;
-        let count = decode_var_u32(record, &mut cursor)? as usize;
-        if count > 2 * u16::MAX as usize {
-            return Err(invalid("referenced cell count is out of range"));
-        }
-        buffer.cells.clear();
-        buffer.cells.reserve(count.min(64));
-        let mut previous_id = 0u32;
-        let mut row_layout = RowV2LayoutBuilder::default();
-        for _ in 0..count {
-            let tag = decode_var_u64(record, &mut cursor)?;
-            let delta = u32::try_from(tag >> 1)
-                .map_err(|_| invalid("referenced column ID delta overflows"))?;
-            if delta == 0 {
-                return Err(invalid("referenced column ID delta is zero"));
-            }
-            let id = previous_id
-                .checked_add(delta)
-                .ok_or_else(|| invalid("referenced column ID overflows"))?;
-            let (state, value) = if tag & 1 != 0 {
-                (RowV2CellState::Null, MaterializedValue::None)
-            } else {
-                let token = *record
-                    .get(cursor)
-                    .ok_or_else(|| invalid("referenced value token is truncated"))?;
-                cursor = cursor.checked_add(1).ok_or(Error::InvalidFileSize)?;
-                let value = if token <= HYBRID_LONG_INLINE_TOKEN {
-                    let len = if token <= HYBRID_INLINE_MAX_LEN {
-                        token as usize
-                    } else {
-                        decode_var_u32(record, &mut cursor)? as usize
-                    };
-                    let value_end = cursor.checked_add(len).ok_or(Error::InvalidFileSize)?;
-                    if value_end > record.len() {
-                        return Err(invalid("referenced inline value is truncated"));
-                    }
-                    let value_start = self
-                        .mode_section_2
-                        .start
-                        .checked_add(start)
-                        .and_then(|base| base.checked_add(cursor))
-                        .ok_or(Error::InvalidFileSize)?;
-                    cursor = value_end;
-                    MaterializedValue::Contiguous {
-                        start: value_start,
-                        end: value_start.checked_add(len).ok_or(Error::InvalidFileSize)?,
-                    }
-                } else {
-                    let ordinal = if token == HYBRID_EXTERNAL_ESCAPE_TOKEN {
-                        decode_var_u32(record, &mut cursor)? as usize
-                    } else {
-                        usize::from(token - HYBRID_EXTERNAL_BASE_TOKEN)
-                    };
-                    let directory = self.column_directory();
-                    let index = directory
-                        .ids
-                        .binary_search(&id)
-                        .map_err(|_| invalid("referenced column is missing"))?;
-                    let column = &directory.entries[index];
-                    if ordinal >= column.value_count() {
-                        return Err(invalid("referenced ordinal is out of range"));
-                    }
-                    let variable_start = self.variable_end_before(column, ordinal)?;
-                    self.column_value(column, ordinal, variable_start)?.0
-                };
-                (RowV2CellState::Value, value)
-            };
-            let cell = MaterializedCell { id, state, value };
-            row_layout.add(cell)?;
-            buffer.cells.push(cell);
-            previous_id = id;
-        }
-        if cursor != record.len() {
-            return Err(invalid("referenced row has trailing bytes"));
-        }
-        row_layout.finish()
-    }
-
     fn encode_collected_row(
         layout: &RowV2Layout,
         output: &mut [u8],
@@ -2854,7 +2809,7 @@ impl PreparedColumnValue {
         let (bytes, start) = view.column_value_bytes(column)?;
         let end = start + bytes.len();
         let payload = Section::new(start, end);
-        match column.value_encoding() {
+        match column.value_encoding {
             RowV2ColumnValueEncoding::NoValues => Err(invalid("NoValues column has a value state")),
             RowV2ColumnValueEncoding::FixedWidth => {
                 let width = column.value_len_or_width as usize;
@@ -2865,7 +2820,7 @@ impl PreparedColumnValue {
                 if column.value_count() == 0 {
                     return Err(invalid("variable column has no values"));
                 }
-                let width = if column.value_encoding() == RowV2ColumnValueEncoding::Offset16 {
+                let width = if column.value_encoding == RowV2ColumnValueEncoding::Offset16 {
                     2
                 } else {
                     4
@@ -3009,7 +2964,6 @@ impl SplitColumnsBlockView {
     fn validate_cell_row(&self, row: usize) -> Result<()> {
         let tag = self.row_tag_at(row)?;
         if self.mode != BlockMode::Hybrid
-            || self.is_referenced_layout()
             || tag & !ROW_TAG_KNOWN_BITS != 0
             || tag & ROW_TAG_KIND_MASK != RecordKind::RowV2Columns as u8
         {
@@ -3042,7 +2996,7 @@ impl SplitColumnsBlockView {
                 .value_layout_preparations
                 .fetch_add(1, Ordering::Relaxed);
             if matches!(
-                column.value_encoding(),
+                column.value_encoding,
                 RowV2ColumnValueEncoding::Offset16 | RowV2ColumnValueEncoding::Offset32
             ) {
                 self.read_counts
@@ -3744,7 +3698,7 @@ mod directory_tests {
 
     fn mixed_block() -> (Vec<u8>, Vec<Vec<u8>>) {
         let mut builder = SplitColumnsBlockBuilder::new();
-        builder.force_implicit_columns_for_test(&[1, 2, 3, 4, 6]);
+        builder.force_implicit_columns_for_test(&[1, 2, 3, 4, 6, 7, 8, 9]);
         let mut rows = Vec::new();
         for row in 0..96usize {
             let mut columns = vec![
@@ -3756,7 +3710,16 @@ mod directory_tests {
                     ScalarValue::Bytes(Some(format!("inline-{row}").into_bytes())),
                 ),
                 Column::new(6, ScalarValue::Bytes(None)),
+                Column::new(7, ScalarValue::Bytes((row % 2 == 1).then(Vec::new))),
             ];
+            if row % 2 == 1 {
+                columns.push(Column::new(
+                    8,
+                    ScalarValue::Bytes(Some(vec![row as u8; row % 7 + 1])),
+                ));
+            } else {
+                columns.push(Column::new(9, ScalarValue::Bytes(None)));
+            }
             match row % 3 {
                 0 => columns.push(Column::new(4, ScalarValue::Bytes(Some(vec![row as u8])))),
                 1 => columns.push(Column::new(4, ScalarValue::Bytes(None))),
@@ -3788,7 +3751,7 @@ mod directory_tests {
         let view = Arc::new(SplitColumnsBlockView::open(Bytes::from(body)).unwrap());
         let entry = view.row_entry(0).unwrap();
         assert_eq!(view.row_summary(entry).unwrap().logical_len, rows[0].len());
-        assert_eq!(&*view.column_directory.ids, &[1, 2, 3, 4, 6]);
+        assert_eq!(&*view.column_directory.ids, &[1, 2, 3, 4, 6, 7, 8, 9]);
 
         // Concurrent readers share the directory prepared when the block opened.
         let barrier = std::sync::Barrier::new(4);
@@ -3812,24 +3775,24 @@ mod directory_tests {
 
         let first = view.clone();
         let directory = view.column_directory();
-        assert_eq!(&*directory.ids, &[1, 2, 3, 4, 6]);
+        assert_eq!(&*directory.ids, &[1, 2, 3, 4, 6, 7, 8, 9]);
         assert_eq!(
-            directory.entries[0].value_encoding(),
+            directory.entries[0].value_encoding,
             RowV2ColumnValueEncoding::FixedWidth
         );
         assert_eq!(directory.entries[0].value_len_or_width, 300);
         assert_eq!(
-            directory.entries[1].value_encoding(),
+            directory.entries[1].value_encoding,
             RowV2ColumnValueEncoding::Constant
         );
         assert!(view.mode_section_1.start <= directory.entries[1].value_start as usize);
         assert!((directory.entries[1].value_start as usize) < view.mode_section_1.end);
         assert_eq!(
-            directory.entries[3].state_encoding(),
+            directory.entries[3].state_encoding,
             RowV2ColumnStateEncoding::Bitmaps
         );
         assert_eq!(
-            directory.entries[4].state_encoding(),
+            directory.entries[4].state_encoding,
             RowV2ColumnStateEncoding::AllNull
         );
         let second = view.clone();
@@ -3867,8 +3830,54 @@ mod directory_tests {
     }
 
     #[test]
-    fn shared_directory_keeps_fixed_width_payload_errors_lazy() {
-        let (mut body, rows) = mixed_block();
+    fn single_bitmaps_preserve_empty_null_and_missing_across_rank_boundaries() {
+        let (body, rows) = mixed_block();
+        let view = SplitColumnsBlockView::open(Bytes::from(body)).unwrap();
+        let columns = &view.column_directory.entries;
+        assert_eq!(
+            columns[5].state_encoding,
+            RowV2ColumnStateEncoding::ValueOrNull
+        );
+        assert_eq!(
+            columns[6].state_encoding,
+            RowV2ColumnStateEncoding::ValueOrAbsent
+        );
+        assert_eq!(
+            columns[7].state_encoding,
+            RowV2ColumnStateEncoding::NullOrAbsent
+        );
+        // The last column contains only a NULL bitmap, with no ranks or values.
+        assert_eq!(
+            columns[7].state_start as usize + 12,
+            view.mode_section_2.end
+        );
+        let mut buffer = RowV2MaterializationBuffer::default();
+        let mut scratch = Vec::new();
+        // Seek to a row with no values in these columns, scan across row 64,
+        // then reinitialize the variable-length cursor from a checkpoint.
+        for row in [62usize, 63, 64, 65, 95, 64, 65] {
+            let bytes = vec![row as u8; row % 7 + 1];
+            let expected = if row % 2 == 1 {
+                [
+                    RowCell::Value(&[]),
+                    RowCell::Value(&bytes),
+                    RowCell::Missing,
+                ]
+            } else {
+                [RowCell::Null, RowCell::Missing, RowCell::Null]
+            };
+            for (id, cell) in (7..=9).zip(expected) {
+                assert_eq!(view.column_cell(row, id, &mut scratch).unwrap(), Some(cell));
+            }
+            view.materialize_row_for_entry(view.row_entry(row).unwrap(), &mut buffer)
+                .unwrap();
+            assert_eq!(buffer.value(), rows[row]);
+        }
+    }
+
+    #[test]
+    fn open_rejects_fixed_width_that_exceeds_its_column_area() {
+        let (mut body, _) = mixed_block();
         let view = SplitColumnsBlockView::open(Bytes::copy_from_slice(&body)).unwrap();
         let layout = view.implicit_column_layout().unwrap();
         let mut cursor = view.mode_section_1.start + layout.directory_start;
@@ -3876,32 +3885,15 @@ mod directory_tests {
         let tag = body[cursor];
         cursor += 1;
         assert_ne!(tag & COLUMN_HAS_AUX, 0);
-        assert_eq!(decode_var_u32(&body, &mut cursor).unwrap(), 96);
         let width_start = cursor;
         assert_eq!(decode_var_u32(&body, &mut cursor).unwrap(), 300);
         let mut invalid_width = Vec::new();
         put_var_u32(&mut invalid_width, 301);
         body[width_start..cursor].copy_from_slice(&invalid_width);
 
-        let view = Arc::new(SplitColumnsBlockView::open(Bytes::from(body)).unwrap());
-        let block = view.clone();
-        let RowValue::Columns(row) = block.row_value(0, rows[0].len()).unwrap() else {
-            panic!("expected column-backed row");
-        };
-        let mut scratch = Vec::new();
-        assert_eq!(row.cell(2, &mut scratch).unwrap(), RowCell::Value(b"tiny"));
-        row.cell(1, &mut scratch).unwrap_err();
-        let mut buffer = RowV2MaterializationBuffer::default();
-        assert!(
-            view.materialize_row_for_entry(view.row_entry(0).unwrap(), &mut buffer)
-                .is_err()
-        );
-        // The cached error bit must not poison unrelated columns or requests.
-        let second = view;
-        assert_eq!(
-            second.column_cell(1, 2, &mut scratch).unwrap(),
-            Some(RowCell::Value(b"tiny"))
-        );
+        // FixedWidth length is derived from width * value count. Corrupting the
+        // width must fail directory bounds validation when the block opens.
+        SplitColumnsBlockView::open(Bytes::from(body)).unwrap_err();
     }
 
     #[test]
@@ -3914,6 +3906,13 @@ mod directory_tests {
         corrupted[first_id] = 0;
         let error = SplitColumnsBlockView::open(Bytes::from(corrupted)).unwrap_err();
         assert!(error.to_string().contains("column id delta is zero"));
+
+        for state in [0x82, 0x83] {
+            let mut corrupted = body.clone();
+            corrupted[first_id + 1] |= state;
+            let error = SplitColumnsBlockView::open(Bytes::from(corrupted)).unwrap_err();
+            assert!(error.to_string().contains("unknown column state encoding"));
+        }
 
         let mut oversized = body;
         LittleEndian::write_u32(

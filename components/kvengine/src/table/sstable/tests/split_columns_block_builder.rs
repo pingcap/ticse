@@ -22,7 +22,7 @@ use crate::table::{
 
 #[test]
 fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
-    for row_count in [2usize, 7, 8, 9, 63, 64, 65, 127, 128, 129] {
+    for row_count in [3usize, 7, 8, 9, 63, 64, 65, 127, 128, 129, 65535] {
         let states = (0..row_count)
             .map(|row| match row % 4 {
                 0 => CellState::Value,
@@ -30,8 +30,7 @@ fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
                 _ => CellState::Absent,
             })
             .collect::<Vec<_>>();
-        let (encoding, state, ranks, value_count) = encode_states(&states).unwrap();
-        assert_eq!(encoding, StateEncoding::Bitmaps);
+        let (state, ranks, value_count) = encode_states(&states, StateEncoding::Bitmaps).unwrap();
 
         let bitmap_bytes = row_count.div_ceil(8);
         let (value_bits, null_bits) = state.split_at(bitmap_bytes);
@@ -51,11 +50,11 @@ fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
         assert_eq!(value_count as usize, expected_value_count);
         assert_eq!(
             ranks.len(),
-            row_count.div_ceil(RANK_CHECKPOINT_STRIDE) * COLUMN_RANK_ENTRY_LEN
+            (row_count.div_ceil(RANK_CHECKPOINT_STRIDE) - 1) * COLUMN_RANK_ENTRY_LEN
         );
-        for checkpoint in 0..row_count.div_ceil(RANK_CHECKPOINT_STRIDE) {
+        for checkpoint in 1..row_count.div_ceil(RANK_CHECKPOINT_STRIDE) {
             let stored =
-                LittleEndian::read_u32(&ranks[checkpoint * COLUMN_RANK_ENTRY_LEN..]) as usize;
+                LittleEndian::read_u16(&ranks[(checkpoint - 1) * COLUMN_RANK_ENTRY_LEN..]) as usize;
             let checkpoint_row = checkpoint * RANK_CHECKPOINT_STRIDE;
             let expected = states[..checkpoint_row]
                 .iter()
@@ -66,18 +65,27 @@ fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
     }
 
     let all_values = vec![CellState::Value; 65];
-    let (encoding, state, ranks, value_count) = encode_states(&all_values).unwrap();
-    assert_eq!(encoding, StateEncoding::AllValue);
+    let (state, ranks, value_count) = encode_states(&all_values, StateEncoding::AllValue).unwrap();
     assert!(state.is_empty());
     assert!(ranks.is_empty());
     assert_eq!(value_count, 65);
 
     let all_nulls = vec![CellState::Null; 65];
-    let (encoding, state, ranks, value_count) = encode_states(&all_nulls).unwrap();
-    assert_eq!(encoding, StateEncoding::AllNull);
+    let (state, ranks, value_count) = encode_states(&all_nulls, StateEncoding::AllNull).unwrap();
     assert!(state.is_empty());
     assert!(ranks.is_empty());
     assert_eq!(value_count, 0);
+
+    let mut nearly_full = vec![CellState::Value; u16::MAX as usize];
+    *nearly_full.last_mut().unwrap() = CellState::Null;
+    let (_, ranks, value_count) = encode_states(&nearly_full, StateEncoding::ValueOrNull).unwrap();
+    assert_eq!(value_count, u32::from(u16::MAX) - 1);
+    assert_eq!(LittleEndian::read_u16(&ranks[ranks.len() - 2..]), 65472);
+    encode_states(
+        &vec![CellState::Value; u16::MAX as usize + 1],
+        StateEncoding::AllValue,
+    )
+    .unwrap_err();
 }
 
 #[test]
@@ -91,12 +99,143 @@ fn test_encode_column_rejects_projected_value_count_drift() {
         value_count: 2,
         aux: 1,
         state_len: 2,
-        ranks_len: COLUMN_RANK_ENTRY_LEN,
+        ranks_len: 0,
         values_len: 2,
         inline_value_len: None,
     };
 
-    encode_column(1, &states, &values, inconsistent_layout).unwrap_err();
+    encode_column(None, 1, &states, &values, inconsistent_layout).unwrap_err();
+}
+
+#[test]
+fn test_column_directory_omits_derivable_lengths_and_uniform_counts() {
+    let layouts = [
+        ColumnEncodingLayout {
+            state_encoding: StateEncoding::AllNull,
+            value_encoding: ValueEncoding::NoValues,
+            value_count: 0,
+            aux: 0,
+            state_len: 0,
+            ranks_len: 0,
+            values_len: 0,
+            inline_value_len: None,
+        },
+        ColumnEncodingLayout {
+            state_encoding: StateEncoding::AllValue,
+            value_encoding: ValueEncoding::FixedWidth,
+            value_count: 3,
+            aux: 2,
+            state_len: 0,
+            ranks_len: 0,
+            values_len: 6,
+            inline_value_len: None,
+        },
+        ColumnEncodingLayout {
+            state_encoding: StateEncoding::Bitmaps,
+            value_encoding: ValueEncoding::FixedWidth,
+            value_count: 1,
+            aux: 1,
+            state_len: 2,
+            ranks_len: 0,
+            values_len: 1,
+            inline_value_len: None,
+        },
+    ];
+    let columns = [
+        encode_column(None, 1, &[CellState::Null; 3], &[], layouts[0]).unwrap(),
+        encode_column(
+            None,
+            2,
+            &[CellState::Value; 3],
+            &[b"ab", b"cd", b"ef"],
+            layouts[1],
+        )
+        .unwrap(),
+        encode_column(
+            None,
+            3,
+            &[CellState::Value, CellState::Absent, CellState::Null],
+            &[b"q"],
+            layouts[2],
+        )
+        .unwrap(),
+    ];
+    let mut directory = Vec::new();
+    let mut area = Vec::new();
+    encode_column_run(&columns, &mut directory, &mut area).unwrap();
+    // ID delta + state/value tag; fixed-width aux; count only for the bitmap
+    // column. No state length, rank length or fixed payload length is stored.
+    assert_eq!(directory, [1, 1, 1, 0x44, 2, 1, 0x46, 1, 1]);
+    assert_eq!(area, [b'a', b'c', b'e', b'b', b'd', b'f', 1, 4, b'q']);
+    let sizes = layouts.map(|layout| column_layout_sizes(layout).unwrap());
+    assert_eq!(
+        sizes.iter().map(|size| size.directory + 1).sum::<usize>(),
+        directory.len()
+    );
+    assert_eq!(
+        sizes
+            .iter()
+            .zip(layouts.iter())
+            .map(|(size, layout)| size.column_area + layout.state_len + layout.ranks_len)
+            .sum::<usize>(),
+        area.len()
+    );
+}
+
+#[test]
+fn test_projection_tracks_uniform_columns_becoming_sparse_across_count_widths() {
+    let mut builder = SplitColumnsBlockBuilder::new();
+    let mut rows = Vec::new();
+    for row in 0..132usize {
+        let mut columns = Vec::new();
+        if row != 127 {
+            columns.push(Column::new(
+                1,
+                ScalarValue::Bytes((row != 128).then(|| (row as u16).to_le_bytes().to_vec())),
+            ));
+        }
+        if row != 129 {
+            columns.push(Column::new(
+                2,
+                ScalarValue::Bytes((row == 128).then(|| b"first-value".to_vec())),
+            ));
+        }
+        columns.push(Column::new(
+            3,
+            ScalarValue::Bytes(Some((row as u16).to_le_bytes().to_vec())),
+        ));
+        columns.push(Column::new(4, ScalarValue::Bytes(None)));
+        // Omit the first row of a new rank group, then introduce a value
+        // after another 63 NULLs. The column acquires both rank checkpoints
+        // and a count only when it first contains a value.
+        if row != 64 {
+            columns.push(Column::new(
+                5,
+                ScalarValue::Bytes((row == 128).then(Vec::new)),
+            ));
+        }
+        let mut encoded = Vec::new();
+        encoded
+            .write_row(&mut EvalContext::default(), columns)
+            .unwrap();
+        builder.add_entry(
+            &encode_row_key(1, row as i64 + 1),
+            Value::new_with_version(&encoded, 1),
+            None,
+        );
+        rows.push(encoded);
+        let mut body = Vec::new();
+        builder.finish_into(&mut body).unwrap();
+        assert_eq!(builder.uncompressed_size(), body.len(), "row {row}");
+        if matches!(row, 0 | 63 | 64 | 126 | 127 | 128 | 129 | 131) {
+            // Reprojection without a pending row must preserve the counters.
+            assert_eq!(
+                builder.body_size(None, &mut Vec::new()).unwrap().body,
+                body.len()
+            );
+            assert_hybrid_selector_rows(&builder, &rows);
+        }
+    }
 }
 
 #[test]
@@ -112,13 +251,13 @@ fn test_encode_dictionary_values_enforces_representable_count() {
         .collect::<Vec<_>>();
 
     let max_encoded_len = DICTIONARY_HEADER_LEN + MAX_DICTIONARY_COUNT * 4;
-    let encoded = encode_dictionary_values(&values[..MAX_DICTIONARY_COUNT], max_encoded_len)
+    let encoded = encode_test_dictionary(&values[..MAX_DICTIONARY_COUNT], max_encoded_len)
         .expect("u16::MAX dictionary entries must remain encodable");
     assert_eq!(encoded.len(), max_encoded_len);
     assert_eq!(LittleEndian::read_u16(&encoded), u16::MAX);
 
     let overflow_encoded_len = DICTIONARY_HEADER_LEN + values.len() * 4;
-    assert!(encode_dictionary_values(&values, overflow_encoded_len).is_none());
+    assert!(encode_test_dictionary(&values, overflow_encoded_len).is_none());
 }
 
 #[test]
@@ -147,7 +286,7 @@ fn test_dictionary_ids_pack_bit_boundaries_without_equal_width_offsets() {
             .collect::<Vec<_>>();
         let ids_len = (count * bits).div_ceil(8);
         let expected_len = 3 + ids_len + count * 2;
-        let encoded = encode_dictionary_values(&values, expected_len).unwrap();
+        let encoded = encode_test_dictionary(&values, expected_len).unwrap();
         assert_eq!(encoded.len(), expected_len);
         assert_eq!(&encoded[..3], &[count as u8, (count >> 8) as u8, 0x80]);
         assert_eq!(&encoded[3 + ids_len..], owned.as_flattened());
@@ -163,14 +302,14 @@ fn test_dictionary_ids_pack_bit_boundaries_without_equal_width_offsets() {
         if count * bits % 8 != 0 {
             assert_eq!(encoded[3 + ids_len - 1] >> (count * bits % 8), 0);
         }
-        assert!(encode_dictionary_values(&values, expected_len + 1).is_none());
+        assert!(encode_test_dictionary(&values, expected_len + 1).is_none());
     }
 }
 
 #[test]
 fn test_dictionary_variable_offsets_follow_ids_and_preserve_empty_values() {
     let values: &[&[u8]] = &[b"cde", b"", b"ab", b"cde", b"ab"];
-    let encoded = encode_dictionary_values(values, 16).unwrap();
+    let encoded = encode_test_dictionary(values, 16).unwrap();
     assert_eq!(
         encoded,
         [
@@ -181,7 +320,7 @@ fn test_dictionary_variable_offsets_follow_ids_and_preserve_empty_values() {
     let long = vec![b'z'; u16::MAX as usize + 1];
     let values = [long.as_slice(), b"", b"a", long.as_slice()];
     let expected_len = 3 + 1 + 3 * 4 + long.len() + 1;
-    let encoded = encode_dictionary_values(&values, expected_len).unwrap();
+    let encoded = encode_test_dictionary(&values, expected_len).unwrap();
     assert_eq!(&encoded[..4], &[3, 0, 0x84, 0x92]);
     assert_eq!(LittleEndian::read_u32(&encoded[4..]), 0);
     assert_eq!(LittleEndian::read_u32(&encoded[8..]), 1);
@@ -376,6 +515,30 @@ fn assert_prepared_hybrid_body_matches_layout(
 }
 
 #[test]
+fn test_hybrid_selector_preserves_empty_rows_among_column_values() {
+    let row = vec![ROW_V2_VERSION, 0, 1, 0, 0, 0, 1, 1, 0, b'x'];
+    let empty = vec![ROW_V2_VERSION, 0, 0, 0, 0, 0];
+    let mut rows = vec![row; 64];
+    for index in [0, 31, 63] {
+        rows[index] = empty.clone();
+    }
+
+    for (compression, level) in [
+        (NO_COMPRESSION, 0),
+        (LZ4_COMPRESSION, 0),
+        (ZSTD_COMPRESSION, 3),
+    ] {
+        let mut builder = hybrid_selector_builder(&rows);
+        // Exercise normal finalization, including automatic column selection.
+        builder
+            .prepare_finish(compression, level, usize::MAX)
+            .unwrap();
+        assert!(builder.layout.is_some());
+        assert_hybrid_selector_rows(&builder, &rows);
+    }
+}
+
+#[test]
 fn test_hybrid_selector_accepts_compression_gain_despite_larger_plain_body() {
     // Alternating lengths keep the plain mixed layout larger while grouping
     // still saves enough compressed bytes to cover cumulative offset metadata.
@@ -487,6 +650,9 @@ fn test_hybrid_selector_preserves_winner_without_sufficient_compression_gain() {
     let rows = hybrid_selector_rows("prefix_sparse", 8, 8);
     for (compression, level) in [(LZ4_COMPRESSION, 0), (ZSTD_COMPRESSION, 3)] {
         let mut builder = hybrid_selector_builder(&rows);
+        // Use a valid row-only starting candidate to isolate the compressed
+        // gain threshold from baseline size selection.
+        builder.set_row_baseline_for_test().unwrap();
         let initial_layout = builder.layout;
         let (positive, grouping) = builder.implicit_column_choices(compression).unwrap();
         assert!(positive.is_empty());
@@ -570,7 +736,6 @@ fn oracle_hybrid_compressed_column_subsets() {
                                 mask | (usize::from(chosen_ids.contains(id)) << index)
                             }),
                     ),
-                    Some(HybridLayout::Referenced) => unreachable!(),
                 };
                 let (_, chosen_encoded) = builder
                     .encode_layout_candidate(
@@ -642,4 +807,37 @@ fn oracle_hybrid_compressed_column_subsets() {
         }
     }
     println!("ORACLE nonpositive_raw_gain_compression_wins={counterexamples}");
+}
+
+fn encode_test_dictionary(values: &[&[u8]], len: usize) -> Option<Vec<u8>> {
+    let mut dictionary = BTreeMap::new();
+    for &value in values {
+        let slot = dictionary.len();
+        dictionary.entry(value.to_vec()).or_insert(slot);
+    }
+    encode_dictionary_values(values, len, &dictionary)
+}
+
+#[test]
+fn dictionary_reuses_non_sorted_slots_and_rejects_inconsistent_statistics() {
+    let values: &[&[u8]] = &[b"b", b"a", b"b"];
+    let mut slots = BTreeMap::from([(b"b".to_vec(), 0), (b"a".to_vec(), 1)]);
+    let layout = ColumnEncodingLayout {
+        state_encoding: StateEncoding::AllValue,
+        value_encoding: ValueEncoding::Dictionary,
+        value_count: 3,
+        aux: 0,
+        state_len: 0,
+        ranks_len: 0,
+        values_len: 6,
+        inline_value_len: None,
+    };
+    let encode = |dict| encode_column(dict, 1, &[CellState::Value; 3], values, layout);
+    let column = encode(Some(&slots)).unwrap();
+    assert_eq!(column.values, [2, 0, 0x80, 0b101, b'a', b'b']);
+    encode(None).unwrap_err();
+    // A decoder cannot address more dictionary entries than stored values.
+    assert!(encode_dictionary_values(&[b"a"], 6, &slots).is_none());
+    slots.insert(b"a".to_vec(), 0);
+    assert!(encode_dictionary_values(values, 6, &slots).is_none());
 }

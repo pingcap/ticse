@@ -75,7 +75,7 @@ relative to the start of the body.
 +------------------------------------------------------------+
 | Common key prefix                                          |
 +------------------------------------------------------------+
-| Row metadata: key ends, versions, tags, extents, row stats   |
+| Row metadata: optional key ends, versions, tags, row stats   |
 +------------------------------------------------------------+
 | Mode section 1: optional row ends, then column directory     |
 +------------------------------------------------------------+
@@ -110,13 +110,16 @@ determine the selected record's ordinal. Raw ends locate variable-length
 payloads. BlobRefs use fixed-size records. Old-version links contain timestamps
 used by the existing SST version lookup path.
 
-Versions are stored relative to the block's minimum version. Key ends, version
-deltas, raw ends, row ends, and variable-length column ends use byte planes:
-the first byte of every element is stored together, followed by the second byte,
-and so on. Rank checkpoints and user metadata offsets use ordinary little-endian
-integers. Key ends, raw ends, and row ends mostly store lengths, with an absolute
-end every 64 entries. Column ends store cumulative offsets for every value, so
-readers locate adjacent value boundaries directly without summing lengths.
+When every key suffix has the same length, the key-end width is zero.
+The reader divides the suffix area length by the row count to obtain the
+stride and locates each suffix by row number. No key ends are stored.
+
+Versions are relative to the minimum version in the block. Version deltas
+and end streams use byte planes that group bytes by their position within
+each integer. Variable-length key suffixes, raw values and row records store
+lengths with an absolute end every 64 entries. Variable-length column values
+store cumulative ends so the reader can locate adjacent boundaries directly.
+Rank checkpoints and user metadata offsets use little-endian integers.
 
 User metadata is omitted when empty, stored at a fixed width when every record
 has the same nonzero length, or addressed through an offset array otherwise.
@@ -154,35 +157,35 @@ RawValue, Tombstone, and BlobRef records consume no row-record bytes.
 
 ### Column directory and states
 
-The directory is ordered by column ID. Each entry describes the state encoding,
-value encoding, non-NULL value count, and lengths of its state, rank, and value
-streams. Stream starts are derived from these lengths. Short constant values
-can be stored directly in the directory.
+Directory entries follow column ID order. Each entry identifies the state and
+value encodings. The reader derives bitmap and rank lengths from the state tag
+and row count. Only columns with a value bitmap store a non-NULL value count.
+The value count and width determine the size of fixed-width payloads.
+Short constants can be stored directly in the directory.
 
-Column states are indexed by the physical row number:
+Each bit describes one physical row. RawValue, Tombstone and BlobRef records
+count as missing for every selected column.
 
 | State encoding | Representation |
 | --- | --- |
-| AllValue | Every physical row has a non-NULL value. No bitmap or rank stream is stored; the value ordinal is the row number. |
-| AllNull | Every physical row is NULL. No bitmap, rank stream, or value payload is stored. |
-| Bitmaps | Separate value and NULL bitmaps describe mixed states. Neither bit set means missing; both bits set is invalid. |
+| AllValue | No bitmap. The physical row number is the value ordinal. |
+| AllNull | No bitmap or payload. |
+| ValueOrNull | One bitmap. A set bit means value, a clear bit means NULL. |
+| ValueOrAbsent | One bitmap. A set bit means value, a clear bit means missing. |
+| NullOrAbsent | One bitmap. A set bit means NULL, a clear bit means missing. |
+| Bitmaps | One value bitmap and one NULL bitmap. Both clear means missing. Both set is invalid. |
 
-RawValue, Tombstone, and BlobRef records are missing from each selected column
-and do not consume column values. AllValue and AllNull therefore describe all
-physical records, not just converted rows.
-
-For mixed states, only non-NULL values occupy the value stream. A `u32` rank
-checkpoint every 64 rows records the number of preceding values. For row `r`:
+Each bitmap occupies `ceil(row_count / 8)` bytes. A value bitmap has one
+`u16` checkpoint per 64-row group after the first. The checkpoint counts
+preceding non-NULL values. The first group's count is always zero and is
+implicit. For a set value bit at row `r`, the ordinal is
 
 ```text
 group = floor(r / 64)
 value ordinal = rank[group] + popcount(value_bits[group * 64 .. r])
 ```
 
-The range excludes `r`. NULL and missing states have no value ordinal. The
-uncompressed state and rank cost for a mixed column with `N` physical rows is
-`2 * ceil(N / 8) + 4 * ceil(N / 64)` bytes. AllValue and AllNull avoid this cost,
-which matters when many columns are present in every row.
+The range excludes `r`. NULL and missing cells have no value ordinal.
 
 ### Column values
 
@@ -201,12 +204,12 @@ Dictionary payloads begin with a count and layout header. IDs use a fixed bit
 width of `ceil(log2(distinct values))` and are packed consecutively; readers
 extract the selected ID without unpacking the stream. Equal-width dictionary
 entries need no offset array. Variable-width entries use cumulative end offsets
-before the dictionary bytes. Dictionary entries may be sorted by bytes; their
-IDs preserve the original row association. NULLs and missing fields consume no
-ID. Encoding selection uses lengths, distinct-value counts, byte
-overlap, and repetition distance. A dictionary can remove repeated values,
-while a fixed-width or offset representation can preserve periodic patterns for
-the outer compressor. Cell bytes remain opaque to the codec.
+before the dictionary bytes. The encoder reuses the ordered dictionary
+from column statistics and maps its slots to IDs in byte order. NULLs and
+missing fields consume no ID. Encoding selection uses lengths, distinct-value
+counts, byte overlap, and repetition distance. A dictionary can remove
+repeated values, while fixed widths or offsets can preserve periodic patterns
+for the outer compressor. Cell bytes remain opaque to the codec.
 
 ## Writing and Layout Selection
 
@@ -406,7 +409,7 @@ body. Opening the view parses its column directory once and shares it across
 point reads and scans. Each decoded entry occupies 16 bytes; a parallel sorted
 `u32` ID array supports lookup. Entries hold absolute body
 offsets and compact state/value tags. Bitmap and rank extents follow from the
-block's row count. This memory representation does not change the SST bytes.
+state tag and row count. The decoded entries live only in memory.
 
 Cache accounting includes the body, view, shared allocation overhead, and the
 directory arrays. Reads do not change the entry's cache weight. Prepared rows,
@@ -446,9 +449,10 @@ The current Split body replaces earlier layouts while retaining format ID 2
 and `SPLT`. Hybrid requires the row-metadata feature flag and rejects blocks
 without it; there is no legacy Hybrid reader. Earlier unsupported Split files
 must be removed or rewritten by a compatible reader before deploying this
-layout. Variable column encodings use tags 6 and 7 for cumulative 16-bit and 32-bit
-ends; the previous length/checkpoint tags 2 and 3 are rejected. Raw mode encoding
-is unchanged, and existing BlockV1 files remain readable.
+layout. Tags 6 and 7 select cumulative 16-bit and 32-bit column ends. The
+reader rejects the previous length/checkpoint tags 2 and 3. Raw retains the
+original value bytes and shares the key-suffix encoding with Hybrid. Existing
+BlockV1 files remain readable.
 
 All readers must support Split before it is enabled. Remote compaction requires
 request protocol 4 to write Split; protocol 3 can only write BlockV1. The block

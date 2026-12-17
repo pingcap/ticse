@@ -805,20 +805,13 @@ impl BuilderImpl<SplitColumnsBlockBuilder> {
             .force_columns_only_for_test();
     }
 
-    pub(super) fn enable_referenced_layout_for_test(&mut self) {
+    pub(super) fn force_rows_only_for_test(&mut self) {
         self.current_writer
             .block_builder
-            .enable_referenced_layout_for_test();
+            .force_implicit_columns_for_test(&[]);
         self.old_version_writer
             .block_builder
-            .enable_referenced_layout_for_test();
-    }
-
-    /// Forces the pending single-block test SST to use row-only Hybrid.
-    pub(super) fn force_rows_only_for_test(&mut self) -> Result<()> {
-        assert!(self.current_writer.block_addrs.is_empty());
-        assert!(self.old_version_writer.is_empty());
-        self.current_writer.block_builder.force_rows_only_for_test()
+            .force_implicit_columns_for_test(&[]);
     }
 }
 
