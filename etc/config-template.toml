@@ -679,6 +679,12 @@
 ## The default is the smaller of 1 GiB and one sixteenth of host memory.
 # raft-log-export-pending-size-limit = "1GB"
 
+## NextGen soft limit for uncompressed Raft entries per Region per export (0 < limit <= 512MiB).
+## The last entry may exceed the limit. A longer range triggers a fresh snapshot
+## when it shortens the range. If the remaining logs still exceed the limit,
+## the Region waits for a later export. Changes require a restart.
+# raft-log-export-region-size-limit = "256MB"
+
 ## Old Raft logs could be reserved if `raft_log_gc_threshold` is not reached.
 ## GC them after ticks `raft_log_reserve_max_ticks` times.
 # raft_log_reserve_max_ticks = 6

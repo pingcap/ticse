@@ -297,6 +297,7 @@ pub(crate) struct Runner {
     store_id: u64,
     compression_type: rfengine::CompressionType,
     pending_size_limit: u64,
+    region_size_limit: usize,
     backup_policy: BackupPolicy,
     region_info: RegionInfoAccessor,
     router: RaftRouter,
@@ -321,6 +322,7 @@ impl Runner {
             store_id,
             compression_type: config.raft_log_export_compression_type,
             pending_size_limit: config.raft_log_export_pending_size_limit.0,
+            region_size_limit: config.raft_log_export_region_size_limit.0 as usize,
             backup_policy,
             region_info,
             router,
@@ -576,6 +578,21 @@ impl Runner {
         })
     }
 
+    /// Returns the complete tail or drops the partial read before snapshot
+    /// fallback.
+    fn fetch_tail(&self, peer_id: u64, after: u64, end: u64) -> Result<Option<Vec<Entry>>> {
+        let mut entries = Vec::new();
+        let count = self.raft.fetch_raft_entries_to(
+            peer_id,
+            after + 1,
+            end + 1,
+            Some(self.region_size_limit),
+            &mut entries,
+            None,
+        )?;
+        Ok((count as u64 == end - after).then_some(entries))
+    }
+
     /// Reads one Region's missing logs and builds an initial snapshot when
     /// needed.
     fn prepare_region(
@@ -592,7 +609,7 @@ impl Runner {
         } = self.read_region_metadata(requested, peer_id)?;
         let preprocessed_index = raft_state.last_preprocessed_index;
         let previous = meta.raft_log_backup_region_state.take();
-        let snapshot_reason = match previous.as_deref() {
+        let mut snapshot_reason = match previous.as_deref() {
             None if meta.raft_log_backup_revision == 0 => Some("initial"),
             None => Some("state_reset"),
             Some(state) if state.epoch_version != meta.ver => Some("state_reset"),
@@ -607,42 +624,49 @@ impl Runner {
             Some(state) if state.replay_index() < truncated_index => Some("log_gc"),
             Some(_) => force_generate_initial_snapshot.then_some("forced_refresh"),
         };
-        let write_initial_snapshot = snapshot_reason.is_some();
-        if write_initial_snapshot
-            && (!meta.initial_flushed() || meta.seq.max(meta.data_sequence) > preprocessed_index)
-        {
-            return Err(crate::Error::ExportNotReady {
-                region_id: region.id,
-                peer_id,
-                message: "export initial snapshot is not initial-flushed and preprocessed"
-                    .to_owned(),
-            });
-        }
-        // Each new snapshot republishes its complete tail from the local Raft log.
-        let mut state = match (previous, snapshot_reason) {
-            (Some(state), None) => Arc::unwrap_or_clone(state),
-            _ => RaftLogBackupRegionState {
-                epoch_version: meta.ver,
-                exported_index: meta.data_sequence,
-                nop_after_index: meta.data_sequence,
-                ..Default::default()
-            },
+        let too_large = || crate::Error::ExportNotReady {
+            region_id: region.id,
+            peer_id,
+            message: format!(
+                "Raft log tail exceeds the {} byte Region export limit",
+                self.region_size_limit
+            ),
         };
-        let replay_index = state.replay_index();
         let mut entries = Vec::new();
-        if state.exported_index < preprocessed_index {
-            // A new replayable entry makes the preceding no-op suffix part of
-            // the archive again. The export GC fence keeps that suffix readable.
-            self.raft.fetch_raft_entries_to(
-                peer_id,
-                replay_index + 1,
-                preprocessed_index + 1,
-                None,
-                &mut entries,
-                None,
-            )?;
+        if let Some(state) = previous
+            .as_deref()
+            .filter(|state| snapshot_reason.is_none() && state.exported_index < preprocessed_index)
+        {
+            // Include the certified no-op suffix when new writes follow it.
+            match self.fetch_tail(peer_id, state.replay_index(), preprocessed_index)? {
+                Some(tail) => entries = tail,
+                None if meta.data_sequence > state.replay_index() => {
+                    snapshot_reason = Some("size_limit")
+                }
+                None => return Err(too_large()),
+            }
         }
-        if write_initial_snapshot || !entries.is_empty() {
+        let mut state = if let (Some(state), None) = (previous, snapshot_reason) {
+            Arc::unwrap_or_clone(state)
+        } else {
+            if !meta.initial_flushed() || meta.seq.max(meta.data_sequence) > preprocessed_index {
+                return Err(crate::Error::ExportNotReady {
+                    region_id: region.id,
+                    peer_id,
+                    message: "export initial snapshot is not initial-flushed and preprocessed"
+                        .to_owned(),
+                });
+            }
+            // A new snapshot must republish its entire tail, even on a forced refresh.
+            entries = self
+                .fetch_tail(peer_id, meta.data_sequence, preprocessed_index)?
+                .ok_or_else(too_large)?;
+            RaftLogBackupRegionState {
+                epoch_version: meta.ver,
+                ..Default::default()
+            }
+        };
+        if snapshot_reason.is_some() || !entries.is_empty() {
             let dependency_objects =
                 FileDependencies::from_entries(state.take_dependency_objects(), &entries)?
                     .into_proto();
@@ -652,10 +676,9 @@ impl Runner {
                     .with_label_values(&[reason])
                     .inc();
             }
-            let exported_index = entries.last().map_or(replay_index, |entry| entry.index);
             state.dependency_objects = dependency_objects;
-            state.exported_index = exported_index;
-            state.nop_after_index = exported_index;
+            state.exported_index = preprocessed_index;
+            state.nop_after_index = preprocessed_index;
         }
         Ok(PreparedRegion {
             previous_revision: meta.raft_log_backup_revision,
@@ -663,7 +686,7 @@ impl Runner {
             keyspace_id: meta.range.keyspace_id,
             entries,
             state,
-            write_initial_snapshot,
+            write_initial_snapshot: snapshot_reason.is_some(),
         })
     }
 
@@ -757,7 +780,7 @@ mod tests {
     use protobuf::Message;
     use raftstore::RegionInfo;
     use test_pd_client::TestPdClient;
-    use tikv_util::worker::Worker;
+    use tikv_util::{config::ReadableSize, worker::Worker};
 
     use super::*;
     use crate::store::{
@@ -807,23 +830,17 @@ mod tests {
 
     #[test]
     fn test_refresh_republishes_already_exported_tail_from_local_raft_log() {
-        use crate::store::peer_storage::{load_engine_meta, write_engine_meta};
-
         let region = region_in_keyspace(301, 501, 17);
         let exporter = exporter(vec![leader(&region)]);
         let history: Vec<_> = (21..=40).map(|i| entry(i, 7, b"write")).collect();
         let target = exporter.seed(&region, 10, 40, Some((30, 30)), &history);
 
         // The durable snapshot advances into the previously archived interval.
-        let mut meta = load_engine_meta(&exporter.raft, 503, 501).unwrap();
-        meta.data_sequence = 20;
-        let mut wb = rfengine::WriteBatch::new();
-        write_engine_meta(&mut wb, 501, &meta);
-        exporter.raft.write(wb).unwrap();
+        exporter.advance_data_sequence(&region, 20);
 
         let updates = exporter.flush(vec![target], 1, true);
         let update = &updates[0].2;
-        assert_eq!(update.previous_revision, meta.raft_log_backup_revision);
+        assert_eq!(update.previous_revision, 30);
         let snapshot = update.get_state().get_initial_snapshot();
         assert_eq!(snapshot.index, 20);
         let archive = read_archive(
@@ -831,6 +848,71 @@ mod tests {
             snapshot.get_in_segment().segment_meta_id,
         );
         assert_eq!(archive[&(17, region.id)], history);
+    }
+
+    #[rstest::rstest]
+    #[case::incremental(Some((10, 10)), false)]
+    #[case::initial(None, false)]
+    #[case::forced_refresh(Some((10, 10)), true)]
+    fn test_oversized_export_retries_until_a_new_snapshot_covers_enough_logs(
+        #[case] coverage: Option<(u64, u64)>,
+        #[case] force: bool,
+    ) {
+        use futures::StreamExt;
+
+        let region = region_in_keyspace(301, 501, 17);
+        // A one-byte limit still permits the last whole entry.
+        let exporter = exporter_with_config(
+            vec![leader(&region)],
+            Config {
+                raft_log_export_region_size_limit: ReadableSize(1),
+                ..Config::default()
+            },
+        );
+        let history: Vec<_> = (11..=13).map(|i| entry(i, 7, b"write")).collect();
+        let target = exporter.seed(&region, 10, 13, coverage, &history);
+
+        // Even a snapshot at 11 leaves two entries, so the Region must retry.
+        exporter.advance_data_sequence(&region, 11);
+        let (completion, completed) = oneshot::channel();
+        exporter.scheduler.submit(Task {
+            regions: vec![target],
+            force_generate_initial_snapshot: force,
+            completion,
+        });
+        exporter.dfs.get_runtime().block_on(async {
+            let results = tokio::time::timeout(Duration::from_secs(3), completed)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                results[&region.id]
+                    .as_ref()
+                    .unwrap_err()
+                    .contains("export limit")
+            );
+            for file_type in [FileType::RaftLogSegmentMeta, FileType::RaftLogSegment] {
+                assert!(exporter.dfs.enumerate(file_type).next().await.is_none());
+            }
+        });
+
+        // After flush, the new baseline and the last entry cover the entire read.
+        exporter.advance_data_sequence(&region, 12);
+        let updates = exporter.flush(vec![target], 1, force);
+        let update = &updates[0].2;
+        assert_eq!(
+            update.previous_revision,
+            coverage.map_or(0, |(_, index)| index)
+        );
+        let state = update.get_state();
+        assert_eq!(state.exported_index, 13);
+        let snapshot = state.get_initial_snapshot();
+        assert_eq!(snapshot.index, 12);
+        let archive = read_archive(
+            exporter.dfs.as_ref(),
+            snapshot.get_in_segment().segment_meta_id,
+        );
+        assert_eq!(archive[&(17, region.id)], history[2..]);
     }
 
     #[test]
@@ -1079,6 +1161,10 @@ mod tests {
     }
 
     fn exporter(regions: Vec<RegionInfo>) -> Exporter {
+        exporter_with_config(regions, Config::default())
+    }
+
+    fn exporter_with_config(regions: Vec<RegionInfo>, config: Config) -> Exporter {
         let dir = tempfile::tempdir().unwrap();
         let mut raft_config = rfengine::RfEngineConfig::default();
         raft_config.disable_compaction = true;
@@ -1095,7 +1181,7 @@ mod tests {
             dfs.clone(),
             pd,
             503,
-            &Config::default(),
+            &config,
             RaftRouter::new(peer_tx, store_tx),
             BackupPolicy::new(keyspace_config_for_test([17, 29])),
             region_info.clone(),

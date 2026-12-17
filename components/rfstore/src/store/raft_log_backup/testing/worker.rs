@@ -23,7 +23,7 @@ use crate::{
     RaftRouterReceiver,
     store::{
         PeerMsg, RaftState, RegionIdVer,
-        peer_storage::{write_engine_meta, write_peer_state, write_raft_state},
+        peer_storage::{load_engine_meta, write_engine_meta, write_peer_state, write_raft_state},
         raft_log_backup::{
             exporting::worker::{Scheduler, Task},
             format::{SegmentMeta, decode_region_block},
@@ -189,6 +189,17 @@ pub fn read_archive(dfs: &dyn Dfs, segment_meta_id: u64) -> BTreeMap<(u32, u64),
 }
 
 impl Exporter {
+    /// Advances the durable snapshot boundary while preserving published
+    /// coverage.
+    pub fn advance_data_sequence(&self, region: &Region, index: u64) {
+        let peer = &region.peers[0];
+        let mut meta = load_engine_meta(&self.raft, peer.store_id, peer.id).unwrap();
+        meta.data_sequence = index;
+        let mut wb = rfengine::WriteBatch::new();
+        write_engine_meta(&mut wb, peer.id, &meta);
+        self.raft.write(wb).unwrap();
+    }
+
     /// Seeds an admitted Region's metadata and log history in rfengine.
     /// Coverage is an optional (replay index, exported index) pair.
     pub fn seed(

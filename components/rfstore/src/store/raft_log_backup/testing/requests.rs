@@ -3,16 +3,15 @@
 
 use std::collections::BTreeMap;
 
+use cloud_encryption::MasterKey;
 use futures::{FutureExt, future::BoxFuture};
-use kvproto::{
-    metapb::Region,
-    raft_cmdpb::{CmdType, RaftCmdResponse},
-};
+use kvengine::{Shard, SnapAccess};
+use kvproto::{metapb::Region, raft_cmdpb::CmdType};
 
 use crate::{
-    RaftRouterReceiver, Result,
+    RaftRouterReceiver,
     store::{
-        Callback, PeerMsg, cmd_resp,
+        PeerMsg, ReadResponse, RegionSnapshot,
         raft_log_backup::exporting::{BackupResults, Handler},
     },
 };
@@ -40,32 +39,33 @@ impl RequestHarness {
         )
     }
 
-    /// Takes the next snapshot read without advancing the coordinator.
-    pub fn snapshot_read(&self) -> SnapshotRead {
+    /// Completes the next read with a snapshot at the supplied Raft index.
+    pub fn complete_read(&self, applied_index: u64) {
         let (_, message) = self.peers.try_recv().unwrap();
         let PeerMsg::RaftCommand(command) = *message else {
             panic!("expected snapshot read")
         };
         assert_eq!(command.request.requests[0].cmd_type, CmdType::Snap);
-        SnapshotRead {
-            callback: command.callback,
-        }
-    }
-}
-
-/// A captured request whose response delivery is controlled by the case.
-pub struct SnapshotRead {
-    callback: Callback,
-}
-
-impl SnapshotRead {
-    /// Delivers the read result and releases the waiting coordinator.
-    pub fn complete(self, result: Result<()>) {
-        let response = match result {
-            Ok(()) => RaftCmdResponse::default(),
-            Err(error) => cmd_resp::new_error(error),
-        };
-        self.callback.invoke_with_response(response);
+        let header = command.request.get_header();
+        let mut properties = kvenginepb::Properties::default();
+        properties.set_shard_id(header.region_id);
+        let shard = Shard::new(
+            header.get_peer().store_id,
+            &properties,
+            header.get_region_epoch().version,
+            Default::default(),
+            0,
+            Default::default(),
+            &MasterKey::new(&[1; 32]),
+            Default::default(),
+        );
+        shard.update_write_sequence_on_recover(applied_index);
+        let snap = SnapAccess::new(&shard).unwrap();
+        command.callback.invoke_read(ReadResponse {
+            response: Default::default(),
+            snapshot: Some(RegionSnapshot::from_snapshot(snap, None, None)),
+            txn_extra_op: Default::default(),
+        });
     }
 }
 

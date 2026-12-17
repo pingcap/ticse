@@ -586,7 +586,11 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
 - Publication owns initial-snapshot selection and generation. Backup-triggered
   publications carry a per-Region force option. A covered snapshot index is a
   successful no-op. Every new snapshot republishes its complete tail from the
-  local Raft log. Its segment meta ID is a lower bound for replay: subsequent
+  local Raft log. Each read uses `raft-log-export-region-size-limit` as a
+  soft byte limit, including the entry that crosses it. A partial read is
+  discarded. If a newer snapshot shortens the range, export retries from
+  `data_sequence` once. An incomplete tail fails only that Region.
+  The snapshot's segment meta ID is a lower bound for replay: subsequent
   exports allocate their meta IDs after capturing the snapshot reference.
   Snapshot restore and Peer destruction proceed independently of export.
   GC reaching the exported index preserves the next replay entry, so ordinary
@@ -633,7 +637,9 @@ Per-Region Raft-log backup export ([implementation](src/store/raft_log_backup/mo
 - The periodic backup caller owns the backup read boundary. The backup request
   coordinator completes ordinary leader snapshot reads after timestamp
   preparation and submits the successful Peer IDs and Region versions directly
-  to the export worker in one batch. The worker uses asynchronous role updates
+  to the export worker in one batch. Each result must cover its snapshot's
+  applied index because apply can run ahead of rfengine's read view.
+  The worker uses asynchronous role updates
   to skip stale leaders and checks the durable shard range against backup policy.
 - Offline replay treats export-state commands as no-ops, preserving their
   indexes and terms.

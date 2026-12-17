@@ -83,6 +83,11 @@ pub type BackupResults = Vec<(u64, Result<rfenginepb::RegionMeta>)>;
 /// Per-Region archive states returned after publication and Raft apply.
 pub type FlushResults = HashMap<u64, std::result::Result<rfenginepb::RegionMeta, String>>;
 
+struct BackupRead {
+    peer_id: u64,
+    applied_index: u64,
+}
+
 /// Coordinates Raft-log backup requests for one Store.
 #[derive(Clone)]
 pub struct Handler {
@@ -139,7 +144,7 @@ impl Handler {
         let reads = futures::future::join_all(reads).await;
         let regions = reads
             .iter()
-            .filter_map(|(region, result)| Some((*region, *result.as_ref().ok()?)))
+            .filter_map(|(region, result)| Some((*region, result.as_ref().ok()?.peer_id)))
             .collect::<Vec<_>>();
         let publication = if regions.is_empty() {
             Ok(FlushResults::new())
@@ -156,21 +161,32 @@ impl Handler {
             .into_iter()
             .map(|(region, result)| {
                 let region_id = region.id();
-                let result = result.and_then(|peer_id| {
+                let result = result.and_then(|read| {
                     let not_ready = |message| Error::ExportNotReady {
                         region_id,
-                        peer_id,
+                        peer_id: read.peer_id,
                         message,
                     };
                     let results = publication.as_ref().map_err(|error| {
                         not_ready(format!("failed to wait for publication: {error}"))
                     })?;
                     match results.get(&region_id) {
-                        Some(Ok(meta)) if meta.epoch_version == region.ver() => Ok(meta.clone()),
-                        Some(Ok(_)) => Err(Error::EpochNotMatch(
-                            "region changed during publication".into(),
-                            Vec::new(),
-                        )),
+                        Some(Ok(meta)) if meta.epoch_version != region.ver() => {
+                            Err(Error::EpochNotMatch(
+                                "region changed during publication".into(),
+                                Vec::new(),
+                            ))
+                        }
+                        // A quorum change can let apply acknowledge writes before the
+                        // Raft worker publishes its new preprocessed index to rfengine.
+                        Some(Ok(meta)) if meta.get_state().exported_index < read.applied_index => {
+                            Err(not_ready(format!(
+                                "exported index {} is behind snapshot index {}",
+                                meta.get_state().exported_index,
+                                read.applied_index
+                            )))
+                        }
+                        Some(Ok(meta)) => Ok(meta.clone()),
                         Some(Err(error)) => Err(not_ready(format!(
                             "failed to publish Region {region_id}: {error}"
                         ))),
@@ -184,12 +200,12 @@ impl Handler {
             .collect()
     }
 
-    /// Dispatches the read synchronously. The response future owns the
-    /// receiver and returns the Peer ID confirmed by a successful read.
+    /// Retains the leader's read boundary without pinning the snapshot during
+    /// upload.
     fn request_snapshot(
         &self,
         region: metapb::Region,
-    ) -> Result<impl Future<Output = Result<u64>> + Send + 'static> {
+    ) -> Result<impl Future<Output = Result<BackupRead>> + Send + 'static> {
         // RegionInfoAccessor can lag a membership change that removes the local Peer.
         let peer = region
             .peers
@@ -222,11 +238,18 @@ impl Handler {
                             response.response.get_header().get_error()
                         ),
                     })
+                } else if let Some(snapshot) = response.snapshot {
+                    Ok(BackupRead {
+                        peer_id,
+                        applied_index: snapshot.get_applied_index(),
+                    })
                 } else {
-                    Ok(peer_id)
+                    Err(Error::ExportNotReady {
+                        region_id,
+                        peer_id,
+                        message: "backup read returned no snapshot".to_owned(),
+                    })
                 };
-                // The read only gates capture; uploading the archive must not pin its snapshot.
-                drop(response);
                 let _ = completion.send(result);
             })),
         );
@@ -257,11 +280,11 @@ mod tests {
         let env = coordinator(Scheduler::new(tx.clone()));
         let mut request = env.request(&[11, 13], force);
         request.expect_pending();
-        env.snapshot_read().complete(Ok(()));
+        env.complete_read(9);
         request.expect_pending();
         assert_eq!(tx.pending_tasks(), 0);
 
-        env.snapshot_read().complete(Ok(()));
+        env.complete_read(10);
         request.expect_pending();
         assert_eq!(tx.pending_tasks(), 1);
         let publication = tasks.recv().unwrap();
@@ -291,6 +314,32 @@ mod tests {
     }
 
     #[test]
+    fn test_backup_rejects_only_regions_behind_their_snapshot_read() {
+        let (tx, mut tasks) = tikv_util::worker::dummy_scheduler();
+        let env = coordinator(Scheduler::new(tx));
+        let mut request = env.request(&[11, 13], false);
+        request.expect_pending();
+        env.complete_read(8);
+        env.complete_read(7);
+        request.expect_pending();
+        tasks
+            .recv()
+            .unwrap()
+            .completion
+            .send(HashMap::from([
+                (11, Ok(published(11, 1, 7))),
+                (13, Ok(published(13, 1, 7))),
+            ]))
+            .unwrap();
+        let results = request.finish();
+        assert!(matches!(
+            results[0],
+            (11, Err(Error::ExportNotReady { peer_id: 111, .. }))
+        ));
+        assert_eq!(results[1].1.as_ref().unwrap().region_id, 13);
+    }
+
+    #[test]
     fn test_missing_local_peer_only_excludes_its_region_from_publication() {
         let (tx, mut tasks) = tikv_util::worker::dummy_scheduler();
         let mut env = coordinator(Scheduler::new(tx.clone()));
@@ -298,7 +347,7 @@ mod tests {
         env.regions.get_mut(&11).unwrap().clear_peers();
         let mut request = env.request(&[11, 13], false);
         request.expect_pending();
-        env.snapshot_read().complete(Ok(()));
+        env.complete_read(10);
         request.expect_pending();
         assert_eq!(tx.pending_tasks(), 1);
         let publication = tasks.recv().unwrap();
