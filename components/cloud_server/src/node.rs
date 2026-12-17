@@ -34,15 +34,11 @@ use tikv::{
         txn::flow_controller::FlowController,
     },
 };
-<<<<<<< HEAD
 use tikv_util::{
     quota_limiter::QuotaLimiter,
     worker::{LazyWorker, Worker},
 };
-=======
-use tikv_util::worker::{LazyWorker, Worker};
 use txn_types::TimeStamp;
->>>>>>> d45f2ab9d4 (native_br: fix online snapshot (#7335))
 
 use super::{RaftKv, server::Result};
 
