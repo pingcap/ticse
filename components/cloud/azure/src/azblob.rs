@@ -632,11 +632,9 @@ mod tests {
             container_client: Arc::new(container),
         };
         let mut reader = storage.get("dir//file/");
-        assert!(
-            timeout(Duration::from_secs(1), reader.read(&mut [0]))
-                .await
-                .is_err()
-        );
+        timeout(Duration::from_secs(1), reader.read(&mut [0]))
+            .await
+            .expect_err("the stalled read should hit the outer timeout");
         drop(reader);
         timeout(DOWNLOAD_TIMEOUT, dropped)
             .await

@@ -1599,7 +1599,8 @@ mod tests {
         };
         let timeout = std::time::Duration::from_millis(10);
         let mut cached = source.token.lock().await;
-        assert!(source.authorization(timeout).await.is_err());
+        let error = source.authorization(timeout).await.unwrap_err();
+        assert_eq!(error.to_string(), "Azure copy source token timeout");
         *cached = Some(AccessToken::new(
             "cached",
             OffsetDateTime::now_utc() + azure_core::time::Duration::minutes(3),
@@ -1610,7 +1611,8 @@ mod tests {
             "Bearer cached"
         );
         source.token.lock().await.as_mut().unwrap().expires_on = OffsetDateTime::now_utc();
-        assert!(source.authorization(timeout).await.is_err());
+        let error = source.authorization(timeout).await.unwrap_err();
+        assert_eq!(error.to_string(), "Azure copy source token timeout");
     }
 
     #[test]
