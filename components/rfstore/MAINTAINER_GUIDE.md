@@ -1335,6 +1335,10 @@ Key rfstore specific metrics.
 - Region heartbeats update region-level `tikv_store_size_bytes` and maintain
   the keyspace-level aggregate `tikv_keyspace_size_bytes` from the same
   exported storage-size samples.
+- PD region heartbeats report at least one byte of IA and total row KV size
+  when the shard storage class allows IA, even before data reaches that tier.
+  The floor applies only to the outgoing request. Local storage metrics still
+  use the measured estimates and the configured IA discount.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.

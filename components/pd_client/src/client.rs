@@ -593,6 +593,24 @@ impl fmt::Debug for RpcClient {
     }
 }
 
+fn set_region_heartbeat_kv_sizes(req: &mut pdpb::RegionHeartbeatRequest, stat: &RegionStat) {
+    // PD needs a positive IA size to recognize empty IA-capable regions.
+    // Raise total KV size too, since IA bytes are a subset.
+    let min_ia_size = u64::from(stat.can_be_ia);
+    let kv_size = stat.approximate_kv_size.max(min_ia_size);
+    let ia_size = stat.approximate_ia_kv_size.clamp(min_ia_size, kv_size);
+    req.set_approximate_kv_size(kv_size);
+    req.set_approximate_columnar_kv_size(stat.approximate_columnar_kv_size);
+    if ia_size > 0 {
+        // The 202603 kvproto predates pingcap/kvproto#1518. Encode its
+        // RegionHeartbeatRequest.approximate_ia_kv_size (uint64) on the wire
+        // until this branch has the generated setter.
+        const APPROXIMATE_IA_KV_SIZE_FIELD: u32 = 22;
+        req.unknown_fields
+            .add_varint(APPROXIMATE_IA_KV_SIZE_FIELD, ia_size);
+    }
+}
+
 #[async_trait]
 impl PdClient for RpcClient {
     fn load_global_config_by_names(&self, list: Vec<String>) -> PdFuture<HashMap<String, Vec<u8>>> {
@@ -951,6 +969,7 @@ impl PdClient for RpcClient {
         req.set_header(self.header());
         req.set_region(region);
         req.set_leader(leader);
+        set_region_heartbeat_kv_sizes(&mut req, &region_stat);
         req.set_down_peers(region_stat.down_peers.into());
         req.set_pending_peers(region_stat.pending_peers.into());
         req.set_bytes_written(region_stat.written_bytes);
@@ -960,8 +979,6 @@ impl PdClient for RpcClient {
         req.set_query_stats(region_stat.query_stats);
         req.set_approximate_size(region_stat.approximate_size);
         req.set_approximate_keys(region_stat.approximate_keys);
-        req.set_approximate_kv_size(region_stat.approximate_kv_size);
-        req.set_approximate_columnar_kv_size(region_stat.approximate_columnar_kv_size);
         req.set_cpu_usage(region_stat.cpu_usage);
         req.set_cpu_stats(region_stat.cpu_stats);
         if let Some(s) = replication_status {
@@ -1967,6 +1984,38 @@ mod tests {
                 assert_eq!(status.code(), RpcStatusCode::UNAVAILABLE);
             }
             err => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_region_heartbeat_reports_bounded_ia_size() {
+        for (can_be_ia, kv_size, ia_size, expected_kv, expected_ia) in [
+            (false, 0, 0, 0, 0),
+            (true, 0, 0, 1, 1),
+            (false, 100, 0, 100, 0),
+            (true, 100, 0, 100, 1),
+            (false, 100, 40, 100, 40),
+            (false, 100, 120, 100, 100),
+            (true, 0, 120, 1, 1),
+            (true, 65_536, 16_384, 65_536, 16_384),
+        ] {
+            let mut req = pdpb::RegionHeartbeatRequest::default();
+            let stat = RegionStat {
+                can_be_ia,
+                approximate_kv_size: kv_size,
+                approximate_ia_kv_size: ia_size,
+                approximate_columnar_kv_size: kv_size / 10,
+                ..Default::default()
+            };
+            set_region_heartbeat_kv_sizes(&mut req, &stat);
+            assert_eq!(req.get_approximate_kv_size(), expected_kv);
+            assert_eq!(req.get_approximate_columnar_kv_size(), kv_size / 10);
+            let ia = req.unknown_fields.get(22);
+            if expected_ia == 0 {
+                assert!(ia.is_none());
+            } else {
+                assert_eq!(ia.unwrap().varint, [expected_ia]);
+            }
         }
     }
 
