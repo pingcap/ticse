@@ -4205,6 +4205,7 @@ impl Engine {
         schema_version: i64,
         l2_only: bool,
     ) -> Option<Result<pb::ChangeSet>> {
+        let (manual_type, req_gen) = shard.manual_major_compaction_state();
         let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
@@ -4238,13 +4239,7 @@ impl Engine {
         }
         let mut total_size = 0;
         let mut all_columnar_ids = vec![];
-        let vec_index_version = data
-            .vector_indexes
-            .iter()
-            .min_by_key(|v| v.snap_version())
-            .map(|v| v.snap_version())
-            .unwrap_or(SnapVersion::zero());
-        let fts_snap_version = data.fts_levels.l0_snap_version;
+        let (vec_index_version, fts_snap_version) = data.columnar_major_upper_index_versions();
         for (level, files) in data.col_levels.levels.iter().enumerate() {
             if l2_only && level != 2 {
                 continue;
@@ -4252,12 +4247,11 @@ impl Engine {
             for file in &files.files {
                 if level < 2 {
                     let version = file.get_snap_version().unwrap();
-                    // Keep the columnar file if has not converted to vector index.
-                    if vec_index_version > SnapVersion::zero() && vec_index_version < version {
-                        continue;
-                    }
-                    // Keep the columnar file if has not converted to FTS index.
-                    if fts_snap_version > SnapVersion::zero() && fts_snap_version < version {
+                    if !ShardDataCore::is_upper_columnar_file_selectable_for_major(
+                        version,
+                        vec_index_version,
+                        fts_snap_version,
+                    ) {
                         continue;
                     }
                     snap_version = snap_version.max(version);
@@ -4268,24 +4262,19 @@ impl Engine {
         }
         // columnar_table_ids is sorted.
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
-        // The worker writes only the requested tables but retires whole files.
-        if l2_only
-            && data.col_levels.levels[2].files.iter().any(|file| {
-                file.iter_tables()
-                    .any(|id| columnar_table_ids.binary_search(id).is_err())
-            })
-        {
-            return None;
-        }
         if all_columnar_ids.is_empty() {
             // GC may have removed the last file while a manual request was pending.
-            // Complete it through Raft only if no files were filtered out.
-            if !l2_only && !snap_version.is_zero() && data.get_all_columnar_files().is_empty() {
+            // Acknowledge emptiness as an ordered property clear without carrying
+            // a watermark, only if no files were filtered out.
+            if !l2_only
+                && manual_type == MajorCompactionType::EnableColumnar
+                && !snap_version.is_zero()
+                && data.get_all_columnar_files().is_empty()
+                && shard.record_pending_empty_manual_columnar(req_gen, snap_version.into_inner())
+            {
                 let mut cs = new_change_set(shard.id, shard.ver);
-                let comp = cs.mut_columnar_compaction();
-                comp.set_target_level(2);
-                comp.set_snap_version(snap_version.into_inner());
-                comp.set_is_manual_major_compaction(true);
+                cs.set_property_key(MANUAL_MAJOR_COMPACTION.to_string());
+                cs.set_property_value(MANUAL_MAJOR_COMPACTION_DISABLE.to_vec());
                 return Some(Ok(cs));
             }
             info!(
@@ -9401,6 +9390,7 @@ impl CompactRunner {
             // Reactivation can lose its request while the old task owns the slot.
             // Recomputing priority here could overwrite a concurrent flush's decision.
             if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                shard.clear_pending_empty_manual_columnar();
                 store_bool(&shard.compacting, false);
                 self.engine.try_trigger_compact(&shard);
             }

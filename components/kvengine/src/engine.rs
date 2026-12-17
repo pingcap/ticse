@@ -1558,6 +1558,10 @@ impl EngineCore {
                 self.send_flush_msg(FlushMsg::Committed((id_ver, snap_version)));
             }
         }
+        if rejected && is_empty_manual_columnar_property(cs) {
+            self.finish_empty_manual_columnar_compaction(cs.shard_id, cs.shard_ver, true);
+            return Some(());
+        }
         if rejected
             && (cs.has_compaction()
                 || cs.has_destroy_range()
@@ -1579,6 +1583,36 @@ impl EngineCore {
         Some(())
     }
 
+    pub fn finish_empty_manual_columnar_compaction(
+        &self,
+        shard_id: u64,
+        shard_ver: u64,
+        require_proposed: bool,
+    ) {
+        let Ok(shard) = self.get_shard_with_ver(shard_id, shard_ver) else {
+            self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard_id, shard_ver)));
+            return;
+        };
+        if !shard.take_pending_empty_manual_columnar(require_proposed) {
+            return;
+        }
+        store_bool(&shard.compacting, false);
+        self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard_id, shard_ver)));
+        self.refresh_shard_states(&shard);
+    }
+
+    pub fn set_build_columnar(&self, switch: bool) -> bool {
+        let previous = self.opts.set_build_columnar(switch);
+        if !previous && switch {
+            for shard in self.shards() {
+                if shard.has_pending_manual_major_compaction() {
+                    self.refresh_shard_states(&shard);
+                }
+            }
+        }
+        previous
+    }
+
     pub fn set_shard_active(&self, shard_id: u64, active: bool) {
         if let Some(shard) = self.get_shard(shard_id) {
             info!("shard {} set active {}", shard.tag(), active);
@@ -1586,6 +1620,7 @@ impl EngineCore {
 
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
+            shard.clear_pending_empty_manual_columnar();
             store_bool(&shard.compacting, false);
             self.send_flush_msg(FlushMsg::Clear(shard_id));
             self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
@@ -1608,7 +1643,12 @@ impl EngineCore {
     /// Queue eligible work using the priority already published by the shard.
     pub(crate) fn try_trigger_compact(&self, shard: &Shard) {
         fail::fail_point!("before_engine_trigger_compact", |_| ());
-        if shard.ready_to_compact() && shard.get_compaction_priority().is_some() {
+        if shard.ready_to_compact()
+            && shard.get_compaction_priority().is_some_and(|pri| {
+                !matches!(pri, CompactionPriority::ColumnarMajor { .. })
+                    || self.opts.build_columnar()
+            })
+        {
             self.trigger_compact(shard.id_ver());
         }
     }

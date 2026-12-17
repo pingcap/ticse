@@ -673,6 +673,45 @@ impl ShardMeta {
         false
     }
 
+    pub fn has_no_columnar_files(&self) -> bool {
+        !self.files.values().any(|fm| fm.is_columnar_file())
+    }
+
+    pub fn matches_columnar_l2_gc(&self, comp: &pb::ColumnarCompaction) -> bool {
+        if self.columnar_l2_snap_version.into_inner() != comp.snap_version {
+            return false;
+        }
+        let deletes = comp.get_columnar_change().get_columnar_deletes();
+        let delete_ids: HashSet<u64> = deletes
+            .iter()
+            .filter(|file| file.level == 2)
+            .map(|file| file.id)
+            .collect();
+        if delete_ids.len() != deletes.len() {
+            return false;
+        }
+        let mut meta_l2_count = 0usize;
+        for (&id, fm) in &self.files {
+            if fm.is_columnar_file() && fm.level == 2 {
+                if !delete_ids.contains(&id) {
+                    return false;
+                }
+                meta_l2_count += 1;
+            }
+        }
+        meta_l2_count == delete_ids.len()
+    }
+
+    pub fn matches_empty_manual_columnar_completion(&self, snap_version: u64) -> bool {
+        snap_version != 0
+            && self.schema.is_valid()
+            && !self.columnar_table_ids.is_empty()
+            && self.columnar_l2_snap_version.into_inner() == snap_version
+            && self.has_no_columnar_files()
+            && self.get_property(MANUAL_MAJOR_COMPACTION).as_deref()
+                == Some(MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR)
+    }
+
     pub fn is_duplicated_columnar_compaction(&self, comp: &pb::ColumnarCompaction) -> bool {
         match comp.get_target_level() {
             0 => {
@@ -687,6 +726,10 @@ impl ShardMeta {
                 }
             }
             1 | 2 => {
+                // Automatic L2-only GC replaces the full L2 set at an exact watermark.
+                if is_columnar_l2_gc(comp) && !self.matches_columnar_l2_gc(comp) {
+                    return true;
+                }
                 // L0/L1 or major columnar compaction.
                 let col_already_deleted = comp
                     .get_columnar_change()
@@ -2619,6 +2662,40 @@ pub fn is_move_down(comp: &pb::Compaction) -> bool {
     !comp.top_deletes.is_empty()
         && comp.top_deletes.len() == comp.table_creates.len()
         && comp.top_deletes[0] == comp.table_creates[0].id
+}
+
+pub fn is_columnar_l2_gc(comp: &pb::ColumnarCompaction) -> bool {
+    let inputs = comp.get_columnar_change().get_columnar_deletes();
+    comp.target_level == 2
+        && comp.snap_version != 0
+        && !comp.is_manual_major_compaction
+        && comp.columnar_table_ids.is_empty()
+        && comp.columnar_table_ids_to_clear.is_empty()
+        && !inputs.is_empty()
+        && inputs.iter().all(|file| file.level == 2)
+}
+
+pub fn is_empty_manual_columnar_property(cs: &pb::ChangeSet) -> bool {
+    cs.get_property_key() == MANUAL_MAJOR_COMPACTION
+        && cs.get_property_value().is_empty()
+        && !cs.get_property_merge()
+        && !cs.has_compaction()
+        && !cs.has_flush()
+        && !cs.has_snapshot()
+        && !cs.has_initial_flush()
+        && !cs.has_split()
+        && !cs.has_ingest_files()
+        && !cs.has_destroy_range()
+        && !cs.has_truncate_ts()
+        && !cs.has_trim_over_bound()
+        && !cs.has_restore_shard()
+        && !cs.has_major_compaction()
+        && !cs.has_update_schema_meta()
+        && !cs.has_columnar_compaction()
+        && !cs.has_update_vector_index()
+        && !cs.get_clear_columnar()
+        && !cs.has_clear_columnar_with_restore_version()
+        && !cs.has_fts_update()
 }
 
 pub fn new_change_set(shard_id: u64, shard_ver: u64) -> pb::ChangeSet {

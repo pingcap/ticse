@@ -3565,21 +3565,38 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
         let tag = self.peer.tag();
-        let comp = cs.get_columnar_compaction();
-        let inputs = comp.get_columnar_change().get_columnar_deletes();
-        // Only automatic GC replaces L2 alone without changing the table set.
-        if comp.target_level == 2
-            && comp.snap_version != 0
-            && !comp.is_manual_major_compaction
-            && comp.columnar_table_ids.is_empty()
-            && comp.columnar_table_ids_to_clear.is_empty()
-            && !inputs.is_empty()
-            && inputs.iter().all(|file| file.level == 2)
-        {
+        if kvengine::is_empty_manual_columnar_property(&cs) {
             let kv = &self.ctx.global.engines.kv;
             let store = self.peer.get_store();
-            // A re-elected leader may still have earlier L2 promotions queued.
+            let valid = self.peer.is_leader()
+                && store.applied_index() == self.peer.raft_group.raft.raft_log.last_index()
+                && kv
+                    .get_shard_with_ver(cs.shard_id, cs.shard_ver)
+                    .is_ok_and(|shard| {
+                        shard.prepare_empty_manual_columnar_proposal(|snap_version| {
+                            store.shard_meta.as_ref().is_some_and(|meta| {
+                                meta.ver == cs.shard_ver
+                                    && meta.matches_empty_manual_columnar_completion(snap_version)
+                            })
+                        })
+                    });
+            if !valid {
+                kv.finish_empty_manual_columnar_compaction(cs.shard_id, cs.shard_ver, false);
+                return;
+            }
+        }
+        let comp = cs.get_columnar_compaction();
+        // Only automatic GC replaces L2 alone without changing the table set.
+        if kvengine::is_columnar_l2_gc(comp) {
+            let kv = &self.ctx.global.engines.kv;
+            let store = self.peer.get_store();
+            // A re-elected leader or lagging prepare may have newer L2 metadata
+            // than the live shard or earlier L2 promotions still queued.
             if store.applied_index() != self.peer.raft_group.raft.raft_log.last_index()
+                || !store
+                    .shard_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.matches_columnar_l2_gc(comp))
                 || !kv
                     .get_shard_with_ver(cs.shard_id, cs.shard_ver)
                     .is_ok_and(|shard| {
@@ -3625,6 +3642,9 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             } else {
                 info!("{} proposed meta change event", tag);
+                if kvengine::is_empty_manual_columnar_property(&cs) {
+                    kv.finish_empty_manual_columnar_compaction(cs.shard_id, cs.shard_ver, true);
+                }
                 cb.invoke_with_response(resp.response);
             }
         }));
@@ -4555,6 +4575,9 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
+            if shard.has_pending_manual_major_compaction() && !shard.is_compacting() {
+                kv.refresh_shard_states(&shard);
+            }
             if (!self.peer.is_cold()
                 && shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf))
                 || (self.peer.get_store().applied_index_term() == self.peer.term()

@@ -514,6 +514,15 @@ impl Applier {
                     }
                     info!("applier executed split");
                 } else {
+                    let is_empty_manual_prop = is_empty_manual_columnar_property(&cs);
+                    if is_empty_manual_prop {
+                        let mut wb = WriteBatch::new(cs.shard_id);
+                        wb.set_sequence(seq);
+                        wb.set_property(cs.get_property_key(), cs.get_property_value());
+                        self.engine.write(&mut wb, &[]);
+                    }
+                    let shard_id = cs.shard_id;
+                    let shard_ver = cs.shard_ver;
                     self.engine.meta_committed(&cs, false);
                     unwrap_or_return!(
                         self.engine.apply_change_set(
@@ -524,6 +533,10 @@ impl Applier {
                         ),
                         "applier apply changeset"
                     );
+                    if is_empty_manual_prop {
+                        self.engine
+                            .finish_empty_manual_columnar_compaction(shard_id, shard_ver, false);
+                    }
                 }
             }
             task.result_tx.send(Ok(seq)).unwrap();
