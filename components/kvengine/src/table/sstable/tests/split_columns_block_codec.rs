@@ -137,6 +137,8 @@ fn raw_navigation_preserves_sparse_metadata_and_payload_ordinals_across_checkpoi
     assert_eq!(&*view.common_prefix(), PREFIX);
     assert_eq!(view.row_count(), RAW_ROWS);
     assert_eq!(view.column_directory_memory_usage(), 0);
+    // Rows 64–66 add one raw value, one BlobRef and one old-version link.
+    assert_eq!(view.ranks_before(67).unwrap(), (63, 2, 2));
     for row in [0, 1, 2, 61, 62, 63, 64, 65, 66, 67] {
         let key = raw_suffix(row);
         let entry = view.lower_bound_row(&key).unwrap().unwrap();
@@ -190,6 +192,21 @@ fn raw_navigation_preserves_sparse_metadata_and_payload_ordinals_across_checkpoi
         }
     }
     assert!(view.lower_bound_row(&[255]).unwrap().is_none());
+}
+
+#[test]
+fn raw_lookup_checks_unknown_tag_bits_only_in_the_selected_stride() {
+    let mut body = raw_block();
+    let tags = section_start(&body, HEADER_ROW_AREA_OFFSET)
+        + RAW_ROWS
+            * usize::from(body[HEADER_KEY_END_WIDTH_OFFSET] + body[HEADER_VERSION_WIDTH_OFFSET]);
+    // Keep the record kind intact. The invalid bit must survive later valid tags.
+    body[tags + 17] |= 0x80;
+    let view = SplitColumnsBlockView::open(body.into()).unwrap();
+    let read = |row| view.raw_value(view.row_entry(row).unwrap());
+    assert_eq!(read(16).unwrap(), [16; 5]);
+    read(63).unwrap_err();
+    assert_eq!(read(66).unwrap(), [66; 5]);
 }
 
 fn row_v2(columns: Vec<Column>) -> Vec<u8> {

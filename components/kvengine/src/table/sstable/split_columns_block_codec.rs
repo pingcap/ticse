@@ -1099,42 +1099,29 @@ impl SplitColumnsBlockView {
             return Err(Error::InvalidFileSize);
         }
         let checkpoint = row / RANK_CHECKPOINT_STRIDE;
-        let checkpoint_row = checkpoint
-            .checked_mul(RANK_CHECKPOINT_STRIDE)
-            .ok_or(Error::InvalidFileSize)?;
-        // Checkpoint integrity follows the outer block checksum. Random access
-        // scans only the selected stride instead of revalidating its preceding
-        // stride on every lookup.
-        let mut ranks = self.row_rank_checkpoint(checkpoint)?;
-        for current in checkpoint_row..row {
-            ranks = self.add_row_ranks(ranks, current)?;
+        let checkpoint_row = checkpoint * RANK_CHECKPOINT_STRIDE;
+        let (raw_base, blob_base, old_base) = self.row_rank_checkpoint(checkpoint)?;
+        // Each count is bounded by one stride. All two-bit kinds are valid,
+        // so a single OR preserves every unknown bit for validation below.
+        let mut raw = 0;
+        let mut blob = 0;
+        let mut old = 0;
+        let mut combined = 0;
+        for &tag in &self.row_tags.get(self.body())[checkpoint_row..row] {
+            let kind = tag & ROW_TAG_KIND_MASK;
+            raw += usize::from(kind == RecordKind::RawValue as u8);
+            blob += usize::from(kind == RecordKind::BlobRef as u8);
+            old += usize::from(tag & ROW_TAG_HAS_OLD_VERSION != 0);
+            combined |= tag;
         }
-        Ok(ranks)
-    }
-
-    fn add_row_ranks(
-        &self,
-        mut ranks: (usize, usize, usize),
-        row: usize,
-    ) -> Result<(usize, usize, usize)> {
-        let tag = self.row_tag_at(row)?;
-        if tag & !ROW_TAG_KNOWN_BITS != 0 {
+        if combined & !ROW_TAG_KNOWN_BITS != 0 {
             return Err(invalid("row tag has unknown bits"));
         }
-        let kind = RecordKind::from_wire(tag & ROW_TAG_KIND_MASK)
-            .ok_or_else(|| invalid("unknown row kind"))?;
-        if kind == RecordKind::RawValue {
-            ranks.0 = ranks.0.checked_add(1).ok_or(Error::InvalidFileSize)?;
-        }
-        ranks.1 = ranks
-            .1
-            .checked_add(usize::from(kind == RecordKind::BlobRef))
-            .ok_or(Error::InvalidFileSize)?;
-        ranks.2 = ranks
-            .2
-            .checked_add(usize::from(tag & ROW_TAG_HAS_OLD_VERSION != 0))
-            .ok_or(Error::InvalidFileSize)?;
-        Ok(ranks)
+        Ok((
+            raw_base.checked_add(raw).ok_or_else(invalid_file_size)?,
+            blob_base.checked_add(blob).ok_or_else(invalid_file_size)?,
+            old_base.checked_add(old).ok_or_else(invalid_file_size)?,
+        ))
     }
 
     fn validate_rank_checkpoint_extents(&self) -> Result<()> {
