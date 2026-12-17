@@ -4640,12 +4640,29 @@ impl Engine {
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files =
             (total_size as usize / columnar_config.max_columnar_table_size).max(l2_tbl_ids.len());
-        try_set_alloc_ids_for_request!(
-            &mut req,
-            self.id_allocator,
-            l2_tbl_ids.len(),
-            estimated_num_files
-        );
+        match self
+            .id_allocator
+            .alloc_id_async(estimated_num_files * 2 + 16 + l2_tbl_ids.len())
+            .await
+        {
+            Ok(ids) => {
+                req.file_ids = ids;
+            }
+            Err(e) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["failure"])
+                    .inc();
+                metrics::ENGINE_COLUMNAR_GC_TRIGGER_SKIP_COUNTER
+                    .with_label_values(&["alloc_id_failed"])
+                    .inc();
+                warn!(
+                    "{} columnar L2 GC failed to allocate file ids, deferring to cooldown",
+                    tag;
+                    "err" => ?e,
+                );
+                return None;
+            }
+        }
         let snap_version = data.col_levels.l2_snap_version;
         let schema_file_id = schema_file.get_file_id();
         let columnar_compaction = ColumnarCompaction {
@@ -4704,7 +4721,37 @@ impl Engine {
                 self.record_pending_columnar_l2_gc_proof(proof);
                 Some(Ok(cs))
             }
-            Err(e) => Some(Err(e)),
+            Err(e) => {
+                let (result_label, skip_label) = match &e {
+                    Error::FallbackLocalCompactorDisabled => {
+                        ("local_compaction_disabled", "local_compaction_disabled")
+                    }
+                    Error::CompactionNotRetryable(_) => ("not_retryable", "not_retryable"),
+                    Error::TableError(table::Error::SchemaOutOfDate(info)) => {
+                        if info.schema_ver > 0 {
+                            shard.set_outdated_schema_ver(info.schema_ver);
+                        }
+                        ("schema_out_of_date", "schema_out_of_date")
+                    }
+                    _ => ("failure", "compaction_failed"),
+                };
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&[result_label])
+                    .inc();
+                metrics::ENGINE_COLUMNAR_GC_TRIGGER_SKIP_COUNTER
+                    .with_label_values(&[skip_label])
+                    .inc();
+                warn!(
+                    "{} columnar L2 GC compaction failed, deferring to cooldown",
+                    tag;
+                    "err" => ?e,
+                );
+                // Return None so CompactRunner refreshes shard states (clearing
+                // the injected ColumnarL2Gc priority) and yields to shard
+                // cooldown instead of wedging priority or spinning in a tight
+                // retry loop.
+                None
+            }
         }
     }
 
@@ -9831,6 +9878,10 @@ impl CompactRunner {
                     "shard {} discard old term compaction result {:?}",
                     tag, result
                 );
+                if let Some(Ok(cs)) = result.as_ref() {
+                    self.engine
+                        .discard_obsolete_columnar_l2_gc_if_matches(cs, "compaction_obsolete");
+                }
                 return;
             }
         };
@@ -9840,6 +9891,10 @@ impl CompactRunner {
                 "shard {} discard obsolete compaction result {:?}",
                 tag, result
             );
+            if let Some(Ok(cs)) = result.as_ref() {
+                self.engine
+                    .discard_obsolete_columnar_l2_gc_if_matches(cs, "compaction_obsolete");
+            }
             // Reactivation can lose its request while the old task owns the slot.
             // Recomputing priority here could overwrite a concurrent flush's decision.
             if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {

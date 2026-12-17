@@ -5444,14 +5444,53 @@ fn test_cold_leader_stop_writes_triggers_columnar_l2_gc_and_stale_discard_before
         "stale columnar L2 GC change set must be discarded before Raft proposal"
     );
 
-    // 3) Enable columnar GC and trigger a cold leader sweep: automatic L2 GC
+    // Queued L2 GC change set invalidated by set_shard_active must also fail
+    // closed (not fall through to propose) when delivered to PeerFsm.
+    kv.opts.set_enable_columnar_gc(true);
+    let cand = shard.find_columnar_l2_gc_candidate(200).unwrap();
+    assert_eq!(cand.file_ids, vec![l2_file_id]);
+    let mut reactivated_cs = kvengine::new_change_set(shard.id, shard.ver);
+    let react_cc = reactivated_cs.mut_columnar_compaction();
+    react_cc.set_target_level(2);
+    react_cc.set_snap_version(20);
+    react_cc.set_is_manual_major_compaction(false);
+    let mut react_del = kvenginepb::ColumnarDelete::default();
+    react_del.set_id(l2_file_id);
+    react_del.set_level(2);
+    react_cc
+        .mut_columnar_change()
+        .mut_columnar_deletes()
+        .push(react_del);
+    record_test_columnar_l2_gc_proof(
+        &kv,
+        shard.id,
+        shard.ver,
+        cand.schema_version,
+        cand.restore_version,
+        cand.update_counter,
+        vec![l2_file_id],
+        vec![],
+        200,
+    );
+    kv.set_shard_active(region_id, true);
+    let last_index_before_react = fsm.peer.raft_group.raft.raft_log.last_index();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::GenerateEngineChangeSet(
+            reactivated_cs,
+            Callback::None,
+        )],
+    );
+    assert_eq!(
+        fsm.peer.raft_group.raft.raft_log.last_index(),
+        last_index_before_react,
+        "reactivated columnar L2 GC change set must fail closed before Raft proposal"
+    );
+
+    // 3) Trigger a cold leader sweep with columnar GC enabled: automatic L2 GC
     // schedules on the stopped-write cold leader when safe point passes
     // max_version.
-    kv.opts.set_enable_columnar_gc(true);
-    assert_eq!(
-        shard.find_columnar_l2_gc_candidate(200).unwrap().file_ids,
-        vec![l2_file_id]
-    );
     handle_peer_msgs(&mut fsm, &mut raft_ctx, vec![PeerMsg::ColdRegionTick(1)]);
     let triggered = shard.has_compaction_priority()
         || shard.is_compacting()

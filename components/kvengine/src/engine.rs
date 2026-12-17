@@ -631,7 +631,7 @@ pub struct EngineCore {
     pub(crate) columnar_gc_trigger_limiter: FileGcCompactionTriggerLimiter,
     pub(crate) columnar_gc_inflight: Arc<AtomicBool>,
     pub(crate) pending_columnar_l2_gc_proofs:
-        Mutex<HashMap<IdVer, crate::columnar_gc::ColumnarL2GcProof>>,
+        Mutex<HashMap<IdVer, Vec<crate::columnar_gc::ColumnarL2GcProof>>>,
 }
 
 impl Drop for EngineCore {
@@ -986,7 +986,9 @@ impl EngineCore {
         let shard_ids: Vec<u64> = shards.rl().iter().copied().collect();
 
         for shard_id in &shard_ids {
-            self.retire_shard(*shard_id);
+            if let Some(shard) = self.retire_shard(*shard_id) {
+                self.clear_pending_columnar_l2_gc_proof(shard.id_ver());
+            }
         }
         Some(shard_ids)
     }
@@ -1596,7 +1598,10 @@ impl EngineCore {
             // Shard will become active from a previous active state, without an inactive
             // state in between. So always clear the flags.
             store_bool(&shard.compacting, false);
-            self.clear_pending_columnar_l2_gc_proof(IdVer::new(shard.id, shard.ver));
+            self.invalidate_pending_columnar_l2_gc_proofs(
+                IdVer::new(shard.id, shard.ver),
+                "shard_reactivated",
+            );
             self.send_flush_msg(FlushMsg::Clear(shard_id));
             self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
 

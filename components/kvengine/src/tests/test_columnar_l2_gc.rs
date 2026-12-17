@@ -2229,3 +2229,439 @@ fn test_columnar_l2_gc_remote_compactor_compat_error_and_selection() {
     // Old worker stays registered for other compaction types.
     assert_eq!(compactors.urls().len(), 2);
 }
+
+#[test]
+fn test_columnar_l2_gc_reactivation_multi_proof_and_obsolete_cleanup() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 131;
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.set_build_columnar(true);
+            opts.set_enable_columnar_gc(true);
+            opts.set_columnar_gc_min_interval_ns(0);
+            opts.set_columnar_gc_shard_cooldown_ns(0);
+        });
+    let alloc = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, false);
+    let schema_raw = Arc::new(InMemFile::new(
+        alloc(),
+        Bytes::from(build_schema_file(keyspace_id, 10, vec![schema.clone()], 0)),
+    ));
+    persist_dfs_file(&engine, &schema_raw, FileType::Schema);
+    let schema_file = SchemaFile::open(schema_raw).unwrap();
+
+    let (raw_l2, col_l2) = build_columnar_file_from_rows(
+        alloc(),
+        2,
+        None,
+        ColumnarTableBuildOptions::default(),
+        &[(
+            &schema,
+            &[
+                RowSpec {
+                    handle: 1,
+                    version: 150,
+                    deleted: false,
+                    val: "live".into(),
+                    extra_col: None,
+                },
+                RowSpec {
+                    handle: 1,
+                    version: 100,
+                    deleted: false,
+                    val: "old".into(),
+                    extra_col: None,
+                },
+            ],
+        )],
+    );
+    persist_dfs_file(&engine, &raw_l2, FileType::Columnar);
+
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.l2_snap_version = SnapVersion::from(20);
+    col_levels.add_file(2, col_l2);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(10, 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_columnar_levels(col_levels);
+    shard.set_data(builder.build());
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    set_keyspace_safe_point(&engine, keyspace_id, 200);
+
+    let make_cs_and_proof = || -> pb::ChangeSet {
+        let cand = shard.find_columnar_l2_gc_candidate(200).unwrap();
+        block_on(engine.trigger_columnar_l2_gc_compaction(
+            &shard,
+            cand.file_ids,
+            200,
+            cand.schema_version,
+            cand.restore_version,
+            cand.update_counter,
+        ))
+        .unwrap()
+        .unwrap()
+    };
+
+    // Multiple pending proofs for the same shard do not overwrite each other;
+    // earlier ChangeSet still fails closed on safe point regression.
+    let cs1 = make_cs_and_proof();
+    let cs2 = make_cs_and_proof();
+    let created1 = cs1
+        .get_columnar_compaction()
+        .get_columnar_change()
+        .get_columnar_creates()[0]
+        .get_id();
+    let created2 = cs2
+        .get_columnar_compaction()
+        .get_columnar_change()
+        .get_columnar_creates()[0]
+        .get_id();
+    assert_ne!(created1, created2);
+
+    set_keyspace_safe_point(&engine, keyspace_id, 199);
+    assert_eq!(
+        engine.validate_columnar_l2_gc_before_propose(&cs1, true, shard.ver, shard.ver),
+        Err("safe_point_regressed")
+    );
+    set_keyspace_safe_point(&engine, keyspace_id, 200);
+    // cs2's proof is still intact and passes validation.
+    assert_eq!(
+        engine.validate_columnar_l2_gc_before_propose(&cs2, true, shard.ver, shard.ver),
+        Ok(())
+    );
+    engine.clear_pending_columnar_l2_gc_proof_if_matches(&cs2);
+
+    // set_shard_active invalidates (rather than deleting) pending proofs so a
+    // queued or proposal-drop-retried ChangeSet fails closed and cleans up its
+    // created DFS files.
+    let cs_react = make_cs_and_proof();
+    let created_react = cs_react
+        .get_columnar_compaction()
+        .get_columnar_change()
+        .get_columnar_creates()[0]
+        .get_id();
+    engine.set_shard_active(shard.id, true);
+    assert_eq!(
+        engine.validate_columnar_l2_gc_before_propose(&cs_react, true, shard.ver, shard.ver),
+        Err("shard_reactivated")
+    );
+    assert!(try_wait(
+        || {
+            !engine
+                .fs
+                .get_runtime()
+                .block_on(engine.fs.exists(
+                    created_react,
+                    dfs::Options::default().with_type(FileType::Columnar),
+                ))
+                .unwrap()
+        },
+        5
+    ));
+
+    // Obsolete / old-term CompactRunner completion removes the pending proof and
+    // cleans up newly created DFS files asynchronously.
+    let cs_obs = make_cs_and_proof();
+    let created_obs = cs_obs
+        .get_columnar_compaction()
+        .get_columnar_change()
+        .get_columnar_creates()[0]
+        .get_id();
+    engine.send_compact_msg(crate::compaction::CompactMsg::Finish {
+        task_id: u64::MAX,
+        id_ver: shard.id_ver(),
+        result: Box::new(Some(Ok(cs_obs))),
+    });
+    assert!(try_wait(
+        || {
+            let proof_gone = engine
+                .pending_columnar_l2_gc_proofs
+                .lock()
+                .unwrap()
+                .get(&shard.id_ver())
+                .is_none();
+            let file_gone = !engine
+                .fs
+                .get_runtime()
+                .block_on(engine.fs.exists(
+                    created_obs,
+                    dfs::Options::default().with_type(FileType::Columnar),
+                ))
+                .unwrap();
+            proof_gone && file_gone
+        },
+        5
+    ));
+}
+
+#[test]
+fn test_columnar_l2_gc_errors_do_not_wedge_priority_or_spin() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 132;
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.set_build_columnar(true);
+            opts.set_enable_columnar_gc(true);
+            opts.set_columnar_gc_min_interval_ns(0);
+            opts.set_columnar_gc_shard_cooldown_ns(60_000_000_000);
+            opts.allow_fallback_local = false;
+        });
+    let alloc = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, false);
+    let schema_raw = Arc::new(InMemFile::new(
+        alloc(),
+        Bytes::from(build_schema_file(keyspace_id, 10, vec![schema.clone()], 0)),
+    ));
+    persist_dfs_file(&engine, &schema_raw, FileType::Schema);
+    let schema_file = SchemaFile::open(schema_raw).unwrap();
+
+    let (raw_l2, col_l2) = build_columnar_file_from_rows(
+        alloc(),
+        2,
+        None,
+        ColumnarTableBuildOptions::default(),
+        &[(
+            &schema,
+            &[RowSpec {
+                handle: 1,
+                version: 150,
+                deleted: true,
+                val: "".into(),
+                extra_col: None,
+            }],
+        )],
+    );
+    persist_dfs_file(&engine, &raw_l2, FileType::Columnar);
+
+    let mut col_levels = ColumnarLevels::new();
+    col_levels.l2_snap_version = SnapVersion::from(20);
+    col_levels.add_file(2, col_l2);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_schema(10, 0, Some(schema_file));
+    builder.set_columnar_table_ids(vec![table_id]);
+    builder.set_columnar_levels(col_levels);
+    shard.set_data(builder.build());
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    set_keyspace_safe_point(&engine, keyspace_id, 200);
+
+    // Start a tiny local HTTP server mimicking an older remote compactor that
+    // rejects `ColumnarL2Gc` with HTTP 400 `unknown variant`, triggering
+    // `FallbackLocalCompactorDisabled` when `allow_fallback_local = false`.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = "unknown variant `ColumnarL2Gc`, expected one of `Unknown`, `Major`";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    engine.set_remote_compactor_addr(format!("http://{}/compact", addr));
+
+    // FallbackLocalCompactorDisabled (allow_fallback_local = false with an
+    // incompatible remote compactor) must not leave
+    // CompactionPriority::ColumnarL2Gc wedged on the shard.
+    let disabled_before = crate::metrics::ENGINE_COLUMNAR_GC_TRIGGER_SKIP_COUNTER
+        .with_label_values(&["local_compaction_disabled"])
+        .get();
+    assert!(engine.try_schedule_columnar_l2_gc(&shard, 200));
+    assert!(try_wait(
+        || {
+            !shard.is_compacting()
+                && !shard.has_compaction_priority()
+                && !engine.is_columnar_gc_inflight()
+                && crate::metrics::ENGINE_COLUMNAR_GC_TRIGGER_SKIP_COUNTER
+                    .with_label_values(&["local_compaction_disabled"])
+                    .get()
+                    > disabled_before
+        },
+        5
+    ));
+    server.join().unwrap();
+    assert!(shard.can_accept_columnar_l2_gc());
+
+    // Transient compaction error (missing DFS input with local fallback enabled)
+    // must clear priority and yield to cooldown instead of spinning in a tight
+    // retry loop.
+    let (engine2, apply_tx2) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.set_build_columnar(true);
+            opts.set_enable_columnar_gc(true);
+            opts.set_columnar_gc_min_interval_ns(0);
+            opts.set_columnar_gc_shard_cooldown_ns(60_000_000_000);
+        });
+    let alloc2 = || engine2.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id2 = prepare_table_region(&engine2, &apply_tx2, keyspace_id, table_id);
+    let shard2 = engine2.get_shard(shard_id2).unwrap();
+    let schema_raw2 = Arc::new(InMemFile::new(
+        alloc2(),
+        Bytes::from(build_schema_file(keyspace_id, 10, vec![schema.clone()], 0)),
+    ));
+    persist_dfs_file(&engine2, &schema_raw2, FileType::Schema);
+    let schema_file2 = SchemaFile::open(schema_raw2).unwrap();
+    // Intentionally do NOT persist `raw_l2_missing` to DFS so compaction fails.
+    let (_raw_l2_missing, col_l2_missing) = build_columnar_file_from_rows(
+        alloc2(),
+        2,
+        None,
+        ColumnarTableBuildOptions::default(),
+        &[(
+            &schema,
+            &[RowSpec {
+                handle: 1,
+                version: 150,
+                deleted: true,
+                val: "".into(),
+                extra_col: None,
+            }],
+        )],
+    );
+    let mut col_levels2 = ColumnarLevels::new();
+    col_levels2.l2_snap_version = SnapVersion::from(20);
+    col_levels2.add_file(2, col_l2_missing);
+    let mut builder2 = ShardDataBuilder::new(shard2.get_data());
+    builder2.set_schema(10, 0, Some(schema_file2));
+    builder2.set_columnar_table_ids(vec![table_id]);
+    builder2.set_columnar_levels(col_levels2);
+    shard2.set_data(builder2.build());
+    shard2.initial_flushed.store(true, Ordering::SeqCst);
+    set_keyspace_safe_point(&engine2, keyspace_id, 200);
+
+    let failed_before = crate::metrics::ENGINE_COLUMNAR_GC_TRIGGER_SKIP_COUNTER
+        .with_label_values(&["compaction_failed"])
+        .get();
+    assert!(engine2.try_schedule_columnar_l2_gc(&shard2, 200));
+    assert!(try_wait(
+        || {
+            !shard2.is_compacting()
+                && !shard2.has_compaction_priority()
+                && !engine2.is_columnar_gc_inflight()
+                && crate::metrics::ENGINE_COLUMNAR_GC_TRIGGER_SKIP_COUNTER
+                    .with_label_values(&["compaction_failed"])
+                    .get()
+                    > failed_before
+        },
+        5
+    ));
+    // Verify it ran once and did not spin-retry in the background.
+    let failed_after = crate::metrics::ENGINE_COLUMNAR_GC_TRIGGER_SKIP_COUNTER
+        .with_label_values(&["compaction_failed"])
+        .get();
+    assert_eq!(failed_after, failed_before + 1);
+}
+
+#[test]
+fn test_columnar_l2_gc_no_skip_metric_noise_for_ineligible_shards() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = 1;
+    let table_id = 133;
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.set_build_columnar(true);
+            opts.set_enable_columnar_gc(true);
+            opts.set_columnar_gc_min_interval_ns(0);
+            opts.set_columnar_gc_shard_cooldown_ns(0);
+        });
+    let alloc = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    let schema = new_schema(table_id, false);
+    let schema_raw = Arc::new(InMemFile::new(
+        alloc(),
+        Bytes::from(build_schema_file(keyspace_id, 10, vec![schema.clone()], 0)),
+    ));
+    let schema_file = SchemaFile::open(schema_raw).unwrap();
+
+    // Hold the concurrency slot so any shard that passes the precheck would
+    // bump `slot_busy`.
+    let _slot = engine.try_acquire_columnar_gc_slot().unwrap();
+    let slot_busy = || {
+        crate::metrics::ENGINE_COLUMNAR_GC_TRIGGER_SKIP_COUNTER
+            .with_label_values(&["slot_busy"])
+            .get()
+    };
+    let before = slot_busy();
+
+    // Row-only / no schema / empty L2 shard.
+    assert!(!engine.try_schedule_columnar_l2_gc(&shard, 200));
+    assert_eq!(slot_busy(), before);
+
+    // Zero gc_safe_point.
+    assert!(!engine.try_schedule_columnar_l2_gc(&shard, 0));
+    assert_eq!(slot_busy(), before);
+
+    // Clean L2 file with zero reclaimable rows (already GC'd).
+    let (_raw_clean, col_clean) = build_columnar_file_from_rows(
+        alloc(),
+        2,
+        None,
+        ColumnarTableBuildOptions::default(),
+        &[(
+            &schema,
+            &[RowSpec {
+                handle: 1,
+                version: 150,
+                deleted: false,
+                val: "live".into(),
+                extra_col: None,
+            }],
+        )],
+    );
+    let mut clean_levels = ColumnarLevels::new();
+    clean_levels.l2_snap_version = SnapVersion::from(20);
+    clean_levels.add_file(2, col_clean);
+    let mut b = ShardDataBuilder::new(shard.get_data());
+    b.set_schema(10, 0, Some(schema_file.clone()));
+    b.set_columnar_table_ids(vec![table_id]);
+    b.set_columnar_levels(clean_levels);
+    shard.set_data(b.build());
+    assert!(!engine.try_schedule_columnar_l2_gc(&shard, 200));
+    assert_eq!(slot_busy(), before);
+
+    // Immature L2 file (max_version > gc_safe_point).
+    let (_raw_reclaim, col_reclaim) = build_columnar_file_from_rows(
+        alloc(),
+        2,
+        None,
+        ColumnarTableBuildOptions::default(),
+        &[(
+            &schema,
+            &[RowSpec {
+                handle: 1,
+                version: 250,
+                deleted: true,
+                val: "".into(),
+                extra_col: None,
+            }],
+        )],
+    );
+    let mut reclaim_levels = ColumnarLevels::new();
+    reclaim_levels.l2_snap_version = SnapVersion::from(20);
+    reclaim_levels.add_file(2, col_reclaim);
+    let mut b = ShardDataBuilder::new(shard.get_data());
+    b.set_schema(10, 0, Some(schema_file));
+    b.set_columnar_table_ids(vec![table_id]);
+    b.set_columnar_levels(reclaim_levels);
+    shard.set_data(b.build());
+    assert!(!engine.try_schedule_columnar_l2_gc(&shard, 200));
+    assert_eq!(slot_busy(), before);
+
+    // Once safe point reaches max_version, the eligible shard DOES record
+    // `slot_busy` when blocked by the inflight slot.
+    assert!(!engine.try_schedule_columnar_l2_gc(&shard, 250));
+    assert_eq!(slot_busy(), before + 1);
+}
