@@ -152,6 +152,7 @@ pub struct Options {
     pub ignore_columnar_table_load: bool,
     /// Enable building columnar table.
     build_columnar: AtomicBool,
+    pub enable_columnar_gc: bool,
     /// Export row-to-columnar sync bytes by keyspace in addition to the total.
     pub enable_columnar_sync_keyspace_metrics: bool,
     /// Enable building fts index.
@@ -225,6 +226,7 @@ impl Default for Options {
             ia: IaConfig::disabled(),
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
+            enable_columnar_gc: false,
             enable_columnar_sync_keyspace_metrics: false,
             build_fts_index: AtomicBool::new(false),
             read_columnar: false,

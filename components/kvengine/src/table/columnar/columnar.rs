@@ -32,7 +32,8 @@ use crate::{
             ColumnarFileCache, PROP_KEY_ESTIMATED_KV_SIZE,
             builder::{
                 ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
-                PROP_KEY_ORIGIN_FID, PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION, TableOffsets,
+                PROP_KEY_ORIGIN_FID, PROP_KEY_ROW_COUNTS, PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
+                TableOffsets,
             },
             columnar_meta_cache::ColumnarMetaCache,
         },
@@ -890,6 +891,7 @@ impl ColumnarFile {
         let mut smallest_key = vec![];
         let mut biggest_key = vec![];
         let mut max_version = 0;
+        let mut row_counts = None;
         let mut snap_version = None;
         let mut encryption_ver = 0;
         let mut origin_fid = None;
@@ -908,6 +910,10 @@ impl ColumnarFile {
                 biggest_key = val.to_vec();
             } else if key == PROP_KEY_MAX_VERSION {
                 max_version = parse_u64_property(val)?;
+            } else if key == PROP_KEY_ROW_COUNTS && val.len() == 16 {
+                let rows = parse_u64_property(&val[..8])?;
+                let tombstones = parse_u64_property(&val[8..])?;
+                row_counts = (tombstones <= rows).then_some((rows, tombstones));
             } else if key == PROP_KEY_SNAP_VERSION {
                 snap_version = Some(parse_u64_property(val)?.into());
             } else if key == PROP_KEY_ENCRYPTION_VER {
@@ -945,6 +951,7 @@ impl ColumnarFile {
                 smallest_key,
                 biggest_key,
                 max_version,
+                row_counts,
                 snap_version,
                 tables,
                 columnar_meta_cache,
@@ -1063,6 +1070,11 @@ impl ColumnarFile {
         self.core.max_version
     }
 
+    /// Physical rows and delete markers, absent on older files.
+    pub(crate) fn row_counts(&self) -> Option<(u64, u64)> {
+        self.core.row_counts
+    }
+
     pub fn get_snap_version(&self) -> Option<SnapVersion> {
         self.core.snap_version
     }
@@ -1140,6 +1152,7 @@ struct ColumnarFileCore {
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
     max_version: u64,
+    row_counts: Option<(u64, u64)>,
     snap_version: Option<SnapVersion>,
     tables: HashMap<i64, TableLocation>,
     columnar_meta_cache: ColumnarMetaCache,

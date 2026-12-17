@@ -1777,7 +1777,8 @@ impl Shard {
                     .map(|f| !f.tables_with_columnar().is_empty())
                     .unwrap_or(false)
                     && !shard_data.columnar_table_ids.is_empty()
-                    && !shard_data.get_all_columnar_files().is_empty()
+                    && (!shard_data.col_levels.l2_snap_version.is_zero()
+                        || !shard_data.get_all_columnar_files().is_empty())
             }
         }
     }
@@ -2758,6 +2759,79 @@ impl Shard {
         }
 
         false
+    }
+
+    /// Schedule one rewrite of the shard's entire L2, using cached file
+    /// properties.
+    pub fn check_need_columnar_gc(&self, gc_safe_point: u64) -> bool {
+        if !self.opt.enable_columnar_gc
+            || !self.ready_to_compact()
+            || self.is_compacting()
+            || self.has_compaction_priority()
+            || self.has_pending_manual_major_compaction()
+        {
+            return false;
+        }
+        let data = self.get_data();
+        if !self.needs_columnar_l2_gc(&data, gc_safe_point) {
+            return false;
+        }
+        let mut priority = self.compaction_priority.write().unwrap();
+        if priority.is_some() {
+            return false;
+        }
+        *priority = Some(CompactionPriority::ColumnarL2Gc {
+            schema_version: data.schema_version,
+        });
+        true
+    }
+
+    pub(crate) fn needs_columnar_l2_gc(&self, data: &ShardData, gc_safe_point: u64) -> bool {
+        if !self.opt.build_columnar()
+            || self.opt.ignore_columnar_table_load
+            || data.schema_file.is_none()
+            || data.columnar_table_ids.is_empty()
+            || data.col_levels.l2_snap_version.is_zero()
+            || data.has_unconverted_l0s()
+            || gc_safe_point == 0
+        {
+            return false;
+        }
+        let (mut rows, mut tombstones) = (0u64, 0u64);
+        for file in &data.col_levels.levels[2].files {
+            // A partial sample can overestimate the benefit of a full rewrite.
+            let Some((count, deletes)) = file.row_counts() else {
+                return false;
+            };
+            if file.get_max_version() > gc_safe_point || !self.contains_bound(file.data_bound()) {
+                return false;
+            }
+            rows += count;
+            tombstones += deletes;
+        }
+        tombstones > 0 && tombstones as f64 / rows as f64 >= self.opt.compaction_tombs_ratio
+    }
+
+    /// A full rewrite can be validated directly against ordered L2 inputs, even
+    /// with no outputs. All their versions must still be covered by the safe
+    /// point.
+    pub fn matches_columnar_gc(
+        &self,
+        comp: &kvenginepb::ColumnarCompaction,
+        gc_safe_point: u64,
+    ) -> bool {
+        let data = self.get_data();
+        data.col_levels.l2_snap_version.into_inner() == comp.snap_version
+            && self.needs_columnar_l2_gc(&data, gc_safe_point)
+            && data.col_levels.levels[2]
+                .files
+                .iter()
+                .map(|file| file.id())
+                .eq(comp
+                    .get_columnar_change()
+                    .get_columnar_deletes()
+                    .iter()
+                    .map(|file| file.id))
     }
 
     /// Combine cached L2+ counts with mature L1 files. Shared L1 files

@@ -41,6 +41,7 @@ pub const MAX_COLUMNAR_LEVEL: usize = 2;
 pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
 pub const PROP_KEY_BIGGEST: &[u8] = b"biggest";
 pub const PROP_KEY_MAX_VERSION: &[u8] = b"max_ver";
+pub(crate) const PROP_KEY_ROW_COUNTS: &[u8] = b"row_counts";
 pub const PROP_KEY_SNAP_VERSION: &[u8] = b"snap_ver";
 pub const PROP_KEY_ESTIMATED_KV_SIZE: &[u8] = b"estimated_kv_size";
 /// Original physical file ID used as the high half of encrypted pack IVs.
@@ -205,12 +206,16 @@ impl ColumnarFileBuilder {
             .sort_by(|a, b| a.schema.table_id.cmp(&b.schema.table_id));
 
         let mut max_version = 0;
+        let mut rows = 0u64;
+        let mut tombstones = 0u64;
         let mut packs_total_size = 0;
         let mut index_total_size = 0;
         let mut tables_offsets = TableOffsets::new();
         for table in &mut self.tables {
             table.finish_table();
             max_version = max_version.max(table.max_version);
+            rows += u64::from(table.row_count());
+            tombstones += table.pack_mvcc_stats_builder.tombstones;
             let table_size = table.compute_size();
             packs_total_size += table_size.packs_data_size;
             index_total_size += table_size.index_size;
@@ -222,6 +227,10 @@ impl ColumnarFileBuilder {
         self.biggest = biggest;
         add_property(&mut property_buf, PROP_KEY_SMALLEST, &self.smallest);
         add_property(&mut property_buf, PROP_KEY_BIGGEST, &self.biggest);
+        let mut counts = [0; 16];
+        counts[..8].copy_from_slice(&rows.to_le_bytes());
+        counts[8..].copy_from_slice(&tombstones.to_le_bytes());
+        add_property(&mut property_buf, PROP_KEY_ROW_COUNTS, &counts);
         add_property(
             &mut property_buf,
             PROP_KEY_MAX_VERSION,
@@ -334,6 +343,7 @@ pub struct ColumnarTableBuilder {
 }
 
 struct PackMvccStatsBuilder {
+    tombstones: u64,
     flags: Vec<u8>,
     current_flags: u8,
     last_handle: Vec<u8>,
@@ -343,6 +353,7 @@ struct PackMvccStatsBuilder {
 impl PackMvccStatsBuilder {
     fn new() -> Self {
         Self {
+            tombstones: 0,
             flags: vec![],
             current_flags: 0,
             last_handle: vec![],
@@ -357,6 +368,7 @@ impl PackMvccStatsBuilder {
                 self.current_flags |= PACK_HAS_MULTI_VERSION;
             }
             if block.versions.is_null(row_idx) {
+                self.tombstones += 1;
                 self.current_flags |= PACK_HAS_DELETE;
             }
             self.last_handle.clear();

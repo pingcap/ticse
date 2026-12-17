@@ -741,6 +741,129 @@ fn test_columnar_l1_compaction() {
     verify_with_ref_rows(&block2, &tbl_refs2);
 }
 
+#[rstest::rstest]
+#[case(false, 8, false)] // 3/11, even though one file is entirely deleted.
+#[case(false, 7, true)] // Exactly 30%.
+#[case(true, 0, true)] // Empty output.
+fn test_columnar_l2_tombstone_gc(
+    #[case] common_handle: bool,
+    #[case] live: i32,
+    #[case] eligible: bool,
+) {
+    use crate::table::columnar::{ColumnarFileBuilder, ColumnarTableBuilder};
+
+    let (engine, apply_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.set_build_columnar(true);
+            opts.enable_columnar_gc = true;
+            opts.enable_watch_gc_states = true;
+        });
+    let table_id = 30;
+    let shard_id = prepare_table_region(&engine, &apply_tx, KEYSPACE_ID, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, common_handle);
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    let persist = |id, bytes: Bytes, kind| {
+        let opts = dfs::Options::default().with_type(kind);
+        engine
+            .fs
+            .get_runtime()
+            .block_on(engine.fs.create(id, bytes.clone(), opts))
+            .unwrap();
+        Arc::new(InMemFile::new(id, bytes))
+    };
+    let schema_bytes = build_schema_file(KEYSPACE_ID, 10, vec![schema.clone()], 0);
+    let schema_file = SchemaFile::open(persist(
+        allocate_id(),
+        schema_bytes.into(),
+        FileType::Schema,
+    ))
+    .unwrap();
+    let mut levels = ColumnarLevels::new();
+    levels.l2_snap_version = 20.into();
+    let mut add_file = |level, start, end, delete| {
+        let id = allocate_id();
+        let mut block = Block::new(&schema);
+        for i in start..end {
+            if common_handle {
+                block.handles.push_value(&i_to_common_handle(i));
+            } else {
+                block.handles.push_value(&i64::from(i).to_le_bytes());
+            }
+            block
+                .versions
+                .push_version(if delete { 100 } else { 200 }, delete);
+            block.columns[0].push_value(&i64::from(i).to_le_bytes());
+            block.columns[1].push_value(b"value");
+        }
+        let mut table =
+            ColumnarTableBuilder::new(schema.clone(), Default::default(), None, id, level);
+        assert_eq!(table.append_block(&block, 0), block.length());
+        let mut builder = ColumnarFileBuilder::new(id, Some(30.into()), None);
+        builder.add_table(table);
+        let file = persist(id, builder.build().0.into(), FileType::Columnar);
+        levels.add_file(
+            level as usize,
+            ColumnarFile::open(file, None, Default::default()).unwrap(),
+        );
+    };
+    add_file(2, 0, 3, true);
+    if live > 0 {
+        add_file(2, 3, 3 + live, false);
+        add_file(1, 20, 21, false);
+    }
+    let mut data = ShardDataBuilder::new(shard.get_data());
+    data.set_schema(10, 0, Some(schema_file));
+    data.set_columnar_table_ids(vec![table_id]);
+    data.set_columnar_levels(levels);
+    shard.set_data(data.build());
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+    let safe_point = if live == 0 { 100 } else { 200 };
+    assert!(!shard.check_need_columnar_gc(safe_point - 1));
+    engine.apply_gc_states_changes(vec![txn_types::GcStateChange::Upsert(super::gc_state(
+        KEYSPACE_ID,
+        true,
+        safe_point,
+    ))]);
+    assert_eq!(shard.check_need_columnar_gc(safe_point), eligible);
+    if !eligible {
+        return;
+    }
+    let mut cs = block_on(engine.compact(shard.clone())).unwrap().unwrap();
+    let comp = cs.get_columnar_compaction();
+    assert!(!comp.is_manual_major_compaction);
+    assert!(shard.matches_columnar_gc(comp, safe_point));
+    assert!(!shard.matches_columnar_gc(comp, safe_point - 1));
+    cs.sequence = shard.get_meta_sequence() + 1;
+    let prepared = engine.prepare_change_set(cs, Default::default()).unwrap();
+    engine.apply_change_set(&prepared).unwrap();
+    engine.apply_change_set(&prepared).unwrap();
+    assert!(!shard.matches_columnar_gc(prepared.get_columnar_compaction(), safe_point));
+    let data = shard.get_data();
+    assert_eq!(data.col_levels.l2_snap_version.into_inner(), 20);
+    assert_eq!(data.columnar_table_ids.as_slice(), &[table_id]);
+    assert!(!shard.check_need_columnar_gc(safe_point));
+    if live > 0 {
+        assert_eq!(data.get_col_table_counts(1), 1);
+        assert_eq!(data.get_col_table_counts(2), 1);
+        assert_eq!(
+            data.col_levels.levels[2].files[0].row_counts(),
+            Some((live as u64, 0))
+        );
+    } else {
+        assert_eq!(data.get_col_table_counts(2), 0);
+        shard.set_property(
+            crate::MANUAL_MAJOR_COMPACTION,
+            crate::MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR,
+        );
+        engine.refresh_shard_states(&shard);
+        assert!(try_wait(
+            || !shard.has_pending_manual_major_compaction(),
+            COLUMNAR_COMPACTION_WAIT_TIME
+        ));
+    }
+}
+
 #[test]
 fn test_columnar_major_compaction() {
     use crate::table::columnar::{ColumnarMergeReader, ColumnarMvccReader};

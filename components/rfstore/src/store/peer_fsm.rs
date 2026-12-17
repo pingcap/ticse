@@ -1008,6 +1008,9 @@ impl<'a> PeerMsgHandler<'a> {
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
             self.maybe_clear_empty_keyspace_columnar();
+            if self.ctx.global.engines.kv.opts.enable_columnar_gc {
+                self.check_gc_compaction();
+            }
             self.fsm.peer.check_peers();
             self.update_max_lag_metrics();
             self.fsm.peer.heartbeat_pd(self.ctx, true);
@@ -3562,6 +3565,34 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
         let tag = self.peer.tag();
+        let comp = cs.get_columnar_compaction();
+        let inputs = comp.get_columnar_change().get_columnar_deletes();
+        // Only automatic GC replaces L2 alone without changing the table set.
+        if comp.target_level == 2
+            && comp.snap_version != 0
+            && !comp.is_manual_major_compaction
+            && comp.columnar_table_ids.is_empty()
+            && comp.columnar_table_ids_to_clear.is_empty()
+            && !inputs.is_empty()
+            && inputs.iter().all(|file| file.level == 2)
+        {
+            let kv = &self.ctx.global.engines.kv;
+            let store = self.peer.get_store();
+            // A re-elected leader may still have earlier L2 promotions queued.
+            if store.applied_index() != self.peer.raft_group.raft.raft_log.last_index()
+                || !kv
+                    .get_shard_with_ver(cs.shard_id, cs.shard_ver)
+                    .is_ok_and(|shard| {
+                        shard.matches_columnar_gc(
+                            comp,
+                            kv.get_gc_safe_point(shard.keyspace_id).into_inner(),
+                        )
+                    })
+            {
+                kv.meta_committed(&cs, true);
+                return;
+            }
+        }
         info!("generate meta change event {:?}", &cs; "region" => tag);
         self.propose_change_set(cs, cb);
     }
@@ -4524,7 +4555,11 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
-            if shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf) {
+            if (!self.peer.is_cold()
+                && shard.check_need_gc_compaction(gc_safe_point, kv.opts.gc_lock_extra_cf))
+                || (self.peer.get_store().applied_index_term() == self.peer.term()
+                    && shard.check_need_columnar_gc(gc_safe_point))
+            {
                 kv.trigger_compact(shard.id_ver());
             }
         }
