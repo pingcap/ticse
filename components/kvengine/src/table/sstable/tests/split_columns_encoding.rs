@@ -18,7 +18,7 @@ use super::*;
 
 #[test]
 fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
-    for row_count in [2usize, 7, 8, 9, 63, 64, 65, 127, 128, 129, 1000, 65535] {
+    for row_count in [3usize, 7, 8, 9, 63, 64, 65, 127, 128, 129, 1000, 65535] {
         let states = (0..row_count)
             .map(|row| match row % 4 {
                 0 => CellState::Value,
@@ -26,8 +26,7 @@ fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
                 _ => CellState::Absent,
             })
             .collect::<Vec<_>>();
-        let (encoding, state, ranks, value_count) = encode_states(&states).unwrap();
-        assert_eq!(encoding, StateEncoding::Bitmaps);
+        let (state, ranks, value_count) = encode_states(&states, StateEncoding::Bitmaps).unwrap();
 
         let bitmap_bytes = row_count.div_ceil(8);
         let (value_bits, null_bits) = state.split_at(bitmap_bytes);
@@ -62,15 +61,13 @@ fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
     }
 
     let all_values = vec![CellState::Value; 65];
-    let (encoding, state, ranks, value_count) = encode_states(&all_values).unwrap();
-    assert_eq!(encoding, StateEncoding::AllValue);
+    let (state, ranks, value_count) = encode_states(&all_values, StateEncoding::AllValue).unwrap();
     assert!(state.is_empty());
     assert!(ranks.is_empty());
     assert_eq!(value_count, 65);
 
     let all_nulls = vec![CellState::Null; 65];
-    let (encoding, state, ranks, value_count) = encode_states(&all_nulls).unwrap();
-    assert_eq!(encoding, StateEncoding::AllNull);
+    let (state, ranks, value_count) = encode_states(&all_nulls, StateEncoding::AllNull).unwrap();
     assert!(state.is_empty());
     assert!(ranks.is_empty());
     assert_eq!(value_count, 0);
@@ -78,13 +75,76 @@ fn test_encode_states_derives_consistent_bitmaps_ranks_and_count() {
     // The last checkpoint exceeds u8 and remains representable by u16.
     let mut states = vec![CellState::Value; u16::MAX as usize];
     states[0] = CellState::Null;
-    let (_, _, ranks, count) = encode_states(&states).unwrap();
+    let (_, ranks, count) = encode_states(&states, StateEncoding::ValueOrNull).unwrap();
     assert_eq!(ranks.len(), 2046);
     assert_eq!(LittleEndian::read_u16(&ranks[ranks.len() - 2..]), 65471);
     assert_eq!(count, 65534);
     states.push(CellState::Absent);
-    encode_states(&states).unwrap_err();
-    assert!(bitmap_state_sizes(states.len()).is_err());
+    encode_states(&states, StateEncoding::Bitmaps).unwrap_err();
+    assert!(bitmap_state_sizes(states.len(), 2, 1).is_err());
+}
+
+#[test]
+fn single_bitmap_tags_distinguish_null_and_missing_and_omit_unused_ranks() {
+    use CellState::{Absent, Null, Value};
+    use StateEncoding::{NullOrAbsent, ValueOrAbsent, ValueOrNull};
+
+    // The set bits straddle the first nonzero checkpoint. Check literal tags
+    // separately from the state selector and include inline payload flags.
+    let mut columns = Vec::new();
+    for (id, encoding, one, zero) in [
+        (1, ValueOrNull, Value, Null),
+        (2, ValueOrAbsent, Value, Absent),
+        (3, NullOrAbsent, Null, Absent),
+    ] {
+        let mut states = [zero; 65];
+        states[63] = one;
+        states[64] = one;
+        let has_values = one == Value;
+        let layout = ColumnEncodingLayout {
+            state_encoding: encoding,
+            value_encoding: if has_values {
+                ValueEncoding::Constant
+            } else {
+                ValueEncoding::NoValues
+            },
+            value_count: if has_values { 2 } else { 0 },
+            aux: 0,
+            state_len: 9,
+            ranks_len: if has_values { 2 } else { 0 },
+            values_len: 0,
+            inline_value_len: has_values.then_some(0),
+        };
+        let values: &[&[u8]] = if has_values { &[b"", b""] } else { &[] };
+        columns.push(encode_column(None, id, &states, values, layout).unwrap());
+    }
+    let mut directory = Vec::new();
+    let mut area = Vec::new();
+    encode_column_run(&columns, &mut directory, &mut area).unwrap();
+    assert_eq!(directory, [1, 0x33, 2, 0, 1, 0xb0, 2, 0, 1, 0x81]);
+    let bitmap = [0, 0, 0, 0, 0, 0, 0, 0x80, 1];
+    assert_eq!(
+        area,
+        [&bitmap[..], &[1, 0], &bitmap, &[1, 0], &bitmap].concat()
+    );
+    assert_eq!(
+        bitmap_state_sizes(65, 3, 2).unwrap().column_area,
+        area.len()
+    );
+    for (tag, expected) in [
+        (0x33, ValueOrNull),
+        (0xb0, ValueOrAbsent),
+        (0x81, NullOrAbsent),
+    ] {
+        assert_eq!(
+            StateEncoding::from_wire(tag & COLUMN_STATE_MASK),
+            Some(expected)
+        );
+    }
+    assert!(StateEncoding::from_wire(0x82).is_none());
+    assert!(StateEncoding::from_wire(0x83).is_none());
+    encode_states(&[Value, Null], ValueOrAbsent).unwrap_err();
+    encode_states(&[Null, Absent], ValueOrNull).unwrap_err();
 }
 
 #[test]
@@ -103,7 +163,16 @@ fn test_encode_column_rejects_projected_value_count_drift() {
         inline_value_len: None,
     };
 
-    encode_column(1, &states, &values, inconsistent_layout).unwrap_err();
+    encode_column(None, 1, &states, &values, inconsistent_layout).unwrap_err();
+}
+
+fn encode_test_dictionary(values: &[&[u8]], len: usize) -> Option<Vec<u8>> {
+    let mut dictionary = BTreeMap::new();
+    for &value in values {
+        let slot = dictionary.len();
+        dictionary.entry(value.to_vec()).or_insert(slot);
+    }
+    encode_dictionary_values(values, len, &dictionary)
 }
 
 #[test]
@@ -119,13 +188,37 @@ fn test_encode_dictionary_values_enforces_representable_count() {
         .collect::<Vec<_>>();
 
     let max_encoded_len = DICTIONARY_HEADER_LEN + MAX_DICTIONARY_COUNT * 4;
-    let encoded = encode_dictionary_values(&values[..MAX_DICTIONARY_COUNT], max_encoded_len)
+    let encoded = encode_test_dictionary(&values[..MAX_DICTIONARY_COUNT], max_encoded_len)
         .expect("u16::MAX dictionary entries must remain encodable");
     assert_eq!(encoded.len(), max_encoded_len);
     assert_eq!(LittleEndian::read_u16(&encoded), u16::MAX);
 
     let overflow_encoded_len = DICTIONARY_HEADER_LEN + values.len() * 4;
-    assert!(encode_dictionary_values(&values, overflow_encoded_len).is_none());
+    assert!(encode_test_dictionary(&values, overflow_encoded_len).is_none());
+}
+
+#[test]
+fn dictionary_reuses_non_sorted_slots_and_rejects_inconsistent_statistics() {
+    let values: &[&[u8]] = &[b"b", b"a", b"b"];
+    let mut slots = BTreeMap::from([(b"b".to_vec(), 0), (b"a".to_vec(), 1)]);
+    let layout = ColumnEncodingLayout {
+        state_encoding: StateEncoding::AllValue,
+        value_encoding: ValueEncoding::Dictionary,
+        value_count: 3,
+        aux: 0,
+        state_len: 0,
+        ranks_len: 0,
+        values_len: 6,
+        inline_value_len: None,
+    };
+    let encode = |dict| encode_column(dict, 1, &[CellState::Value; 3], values, layout);
+    let column = encode(Some(&slots)).unwrap();
+    assert_eq!(column.values, [2, 0, 0x80, 0b101, b'a', b'b']);
+    encode(None).unwrap_err();
+    // A decoder cannot address more dictionary entries than stored values.
+    assert!(encode_dictionary_values(&[b"a"], 6, &slots).is_none());
+    slots.insert(b"a".to_vec(), 0);
+    assert!(encode_dictionary_values(values, 6, &slots).is_none());
 }
 
 #[test]
@@ -154,7 +247,7 @@ fn test_dictionary_ids_pack_bit_boundaries_without_equal_width_offsets() {
             .collect::<Vec<_>>();
         let ids_len = (count * bits).div_ceil(8);
         let expected_len = 3 + ids_len + count * 2;
-        let encoded = encode_dictionary_values(&values, expected_len).unwrap();
+        let encoded = encode_test_dictionary(&values, expected_len).unwrap();
         assert_eq!(encoded.len(), expected_len);
         assert_eq!(&encoded[..3], &[count as u8, (count >> 8) as u8, 0x80]);
         assert_eq!(&encoded[3 + ids_len..], owned.as_flattened());
@@ -170,14 +263,14 @@ fn test_dictionary_ids_pack_bit_boundaries_without_equal_width_offsets() {
         if count * bits % 8 != 0 {
             assert_eq!(encoded[3 + ids_len - 1] >> (count * bits % 8), 0);
         }
-        assert!(encode_dictionary_values(&values, expected_len + 1).is_none());
+        assert!(encode_test_dictionary(&values, expected_len + 1).is_none());
     }
 }
 
 #[test]
 fn test_dictionary_variable_offsets_follow_ids_and_preserve_empty_values() {
     let values: &[&[u8]] = &[b"cde", b"", b"ab", b"cde", b"ab"];
-    let encoded = encode_dictionary_values(values, 16).unwrap();
+    let encoded = encode_test_dictionary(values, 16).unwrap();
     assert_eq!(
         encoded,
         [
@@ -188,14 +281,14 @@ fn test_dictionary_variable_offsets_follow_ids_and_preserve_empty_values() {
     let long = vec![b'z'; u16::MAX as usize + 1];
     let values = [long.as_slice(), b"", b"a", long.as_slice()];
     let expected_len = 3 + 1 + 3 * 4 + long.len() + 1;
-    let encoded = encode_dictionary_values(&values, expected_len).unwrap();
+    let encoded = encode_test_dictionary(&values, expected_len).unwrap();
     assert_eq!(&encoded[..4], &[3, 0, 0x84, 0x92]);
     assert_eq!(LittleEndian::read_u32(&encoded[4..]), 0);
     assert_eq!(LittleEndian::read_u32(&encoded[8..]), 1);
     assert_eq!(LittleEndian::read_u32(&encoded[12..]), 65537);
 
     // One distinct empty value needs neither ID bits nor value bytes.
-    let encoded = encode_dictionary_values(&[b"", b""], 3).unwrap();
+    let encoded = encode_test_dictionary(&[b"", b""], 3).unwrap();
     assert_eq!(encoded, [1, 0, 0x80]);
     assert_eq!(
         decode_dictionary_value_range(&encoded, 2, 1).unwrap(),
@@ -568,6 +661,7 @@ fn column_directory_and_sizes_match_literal_wire_bytes() {
     };
     let columns = [
         encode_column(
+            None,
             3,
             &[
                 CellState::Absent,
@@ -579,7 +673,14 @@ fn column_directory_and_sizes_match_literal_wire_bytes() {
             variable,
         )
         .unwrap(),
-        encode_column(130, &[CellState::Value; 4], &[b"".as_slice(); 4], constant).unwrap(),
+        encode_column(
+            None,
+            130,
+            &[CellState::Value; 4],
+            &[b"".as_slice(); 4],
+            constant,
+        )
+        .unwrap(),
     ];
     let mut directory = Vec::new();
     let mut area = Vec::new();
@@ -593,15 +694,13 @@ fn column_directory_and_sizes_match_literal_wire_bytes() {
         column_area: 0,
     };
     sizes.add(column_layout_sizes(variable).unwrap()).unwrap();
-    sizes.add(bitmap_state_sizes(4).unwrap()).unwrap();
+    sizes.add(bitmap_state_sizes(4, 2, 1).unwrap()).unwrap();
     sizes.add(column_layout_sizes(constant).unwrap()).unwrap();
     assert_eq!((sizes.directory, sizes.column_area), (7, 8));
     assert_eq!(
         (sizes.directory, sizes.column_area),
         (directory.len(), area.len())
     );
-    let repeated = sizes.scaled(3).unwrap();
-    assert_eq!((repeated.directory, repeated.column_area), (21, 24));
     sizes
         .replace(
             column_layout_sizes(variable).unwrap(),
@@ -609,19 +708,19 @@ fn column_directory_and_sizes_match_literal_wire_bytes() {
         )
         .unwrap();
     assert_eq!((sizes.directory, sizes.column_area), (6, 2));
-    assert!(
-        ColumnSerializedSizes {
-            directory: usize::MAX,
-            column_area: 0
-        }
-        .scaled(2)
-        .is_err()
-    );
+    assert!(bitmap_state_sizes(65, usize::MAX, 1).is_err());
     let [first, _] = columns;
     encode_column_run(
         &[
             first,
-            encode_column(3, &[CellState::Value; 4], &[b"".as_slice(); 4], constant).unwrap(),
+            encode_column(
+                None,
+                3,
+                &[CellState::Value; 4],
+                &[b"".as_slice(); 4],
+                constant,
+            )
+            .unwrap(),
         ],
         &mut Vec::new(),
         &mut Vec::new(),
@@ -658,9 +757,17 @@ fn column_directory_omits_uniform_counts_and_fixed_payload_lengths() {
         ..fixed
     };
     let columns = [
-        encode_column(1, &[CellState::Value; 3], &[b"ab", b"cd", b"ef"], fixed).unwrap(),
-        encode_column(2, &[CellState::Null; 3], &[], null).unwrap(),
         encode_column(
+            None,
+            1,
+            &[CellState::Value; 3],
+            &[b"ab", b"cd", b"ef"],
+            fixed,
+        )
+        .unwrap(),
+        encode_column(None, 2, &[CellState::Null; 3], &[], null).unwrap(),
+        encode_column(
+            None,
             130,
             &[CellState::Value, CellState::Null, CellState::Absent],
             &[b"x"],
@@ -680,7 +787,7 @@ fn column_directory_omits_uniform_counts_and_fixed_payload_lengths() {
     for layout in [fixed, null, mixed] {
         sizes.add(column_layout_sizes(layout).unwrap()).unwrap();
     }
-    sizes.add(bitmap_state_sizes(3).unwrap()).unwrap();
+    sizes.add(bitmap_state_sizes(3, 2, 1).unwrap()).unwrap();
     assert_eq!(
         (sizes.directory, sizes.column_area),
         (directory.len(), area.len())

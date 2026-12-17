@@ -92,13 +92,12 @@ pub(super) const ROW_TAG_KIND_MASK: u8 = 0b0000_0011;
 pub(super) const ROW_TAG_HAS_OLD_VERSION: u8 = 1 << 2;
 pub(super) const ROW_TAG_KNOWN_BITS: u8 = ROW_TAG_KIND_MASK | ROW_TAG_HAS_OLD_VERSION;
 
-pub(super) const COLUMN_STATE_MASK: u8 = 0b0000_0011;
+// The high bit extends the state tag without moving the value or payload flags.
+pub(super) const COLUMN_STATE_MASK: u8 = 0b1000_0011;
 pub(super) const COLUMN_VALUE_MASK: u8 = 0b0001_1100;
 pub(super) const COLUMN_VALUE_SHIFT: u8 = 2;
 pub(super) const COLUMN_INLINE_VALUE: u8 = 1 << 5;
 pub(super) const COLUMN_HAS_AUX: u8 = 1 << 6;
-pub(super) const COLUMN_KNOWN_TAG_BITS: u8 =
-    COLUMN_STATE_MASK | COLUMN_VALUE_MASK | COLUMN_INLINE_VALUE | COLUMN_HAS_AUX;
 
 /// Appends cumulative raw-row, blob-row and old-version counts.
 pub(super) fn append_row_rank_checkpoint(output: &mut Vec<u8>, ranks: [u32; 3]) {
@@ -171,17 +170,58 @@ pub(super) enum RowV2ColumnStateEncoding {
     AllValue = 0,
     AllNull = 1,
     Bitmaps = 2,
+    // Single bitmaps set the bit for the first named state.
+    ValueOrNull = 3,
+    ValueOrAbsent = 0x80,
+    NullOrAbsent = 0x81,
 }
 
 impl RowV2ColumnStateEncoding {
-    /// Decodes a supported tag without accepting retired encodings.
+    /// Decode the state tag after masking out the value and payload flags.
     pub(super) fn from_wire(value: u8) -> Option<Self> {
         match value {
             0 => Some(Self::AllValue),
             1 => Some(Self::AllNull),
             2 => Some(Self::Bitmaps),
+            3 => Some(Self::ValueOrNull),
+            0x80 => Some(Self::ValueOrAbsent),
+            0x81 => Some(Self::NullOrAbsent),
             _ => None,
         }
+    }
+
+    /// Missing cells include physical rows that have no column data.
+    pub(super) fn from_counts(row_count: usize, value_count: usize, null_count: usize) -> Self {
+        if value_count == row_count {
+            Self::AllValue
+        } else if null_count == row_count {
+            Self::AllNull
+        } else if value_count == 0 {
+            Self::NullOrAbsent
+        } else if null_count == 0 {
+            Self::ValueOrAbsent
+        } else if value_count + null_count == row_count {
+            Self::ValueOrNull
+        } else {
+            Self::Bitmaps
+        }
+    }
+
+    /// Number of state streams stored before the optional rank checkpoints.
+    pub(super) fn bitmap_count(self) -> usize {
+        match self {
+            Self::AllValue | Self::AllNull => 0,
+            Self::ValueOrNull | Self::ValueOrAbsent | Self::NullOrAbsent => 1,
+            Self::Bitmaps => 2,
+        }
+    }
+
+    /// A value bitmap requires an explicit value count and per-stride ranks.
+    pub(super) fn has_ranks(self) -> bool {
+        matches!(
+            self,
+            Self::ValueOrNull | Self::ValueOrAbsent | Self::Bitmaps
+        )
     }
 }
 
@@ -678,51 +718,67 @@ pub(super) struct EncodedColumn {
     inline_value: Option<Vec<u8>>,
 }
 
-/// Encodes value/NULL bitmaps and value ranks; uniform states omit both
-/// streams.
+/// Encodes the projected state streams in one pass and verifies their
+/// semantics.
 pub(super) fn encode_states(
     states: &[CellState],
-) -> Result<(StateEncoding, Vec<u8>, Vec<u8>, u32)> {
-    let state_count = u16::try_from(states.len()).map_err(|_| Error::InvalidFileSize)?;
-    if states.iter().all(|state| *state == CellState::Value) {
+    encoding: StateEncoding,
+) -> Result<(Vec<u8>, Vec<u8>, u32)> {
+    let rows = u16::try_from(states.len()).map_err(|_| Error::InvalidFileSize)?;
+    if encoding.bitmap_count() == 0 {
+        let all_values = encoding == StateEncoding::AllValue;
+        let expected = if all_values {
+            CellState::Value
+        } else {
+            CellState::Null
+        };
+        if !states.iter().all(|&state| state == expected) {
+            return Err(Error::InvalidFileSize);
+        }
         return Ok((
-            StateEncoding::AllValue,
             Vec::new(),
             Vec::new(),
-            u32::from(state_count),
+            if all_values { u32::from(rows) } else { 0 },
         ));
     }
-    if states.iter().all(|state| *state == CellState::Null) {
-        return Ok((StateEncoding::AllNull, Vec::new(), Vec::new(), 0));
-    }
+
     let bitmap_bytes = states.len().div_ceil(8);
-    let mut state_bits = vec![0u8; bitmap_bytes * 2];
-    let checkpoint_count = states
-        .len()
-        .div_ceil(RANK_CHECKPOINT_STRIDE)
-        .saturating_sub(1);
-    let rank_capacity = checkpoint_count * COLUMN_RANK_ENTRY_LEN;
-    let mut ranks = Vec::with_capacity(rank_capacity);
-    let mut value_count = 0u16;
+    let mut bits = vec![0u8; bitmap_bytes * encoding.bitmap_count()];
+    let rank_bytes = if encoding.has_ranks() {
+        column_rank_bytes(states.len())
+    } else {
+        0
+    };
+    let mut ranks = Vec::with_capacity(rank_bytes);
+    let mut values = 0u16;
+    let mut nulls = 0usize;
     for (row, state) in states.iter().enumerate() {
-        if row != 0 && row % RANK_CHECKPOINT_STRIDE == 0 {
-            append_column_rank_checkpoint(&mut ranks, value_count);
+        if encoding.has_ranks() && row != 0 && row % RANK_CHECKPOINT_STRIDE == 0 {
+            append_column_rank_checkpoint(&mut ranks, values);
         }
+        let bit = 1 << (row % 8);
         match state {
             CellState::Value => {
-                state_bits[row / 8] |= 1 << (row % 8);
-                value_count += 1;
+                bits[row / 8] |= bit;
+                values += 1;
             }
-            CellState::Null => state_bits[bitmap_bytes + row / 8] |= 1 << (row % 8),
+            CellState::Null => {
+                nulls += 1;
+                match encoding {
+                    StateEncoding::Bitmaps => bits[bitmap_bytes + row / 8] |= bit,
+                    StateEncoding::NullOrAbsent => bits[row / 8] |= bit,
+                    _ => {}
+                }
+            }
             CellState::Absent => {}
         }
     }
-    Ok((
-        StateEncoding::Bitmaps,
-        state_bits,
-        ranks,
-        u32::from(value_count),
-    ))
+    // A zero bit has a different meaning in each single-bitmap encoding.
+    // A mismatched projection must not silently turn NULL into missing.
+    if StateEncoding::from_counts(states.len(), usize::from(values), nulls) != encoding {
+        return Err(Error::InvalidFileSize);
+    }
+    Ok((bits, ranks, u32::from(values)))
 }
 
 fn packed_width_max(width: usize) -> Result<u64> {
@@ -955,21 +1011,32 @@ pub(super) fn dictionary_encoded_len(
     )
 }
 
-/// Encodes sorted dictionary entries and row-ordered IDs into the expected
-/// size.
-pub(super) fn encode_dictionary_values(values: &[&[u8]], values_len: usize) -> Option<Vec<u8>> {
-    let mut dictionary = BTreeMap::<&[u8], u16>::new();
-    for value in values {
-        dictionary.entry(*value).or_insert(0);
+/// Encodes with the ordered value-to-slot map from column statistics.
+/// Slots are stable across inserts. Wire IDs follow sorted key order.
+pub(super) fn encode_dictionary_values(
+    values: &[&[u8]],
+    values_len: usize,
+    dictionary: &BTreeMap<Vec<u8>, usize>,
+) -> Option<Vec<u8>> {
+    if dictionary.len() > values.len() {
+        return None;
     }
     let dictionary_count = u16::try_from(dictionary.len()).ok()?;
     let id_bits = dictionary_id_bits(dictionary.len())?;
-    for (index, dictionary_index) in dictionary.values_mut().enumerate() {
-        *dictionary_index = index as u16;
-    }
-    let dictionary_bytes = dictionary.keys().map(|value| value.len()).sum();
+    // Even the largest dictionary uses IDs 0..u16::MAX, leaving a sentinel.
+    let mut ids = vec![u16::MAX; dictionary.len()];
     let first_width = values.first()?.len();
-    let fixed_width = dictionary.keys().all(|value| value.len() == first_width);
+    let mut fixed_width = true;
+    let mut dictionary_bytes = 0usize;
+    for (index, (value, &slot)) in dictionary.iter().enumerate() {
+        dictionary_bytes += value.len();
+        fixed_width &= value.len() == first_width;
+        let id = ids.get_mut(slot)?;
+        if *id != u16::MAX {
+            return None;
+        }
+        *id = index as u16;
+    }
     let offset_width = dictionary_offset_width(dictionary_bytes, fixed_width);
     if dictionary_encoded_len(
         values.len(),
@@ -987,7 +1054,8 @@ pub(super) fn encode_dictionary_values(values: &[&[u8]], values_len: usize) -> O
     let mut packed = 0u32;
     let mut pending_bits = 0usize;
     for value in values {
-        packed |= u32::from(*dictionary.get(value)?) << pending_bits;
+        let slot = *dictionary.get(*value)?;
+        packed |= u32::from(*ids.get(slot)?) << pending_bits;
         pending_bits += id_bits;
         while pending_bits >= 8 {
             result.push(packed as u8);
@@ -1011,17 +1079,18 @@ pub(super) fn encode_dictionary_values(values: &[&[u8]], values_len: usize) -> O
     Some(result)
 }
 
-/// Encodes one selected column and checks its streams against the supplied
-/// layout.
+/// Encodes one selected column and checks the supplied layout. Dictionary
+/// encoding requires the ordered slots collected for this column.
 pub(super) fn encode_column(
+    dictionary: Option<&BTreeMap<Vec<u8>, usize>>,
     id: u32,
     states: &[CellState],
     values: &[&[u8]],
     layout: ColumnEncodingLayout,
 ) -> Result<EncodedColumn> {
-    let (state_encoding, state, ranks, value_count) = encode_states(states)?;
-    if state_encoding != layout.state_encoding
-        || state.len() != layout.state_len
+    let state_encoding = layout.state_encoding;
+    let (state, ranks, value_count) = encode_states(states, state_encoding)?;
+    if state.len() != layout.state_len
         || ranks.len() != layout.ranks_len
         || value_count != layout.value_count
     {
@@ -1045,12 +1114,15 @@ pub(super) fn encode_column(
             0,
             values.first().copied().unwrap_or_default().to_vec(),
         ),
-        ValueEncoding::Dictionary => (
-            ValueEncoding::Dictionary,
-            0,
-            encode_dictionary_values(values, layout.values_len)
-                .ok_or_else(|| Error::Other("dictionary encoding overflow".to_owned()))?,
-        ),
+        ValueEncoding::Dictionary => {
+            let dictionary = dictionary.ok_or(Error::InvalidFileSize)?;
+            let payload = encode_dictionary_values(values, layout.values_len, dictionary);
+            (
+                ValueEncoding::Dictionary,
+                0,
+                payload.ok_or(Error::InvalidFileSize)?,
+            )
+        }
         ValueEncoding::FixedWidth | ValueEncoding::Offset16 | ValueEncoding::Offset32 => {
             encode_base_values(values, value_layout)?
         }
@@ -1112,19 +1184,6 @@ impl ColumnSerializedSizes {
             .and_then(|size| size.checked_add(new.column_area))
             .ok_or(Error::InvalidFileSize)?;
         Ok(())
-    }
-
-    pub(super) fn scaled(self, count: usize) -> Result<Self> {
-        Ok(Self {
-            directory: self
-                .directory
-                .checked_mul(count)
-                .ok_or(Error::InvalidFileSize)?,
-            column_area: self
-                .column_area
-                .checked_mul(count)
-                .ok_or(Error::InvalidFileSize)?,
-        })
     }
 }
 /// Returns the serialized length of a canonical unsigned LEB128 integer.
@@ -1216,7 +1275,7 @@ pub(super) fn add_size(size: &mut usize, amount: usize) -> Result<()> {
 /// Sizes column metadata and payload, excluding ID deltas and bitmap state.
 pub(super) fn column_layout_sizes(layout: ColumnEncodingLayout) -> Result<ColumnSerializedSizes> {
     let mut sizes = ColumnSerializedSizes {
-        directory: 1 + if layout.state_encoding == StateEncoding::Bitmaps {
+        directory: 1 + if layout.state_encoding.has_ranks() {
             var_u32_len(layout.value_count)
         } else {
             0
@@ -1239,16 +1298,32 @@ pub(super) fn column_layout_sizes(layout: ColumnEncodingLayout) -> Result<Column
     }
     Ok(sizes)
 }
-/// Sizes bitmap bytes and nonzero checkpoints; both extents are derived from
-/// the block row count and do not occupy directory fields.
-pub(super) fn bitmap_state_sizes(row_count: usize) -> Result<ColumnSerializedSizes> {
+
+/// The first rank is always zero and is omitted from the stream.
+pub(super) fn column_rank_bytes(row_count: usize) -> usize {
+    row_count.div_ceil(RANK_CHECKPOINT_STRIDE).saturating_sub(1) * COLUMN_RANK_ENTRY_LEN
+}
+
+/// Sizes all state streams in the block. Only columns with a value bitmap
+/// carry rank checkpoints. Directory counts are included in the payload sizes.
+pub(super) fn bitmap_state_sizes(
+    row_count: usize,
+    bitmap_count: usize,
+    ranked_columns: usize,
+) -> Result<ColumnSerializedSizes> {
     u16::try_from(row_count).map_err(|_| Error::InvalidFileSize)?;
-    let state_len = row_count.div_ceil(8) * 2;
-    let ranks_len =
-        row_count.div_ceil(RANK_CHECKPOINT_STRIDE).saturating_sub(1) * COLUMN_RANK_ENTRY_LEN;
+    let state_len = row_count
+        .div_ceil(8)
+        .checked_mul(bitmap_count)
+        .ok_or(Error::InvalidFileSize)?;
+    let ranks_len = column_rank_bytes(row_count)
+        .checked_mul(ranked_columns)
+        .ok_or(Error::InvalidFileSize)?;
     Ok(ColumnSerializedSizes {
         directory: 0,
-        column_area: state_len + ranks_len,
+        column_area: state_len
+            .checked_add(ranks_len)
+            .ok_or(Error::InvalidFileSize)?,
     })
 }
 /// Packs the column count and row-end width into the Hybrid header parameter.
@@ -1334,13 +1409,13 @@ pub(super) fn encode_column_run(
             tag |= COLUMN_HAS_AUX;
         }
         directory.push(tag);
-        if column.state_encoding == StateEncoding::Bitmaps {
+        if column.state_encoding.has_ranks() {
             put_var_u32(directory, column.value_count);
         }
         if column.aux != 0 {
             put_var_u32(directory, column.aux);
         }
-        if column.state_encoding == StateEncoding::Bitmaps {
+        if !column.state.is_empty() {
             area.extend_from_slice(&column.state);
             area.extend_from_slice(&column.ranks);
         }
