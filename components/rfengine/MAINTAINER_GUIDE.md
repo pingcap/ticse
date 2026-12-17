@@ -25,8 +25,8 @@ If you need API details, read the source in `components/rfengine/src`.
 RfEngine has three layers of durability and access:
 
 - In-memory layer:
-  - `RaftPeers` holds per-peer state keys and recent raft logs.
-  - Older entries can be offloaded to local rlog files and remain readable.
+  - Per-peer raft logs and state keys live in `RaftPeers`.
+  - Reads come from this layer; it is authoritative after recovery.
 - Local durable layer:
   - A write-ahead log (WAL) stores write batches in epoch-rotated files.
   - WAL is compacted into immutable rlog files and a MANIFEST change set.
@@ -96,7 +96,7 @@ Invariant:
 
 ### Truncated index and tombstones
 
-- Truncation removes entries up to and including `truncated_idx`.
+- `truncated_idx` is the smallest index that may still be retained.
 - `TRUNCATE_ALL_INDEX` (u64::MAX) is a tombstone for a destroyed peer.
 - A tombstoned peer is excluded from snapshots and region mapping.
 
@@ -405,11 +405,11 @@ Rationale:
 
 ### Read path invariants
 
-- `get_term` and `get_raft_entry` check memory first. For an offloaded entry,
-  they read the local rlog file synchronously.
-- `fetch_raft_entries_to` can combine an offloaded prefix with an in-memory
-  suffix. It rejects nonempty ranges starting at or below `truncated_idx`.
+- `get_term` and `get_raft_entry` read from in-memory logs only.
+- `fetch_raft_entries_to` validates compaction and truncation boundaries.
 - `get_last_state_with_prefix` relies on ordered BTreeMap iteration.
+
+These APIs assume the in-memory layer is already consistent with the WAL.
 
 ## WAL compaction to rlog files
 
@@ -1205,7 +1205,19 @@ store_backup/<store_id>/snapshots/
   r<delayed_to_epoch>.rlog
 ```
 
-## Appendix B: Lightweight backup timeline
+## Appendix B: Example timelines
+
+### WAL rotation and compaction timeline
+
+```
+Epoch 10 written (sync WAL)
+  -> ServiceTask::Rotate(10)
+  -> CompactWorker compacts epoch 10 - delay
+  -> Manifest epoch advances
+  -> rlog files for epoch are created
+```
+
+### Lightweight backup timeline
 
 ```
 Async WAL write

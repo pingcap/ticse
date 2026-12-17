@@ -5,10 +5,10 @@ the cloud-native, shared-storage architecture of TiDB X.
 
 ## Before You Start
 
-- Start with the [README](README.md), relevant source, and tests. Before
-  changing behavior, consult the relevant sections of the component's
-  `MAINTAINER_GUIDE.md` when available. For changes that affect multiple
-  components, check the [shared invariants](MAINTAINER_GUIDE.md#15-cross-component-invariants-and-ordering-rules).
+- Read the repository [README](README.md) and the relevant component
+  `MAINTAINER_GUIDE.md` before changing a component. These guides describe the
+  durable architecture, invariants, and critical flows that changes must
+  preserve.
 - Use the templates in [`.github/ISSUE_TEMPLATE`](.github/ISSUE_TEMPLATE) and
   discuss non-trivial features or behavior changes in an issue before opening a
   pull request.
@@ -30,29 +30,6 @@ make format    # Format Rust code.
 make clippy    # Run the repository lint suite.
 ```
 
-## Source File Headers
-
-Use the following header for new CSE source files, with the file's creation
-year. Use `//` for Rust, Go, and C-style files and `#` for shell and Python.
-Place it immediately after any shebang, before the code. Preserve applicable
-upstream notices in inherited and third-party files.
-
-```rust
-// Copyright 2026 PingCAP, Inc.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-```
-
 ## Testing Changes
 
 Run the narrowest tests that cover your change. Do not run the full workspace
@@ -69,23 +46,9 @@ ordinary unit or integration suites, because failpoints are global and standard
 Rust tests run concurrently.
 
 Before submitting Rust or Cargo changes, run `make format` and `make clippy`.
-Update the relevant `MAINTAINER_GUIDE.md` when a change alters a durable
-architectural concept, invariant, or critical flow.
-
-### Performance expectations
-
-The single-node write throughput target is over 30 MB/s. Read targets vary
-by workload.
-
-| Workload | QPS | P99 latency |
-| --- | ---: | ---: |
-| Point get | > 10,000 | < 30 ms |
-| Vector search | > 1,000 | < 100 ms |
-| Full-text search | > 5,000 | < 100 ms |
-
-Typical datasets are 1 TB or larger. When comparing results, report
-the hardware, dataset, concurrency, cache state, and workload so reviewers
-can reproduce the comparison.
+New source files must include the required PingCAP copyright header. Update the
+relevant `MAINTAINER_GUIDE.md` when a change alters a durable architectural
+concept, invariant, or critical flow.
 
 ## Submitting a Pull Request
 
