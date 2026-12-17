@@ -23,17 +23,17 @@ jobs:
       EXTRA_CARGO_ARGS: --no-run
       CARGO_UNSTABLE_SPARSE_REGISTRY: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check cmake & protoc # use local to work around github rate limit
         run: |
           cmake --version
           protoc --version
       - name: Install `rust` toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly-2025-02-28
       - name: Install `cargo-nextest`
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@7ddd2ff4321fd59f38251f7b3a7746b5053705c1 # nextest
       - name: Set crates.io mirror # https://developer.aliyun.com/mirror/crates.io-index
         run: |
           mkdir -vp ${CARGO_HOME:-$HOME/.cargo}
@@ -54,7 +54,7 @@ jobs:
           cargo nextest run --profile random -p tests --test random test_random_all
       - name: Upload log on error
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: run.log-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/run*.log
