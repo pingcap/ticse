@@ -242,7 +242,12 @@ process memory. Ineligible blocks retain a Raw representation.
 
 During building, the size model compares Raw, row-only Hybrid, and column-only
 Hybrid. Hybrid must save at least 32 uncompressed bytes over Raw to enter the
-initial selection. At finalization, each column's contribution is estimated:
+initial selection. When a row is admitted, the builder uses its parsed fields
+to accumulate the bytes saved by moving each field out of the row record.
+A row that triggers rotation leaves these totals unchanged. At finalization,
+column selection uses the totals directly without parsing the rows again.
+
+Each column contributes the following estimate.
 
 ```text
 saving(c) = row-record bytes removed by moving column c

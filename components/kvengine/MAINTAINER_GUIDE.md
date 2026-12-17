@@ -760,14 +760,15 @@ disables only the Region-wide fallback, not the hot-span search.
   have zero entries. NULLs count as present; missing fields do not. Exact length
   accounting and read-path selection must use these arrays without preparing
   fields. Hybrid requires the row-metadata wire flag; older Hybrid bytes are
-  rejected. Raw mode is unchanged. BlobRefs retain their fixed wire width,
+  rejected. Raw retains the input value bytes. BlobRefs have fixed width,
   and tombstones have no payload.
 - RowV2 validation and encoded-cell traversal remain owned by `RowSlice`.
   Malformed, non-RowV2, and over-limit rows remain lossless `RawValue` rows.
   Tombstones and BlobRefs are separate record kinds and never enter column
   value ordinals.
-- Column selection compares row, column, and mixed layouts using serialized
-  size and the configured compressor. Blocks rotate only at key boundaries,
+- Accumulate per-column inline savings only after row admission. A row
+  that triggers rotation can be retried. Final selection compares serialized
+  layouts with the configured compressor. Blocks rotate only at key boundaries,
   and blocks containing different table prefixes use Raw. The selected layout
   is fixed when the block is finalized; Block V1 keeps its historical rotation
   behavior.
