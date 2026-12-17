@@ -454,7 +454,11 @@ fn inline_only_rows_preserve_empty_rows_and_big_value_offsets() {
             1,
             ScalarValue::Bytes(Some(large.clone())),
         )]),
-        row_v2(vec![Column::new(1, ScalarValue::Bytes(None))]),
+        row_v2(vec![
+            Column::new(1, ScalarValue::Bytes(Some(vec![0xaa]))),
+            Column::new(2, ScalarValue::Bytes(None)),
+            Column::new(3, ScalarValue::Bytes(Some(Vec::new()))),
+        ]),
     ];
     let mut large_record = Vec::new();
     append_sparse_record(
@@ -468,7 +472,8 @@ fn inline_only_rows_preserve_empty_rows_and_big_value_offsets() {
         }],
     )
     .unwrap();
-    let records = [vec![0], large_record, vec![1, 3]];
+    // The last row contains a value, a NULL and an empty value in ID order.
+    let records = [vec![0], large_record, vec![3, 2, 1, 0xaa, 3, 2, 0]];
     let block = hybrid_block(&expected, &records, 0, &[], &[]);
     let view = SplitColumnsBlockView::open(block.into()).unwrap();
     let mut buffer = RowV2MaterializationBuffer::default();
@@ -483,9 +488,11 @@ fn inline_only_rows_preserve_empty_rows_and_big_value_offsets() {
 fn open_rejects_invalid_section_and_directory_extents() {
     let body = column_block(false);
     let directory = section_start(&body, HEADER_MODE_SECTION_1_OFFSET);
+    let first_checkpoint = directory - ROWS.div_ceil(RANK_CHECKPOINT_STRIDE) * ROW_RANK_ENTRY_LEN;
     for (index, replacement) in [
         (HEADER_MAGIC_OFFSET, 0),
         (HEADER_KEY_END_WIDTH_OFFSET, 1),
+        (first_checkpoint, 1), // no values precede row zero
         (directory + 2, 0),    // zero fixed width
         (directory + 3, 0),    // duplicate ID
         (directory + 6, 0xb2), // unknown state tag

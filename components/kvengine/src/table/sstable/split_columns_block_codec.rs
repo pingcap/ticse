@@ -923,7 +923,9 @@ impl SplitColumnsBlockView {
             raw_values: Section::new(offsets[6], offsets[7]),
             blob_refs: Section::new(offsets[7], offsets[8]),
         };
-        view.validate_rank_checkpoint_extents()?;
+        if view.row_rank_checkpoint(0)? != (0, 0, 0) {
+            return Err(invalid("first rank checkpoint is not zero"));
+        }
         view.validate_raw_value_extents()?;
         // Only non-columnized rows need their summaries checked for zero.
         if has_row_summaries && columnized_count != row_count {
@@ -960,10 +962,6 @@ impl SplitColumnsBlockView {
 
     fn hybrid_row_end_width(&self) -> usize {
         self.mode_parameter & 0xff
-    }
-
-    fn has_implicit_columns(&self) -> bool {
-        self.mode == BlockMode::Hybrid && self.hybrid_column_count() != 0
     }
 
     fn has_row_records(&self) -> bool {
@@ -1126,28 +1124,6 @@ impl SplitColumnsBlockView {
             blob_base.checked_add(blob).ok_or_else(invalid_file_size)?,
             old_base.checked_add(old).ok_or_else(invalid_file_size)?,
         ))
-    }
-
-    fn validate_rank_checkpoint_extents(&self) -> Result<()> {
-        if !self
-            .rank_checkpoints
-            .len()
-            .is_multiple_of(ROW_RANK_ENTRY_LEN)
-        {
-            return Err(invalid("rank checkpoint arena has trailing bytes"));
-        }
-        let checkpoint_count = self.rank_checkpoints.len() / ROW_RANK_ENTRY_LEN;
-        let expected_count = self.row_count.div_ceil(RANK_CHECKPOINT_STRIDE);
-        if !self.old_versions.len().is_multiple_of(VALUE_VERSION_LEN) {
-            return Err(invalid("old-version arena has trailing bytes"));
-        }
-        if checkpoint_count != expected_count {
-            return Err(invalid("rank checkpoint count is invalid"));
-        }
-        if self.row_rank_checkpoint(0)? != (0, 0, 0) {
-            return Err(invalid("first rank checkpoint is not zero"));
-        }
-        Ok(())
     }
 
     fn validate_raw_value_extents(&self) -> Result<()> {
@@ -2067,13 +2043,7 @@ impl SplitColumnsBlockView {
         buffer.clear_current_row();
         let result = (|| {
             let layout = self.collect_row_v2_for_entry(entry, buffer)?;
-            let summary = self.row_summary(entry)?;
-            if layout.encoded_len != summary.logical_len
-                || buffer.cells.len() != summary.present_count
-            {
-                return Err(invalid("row summary differs from reconstructed RowV2"));
-            }
-            if self.has_implicit_columns() {
+            if !self.column_directory.entries.is_empty() {
                 buffer.commit_column_cache(self.column_directory.entries.len())?;
             }
             buffer.reusable_row = Some(entry.row + 1);
@@ -2128,23 +2098,7 @@ impl SplitColumnsBlockView {
         entry: RowEntry,
         buffer: &mut RowV2MaterializationBuffer,
     ) -> Result<RowV2Layout> {
-        if entry.kind != RecordKind::RowV2Columns {
-            return Err(invalid("column access requires a columnized RowV2 row"));
-        }
-        match self.mode {
-            BlockMode::Raw => Err(invalid("Raw block contains a columnized row")),
-            BlockMode::Hybrid if self.has_implicit_columns() => {
-                self.collect_implicit_row_for_entry(entry, buffer)
-            }
-            BlockMode::Hybrid => self.collect_sparse_row_for_entry(entry, buffer),
-        }
-    }
-
-    fn collect_implicit_row_for_entry(
-        &self,
-        entry: RowEntry,
-        buffer: &mut RowV2MaterializationBuffer,
-    ) -> Result<RowV2Layout> {
+        let summary = self.row_summary(entry)?;
         let use_forward_cursors = buffer.reusable_row == Some(entry.row);
         let (mut row_cursor, row_record_end) = if self.has_row_records() {
             let (cursor, end) =
@@ -2156,13 +2110,13 @@ impl SplitColumnsBlockView {
         let directory = &self.column_directory;
         buffer.row_record_end = row_record_end;
         buffer.cells.clear();
+        // Use the row's own field count even when the block has no columns.
+        // Bound the initial reservation until the summary has been verified.
+        buffer.cells.reserve(summary.present_count.min(64));
         buffer.pending_column_cursors.clear();
         buffer
             .pending_column_cursors
             .reserve(directory.entries.len().min(64));
-        // Grow row-cell scratch as fields are found; a sparse point read need
-        // not reserve one materialized cell for every column in the block.
-        buffer.cells.reserve(directory.entries.len().min(64));
         let mut row_layout = RowV2LayoutBuilder::default();
         let mut row_cell = row_cursor.next_cell()?;
         for (index, (&id, column)) in directory
@@ -2220,25 +2174,12 @@ impl SplitColumnsBlockView {
             buffer.cells.push(cell);
             row_cell = row_cursor.next_cell()?;
         }
-        row_layout.finish()
-    }
-
-    fn collect_sparse_row_for_entry(
-        &self,
-        entry: RowEntry,
-        buffer: &mut RowV2MaterializationBuffer,
-    ) -> Result<RowV2Layout> {
-        let (mut cursor, end) =
-            self.sparse_row_cursor(entry.row, buffer.previous_end_for(entry.row))?;
-        buffer.cells.clear();
-        buffer.cells.reserve(cursor.remaining.min(64));
-        let mut row_layout = RowV2LayoutBuilder::default();
-        while let Some(cell) = cursor.next_cell()? {
-            row_layout.add(cell)?;
-            buffer.cells.push(cell);
+        let layout = row_layout.finish()?;
+        if layout.encoded_len != summary.logical_len || buffer.cells.len() != summary.present_count
+        {
+            return Err(invalid("row summary differs from reconstructed RowV2"));
         }
-        buffer.row_record_end = Some(end);
-        row_layout.finish()
+        Ok(layout)
     }
 
     fn sparse_row_cursor(
