@@ -1,0 +1,2311 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Read a SplitColumnsBlock body and reconstruct its original RowV2 values.
+//!
+//! Opening the block validates its sections and decodes the column directory
+//! once. Metadata and key lookups do not reconstruct rows. Each reader owns
+//! its output buffer and forward cursors for one block at a time.
+
+use std::convert::TryFrom;
+
+use byteorder::{ByteOrder, LittleEndian};
+use bytes::{Buf, Bytes};
+use tidb_query_datatype::codec::row::v2::CODEC_VERSION as ROW_V2_VERSION;
+
+use super::split_columns_encoding::{
+    BLOB_REF_WIRE_LEN, BlockMode, COLUMN_HAS_AUX, COLUMN_INLINE_VALUE, COLUMN_RANK_ENTRY_LEN,
+    COLUMN_STATE_MASK, COLUMN_VALUE_MASK, COLUMN_VALUE_SHIFT, END_CHECKPOINT_STRIDE,
+    HAS_BLOB_REFS_FLAG, HAS_COLUMNS_FLAG, HAS_OLD_VERSIONS_FLAG, HAS_ROW_SUMMARIES_FLAG,
+    HAS_USER_METAS_FLAG, HEADER_BLOB_REFS_OFFSET, HEADER_BLOCK_MODE_OFFSET, HEADER_BODY_LEN_OFFSET,
+    HEADER_COMMON_PREFIX_LEN_OFFSET, HEADER_FLAGS_OFFSET, HEADER_KEY_END_WIDTH_OFFSET,
+    HEADER_KEY_SUFFIXES_OFFSET, HEADER_LEN, HEADER_MAGIC_OFFSET, HEADER_MODE_PARAMETER_OFFSET,
+    HEADER_MODE_SECTION_1_OFFSET, HEADER_MODE_SECTION_2_OFFSET, HEADER_OLD_VERSIONS_OFFSET,
+    HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET, HEADER_RAW_VALUES_OFFSET, HEADER_ROW_AREA_OFFSET,
+    HEADER_ROW_COUNT_OFFSET, HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET,
+    HEADER_ROW_VALUE_LEN_WIDTH_OFFSET, HEADER_USER_META_MODE_OFFSET, HEADER_USER_METAS_OFFSET,
+    HEADER_VERSION_BASE_OFFSET, HEADER_VERSION_WIDTH_OFFSET, KEY_SUFFIX_FIXED, KNOWN_FLAGS,
+    MAX_COLUMNIZED_INPUT_BYTES, RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN,
+    ROW_TAG_HAS_OLD_VERSION, ROW_TAG_KIND_MASK, ROW_TAG_KNOWN_BITS, RecordKind, RowV2CellState,
+    RowV2ColumnStateEncoding, RowV2ColumnValueEncoding, SPLIT_COLUMNS_BLOCK_MAGIC, USER_META_FIXED,
+    USER_META_NONE, USER_META_OFFSETS16, USER_META_OFFSETS32, column_rank_bytes,
+    decode_dictionary_value_range, decode_var_u32, decode_var_u64, fixed_key_suffix_len, invalid,
+    invalid_file_size, read_byte_plane_packed_at, read_column_value_end, read_end_range,
+    read_packed_at,
+};
+use crate::table::{
+    BIT_BLOB_REF, BIT_DELETE, BIT_HAS_OLD_VERSION, Error, InnerKey, Result, VALUE_VERSION_LEN,
+    Value,
+};
+
+const ROW_V2_HEADER_LEN: usize = 6;
+
+#[derive(Clone, Copy, Debug)]
+struct Section {
+    start: usize,
+    end: usize,
+}
+
+impl Section {
+    fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+
+    fn len(self) -> usize {
+        self.end - self.start
+    }
+
+    fn get(self, body: &[u8]) -> &[u8] {
+        &body[self.start..self.end]
+    }
+}
+
+fn checked_u32(bytes: &[u8], offset: usize) -> Result<usize> {
+    let end = offset.checked_add(4).ok_or(Error::InvalidFileSize)?;
+    usize::try_from(LittleEndian::read_u32(
+        bytes.get(offset..end).ok_or(Error::InvalidFileSize)?,
+    ))
+    .map_err(|_| Error::InvalidFileSize)
+}
+
+/// Row position and metadata. Key offsets are relative to this block's
+/// suffixes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowEntry {
+    pub(super) row: usize,
+    key_start: usize,
+    key_end: usize,
+    pub(super) version: u64,
+    pub(super) meta: u8,
+    pub(super) kind: RecordKind,
+}
+
+/// Logical metadata for a converted row, independent of its field placement.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RowSummary {
+    pub(super) logical_len: usize,
+    pub(super) present_count: usize,
+}
+
+/// Decoded directory entry. A parallel ID array supports binary search.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct ColumnDirectoryEntry {
+    // Absolute body offset. Bitmap and rank extents follow the block row count.
+    state_start: u32,
+    // Absolute body offset, including constants stored inside the wire directory.
+    value_start: u32,
+    // FixedWidth keeps its width here; other encodings keep the payload length.
+    // Keeping the width avoids a division for every cell during full-row reads.
+    value_len_or_width: u32,
+    // Decoded count, derived from row count for uniform states.
+    value_count: u16,
+    // Decode the wire tag once. Both enums fit in the last two bytes.
+    state_encoding: RowV2ColumnStateEncoding,
+    value_encoding: RowV2ColumnValueEncoding,
+}
+
+const _: () = assert!(std::mem::size_of::<ColumnDirectoryEntry>() == 16);
+
+impl ColumnDirectoryEntry {
+    fn value_count(self) -> usize {
+        usize::from(self.value_count)
+    }
+
+    fn value_len(self) -> usize {
+        if self.value_encoding == RowV2ColumnValueEncoding::FixedWidth {
+            // The product and its arena bounds were checked during decoding.
+            self.value_len_or_width as usize * self.value_count()
+        } else {
+            self.value_len_or_width as usize
+        }
+    }
+}
+
+/// Immutable lookup data shared by all readers retaining the cached block.
+#[derive(Default)]
+struct ColumnDirectory {
+    ids: Box<[u32]>,
+    entries: Box<[ColumnDirectoryEntry]>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ForwardColumnCursor {
+    // Number of value cells before the reusable row.
+    rank: usize,
+    // Cumulative payload end before `rank` for Offset16/Offset32 columns.
+    variable_end: usize,
+}
+
+/// Scratch space for one block's row decoding. Replacing the block requires
+/// invalidating both the current row and the forward column cache.
+#[derive(Default)]
+pub(super) struct RowV2MaterializationBuffer {
+    value: Vec<u8>,
+    // Only bytes encoded for the current row are readable. A prepared row's
+    // logical length lives in its layout; `value` can still hold an older row.
+    value_len: usize,
+    state: RowMaterializationState,
+    cells: Vec<MaterializedCell>,
+    // Commit pending cursors only after the reconstructed row matches its
+    // summary. Skipping a row requires a fresh rank lookup.
+    column_cursors: Vec<ForwardColumnCursor>,
+    pending_column_cursors: Vec<ForwardColumnCursor>,
+    reusable_row: Option<usize>,
+    // End of the last prepared row record. It is usable only when
+    // `reusable_row` matches the requested row.
+    row_record_end: Option<usize>,
+    #[cfg(test)]
+    preparations: usize,
+    #[cfg(test)]
+    encodings: usize,
+}
+
+#[derive(Default)]
+enum RowMaterializationState {
+    #[default]
+    Empty,
+    Prepared {
+        row: usize,
+        layout: RowV2Layout,
+    },
+    Materialized {
+        row: usize,
+        layout: RowV2Layout,
+    },
+}
+
+impl RowV2MaterializationBuffer {
+    pub(super) fn value(&self) -> &[u8] {
+        &self.value[..self.value_len]
+    }
+
+    /// Returns whether the current row has encoded bytes in the output buffer.
+    pub(super) fn is_materialized(&self) -> bool {
+        matches!(self.state, RowMaterializationState::Materialized { .. })
+    }
+
+    /// Discard the current row but keep allocations and forward cursors.
+    pub(super) fn clear_current_row(&mut self) {
+        self.state = RowMaterializationState::Empty;
+        self.value_len = 0;
+    }
+
+    #[cfg(test)]
+    /// Counts successful preparations and encodings, including direct gets.
+    pub(super) fn work_counts(&self) -> (usize, usize) {
+        (self.preparations, self.encodings)
+    }
+
+    /// Discard all block-relative positions on a block change or decoding
+    /// error.
+    pub(super) fn invalidate_column_cache(&mut self) {
+        self.clear_current_row();
+        self.column_cursors.clear();
+        self.pending_column_cursors.clear();
+        self.reusable_row = None;
+        self.row_record_end = None;
+    }
+
+    fn prepared_layout_for(&self, row: usize) -> Option<RowV2Layout> {
+        match self.state {
+            RowMaterializationState::Prepared {
+                row: prepared_row,
+                layout,
+            }
+            | RowMaterializationState::Materialized {
+                row: prepared_row,
+                layout,
+            } if prepared_row == row => Some(layout),
+            _ => None,
+        }
+    }
+
+    fn previous_end_for(&self, row: usize) -> Option<usize> {
+        self.row_record_end
+            .filter(|_| self.reusable_row == Some(row))
+    }
+
+    fn commit_column_cache(&mut self, column_count: usize) -> Result<()> {
+        if self.pending_column_cursors.len() != column_count {
+            return Err(Error::InvalidFileSize);
+        }
+        std::mem::swap(&mut self.column_cursors, &mut self.pending_column_cursors);
+        self.pending_column_cursors.clear();
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RowV2Layout {
+    non_null_count: usize,
+    null_count: usize,
+    encoded_len: usize,
+    is_big: bool,
+}
+
+#[derive(Default)]
+struct RowV2LayoutBuilder {
+    non_null_count: usize,
+    null_count: usize,
+    value_bytes: usize,
+    max_column_id: u32,
+}
+
+impl RowV2LayoutBuilder {
+    fn add(&mut self, cell: MaterializedCell) -> Result<()> {
+        match cell.state {
+            RowV2CellState::Absent => {
+                return Err(invalid("materialized cell is absent"));
+            }
+            RowV2CellState::Null => {
+                self.null_count = self
+                    .null_count
+                    .checked_add(1)
+                    .ok_or_else(invalid_file_size)?;
+            }
+            RowV2CellState::Value => {
+                self.non_null_count = self
+                    .non_null_count
+                    .checked_add(1)
+                    .ok_or_else(invalid_file_size)?;
+                self.value_bytes = self
+                    .value_bytes
+                    .checked_add(cell.value.len()?)
+                    .ok_or_else(invalid_file_size)?;
+            }
+        }
+        self.max_column_id = cell.id;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<RowV2Layout> {
+        if self.non_null_count > u16::MAX as usize || self.null_count > u16::MAX as usize {
+            return Err(invalid("materialized RowV2 column count exceeds u16"));
+        }
+        let is_big = self.max_column_id > u8::MAX as u32 || self.value_bytes > u16::MAX as usize;
+        let id_width = if is_big { 4 } else { 1 };
+        let offset_width = if is_big { 4 } else { 2 };
+        let id_count = self.non_null_count + self.null_count;
+        let id_bytes = id_count * id_width;
+        let offset_bytes = self.non_null_count * offset_width;
+        let encoded_len = ROW_V2_HEADER_LEN
+            .checked_add(id_bytes)
+            .and_then(|len| len.checked_add(offset_bytes))
+            .and_then(|len| len.checked_add(self.value_bytes))
+            .ok_or_else(invalid_file_size)?;
+        if encoded_len > MAX_COLUMNIZED_INPUT_BYTES {
+            return Err(invalid("materialized RowV2 exceeds the per-row limit"));
+        }
+        Ok(RowV2Layout {
+            non_null_count: self.non_null_count,
+            null_count: self.null_count,
+            encoded_len,
+            is_big,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MaterializedCell {
+    id: u32,
+    state: RowV2CellState,
+    value: MaterializedValue,
+}
+
+/// Decodes row-owned cells in ID order without collecting an intermediate row.
+#[derive(Default)]
+struct SparseRowCursor<'a> {
+    record: &'a [u8],
+    body_start: usize,
+    cursor: usize,
+    remaining: usize,
+    previous_id: u32,
+}
+
+impl<'a> SparseRowCursor<'a> {
+    fn new(record: &'a [u8], body_start: usize) -> Result<Self> {
+        let mut cursor = 0;
+        let remaining = decode_var_u32(record, &mut cursor)? as usize;
+        if remaining > 2 * u16::MAX as usize {
+            return Err(invalid("row record cell count is out of range"));
+        }
+        Ok(Self {
+            record,
+            body_start,
+            cursor,
+            remaining,
+            previous_id: 0,
+        })
+    }
+
+    // Keep the per-cell descriptor return inside the materialization loop.
+    #[inline(always)]
+    fn next_cell(&mut self) -> Result<Option<MaterializedCell>> {
+        if self.remaining == 0 {
+            if self.cursor != self.record.len() {
+                return Err(invalid("row record has trailing bytes"));
+            }
+            return Ok(None);
+        }
+        let tag = decode_var_u64(self.record, &mut self.cursor)?;
+        let delta =
+            u32::try_from(tag >> 1).map_err(|_| invalid("row record column ID delta overflows"))?;
+        if delta == 0 {
+            return Err(invalid("row record column ID delta is zero"));
+        }
+        let id = self
+            .previous_id
+            .checked_add(delta)
+            .ok_or_else(|| invalid("row record column ID overflows"))?;
+        let (state, value) = if tag & 1 != 0 {
+            (RowV2CellState::Null, MaterializedValue::None)
+        } else {
+            let len = decode_var_u32(self.record, &mut self.cursor)? as usize;
+            let end = self.cursor.checked_add(len).ok_or_else(invalid_file_size)?;
+            if end > self.record.len() {
+                return Err(invalid("row record cell value is truncated"));
+            }
+            let start = self.body_start + self.cursor;
+            self.cursor = end;
+            (
+                RowV2CellState::Value,
+                MaterializedValue::Contiguous {
+                    start,
+                    end: start + len,
+                },
+            )
+        };
+        self.remaining -= 1;
+        self.previous_id = id;
+        Ok(Some(MaterializedCell { id, state, value }))
+    }
+}
+
+struct RowV2OutputWriter<'a> {
+    output: &'a mut [u8],
+    id_width: usize,
+    offset_width: usize,
+    value_id_cursor: usize,
+    value_ids_end: usize,
+    null_id_cursor: usize,
+    null_ids_end: usize,
+    offset_cursor: usize,
+    offsets_end: usize,
+    value_cursor: usize,
+    values_start: usize,
+}
+
+impl<'a> RowV2OutputWriter<'a> {
+    fn new(layout: RowV2Layout, output: &'a mut [u8]) -> Result<Self> {
+        if output.len() != layout.encoded_len {
+            return Err(Error::InvalidFileSize);
+        }
+        let id_width = if layout.is_big { 4 } else { 1 };
+        let offset_width = if layout.is_big { 4 } else { 2 };
+        output[0] = ROW_V2_VERSION;
+        output[1] = u8::from(layout.is_big);
+        LittleEndian::write_u16(&mut output[2..4], layout.non_null_count as u16);
+        LittleEndian::write_u16(&mut output[4..6], layout.null_count as u16);
+        let value_id_cursor = ROW_V2_HEADER_LEN;
+        // The completed layout bounds all sections by the per-row size limit.
+        let null_id_cursor = value_id_cursor + layout.non_null_count * id_width;
+        let offset_cursor = null_id_cursor + layout.null_count * id_width;
+        let value_cursor = offset_cursor + layout.non_null_count * offset_width;
+        Ok(Self {
+            output,
+            id_width,
+            offset_width,
+            value_id_cursor,
+            value_ids_end: null_id_cursor,
+            null_id_cursor,
+            null_ids_end: offset_cursor,
+            offset_cursor,
+            offsets_end: value_cursor,
+            value_cursor,
+            values_start: value_cursor,
+        })
+    }
+
+    fn write_cell(&mut self, cell: MaterializedCell, body: &[u8]) -> Result<()> {
+        if cell.state == RowV2CellState::Absent {
+            return Err(invalid("materialized cell is absent"));
+        }
+        if cell.state == RowV2CellState::Null {
+            write_width(self.output, self.null_id_cursor, cell.id, self.id_width)?;
+            self.null_id_cursor += self.id_width;
+            return Ok(());
+        }
+        let value_len = cell.value.len()?;
+        write_width(self.output, self.value_id_cursor, cell.id, self.id_width)?;
+        self.value_id_cursor += self.id_width;
+        let value_start = self.value_cursor;
+        self.value_cursor += value_len;
+        write_width(
+            self.output,
+            self.offset_cursor,
+            u32::try_from(self.value_cursor - self.values_start)
+                .map_err(|_| Error::InvalidFileSize)?,
+            self.offset_width,
+        )?;
+        self.offset_cursor += self.offset_width;
+        let target = self
+            .output
+            .get_mut(value_start..self.value_cursor)
+            .ok_or_else(invalid_file_size)?;
+        match cell.value {
+            MaterializedValue::None => Err(invalid("value cell has no materialized value")),
+            MaterializedValue::Contiguous { start, end } => {
+                target.copy_from_slice(body.get(start..end).ok_or_else(invalid_file_size)?);
+                Ok(())
+            }
+            MaterializedValue::BytePlane {
+                start,
+                rank,
+                count,
+                width,
+            } => {
+                if rank >= count || target.len() != width {
+                    return Err(Error::InvalidFileSize);
+                }
+                let len = count * width;
+                let bytes = body.get(start..start + len).ok_or_else(invalid_file_size)?;
+                for (byte, plane) in target.iter_mut().zip(bytes.chunks_exact(count)) {
+                    *byte = plane[rank];
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        if self.value_id_cursor != self.value_ids_end
+            || self.null_id_cursor != self.null_ids_end
+            || self.offset_cursor != self.offsets_end
+            || self.value_cursor != self.output.len()
+        {
+            return Err(invalid("materialized RowV2 does not consume output"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MaterializedValue {
+    None,
+    Contiguous {
+        start: usize,
+        end: usize,
+    },
+    BytePlane {
+        start: usize,
+        rank: usize,
+        count: usize,
+        width: usize,
+    },
+}
+
+impl MaterializedValue {
+    fn len(self) -> Result<usize> {
+        match self {
+            Self::None => Ok(0),
+            Self::Contiguous { start, end } => end.checked_sub(start).ok_or_else(invalid_file_size),
+            Self::BytePlane { width, .. } => Ok(width),
+        }
+    }
+}
+
+/// A structurally checked SplitColumnsBlock body with a decoded directory.
+///
+/// This view is immutable and contains no iterator cursor or materialization
+/// state, so the block cache and multiple iterators can share it through
+/// `Arc`. Field payloads are checked when accessed. Mutable navigation remains
+/// private to each reader.
+pub(super) struct SplitColumnsBlockView {
+    body: Bytes,
+    column_directory: ColumnDirectory,
+    row_count: usize,
+    mode: BlockMode,
+    mode_parameter: usize,
+    hybrid_row_area_len: usize,
+    flags: u16,
+    key_end_width: usize,
+    fixed_key_suffix_len: usize,
+    version_width: usize,
+    raw_value_offset_width: usize,
+    row_value_len_width: usize,
+    row_present_count_width: usize,
+    raw_value_count: usize,
+    user_meta_mode: u8,
+    version_base: u64,
+    common_prefix: Section,
+    key_ends: Section,
+    version_deltas: Section,
+    raw_value_offsets: Section,
+    row_tags: Section,
+    row_value_lengths: Section,
+    row_present_counts: Section,
+    rank_checkpoints: Section,
+    mode_section_1: Section,
+    mode_section_2: Section,
+    key_suffixes: Section,
+    old_versions: Section,
+    user_metas: Section,
+    raw_values: Section,
+    blob_refs: Section,
+}
+
+impl std::fmt::Debug for SplitColumnsBlockView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SplitColumnsBlockView")
+            .field("row_count", &self.row_count)
+            .field("mode", &self.mode)
+            .field("flags", &self.flags)
+            .finish()
+    }
+}
+
+impl SplitColumnsBlockView {
+    /// Validate the decoded block body and index columns without reading cells.
+    pub(super) fn open(body: Bytes) -> Result<Self> {
+        let data = body.chunk();
+        if data.len() < HEADER_LEN {
+            return Err(Error::InvalidFileSize);
+        }
+        if &data[HEADER_MAGIC_OFFSET..HEADER_MAGIC_OFFSET + SPLIT_COLUMNS_BLOCK_MAGIC.len()]
+            != SPLIT_COLUMNS_BLOCK_MAGIC
+        {
+            return Err(invalid("unexpected body magic"));
+        }
+        let flags = LittleEndian::read_u16(&data[HEADER_FLAGS_OFFSET..]);
+        if flags & !KNOWN_FLAGS != 0 {
+            return Err(invalid("unknown header flags"));
+        }
+        let row_count = checked_u32(data, HEADER_ROW_COUNT_OFFSET)?;
+        let mode = BlockMode::from_wire(data[HEADER_BLOCK_MODE_OFFSET])
+            .ok_or_else(|| invalid("unknown block mode"))?;
+        if data[HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET + 1..HEADER_COMMON_PREFIX_LEN_OFFSET]
+            .iter()
+            .any(|byte| *byte != 0)
+        {
+            return Err(invalid("reserved header bytes are not zero"));
+        }
+        let mode_parameter = checked_u32(data, HEADER_MODE_PARAMETER_OFFSET)?;
+        if row_count == 0
+            || row_count > i32::MAX as usize
+            || (mode == BlockMode::Hybrid && row_count > u16::MAX as usize)
+        {
+            return Err(invalid("row count is out of range"));
+        }
+        let common_prefix_len = checked_u32(data, HEADER_COMMON_PREFIX_LEN_OFFSET)?;
+        let key_end_width = usize::from(data[HEADER_KEY_END_WIDTH_OFFSET]);
+        let version_width = usize::from(data[HEADER_VERSION_WIDTH_OFFSET]);
+        // Raw extents and logical RowV2 lengths have independent streams.
+        let raw_value_offset_width = usize::from(data[HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET]);
+        let row_value_len_width = usize::from(data[HEADER_ROW_VALUE_LEN_WIDTH_OFFSET]);
+        let row_present_count_width = usize::from(data[HEADER_ROW_PRESENT_COUNT_WIDTH_OFFSET]);
+        let has_row_summaries = flags & HAS_ROW_SUMMARIES_FLAG != 0;
+        if has_row_summaries != (mode == BlockMode::Hybrid)
+            || if has_row_summaries {
+                !matches!(row_value_len_width, 1 | 2 | 4)
+                    || !matches!(row_present_count_width, 1 | 2 | 4)
+            } else {
+                row_value_len_width != 0 || row_present_count_width != 0
+            }
+        {
+            return Err(invalid(
+                "row summary flags, widths, and block mode disagree",
+            ));
+        }
+        let user_meta_mode = data[HEADER_USER_META_MODE_OFFSET];
+        if !matches!(key_end_width, KEY_SUFFIX_FIXED | 2 | 4)
+            || !matches!(version_width, 1 | 2 | 4 | 8)
+            || !matches!(raw_value_offset_width, 2 | 4)
+            || !matches!(
+                user_meta_mode,
+                USER_META_NONE | USER_META_FIXED | USER_META_OFFSETS16 | USER_META_OFFSETS32
+            )
+        {
+            return Err(invalid("invalid row stream width or user metadata mode"));
+        }
+        let version_base = LittleEndian::read_u64(&data[HEADER_VERSION_BASE_OFFSET..]);
+        let offsets = [
+            checked_u32(data, HEADER_ROW_AREA_OFFSET)?,
+            checked_u32(data, HEADER_MODE_SECTION_1_OFFSET)?,
+            checked_u32(data, HEADER_MODE_SECTION_2_OFFSET)?,
+            checked_u32(data, HEADER_KEY_SUFFIXES_OFFSET)?,
+            checked_u32(data, HEADER_OLD_VERSIONS_OFFSET)?,
+            checked_u32(data, HEADER_USER_METAS_OFFSET)?,
+            checked_u32(data, HEADER_RAW_VALUES_OFFSET)?,
+            checked_u32(data, HEADER_BLOB_REFS_OFFSET)?,
+            checked_u32(data, HEADER_BODY_LEN_OFFSET)?,
+        ];
+        if offsets[8] != data.len()
+            || offsets.iter().any(|offset| *offset > data.len())
+            || offsets.windows(2).any(|pair| pair[0] > pair[1])
+        {
+            return Err(invalid("section offsets are invalid"));
+        }
+        let fixed_key_suffix_len = if key_end_width == KEY_SUFFIX_FIXED {
+            fixed_key_suffix_len(offsets[4] - offsets[3], row_count)?
+        } else {
+            0
+        };
+        let expected_row_area = HEADER_LEN
+            .checked_add(common_prefix_len)
+            .ok_or(Error::InvalidFileSize)?;
+        if offsets[0] != expected_row_area {
+            return Err(invalid("row area does not follow the common prefix"));
+        }
+        // One checkpoint describes the beginning of each stride containing a
+        // real row. No reader asks for ranks at the row-count boundary.
+        let rank_count = row_count.div_ceil(RANK_CHECKPOINT_STRIDE);
+        let key_ends_len = row_count
+            .checked_mul(key_end_width)
+            .ok_or(Error::InvalidFileSize)?;
+        let versions_len = row_count
+            .checked_mul(version_width)
+            .ok_or(Error::InvalidFileSize)?;
+        let tags_len = row_count;
+        let row_value_lengths_len = row_count
+            .checked_mul(row_value_len_width)
+            .ok_or(Error::InvalidFileSize)?;
+        let row_present_counts_len = row_count
+            .checked_mul(row_present_count_width)
+            .ok_or(Error::InvalidFileSize)?;
+        // Tags precede the sparse raw-length stream so its extent can be
+        // determined without another header field.
+        let tags_start = offsets[0]
+            .checked_add(key_ends_len)
+            .and_then(|offset| offset.checked_add(versions_len))
+            .ok_or(Error::InvalidFileSize)?;
+        let tags_end = tags_start
+            .checked_add(tags_len)
+            .ok_or(Error::InvalidFileSize)?;
+        let tags = data
+            .get(tags_start..tags_end)
+            .ok_or(Error::InvalidFileSize)?;
+        let mut raw_value_count: usize = 0;
+        let mut columnized_count: usize = 0;
+        for tag in tags {
+            match *tag & ROW_TAG_KIND_MASK {
+                kind if kind == RecordKind::RawValue as u8 => raw_value_count += 1,
+                kind if kind == RecordKind::RowV2Columns as u8 => columnized_count += 1,
+                _ => {}
+            }
+        }
+        let raw_value_offsets_len = raw_value_count
+            .checked_mul(raw_value_offset_width)
+            .ok_or(Error::InvalidFileSize)?;
+        let ranks_len = rank_count
+            .checked_mul(ROW_RANK_ENTRY_LEN)
+            .ok_or(Error::InvalidFileSize)?;
+        let row_area_len = key_ends_len
+            .checked_add(versions_len)
+            .and_then(|len| len.checked_add(tags_len))
+            .and_then(|len| len.checked_add(row_value_lengths_len))
+            .and_then(|len| len.checked_add(row_present_counts_len))
+            .and_then(|len| len.checked_add(raw_value_offsets_len))
+            .and_then(|len| len.checked_add(ranks_len))
+            .ok_or(Error::InvalidFileSize)?;
+        if offsets[1]
+            != offsets[0]
+                .checked_add(row_area_len)
+                .ok_or(Error::InvalidFileSize)?
+        {
+            return Err(invalid("row area has an invalid length"));
+        }
+        let user_meta_present = flags & HAS_USER_METAS_FLAG != 0;
+        let user_meta_has_arena = offsets[5] != offsets[6];
+        if user_meta_present != (user_meta_mode != USER_META_NONE)
+            || user_meta_has_arena != (user_meta_mode != USER_META_NONE)
+        {
+            return Err(invalid("user metadata flag and mode disagree"));
+        }
+        if (flags & HAS_OLD_VERSIONS_FLAG == 0) != (offsets[4] == offsets[5]) {
+            return Err(invalid("old-version flag and arena disagree"));
+        }
+        if (flags & HAS_BLOB_REFS_FLAG == 0) != (offsets[7] == offsets[8]) {
+            return Err(invalid("BlobRef flag and arena disagree"));
+        }
+        let mode_has_sections = offsets[1] != offsets[2] || offsets[2] != offsets[3];
+        if mode_has_sections != (flags & HAS_COLUMNS_FLAG != 0) {
+            return Err(invalid("column flag and directory/area disagree"));
+        }
+        let mode_section_1_len = offsets[2] - offsets[1];
+        let mode_section_2_len = offsets[3] - offsets[2];
+        let mut hybrid_row_area_len = 0;
+        match mode {
+            BlockMode::Raw => {
+                if mode_parameter != 0 || mode_has_sections {
+                    return Err(invalid("Raw block has a column area"));
+                }
+                if columnized_count != 0 {
+                    return Err(invalid("Raw block contains a columnized row"));
+                }
+            }
+            BlockMode::Hybrid => {
+                let row_end_width = mode_parameter & 0xff;
+                let column_count = mode_parameter >> 8;
+                let row_ends_len = row_count
+                    .checked_mul(row_end_width)
+                    .ok_or(Error::InvalidFileSize)?;
+                if !matches!(row_end_width, 0 | 2 | 4)
+                    || (column_count == 0 && row_end_width == 0)
+                    || column_count > u16::MAX as usize
+                    || column_count > mode_section_1_len.saturating_sub(row_ends_len) / 2
+                    || columnized_count == 0
+                    || flags & HAS_COLUMNS_FLAG == 0
+                    || row_ends_len > mode_section_1_len
+                    || (column_count == 0 && row_ends_len != mode_section_1_len)
+                {
+                    return Err(invalid("Hybrid row ends or column directory are invalid"));
+                }
+                if row_end_width != 0 {
+                    let (_, final_end) = read_end_range(
+                        &data[offsets[1]..offsets[1] + row_ends_len],
+                        row_count - 1,
+                        row_count,
+                        row_end_width,
+                        END_CHECKPOINT_STRIDE,
+                    )?;
+                    if final_end > mode_section_2_len
+                        || (column_count == 0 && final_end != mode_section_2_len)
+                    {
+                        return Err(invalid("Hybrid row area has unowned or out-of-range bytes"));
+                    }
+                    hybrid_row_area_len = final_end;
+                }
+            }
+        }
+        if offsets[8]
+            .checked_sub(offsets[7])
+            .ok_or(Error::InvalidFileSize)?
+            % BLOB_REF_WIRE_LEN
+            != 0
+        {
+            return Err(invalid("BlobRef arena has an invalid length"));
+        }
+        if offsets[5]
+            .checked_sub(offsets[4])
+            .ok_or(Error::InvalidFileSize)?
+            % VALUE_VERSION_LEN
+            != 0
+        {
+            return Err(invalid("old-version arena has an invalid length"));
+        }
+        if user_meta_mode == USER_META_FIXED {
+            let user_len = offsets[6]
+                .checked_sub(offsets[5])
+                .ok_or(Error::InvalidFileSize)?;
+            if user_len == 0 || user_len % row_count != 0 || user_len / row_count > u8::MAX as usize
+            {
+                return Err(invalid("fixed user metadata arena is invalid"));
+            }
+        } else if matches!(user_meta_mode, USER_META_OFFSETS16 | USER_META_OFFSETS32) {
+            let user_len = offsets[6]
+                .checked_sub(offsets[5])
+                .ok_or(Error::InvalidFileSize)?;
+            let offset_width = if user_meta_mode == USER_META_OFFSETS16 {
+                2
+            } else {
+                4
+            };
+            let offsets_len = row_count
+                .checked_mul(offset_width)
+                .ok_or(Error::InvalidFileSize)?;
+            if user_len < offsets_len {
+                return Err(invalid("user metadata offsets are truncated"));
+            }
+            let offset_end = offsets[5]
+                .checked_add(offsets_len)
+                .ok_or(Error::InvalidFileSize)?;
+            let offset_bytes = data
+                .get(offsets[5]..offset_end)
+                .ok_or(Error::InvalidFileSize)?;
+            // The final offset proves that the payload arena is fully owned.
+            // Each selected row validates its adjacent offset pair lazily.
+            let final_offset = read_packed_at(offset_bytes, row_count - 1, offset_width)? as usize;
+            if final_offset
+                != user_len
+                    .checked_sub(offsets_len)
+                    .ok_or(Error::InvalidFileSize)?
+            {
+                return Err(invalid("user metadata payload has unowned bytes"));
+            }
+        }
+        let key_ends = Section::new(
+            offsets[0],
+            offsets[0]
+                .checked_add(key_ends_len)
+                .ok_or(Error::InvalidFileSize)?,
+        );
+        let version_deltas = Section::new(
+            key_ends.end,
+            key_ends
+                .end
+                .checked_add(versions_len)
+                .ok_or(Error::InvalidFileSize)?,
+        );
+        let row_tags = Section::new(
+            version_deltas.end,
+            version_deltas
+                .end
+                .checked_add(tags_len)
+                .ok_or(Error::InvalidFileSize)?,
+        );
+        let row_value_lengths = Section::new(
+            row_tags.end,
+            row_tags
+                .end
+                .checked_add(row_value_lengths_len)
+                .ok_or(Error::InvalidFileSize)?,
+        );
+        let row_present_counts = Section::new(
+            row_value_lengths.end,
+            row_value_lengths
+                .end
+                .checked_add(row_present_counts_len)
+                .ok_or(Error::InvalidFileSize)?,
+        );
+        let raw_value_offsets = Section::new(
+            row_present_counts.end,
+            row_present_counts
+                .end
+                .checked_add(raw_value_offsets_len)
+                .ok_or(Error::InvalidFileSize)?,
+        );
+        let rank_checkpoints = Section::new(raw_value_offsets.end, offsets[1]);
+        let mut view = Self {
+            body,
+            column_directory: ColumnDirectory::default(),
+            row_count,
+            mode,
+            mode_parameter,
+            hybrid_row_area_len,
+            flags,
+            key_end_width,
+            fixed_key_suffix_len,
+            version_width,
+            raw_value_offset_width,
+            row_value_len_width,
+            row_present_count_width,
+            raw_value_count,
+            user_meta_mode,
+            version_base,
+            common_prefix: Section::new(HEADER_LEN, expected_row_area),
+            key_ends,
+            version_deltas,
+            raw_value_offsets,
+            row_tags,
+            row_value_lengths,
+            row_present_counts,
+            rank_checkpoints,
+            mode_section_1: Section::new(offsets[1], offsets[2]),
+            mode_section_2: Section::new(offsets[2], offsets[3]),
+            key_suffixes: Section::new(offsets[3], offsets[4]),
+            old_versions: Section::new(offsets[4], offsets[5]),
+            user_metas: Section::new(offsets[5], offsets[6]),
+            raw_values: Section::new(offsets[6], offsets[7]),
+            blob_refs: Section::new(offsets[7], offsets[8]),
+        };
+        view.validate_rank_checkpoint_extents()?;
+        view.validate_raw_value_extents()?;
+        if has_row_summaries {
+            for (row, tag) in view.row_tags.get(view.body()).iter().enumerate() {
+                if tag & ROW_TAG_KIND_MASK != RecordKind::RowV2Columns as u8
+                    && (read_byte_plane_packed_at(
+                        view.row_value_lengths.get(view.body()),
+                        row,
+                        row_count,
+                        row_value_len_width,
+                    )? != 0
+                        || read_byte_plane_packed_at(
+                            view.row_present_counts.get(view.body()),
+                            row,
+                            row_count,
+                            row_present_count_width,
+                        )? != 0)
+                {
+                    return Err(invalid("non-columnized row has a row summary"));
+                }
+            }
+        }
+        view.column_directory = view.decode_column_directory()?;
+        Ok(view)
+    }
+
+    fn body(&self) -> &[u8] {
+        self.body.chunk()
+    }
+
+    fn hybrid_column_count(&self) -> usize {
+        self.mode_parameter >> 8
+    }
+
+    fn hybrid_row_end_width(&self) -> usize {
+        self.mode_parameter & 0xff
+    }
+
+    fn has_implicit_columns(&self) -> bool {
+        self.mode == BlockMode::Hybrid && self.hybrid_column_count() != 0
+    }
+
+    fn has_row_records(&self) -> bool {
+        self.mode == BlockMode::Hybrid && self.hybrid_row_end_width() != 0
+    }
+
+    /// Returns the encoded body size retained by this parsed view.
+    pub(super) fn body_len(&self) -> usize {
+        self.body.len()
+    }
+
+    /// Returns the heap size of the immutable directory arrays.
+    pub(super) fn column_directory_memory_usage(&self) -> usize {
+        std::mem::size_of_val(&*self.column_directory.entries)
+            + std::mem::size_of_val(&*self.column_directory.ids)
+    }
+
+    /// Read the logical payload length and field count without decoding cells.
+    pub(super) fn row_summary(&self, entry: RowEntry) -> Result<RowSummary> {
+        if self.mode != BlockMode::Hybrid
+            || entry.kind != RecordKind::RowV2Columns
+            || entry.row >= self.row_count
+        {
+            return Err(invalid("row summary requires a columnized row"));
+        }
+        let logical_len = read_byte_plane_packed_at(
+            self.row_value_lengths.get(self.body()),
+            entry.row,
+            self.row_count,
+            self.row_value_len_width,
+        )? as usize;
+        let present_count = read_byte_plane_packed_at(
+            self.row_present_counts.get(self.body()),
+            entry.row,
+            self.row_count,
+            self.row_present_count_width,
+        )? as usize;
+        if !(ROW_V2_HEADER_LEN..=MAX_COLUMNIZED_INPUT_BYTES).contains(&logical_len)
+            || present_count > 2 * u16::MAX as usize
+            || present_count > logical_len - ROW_V2_HEADER_LEN
+        {
+            return Err(invalid("row summary is out of range"));
+        }
+        Ok(RowSummary {
+            logical_len,
+            present_count,
+        })
+    }
+
+    /// Clones the encoded body handle without copying its bytes.
+    pub(super) fn body_bytes(&self) -> Bytes {
+        self.body.clone()
+    }
+
+    pub(super) fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    #[cfg(test)]
+    pub(super) fn block_mode(&self) -> BlockMode {
+        self.mode
+    }
+
+    pub(super) fn common_prefix(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(self.common_prefix.get(self.body()))
+    }
+
+    fn key_range_unchecked(&self, row: usize) -> Result<(usize, usize)> {
+        if self.key_end_width == KEY_SUFFIX_FIXED {
+            if row >= self.row_count {
+                return Err(Error::InvalidFileSize);
+            }
+            // Open validated that the arena is exactly row_count * suffix width.
+            let start = row * self.fixed_key_suffix_len;
+            return Ok((start, start + self.fixed_key_suffix_len));
+        }
+        read_end_range(
+            self.key_ends.get(self.body()),
+            row,
+            self.row_count,
+            self.key_end_width,
+            END_CHECKPOINT_STRIDE,
+        )
+    }
+
+    fn key_length_or_checkpoint_at(&self, row: usize) -> Result<usize> {
+        usize::try_from(read_byte_plane_packed_at(
+            self.key_ends.get(self.body()),
+            row,
+            self.row_count,
+            self.key_end_width,
+        )?)
+        .map_err(|_| Error::InvalidFileSize)
+    }
+
+    fn raw_value_range_at(&self, ordinal: usize) -> Result<(usize, usize)> {
+        read_end_range(
+            self.raw_value_offsets.get(self.body()),
+            ordinal,
+            self.raw_value_count,
+            self.raw_value_offset_width,
+            END_CHECKPOINT_STRIDE,
+        )
+    }
+
+    fn row_tag_at(&self, row: usize) -> Result<u8> {
+        self.row_tags
+            .get(self.body())
+            .get(row)
+            .copied()
+            .ok_or(Error::InvalidFileSize)
+    }
+
+    fn row_rank_checkpoint(&self, checkpoint: usize) -> Result<(usize, usize, usize)> {
+        let start = checkpoint
+            .checked_mul(ROW_RANK_ENTRY_LEN)
+            .ok_or(Error::InvalidFileSize)?;
+        let end = start
+            .checked_add(ROW_RANK_ENTRY_LEN)
+            .ok_or(Error::InvalidFileSize)?;
+        let bytes = self
+            .rank_checkpoints
+            .get(self.body())
+            .get(start..end)
+            .ok_or(Error::InvalidFileSize)?;
+        Ok((
+            LittleEndian::read_u32(bytes) as usize,
+            LittleEndian::read_u32(&bytes[4..]) as usize,
+            LittleEndian::read_u32(&bytes[8..]) as usize,
+        ))
+    }
+
+    fn ranks_before(&self, row: usize) -> Result<(usize, usize, usize)> {
+        if row >= self.row_count {
+            return Err(Error::InvalidFileSize);
+        }
+        let checkpoint = row / RANK_CHECKPOINT_STRIDE;
+        let checkpoint_row = checkpoint
+            .checked_mul(RANK_CHECKPOINT_STRIDE)
+            .ok_or(Error::InvalidFileSize)?;
+        // Checkpoint integrity follows the outer block checksum. Random access
+        // scans only the selected stride instead of revalidating its preceding
+        // stride on every lookup.
+        let mut ranks = self.row_rank_checkpoint(checkpoint)?;
+        for current in checkpoint_row..row {
+            ranks = self.add_row_ranks(ranks, current)?;
+        }
+        Ok(ranks)
+    }
+
+    fn add_row_ranks(
+        &self,
+        mut ranks: (usize, usize, usize),
+        row: usize,
+    ) -> Result<(usize, usize, usize)> {
+        let tag = self.row_tag_at(row)?;
+        if tag & !ROW_TAG_KNOWN_BITS != 0 {
+            return Err(invalid("row tag has unknown bits"));
+        }
+        let kind = RecordKind::from_wire(tag & ROW_TAG_KIND_MASK)
+            .ok_or_else(|| invalid("unknown row kind"))?;
+        if kind == RecordKind::RawValue {
+            ranks.0 = ranks.0.checked_add(1).ok_or(Error::InvalidFileSize)?;
+        }
+        ranks.1 = ranks
+            .1
+            .checked_add(usize::from(kind == RecordKind::BlobRef))
+            .ok_or(Error::InvalidFileSize)?;
+        ranks.2 = ranks
+            .2
+            .checked_add(usize::from(tag & ROW_TAG_HAS_OLD_VERSION != 0))
+            .ok_or(Error::InvalidFileSize)?;
+        Ok(ranks)
+    }
+
+    fn validate_rank_checkpoint_extents(&self) -> Result<()> {
+        if !self
+            .rank_checkpoints
+            .len()
+            .is_multiple_of(ROW_RANK_ENTRY_LEN)
+        {
+            return Err(invalid("rank checkpoint arena has trailing bytes"));
+        }
+        let checkpoint_count = self.rank_checkpoints.len() / ROW_RANK_ENTRY_LEN;
+        let expected_count = self.row_count.div_ceil(RANK_CHECKPOINT_STRIDE);
+        if !self.old_versions.len().is_multiple_of(VALUE_VERSION_LEN) {
+            return Err(invalid("old-version arena has trailing bytes"));
+        }
+        if checkpoint_count != expected_count {
+            return Err(invalid("rank checkpoint count is invalid"));
+        }
+        if self.row_rank_checkpoint(0)? != (0, 0, 0) {
+            return Err(invalid("first rank checkpoint is not zero"));
+        }
+        Ok(())
+    }
+
+    fn validate_raw_value_extents(&self) -> Result<()> {
+        let raw_values_len = self.raw_values.len();
+        if self.raw_value_count == 0 {
+            return if raw_values_len == 0 {
+                Ok(())
+            } else {
+                Err(invalid("raw-value arena has unowned bytes"))
+            };
+        }
+        let (_, end) = self.raw_value_range_at(self.raw_value_count - 1)?;
+        if end != raw_values_len {
+            return Err(invalid("raw-value arena has unowned bytes"));
+        }
+        Ok(())
+    }
+
+    /// Locate one physical row without loading its payload or user metadata.
+    pub(super) fn row_entry(&self, row: usize) -> Result<RowEntry> {
+        if row >= self.row_count {
+            return Err(Error::InvalidFileSize);
+        }
+        let (key_start, key_end) = self.key_range_unchecked(row)?;
+        self.row_entry_with_key_range(row, key_start, key_end)
+    }
+
+    pub(super) fn next_row_entry(&self, entry: RowEntry) -> Result<RowEntry> {
+        let row = entry.row.checked_add(1).ok_or(Error::InvalidFileSize)?;
+        if row >= self.row_count {
+            return Err(Error::InvalidFileSize);
+        }
+        if self.key_end_width == KEY_SUFFIX_FIXED {
+            return self.row_entry(row);
+        }
+        let key_start = entry.key_end;
+        let length_or_checkpoint = self.key_length_or_checkpoint_at(row)?;
+        let key_end = if (row + 1).is_multiple_of(END_CHECKPOINT_STRIDE) {
+            length_or_checkpoint
+        } else {
+            key_start
+                .checked_add(length_or_checkpoint)
+                .ok_or(Error::InvalidFileSize)?
+        };
+        self.row_entry_with_key_range(row, key_start, key_end)
+    }
+
+    pub(super) fn previous_row_entry(&self, entry: RowEntry) -> Result<RowEntry> {
+        let row = entry.row.checked_sub(1).ok_or(Error::InvalidFileSize)?;
+        if self.key_end_width == KEY_SUFFIX_FIXED || (row + 1).is_multiple_of(END_CHECKPOINT_STRIDE)
+        {
+            // Fixed suffixes use direct arithmetic. A variable-length checkpoint
+            // stores its cumulative end, so it needs the bounded random decoder.
+            return self.row_entry(row);
+        }
+        let key_end = entry.key_start;
+        let key_start = key_end
+            .checked_sub(self.key_length_or_checkpoint_at(row)?)
+            .ok_or_else(|| invalid("key length exceeds its cumulative end"))?;
+        self.row_entry_with_key_range(row, key_start, key_end)
+    }
+
+    fn row_entry_with_key_range(
+        &self,
+        row: usize,
+        key_start: usize,
+        key_end: usize,
+    ) -> Result<RowEntry> {
+        if row >= self.row_count {
+            return Err(Error::InvalidFileSize);
+        }
+        if key_start > key_end || key_end > self.key_suffixes.len() {
+            return Err(invalid("key end stream is not monotonic"));
+        }
+        if row.checked_add(1).ok_or(Error::InvalidFileSize)? == self.row_count
+            && key_end != self.key_suffixes.len()
+        {
+            return Err(invalid("key suffix arena has unowned bytes"));
+        }
+        let tag = self.row_tag_at(row)?;
+        if tag & !ROW_TAG_KNOWN_BITS != 0 {
+            return Err(invalid("row tag has unknown bits"));
+        }
+        let kind = RecordKind::from_wire(tag & ROW_TAG_KIND_MASK)
+            .ok_or_else(|| invalid("unknown row kind"))?;
+        if self.has_row_records() && kind != RecordKind::RowV2Columns {
+            let (start, end) = self.sparse_row_range(row, None)?;
+            if start != end {
+                return Err(invalid("non-columnized row has a column record"));
+            }
+        }
+        let version_delta = read_byte_plane_packed_at(
+            self.version_deltas.get(self.body()),
+            row,
+            self.row_count,
+            self.version_width,
+        )?;
+        let version = self
+            .version_base
+            .checked_add(version_delta)
+            .ok_or_else(|| invalid("version delta overflows"))?;
+        let mut meta = 0;
+        if tag & ROW_TAG_HAS_OLD_VERSION != 0 {
+            meta |= BIT_HAS_OLD_VERSION;
+        }
+        match kind {
+            RecordKind::Tombstone => {
+                meta |= BIT_DELETE;
+            }
+            RecordKind::BlobRef => {
+                meta |= BIT_BLOB_REF;
+                if self.flags & HAS_BLOB_REFS_FLAG == 0 {
+                    return Err(invalid("BlobRef row has no BlobRef arena"));
+                }
+            }
+            RecordKind::RawValue => {}
+            RecordKind::RowV2Columns => {}
+        }
+        Ok(RowEntry {
+            row,
+            key_start,
+            key_end,
+            version,
+            meta,
+            kind,
+        })
+    }
+
+    fn key_suffix_at(&self, row: usize) -> Result<&[u8]> {
+        let (start, end) = self.key_range_unchecked(row)?;
+        if start > end || end > self.key_suffixes.len() {
+            return Err(invalid("key suffix range is invalid"));
+        }
+        self.key_suffixes
+            .get(self.body())
+            .get(start..end)
+            .ok_or(Error::InvalidFileSize)
+    }
+
+    fn decode_key_end_stride(
+        &self,
+        stride_start: usize,
+        stride_len: usize,
+        ends: &mut [usize; END_CHECKPOINT_STRIDE + 1],
+    ) -> Result<()> {
+        let stride_end = stride_start
+            .checked_add(stride_len)
+            .ok_or(Error::InvalidFileSize)?;
+        if stride_len == 0
+            || stride_len > END_CHECKPOINT_STRIDE
+            || !stride_start.is_multiple_of(END_CHECKPOINT_STRIDE)
+            || stride_end > self.row_count
+        {
+            return Err(Error::InvalidFileSize);
+        }
+
+        let bytes = self.key_ends.get(self.body());
+        let expected_len = self
+            .row_count
+            .checked_mul(self.key_end_width)
+            .ok_or(Error::InvalidFileSize)?;
+        if bytes.len() != expected_len {
+            return Err(Error::InvalidFileSize);
+        }
+
+        match self.key_end_width {
+            2 => {
+                let low = &bytes[..self.row_count];
+                let high = &bytes[self.row_count..];
+                self.fill_key_end_stride(stride_start, stride_len, ends, |row| {
+                    usize::from(low[row]) | (usize::from(high[row]) << 8)
+                })
+            }
+            4 => {
+                let plane_1 = self.row_count;
+                let plane_2 = plane_1 * 2;
+                let plane_3 = plane_1 * 3;
+                self.fill_key_end_stride(stride_start, stride_len, ends, |row| {
+                    usize::from(bytes[row])
+                        | (usize::from(bytes[plane_1 + row]) << 8)
+                        | (usize::from(bytes[plane_2 + row]) << 16)
+                        | (usize::from(bytes[plane_3 + row]) << 24)
+                })
+            }
+            _ => Err(invalid("unsupported key-end width")),
+        }
+    }
+
+    fn fill_key_end_stride(
+        &self,
+        stride_start: usize,
+        stride_len: usize,
+        ends: &mut [usize; END_CHECKPOINT_STRIDE + 1],
+        mut encoded_at: impl FnMut(usize) -> usize,
+    ) -> Result<()> {
+        ends[0] = if stride_start == 0 {
+            0
+        } else {
+            encoded_at(stride_start - 1)
+        };
+        for local_row in 0..stride_len {
+            let row = stride_start + local_row;
+            let encoded = encoded_at(row);
+            let end = if (row + 1).is_multiple_of(END_CHECKPOINT_STRIDE) {
+                encoded
+            } else {
+                ends[local_row]
+                    .checked_add(encoded)
+                    .ok_or(Error::InvalidFileSize)?
+            };
+            if end < ends[local_row] || end > self.key_suffixes.len() {
+                return Err(invalid("key end stream is not monotonic"));
+            }
+            ends[local_row + 1] = end;
+        }
+        Ok(())
+    }
+
+    /// Returns the first row whose key suffix is greater than or equal to
+    /// `target`.
+    ///
+    /// Fixed suffixes use direct offsets. Variable key ends use one cumulative
+    /// checkpoint per 64 rows. A conventional block-wide binary search would
+    /// rescan up to 63 lengths per probe. Locate the stride first, decode it
+    /// once, then binary-search its validated ranges.
+    pub(super) fn lower_bound_row(&self, target: &[u8]) -> Result<Option<RowEntry>> {
+        if self.key_end_width == KEY_SUFFIX_FIXED {
+            let mut left = 0;
+            let mut right = self.row_count;
+            while left < right {
+                let middle = left + (right - left) / 2;
+                if self.key_suffix_at(middle)? < target {
+                    left = middle + 1;
+                } else {
+                    right = middle;
+                }
+            }
+            return if left == self.row_count {
+                Ok(None)
+            } else {
+                self.row_entry(left).map(Some)
+            };
+        }
+        let stride_count = self.row_count.div_ceil(END_CHECKPOINT_STRIDE);
+        let mut left = 0usize;
+        let mut right = stride_count;
+        while left < right {
+            let middle = left + (right - left) / 2;
+            let row = middle
+                .checked_mul(END_CHECKPOINT_STRIDE)
+                .ok_or(Error::InvalidFileSize)?;
+            if self.key_suffix_at(row)? < target {
+                left = middle + 1;
+            } else {
+                right = middle;
+            }
+        }
+        if left == 0 {
+            return self.row_entry(0).map(Some);
+        }
+
+        let stride_start = (left - 1)
+            .checked_mul(END_CHECKPOINT_STRIDE)
+            .ok_or(Error::InvalidFileSize)?;
+        let stride_end = stride_start
+            .checked_add(END_CHECKPOINT_STRIDE)
+            .ok_or(Error::InvalidFileSize)?
+            .min(self.row_count);
+        let stride_len = stride_end
+            .checked_sub(stride_start)
+            .ok_or(Error::InvalidFileSize)?;
+        let mut ends = [0usize; END_CHECKPOINT_STRIDE + 1];
+        self.decode_key_end_stride(stride_start, stride_len, &mut ends)?;
+
+        let suffixes = self.key_suffixes.get(self.body());
+        let mut left = 0usize;
+        let mut right = stride_len;
+        while left < right {
+            let middle = left + (right - left) / 2;
+            let suffix = suffixes
+                .get(ends[middle]..ends[middle + 1])
+                .ok_or(Error::InvalidFileSize)?;
+            if suffix < target {
+                left = middle + 1;
+            } else {
+                right = middle;
+            }
+        }
+        if left == stride_len {
+            return if stride_end == self.row_count {
+                Ok(None)
+            } else {
+                self.row_entry(stride_end).map(Some)
+            };
+        }
+        let row = stride_start
+            .checked_add(left)
+            .ok_or(Error::InvalidFileSize)?;
+        self.row_entry_with_key_range(row, ends[left], ends[left + 1])
+            .map(Some)
+    }
+
+    pub(super) fn key_suffix_for_entry(&self, entry: RowEntry) -> Result<&[u8]> {
+        if entry.row >= self.row_count
+            || entry.key_start > entry.key_end
+            || entry.key_end > self.key_suffixes.len()
+        {
+            return Err(invalid("key suffix range is invalid"));
+        }
+        self.key_suffixes
+            .get(self.body())
+            .get(entry.key_start..entry.key_end)
+            .ok_or(Error::InvalidFileSize)
+    }
+
+    pub(super) fn user_meta_for_entry(&self, entry: RowEntry) -> Result<&[u8]> {
+        let bytes = self.user_metas.get(self.body());
+        match self.user_meta_mode {
+            USER_META_NONE => Ok(&bytes[..0]),
+            USER_META_FIXED => {
+                if !bytes.len().is_multiple_of(self.row_count) {
+                    return Err(invalid("fixed user metadata arena is misaligned"));
+                }
+                let width = bytes.len() / self.row_count;
+                if width == 0 || width > u8::MAX as usize {
+                    return Err(invalid("fixed user metadata width is invalid"));
+                }
+                let start = entry.row.checked_mul(width).ok_or(Error::InvalidFileSize)?;
+                let end = start.checked_add(width).ok_or(Error::InvalidFileSize)?;
+                bytes.get(start..end).ok_or(Error::InvalidFileSize)
+            }
+            USER_META_OFFSETS16 | USER_META_OFFSETS32 => {
+                let offset_width = if self.user_meta_mode == USER_META_OFFSETS16 {
+                    2
+                } else {
+                    4
+                };
+                let offsets_len = self
+                    .row_count
+                    .checked_mul(offset_width)
+                    .ok_or(Error::InvalidFileSize)?;
+                let offsets = bytes
+                    .get(..offsets_len)
+                    .ok_or_else(|| invalid("user metadata offsets are truncated"))?;
+                let values = &bytes[offsets_len..];
+                let end = read_packed_at(offsets, entry.row, offset_width)? as usize;
+                let start = if entry.row == 0 {
+                    0
+                } else {
+                    read_packed_at(offsets, entry.row - 1, offset_width)? as usize
+                };
+                if start > end
+                    || end > values.len()
+                    || end.checked_sub(start).ok_or(Error::InvalidFileSize)? > u8::MAX as usize
+                {
+                    return Err(invalid("user metadata range is invalid"));
+                }
+                Ok(&values[start..end])
+            }
+            _ => Err(invalid("unknown user metadata mode")),
+        }
+    }
+
+    pub(super) fn old_version_for_entry(&self, entry: RowEntry) -> Result<Option<u64>> {
+        if entry.meta & BIT_HAS_OLD_VERSION == 0 {
+            return Ok(None);
+        }
+        let ordinal = self.ranks_before(entry.row)?.2;
+        let start = ordinal
+            .checked_mul(VALUE_VERSION_LEN)
+            .ok_or(Error::InvalidFileSize)?;
+        let end = start
+            .checked_add(VALUE_VERSION_LEN)
+            .ok_or(Error::InvalidFileSize)?;
+        let version = LittleEndian::read_u64(
+            self.old_versions
+                .get(self.body())
+                .get(start..end)
+                .ok_or_else(|| invalid("old-version arena is truncated"))?,
+        );
+        if version == 0 {
+            return Err(invalid("old-version link is zero"));
+        }
+        Ok(Some(version))
+    }
+
+    pub(super) fn raw_value(&self, entry: RowEntry) -> Result<&[u8]> {
+        if entry.kind != RecordKind::RawValue {
+            return Err(invalid("raw value access requires a raw-value row"));
+        }
+        let ordinal = self.ranks_before(entry.row)?.0;
+        let (start, end) = self.raw_value_range_at(ordinal)?;
+        self.raw_values
+            .get(self.body())
+            .get(start..end)
+            .ok_or_else(|| invalid("raw value is out of range"))
+    }
+
+    pub(super) fn blob_ref(&self, entry: RowEntry) -> Result<&[u8]> {
+        if entry.kind != RecordKind::BlobRef {
+            return Err(invalid("BlobRef access requires a BlobRef row"));
+        }
+        let ordinal = self.ranks_before(entry.row)?.1;
+        let start = ordinal
+            .checked_mul(BLOB_REF_WIRE_LEN)
+            .ok_or(Error::InvalidFileSize)?;
+        let end = start
+            .checked_add(BLOB_REF_WIRE_LEN)
+            .ok_or(Error::InvalidFileSize)?;
+        self.blob_refs
+            .get(self.body())
+            .get(start..end)
+            .ok_or_else(|| invalid("BlobRef ordinal is out of range"))
+    }
+
+    fn sparse_row_range(&self, row: usize, previous_end: Option<usize>) -> Result<(usize, usize)> {
+        let row_end_width = self.hybrid_row_end_width();
+        let row_ends_len = self
+            .row_count
+            .checked_mul(row_end_width)
+            .ok_or(Error::InvalidFileSize)?;
+        let row_ends = self
+            .mode_section_1
+            .get(self.body())
+            .get(..row_ends_len)
+            .ok_or(Error::InvalidFileSize)?;
+        let (start, end) = if let Some(start) = previous_end {
+            let encoded = usize::try_from(read_byte_plane_packed_at(
+                row_ends,
+                row,
+                self.row_count,
+                row_end_width,
+            )?)
+            .map_err(|_| Error::InvalidFileSize)?;
+            let end = if (row + 1).is_multiple_of(END_CHECKPOINT_STRIDE) {
+                if encoded < start {
+                    return Err(invalid("end checkpoint precedes its values"));
+                }
+                encoded
+            } else {
+                start.checked_add(encoded).ok_or(Error::InvalidFileSize)?
+            };
+            (start, end)
+        } else {
+            read_end_range(
+                row_ends,
+                row,
+                self.row_count,
+                row_end_width,
+                END_CHECKPOINT_STRIDE,
+            )?
+        };
+        if end > self.hybrid_row_area_len {
+            return Err(invalid("column row range is invalid"));
+        }
+        Ok((start, end))
+    }
+
+    fn column_directory_entry(
+        &self,
+        cursor: &mut usize,
+        previous_id: u32,
+        area_cursor: &mut usize,
+    ) -> Result<(u32, ColumnDirectoryEntry)> {
+        let directory = self.mode_section_1.get(self.body());
+        let entries_end = directory.len();
+        if *cursor >= entries_end {
+            return Err(invalid("column directory cursor is out of range"));
+        }
+        let entry_start = *cursor;
+        let delta = decode_var_u32(directory, cursor)?;
+        let id = previous_id
+            .checked_add(delta)
+            .ok_or_else(|| invalid("column id delta overflows"))?;
+        if delta == 0 || id == 0 {
+            return Err(invalid("column id delta is zero"));
+        }
+        let tag = *directory
+            .get(*cursor)
+            .ok_or_else(|| invalid("column tag is truncated"))?;
+        *cursor += 1;
+        let state_encoding = RowV2ColumnStateEncoding::from_wire(tag & COLUMN_STATE_MASK)
+            .ok_or_else(|| invalid("unknown column state encoding"))?;
+        let value_encoding =
+            RowV2ColumnValueEncoding::from_wire((tag & COLUMN_VALUE_MASK) >> COLUMN_VALUE_SHIFT)
+                .ok_or_else(|| invalid("unknown column value encoding"))?;
+        let value_count = if state_encoding.has_ranks() {
+            decode_var_u32(directory, cursor)? as usize
+        } else if state_encoding == RowV2ColumnStateEncoding::AllValue {
+            self.row_count
+        } else {
+            0
+        };
+        let aux = if tag & COLUMN_HAS_AUX != 0 {
+            decode_var_u32(directory, cursor)?
+        } else {
+            0
+        };
+        let state_start = if state_encoding.bitmap_count() == 0 {
+            0
+        } else {
+            let start = *area_cursor;
+            let state_len = self.row_count.div_ceil(8) * state_encoding.bitmap_count();
+            // The rank at row zero is implicit. NULL-only bitmaps have no ranks.
+            let rank_len = if state_encoding.has_ranks() {
+                column_rank_bytes(self.row_count)
+            } else {
+                0
+            };
+            *area_cursor = area_cursor
+                .checked_add(state_len)
+                .and_then(|end| end.checked_add(rank_len))
+                .ok_or(Error::InvalidFileSize)?;
+            self.mode_section_2
+                .start
+                .checked_add(start)
+                .ok_or(Error::InvalidFileSize)?
+        };
+        let inline = tag & COLUMN_INLINE_VALUE != 0;
+        if inline && value_count == 0 {
+            return Err(invalid("empty column cannot carry inline data"));
+        }
+        let (value_start, value_len) = if value_count == 0 {
+            (0, 0)
+        } else if inline {
+            let len = decode_var_u32(directory, cursor)? as usize;
+            let start = *cursor;
+            let end = start.checked_add(len).ok_or(Error::InvalidFileSize)?;
+            if end > entries_end {
+                return Err(invalid("inline column value is truncated"));
+            }
+            *cursor = end;
+            (
+                self.mode_section_1
+                    .start
+                    .checked_add(start)
+                    .ok_or(Error::InvalidFileSize)?,
+                len,
+            )
+        } else {
+            let start = *area_cursor;
+            let len = if value_encoding == RowV2ColumnValueEncoding::FixedWidth {
+                (aux as usize)
+                    .checked_mul(value_count)
+                    .ok_or(Error::InvalidFileSize)?
+            } else {
+                decode_var_u32(directory, cursor)? as usize
+            };
+            *area_cursor = area_cursor.checked_add(len).ok_or(Error::InvalidFileSize)?;
+            (
+                self.mode_section_2
+                    .start
+                    .checked_add(start)
+                    .ok_or(Error::InvalidFileSize)?,
+                len,
+            )
+        };
+        if *cursor > entries_end || *cursor <= entry_start {
+            return Err(invalid("column directory entry is invalid"));
+        }
+        if *area_cursor > self.mode_section_2.len() {
+            return Err(invalid("column area reference is out of range"));
+        }
+        if (value_count == 0) != (value_encoding == RowV2ColumnValueEncoding::NoValues) {
+            return Err(invalid("column value count and encoding disagree"));
+        }
+        if value_count > self.row_count {
+            return Err(invalid("column value count exceeds block rows"));
+        }
+        if value_encoding == RowV2ColumnValueEncoding::FixedWidth && aux == 0 {
+            return Err(invalid("fixed-width column has zero width"));
+        }
+        if value_encoding != RowV2ColumnValueEncoding::FixedWidth && aux != 0 {
+            return Err(invalid("column encoding has unexpected auxiliary data"));
+        }
+        if inline && value_encoding != RowV2ColumnValueEncoding::Constant {
+            return Err(invalid("only constant values may be inline"));
+        }
+        let value_len_or_width = if value_encoding == RowV2ColumnValueEncoding::FixedWidth {
+            aux
+        } else {
+            u32::try_from(value_len).map_err(|_| Error::InvalidFileSize)?
+        };
+        Ok((
+            id,
+            ColumnDirectoryEntry {
+                state_start: u32::try_from(state_start).map_err(|_| Error::InvalidFileSize)?,
+                value_start: u32::try_from(value_start).map_err(|_| Error::InvalidFileSize)?,
+                value_len_or_width,
+                value_count: u16::try_from(value_count).map_err(|_| Error::InvalidFileSize)?,
+                state_encoding,
+                value_encoding,
+            },
+        ))
+    }
+
+    fn decode_column_directory(&self) -> Result<ColumnDirectory> {
+        let column_count = self.hybrid_column_count();
+        let mut entries = Vec::with_capacity(column_count);
+        let mut ids = Vec::with_capacity(column_count);
+        // The row-end stream and inline records precede the column data.
+        // Open already checked both extents, including the zero-width case.
+        let mut cursor = self.row_count * self.hybrid_row_end_width();
+        let mut area_cursor = self.hybrid_row_area_len;
+        let mut previous_id = 0u32;
+        for _ in 0..column_count {
+            let (id, column) =
+                self.column_directory_entry(&mut cursor, previous_id, &mut area_cursor)?;
+            previous_id = id;
+            ids.push(id);
+            entries.push(column);
+        }
+        if cursor != self.mode_section_1.len() || area_cursor != self.mode_section_2.len() {
+            return Err(invalid("column entries do not consume their block ranges"));
+        }
+        Ok(ColumnDirectory {
+            ids: ids.into_boxed_slice(),
+            entries: entries.into_boxed_slice(),
+        })
+    }
+
+    fn column_rank_checkpoint(&self, ranks_start: usize, checkpoint: usize) -> Result<usize> {
+        let rank_count = self.row_count.div_ceil(RANK_CHECKPOINT_STRIDE);
+        if checkpoint >= rank_count {
+            return Err(Error::InvalidFileSize);
+        }
+        if checkpoint == 0 {
+            return Ok(0);
+        }
+        let start = ranks_start + (checkpoint - 1) * COLUMN_RANK_ENTRY_LEN;
+        let entry = self
+            .body()
+            .get(start..start + COLUMN_RANK_ENTRY_LEN)
+            .ok_or_else(invalid_file_size)?;
+        Ok(usize::from(LittleEndian::read_u16(entry)))
+    }
+
+    /// Decode one state and return the first bitmap for rank calculation.
+    /// A second bitmap is only present when all three states occur.
+    // Keep the single-bit lookup inside the per-field scan loop. Returning
+    // a Result containing a slice out of line spills it on every column.
+    #[inline(always)]
+    fn bitmap_state(
+        &self,
+        column: &ColumnDirectoryEntry,
+        row: usize,
+    ) -> Result<(RowV2CellState, &[u8])> {
+        use RowV2ColumnStateEncoding::*;
+
+        let bitmap_bytes = self.row_count.div_ceil(8);
+        let start = column.state_start as usize;
+        let end = start + bitmap_bytes;
+        let bits = self.body().get(start..end).ok_or_else(invalid_file_size)?;
+        let bit = 1u8 << (row % 8);
+        let set = bits[row / 8] & bit != 0;
+        let state = match column.state_encoding {
+            ValueOrNull => {
+                if set {
+                    RowV2CellState::Value
+                } else {
+                    RowV2CellState::Null
+                }
+            }
+            ValueOrAbsent => {
+                if set {
+                    RowV2CellState::Value
+                } else {
+                    RowV2CellState::Absent
+                }
+            }
+            NullOrAbsent => {
+                if set {
+                    RowV2CellState::Null
+                } else {
+                    RowV2CellState::Absent
+                }
+            }
+            Bitmaps => {
+                let null_bits = self
+                    .body()
+                    .get(end..end + bitmap_bytes)
+                    .ok_or_else(invalid_file_size)?;
+                let null = null_bits[row / 8] & bit != 0;
+                match (set, null) {
+                    (true, false) => RowV2CellState::Value,
+                    (false, true) => RowV2CellState::Null,
+                    (false, false) => RowV2CellState::Absent,
+                    (true, true) => return Err(invalid("column value and null bitmaps overlap")),
+                }
+            }
+            AllValue | AllNull => unreachable!("uniform columns have no bitmap"),
+        };
+        Ok((state, bits))
+    }
+
+    #[inline]
+    fn state_and_rank(
+        &self,
+        column: &ColumnDirectoryEntry,
+        local_row: usize,
+    ) -> Result<(RowV2CellState, usize)> {
+        if local_row >= self.row_count {
+            return Err(invalid("column row is out of range"));
+        }
+        match column.state_encoding {
+            RowV2ColumnStateEncoding::AllValue => Ok((RowV2CellState::Value, local_row)),
+            RowV2ColumnStateEncoding::AllNull => Ok((RowV2CellState::Null, 0)),
+            encoding => {
+                let (state, value_bits) = self.bitmap_state(column, local_row)?;
+                if encoding == RowV2ColumnStateEncoding::NullOrAbsent {
+                    return Ok((state, 0));
+                }
+                let checkpoint = local_row / RANK_CHECKPOINT_STRIDE;
+                let chunk_start = checkpoint * RANK_CHECKPOINT_STRIDE;
+                // The outer block checksum owns checkpoint integrity. Decode
+                // the selected checkpoint and count only values preceding the
+                // selected row within this stride.
+                let ranks_start =
+                    column.state_start as usize + value_bits.len() * encoding.bitmap_count();
+                let base = self.column_rank_checkpoint(ranks_start, checkpoint)?;
+                let start_byte = chunk_start / 8;
+                let end_byte = local_row / 8;
+                let mut preceding = value_bits[start_byte..end_byte]
+                    .iter()
+                    .map(|byte| byte.count_ones() as usize)
+                    .sum::<usize>();
+                if !local_row.is_multiple_of(8) {
+                    let mask = (1u8 << (local_row % 8)) - 1;
+                    preceding += (value_bits[end_byte] & mask).count_ones() as usize;
+                }
+                let rank = base.checked_add(preceding).ok_or_else(invalid_file_size)?;
+                if (state == RowV2CellState::Value && rank >= column.value_count())
+                    || rank > column.value_count()
+                {
+                    return Err(invalid("column rank exceeds value count"));
+                }
+                Ok((state, rank))
+            }
+        }
+    }
+
+    fn forward_state_and_rank(
+        &self,
+        column: &ColumnDirectoryEntry,
+        local_row: usize,
+        cursor: ForwardColumnCursor,
+    ) -> Result<(RowV2CellState, usize)> {
+        if local_row >= self.row_count {
+            return Err(invalid("column row is out of range"));
+        }
+        let state = match column.state_encoding {
+            RowV2ColumnStateEncoding::AllValue => {
+                if cursor.rank != local_row {
+                    return Err(invalid("all-value column rank is inconsistent"));
+                }
+                RowV2CellState::Value
+            }
+            RowV2ColumnStateEncoding::AllNull => {
+                if cursor.rank != 0 {
+                    return Err(invalid("all-null column has a value rank"));
+                }
+                RowV2CellState::Null
+            }
+            _ => self.bitmap_state(column, local_row)?.0,
+        };
+        if (state == RowV2CellState::Value && cursor.rank >= column.value_count())
+            || cursor.rank > column.value_count()
+        {
+            return Err(invalid("column rank exceeds value count"));
+        }
+        Ok((state, cursor.rank))
+    }
+
+    fn column_value_bytes(&self, column: &ColumnDirectoryEntry) -> Result<(&[u8], usize)> {
+        let start = column.value_start as usize;
+        let bytes = self
+            .body()
+            .get(start..start + column.value_len())
+            .ok_or_else(invalid_file_size)?;
+        Ok((bytes, start))
+    }
+
+    fn variable_end_before(&self, column: &ColumnDirectoryEntry, rank: usize) -> Result<usize> {
+        let width = match column.value_encoding {
+            RowV2ColumnValueEncoding::Offset16 => 2,
+            RowV2ColumnValueEncoding::Offset32 => 4,
+            _ => return Ok(0),
+        };
+        if rank == 0 {
+            return Ok(0);
+        }
+        let (bytes, _) = self.column_value_bytes(column)?;
+        // Decoded column counts fit u16; offset words are two or four bytes.
+        let offsets_len = column.value_count() * width;
+        let offsets = bytes
+            .get(..offsets_len)
+            .ok_or_else(|| invalid("column offsets are truncated"))?;
+        usize::try_from(read_byte_plane_packed_at(
+            offsets,
+            rank - 1,
+            column.value_count(),
+            width,
+        )?)
+        .map_err(|_| Error::InvalidFileSize)
+    }
+
+    fn column_value(
+        &self,
+        column: &ColumnDirectoryEntry,
+        rank: usize,
+        variable_start: usize,
+    ) -> Result<(MaterializedValue, usize)> {
+        let (bytes, body_start) = self.column_value_bytes(column)?;
+        let (local, variable_end) = match column.value_encoding {
+            RowV2ColumnValueEncoding::NoValues => {
+                return Err(invalid("NoValues column has a value state"));
+            }
+            RowV2ColumnValueEncoding::FixedWidth => {
+                let width = column.value_len_or_width as usize;
+                if rank >= column.value_count() {
+                    return Err(invalid("column value rank is out of range"));
+                }
+                if width > 1 {
+                    return Ok((
+                        MaterializedValue::BytePlane {
+                            start: body_start,
+                            rank,
+                            count: column.value_count(),
+                            width,
+                        },
+                        variable_start,
+                    ));
+                }
+                let start = rank * width;
+                ((start, start + width), variable_start)
+            }
+            RowV2ColumnValueEncoding::Constant => {
+                if rank >= column.value_count() {
+                    return Err(invalid("constant column payload is invalid"));
+                }
+                ((0, bytes.len()), variable_start)
+            }
+            RowV2ColumnValueEncoding::Offset16 | RowV2ColumnValueEncoding::Offset32 => {
+                let width = if column.value_encoding == RowV2ColumnValueEncoding::Offset16 {
+                    2
+                } else {
+                    4
+                };
+                let offsets_len = column.value_count() * width;
+                let offsets = bytes
+                    .get(..offsets_len)
+                    .ok_or_else(|| invalid("column offsets are truncated"))?;
+                let values = &bytes[offsets_len..];
+                let end = read_column_value_end(
+                    offsets,
+                    rank,
+                    column.value_count(),
+                    width,
+                    variable_start,
+                    values.len(),
+                )?;
+                ((offsets_len + variable_start, offsets_len + end), end)
+            }
+            RowV2ColumnValueEncoding::Dictionary => (
+                decode_dictionary_value_range(bytes, column.value_count(), rank)?,
+                variable_start,
+            ),
+        };
+        Ok((
+            MaterializedValue::Contiguous {
+                start: body_start + local.0,
+                end: body_start + local.1,
+            },
+            variable_end,
+        ))
+    }
+
+    /// Rebuild canonical RowV2 bytes once for the current iterator position.
+    pub(super) fn materialize_row_for_entry(
+        &self,
+        entry: RowEntry,
+        buffer: &mut RowV2MaterializationBuffer,
+    ) -> Result<()> {
+        let layout = self.prepare_row_for_entry(entry, buffer)?;
+        if buffer.is_materialized() {
+            return Ok(());
+        }
+        let result = (|| {
+            if buffer.value.len() < layout.encoded_len {
+                buffer.value.resize(layout.encoded_len, 0);
+            }
+            Self::encode_collected_row(
+                &layout,
+                &mut buffer.value[..layout.encoded_len],
+                &buffer.cells,
+                self.body(),
+            )?;
+            buffer.value_len = layout.encoded_len;
+            buffer.state = RowMaterializationState::Materialized {
+                row: entry.row,
+                layout,
+            };
+            #[cfg(test)]
+            {
+                buffer.encodings += 1;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            buffer.invalidate_column_cache();
+        }
+        result
+    }
+
+    fn prepare_row_for_entry(
+        &self,
+        entry: RowEntry,
+        buffer: &mut RowV2MaterializationBuffer,
+    ) -> Result<RowV2Layout> {
+        if let Some(layout) = buffer.prepared_layout_for(entry.row) {
+            return Ok(layout);
+        }
+        buffer.clear_current_row();
+        let result = (|| {
+            let layout = self.collect_row_v2_for_entry(entry, buffer)?;
+            let summary = self.row_summary(entry)?;
+            if layout.encoded_len != summary.logical_len
+                || buffer.cells.len() != summary.present_count
+            {
+                return Err(invalid("row summary differs from reconstructed RowV2"));
+            }
+            if self.has_implicit_columns() {
+                buffer.commit_column_cache(self.column_directory.entries.len())?;
+            }
+            buffer.reusable_row = Some(entry.row + 1);
+            buffer.state = RowMaterializationState::Prepared {
+                row: entry.row,
+                layout,
+            };
+            #[cfg(test)]
+            {
+                buffer.preparations += 1;
+            }
+            Ok(layout)
+        })();
+        if result.is_err() {
+            buffer.invalidate_column_cache();
+        }
+        result
+    }
+
+    /// Write the preamble and RowV2 directly into the point read output.
+    pub(super) fn encode_value_for_point_get(
+        &self,
+        entry: RowEntry,
+        user_meta: &[u8],
+        output: &mut Vec<u8>,
+        buffer: &mut RowV2MaterializationBuffer,
+    ) -> Result<()> {
+        let result = (|| {
+            let layout = self.prepare_row_for_entry(entry, buffer)?;
+            let payload = Value::prepare_encoded_value(
+                output,
+                entry.meta,
+                entry.version,
+                user_meta,
+                layout.encoded_len,
+            );
+            Self::encode_collected_row(&layout, payload, &buffer.cells, self.body())?;
+            #[cfg(test)]
+            {
+                buffer.encodings += 1;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            buffer.invalidate_column_cache();
+        }
+        result
+    }
+
+    fn collect_row_v2_for_entry(
+        &self,
+        entry: RowEntry,
+        buffer: &mut RowV2MaterializationBuffer,
+    ) -> Result<RowV2Layout> {
+        if entry.kind != RecordKind::RowV2Columns {
+            return Err(invalid("column access requires a columnized RowV2 row"));
+        }
+        match self.mode {
+            BlockMode::Raw => Err(invalid("Raw block contains a columnized row")),
+            BlockMode::Hybrid if self.has_implicit_columns() => {
+                self.collect_implicit_row_for_entry(entry, buffer)
+            }
+            BlockMode::Hybrid => self.collect_sparse_row_for_entry(entry, buffer),
+        }
+    }
+
+    fn collect_implicit_row_for_entry(
+        &self,
+        entry: RowEntry,
+        buffer: &mut RowV2MaterializationBuffer,
+    ) -> Result<RowV2Layout> {
+        let use_forward_cursors = buffer.reusable_row == Some(entry.row);
+        let (mut row_cursor, row_record_end) = if self.has_row_records() {
+            let (cursor, end) =
+                self.sparse_row_cursor(entry.row, buffer.previous_end_for(entry.row))?;
+            (cursor, Some(end))
+        } else {
+            (SparseRowCursor::default(), None)
+        };
+        let directory = &self.column_directory;
+        buffer.row_record_end = row_record_end;
+        buffer.cells.clear();
+        buffer.pending_column_cursors.clear();
+        buffer
+            .pending_column_cursors
+            .reserve(directory.entries.len().min(64));
+        // Grow row-cell scratch as fields are found; a sparse point read need
+        // not reserve one materialized cell for every column in the block.
+        buffer.cells.reserve(directory.entries.len().min(64));
+        let mut row_layout = RowV2LayoutBuilder::default();
+        let mut row_cell = row_cursor.next_cell()?;
+        for (index, (&id, column)) in directory
+            .ids
+            .iter()
+            .zip(directory.entries.iter())
+            .enumerate()
+        {
+            while let Some(cell) = row_cell {
+                if cell.id >= id {
+                    break;
+                }
+                row_layout.add(cell)?;
+                buffer.cells.push(cell);
+                row_cell = row_cursor.next_cell()?;
+            }
+            if row_cell.is_some_and(|cell| cell.id == id) {
+                return Err(invalid("row record duplicates an implicit column"));
+            }
+            let (state, rank, mut next_cursor) = if use_forward_cursors {
+                let cursor = *buffer
+                    .column_cursors
+                    .get(index)
+                    .ok_or_else(invalid_file_size)?;
+                let (state, rank) = self.forward_state_and_rank(column, entry.row, cursor)?;
+                (state, rank, cursor)
+            } else {
+                let (state, rank) = self.state_and_rank(column, entry.row)?;
+                let cursor = ForwardColumnCursor {
+                    rank,
+                    variable_end: self.variable_end_before(column, rank)?,
+                };
+                (state, rank, cursor)
+            };
+            if state == RowV2CellState::Absent {
+                buffer.pending_column_cursors.push(next_cursor);
+                continue;
+            }
+            let value = if state == RowV2CellState::Value {
+                let (value, variable_end) =
+                    self.column_value(column, rank, next_cursor.variable_end)?;
+                next_cursor.rank += 1;
+                next_cursor.variable_end = variable_end;
+                value
+            } else {
+                MaterializedValue::None
+            };
+            buffer.pending_column_cursors.push(next_cursor);
+            let cell = MaterializedCell { id, state, value };
+            row_layout.add(cell)?;
+            buffer.cells.push(cell);
+        }
+        while let Some(cell) = row_cell {
+            row_layout.add(cell)?;
+            buffer.cells.push(cell);
+            row_cell = row_cursor.next_cell()?;
+        }
+        row_layout.finish()
+    }
+
+    fn collect_sparse_row_for_entry(
+        &self,
+        entry: RowEntry,
+        buffer: &mut RowV2MaterializationBuffer,
+    ) -> Result<RowV2Layout> {
+        let (mut cursor, end) =
+            self.sparse_row_cursor(entry.row, buffer.previous_end_for(entry.row))?;
+        buffer.cells.clear();
+        buffer.cells.reserve(cursor.remaining.min(64));
+        let mut row_layout = RowV2LayoutBuilder::default();
+        while let Some(cell) = cursor.next_cell()? {
+            row_layout.add(cell)?;
+            buffer.cells.push(cell);
+        }
+        buffer.row_record_end = Some(end);
+        row_layout.finish()
+    }
+
+    fn sparse_row_cursor(
+        &self,
+        row: usize,
+        previous_end: Option<usize>,
+    ) -> Result<(SparseRowCursor<'_>, usize)> {
+        let (start, end) = self.sparse_row_range(row, previous_end)?;
+        if start == end {
+            return Err(invalid("columnized row has no row record"));
+        }
+        let area = self.mode_section_2.get(self.body());
+        let record = area
+            .get(start..end)
+            .ok_or_else(|| invalid("row record range is invalid"))?;
+        let body_start = self
+            .mode_section_2
+            .start
+            .checked_add(start)
+            .ok_or(Error::InvalidFileSize)?;
+        Ok((SparseRowCursor::new(record, body_start)?, end))
+    }
+
+    fn encode_collected_row(
+        layout: &RowV2Layout,
+        output: &mut [u8],
+        cells: &[MaterializedCell],
+        body: &[u8],
+    ) -> Result<()> {
+        let mut writer = RowV2OutputWriter::new(*layout, output)?;
+        for &cell in cells {
+            writer.write_cell(cell, body)?;
+        }
+        writer.finish()
+    }
+}
+
+fn write_width(output: &mut [u8], offset: usize, value: u32, width: usize) -> Result<()> {
+    let end = offset.checked_add(width).ok_or_else(invalid_file_size)?;
+    let target = output.get_mut(offset..end).ok_or_else(invalid_file_size)?;
+    match width {
+        1 => target[0] = u8::try_from(value).map_err(|_| Error::InvalidFileSize)?,
+        2 => LittleEndian::write_u16(
+            target,
+            u16::try_from(value).map_err(|_| Error::InvalidFileSize)?,
+        ),
+        4 => LittleEndian::write_u32(target, value),
+        _ => return Err(invalid("unsupported RowV2 output width")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "tests/split_columns_block_codec.rs"]
+mod tests;
