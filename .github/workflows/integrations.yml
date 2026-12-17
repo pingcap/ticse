@@ -22,8 +22,8 @@ jobs:
       EXTRA_CARGO_ARGS: --no-run
       CARGO_UNSTABLE_SPARSE_REGISTRY: true
     steps:
-      - uses: actions/checkout@v3
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           # cannot use the latest version due to the old rust-toolchain.
           tool: nextest@0.9.79
@@ -36,7 +36,7 @@ jobs:
           TOKEN: ${{ secrets.GIT_ACTION_BOT }}
         run: git config --global url."https://${TOKEN}@github.com/".insteadOf "https://github.com/"
       - name: Install `rust` toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly-2023-12-10
       - name: Set crates.io mirror # https://developer.aliyun.com/mirror/crates.io-index
@@ -56,7 +56,7 @@ jobs:
           make test-cloud-engine-integration-with-nextest
       - name: Upload log on error
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: run.log
           path: ${{ runner.temp }}/run.log
