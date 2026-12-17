@@ -51,11 +51,11 @@ name = "tikv"
 anyhow = { workspace = true }
 api_version = { workspace = true }
 arc-swap = { workspace = true }
-async-stream = { workspace = true }
 async-trait = { workspace = true }
 backtrace = { workspace = true }
 bigdecimal = { workspace = true }
 bincode = { workspace = true }
+bitflags = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
 case_macros = { workspace = true }
@@ -156,6 +156,7 @@ slog = { workspace = true }
 slog-global = { workspace = true }
 smallvec = { workspace = true }
 sst_importer = { workspace = true }
+static_assertions = { workspace = true }
 strum = { version = "0.20", features = ["derive"] }
 sync_wrapper = { workspace = true }
 tempfile = { workspace = true }
@@ -205,7 +206,7 @@ zipf = { workspace = true }
 [[bench]]
 name = "yatp_fair_pool"
 path = "components/tikv_util/benches/yatp_fair_pool/mod.rs"
-test = true
+test = false
 
 [patch.crates-io]
 # Keep grpcio 0.10.4 on C-core 1.44 with the memory reclaimer fix.
@@ -272,6 +273,7 @@ members = [
     "components/codec",
     "components/collections",
     "components/concurrency_manager",
+    "components/dfs_gc",
     "components/encryption",
     "components/encryption/export",
     "components/encryption_conf_change",
@@ -357,6 +359,7 @@ collections = { path = "components/collections" }
 concurrency_manager = { path = "components/concurrency_manager", default-features = false }
 crc32c = { version = "=0.6.8" }
 crossbeam = { version = "0.8", default-features = true }
+dfs_gc = { path = "components/dfs_gc" }
 encryption = { path = "components/encryption", default-features = false }
 encryption_export = { path = "components/encryption/export", default-features = false }
 encryption_conf_change = { path = "components/encryption_conf_change" }

@@ -21,6 +21,7 @@ mod write_sst;
 use std::{
     fmt, fs,
     future::Future,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -39,6 +40,8 @@ use ::memory_profile::{
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use cloud_server::fatal;
 use dashmap::DashMap;
+use futures::future::join_all;
+use hyper::Method;
 use kvengine::{
     compaction::prefetch::SegmentFetcher,
     context::{IaCtx, new_meta_file_cache},
@@ -55,7 +58,9 @@ use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
 use metrics::WORKER_MEMORY_LIMITER_CURRENT_USED;
-use pd_client::{PdClient, keyspace::init_keyspace_manager};
+use pd_client::{
+    PdClient, keyspace::init_keyspace_manager, util::get_all_stores_except_tiflash_async,
+};
 use prometheus::labels;
 use replication_worker::{CdcMsg, ReplicationWorker, ReplicationWorkerConfig};
 #[cfg(feature = "testexport")]
@@ -76,7 +81,6 @@ use tikv_util::{
         SysQuota, get_global_memory_usage, record_global_memory_usage,
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     },
-    time::Instant,
     worker::LazyWorker,
 };
 use tokio::sync::oneshot;
@@ -87,15 +91,14 @@ use worker_limiter::WorkerType;
 pub use worker_limiter::WorkerType;
 
 use crate::{
-    common::{Running, RunningController},
     load_data::{LoadDataManager, LoadDataWorkerConfig},
     local_gc::{LocalGcConfig, LocalGcRunner},
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::{BlackListConfigWithReqTypes, RemoteCopServer},
     txn_chunk::TxnChunkHandler,
     worker_limiter::{
-        CompactionLimiterConfig, CoprocessorLimiterConfig, TxnChunkLimiterConfig, WorkerLimiter,
-        WriteSstLimiterConfig,
+        CompactionLimiterConfig, CoprocessorLimiterConfig, TxnChunkLimiterConfig, WorkerLifecycle,
+        WorkerLifecycleGuard, WorkerLimiter, WriteSstLimiterConfig,
     },
     worker_scaler::{
         LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV, WorkerScaler, WorkerScalerConfig,
@@ -108,6 +111,7 @@ const RG_CONFIG_PATH: &str = "resource_group/controller";
 
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
+const COMPACTOR_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
 const COP_TOPN_MAX_PUSHDOWN_ROWS_DEFAULT: u64 = 0;
 
 struct ServerFuture {
@@ -156,15 +160,16 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .unwrap(),
     ));
     let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
-    let running_ctl = RunningController::default();
-    let (server, ctx, svc_handles) = start_server(
+    let lifecycle = WorkerLifecycle::default();
+    let _lifecycle_guard = lifecycle.close_on_drop();
+    let (mut server, ctx, svc_handles) = start_server(
         config,
         config_file_path,
         thread_pool.clone(),
         worker_threads as usize,
         hyper_runtime.clone(),
         pd,
-        &running_ctl,
+        lifecycle,
         encryption_key_manager,
     );
     let (close_tx, close_rx) = tokio::sync::oneshot::channel();
@@ -174,20 +179,39 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             close_tx.send(()).unwrap();
         });
     }
-    hyper_runtime.block_on(async move {
+    let server_finished = hyper_runtime.block_on(async {
         tokio::select! {
-            res = server => {
+            res = &mut server => {
                 res.expect("cloud worker exit with error");
+                true
             }
-            _ = close_rx => {}
+            _ = close_rx => false,
         }
     });
     // Keep one synchronous owner of `Context` until the Hyper server future has
     // fully exited so the final release of nested runtimes still happens on
     // this caller thread.
-    drop(running_ctl);
+    ctx.lifecycle.close();
     let force = false;
-    stop_services(ctx, svc_handles, force);
+    if server_finished {
+        ctx.lifecycle.wait_drained();
+    } else {
+        let lifecycle = ctx.lifecycle.clone();
+        hyper_runtime.block_on(async {
+            let drain = tokio::task::spawn_blocking(move || lifecycle.wait_drained());
+            let shutdown = async {
+                drain.await.expect("worker drain panic");
+                ctx.http_shutdown.cancel();
+            };
+            // Continue accepting and rejecting new requests during execution
+            // drain; only then close HTTP and finish accepted response bodies.
+            let (_, result) = tokio::join!(shutdown, &mut server);
+            result.expect("cloud worker shutdown failed");
+        });
+    }
+    stop_services(&ctx, svc_handles, force);
+    drop(server);
+    drop(ctx);
     // Final shutdown sequence for all background tasks (centralized macro)
     shutdown_runtimes!(hyper_runtime, thread_pool);
 }
@@ -201,7 +225,7 @@ fn start_server(
     threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
-    running_ctl: &RunningController,
+    lifecycle: WorkerLifecycle,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     tikv_util::init_task_local_sync(|| {
@@ -212,7 +236,7 @@ fn start_server(
             threads_cnt,
             hyper_runtime,
             pd,
-            running_ctl,
+            lifecycle,
             encryption_key_manager,
         )
     })
@@ -225,7 +249,7 @@ fn start_server_impl(
     threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
-    running_ctl: &RunningController,
+    lifecycle: WorkerLifecycle,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     let coprocessor_pool = config.coprocessor_fairness.enabled.then(|| {
@@ -323,6 +347,10 @@ fn start_server_impl(
         // Avoid panic on disk full.
         warn!("create data dir failed: {:?}", e; "path" => native_br_data_dir.display());
     }
+    match ::native_br::online_snapshot::cleanup_online_pack_work_dirs(&native_br_data_dir) {
+        Ok(removed) => info!("removed abandoned online pack directories"; "count" => removed),
+        Err(err) => warn!("online pack startup cleanup failed: {:?}", err),
+    }
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
         pd.clone(),
@@ -331,9 +359,18 @@ fn start_server_impl(
         master_key.clone(),
         config.clone(),
     ));
-    spawn_br_background_worker(br_manager.clone(), config_file_path, running_ctl.handle());
+    spawn_br_background_worker(br_manager.clone(), config_file_path, lifecycle.clone());
+    native_br::start_packed_backup_scheduler(br_manager.clone(), lifecycle.clone());
+    native_br::start_dfs_gc_worker(
+        br_manager.context.clone(),
+        config.dfsgc.clone(),
+        lifecycle.clone(),
+    );
 
-    let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_size));
+    let txn_chunk_handler = Arc::new(TxnChunkHandler::new(
+        config.txn_chunk_target_block_size,
+        config.txn_chunk_builder_memory_estimate_factor,
+    ));
     let txn_chunk_limiter = WorkerLimiter::new(
         config.txn_chunk_limiter.global_concurrency_factor,
         config.txn_chunk_limiter.keyspace_concurrency_factor,
@@ -341,7 +378,8 @@ fn start_server_impl(
         config.txn_chunk_limiter.wait_timeout.0,
         config.txn_chunk_limiter.max_queue_size as u64,
         WorkerType::TxnChunk,
-    );
+    )
+    .with_lifecycle(lifecycle.clone());
 
     // Create task limiters for remote coprocessor and remote compaction
     let coprocessor_limiter = WorkerLimiter::new(
@@ -353,7 +391,8 @@ fn start_server_impl(
         // max_queue_size is not supported for coprocessor limiter.
         i64::MAX as u64, // Use i64::MAX to avoid overflow.
         WorkerType::Coprocessor,
-    );
+    )
+    .with_lifecycle(lifecycle.clone());
     let compaction_limiter = WorkerLimiter::new(
         config.compaction_limiter.global_concurrency_factor,
         // keyspace_concurrency_factor is not supported for compaction limiter.
@@ -364,7 +403,8 @@ fn start_server_impl(
         config.compaction_limiter.wait_timeout.0,
         config.compaction_limiter.max_queue_size as u64,
         WorkerType::Compaction,
-    );
+    )
+    .with_lifecycle(lifecycle.clone());
     let write_sst_limiter = WorkerLimiter::new(
         config.write_sst_limiter.global_concurrency_factor,
         // keyspace_concurrency_factor is not supported for write sst limiter.
@@ -376,7 +416,8 @@ fn start_server_impl(
         config.write_sst_limiter.wait_timeout.0,
         config.write_sst_limiter.max_queue_size as u64,
         WorkerType::WriteSst,
-    );
+    )
+    .with_lifecycle(lifecycle.clone());
 
     // `memory_upper_threshold` represents the total cop-worker memory budget;
     // subtract block and metadata caches so the residual MemoryLimiter cap
@@ -424,7 +465,7 @@ fn start_server_impl(
         .expect("create IA context failed");
     let segment_fetcher = SegmentFetcher::new(dfs.clone(), config.ia.dfs_concurrency);
 
-    run_local_gc(&config, &ia_ctx, running_ctl.handle());
+    run_local_gc(&config, &ia_ctx, lifecycle.clone());
 
     // Create `TxnChunkManager` using `thread_pool`. Otherwise, as `TxnChunkManager`
     // is hold in async context, we will meet the panic of dropping tokio
@@ -481,6 +522,8 @@ fn start_server_impl(
             .expect("create http client failed"),
     );
     let ctx = Arc::new(server::Context {
+        lifecycle: lifecycle.clone(),
+        http_shutdown: tokio_util::sync::CancellationToken::new(),
         config: config.clone(),
         cluster_id,
         block_size,
@@ -535,31 +578,29 @@ fn start_server_impl(
     // try recover task from checkpoint
     load_manager.try_recover_or_clean_tasks_by_checkpoint();
 
-    if config.register {
+    let compactor_registration = if !config.register {
+        None
+    } else if !is_compactor_registration_address(addr) {
+        warn!("skipping compactor registration: worker address is not a unicast destination";
+            "addr" => %addr);
+        None
+    } else {
         let remote_compact_url = security_mgr
-            .build_uri(format!("{}/compact", config.addr))
+            .build_uri(format!("{addr}/compact"))
             .unwrap()
             .to_string();
         let duration = config.update_interval.0;
-        // Keep the detached register thread under the worker running state so
-        // shutdown can stop it promptly instead of letting it outlive the
-        // synchronous shutdown path with its captured DFS state.
-        let running = running_ctl.handle();
-        std::thread::Builder::new()
-            .name("upd-remote-compact-worker".into())
-            .spawn_wrapper(move || {
-                while running.get() {
-                    register_compactor_to_all_stores(
-                        pd.clone(),
-                        dfs.clone(),
-                        remote_compact_url.clone(),
-                        security_mgr.clone(),
-                    );
-                    sleep_with_running(&running, duration);
-                }
-            })
-            .unwrap();
-    }
+        Some(thread_pool.spawn(async move {
+            run_compactor_registration(
+                pd.as_ref(),
+                &remote_compact_url,
+                &security_mgr,
+                &lifecycle,
+                duration,
+            )
+            .await;
+        }))
+    };
 
     let mut cop_server_opt = None;
     if !config.cop_addr.is_empty() {
@@ -586,6 +627,7 @@ fn start_server_impl(
     }
 
     let svc_handles = ServiceHandles {
+        compactor_registration,
         memory_pressure_observer,
         io_capacity_observer: cloud_server::spawn_io_capacity_observer(
             ctx.dfs.get_runtime(),
@@ -604,7 +646,16 @@ fn start_server_impl(
     (ServerFuture::new(server, cop_server_opt), ctx, svc_handles)
 }
 
-fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: bool) {
+fn stop_services(ctx: &server::Context, svc_handles: ServiceHandles, force: bool) {
+    ctx.lifecycle.close();
+    if let Some(registration) = svc_handles.compactor_registration {
+        futures::executor::block_on(registration).expect("compactor registration panic");
+    }
+    if !force {
+        // Includes detached work and batch finalizers, not just limiter slots.
+        // Do not drop the fair pool: its Drop cancels otherwise drainable work.
+        ctx.lifecycle.wait_drained();
+    }
     if let Some(observer) = svc_handles.memory_pressure_observer {
         observer.abort();
     }
@@ -626,16 +677,6 @@ fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: 
         .resource_metering_workers
         .into_iter()
         .for_each(|worker| worker.stop());
-}
-
-fn sleep_with_running(running: &Running, duration: Duration) {
-    let mut remaining = duration;
-    let tick = Duration::from_secs(1);
-    while running.get() && !remaining.is_zero() {
-        let sleep_dur = remaining.min(tick);
-        std::thread::sleep(sleep_dur);
-        remaining = remaining.saturating_sub(sleep_dur);
-    }
 }
 
 fn apply_redact_info_log(security: &SecurityConfig) {
@@ -729,15 +770,18 @@ fn spawn_memory_pressure_observer(ctx: &server::Context) -> Option<tokio::task::
     }))
 }
 
-fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
+fn run_local_gc(config: &Config, ia_ctx: &IaCtx, lifecycle: WorkerLifecycle) {
     if let IaCtx::Enabled(ia_mgr, meta_path) = ia_ctx {
         let mut local_gc_runner =
             LocalGcRunner::new(config.local_gc.clone(), ia_mgr.clone(), meta_path.clone());
-        thread::spawn(move || local_gc_runner.run(running));
+        thread::spawn(move || local_gc_runner.run(lifecycle));
     }
 }
 
 pub struct CloudWorker {
+    // Close before dropping runtimes or service owners, even without shutdown().
+    _lifecycle_guard: WorkerLifecycleGuard,
+    lifecycle: WorkerLifecycle,
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
@@ -749,9 +793,8 @@ pub struct CloudWorker {
     ctx: Option<Arc<server::Context>>,
     svc_handles: Option<ServiceHandles>,
 
-    close_tx: oneshot::Sender<()>,
-    close_rx: Option<oneshot::Receiver<()>>,
-    running_ctl: RunningController,
+    close_tx: oneshot::Sender<bool>,
+    close_rx: Option<oneshot::Receiver<bool>>,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
@@ -762,6 +805,8 @@ impl CloudWorker {
         threads_cnt: usize,
         pd: Arc<dyn PdClient>,
     ) -> Self {
+        let lifecycle = WorkerLifecycle::default();
+        let lifecycle_guard = lifecycle.close_on_drop();
         let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -781,6 +826,8 @@ impl CloudWorker {
         let (close_tx, close_rx) = oneshot::channel();
         let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         CloudWorker {
+            _lifecycle_guard: lifecycle_guard,
+            lifecycle,
             config,
             config_file_path,
             thread_pool,
@@ -792,7 +839,6 @@ impl CloudWorker {
             svc_handles: None,
             close_tx,
             close_rx: Some(close_rx),
-            running_ctl: RunningController::default(),
             encryption_key_manager,
         }
     }
@@ -804,27 +850,34 @@ impl CloudWorker {
     pub fn start(&mut self) {
         let close_rx = self.close_rx.take().expect("already started");
 
-        let (server, ctx, svc_handles) = start_server(
+        let (mut server, ctx, svc_handles) = start_server(
             self.config.clone(),
             self.config_file_path.clone(),
             self.thread_pool.clone(),
             self.threads_cnt,
             self.hyper_runtime.clone(),
             self.pd.clone(),
-            &self.running_ctl,
+            self.lifecycle.clone(),
             self.encryption_key_manager.clone(),
         );
         let addr = self.addr().to_string();
         info!("{} cloud_worker server start", addr; "config" => ?self.config);
 
         let handle = self.hyper_runtime.handle().clone();
+        let http_shutdown = ctx.http_shutdown.clone();
         let server_handle = thread::spawn(move || {
             handle.block_on(async move {
                 tokio::select! {
-                    _ = close_rx => {
+                    force = close_rx => {
                         info!("{} cloud_worker server shutdown", addr);
+                        if !force.unwrap_or(true) {
+                            http_shutdown.cancel();
+                            if let Err(e) = (&mut server).await {
+                                error!("{} cloud_worker shutdown error: {:?}", addr, e);
+                            }
+                        }
                     }
-                    res = server => {
+                    res = &mut server => {
                         if let Err(e) = res {
                             error!("{} cloud_worker server error: {:?}", addr, e);
                         } else {
@@ -843,10 +896,27 @@ impl CloudWorker {
         self.shutdown_opt(false);
     }
 
+    #[cfg(feature = "testexport")]
+    /// Close admission without stopping transports, to exercise reused clients.
+    pub fn close_admission(&self) {
+        self.ctx
+            .as_ref()
+            .expect("worker has not started")
+            .lifecycle
+            .close();
+    }
+
     pub fn shutdown_opt(mut self, force: bool) {
-        self.running_ctl.stop();
+        self.lifecycle.close();
+        if !force {
+            if let Some(ctx) = &self.ctx {
+                // Keep HTTP/gRPC owners alive so normal shutdown neither drops
+                // waiters nor cancels accepted fair-pool and batch execution.
+                ctx.lifecycle.wait_drained();
+            }
+        }
         if let Some(handle) = self.server_handle.take() {
-            if self.close_tx.send(()).is_err() {
+            if self.close_tx.send(force).is_err() {
                 warn!("notify shutdown failed");
             }
             handle.join().unwrap();
@@ -860,7 +930,7 @@ impl CloudWorker {
         // runtime. Drop `ctx` here so the final release happens on this
         // synchronous shutdown path rather than inside a Hyper task.
         if let Some((ctx, svc_handles)) = self.ctx.take().zip(self.svc_handles.take()) {
-            stop_services(ctx, svc_handles, force);
+            stop_services(&ctx, svc_handles, force);
         }
         // Final shutdown sequence for all background tasks (centralized macro)
         shutdown_runtimes!(self.hyper_runtime, self.thread_pool);
@@ -880,7 +950,7 @@ impl CloudWorker {
             WorkerType::WriteSst => &ctx.write_sst_manager.limiter,
             WorkerType::TxnChunk => &ctx.txn_chunk_limiter,
         };
-        limiter.acquire_permit(keyspace_id).await
+        limiter.acquire_permit(keyspace_id).await.ok()
     }
 
     #[cfg(feature = "testexport")]
@@ -894,20 +964,23 @@ impl CloudWorker {
 fn spawn_br_background_worker(
     br_manager: Arc<NativeBrManager>,
     path: Option<PathBuf>,
-    running: Running,
+    lifecycle: WorkerLifecycle,
 ) {
     std::thread::Builder::new()
         .name("br-bg-worker".into())
         .spawn_wrapper(move || {
             info!("start br background worker");
-            while running.get() {
+            while lifecycle.is_accepting() {
                 if let Some(path) = path.as_ref() {
                     update_native_br_config(br_manager.clone(), path.as_path());
                 }
 
                 br_manager.cleanup_expired_restores();
+                br_manager.prune_packed_backup_catalog();
 
-                sleep_with_running(&running, BACKGROUND_WORKER_INTERVAL);
+                if lifecycle.wait_closed_timeout(BACKGROUND_WORKER_INTERVAL) {
+                    break;
+                }
             }
         })
         .unwrap();
@@ -1002,76 +1075,93 @@ pub(crate) fn get_all_stores_except_tiflash(
         .collect())
 }
 
-fn register_compactor_to_all_stores(
-    pd: Arc<dyn PdClient>,
-    dfs: Arc<dyn Dfs>,
-    remote_url: String,
-    security_mgr: Arc<SecurityManager>,
+/// Only advertise a worker listener with a unicast address and nonzero port.
+fn is_compactor_registration_address(addr: SocketAddr) -> bool {
+    let ip = addr.ip();
+    addr.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
+}
+
+async fn run_compactor_registration(
+    pd: &dyn PdClient,
+    remote_url: &str,
+    security_mgr: &SecurityManager,
+    lifecycle: &WorkerLifecycle,
+    interval: Duration,
 ) {
-    let all_stores = match get_all_stores_except_tiflash(&pd) {
-        Ok(stores) => stores,
-        Err(e) => {
-            error!("failed to get all stores {:?}", e);
+    let mut targets = Vec::new();
+    loop {
+        let stores = tokio::select! {
+            biased;
+            _ = lifecycle.closed() => break,
+            stores = get_all_stores_except_tiflash_async(pd, true) => stores,
+        };
+        match stores {
+            Ok(stores) => {
+                targets = stores
+                    .into_iter()
+                    .map(|store| (store.id, store.status_address))
+                    .collect();
+                // Wait for this bounded round before sending any deletions.
+                update_compactor_registrations(&targets, remote_url, security_mgr, Method::POST)
+                    .await;
+            }
+            Err(err) => error!("failed to get all stores"; "err" => ?err),
+        }
+        tokio::select! {
+            _ = lifecycle.closed() => break,
+            _ = tokio::time::sleep(interval) => {}
+        }
+    }
+    // Use the last successful PD listing, even if a POST wasn't acknowledged.
+    update_compactor_registrations(&targets, remote_url, security_mgr, Method::DELETE).await;
+}
+
+async fn update_compactor_registrations(
+    targets: &[(u64, String)],
+    remote_url: &str,
+    security_mgr: &SecurityManager,
+    method: Method,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    let client = match security_mgr.http_client(hyper::Client::builder()) {
+        Ok(client) => client,
+        Err(err) => {
+            warn!("failed to create compactor registration client"; "method" => %method, "err" => ?err);
             return;
         }
     };
-    let start_time = Instant::now();
-    let stores_len = all_stores.len();
-    let (tx, rx) = std::sync::mpsc::sync_channel(stores_len);
-    for store in all_stores {
-        let tx = tx.clone();
-        let remote_url = remote_url.clone();
-        let security_mgr = security_mgr.clone();
-        dfs.get_runtime().spawn(async move {
-            tx.send(register_compactor_to_store(store, remote_url.clone(), security_mgr).await)
-                .unwrap();
-        });
-    }
-    let mut finish_cnt = 0;
-    for _ in 0..stores_len {
-        let ok = rx.recv().unwrap();
-        if ok {
-            finish_cnt += 1;
-        }
-    }
-    let elapsed = start_time.saturating_elapsed();
-    let remain = stores_len - finish_cnt;
-    info!(
-        "register compactor to {} stores in {:?}, remain {} stores",
-        stores_len, elapsed, remain
-    );
-}
-
-async fn register_compactor_to_store(
-    store: Store,
-    remote_url: String,
-    security_mgr: Arc<SecurityManager>,
-) -> bool {
-    let uri = security_mgr
-        .build_uri(format!("{}/kvengine/compactor", store.status_address))
-        .unwrap();
-    let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
-    let req = hyper::Request::builder()
-        .method(hyper::Method::POST)
-        .uri(uri)
-        .body(hyper::Body::from(remote_url))
-        .expect("request builder");
-    match client.request(req).await {
-        Ok(resp) => {
-            let ok = resp.status() == hyper::StatusCode::OK;
-            if !ok {
-                error!(
-                    "failed to register compactor to store";
-                    "store" => ?store, "status" => ?resp.status()
-                );
+    let method = &method;
+    let client = &client;
+    join_all(targets.iter().map(|(store_id, addr)| async move {
+        let uri = match security_mgr.build_uri(format!("{addr}/kvengine/compactor")) {
+            Ok(uri) => uri,
+            Err(err) => {
+                warn!("invalid store status address for compactor registration";
+                    "store_id" => store_id, "store" => addr, "err" => ?err);
+                return;
             }
-            ok
+        };
+        let req = hyper::Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .body(hyper::Body::from(remote_url.to_owned()))
+            .expect("request builder");
+        match tokio::time::timeout(COMPACTOR_REGISTRATION_TIMEOUT, client.request(req)).await {
+            Ok(Ok(resp)) if resp.status() == hyper::StatusCode::OK => {}
+            Ok(Ok(resp)) => warn!("store rejected compactor registration update";
+                "store_id" => store_id, "store" => addr, "method" => %method, "status" => %resp.status()),
+            Ok(Err(err)) => warn!("compactor registration update failed";
+                "store_id" => store_id, "store" => addr, "method" => %method, "err" => ?err),
+            Err(_) => warn!("compactor registration update timed out";
+                "store_id" => store_id, "store" => addr, "method" => %method),
         }
-        Err(err) => {
-            error!("failed to register compactor to store"; "store" => ?store, "err" => ?err);
-            false
-        }
-    }
+    }))
+    .await;
 }
 
 #[macro_use]
@@ -1150,6 +1240,13 @@ pub struct Config {
 
     pub txn_chunk_target_block_size: usize,
 
+    /// Startup-only multiplier for txn-chunk build and finalization memory
+    /// admission. Must be finite and at least 1.0; this is not a heap bound.
+    /// Default 4.0 favors utilization while accepting modest sampled overshoots
+    /// on smaller chunks; receive capacity is charged separately. See
+    /// doc/features/txn_file.md for calibration and a conservative override.
+    pub txn_chunk_builder_memory_estimate_factor: f64,
+
     pub push_metrics_addr: String,
     pub push_metrics_interval: ReadableDuration,
 
@@ -1206,6 +1303,7 @@ pub struct Config {
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
     pub native_br: NativeBrConfig,
+    pub dfsgc: native_br::DfsGcConfig,
     pub worker_scaler: WorkerScalerConfig,
     /// Startup-only HTTP coprocessor scheduling. No worker CPU cap is
     /// supported.
@@ -1255,6 +1353,7 @@ impl Default for Config {
             data_dir: String::default(),
             register: false,
             native_br: NativeBrConfig::default(),
+            dfsgc: native_br::DfsGcConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
             cop_block_cache_size: ReadableSize(block_cache_size),
             ia_segment_store: IaSegmentStore::Disk,
@@ -1277,6 +1376,7 @@ impl Default for Config {
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
+            txn_chunk_builder_memory_estimate_factor: 4.0,
             ia: IaConfig::disabled(),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
@@ -1340,6 +1440,7 @@ impl Config {
                 .online_snapshot_max_unaligned_voter_peers,
             online_snapshot_attempt_timeout: self.native_br.online_snapshot_attempt_timeout,
             online_snapshot_capture_concurrency: self.native_br.online_snapshot_capture_concurrency,
+            online_pack_memtable_memory_limit: self.native_br.online_pack_memtable_memory_limit,
             online_snapshot_placement_concurrency: self
                 .native_br
                 .online_snapshot_placement_concurrency,
@@ -1361,8 +1462,16 @@ impl Config {
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
         self.txn_chunk_limiter.validate()?;
+        if !self.txn_chunk_builder_memory_estimate_factor.is_finite()
+            || self.txn_chunk_builder_memory_estimate_factor < 1.0
+        {
+            return Err(
+                "txn-chunk-builder-memory-estimate-factor must be finite and at least 1.0".into(),
+            );
+        }
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
+        self.dfsgc.validate()?;
         // Zero permits means `acquire().await` never returns, so every streaming
         // compaction would hang on its first segment.
         if self.compaction_streaming.enabled && self.ia.dfs_concurrency == 0 {
@@ -1443,6 +1552,7 @@ impl Config {
 }
 
 struct ServiceHandles {
+    compactor_registration: Option<tokio::task::JoinHandle<()>>,
     memory_pressure_observer: Option<tokio::task::JoinHandle<()>>,
     io_capacity_observer: Option<tokio::task::JoinHandle<()>>,
     coprocessor_pool: Option<coprocessor_pool::CoprocessorPool>,
@@ -1450,7 +1560,7 @@ struct ServiceHandles {
     resource_metering_workers: Vec<Box<dyn Stop>>,
 }
 
-trait Stop {
+trait Stop: Send {
     fn stop(self: Box<Self>);
 }
 
@@ -1465,6 +1575,133 @@ mod tests {
     use tikv_util::sys::SysQuota;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_compactor_deregistration_skips_missing_ca_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let security_mgr = SecurityManager::new(&SecurityConfig {
+            ca_path: dir.path().join("ca.pem").to_str().unwrap().to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let targets = [(1, "127.0.0.1:20180".to_owned())];
+        update_compactor_registrations(
+            &targets,
+            "https://worker/compact",
+            &security_mgr,
+            Method::DELETE,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_compactor_shutdown_uses_last_successful_store_listing() {
+        use std::{collections::VecDeque, sync::Mutex};
+
+        use hyper::service::{make_service_fn, service_fn};
+
+        struct RegistrationPd {
+            listings: Mutex<VecDeque<Vec<Store>>>,
+            lifecycle: WorkerLifecycle,
+        }
+        impl security::GetSecurityManager for RegistrationPd {}
+        impl PdClient for RegistrationPd {
+            fn get_all_stores_async(
+                &self,
+                exclude_tombstone: bool,
+            ) -> pd_client::PdFuture<Vec<Store>> {
+                assert!(exclude_tombstone);
+                let listing = self.listings.lock().unwrap().pop_front();
+                let lifecycle = self.lifecycle.clone();
+                Box::pin(async move {
+                    if let Some(stores) = listing {
+                        Ok(stores)
+                    } else {
+                        lifecycle.close();
+                        Err(pd_client::Error::Incompatible)
+                    }
+                })
+            }
+        }
+
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let store = |id, name: &'static str| {
+            let tx = tx.clone();
+            let server = hyper::Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(
+                make_service_fn(move |_| {
+                    let tx = tx.clone();
+                    async move {
+                        Ok::<_, hyper::Error>(service_fn(
+                            move |req: hyper::Request<hyper::Body>| {
+                                assert_eq!(req.uri().path(), "/kvengine/compactor");
+                                tx.send(format!("{} {name}", req.method())).unwrap();
+                                async {
+                                    Ok::<_, hyper::Error>(
+                                        hyper::Response::new(hyper::Body::empty()),
+                                    )
+                                }
+                            },
+                        ))
+                    }
+                }),
+            );
+            let status_address = server.local_addr().to_string();
+            tokio::spawn(server);
+            Store {
+                id,
+                status_address,
+                ..Default::default()
+            }
+        };
+        let pd = RegistrationPd {
+            listings: Mutex::new(VecDeque::from([
+                vec![store(1, "retired"), store(2, "old")],
+                vec![store(2, "new")],
+            ])),
+            lifecycle: WorkerLifecycle::default(),
+        };
+        run_compactor_registration(
+            &pd,
+            "http://worker/compact",
+            &SecurityManager::default(),
+            &pd.lifecycle,
+            Duration::ZERO,
+        )
+        .await;
+        let mut observed = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            observed.push(request);
+        }
+        observed.sort();
+        assert_eq!(
+            observed,
+            ["DELETE new", "POST new", "POST old", "POST retired",]
+        );
+    }
+
+    #[test]
+    fn test_compactor_registration_addresses() {
+        for addr in ["127.0.0.1:19000", "[::1]:20180"] {
+            assert!(
+                is_compactor_registration_address(addr.parse().unwrap()),
+                "{}",
+                addr
+            );
+        }
+        for addr in [
+            "127.0.0.1:0",
+            "0.0.0.0:19000",
+            "[::]:19000",
+            "255.255.255.255:80",
+            "[ff02::1]:80",
+        ] {
+            assert!(
+                !is_compactor_registration_address(addr.parse().unwrap()),
+                "{}",
+                addr
+            );
+        }
+    }
 
     #[test]
     fn test_memory_segment_store_config_and_startup() {
@@ -1627,6 +1864,39 @@ mod tests {
 
         let cfg: Config = toml::from_str("cop-topn-max-pushdown-rows = 12345").unwrap();
         assert_eq!(cfg.cop_topn_max_pushdown_rows, 12_345);
+    }
+
+    #[test]
+    fn test_txn_chunk_builder_memory_estimate_factor_config() {
+        let default: Config = toml::from_str("").unwrap();
+        assert_eq!(default.txn_chunk_builder_memory_estimate_factor, 4.0);
+
+        for factor in [1.0, 2.5, 4.0, 6.0] {
+            let mut config: Config = toml::from_str(&format!(
+                "txn-chunk-builder-memory-estimate-factor = {factor:.1}"
+            ))
+            .unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.txn_chunk_builder_memory_estimate_factor, factor);
+            let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(decoded.txn_chunk_builder_memory_estimate_factor, factor);
+        }
+    }
+
+    #[test]
+    fn test_txn_chunk_builder_memory_estimate_factor_rejects_invalid_values() {
+        for factor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 0.5] {
+            let mut config = Config {
+                txn_chunk_builder_memory_estimate_factor: factor,
+                ..Default::default()
+            };
+            let error = config.validate().unwrap_err().to_string();
+            assert!(
+                error.contains("txn-chunk-builder-memory-estimate-factor"),
+                "{}",
+                error
+            );
+        }
     }
 
     #[test]

@@ -596,6 +596,8 @@ pub struct Config {
     pub leader_transfer_max_log_lag: u64,
 
     // The lease provided by a successfully proposed and applied entry.
+    // Restart-only: each peer captures it in its `Lease` when created.
+    #[online_config(skip)]
     pub raft_store_max_leader_lease: ReadableDuration,
     // Check if leader lease will expire at `current_time + renew_leader_lease_advance_duration`.
     // It will be set to raft_store_max_leader_lease/4 by default.
@@ -791,8 +793,19 @@ pub struct Config {
     pub kv_engine_meta_diff_rewrite_percent: usize,
 
     // When the storage size of a whole keyspace is smaller than this value, skip reporting.
+    // Restart-only: the PD worker copies it at startup.
+    #[online_config(skip)]
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
+
+    /// Apply `skip-storage-size-metrics-threshold` to GC safe point metrics
+    /// only when the known GC keyspace count, excluding NULL, is
+    /// greater than this threshold. SYSTEM is always exempt from size
+    /// filtering. Zero filters any nonempty keyspace population. This
+    /// switches reporting modes; it is not a metric-series cap. Changing it
+    /// requires a restart.
+    #[online_config(skip)]
+    pub gc_safe_point_metrics_keyspace_count_threshold: usize,
 
     #[online_config(submodule)]
     pub cold_region: ColdRegionConfig,
@@ -958,6 +971,7 @@ impl Default for Config {
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             skip_storage_size_metrics_threshold: ReadableSize::mb(50),
+            gc_safe_point_metrics_keyspace_count_threshold: 256,
         }
     }
 }
@@ -1533,6 +1547,29 @@ mod tests {
                 .diff(&configured)
                 .contains_key("enable_watch_gc_states")
         );
+    }
+
+    #[test]
+    fn test_gc_safe_point_metrics_count_threshold_is_startup_only() {
+        let default_cfg = Config::default();
+        let omitted: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            omitted.gc_safe_point_metrics_keyspace_count_threshold,
+            default_cfg.gc_safe_point_metrics_keyspace_count_threshold
+        );
+
+        let [zero_cfg, nonzero_cfg] = [0, 7].map(|threshold| {
+            let cfg: Config = toml::from_str(&format!(
+                "gc-safe-point-metrics-keyspace-count-threshold = {threshold}"
+            ))
+            .unwrap();
+            assert_eq!(
+                cfg.gc_safe_point_metrics_keyspace_count_threshold,
+                threshold
+            );
+            cfg
+        });
+        assert!(zero_cfg.diff(&nonzero_cfg).is_empty());
     }
 
     #[test]

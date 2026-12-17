@@ -788,7 +788,9 @@ mod tests {
         assert_eq!(s.config.multi_part_size, 5 * 1024 * 1024);
 
         config.bucket.region = StringNonEmpty::opt("foo".to_string());
-        assert!(S3Storage::new(config).is_err());
+        // The SDK accepts custom region names at client construction time.
+        let storage = S3Storage::new(config).unwrap();
+        assert_eq!(storage.client.config().region().unwrap().as_ref(), "foo");
     }
 
     #[test]

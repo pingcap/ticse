@@ -103,9 +103,7 @@ fn test_serde_custom_tikv_config() {
         end_point_max_tasks: None,
         end_point_stack_size: None,
         end_point_recursion_limit: 100,
-        end_point_stream_channel_size: 16,
         end_point_batch_row_limit: 64,
-        end_point_stream_batch_row_limit: 4096,
         end_point_enable_batch_if_possible: true,
         end_point_request_max_handle_duration: ReadableDuration::secs(12),
         end_point_memory_quota: ReadableSize::mb(800),
@@ -691,6 +689,8 @@ fn test_serde_custom_tikv_config() {
         ttl_check_poll_interval: ReadableDuration::hours(0),
         flow_control: FlowControlConfig {
             enable: false,
+            tenant_aware_mode: "legacy".to_owned(),
+            tenant_aware_burst_window: ReadableDuration::millis(10),
             l0_files_threshold: 10,
             memtables_threshold: 10,
             soft_pending_compaction_bytes_limit: ReadableSize(1),
@@ -815,7 +815,7 @@ fn test_serde_custom_tikv_config() {
         wait_for_lock_timeout: ReadableDuration::millis(10),
         wake_up_delay_duration: ReadableDuration::millis(100),
         pipelined: false,
-        in_memory: true,
+        in_memory: Some(true),
         in_memory_peer_size_limit: ReadableSize::kb(512),
         in_memory_instance_size_limit: ReadableSize::mb(100),
     };

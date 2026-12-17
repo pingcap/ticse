@@ -34,10 +34,10 @@ use thiserror::Error;
 use tikv::{
     coprocessor::Endpoint,
     read_pool::ReadPool,
-    rpc_worker_pool::RpcWorkerPoolHandle,
+    rpc_worker::RpcWorkerPoolHandle,
     server::{
         Config, Proxy,
-        config::{GrpcCompressionType, RpcWorkerSwitches, TxnProtocolAdmissionConfig},
+        config::{GrpcCompressionType, RpcWorkerRuntimeConfig, TxnProtocolAdmissionConfig},
         load_statistics::*,
         metrics::SERVER_INFO_GAUGE_VEC,
         resolve::StoreAddrResolver,
@@ -165,7 +165,7 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     scheduler_runtime: Option<ScalableTokioRuntime>,
     health_controller: HealthController,
     txn_protocol_admission: TxnProtocolAdmissionConfig,
-    rpc_worker_switches: RpcWorkerSwitches,
+    rpc_worker_runtime_config: RpcWorkerRuntimeConfig,
     timer: Handle,
 }
 
@@ -176,7 +176,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         cfg: &Arc<VersionTrack<Config>>,
         security_mgr: &Arc<SecurityManager>,
         storage: Storage<RaftKv, L, F>,
-        copr: Endpoint<RaftKv>,
+        mut copr: Endpoint<RaftKv>,
         raft_router: T,
         resolver: S,
         env: Arc<Environment>,
@@ -211,8 +211,16 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         let proxy = Proxy::new(security_mgr.clone(), &env, Arc::new(cfg.value().clone()));
         let txn_protocol_admission =
             TxnProtocolAdmissionConfig::new(cfg.value().enable_txn_protocol_admission);
-        let rpc_worker_switches = RpcWorkerSwitches::new(&cfg.value().rpc_worker);
-        let rpc_worker_pool = RpcWorkerPoolHandle::new(read_pool.handle());
+        let rpc_worker_runtime_config = RpcWorkerRuntimeConfig::new(
+            &cfg.value().rpc_worker,
+            read_pool.handle().get_normal_pool_size(),
+        );
+        let rpc_worker_pool =
+            RpcWorkerPoolHandle::new(read_pool.handle(), &rpc_worker_runtime_config);
+        copr.set_remote_coprocessor_codec(
+            rpc_worker_pool.codec_handle(),
+            rpc_worker_runtime_config.clone(),
+        );
         let kv_service = KvService::new(
             store_id,
             storage,
@@ -226,7 +234,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             health_feedback_interval,
             txn_protocol_admission.clone(),
             rpc_worker_pool,
-            rpc_worker_switches.clone(),
+            rpc_worker_runtime_config.clone(),
         );
 
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
@@ -298,7 +306,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             scheduler_runtime,
             health_controller,
             txn_protocol_admission,
-            rpc_worker_switches,
+            rpc_worker_runtime_config,
             timer: GLOBAL_TIMER_HANDLE.clone(),
         };
 
@@ -325,8 +333,10 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         self.txn_protocol_admission.clone()
     }
 
-    pub fn rpc_worker_switches(&self) -> RpcWorkerSwitches {
-        self.rpc_worker_switches.clone()
+    /// Returns the shared RPC worker settings updated by online configuration
+    /// changes.
+    pub fn rpc_worker_runtime_config(&self) -> RpcWorkerRuntimeConfig {
+        self.rpc_worker_runtime_config.clone()
     }
 
     /// Register a gRPC service.

@@ -12,7 +12,7 @@ concurrency:
 jobs:
   dev:
     name: Run integrations tests
-    runs-on: [amd64, ci]
+    runs-on: [self-hosted, cse, ci]
     env:
       RUSTFLAGS: -Dwarnings
       FAIL_POINT: "1"
@@ -23,13 +23,13 @@ jobs:
       CARGO_UNSTABLE_SPARSE_REGISTRY: true
       LINDERA_CACHE: /opt/lindera-cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check cmake & protoc # use local to work around github rate limit
         run: |
           cmake --version
           protoc --version
       - name: Install `rust` toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly-2026-01-30
       - name: Set crates.io mirror # https://developer.aliyun.com/mirror/crates.io-index
@@ -49,7 +49,7 @@ jobs:
           make test-cloud-engine-integration
       - name: Upload JUnit report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: integration-test-junit-attempt-${{ github.run_attempt }}
           path: target/nextest/ci/junit.xml

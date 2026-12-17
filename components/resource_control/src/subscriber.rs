@@ -52,7 +52,7 @@ impl ReadSubscriberData {
             read_limiter,
             cpu_throttle_manager: None,
             cpu_cores: SysQuota::cpu_cores_quota().max(1.0),
-            startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
+            startup_max_read_cpu_ratio: config.max_read_cpu_ratio(),
         };
         subscriber.update_config(&config);
         subscriber
@@ -67,7 +67,7 @@ impl ReadSubscriberData {
         let ratio = self
             .cpu_throttle_manager
             .as_ref()
-            .map_or(self.config.max_read_cpu_ratio, |manager| {
+            .map_or(self.config.max_read_cpu_ratio(), |manager| {
                 manager.enforced_max_read_cpu_ratio()
             });
         self.max_cpu_time = self.max_cpu_time_for_ratio(&self.config, ratio);
@@ -194,26 +194,11 @@ impl ReadSubscriberData {
                 );
                 manager.update_config_keyspace_quotas(quotas);
             }
-
-            if old_cpu.refill_interval != new_cpu.refill_interval {
-                warn!(
-                    "[CPU throttle] refill-interval change requires restart to take effect";
-                    "old" => ?old_cpu.refill_interval,
-                    "new" => ?new_cpu.refill_interval,
-                );
-            }
-            if old_cpu.burst_window != new_cpu.burst_window {
-                warn!(
-                    "[CPU throttle] burst-window change requires restart to take effect";
-                    "old" => ?old_cpu.burst_window,
-                    "new" => ?new_cpu.burst_window,
-                );
-            }
         }
         let ratio = self
             .cpu_throttle_manager
             .as_ref()
-            .map_or(new_config.max_read_cpu_ratio, |manager| {
+            .map_or(new_config.max_read_cpu_ratio(), |manager| {
                 manager.enforced_max_read_cpu_ratio()
             });
         self.max_cpu_time = self.max_cpu_time_for_ratio(new_config, ratio);
@@ -634,7 +619,7 @@ mod tests {
         };
         let config = Config {
             enabled: true,
-            max_read_cpu_ratio: 0.6,
+            max_read_cpu_ratio: Some(0.6),
             cpu_throttle,
             ..Config::default()
         };

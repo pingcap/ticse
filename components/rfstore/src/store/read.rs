@@ -72,7 +72,10 @@ pub trait ReadExecutor {
         let region_snap =
             self.get_snapshot(region.get_id(), region.get_region_epoch().get_version())?;
         let cf_num = cf_name_to_num(req.get_get().get_cf());
-        let item = region_snap.snap.get(cf_num, key, u64::MAX);
+        let item = region_snap
+            .snap
+            .get(cf_num, key, u64::MAX)
+            .map_err(kvengine::Error::from)?;
         let mut resp = Response::default();
         if item.value_len() > 0 {
             resp.mut_get().set_value(item.get_value().to_vec());
@@ -270,7 +273,10 @@ impl ops::Deref for LocalReader {
 
 impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
-        if let Some(snap) = self.kv_engine.try_get_snap_access(region_id, region_ver)? {
+        if let Some(snap) = self
+            .kv_engine
+            .try_get_read_snapshot(region_id, Some(region_ver))?
+        {
             // LocalReader bypasses raftstore and returns the snapshot directly.
             // Populate `term` from the cached delegate so storage can do term-based checks
             // (e.g. in-memory pessimistic lock table) deterministically.
@@ -279,8 +285,7 @@ impl ReadExecutor for LocalReader {
                 .as_ref()
                 .map(|d| (d.txn_extra_op.load(), NonZeroU64::new(d.term)))
                 .unwrap_or((TxnExtraOp::Noop, None));
-            let mut snapshot =
-                RegionSnapshot::from_snapshot(snap, self.kv_engine.get_value_cache(), None);
+            let mut snapshot = RegionSnapshot::from_snapshot(snap, None);
             snapshot.txn_extra_op = extra_op;
             snapshot.term = term;
             return Ok(snapshot);
@@ -417,6 +422,7 @@ impl LocalReader {
                     }
                     _ => unreachable!(),
                 };
+                TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().local_executed_requests.inc());
                 cb.read_tracker().map(|tracker| {
                     GLOBAL_TRACKERS.with_tracker(tracker, |t| {
                         t.metrics.local_read = true;

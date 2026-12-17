@@ -3,6 +3,7 @@
 
 mod range;
 pub mod ranges_iter;
+mod row_value;
 pub mod scanner;
 pub mod test_fixture;
 
@@ -11,7 +12,10 @@ use async_trait::async_trait;
 use kvproto::{coprocessor::KeyRange, metapb::Region};
 use raft;
 
-pub use self::range::*;
+pub use self::{
+    range::*,
+    row_value::{ColumnRow, RequestedColumns, RowBlock, RowCell, RowValue},
+};
 use crate::error::StorageError;
 
 pub type Result<T> = std::result::Result<T, crate::error::StorageError>;
@@ -46,6 +50,14 @@ pub trait Storage: Send {
 
     #[maybe_async]
     fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>>;
+
+    /// Where supported, advance the open interval to an inclusive forward or
+    /// exclusive backward boundary. The caller also filters returned keys,
+    /// so storage without cursor positioning can continue sequentially.
+    #[maybe_async]
+    async fn advance_scan(&mut self, _boundary: &[u8]) -> Result<()> {
+        Ok(())
+    }
 
     #[maybe_async]
     fn get_entry(
@@ -92,6 +104,11 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
     #[maybe_async]
     async fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>> {
         (**self).scan_next_entry().await
+    }
+
+    #[maybe_async]
+    async fn advance_scan(&mut self, boundary: &[u8]) -> Result<()> {
+        (**self).advance_scan(boundary).await
     }
 
     #[maybe_async]

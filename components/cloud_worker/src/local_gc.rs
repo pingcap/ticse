@@ -20,7 +20,7 @@ use kvengine::ia::{
 };
 use tikv_util::{config::ReadableDuration, info};
 
-use crate::common::Running;
+use crate::worker_limiter::WorkerLifecycle;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -50,13 +50,15 @@ impl LocalGcRunner {
         Self { config, ia_runner }
     }
 
-    pub fn run(&mut self, running: Running) {
+    pub(crate) fn run(&mut self, lifecycle: WorkerLifecycle) {
         info!("worker gc runner start"; "config" => ?self.config);
 
-        while running.get() {
+        while lifecycle.is_accepting() {
             self.ia_runner.run(|_| IaFileGcState::NotLive);
 
-            std::thread::sleep(self.config.interval.0);
+            if lifecycle.wait_closed_timeout(self.config.interval.0) {
+                break;
+            }
         }
 
         info!("worker gc runner stopped");

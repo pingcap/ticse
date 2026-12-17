@@ -308,6 +308,7 @@ fn test_cloud_store_cached_committed_locks_survive_resolve_after_range_reuse() {
                         &key(index),
                         snap.get_mem_table_snap_version().into_inner()
                     )
+                    .unwrap()
                     .value_len(),
                     0,
                     "the live writable lock must really disappear"

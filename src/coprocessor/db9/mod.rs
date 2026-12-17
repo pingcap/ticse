@@ -1679,9 +1679,9 @@ impl Db9ExecStats {
 }
 
 /// Minimal DB9 cop handler for the MVP table scan path.
-pub struct Db9DagHandler<S: Snapshot, A = StubAccessor<CloudStore<S>>>
+pub struct Db9DagHandler<S: Snapshot, A = StubAccessor<CloudStore>>
 where
-    A: RegionStorageAccessor<Storage = CloudStore<S>>,
+    A: RegionStorageAccessor<Storage = CloudStore>,
 {
     req: Db9DagRequest,
     scan_prefix: Vec<u8>,
@@ -1691,16 +1691,14 @@ where
     row_fetch_snap: Option<S>,
     req_ctx: ReqContext,
     storage_runtime_config: StorageRuntimeConfig,
-    row_fetch_store: Option<CloudStore<S>>,
-    scanner: Option<RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>>,
+    row_fetch_store: Option<CloudStore>,
+    scanner: Option<RangesScanner<TikvStorage<CloudStore>, ApiV1>>,
     exec_stats: Db9ExecStats,
-    finished: bool,
-    pending_projected_row: Option<Db9Row>,
 }
 
 impl<S: Snapshot, A> Db9DagHandler<S, A>
 where
-    A: RegionStorageAccessor<Storage = CloudStore<S>>,
+    A: RegionStorageAccessor<Storage = CloudStore>,
 {
     pub fn new(
         req: Db9DagRequest,
@@ -1722,8 +1720,6 @@ where
             row_fetch_store: None,
             scanner: None,
             exec_stats: Db9ExecStats::default(),
-            finished: false,
-            pending_projected_row: None,
         })
     }
 
@@ -1776,14 +1772,14 @@ where
         max_stored_row_decode_bytes_for_response(self.max_resp_size)
     }
 
-    fn scanner(&mut self) -> Result<&mut RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>> {
+    fn scanner(&mut self) -> Result<&mut RangesScanner<TikvStorage<CloudStore>, ApiV1>> {
         if self.scanner.is_none() {
             let snap = self
                 .scanner_snap
                 .take()
                 .ok_or_else(|| Error::Other("DB9 scanner was already initialized".to_owned()))?;
             let store = CloudStore::new(
-                snap,
+                snap.get_kvengine_snap().unwrap().clone(),
                 self.req_ctx.txn_start_ts.into_inner(),
                 self.req_ctx.bypass_locks.clone(),
                 self.req_ctx.access_locks.clone(),
@@ -1809,14 +1805,14 @@ where
             && self.req.get_scan().get_require_row_fetch()
     }
 
-    fn row_fetch_store(&mut self) -> Result<&mut CloudStore<S>> {
+    fn row_fetch_store(&mut self) -> Result<&mut CloudStore> {
         if self.row_fetch_store.is_none() {
             let snap = self.row_fetch_snap.take().ok_or_else(|| {
                 Error::Other("DB9 row fetch store was already initialized".to_owned())
             })?;
 
             self.row_fetch_store = Some(CloudStore::new(
-                snap,
+                snap.get_kvengine_snap().unwrap().clone(),
                 self.req_ctx.txn_start_ts.into_inner(),
                 self.req_ctx.bypass_locks.clone(),
                 self.req_ctx.access_locks.clone(),
@@ -5286,7 +5282,7 @@ fn with_db9_string_output_byte_limit_for<T>(
 #[async_trait]
 impl<S: Snapshot, A> RequestHandler for Db9DagHandler<S, A>
 where
-    A: RegionStorageAccessor<Storage = CloudStore<S>> + Send + Sync,
+    A: RegionStorageAccessor<Storage = CloudStore> + Send + Sync,
 {
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let begin = Instant::now();
@@ -5294,10 +5290,6 @@ where
         self.exec_stats.process_nanos = begin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
         result.map(HandlerOutput::ready_traced)
-    }
-
-    async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
-        self.handle_streaming_request_inner().await
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -5340,41 +5332,15 @@ fn db9_scanner_ranges(req_ranges: &[KeyRange], desc: bool) -> Vec<Range> {
 
 impl<S: Snapshot, A> Db9DagHandler<S, A>
 where
-    A: RegionStorageAccessor<Storage = CloudStore<S>>,
+    A: RegionStorageAccessor<Storage = CloudStore>,
 {
     async fn handle_request_inner(&mut self) -> Result<MemoryTraceGuard<Response>> {
         self.validate_request()?;
         let limit = self.limit()?;
-        let mut out = self
-            .next_select_response_chunk(limit, false, true)
-            .await?
-            .unwrap_or_default();
-        let resp = self.encode_select_response(&mut out)?;
-        Ok(resp.into())
-    }
-
-    async fn next_select_response_chunk(
-        &mut self,
-        limit: Option<usize>,
-        allow_chunk_boundary: bool,
-        emit_empty: bool,
-    ) -> Result<Option<Db9SelectResponse>> {
         let mut out = Db9SelectResponse::default();
         self.apply_exec_stats(&mut out);
         let mut response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&out);
         let uses_index_row_fetch = self.uses_index_row_fetch();
-
-        if self.finished {
-            return if emit_empty { Ok(Some(out)) } else { Ok(None) };
-        }
-        if matches!(limit, Some(0)) {
-            self.finished = true;
-            return if emit_empty { Ok(Some(out)) } else { Ok(None) };
-        }
-
-        if let Some(pending_row) = self.pending_projected_row.take() {
-            self.append_projected_row(&mut out, &mut response_size_tracker, pending_row)?;
-        }
 
         while !self.limit_reached(limit) {
             let next = {
@@ -5382,7 +5348,6 @@ where
                 scanner.next().await.map_err(Error::from)
             };
             let Some(kv) = next? else {
-                self.finished = true;
                 break;
             };
             let kv_bytes = kv.key().len().saturating_add(kv.value().len());
@@ -5445,37 +5410,15 @@ where
                 continue;
             }
 
-            let projection_output_budget = if allow_chunk_boundary {
-                self.max_resp_size
-            } else {
-                remaining_output_budget
-            };
             let projected_row = with_db9_string_output_byte_limit_for(
-                projection_output_budget,
+                remaining_output_budget,
                 Db9StringOutputContext::Projection,
                 || project_row(&self.req, &row),
             )?;
-            if allow_chunk_boundary
-                && !out.get_rows().is_empty()
-                && self.projected_response_size(&response_size_tracker, &projected_row)
-                    > self.max_resp_size
-            {
-                self.pending_projected_row = Some(projected_row);
-                break;
-            }
 
             self.append_projected_row(&mut out, &mut response_size_tracker, projected_row)?;
         }
-
-        if self.limit_reached(limit) {
-            self.finished = true;
-        }
-
-        if out.get_rows().is_empty() && !emit_empty {
-            return Ok(None);
-        }
-        self.apply_exec_stats(&mut out);
-        Ok(Some(out))
+        Ok(self.encode_select_response(&mut out)?.into())
     }
 
     fn limit_reached(&self, limit: Option<usize>) -> bool {
@@ -5517,18 +5460,5 @@ where
         let mut resp = Response::default();
         resp.set_data(data);
         Ok(resp)
-    }
-
-    async fn handle_streaming_request_inner(&mut self) -> Result<(Option<Response>, bool)> {
-        self.validate_request()?;
-        let limit = self.limit()?;
-        let Some(mut out) = self.next_select_response_chunk(limit, true, false).await? else {
-            return Ok((None, true));
-        };
-        let resp = self.encode_select_response(&mut out)?;
-        Ok((
-            Some(resp),
-            self.finished && self.pending_projected_row.is_none(),
-        ))
     }
 }

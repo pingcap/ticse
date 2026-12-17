@@ -199,7 +199,7 @@ pub fn must_get(
 ) {
     for _ in 1..300 {
         if let Some(snapshot) = engine.get_snap_access(region_id) {
-            let item = snapshot.get(cf, key, 0);
+            let item = snapshot.get(cf, key, 0).unwrap();
             let res = item.get_value();
             if let Some(value) = value {
                 if !res.is_empty() {
@@ -221,7 +221,7 @@ pub fn must_get(
             panic!("engine snap for {} is none.", region_id)
         }
     };
-    let item = snapshot.get(cf, key, 0);
+    let item = snapshot.get(cf, key, 0).unwrap();
     let res = item.get_value();
     if (value.is_none() && res.is_empty()) || (value.is_some() && value.unwrap() == res) {
         return;

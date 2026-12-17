@@ -14,6 +14,7 @@
 
 mod test_blob;
 mod test_merge_iter;
+mod test_metadata;
 
 use std::{cmp::Ordering::*, iter::Iterator as _, ops::Deref};
 
@@ -22,7 +23,10 @@ use proptest::{prelude::*, test_runner::TestCaseResult};
 use rand::Rng;
 
 use super::table::*;
-use crate::{next, next_async, next_version, next_version_async};
+use crate::{
+    table::{self, file},
+    tests::ReadMode,
+};
 
 #[derive(Debug)]
 struct SimpleIterator {
@@ -40,15 +44,6 @@ struct SimpleIterator {
 impl SimpleIterator {
     fn new(keys: Vec<&'static str>, vals: Vec<&'static str>, reversed: bool, version: u64) -> Self {
         Self::new_inner(keys, vals, reversed, version, true)
-    }
-
-    async fn new_async(
-        keys: Vec<&'static str>,
-        vals: Vec<&'static str>,
-        reversed: bool,
-        version: u64,
-    ) -> Self {
-        Self::new_inner(keys, vals, reversed, version, false)
     }
 
     fn new_inner(
@@ -82,18 +77,9 @@ impl SimpleIterator {
     }
 
     fn new_multi_version(max_ver: u64, min_ver: u64, reversed: bool) -> Self {
-        Self::new_multi_version_inner(max_ver, min_ver, reversed, true)
-    }
-
-    async fn new_multi_version_async(max_ver: u64, min_ver: u64, reversed: bool) -> Self {
-        Self::new_multi_version_inner(max_ver, min_ver, reversed, false)
-    }
-
-    fn new_multi_version_inner(max_ver: u64, min_ver: u64, reversed: bool, is_sync: bool) -> Self {
         let mut last_offs = vec![];
         let mut keys = vec![];
         let mut vals = vec![];
-        let mut syncs = vec![];
 
         let mut rng = rand::thread_rng();
         for i in 0..100 {
@@ -103,16 +89,15 @@ impl SimpleIterator {
                 keys.push(key.clone());
                 let val = Value::encode_buf(0, &[], j, key.chunk());
                 vals.push(val);
-                syncs.push(is_sync);
                 if rng.gen_range(0..4) == 0 {
                     break;
                 }
             }
         }
         Self {
+            vals_is_sync: vec![true; keys.len()],
             keys,
             vals,
-            vals_is_sync: syncs,
             idx: 0,
             reversed,
             latest_offsets: last_offs,
@@ -190,81 +175,42 @@ impl SimpleIterator {
         false
     }
 
-    fn value_is_sync(&self) -> bool {
-        self.vals_is_sync[self.entry_idx()]
+    fn read_entry(&self, index: usize) -> Result<()> {
+        use std::sync::{Arc, LazyLock};
+
+        use crate::table::file::{File, InMemFile};
+
+        static FILE: LazyLock<Arc<dyn File>> =
+            LazyLock::new(|| Arc::new(InMemFile::new_async_only(1, Bytes::from_static(&[0; 256]))));
+        if !self.vals_is_sync[index] {
+            file::read(&FILE, (index % 256) as u64, 1)?;
+        }
+        Ok(())
     }
 }
 
-#[maybe_async::async_trait]
 impl Iterator for SimpleIterator {
-    fn next(&mut self) {
-        self.next_inner();
-
-        if self.valid() {
-            assert!(self.value_is_sync(), "next: value is async: {:?}", self);
-        }
-    }
-
-    async fn next_async(&mut self) {
-        self.next_inner();
-
-        if self.valid() {
-            assert!(
-                !self.value_is_sync(),
-                "next_async: value is sync: {:?}",
-                self
-            );
-        }
-    }
-
-    fn is_next_sync(&self) -> bool {
-        let idx = if !self.reversed {
-            self.idx + 1
-        } else {
+    fn next(&mut self) -> crate::table::Result<()> {
+        let next = if self.reversed {
             self.idx - 1
+        } else {
+            self.idx + 1
         };
-        // `is_next_sync` is usually implemented by check the boundary of blocks.
-        // So the `idx` out of bound is considered as not sync.
-        // This also ensure the correctness of `ConcatIterator`.
-        self.entry_idx_inner(idx, 0)
-            .is_some_and(|entry_idx| self.vals_is_sync[entry_idx])
-    }
-
-    fn next_version(&mut self) -> bool {
-        let ok = self.next_version_inner();
-
-        if ok {
-            assert!(
-                self.value_is_sync(),
-                "next_version: value is async: {:?}",
-                self
-            );
+        if let Some(index) = self.entry_idx_inner(next, 0) {
+            self.read_entry(index)?;
         }
-        ok
+        self.next_inner();
+        Ok(())
     }
 
-    async fn next_version_async(&mut self) -> bool {
-        let ok = self.next_version_inner();
-
-        if ok {
-            assert!(
-                !self.value_is_sync(),
-                "next_version_async: value is sync: {:?}",
-                self
-            );
+    fn next_version(&mut self) -> crate::table::Result<bool> {
+        if let Some(index) = self.entry_idx_inner(self.idx, self.ver_idx + 1) {
+            self.read_entry(index)?;
         }
-        ok
+        Ok(self.next_version_inner())
     }
 
-    fn is_next_version_sync(&self) -> bool {
-        // Versions of the same key are usually in the same block (old block).
-        // So the `ver_idx` out of bound is considered as sync.
-        self.entry_idx_inner(self.idx, self.ver_idx + 1)
-            .is_none_or(|entry_idx| self.vals_is_sync[entry_idx])
-    }
-
-    #[maybe_async]
-    async fn rewind(&mut self) {
+    fn rewind(&mut self) -> crate::table::Result<()> {
         if !self.reversed {
             self.idx = 0;
             self.ver_idx = 0;
@@ -272,10 +218,10 @@ impl Iterator for SimpleIterator {
             self.idx = self.latest_offsets.len() as i32 - 1;
             self.ver_idx = 0;
         }
+        Ok(())
     }
 
-    #[maybe_async]
-    async fn seek(&mut self, key: InnerKey<'_>) {
+    fn seek(&mut self, key: InnerKey<'_>) -> crate::table::Result<()> {
         self.idx = search(self.latest_offsets.len(), |idx| {
             self.keys[self.latest_offsets[idx]].chunk().cmp(key.deref()) != Less
         }) as i32;
@@ -283,6 +229,7 @@ impl Iterator for SimpleIterator {
         if self.reversed && (!self.valid() || self.key().cmp(&key) != Equal) {
             self.idx -= 1;
         }
+        Ok(())
     }
 
     fn key(&self) -> InnerKey<'_> {
@@ -299,22 +246,22 @@ impl Iterator for SimpleIterator {
     }
 }
 
-#[maybe_async::both]
-async fn get_all(it: &mut dyn Iterator) -> (Vec<Bytes>, Vec<Bytes>) {
+fn get_all(it: &mut dyn Iterator) -> (Vec<Bytes>, Vec<Bytes>) {
     let mut keys = vec![];
     let mut vals = vec![];
     while it.valid() {
         let key_b = Bytes::copy_from_slice(it.key().deref());
         keys.push(key_b);
         vals.push(Bytes::copy_from_slice(it.value().get_value()));
-        next!(it).await;
+        it.next().unwrap();
     }
     (keys, vals)
 }
 
-#[allow(dead_code)]
-#[maybe_async::both]
-async fn get_all_versions(it: &mut dyn Iterator) -> (Vec<Bytes>, Vec<Bytes>, Vec<u64>) {
+async fn collect_entries(
+    it: &mut dyn Iterator,
+    all_versions: bool,
+) -> (Vec<Bytes>, Vec<Bytes>, Vec<u64>) {
     let mut keys = vec![];
     let mut vals = vec![];
     let mut vers = vec![];
@@ -324,7 +271,11 @@ async fn get_all_versions(it: &mut dyn Iterator) -> (Vec<Bytes>, Vec<Bytes>, Vec
         let val = it.value();
         vals.push(Bytes::copy_from_slice(val.get_value()));
         vers.push(val.version);
-        it.next_all_version().await;
+        if all_versions {
+            table::next_all_version_async(it).await.unwrap();
+        } else {
+            table::with_not_ready_retry(|| it.next()).await.unwrap();
+        }
     }
     (keys, vals, vers)
 }
@@ -437,57 +388,57 @@ fn verify_kv(it: &dyn Iterator, ref_it: &SimpleIterator) -> TestCaseResult {
     Ok(())
 }
 
-#[maybe_async::both]
 async fn verify_iter_core(
     it: &mut dyn Iterator,
     ref_it: &mut SimpleIterator,
     check_versions: bool,
+    mode: ReadMode,
 ) -> TestCaseResult {
     while it.valid() {
         prop_assert!(ref_it.valid());
         verify_kv(it, ref_it)?;
 
         if check_versions {
-            while next_version!(it).await {
-                let ok = next_version!(ref_it).await;
+            while mode.read(|| it.next_version()).await.unwrap() {
+                let ok = mode.read(|| ref_it.next_version()).await.unwrap();
                 prop_assert!(ok);
                 verify_kv(it, ref_it)?;
             }
-            let ok = next_version!(ref_it).await;
+            let ok = mode.read(|| ref_it.next_version()).await.unwrap();
             prop_assert!(!ok);
         }
 
-        next!(it).await;
-        next!(ref_it).await;
+        mode.read(|| it.next()).await.unwrap();
+        mode.read(|| ref_it.next()).await.unwrap();
     }
     prop_assert!(!ref_it.valid());
     Ok(())
 }
 
-#[maybe_async::both]
 async fn init_iter(
     it: &mut dyn Iterator,
     ref_iter: &mut SimpleIterator,
     seek_key: Option<InnerKey<'_>>,
+    mode: ReadMode,
 ) {
     if let Some(key) = seek_key {
-        it.seek(key).await;
-        ref_iter.seek(key).await;
+        mode.read(|| it.seek(key)).await.unwrap();
+        ref_iter.seek(key).unwrap();
     } else {
-        it.rewind().await;
-        ref_iter.rewind().await;
+        mode.read(|| it.rewind()).await.unwrap();
+        ref_iter.rewind().unwrap();
     }
 }
 
-#[maybe_async::both]
 async fn verify_iter(
     it: &mut dyn Iterator,
     ref_iter: &mut SimpleIterator,
     seek_key: Option<InnerKey<'_>>,
+    mode: ReadMode,
 ) -> TestCaseResult {
     for check_version in [false, true] {
-        init_iter(it, ref_iter, seek_key).await;
-        verify_iter_core(it, ref_iter, check_version).await?;
+        init_iter(it, ref_iter, seek_key, mode).await;
+        verify_iter_core(it, ref_iter, check_version, mode).await?;
     }
     Ok(())
 }
@@ -497,7 +448,7 @@ fn test_simple_iterator() {
     let keys = vec!["1", "2", "3"];
     let vals = vec!["v1", "v2", "v3"];
     let mut it = Box::new(SimpleIterator::new(keys.clone(), vals.clone(), false, 1));
-    it.rewind();
+    it.rewind().unwrap();
     let (n_keys, n_vals) = get_all(it.as_mut());
     for i in 0..keys.len() {
         assert_eq!(keys[i].as_bytes(), n_keys[i]);
@@ -523,8 +474,8 @@ async fn test_simple_iterator_async() {
     {
         let mut it = Box::new(SimpleIterator::from_kvs(kvs.clone(), false));
 
-        it.rewind_async().await;
-        let (n_keys, n_vals) = get_all_async(it.as_mut()).await;
+        table::with_not_ready_retry(|| it.rewind()).await.unwrap();
+        let (n_keys, n_vals, _) = collect_entries(it.as_mut(), false).await;
         assert_eq!(
             n_keys,
             [1, 2, 3]
@@ -540,8 +491,8 @@ async fn test_simple_iterator_async() {
                 .collect::<Vec<_>>()
         );
 
-        it.rewind_async().await;
-        let (n_keys, n_vals, n_vers) = get_all_versions_async(it.as_mut()).await;
+        table::with_not_ready_retry(|| it.rewind()).await.unwrap();
+        let (n_keys, n_vals, n_vers) = collect_entries(it.as_mut(), true).await;
         assert_eq!(
             n_keys,
             [1, 2, 2, 3]
@@ -563,8 +514,8 @@ async fn test_simple_iterator_async() {
     {
         let mut it = Box::new(SimpleIterator::from_kvs(kvs, true));
 
-        it.rewind_async().await;
-        let (n_keys, n_vals) = get_all_async(it.as_mut()).await;
+        table::with_not_ready_retry(|| it.rewind()).await.unwrap();
+        let (n_keys, n_vals, _) = collect_entries(it.as_mut(), false).await;
         assert_eq!(
             n_keys,
             [3, 2, 1]
@@ -580,8 +531,8 @@ async fn test_simple_iterator_async() {
                 .collect::<Vec<_>>()
         );
 
-        it.rewind_async().await;
-        let (n_keys, n_vals, _) = get_all_versions_async(it.as_mut()).await;
+        table::with_not_ready_retry(|| it.rewind()).await.unwrap();
+        let (n_keys, n_vals, _) = collect_entries(it.as_mut(), true).await;
         assert_eq!(
             n_keys,
             [3, 2, 2, 1]

@@ -1,22 +1,27 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cell::Cell, cmp::Ordering, ops::Bound};
+use std::{cell::Cell, cmp::Ordering};
 
-use engine_traits::{CfName, DATA_KEY_PREFIX_LEN, IterOptions};
-use tikv_util::{
-    keybuilder::KeyBuilder, metrics::CRITICAL_ERROR, panic_when_unexpected_key_or_data,
-    set_panic_mark,
-};
-use txn_types::{Key, TimeStamp};
+use tikv_util::{metrics::CRITICAL_ERROR, panic_when_unexpected_key_or_data, set_panic_mark};
+use txn_types::Key;
 
 use crate::{
-    CfStatistics, Error, Iterator, Result, SEEK_BOUND, ScanMode, Snapshot,
+    CfStatistics, Error, Result, SEEK_BOUND,
+    btree_engine::BTreeEngineIterator,
     stats::{StatsCollector, StatsKind},
 };
 
-pub struct Cursor<I: Iterator> {
-    iter: I,
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum ScanMode {
+    Forward,
+    Backward,
+    Mixed,
+}
+
+/// Cursor for the in-memory engine's seek and scan tests.
+pub struct Cursor {
+    iter: BTreeEngineIterator,
     scan_mode: ScanMode,
     // prefix_seek doesn't support seek_to_first and seek_to_last.
     prefix_seek: bool,
@@ -43,8 +48,8 @@ macro_rules! near_loop {
     }};
 }
 
-impl<I: Iterator> Cursor<I> {
-    pub fn new(iter: I, mode: ScanMode, prefix_seek: bool) -> Self {
+impl Cursor {
+    pub fn new(iter: BTreeEngineIterator, mode: ScanMode, prefix_seek: bool) -> Self {
         Self {
             iter,
             scan_mode: mode,
@@ -85,7 +90,6 @@ impl<I: Iterator> Cursor<I> {
 
         assert_ne!(self.scan_mode, ScanMode::Backward);
         if self.max_key.as_ref().is_some_and(|k| k <= key.as_encoded()) {
-            self.iter.validate_key(key)?;
             return Ok(false);
         }
 
@@ -128,7 +132,6 @@ impl<I: Iterator> Cursor<I> {
             return Ok(true);
         }
         if self.max_key.as_ref().is_some_and(|k| k <= key.as_encoded()) {
-            self.iter.validate_key(key)?;
             return Ok(false);
         }
         if ord == Ordering::Greater {
@@ -174,28 +177,9 @@ impl<I: Iterator> Cursor<I> {
         Ok(true)
     }
 
-    /// Get the value of specified key.
-    ///
-    /// This method assume the current position of cursor is
-    /// around `key`, otherwise you should `seek` first.
-    pub fn get(&mut self, key: &Key, statistics: &mut CfStatistics) -> Result<Option<&[u8]>> {
-        if self.scan_mode != ScanMode::Backward {
-            if self.near_seek(key, statistics)? && self.key(statistics) == &**key.as_encoded() {
-                return Ok(Some(self.value(statistics)));
-            }
-            return Ok(None);
-        }
-        if self.near_seek_for_prev(key, statistics)? && self.key(statistics) == &**key.as_encoded()
-        {
-            return Ok(Some(self.value(statistics)));
-        }
-        Ok(None)
-    }
-
     pub fn seek_for_prev(&mut self, key: &Key, statistics: &mut CfStatistics) -> Result<bool> {
         assert_ne!(self.scan_mode, ScanMode::Forward);
         if self.min_key.as_ref().is_some_and(|k| k >= key.as_encoded()) {
-            self.iter.validate_key(key)?;
             return Ok(false);
         }
 
@@ -228,7 +212,6 @@ impl<I: Iterator> Cursor<I> {
         }
 
         if self.min_key.as_ref().is_some_and(|k| k >= key.as_encoded()) {
-            self.iter.validate_key(key)?;
             return Ok(false);
         }
 
@@ -403,157 +386,5 @@ impl<I: Iterator> Cursor<I> {
             );
             Err(e)
         }
-    }
-}
-
-/// A handy utility to build a snapshot cursor according to various
-/// configurations.
-pub struct CursorBuilder<'a, S: Snapshot> {
-    snapshot: &'a S,
-    cf: CfName,
-
-    scan_mode: ScanMode,
-    fill_cache: bool,
-    prefix_seek: bool,
-    upper_bound: Option<Key>,
-    lower_bound: Option<Key>,
-    // hint for we will only scan data with commit_ts >/>= hint_min_ts
-    hint_min_ts: Option<Bound<TimeStamp>>,
-    // hint for we will only scan data with commit_ts </<= hint_max_ts
-    hint_max_ts: Option<Bound<TimeStamp>>,
-    key_only: bool,
-    max_skippable_internal_keys: u64,
-}
-
-impl<'a, S: 'a + Snapshot> CursorBuilder<'a, S> {
-    /// Initialize a new `CursorBuilder`.
-    pub fn new(snapshot: &'a S, cf: CfName) -> Self {
-        CursorBuilder {
-            snapshot,
-            cf,
-
-            scan_mode: ScanMode::Forward,
-            fill_cache: true,
-            prefix_seek: false,
-            upper_bound: None,
-            lower_bound: None,
-            hint_min_ts: None,
-            hint_max_ts: None,
-            key_only: false,
-            max_skippable_internal_keys: 0,
-        }
-    }
-
-    /// Set whether or not read operations should fill the cache.
-    ///
-    /// Defaults to `true`.
-    #[inline]
-    #[must_use]
-    pub fn fill_cache(mut self, fill_cache: bool) -> Self {
-        self.fill_cache = fill_cache;
-        self
-    }
-
-    /// Set whether or not to use prefix seek.
-    ///
-    /// Defaults to `false`, it means use total order seek.
-    #[inline]
-    #[must_use]
-    pub fn prefix_seek(mut self, prefix_seek: bool) -> Self {
-        self.prefix_seek = prefix_seek;
-        self
-    }
-
-    /// Set iterator scanning mode.
-    ///
-    /// Defaults to `ScanMode::Forward`.
-    #[inline]
-    #[must_use]
-    pub fn scan_mode(mut self, scan_mode: ScanMode) -> Self {
-        self.scan_mode = scan_mode;
-        self
-    }
-
-    /// Set iterator range by giving lower and upper bound.
-    /// The range is left closed right open.
-    ///
-    /// Both default to `None`.
-    #[inline]
-    #[must_use]
-    pub fn range(mut self, lower: Option<Key>, upper: Option<Key>) -> Self {
-        self.lower_bound = lower;
-        self.upper_bound = upper;
-        self
-    }
-
-    /// Set the hint for the minimum commit ts we want to scan.
-    ///
-    /// Default is empty.
-    #[inline]
-    #[must_use]
-    pub fn hint_min_ts(mut self, ts_bound: Option<Bound<TimeStamp>>) -> Self {
-        self.hint_min_ts = ts_bound;
-        self
-    }
-
-    /// Set the hint for the maximum commit ts we want to scan.
-    ///
-    /// Default is empty.
-    #[inline]
-    #[must_use]
-    pub fn hint_max_ts(mut self, ts_bound: Option<Bound<TimeStamp>>) -> Self {
-        self.hint_max_ts = ts_bound;
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn key_only(mut self, key_only: bool) -> Self {
-        self.key_only = key_only;
-        self
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn max_skippable_internal_keys(mut self, count: u64) -> Self {
-        self.max_skippable_internal_keys = count;
-        self
-    }
-
-    /// Build `Cursor` from the current configuration.
-    pub fn build(self) -> Result<Cursor<S::Iter>> {
-        let l_bound = if let Some(b) = self.lower_bound {
-            let builder = KeyBuilder::from_vec(b.into_encoded(), DATA_KEY_PREFIX_LEN, 0);
-            Some(builder)
-        } else {
-            None
-        };
-        let u_bound = if let Some(b) = self.upper_bound {
-            let builder = KeyBuilder::from_vec(b.into_encoded(), DATA_KEY_PREFIX_LEN, 0);
-            Some(builder)
-        } else {
-            None
-        };
-        let mut iter_opt = IterOptions::new(l_bound, u_bound, self.fill_cache);
-        if let Some(ts_bound) = self.hint_min_ts {
-            iter_opt.set_hint_min_ts(ts_bound.map(TimeStamp::into_inner));
-        }
-        if let Some(ts_bound) = self.hint_max_ts {
-            iter_opt.set_hint_max_ts(ts_bound.map(TimeStamp::into_inner));
-        }
-        iter_opt.set_key_only(self.key_only);
-        iter_opt.set_max_skippable_internal_keys(self.max_skippable_internal_keys);
-
-        // prefix_seek is only used for single key, so set prefix_same_as_start for
-        // safety.
-        if self.prefix_seek {
-            iter_opt.use_prefix_seek();
-            iter_opt.set_prefix_same_as_start(true);
-        }
-        Ok(Cursor::new(
-            self.snapshot.iter(self.cf, iter_opt)?,
-            self.scan_mode,
-            self.prefix_seek,
-        ))
     }
 }

@@ -61,7 +61,7 @@ impl ReadLimiterCore {
     pub fn new(config: Config) -> Self {
         Self {
             dry_run: AtomicBool::from(config.dry_run),
-            startup_max_read_cpu_ratio: config.max_read_cpu_ratio,
+            startup_max_read_cpu_ratio: config.max_read_cpu_ratio(),
             cpu_throttle_manager: RwLock::new(None),
             service_limit_fetcher: RwLock::new(None),
         }
@@ -132,6 +132,13 @@ impl ReadLimiter {
     pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
         let mut guard = self.service_limit_fetcher.write().unwrap();
         *guard = Some(fetcher);
+    }
+
+    /// Returns whether turning on PD service limits needs a restart: CPU
+    /// throttling runs without the service-limit fetcher, which is started only
+    /// at startup.
+    pub fn pd_service_limit_needs_restart(&self) -> bool {
+        self.is_cpu_throttle_enabled() && self.service_limit_fetcher.read().unwrap().is_none()
     }
 
     /// Hot-update the resident service_limit fetcher's configuration, if one is

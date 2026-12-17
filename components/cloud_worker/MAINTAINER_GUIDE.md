@@ -107,7 +107,7 @@ Main steps (rough order):
    - One for heavy worker tasks (`worker-server`).
    - One for HTTP serving (`hyper-server`).
    - The split prevents hyper from being blocked by long tasks.
-2. Create a `RunningController` to manage shutdown.
+2. Create one `WorkerLifecycle` for admission, drain, and maintenance shutdown.
 3. Initialize DFS client (`S3Fs`) from config.
 4. Initialize caches and helpers.
    - block cache, columnar meta cache, meta file cache.
@@ -140,10 +140,26 @@ Design rationale:
   or to keep background loops simple.
 
 Shutdown behavior:
-- A oneshot is used to break the hyper loop.
-- `RunningController` stops background loops.
-- Replication worker is stopped and joined.
-- Shutdown can be forced in tests (random). 
+- Normal termination irreversibly closes common admission before stopping
+  services: `Accepting -> Draining -> Drained`. `/readyz` then returns 503;
+  HTTP dispatch rejects requests after authorization, except `/healthz`,
+  `/metrics`, `/debug`, and `/debug/*`. `/healthz` remains 200 for liveness
+  compatibility. Permit waiters and pre-admission coprocessor, compaction, and
+  load-data uploads wake and reject. Compactor registration stops.
+- Drain counts execution ownership, not connections or semaphore occupancy:
+  detached preparation/compaction and batch item cancellation retain their
+  guards; the batch coordinator retains a separate guard through merge/encode.
+  HTTP keep-alive and gRPC delegate requests cannot bypass closure.
+- Keep transports, fair-executor owner, IO runtimes, memory owners and resource
+  metering alive until accepted work drains, then gracefully finish HTTP
+  responses before stopping services. Dropping the fair owner earlier cancels
+  accepted requests. Drain has no timeout; forced termination needs recovery.
+- The same lifecycle closes native BR maintenance, local GC, and compactor
+  registration; their interval waits wake on closure without counting idle
+  maintenance as accepted work. An owner-only guard closes the lifecycle on
+  drop or startup unwind; dropping shared handles does not close it.
+  Replication worker is stopped and joined. The test-only force path may
+  interrupt work instead of draining.
 
 --------------------------------------------------------------------------
 ## Configuration Model (Conceptual)
@@ -280,7 +296,8 @@ Design rationale:
 Design rationale:
 - Keyspace fairness is required for multi-tenant environments.
 - Vector-index compaction is CPU heavy and must not queue long.
-- Use semaphores instead of queues to keep timeouts simple.
+- Use semaphores instead of queues to keep timeouts simple. Permit waits rejected
+  by drain report `draining`, not `queue_full`.
 
 ### Thread pools and runtime separation
 
@@ -338,9 +355,9 @@ match the top request's type and payload, and checks every item against the
 blacklist before any permit or snapshot is acquired.
 Each item then runs on the worker runtime with its own tracker,
 resource-metering tag, and keyspace permit, serially or concurrently as the
-envelope requests. Items do not use the optional `coprocessor-fairness` pool,
-even when it is on: the store sends batches to its `remote-worker-addr` worker,
-and that pool targets DAG requests on the `remote-coprocessor-addr` worker.
+envelope requests. Batch items use the worker runtime even when the optional
+`coprocessor-fairness` pool is on. The store prefers `remote-worker-addr` for
+Analyze and uses `remote-coprocessor-addr` when the dedicated address is empty.
 A coordinator and its task sets enforce the deadline on the
 items, including while an item is inside a long poll. A serial batch gives its
 items the request budget minus one item's share. At that deadline it keeps the
@@ -366,7 +383,10 @@ discard results whose scans are finished; HTTP cancellation still stops it. It
 encodes the outer response under the top request's tracker and resource tag, so
 attribution covers the batch end to end. An infrastructure failure rejects the
 whole batch without starting later serial items; ordinary per-item coprocessor
-errors remain finalizer inputs. Memory pressure is an item
+errors remain finalizer inputs.
+Closing a permit wait also returns an item-level retryable busy response rather
+than aborting accepted siblings during normal shutdown.
+Memory pressure is an item
 outcome, not an infrastructure failure: RSS high water after the permit wait,
 a snapshot that the memory limiter rejects, or a strict file-memory-quota wait
 timeout answers that item as
@@ -448,8 +468,10 @@ OFF retains its existing stage-specific timeout responses and starts tracker
 accounting after snapshot construction. ON includes caller-polled snapshot work
 in request accounting.
 
-The service owner closes admission, cancels and drains tasks, stops the periodic
-maintenance thread, and joins YATP before Tokio and resource metering shut down.
+Normal worker shutdown drains common execution ownership before dropping the
+service owner. Its destructor closes pool admission, cancels any remaining tasks
+(including on forced shutdown), stops maintenance, and joins YATP before Tokio
+and resource metering shut down.
 Idle maintenance uses the existing shared queue/metric cleanup intervals without
 TiKV's automatic scaling manager. Request handles cannot submit after owner
 shutdown. Snapshot draining has no hard time bound: neither per-chunk S3 timeouts
@@ -483,15 +505,17 @@ deferred.
 
 - Request timeout uses the coprocessor context max duration.
 - If max duration is zero, a default timeout is applied.
-- `cop_max_resp_size` limits response size during execution.
+- Unary DAGs with resumable row scans can finish a page after crossing
+  `cop_max_resp_size`. Finishing a page flushes buffered partial aggregates
+  before returning the continuation. The flush can exceed the size threshold.
 - TiKV normally applies `kvengine.remote_coprocessor_topn_max_pushdown_rows`
   while it still has the parsed DAG, sending `TopN.limit - 1` as the page for a
   larger non-partition TopN. The worker's `cop_topn_max_pushdown_rows` is a
   rolling-upgrade compatibility override for older TiKV requests carrying the
   `u32::MAX` paging sentinel. It defaults to zero, which returns before parsing
   the nested DAG. A finite page from a newer TiKV also skips worker parsing.
-  Rewritten responses stop at the row cap, `cop_max_resp_size`, or source drain,
-  whichever comes first; the byte cap is checked after a complete batch.
+  Rewritten TopN on a resumable row scan can also use this page-break path
+  because it passes through source batches. The normal row cap still applies.
 - If the request includes `DFS_REMOTE_CACHE_ADDR_HEADER`,
   the worker wraps S3Fs with `RemoteCachedDfs`.
 - The remote cache path uses `cop_remote_dfs_cache_ttl`
@@ -519,7 +543,8 @@ reserve the entire batch before IO, skip it if admission fails, and retain its
 backing through request completion. Protection is capped at half the shared
 budget; it does not reserve that half while idle. RSS pressure skips new prefetch.
 Columnar background prefetch remains opportunistic and does not retain a request
-batch. Dropping either execution mode cancels its outstanding SST prefetch tasks.
+batch. Both fairness modes return the first observed segment read error and
+cancel outstanding reads in that batch. Dropping a request also cancels its prefetch.
 
 Cache-hit ratios are recorded. Prefetch deadline failures follow the error mapping
 below; successful prefetch reduces remote reads during execution but does not
@@ -542,13 +567,17 @@ Key metrics:
 - `tikv_worker_remote_cop_prefetch_duration_seconds`
 - `tikv_worker_remote_cop_request_duration_seconds`
 - Request and failure metrics use bounded top-level request types and
-  stage-oriented reasons; pre-admission classification only reads `Request::tp`.
+  stage-oriented reasons. Whole HTTP coprocessor requests rejected by drain
+  before decoding count once as `unknown`/`failure` with reason `draining`.
 - Fair-execution cancellation uses failure reason `cancelled`, separate from
   `process_error`. Execution and HTTP cancellation share one atomic decision
   for the terminal outcome and failure reason. The first recorded result wins,
   even if a disconnect races the final execution poll. OFF records directly.
 - Completed scan work is recorded before RU discounting. HTTP request and stage
   duration histograms retain their success-path semantics.
+- Successful HTTP DAG responses carry write and default CF read flow in optional
+  headers for the originating store's flow accounting. Older workers omit the
+  headers, so the store has no read flow for those offloads.
 - Derive failure rate from `tikv_worker_remote_cop_requests_total` alone, as
   `outcome="failure"` over all outcomes. `tikv_worker_remote_cop_failed_requests_counter`
   attributes failed units of work and is not a subset of requests: a batch
@@ -603,6 +632,12 @@ which then proxies a request back to a CSE node.
 7. Worker executes coprocessor locally.
 8. Worker returns gRPC response.
 
+The gRPC path retains its completion-queue execution policy. A common lifecycle
+guard spans delegate execution and response bookkeeping; requests arriving after
+closure are rejected with `UNAVAILABLE` while accepted work drains.
+Synchronous store lookup or execution can still delay rejection on a busy
+completion queue.
+
 ### Why this path exists
 
 - Some environments prefer gRPC and direct delegate requests.
@@ -635,8 +670,16 @@ CSE nodes ask the worker to compact SST data and return a new file.
 
 When `config.register` is enabled:
 - The worker builds a remote compaction URL.
-- A background loop periodically registers the URL with each store.
-- Stores are fetched from PD, excluding TiFlash.
+- Only a unicast worker address with a nonzero port can be advertised.
+- A worker-pool task periodically registers the URL with each non-TiFlash store
+  discovered through PD. On admission closure, it finishes its bounded
+  registration round and deregisters its URL only from stores in the last
+  successful PD listing. A failed lookup retains that list; a successful empty
+  lookup clears it.
+- Deregistration is best effort and independent of the configured compaction
+  URL. To scale to zero, clear the configured URL and verify that
+  `GET /kvengine/compactor` returns an empty list on each store after workers
+  shut down.
 
 Design rationale:
 - Periodic re-registration tolerates store restarts.
@@ -868,14 +911,18 @@ and store them in DFS for later commit.
 3. Worker resolves the keyspace encryption state through PD and DFS, falling
    back to shard metadata when PD has no encryption-meta file id.
 4. Worker decrypts the selected encryption key (if any).
-5. Worker validates checksum and parses entries.
-6. Worker builds a `TxnChunk` file with target block size.
+5. Worker allocates a chunk id, then receives the whole body under memory
+   admission.
+6. Worker validates the trailing checksum, builds entries, and finalizes the
+   `TxnChunk`.
 7. Worker stores the file to DFS with type `TxnChunk`.
 8. Worker returns the chunk id (from PD TSO).
 
-Admission remains held through metadata lookup and upload, including after a
-client disconnect. Legacy GET follows the same admission and metadata flow
-without reading its body.
+The worker owns admission through metadata lookup and upload, even if the HTTP
+waiter disconnects. During reception, 60 seconds without non-empty body data
+ends the request with `503` (`body_read_timeout`) and releases the receive buffer,
+shared quota, and permit. The idle timeout does not apply to the DFS write.
+Legacy GET follows the same admission and metadata flow without reading its body.
 
 ### Why per-keyspace permits
 
@@ -899,17 +946,48 @@ Reasoning:
 ### Integrity checks
 
 - The request body includes a trailing CRC32 checksum.
-- The worker verifies checksum before parsing.
+- The worker receives the whole body before validating its trailing checksum or
+  building entries. Only successful EOF framing, checksum validation and entry
+  validation permit DFS publication; checksum-only empty requests remain valid.
 - Checksum mismatch returns `400`.
-- After CRC verification, txn fields are decoded with checked slices; truncated
-  fields, unsupported operations/actions and descending inner keys return `400`
-  without publishing a file. Sorted keys are required by block prefix encoding.
+- Checked decoding rejects truncated fields, unsupported operations/actions and
+  non-increasing inner keys with `400` after EOF. The previous inner key borrows
+  the stable request buffer; each transaction key must have exactly one mutation.
+  Strictly increasing keys also satisfy block prefix encoding's ordering
+  requirement.
 - Txn uploads check entry lengths and u16 block/key addresses on insertion, then
   actual encoded section lengths and u32 file offsets during finalization.
   A format error aborts the upload without publishing a file. These limits are
-  independent of memory admission; upload payload memory is not charged to the
-  shared limiter.
-  Rejections are counted by endpoint and bounded
+  independent of memory admission.
+- Reception charges only planned receive capacity before copying, excluding the
+  short-lived transport fragment and transient old/new allocation overlap when
+  growing. The contiguous body buffer grows to the greater of twice its current
+  capacity and the actual required length, admitting the entire target before
+  allocation. Charged spare capacity preserves amortized receive cost but can
+  reduce admission concurrency. Declared lengths check framing, never authorize
+  preallocation.
+- After checksum validation, one shared memory admission charges
+  `body capacity + ceil(factor * body length)` before creating the builder. The
+  startup-only `txn-chunk-builder-memory-estimate-factor` defaults to `4.0` and
+  must be finite and at least `1.0`. The factor allows for builder/output overlap
+  during finalization. Unrepresentable estimates reject admission. No per-entry
+  admission checks are needed. This heuristic is not a peak heap bound: allocator
+  excess capacity is included only in the next admission, if any; builder indexes
+  and temporaries are not separately charged. Receive storage drops before
+  finalization and its capacity charge is released immediately; the remaining
+  builder/output allowance stays held through finalization.
+  After the builder drops, the charge is reconciled to actual output capacity
+  and retained through DFS retries, even after a disconnect.
+  The dedicated microservice serving `/txn_chunk` runs with IA disabled.
+  To keep admission simple, uploads use the shared memory limiter directly
+  rather than asking the IA manager to reclaim cache. If quota is unavailable,
+  the request returns `503` without waiting.
+  `tikv_worker_upload_reserved_bytes{endpoint="txn_chunk"}` reports held charges;
+  `memory_receive`, `memory_build`, and `memory_finish` attribute rejections.
+  This accounts application payloads, not connection buffers or an RSS ceiling.
+  See [the calibration methodology and results](../../doc/features/txn_file.md#appendix-buffered-builder-memory-calibration)
+  when revisiting the factor.
+- Rejections are counted by endpoint and bounded
   `malformed_input`/`format_limit` reason in `tikv_worker_upload_rejections_total`;
   txn admission rejections share this counter with `queue_full`/`wait_timeout`.
 
@@ -923,14 +1001,89 @@ It runs inside the worker process and handles:
 - Tracking restore progress and state.
 - Enforcing concurrency and task conflict rules.
 
-Cluster backup ownership is an exception to the general multi-worker deployment
-model: cluster backup requests are routed to one designated cloud worker. Its
+Ordinary cluster backup requests are routed to one designated cloud worker. Its
 `BackupWorker` owns periodic and instant backups, including instant requests
-made while a client temporarily enables DFS workers.
+made while a client temporarily enables DFS workers. Online-pack scheduling has
+one designated owner, selected by a default-off, restart-only switch. The same
+worker can also run periodic lightweight backups. Per-keyspace timing
+and progress are loaded once from a fixed DFS state object and shared in memory.
+A separate background scan collects the last three days of published online
+packs in a memory-only catalog; older queries read DFS without expanding it.
+Historical scan failures never block backup execution or schedule control.
+One mutex serializes configuration updates and scheduling progress. PUT replaces
+all schedules; PATCH changes only supplied entries and uses null to delete a
+named keyspace schedule. Disjoint patches merge under that mutex, and
+every supplied entry is validated before persistence. Failed initialization
+retries. Unchanged schedules retain progress. Runtime progress contains only
+`next_run`; execution results are logged and published manifests supply backup
+queries. Each tick attempts due keyspaces in name order in sequential groups
+of at most 1,000. Worker time determines which slots are due at tick start.
+Successful keyspaces advance to the first aligned slot after their batch
+started. Each batch shares one PD snapshot timestamp and attempt budget.
+Failed keyspaces remain due while the tick continues to later names.
+A memory-only `changed` flag tracks unsaved
+time updates. Tick-end persistence skips unchanged state, clears the flag after
+success, and retains it after failure so a later tick retries the latest times.
+A failed write retains memory progress; after a restart the last saved times
+may repeat an execution. There are no in-flight claim records or completion queues.
+PUT, PATCH and DELETE update the cache before persisting. After a DFS error,
+the caller retries the same HTTP request to confirm durability. A failed
+PUT or PATCH preserves any pending progress flush.
+A dedicated DFS GC thread uses the startup date’s 00:15 UTC as its cadence
+anchor. Only the dedicated `tibr` node enables GC with a positive
+`dfsgc.interval`. Load-data scale-out uses a separate worker template
+with the default interval of `"0s"` (GC disabled).
+Manual and scheduled online packs take shared read guards. DFS GC takes the write guard. Blocking work owns its guard through completion.
+Lightweight backups and offline packs rely on the existing lifecycle retention
+window. See the [GC review decisions](../../doc/features/packed-backup-schedule.md#gc-review-decisions).
+Pack registration, frontier queries, and `backup_ts`
+selection all require PD's `GetMinTS` RPC and use the minimum across TSO groups.
+PD reads run outside a single synchronous state lock. Registration clamps its
+bound to the published frontier; reference counts retain shared bounds until
+all corresponding packs finish. Frontier reads advance monotonically, bounded
+by active registrations. Blocking work retains registration through catalog
+updates, including cancellation of the async waiter. Successful results enter
+the catalog before the guard releases its bound; failure also releases the guard.
+Consumers read an upper frontier before listing from the previous cursor,
+process only the half-open interval, and save the new cursor after success.
+Scheduled GC also retains canonical files referenced by manifests under
+`packed_backup/online/`.
+The read-only DFS-GC verifier uses the same exclusive lock and reference
+collection, checks existing referenced objects for deletion markers without an
+age cutoff, and reports violations without repairing them. Blocking work owns
+the lock through completion, including HTTP cancellation. Collection or tag-read
+errors fail the request; missing objects and payload integrity are outside its scope.
+The GC thread reads its protection window at startup (default one day). See
+[schedule semantics](../../doc/features/packed-backup-schedule.md).
 
 ### API surface (conceptual)
 
 - `GET /api/v1/backups`: list backups after a timestamp.
+- `GET /api/v1/x/dfs_gc/verify`: check live Store and online packed-backup references
+  for DFS deletion markers. HTTP 200 contains `passed` and offending paths;
+  incomplete scans fail with HTTP 500.
+- `GET /api/v1/x/packed_backup_schedule`: read configuration and next due time
+  for scheduled keyspaces. Optional `keyspace` filters by name.
+- `GET /api/v1/x/packed_backups` and `/api/v1/x/packed_backups/latest`:
+  list published online packs with an inclusive `backup_ts >= ts` filter.
+  Omitted `ts` defaults to the worker time minus 24 hours, with zero logical bits.
+  The catalog tracks the earliest TSO it fully covers. Only initialization and
+  eviction advance this bound. Queries outside coverage or the
+  72-hour window scan DFS for the entire requested range. Specified keyspace IDs
+  narrow DFS listing to their prefixes. Queries require a complete successful
+  scan; failures return errors and may be retried. Live publications never wait
+  for historical IO and are merged with scan results. Only the recent catalog
+  is reconstructed on restart. Reads enforce the 72-hour cutoff, and the BR
+  maintenance thread evicts expired entries even with scheduling disabled. Results
+  contain one manifest per keyspace and backup timestamp. Listing
+  requires no pagination or live PD lookup. The latest query returns the largest
+  TSO for one keyspace within 72 hours, scanning DFS when a clock rollback
+  leaves part of the window uncovered and no newer cached entry exists. External manifest deletion can
+  leave a stale path in recent and latest results until expiry or catalog rebuild.
+- `GET /api/v1/x/packed_backups/resolved_ts`: a worker-local exclusive upper
+  bound for incrementally listing and consuming published online packs.
+  Route all online packs and frontier reads to the same designated owner. Owner
+  replacement requires stopping the old process before reading the new frontier.
 - `PUT /api/v1/restore_keyspace/<id>`: start restore.
 - `GET /api/v1/restore_keyspace/<id>`: query status.
 - `DELETE /api/v1/restore_keyspace/<id>`: delete task.
@@ -938,6 +1091,10 @@ made while a client temporarily enables DFS workers.
 - `POST /api/v1/x/cluster/lightweight_backup`: enqueue an ordinary instant
   backup and flush every store's WAL before returning its backup name.
 - `POST /api/v1/x/cluster/flush_wal`: flush every store's WAL explicitly.
+- `PUT/PATCH/GET/DELETE /api/v1/x/packed_backup_schedule`: replace,
+  partially update, inspect, or remove per-keyspace online-pack schedules. Each uses a positive integer `interval_minutes` and an RFC 3339
+  start time aligned to any whole minute. Later slots follow the interval in
+  minutes. Changes preserve progress for unchanged cadence.
 
 There is no cluster DFS-worker proxy or dedicated on-demand-backup task API. A
 caller that needs temporary remote durability updates each TiKV through
@@ -948,6 +1105,62 @@ instant-backup API, and restores the initial configuration afterwards.
 backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
 records that cannot be parsed are omitted, and each backup's details reports
 their number as `skipped_keyspace_count`.
+
+`PUT /api/v1/x/task/pack_backup/<id>?pack_mode=online_snapshot` accepts a JSON
+body containing `{"keyspaces":["ks1","ks2"]}` so thousand-keyspace requests do
+not depend on URI length limits. Parameters are parsed from the query first.
+When neither `keyspace` nor `keyspaces` is supplied in the URI, the body is
+parsed only for `keyspaces`, ignoring other fields, without a body size limit.
+Task IDs come from the URL. Pack parameters are validated before task creation;
+execution borrows the validated keyspace names. The request creates one
+independently restorable manifest per live keyspace at a common PD timestamp. It
+rejects `backup_name` and storage overrides because newly flushed files belong
+to the live physical cluster.
+
+When an online pack task reaches `Done`, its `info` field contains one outcome
+per requested keyspace, in input order. Check each `status` even when the task
+is `Done`. Use the returned `backup.path` to locate a successful manifest.
+Failed entries carry an `error` string. For example, the `info` field for a
+partially successful batch can contain the following array.
+
+```json
+[
+  {
+    "status": "succeeded",
+    "keyspace_name": "ks1",
+    "backup": {
+      "cluster_id": 42, "backup_ts": 100, "safe_ts": 100, "resolved_ts": 100,
+      "keyspace_name": "ks1", "engine_size": 4096, "keyspace_size": 4096,
+      "path": "bucket/packed_backup/online/manual/7/00000000000000000100-392bf023-bb26-40ed-a881-b57b6438ee56.packed.meta"
+    }
+  },
+  {"status": "failed", "keyspace_name": "ks2", "error": "source keyspace metadata changed during online pack"}
+]
+```
+
+In backup mode, `Done.info` contains a single packed-backup view. Offline
+packing reuses the startup-resolved legacy master key from `BrContext`.
+Keyspace and Store barrier preparation, initial GC-lease acquisition, topology
+scans, and retry scans use an internal request concurrency limit of 32.
+`online-snapshot-capture-concurrency` bounds concurrent Store capture tasks,
+including preparation during capture retries. Each active Store sends serial
+batches combining Regions from all sources. Retries retain completed snapshots
+and rediscover only uncovered ranges.
+`native-br.online-pack-memtable-memory-limit` bounds retained memtable
+allocations per request (default 1 GiB); captures exceeding it spill to local
+temporary files encrypted with a job-scoped memory-only AES-GCM key, with private
+Unix directory/file permissions. Before admitting requests, startup removes
+abandoned `native_br/online-pack-*` directories. The data directory belongs to
+one worker process; cleanup does not coordinate across processes. Restore state is
+retained. Zero spills every capture. Receive/decode/encryption buffers and engine
+memory are additional. Materialization flushes each Region before loading the
+next, then resolves cross-Region transactions after the keyspace is fully
+installed. The restore-packed task skips unpack when the manifest's physical
+cluster and complete canonical file references match local DFS; other manifests
+retain the normal unpack path. The eligibility check runs on a blocking worker
+once and transfers the validated manifest into the common `restore_keyspace`
+entry without cloning or rechecking its file references. Unpacked inputs use
+the same entry by metadata name. Callers coordinate external GC with all workers that publish online packs.
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
@@ -1289,7 +1502,7 @@ when IA (segment cache) is enabled.
 Behavior:
 - Runs in a dedicated thread.
 - Periodically invokes IA GC runner.
-- Stops when `RunningController` is stopped.
+- Stops when the worker lifecycle closes, including during its interval wait.
 
 Why a dedicated thread:
 - IA GC is independent from request handling.
@@ -1383,8 +1596,8 @@ Why these are local:
 
 The worker relies on `SecurityManager` for:
 - TLS settings; client certificates are optional during the HTTP handshake,
-  but presented certificates must be trusted. Only `GET /healthz` and
-  `GET /metrics` allow anonymous requests. Other routes, including profiling,
+  but presented certificates must be trusted. Only `GET /healthz`, `GET /readyz`
+  and `GET /metrics` allow anonymous requests. Other routes, including profiling,
   require a trusted client certificate and, when `cert_allowed_cn` is nonempty,
   an exact subject CN match. Authorization runs per request before dispatch.
 - Building HTTPS URIs for store status endpoints.
@@ -1653,7 +1866,7 @@ When touching this component, keep these principles in mind:
 - Keep request handlers thin and push heavy work to runtimes.
 - Preserve error mappings (500 vs 503) for client behavior.
 - Treat the meta file as authoritative for schema sync.
-- Keep long loops interruptible via `RunningController`.
+- Keep maintenance interval waits interruptible via `WorkerLifecycle` closure.
 
 If you need to add new subsystems:
 - Create a clear boundary in `server.rs`.

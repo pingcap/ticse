@@ -138,6 +138,9 @@ pub struct RequestInfo {
     pub resource_group_tag: Vec<u8>,
     pub request_type: RequestType,
     pub is_remote: bool,
+    /// Reason of the coprocessor remote offload decision, empty if none was
+    /// made.
+    pub remote_decision_reason: &'static str,
 }
 
 impl RequestInfo {
@@ -149,6 +152,7 @@ impl RequestInfo {
             resource_group_tag: ctx.get_resource_group_tag().to_vec(),
             request_type,
             is_remote: false,
+            remote_decision_reason: "",
         }
     }
 }

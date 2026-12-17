@@ -18,6 +18,7 @@ use std::io;
 use error_code::{self, ErrorCode, ErrorCodeExt};
 pub use gc_states::{
     ClusterGcStates, DEFAULT_KEYSPACE_ID, GcBarrier, GcState, GcStateChange, NULL_KEYSPACE_ID,
+    SYSTEM_KEYSPACE_ID,
 };
 use kvproto::kvrpcpb;
 pub use lock::{

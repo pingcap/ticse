@@ -24,7 +24,7 @@ use crate::{
     ia::{ia_file::IaFileInner, manager::IaManager, transition::TransitionLimiter, util::IaConfig},
     table::{
         columnar::{ColumnarFileCache, ColumnarMetaCache},
-        fts::{FtsCache, FtsDeltaCache},
+        fts::{FtsCache, FtsDeltaCache, FtsPreparedDocCache},
         schema_file::SchemaFile,
         sstable::BlockCache,
         vector_index::VectorIndexCache,
@@ -41,6 +41,9 @@ pub struct SnapCtx {
     pub columnar_file_cache: Option<ColumnarFileCache>,
     pub fts_cache: FtsCache,
     pub fts_delta_cache: FtsDeltaCache,
+    /// Shared across reconstructed FTS snapshots; disabled unless explicitly
+    /// configured.
+    pub fts_prepared_doc_cache: FtsPreparedDocCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,

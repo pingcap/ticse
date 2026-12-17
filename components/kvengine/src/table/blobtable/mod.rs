@@ -187,6 +187,18 @@ impl BlobRef {
         }
     }
 
+    /// Reads the four encoded fields of a blob reference; writers may pad the
+    /// record.
+    pub(crate) fn try_deserialize(buf: &[u8]) -> crate::table::Result<Self> {
+        let len = size_of::<u64>()
+            + size_of::<builder::BlobOffset>()
+            + 2 * size_of::<builder::ValueLength>();
+        if buf.len() < len {
+            return Err(crate::table::Error::InvalidFileSize);
+        }
+        Ok(Self::deserialize(buf))
+    }
+
     pub(crate) fn deserialize(buf: &[u8]) -> Self {
         let mut offset: usize = 0;
         let fid = LittleEndian::read_u64(&buf[offset..]);

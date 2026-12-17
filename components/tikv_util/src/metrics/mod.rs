@@ -143,8 +143,6 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
-    pub static ref INSTANCE_BACKEND_CPU_QUOTA: IntGauge =
-        register_int_gauge!("tikv_backend_cpu_quota", "cpu quota for backend request").unwrap();
 }
 
 /// Constructs a `ServerIsBusy` error and records it as a response intended for
