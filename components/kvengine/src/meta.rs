@@ -1787,14 +1787,44 @@ impl ShardMeta {
     }
 
     pub fn to_change_set(&self) -> pb::ChangeSet {
+        self.build_change_set(None)
+    }
+
+    /// Converts this metadata into a change set while retaining only SSTs
+    /// overlapping the half-open outer-key range hint. Other file types are
+    /// retained unchanged, and SSTs without complete bounds are retained
+    /// conservatively.
+    pub fn to_change_set_with_sst_range_hint(
+        &self,
+        outer_start: &[u8],
+        outer_end: &[u8],
+    ) -> pb::ChangeSet {
+        let range_hint = DataBound::new(
+            InnerKey::from_outer_key(outer_start),
+            InnerKey::from_outer_end_key(outer_end),
+            false,
+        );
+        self.build_change_set(Some(range_hint))
+    }
+
+    fn build_change_set(&self, sst_range_hint: Option<DataBound<'_>>) -> pb::ChangeSet {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let mut snap = self.new_snapshop_pb();
+        let mut retained_l0s = sst_range_hint.map(|_| HashSet::new());
         for (&k, v) in self.files.iter() {
             match v.file_type {
                 FileType::Sst => {
+                    if let Some(range_hint) = sst_range_hint {
+                        if !range_hint.overlap_bound(v.data_bound()) {
+                            continue;
+                        }
+                    }
                     if v.get_level() == 0 {
                         snap.mut_l0_creates().push(v.to_l0_create(k));
+                        if let Some(retained_l0s) = &mut retained_l0s {
+                            retained_l0s.insert(k);
+                        }
                     } else {
                         snap.mut_table_creates().push(v.to_table_create(k));
                     }
@@ -1812,6 +1842,10 @@ impl ShardMeta {
                 FileType::EncryptionDict => {}
             }
         }
+        if let Some(retained_l0s) = retained_l0s {
+            snap.mut_unconverted_l0s()
+                .retain(|id| retained_l0s.contains(id));
+        }
         // Put schema file to the changeset to trigger load schema file.
         if self.schema.file_id() > 0 {
             let mut schema_meta = SchemaMeta::new();
@@ -1822,7 +1856,7 @@ impl ShardMeta {
         }
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
-            cs.set_parent(parent.to_change_set());
+            cs.set_parent(parent.build_change_set(sst_range_hint));
         }
         cs
     }
