@@ -746,6 +746,16 @@ Each SSTable contains:
   entries; old-version data is accounted separately through `old_entries` and
   old data block bytes.
 
+Split representation primitives and exact serialized sizes live in
+[`split_columns_encoding`](src/table/sstable/split_columns_encoding.rs).
+These helpers encode supplied layouts; column placement policy belongs to the
+builder. Cumulative column offsets and checkpointed key/raw-value ends are
+distinct wire encodings and must not be interchanged.
+Equal-length key suffixes omit their end stream. Each column stores zero,
+one or two bitmaps for one, two or three distinct states among value, NULL
+and missing. Only value bitmaps carry `u16` ranks, omitting checkpoint zero.
+Row ranks remain `u32`. Directory fields derivable from the layout are omitted.
+
 Why:
 
 - Separating old-version blocks reduces read amplification for latest reads;
