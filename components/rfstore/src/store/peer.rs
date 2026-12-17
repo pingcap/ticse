@@ -250,6 +250,8 @@ impl ProposalQueue {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProposalSource {
     Other,
+    LoadSplit,
+    SizeSplit,
     InlineMvcc,
     /// The typed ChangeSet was already known to require a Store barrier.
     IneligibleChangeSet,
@@ -1271,8 +1273,7 @@ impl Peer {
     }
 
     pub(crate) fn has_cold_tick_obligation(&self) -> bool {
-        self.pending_merge_state.is_some()
-            || self.encryption_paused_index.is_some()
+        self.encryption_paused_index.is_some()
             || !self.pending_snapshot_acks.is_empty()
             || (self.is_leader()
                 && (self.has_pending_reads()
@@ -1392,7 +1393,7 @@ impl Peer {
             .raft
             .with_dependents(self.region_id, |dependents| {
                 empty_or_only_self = dependents.is_empty()
-                    || (dependents.len() == 1 && dependents.contains(&self.region_id))
+                    || (dependents.len() == 1 && dependents.contains_key(&self.region_id))
             });
         empty_or_only_self
     }
@@ -2280,30 +2281,26 @@ impl Peer {
                 create_time: buckets.create_time,
             }
         });
-        // If the number of columnar tables in the shard is greater than
-        // MAX_COLUMNAR_TABLES_IN_SHARD, set the approximate keys to (table_count *
-        // 100_000) to avoid pd scheduling merge region.
-        // NOTE: as a side effect, if the table count is greater than
-        // MAX_COLUMNAR_TABLES_IN_SHARD, the approximate keys is inaccurate.
-        let approximate_keys = self
-            .raft_group
-            .store()
-            .shard_meta
-            .as_ref()
-            .map(|shard_meta| {
-                if shard_meta.columnar_table_ids.len() > LARGE_NUM_COLUMNAR_TABLES_IN_SHARD {
-                    estimated_entries_by_table_count(shard_meta.columnar_table_ids.len())
-                } else {
-                    self.peer_stat.approximate_keys
-                }
-            })
-            .unwrap_or(self.peer_stat.approximate_keys);
+        let (approximate_keys, can_be_ia) = if let Some(meta) = &self.get_store().shard_meta {
+            let table_count = meta.columnar_table_ids.len();
+            // Inflate the key estimate to discourage PD from merging shards with many
+            // columnar tables.
+            let approximate_keys = if table_count > LARGE_NUM_COLUMNAR_TABLES_IN_SHARD {
+                estimated_entries_by_table_count(table_count)
+            } else {
+                self.peer_stat.approximate_keys
+            };
+            (approximate_keys, meta.get_storage_class_spec().can_be_ia())
+        } else {
+            (self.peer_stat.approximate_keys, false)
+        };
         let down_peers = if self.cold_state() != ColdPeerState::Regular {
             self.collect_cold_down_peers(&ctx.global.cold_store_liveness)
         } else {
             self.collect_down_peers(ctx.cfg.max_peer_down_duration.0)
         };
         let task = PdTask::Heartbeat(HeartbeatTask {
+            can_be_ia,
             term: self.term(),
             region: self.region().clone(),
             peer: self.peer.clone(),
@@ -2452,8 +2449,10 @@ impl Peer {
             ctx.persist.require_barrier(BarrierReason::EngineMeta);
         }
 
+        let was_merge_ready = self.ready_to_check_merge();
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+        let check_merge_after_persist = !was_merge_ready && self.ready_to_check_merge();
 
         // Waterfall metrics: record the timestamp when raft entries are sent to
         // IoWorker's queue.
@@ -2517,6 +2516,7 @@ impl Peer {
             PersistReady {
                 region_id: self.region_id,
                 ready_number: ready.number(),
+                check_merge_after_persist,
                 peer_id: self.peer_id(),
                 keyspace_id: self.keyspace_id,
                 _commit_idx: self.get_store().commit_index(),
@@ -2549,12 +2549,22 @@ impl Peer {
                 .any(|e| ProposalContext::is_maintenance_candidate(&e.context))
     }
 
-    pub(crate) fn on_persist_ready(&mut self, ctx: &mut RaftContext, ready_number: u64) {
+    pub(crate) fn ready_to_check_merge(&self) -> bool {
+        self.is_merging() && self.get_store().initial_flushed()
+    }
+
+    pub(crate) fn on_persist_ready(&mut self, ctx: &mut RaftContext, ready: PersistReady) {
+        let ready_number = ready.ready_number;
         // If peer is set `pending_remove`, no need to update persist index.
         if !self.pending_remove {
             let pre_persist_index = self.raft_group.raft.raft_log.persisted;
             let pre_commit_index = self.raft_group.raft.raft_log.committed;
             self.raft_group.on_persist_ready(ready_number);
+            if ready.check_merge_after_persist {
+                ctx.global
+                    .router
+                    .send_store(StoreMsg::CheckMerge(self.region_id));
+            }
             self.report_persist_log_duration(pre_persist_index, &ctx.raft_metrics);
             self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         }
@@ -3409,13 +3419,10 @@ impl PreprocessRef<'_> {
                     keyspace_id,
                 );
             }
-            if ctx
-                .raft
-                .add_dependent(self.region_id(), new_region.get_id())
-            {
-                if let Some(edge) = RecoveryDependency::from_meta(new_meta, new_region.get_id()) {
-                    edge.log(ctx.store_id, "established", "split");
-                }
+            let edge = RecoveryDependency::from_meta(new_meta, new_region.id)
+                .expect("split metadata carries its parent");
+            if ctx.raft.add_dependent(edge.split_dependency()) {
+                edge.log(ctx.store_id, "established", "split");
             }
         }
         ctx.apply_msgs
@@ -4274,10 +4281,7 @@ impl Peer {
                     cb.invoke_proposed();
                 }
                 if is_urgent {
-                    self.last_urgent_proposal_idx = idx;
-                    // Eager flush to make urgent proposal be applied on all nodes as soon as
-                    // possible.
-                    self.raft_group.skip_bcast_commit(false);
+                    self.broadcast_commit_eagerly(idx);
                 }
                 if is_encryption_meta_change {
                     self.pending_encryption_meta_change = Some(idx);
@@ -4976,6 +4980,11 @@ impl Peer {
         Ok(ctx)
     }
 
+    fn broadcast_commit_eagerly(&mut self, index: u64) {
+        self.last_urgent_proposal_idx = index;
+        self.raft_group.skip_bcast_commit(false);
+    }
+
     /// Propose normal request to raft
     ///
     /// Returns Ok(Either::Left(index)) means the proposal is proposed
@@ -5011,6 +5020,7 @@ impl Peer {
             }
         }
 
+        let mut propagate_merge_flush = false;
         if self.pending_merge_state.is_some() {
             if req.has_admin_request() {
                 if req.get_admin_request().get_cmd_type() != AdminCmdType::RollbackMerge {
@@ -5038,7 +5048,10 @@ impl Peer {
                 } else {
                     false
                 };
-                if !cs.has_initial_flush() && !has_pending_convert_l0 {
+                // The target leader needs its local source peer to observe this commit.
+                // A merging source may have no subsequent writes to carry the commit index.
+                propagate_merge_flush = cs.has_initial_flush();
+                if !propagate_merge_flush && !has_pending_convert_l0 {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
             }
@@ -5151,6 +5164,9 @@ impl Peer {
             // The message is dropped silently, this usually due to leader absence
             // or transferring leader. Both cases can be considered as NotLeader error.
             return Err(Error::NotLeader(self.region_id, None));
+        }
+        if propagate_merge_flush {
+            self.broadcast_commit_eagerly(propose_index);
         }
         raft_ctx
             .raft_metrics
@@ -5790,13 +5806,9 @@ impl ReadExecutor for RaftContext {
             .global
             .engines
             .kv
-            .try_get_snap_access(region_id, region_ver)?
+            .try_get_read_snapshot(region_id, Some(region_ver))?
         {
-            return Ok(RegionSnapshot::from_snapshot(
-                snap,
-                self.global.engines.kv.get_value_cache(),
-                None,
-            ));
+            return Ok(RegionSnapshot::from_snapshot(snap, None));
         }
         Err(Error::StaleCommand)
     }
@@ -6045,7 +6057,7 @@ enum PreprocessWriteTarget<'a> {
     Online(&'a mut PersistBatch),
     Offline {
         batch: &'a mut rfengine::WriteBatch,
-        remove_dependents: &'a mut Vec<(u64, u64)>,
+        remove_dependents: &'a mut Vec<rfengine::SplitDependency>,
     },
 }
 
@@ -6059,7 +6071,7 @@ impl<'a> PreprocessWrites<'a> {
     /// Borrows an offline replay batch; it cannot authorize live reordering.
     pub fn offline(
         batch: &'a mut rfengine::WriteBatch,
-        remove_dependents: &'a mut Vec<(u64, u64)>,
+        remove_dependents: &'a mut Vec<rfengine::SplitDependency>,
     ) -> Self {
         Self {
             target: PreprocessWriteTarget::Offline {
@@ -6080,7 +6092,7 @@ impl<'a> PreprocessWrites<'a> {
             PreprocessWriteTarget::Online(batch) => batch.defer_remove_dependent(release),
             PreprocessWriteTarget::Offline {
                 remove_dependents, ..
-            } => remove_dependents.push((release.edge.parent.id, release.edge.dependent.id)),
+            } => remove_dependents.push(release.edge.split_dependency()),
         }
     }
 
@@ -6096,7 +6108,7 @@ impl<'a> PreprocessWrites<'a> {
     /// Takes dependency cleanup produced by offline replay.
     ///
     /// Live cleanup is owned by the IO worker and cannot be removed here.
-    pub fn take_offline_remove_dependents(&mut self) -> Vec<(u64, u64)> {
+    pub fn take_offline_remove_dependents(&mut self) -> Vec<rfengine::SplitDependency> {
         match &mut self.target {
             PreprocessWriteTarget::Offline {
                 remove_dependents, ..
@@ -6481,9 +6493,11 @@ mod tests {
             meta.parent = Some(Box::default());
             assert!(!check(cs, &meta));
             meta.parent = None;
-            engines.raft.add_dependent(meta.id, 21);
+            engines
+                .raft
+                .add_dependent(rfengine::SplitDependency::new(meta.id, 21, meta.ver));
             assert!(!check(cs, &meta));
-            engines.raft.remove_dependent(meta.id, 21);
+            engines.raft.force_remove_dependent(meta.id, 21);
             let mut mixed = cs.clone();
             mixed.mut_initial_flush();
             assert!(!check(&mixed, &meta));

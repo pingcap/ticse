@@ -386,8 +386,11 @@ impl UnsafeRecoverFixture {
     }
 
     fn inject_dependency(&self, parent_region_id: u64, child_region_id: u64) {
-        self.rep_raft
-            .add_dependent(parent_region_id, child_region_id);
+        self.rep_raft.add_dependent(rfengine::SplitDependency::new(
+            parent_region_id,
+            child_region_id,
+            1,
+        ));
     }
 
     fn assert_region_ids_on_group(&self, region_ids: &[u64], expected_store_ids: &[u64]) {
@@ -569,6 +572,49 @@ fn check_region_and_dry_run(fixture: &UnsafeRecoverFixture, target: &ManagedKeys
     fixture.wait_local_shards_present(&other_region_ids);
 }
 
+#[test]
+fn test_queued_cdc_registration_starts_its_own_resolver() {
+    use cdc::{CdcEvent, Conn, ConnId};
+    use futures::StreamExt;
+
+    let fixture = UnsafeRecoverFixture::new("queued_cdc_resolver");
+    let region = &fixture.primary.regions[0];
+    let conn_id = ConnId::new();
+    let quota = Arc::new(tikv_util::memory::MemoryQuota::new(16 << 20));
+    let (sink, mut drain) = cdc::channel(conn_id, 8, quota.clone());
+    fixture
+        .scheduler
+        .schedule(CdcMsg::OpenConn(Conn::new(conn_id, sink, "test".into())));
+    // Deliver the already queued registration after the previous delegate is gone.
+    // No other request will start a lock scan on this region.
+    fixture.scheduler.schedule(CdcMsg::SpawnRegisterHandler {
+        conn_id,
+        request: new_cdc_register_request(region, 23),
+        snap_access: fixture.rep_kv.get_snap_access(region.id).unwrap(),
+    });
+
+    block_on_timeout(
+        async {
+            let mut events = drain.drain();
+            while let Some((event, bytes)) = events.next().await {
+                quota.free(bytes);
+                match event {
+                    CdcEvent::ResolvedTs(ts) => {
+                        assert_eq!(ts.request_id, 23);
+                        assert!(ts.ts > 0 && ts.regions.contains(&region.id));
+                        return;
+                    }
+                    CdcEvent::Event(e) => assert!(!e.has_error(), "{:?}", e),
+                    CdcEvent::Barrier(_) => {}
+                }
+            }
+            panic!("connection closed before resolved-ts");
+        },
+        Duration::from_secs(WAIT_SECS as u64),
+    )
+    .expect("queued registration must advance resolved-ts");
+}
+
 fn check_active_cdc_request_cleanup(fixture: &UnsafeRecoverFixture, target: &ManagedKeyspace) {
     let target_region = target.regions[0].clone();
     let request_id = 1;
@@ -577,8 +623,35 @@ fn check_active_cdc_request_cleanup(fixture: &UnsafeRecoverFixture, target: &Man
     let client = new_cdc_client(&fixture.worker_grpc_addr);
     let (mut tx, mut rx) = client.event_feed_v2().unwrap();
     let req = new_cdc_register_request(&target_region, request_id);
+    // An unavailable snapshot key must produce a request-scoped retryable error.
+    // Re-register on the same stream once the key is available.
+    let shard = fixture.rep_kv.get_shard(target_region.id).unwrap();
+    let old_state = shard.get_encryption_state();
+    shard.set_encryption_state(cloud_encryption::EncryptionState::from_error(
+        Some(target.keyspace_id),
+        cloud_encryption::EncryptionKeyError::MasterKeyUnavailable("test outage".into()),
+    ));
+    block_on(tx.send((req.clone(), WriteFlags::default()))).unwrap();
+    let response = block_on_timeout(rx.try_next(), Duration::from_secs(WAIT_SECS as u64))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    shard.set_encryption_state(old_state);
+    let event = response
+        .get_events()
+        .iter()
+        .find(|e| e.region_id == target_region.id && e.request_id == request_id)
+        .unwrap();
+    assert!(event.get_error().has_server_is_busy(), "{:?}", event);
+    assert!(
+        event
+            .get_error()
+            .get_server_is_busy()
+            .get_reason()
+            .contains("KMS key is unavailable")
+    );
     block_on(tx.send((req, WriteFlags::default()))).unwrap();
-    wait_for_cdc_stream_activity(&mut rx);
+    wait_for_cdc_initialized(&mut rx, target_region.id, request_id);
 
     // Move the region out and clear it through the unsafe recover endpoint.
     fixture.move_region_ids_to_group0(&[target_region.id]);
@@ -705,17 +778,33 @@ fn new_cdc_register_request(region: &RawRegion, request_id: u64) -> ChangeDataRe
     req
 }
 
-fn wait_for_cdc_stream_activity(rx: &mut ClientDuplexReceiver<ChangeDataEvent>) {
-    must_wait_result(
-        || match block_on_timeout(rx.try_next(), Duration::from_secs(1)) {
-            Ok(Ok(Some(_))) => Ok(()),
-            Ok(Ok(None)) => Err("cdc stream closed unexpectedly".to_owned()),
-            Ok(Err(err)) => Err(format!("receive cdc event failed: {:?}", err)),
-            Err(_) => Err("cdc stream still idle".to_owned()),
+fn wait_for_cdc_initialized(
+    rx: &mut ClientDuplexReceiver<ChangeDataEvent>,
+    region_id: u64,
+    request_id: u64,
+) {
+    block_on_timeout(
+        async {
+            while let Some(batch) = rx.try_next().await.unwrap() {
+                for event in batch.get_events() {
+                    if event.region_id == region_id && event.request_id == request_id {
+                        assert!(!event.has_error(), "{:?}", event);
+                        if event
+                            .get_entries()
+                            .get_entries()
+                            .iter()
+                            .any(|row| row.get_type() == kvproto::cdcpb::EventLogType::Initialized)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            panic!("CDC stream closed before initialization");
         },
-        WAIT_SECS,
-        || "wait cdc stream activity".to_owned(),
-    );
+        Duration::from_secs(WAIT_SECS as u64),
+    )
+    .expect("CDC registration did not initialize");
 }
 
 fn wait_for_cdc_region_not_found(

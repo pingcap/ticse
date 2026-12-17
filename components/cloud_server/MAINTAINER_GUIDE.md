@@ -336,6 +336,9 @@ Registration highlights.
 - Resource metering config manager updates recorder and reporter behavior.
 - Resource control config manager updates resource controller policy.
 - Backup endpoint config manager allows runtime tuning of backup settings.
+- The DFS manager replaces the configured compaction endpoint on the open
+  engine. The dedicated Analyze and SQL Checksum route is updated separately
+  by the kvengine config manager.
 
 Why this matters.
 - Cloud workloads require safe online tuning without restarts.
@@ -375,7 +378,9 @@ Why this design.
 ### Store start
 Once identity is established, the Raft store is started.
 `Node::start` spawns rfstore workers via `RaftBatchSystem`.
-It also registers the store to PD and loads existing store list.
+After PD registers the Store and before Raft starts, a Store with backup-ts
+checks enabled advances its minimum commit timestamp using a fresh default-group
+TSO. This covers snapshots whose membership scans preceded registration.
 
 Important invariants.
 - `Node::start` must run after store id and cluster id are set.
@@ -958,7 +963,8 @@ Key behaviors.
   replaced on online updates.
   Stream placement is selected at creation, so changes apply to new streams.
   `handle_batch_commands` accepts request and response `CodecMethod` strategies
-  and routes both directions through `CodecHandle::codec_stream`. The dispatcher
+  and routes both directions through `CodecHandle::codec_stream` only when
+  heavy codec is enabled at RPC entry. The dispatcher
   uses the `RpcWorkerPool` submission/metrics interface, with `ReadPoolHandle` as
   its default backend. Codec handles retain submission state weakly and upgrade
   only around submission; single
@@ -967,17 +973,18 @@ Key behaviors.
   The raw handler decodes `MessageReader` and encodes `GrpcSlice`; the generated
   protobuf handler uses inline passthrough strategies because its marshallers
   perform serialization. Both preserve gRPC errors and response write flags.
-  With a keyspace and `heavy-codec` enabled, each raw message's estimated size
-  is compared with the current `heavy-codec-threshold`. Other messages run inline.
+  A stream created with `heavy-codec` disabled runs every message inline.
+  A stream created with it enabled checks the current task setting and size
+  threshold per message. Offload also requires a keyspace ID.
   Requests use raw body length; responses reuse the batch's payload estimate.
   The codec returns actual processed bytes for scheduling: raw input length for
   decoding and serialized output length for encoding. Only inline work counts
   toward the accumulated 256 KiB checkpoint in each direction.
 
-  All streams and both codec directions for a keyspace share a semaphore
-  controlled by `heavy-codec-backlog-limit-per-keyspace` (default 64).
-  The registry holds only weak references to keyspace contexts. A stream with a
-  keyspace ID holds a strong reference from creation until input EOF or stream
+  Heavy codec offloads for a keyspace share a semaphore across streams and directions
+  controlled by `heavy-codec-backlog-limit-per-keyspace` (default 16).
+  The registry holds only weak references to keyspace contexts. A heavy-codec
+  stream with a keyspace ID holds a strong reference until input EOF or stream
   drop, even if it processes every message inline. Successive single-call heavy
   codec offloads for that keyspace can then reuse the context and its limiters,
   avoiding repeated allocation between calls. Pending offloads also hold a
@@ -1058,6 +1065,22 @@ Design rationale.
 ### Coprocessor requests
 Coprocessor requests are handled by the Endpoint.
 The endpoint can be configured for remote execution.
+
+With `server.rpc-worker.tasks` selecting `heavy-codec`, TiKV's HTTP DAG and
+DB9 dispatch decode large worker responses in the same keyspace-fair codec
+pool, with the same per-keyspace backlog and execution capacity, as
+BatchCommands. Eligibility uses the received body length, the wait shares the
+request deadline, and the codec metrics label it `client_decode`. An offloaded
+decode runs under the tag of the request's read-pool task, so TopSQL and
+load-based split still charge its CPU to the request. Resource control reports
+the combined CPU once the request and its decode release their shared recorder.
+The endpoint memory reservation (`server.end-point-memory-quota`) follows the
+queued body and its result through delivery or cancellation. If a body exceeds
+the available quota, the caller tries the shared codec permit once. It decodes
+inline on success and returns the memory quota error when the permit is busy.
+
+TiKV builds the request body on the request's read-pool task and reuses it
+across HTTP retries.
 
 Why remote coprocessor.
 - Cloud deployments may offload heavy scans to remote workers.
@@ -1286,7 +1309,7 @@ workers.
 
 Online snapshot control endpoints:
 - `POST /kvengine/online-snapshot/prepare` advances the Store backup-ts
-  boundary and returns success only after old tracked transactions drain.
+  boundary to `branch_ts.next()` and waits for markers at or below `branch_ts` to drain.
   Branch timestamps must exclude the zero and maximum sentinels.
 - `GET /kvengine/online-snapshot/capture/<region>` requires that Store prepare
   and returns V3 full-CF memtable data without entering the legacy snapshot

@@ -59,10 +59,11 @@ fn new_cluster() -> (
     Vec<u16>,
     Arc<Mutex<HashMap<u16, RaftRouter>>>,
 ) {
-    new_cluster_with_election_timeout(ELECTION_TIMEOUT)
+    new_cluster_with_policy(ColdRegionPolicy::Enabled, ELECTION_TIMEOUT)
 }
 
-fn new_cluster_with_election_timeout(
+fn new_cluster_with_policy(
+    policy: ColdRegionPolicy,
     election_timeout: Duration,
 ) -> (
     ServerCluster,
@@ -74,6 +75,7 @@ fn new_cluster_with_election_timeout(
     let hook_routers = routers.clone();
     let cluster = ServerClusterBuilder::new(nodes.clone(), move |node, cfg| {
         configure_cold_region(node, cfg);
+        cfg.raft_store.cold_region.policy = policy;
         cfg.raft_store.raft_election_timeout_ticks =
             (election_timeout.as_millis() / BASE_TICK.as_millis()) as usize;
     })
@@ -333,7 +335,8 @@ fn test_cold_read_index_timeout_lifecycle() {
 #[test]
 fn test_store_prepare_merge_from_cold_leader_rolls_back_automatically() {
     // Keep the same leader while the post-PrepareMerge initial flush drains.
-    let (cluster, nodes, routers) = new_cluster_with_election_timeout(Duration::from_secs(10));
+    let (cluster, nodes, routers) =
+        new_cluster_with_policy(ColdRegionPolicy::Enabled, Duration::from_secs(10));
     let mut client = cluster.new_client();
     let (source, _) = create_cold_region(&cluster, &mut client);
     let (target, _) = create_cold_region(&cluster, &mut client);
@@ -386,4 +389,121 @@ fn test_store_prepare_merge_from_cold_leader_rolls_back_automatically() {
         "automatic rollback on all three replicas",
     );
     assert_eq!(cluster.leader_of_region(source.get_id()), Some(leader));
+}
+
+#[rstest::rstest]
+#[case::enabled(ColdRegionPolicy::Enabled)]
+#[case::enable_follower(ColdRegionPolicy::EnableFollower)]
+fn test_pending_merge_recovers_after_leader_loss(#[case] policy: ColdRegionPolicy) {
+    let (mut cluster, nodes, routers) = new_cluster_with_policy(policy, ELECTION_TIMEOUT);
+    let mut client = cluster.new_client();
+    let (source, _) = create_cold_region(&cluster, &mut client);
+    let (target, _) = create_cold_region(&cluster, &mut client);
+    assert_eq!(source.get_end_key(), target.get_start_key());
+    cluster.get_pd_client().disable_default_operator();
+
+    // Followers settle in Cold when the leader is cold, or TempRegular while
+    // enable-follower keeps the leader's periodic heartbeats running.
+    let leader = cluster.leader_of_region(source.get_id()).unwrap();
+    let leader_node = cluster.get_server_node_id(leader.get_store_id()).unwrap();
+    let live_nodes = nodes
+        .iter()
+        .copied()
+        .filter(|node_id| *node_id != leader_node)
+        .collect::<Vec<_>>();
+    wait_until(
+        || {
+            for &node_id in &nodes {
+                routers.lock().unwrap()[&node_id]
+                    .send_peer_msg_for_test(source.get_id(), PeerMsg::ColdRegionTick(1));
+            }
+            live_nodes.iter().all(|&node_id| {
+                if policy == ColdRegionPolicy::Enabled {
+                    peer_is_cold(&cluster, node_id, source.get_id())
+                } else {
+                    cold_peer_state(&routers.lock().unwrap()[&node_id], source.get_id())
+                        == Some(ColdPeerStateKind::TempRegular)
+                }
+            })
+        },
+        "source followers entering their cold-managed state",
+    );
+
+    // Hold the merge after PrepareMerge has applied on every replica.
+    let merge_guard = FailpointGuard::new().cfg("on_check_merge", "return");
+    let mut request = new_admin_request(
+        source.get_id(),
+        source.get_region_epoch(),
+        new_prepare_merge(target),
+    );
+    request.mut_header().set_peer(leader.clone());
+    let (tx, rx) = mpsc::channel();
+    routers.lock().unwrap()[&leader_node].send_store_msg(StoreMsg::PrepareMerge {
+        region_id: source.get_id(),
+        req: request,
+        callback: Callback::write(Box::new(move |response| tx.send(response).unwrap())),
+    });
+    let response = rx.recv_timeout(STATE_WAIT_TIMEOUT).unwrap().response;
+    assert!(!response.get_header().has_error(), "{:?}", response);
+    wait_until(
+        || {
+            source.get_peers().iter().all(|peer| {
+                let node_id = cluster.get_server_node_id(peer.get_store_id()).unwrap();
+                let state =
+                    load_last_peer_state(&cluster.get_rfengine(node_id), peer.get_id()).unwrap();
+                state.get_state() == kvproto::raft_serverpb::PeerState::Merging
+                    && state.has_merge_state()
+                    && cluster
+                        .get_kvengine(node_id)
+                        .get_shard(source.get_id())
+                        .is_some_and(|shard| {
+                            shard.get_initial_flushed() && shard.data_all_persisted()
+                        })
+            })
+        },
+        "PrepareMerge and initial flush persisted on every replica",
+    );
+
+    // Re-evaluate cold eligibility before removing the leader.
+    for &node_id in &live_nodes {
+        routers.lock().unwrap()[&node_id]
+            .send_peer_msg_for_test(source.get_id(), PeerMsg::ColdRegionTick(1));
+    }
+
+    // Election must recover without foreground requests or injected cold ticks.
+    cluster.stop_node_force(leader_node, true);
+    wait_until(
+        || {
+            cluster
+                .leader_of_region(source.get_id())
+                .is_some_and(|new_leader| new_leader.get_id() != leader.get_id())
+        },
+        "pending merge electing a replacement leader",
+    );
+    for &node_id in &live_nodes {
+        assert_eq!(
+            cold_peer_state(&routers.lock().unwrap()[&node_id], source.get_id()),
+            Some(ColdPeerStateKind::Regular),
+        );
+    }
+
+    // The replacement leader must also drive the merge's safe rollback path.
+    let _rollback_guard = FailpointGuard::new().cfg("on_schedule_merge_error", "return");
+    drop(merge_guard);
+    wait_until(
+        || {
+            source
+                .get_peers()
+                .iter()
+                .filter(|peer| peer.get_store_id() != leader.get_store_id())
+                .all(|peer| {
+                    let node_id = cluster.get_server_node_id(peer.get_store_id()).unwrap();
+                    let state = load_last_peer_state(&cluster.get_rfengine(node_id), peer.get_id())
+                        .unwrap();
+                    state.get_state() == kvproto::raft_serverpb::PeerState::Normal
+                        && !state.has_merge_state()
+                })
+        },
+        "pending merge rolling back after leader loss",
+    );
 }

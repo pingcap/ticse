@@ -354,7 +354,7 @@ fn test_txn_file_pessimistic_commit_cleans_in_memory_locks() {
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
         conf.dfs = dfs_config.clone();
         conf.pessimistic_txn.pipelined = true;
-        conf.pessimistic_txn.in_memory = true;
+        conf.pessimistic_txn.in_memory = Some(true);
     })
     .pd(pd_wrapper)
     .build();

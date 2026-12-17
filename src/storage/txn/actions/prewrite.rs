@@ -15,7 +15,6 @@ use txn_types::{
 };
 
 use crate::storage::{
-    Snapshot,
     mvcc::{
         Error, ErrorInner, Lock, LockType, MvccTxn, Result, SnapshotReader,
         metrics::{
@@ -41,9 +40,9 @@ enum LastWrite {
 
 /// Prewrite a single mutation by creating and storing a lock and value.
 #[maybe_async::both]
-pub async fn prewrite<S: Snapshot>(
+pub async fn prewrite(
     txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
     txn_props: &TransactionProperties<'_>,
     mutation: Mutation,
     secondary_keys: &Option<Vec<Vec<u8>>>,
@@ -473,9 +472,9 @@ impl<'a> PrewriteMutation<'a> {
     /// Returns an error if there is any conflict.
     /// Returns the last version of write(PUT or DELETE) if it was loaded
     #[maybe_async::both]
-    async fn check_write_conflicts<S: Snapshot>(
+    async fn check_write_conflicts(
         &mut self,
-        reader: &mut SnapshotReader<S>,
+        reader: &mut SnapshotReader,
         need_load_data: bool,
     ) -> Result<LastWrite> {
         // Check EXTRA_CF first
@@ -555,10 +554,7 @@ impl<'a> PrewriteMutation<'a> {
     // because the it conflict it finds may not be the latest one.
     // NOTE: the returned conflict may not be the latest one
     #[maybe_async::both]
-    async fn fast_check_write_cf_conflict<S: Snapshot>(
-        &mut self,
-        reader: &mut SnapshotReader<S>,
-    ) -> Result<()> {
+    async fn fast_check_write_cf_conflict(&mut self, reader: &mut SnapshotReader) -> Result<()> {
         let (check_ts, conflict_reason) = self.determine_conflict_check_params();
 
         if let Some((commit_ts, write)) = reader
@@ -575,10 +571,7 @@ impl<'a> PrewriteMutation<'a> {
     // Check for write conflicts and load the last write record from WRITE CF.
     // Also checks for the should_not_exist flag).
     #[maybe_async::both]
-    async fn check_write_cf_conflict<S: Snapshot>(
-        &mut self,
-        reader: &mut SnapshotReader<S>,
-    ) -> Result<LastWrite> {
+    async fn check_write_cf_conflict(&mut self, reader: &mut SnapshotReader) -> Result<LastWrite> {
         let mut seek_ts = TimeStamp::max();
         while let Some((commit_ts, write)) = reader.seek_write(&self.key, seek_ts).await? {
             if commit_ts == self.txn_props.start_ts
@@ -755,9 +748,9 @@ impl<'a> PrewriteMutation<'a> {
     }
 
     #[maybe_async::both]
-    async fn check_assertion<S: Snapshot>(
+    async fn check_assertion(
         &mut self,
-        reader: &mut SnapshotReader<S>,
+        reader: &mut SnapshotReader,
         last_write: &LastWrite,
     ) -> Result<LastWrite> {
         if self.should_skip_assertion(last_write) {
@@ -795,9 +788,9 @@ impl<'a> PrewriteMutation<'a> {
     }
 
     #[maybe_async::both]
-    async fn ensure_write_loaded<S: Snapshot>(
+    async fn ensure_write_loaded(
         &mut self,
-        reader: &mut SnapshotReader<S>,
+        reader: &mut SnapshotReader,
         last_write: &LastWrite,
     ) -> Result<LastWrite> {
         // Determine if reload is needed based on write state
@@ -832,9 +825,9 @@ impl<'a> PrewriteMutation<'a> {
     }
 
     #[maybe_async::both]
-    async fn validate_assertion<S: Snapshot>(
+    async fn validate_assertion(
         &mut self,
-        reader: &mut SnapshotReader<S>,
+        reader: &mut SnapshotReader,
         write: Option<&(Write, TimeStamp)>,
     ) -> Result<()> {
         let assertion_err = match (self.assertion, write) {
@@ -1026,9 +1019,9 @@ fn async_commit_timestamps(
 // If the data is not changed after acquiring the lock, we can still prewrite
 // the key.
 #[maybe_async::both]
-async fn amend_pessimistic_lock<S: Snapshot>(
+async fn amend_pessimistic_lock(
     mutation: &mut PrewriteMutation<'_>,
-    reader: &mut SnapshotReader<S>,
+    reader: &mut SnapshotReader,
 ) -> Result<()> {
     // For amend, any LOCK with commit_ts >= start_ts means the pessimistic lock was
     // lost. Check both self-rollback and newer LOCK records in a single scan.

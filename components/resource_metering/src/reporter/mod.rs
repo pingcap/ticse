@@ -17,11 +17,15 @@ use kvproto::resource_usage_agent::ResourceUsageRecord;
 use tikv_util::{
     time::Duration,
     warn,
-    worker::{Builder as WorkerBuilder, LazyWorker, Runnable, RunnableWithTimer, Scheduler},
+    worker::{
+        Builder as WorkerBuilder, LazyWorker, Runnable, RunnableWithTimer, ScheduleError, Scheduler,
+    },
 };
 
 use crate::{
-    Config, DataSink, RawRecords, Records, RegionRecords, handle_records_impl,
+    Config, DataSink, RawRecords, Records, RegionRecords,
+    config::PendingConfig,
+    handle_records_impl,
     recorder::{CollectorGuard, CollectorRegHandle},
     reporter::{
         collector_impl::CollectorImpl,
@@ -57,7 +61,12 @@ impl Runnable for Reporter {
     fn run(&mut self, task: Self::Task) {
         match task {
             Task::Records(records) => self.handle_records(records),
-            Task::ConfigChange(config) => self.handle_config_change(config),
+            Task::ConfigChange(pending) => {
+                let config = pending.lock().unwrap().clone();
+                if let Some(config) = config {
+                    self.handle_config_change(config);
+                }
+            }
             Task::DataSinkReg(data_sink_reg) => self.handle_data_sink_reg(data_sink_reg),
         }
     }
@@ -204,7 +213,7 @@ impl Reporter {
 /// `Task` represents a task scheduled in [Reporter].
 pub enum Task {
     Records(Arc<RawRecords>),
-    ConfigChange(Config),
+    ConfigChange(PendingConfig),
     DataSinkReg(DataSinkReg),
 }
 
@@ -231,14 +240,16 @@ pub struct ConfigChangeNotifier {
 }
 
 impl ConfigChangeNotifier {
-    fn new(scheduler: Scheduler<Task>) -> Self {
+    pub(crate) fn new(scheduler: Scheduler<Task>) -> Self {
         Self { scheduler }
     }
 
-    pub fn notify(&self, config: Config) {
-        if let Err(err) = self.scheduler.schedule(Task::ConfigChange(config)) {
-            warn!("failed to schedule reporter::Task::ConfigChange"; "err" => ?err);
-        }
+    /// Queues a config change that the reporter applies only if `pending`
+    /// holds the committed config when the task runs. Fails if the reporter
+    /// cannot accept the change, so callers never assume that a dropped change
+    /// was applied.
+    pub fn notify(&self, pending: PendingConfig) -> Result<(), ScheduleError<Task>> {
+        self.scheduler.schedule(Task::ConfigChange(pending))
     }
 }
 
@@ -271,7 +282,10 @@ pub fn init_reporter(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
 
     use collections::HashMap;
     use kvproto::resource_usage_agent::ResourceUsageRecord;
@@ -281,7 +295,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{RawRecord, TagInfos, error::Result};
+    use crate::{RawRecord, ReadCpuTag, TagInfos, error::Result};
 
     #[derive(Default, Clone)]
     struct MockDataSink {
@@ -310,18 +324,24 @@ mod tests {
             id: DataSinkId(1),
             data_sink: Box::new(client.clone()),
         }));
-        r.run(Task::ConfigChange(Config {
+        r.run(Task::ConfigChange(Arc::new(Mutex::new(Some(Config {
             receiver_address: "abc".to_string(),
             report_receiver_interval: ReadableDuration::minutes(2),
             max_resource_groups: 3000,
             precision: ReadableDuration::secs(2),
             enable_network_io_collection: false,
             enable_detailed_io_collection: false,
-        }));
+        })))));
         assert_eq!(r.get_interval(), Duration::from_secs(120));
         let mut records = HashMap::default();
         records.insert(
-            Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"12345".to_vec()))),
+            Arc::new(TagInfos::new(
+                0,
+                0,
+                0,
+                ReadCpuTag::Excluded,
+                Arc::new(b"12345".to_vec()),
+            )),
             RawRecord {
                 cpu_time: 1,
                 read_keys: 2,
@@ -366,7 +386,13 @@ mod tests {
 
         let mut records = HashMap::default();
         records.insert(
-            Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"12345".to_vec()))),
+            Arc::new(TagInfos::new(
+                0,
+                0,
+                0,
+                ReadCpuTag::Excluded,
+                Arc::new(b"12345".to_vec()),
+            )),
             RawRecord {
                 cpu_time: 1,
                 read_keys: 2,
@@ -419,18 +445,24 @@ mod tests {
             id: DataSinkId(1),
             data_sink: Box::new(client.clone()),
         }));
-        r.run(Task::ConfigChange(Config {
+        r.run(Task::ConfigChange(Arc::new(Mutex::new(Some(Config {
             receiver_address: "abc".to_string(),
             report_receiver_interval: ReadableDuration::minutes(2),
             max_resource_groups: 3000,
             precision: ReadableDuration::secs(2),
             enable_network_io_collection: true,
             enable_detailed_io_collection: false,
-        }));
+        })))));
         assert_eq!(r.get_interval(), Duration::from_secs(120));
         let mut records = HashMap::default();
         records.insert(
-            Arc::new(TagInfos::new(0, 1, 0, vec![], Arc::new(b"12345".to_vec()))),
+            Arc::new(TagInfos::new(
+                0,
+                1,
+                0,
+                ReadCpuTag::Excluded,
+                Arc::new(b"12345".to_vec()),
+            )),
             RawRecord {
                 cpu_time: 1,
                 read_keys: 2,

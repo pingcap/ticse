@@ -2280,8 +2280,9 @@ impl MergedEngine {
         ctx: &mut SyncRegionsContext<'_>,
         updated_regions: &mut HashSet<u64>,
     ) {
-        for (parent_id, dependent_id) in ctx.writes.take_offline_remove_dependents() {
-            let dependent_len = self.raft.remove_dependent(parent_id, dependent_id);
+        for edge in ctx.writes.take_offline_remove_dependents() {
+            let parent_id = edge.parent_id;
+            let (dependent_len, _) = self.raft.release_dependent(edge);
             if dependent_len == 0 {
                 // Dependents became empty; the parent may now be eligible for raft-log
                 // truncation even if it has no new WAL updates in this sync

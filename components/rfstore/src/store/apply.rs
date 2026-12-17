@@ -26,7 +26,7 @@ use kvengine::{
     TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
     encode_extra_txn_status_key, encryption_state_from_shard_properties, mvcc,
     table::{
-        BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
+        BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnChunkIterator, TxnFile,
         memtable::WriteBatchEntry,
     },
     util::PropertiesHelper,
@@ -799,7 +799,9 @@ impl Applier {
             self.snap = Some(self.checked_snap_for_apply(kv, log_index)?);
         }
         let mut snap = self.snap.clone().unwrap();
-        let item = snap.get(mvcc::LOCK_CF, key, u64::MAX);
+        let item = snap
+            .get(mvcc::LOCK_CF, key, u64::MAX)
+            .expect("read while applying committed entry");
         if item.value_len() > 0 {
             return Ok(item.get_value().to_vec());
         }
@@ -808,7 +810,9 @@ impl Applier {
         self.snap = Some(snap.clone());
         // If the lock is txn file, the commit will be executed in exec_txn_file_ref.
         // So we don't need to read the txn files here.
-        let item = snap.get_non_txn_file_lock(key);
+        let item = snap
+            .get_non_txn_file_lock(key)
+            .expect("read while applying committed entry");
         if item.value_len() > 0 {
             return Ok(item.get_value().to_vec());
         }
@@ -835,7 +839,9 @@ impl Applier {
             snap = self.checked_snap_for_apply(kv, log_index)?;
             self.snap = Some(snap.clone());
         }
-        let item = snap.get(mvcc::WRITE_CF, key, u64::MAX);
+        let item = snap
+            .get(mvcc::WRITE_CF, key, u64::MAX)
+            .expect("read while applying committed entry");
         let old_commit_ts = if item.user_meta_len() == 0 {
             0
         } else {
@@ -985,7 +991,9 @@ impl Applier {
     ) {
         let start = Instant::now_coarse();
         let mut checker = CollectPessimisticLockChecker::default();
-        txn_file.iter_check_entries(snap.data_bound(), &mut checker);
+        txn_file
+            .iter_check_entries(snap.data_bound(), &mut checker)
+            .expect("invalid transaction chunk while applying committed entry");
         let count = checker.locks.len();
         let dur = start.saturating_elapsed();
         RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR.observe(dur.as_secs_f64());
@@ -1023,7 +1031,9 @@ impl Applier {
                 self.delete_pessimistic_locks_from_txn_file(&snap, wb, &lock_txn_file);
             }
             let primary_key = lock.primary.as_slice();
-            let is_primary = lock_txn_file.contains_key(InnerKey::from_outer_key(primary_key));
+            let is_primary = lock_txn_file
+                .contains_key(InnerKey::from_outer_key(primary_key))
+                .expect("read primary key while applying committed entry");
             if is_primary {
                 if txn_file_um.is_rollback() {
                     let rollback_key = encode_extra_txn_status_key(primary_key, start_ts);
@@ -1037,7 +1047,9 @@ impl Applier {
                         start_ts,
                     );
                 } else {
-                    let item = snap.get(LOCK_CF, primary_key, 0);
+                    let item = snap
+                        .get(LOCK_CF, primary_key, 0)
+                        .expect("read while applying committed entry");
                     let primary_lock =
                         txn_types::parse_non_shared_lock(item.get_value()).unwrap_or_else(|err| {
                             panic!(
@@ -2816,17 +2828,14 @@ impl Applier {
             true,  // include_region
         )
         .and_then(|_| {
-            let shard = ctx
-                .engine
-                .get_shard(region_id)
-                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))?;
-            shard.try_new_snap_access().map_err(Error::from)
+            ctx.engine
+                .try_get_read_snapshot(region_id, None)?
+                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))
         }) {
             Ok(s) => ReadResponse {
                 response: Default::default(),
                 snapshot: Some(RegionSnapshot::from_snapshot(
                     s,
-                    ctx.engine.get_value_cache(),
                     Some(Arc::new(self.region.clone())),
                 )),
                 txn_extra_op: TxnExtraOp::Noop,
@@ -3790,16 +3799,14 @@ struct CollectPessimisticLockChecker {
 
 #[maybe_async::async_trait]
 impl EntryChecker for CollectPessimisticLockChecker {
-    fn should_check(&self, _op: u8, action: u8) -> bool {
-        action == PessimisticAction::DoCheck as u8
+    fn should_check(&self, entry: &TxnChunkIterator) -> kvengine::table::Result<bool> {
+        Ok(entry.pessimistic_action()? == PessimisticAction::DoCheck)
     }
 
     #[maybe_async]
-    async fn check(&mut self, _op: u8, action: u8, key: InnerKey<'_>) -> bool {
-        if action == PessimisticAction::DoCheck as u8 {
-            self.locks.push(key.to_vec());
-        }
-        true
+    async fn check(&mut self, entry: &TxnChunkIterator) -> kvengine::table::Result<bool> {
+        self.locks.push(entry.key().to_vec());
+        Ok(true)
     }
 }
 
@@ -4719,6 +4726,33 @@ mod tests {
     }
 
     #[test]
+    fn test_collect_pessimistic_locks_only_interprets_action() {
+        use kvengine::{
+            EncryptionState,
+            table::{TxnChunk, file::InMemFile, sstable::BlockCache},
+        };
+
+        let key = InnerKey::from_inner_buf(b"lock-key");
+        let mut builder = TxnChunkBuilder::new(1, 4096, None, TXN_FILE_FORMAT_V2);
+        builder
+            .add_entry(key, u8::MAX, PessimisticAction::DoCheck, &[])
+            .unwrap();
+        let mut data = Vec::new();
+        builder.finish(&mut data).unwrap();
+        let chunk = TxnChunk::new(
+            Arc::new(InMemFile::new(1, data.into())),
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+        let mut checker = CollectPessimisticLockChecker::default();
+        chunk
+            .iter_check_entries(None, chunk.data_bound(), &mut checker)
+            .unwrap();
+        assert_eq!(checker.locks, vec![key.to_vec()]);
+    }
+
+    #[test]
     fn test_txn_file_rollback_cleans_pessimistic_locks() {
         ::test_util::init_log_for_test();
 
@@ -4769,7 +4803,8 @@ mod tests {
 
         let snap = engine.get_shard(1).unwrap().new_snap_access();
         let lock =
-            txn_types::parse_non_shared_lock(snap.get(LOCK_CF, &secondary, 0).get_value()).unwrap();
+            txn_types::parse_non_shared_lock(snap.get(LOCK_CF, &secondary, 0).unwrap().get_value())
+                .unwrap();
         assert!(lock.is_txn_file);
         assert_eq!(lock.for_update_ts, for_update_ts.into());
         assert!(snap.get_lock_txn_file(start_ts).is_some());
@@ -4787,8 +4822,8 @@ mod tests {
 
         let shard = engine.get_shard(1).unwrap();
         let snap = shard.new_snap_access();
-        assert!(snap.get(LOCK_CF, &primary, 0).is_value_empty());
-        assert!(snap.get(LOCK_CF, &secondary, 0).is_value_empty());
+        assert!(snap.get(LOCK_CF, &primary, 0).unwrap().is_value_empty());
+        assert!(snap.get(LOCK_CF, &secondary, 0).unwrap().is_value_empty());
         assert!(snap.get_lock_txn_file(start_ts).is_none());
         assert!(shard.get_property(TXN_FILE_REF).unwrap().is_empty());
     }
@@ -4841,13 +4876,20 @@ mod tests {
         let rollback_key = mvcc::encode_extra_txn_status_key(&key, start_ts);
         let double_prefixed_rollback_key =
             mvcc::encode_extra_txn_status_key(&double_prefixed_key, start_ts);
-        assert!(snap.get(EXTRA_CF, rollback_key.chunk(), 0).is_value_empty());
+        assert!(
+            snap.get(EXTRA_CF, rollback_key.chunk(), 0)
+                .unwrap()
+                .is_value_empty()
+        );
         assert!(
             snap.get(EXTRA_CF, double_prefixed_rollback_key.chunk(), 0)
+                .unwrap()
                 .is_value_empty()
         );
         assert_eq!(
-            snap.get(LOCK_CF, &double_prefixed_key, 0).get_value(),
+            snap.get(LOCK_CF, &double_prefixed_key, 0)
+                .unwrap()
+                .get_value(),
             lock.as_slice()
         );
     }
@@ -4886,9 +4928,14 @@ mod tests {
         let rollback_key = mvcc::encode_extra_txn_status_key(&key, start_ts);
         let double_prefixed_rollback_key =
             mvcc::encode_extra_txn_status_key(&double_prefixed_key, start_ts);
-        assert!(snap.get(EXTRA_CF, rollback_key.chunk(), 0).is_value_empty());
+        assert!(
+            snap.get(EXTRA_CF, rollback_key.chunk(), 0)
+                .unwrap()
+                .is_value_empty()
+        );
         assert!(
             snap.get(EXTRA_CF, double_prefixed_rollback_key.chunk(), 0)
+                .unwrap()
                 .is_value_empty()
         );
     }
@@ -4996,24 +5043,27 @@ mod tests {
         }
 
         let snap = engine.get_shard(1).unwrap().new_snap_access();
-        assert!(snap.get(LOCK_CF, &primary, 0).is_value_empty());
+        assert!(snap.get(LOCK_CF, &primary, 0).unwrap().is_value_empty());
 
-        let primary_item = snap.get(WRITE_CF, &primary, u64::MAX);
+        let primary_item = snap.get(WRITE_CF, &primary, u64::MAX).unwrap();
         assert_eq!(primary_item.get_value(), value.as_slice());
         let primary_meta = UserMeta::from_slice(primary_item.user_meta());
         assert_eq!(primary_meta.start_ts, primary_start_ts);
         assert_eq!(primary_meta.commit_ts, commit_ts);
 
-        let shared_lock =
-            match txn_types::parse_lock(snap.get(LOCK_CF, &shared, 0).get_value()).unwrap() {
-                Either::Right(shared_locks) => shared_locks,
-                Either::Left(lock) => panic!("expected remaining shared locks, got {:?}", lock),
-            };
+        let shared_lock = match txn_types::parse_lock(
+            snap.get(LOCK_CF, &shared, 0).unwrap().get_value(),
+        )
+        .unwrap()
+        {
+            Either::Right(shared_locks) => shared_locks,
+            Either::Left(lock) => panic!("expected remaining shared locks, got {:?}", lock),
+        };
         assert!(!shared_lock.contains_start_ts(shared_start_ts.into()));
         assert!(shared_lock.contains_start_ts(remaining_start_ts.into()));
 
         let extra_key = mvcc::encode_extra_txn_status_key(&shared, shared_start_ts);
-        let extra_item = snap.get(EXTRA_CF, extra_key.chunk(), u64::MAX);
+        let extra_item = snap.get(EXTRA_CF, extra_key.chunk(), u64::MAX).unwrap();
         assert_eq!(extra_item.get_value(), &[0]);
         let extra_meta = UserMeta::from_slice(extra_item.user_meta());
         assert_eq!(extra_meta.start_ts, shared_start_ts);
@@ -5061,7 +5111,7 @@ mod tests {
         }
 
         let snap = engine.get_shard(1).unwrap().new_snap_access();
-        match txn_types::parse_lock(snap.get(LOCK_CF, &key, 0).get_value()).unwrap() {
+        match txn_types::parse_lock(snap.get(LOCK_CF, &key, 0).unwrap().get_value()).unwrap() {
             Either::Right(shared_locks) => {
                 assert!(shared_locks.contains_start_ts(start_ts.into()));
             }
@@ -5086,7 +5136,7 @@ mod tests {
         }
 
         let snap = engine.get_shard(1).unwrap().new_snap_access();
-        assert!(snap.get(LOCK_CF, &key, 0).is_value_empty());
+        assert!(snap.get(LOCK_CF, &key, 0).unwrap().is_value_empty());
     }
 
     #[test]
