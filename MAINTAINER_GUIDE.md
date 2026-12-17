@@ -16,9 +16,8 @@ Core components covered here:
 - replication_worker
 - merged_engine
 
-This guide is accurate to the current code, but not self-updating.
-When behavior changes, update this guide and the component MAINTAINER_GUIDE together.
-For deep details on a single component, prefer its MAINTAINER_GUIDE under components/.
+For implementation details, consult the relevant component guide and source.
+The [reading map](#19-reading-map-and-companion-docs) lists the companion guides.
 
 ## Contents
 - 1. Purpose and scope
@@ -1246,7 +1245,8 @@ When you change one component, ask how it affects the others.
 Small local changes often have hidden cross-component consequences.
 
 General guidance:
-- Update component MAINTAINER_GUIDE and this guide for any invariant changes.
+- Document local invariants in the component guide. Update this guide when a
+  change affects a contract between components.
 - Preserve ordering between persistence, apply, and metadata updates.
 - Treat ChangeSet encoding and Raft log encoding as stable interfaces.
 

@@ -8,7 +8,7 @@ Problem Summary:
 ### Check List 
 ***all must be checked or comment on why it is not checked***
 
-- [ ] Sync `MAINTAINER_GUIDE.md` for the relevant modules.
+- [ ] Update the relevant `MAINTAINER_GUIDE.md` if the design, invariants, or critical flows changed.
 - [ ] Tests (At least one of them must be included.)
   - Unit test
   - Integration test
