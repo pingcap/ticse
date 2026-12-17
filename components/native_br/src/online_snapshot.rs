@@ -104,11 +104,11 @@ where
     }
 }
 
-/// Selects the snapshot boundary from the default TSO group.
+/// Selects the minimum timestamp across TSO groups.
 async fn select_snapshot_ts(pd: &dyn PdClient, deadline: RestoreDeadline) -> Result<u64> {
     deadline
         .run("online snapshot timestamp selection", async {
-            Ok(pd.get_tso().await?.into_inner())
+            Ok(pd.get_min_tso().await?.into_inner())
         })
         .await
 }
@@ -1663,7 +1663,8 @@ pub fn pack_backups_from_online_snapshot_with_cfg<T>(
                     let path = crate::backup::packed_backup_prefixed(
                         &dfs.get_prefix(),
                         &format!(
-                            "online/{}/{backup_ts:020}-{attempt_id}.packed.meta",
+                            "online/{}{}/{backup_ts:020}-{attempt_id}.packed.meta",
+                            cfg.online_pack_trigger.directory_prefix(),
                             keyspace.get_id()
                         ),
                     );

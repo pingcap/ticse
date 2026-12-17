@@ -180,12 +180,15 @@ A near-current request relies on deployment enablement to provide a uniformly
 supported Store version. The current worker validates capture encoding when it
 receives each response and treats an unsupported response as an attempt
 failure; it does not perform a separate all-Store capability preflight. A
-failed task retries from the beginning with a new `branch_ts`; a terminal
-failure returns a structured error.
+failed task selects `branch_ts` again when it retries from the beginning. A
+terminal failure returns a structured error.
 
 ## Branch Semantics
 
-The final target represents committed data visible in the source at one unique `branch_ts = T`.
+The final target represents committed data visible in the source at `branch_ts = T`.
+Online snapshot requires PD's `GetMinTS` RPC.
+It selects the minimum timestamp across TSO groups, so two attempts can select
+the same `T`. If the RPC is unavailable, the attempt fails.
 
 Let `S_i(t_i)` be the complete MVCC snapshot of Region `i` captured at physical time `t_i`. The `t_i` values do not have to be equal. The final result is:
 
@@ -216,7 +219,7 @@ An online snapshot also captures shard metadata such as schema, delete-prefix, c
 
 ### Backup-ts Completeness Barrier
 
-Allocating `T` from PD does not prove that every Region has applied all data with `commit_ts <= T`. A transaction or 1PC request may already have obtained a timestamp below `T` while its Region command is still in the network or Raft apply path.
+Reading `T` from PD does not prove that every Region has applied all data with `commit_ts <= T`. A transaction or 1PC request may already have obtained a timestamp below `T` while its Region command is still in the network or Raft apply path.
 
 The online branch reuses the Store-level barrier from native BR:
 
@@ -233,7 +236,7 @@ Before checking its commit timestamp, a transaction obtains a reference-counted 
 
 `tikv-api` lazily prepares only the current leader Store. Before accepting a snapshot, it must install the commit lower bound `T.next()` on that Store, wait for old transactions to finish applying, and then create a stable `SnapAccess`. After the barrier succeeds, `tikv-api` records the Store within the attempt. If leadership transfers to another Store that was already known when the fence was acquired, it prepares that Store before retrying capture. This also covers a peer added during capture on an initially known Store and then elected leader. A newly registered Store instead triggers the conservative whole-attempt retry described below.
 
-A Store starting after the membership scan advances its commit lower bound with a fresh default-group TSO after PD confirms registration and before Raft starts. Online pack selects `T` from the same group before scanning Store membership, so the new lower bound exceeds `T` even if the Store registers after publication.
+A Store starting after the membership scan advances its commit lower bound with a fresh default-group TSO after PD confirms registration and before Raft starts. Online pack reads the cross-group minimum `T` before scanning Store membership, so the new lower bound exceeds `T` even if the Store registers after publication.
 
 `replace_backup_ts` advances a Store's backup-ts boundary monotonically. After a Store successfully completes the wait for `T`, a later, larger backup-ts can only strengthen the condition; it cannot invalidate the completed barrier. The prepared Store set recorded by `tikv-api` is therefore sufficient for subsequent capture.
 
@@ -688,7 +691,7 @@ The second dumps for individual Regions need not occur at one global physical in
 
 Selective retain applies to every file type with complete referenced-file enumeration, including TxnChunk files obtained from the `TXN_FILE_REF` property. Schema, vector, and FTS follow the shared guarantees defined in "Restore Correctness Guarantees Reused from Existing PITR." Once the shared pipeline enables a file type, the same set-difference protocol applies. A metadata-only dump that skips memtables does not justify unconditionally retaining every TxnChunk or other completely enumerated file type.
 
-After a failed or canceled attempt, the control plane never publishes the target, and `tikv-api` retains no recoverable range progress. A retry must select a new `branch_ts`, recapture every source Region, rebuild the temporary engine, and restore every target range. It cannot skip ranges completed by the previous attempt. The control plane keeps the partially restored target hidden while the next attempt overwrites it with a complete `RestoreShard` pass. On permanent cancellation, the control plane deletes or reclaims the hidden target.
+After a failed or canceled attempt, the control plane never publishes the target, and `tikv-api` retains no recoverable range progress. A retry must reselect `branch_ts`, recapture every source Region, rebuild the temporary engine, and restore every target range. It cannot skip ranges completed by the previous attempt. The control plane keeps the partially restored target hidden while the next attempt overwrites it with a complete `RestoreShard` pass. On permanent cancellation, the control plane deletes or reclaims the hidden target.
 
 ## Branch Task Record and Whole-Task Retry
 
@@ -730,19 +733,19 @@ Error
 
 `state`, current `branch_ts`, deadline, phase progress, snapshot objects, source Region inventory, prepared Store set, fence lease, target scheduling-guard renewal state, temporary KVEngine, target range mapping, restored ranges, created file IDs, `R_target`, and `S_source` exist only in current-process memory and are not persisted. The GC safe point, `RestoreShard` fence, and target scheduling guard use attempt-scoped leases/rules with TTLs and expire naturally after a process interruption.
 
-When a persisted task record is loaded after an incomplete execution, the task is marked `Error("interrupted")`, like the current restore-keyspace task. An explicit retry reuses the task ID, transitions `Error -> Init -> Running`, and runs from the beginning. Each retry allocates a new `branch_ts` for the near-current branch, and a successful response reports the timestamp actually used. Online tasks do not support requests that require the original fixed timestamp.
+When a persisted task record is loaded after an incomplete execution, the task is marked `Error("interrupted")`, like the current restore-keyspace task. An explicit retry reuses the task ID, transitions `Error -> Init -> Running`, and runs from the beginning. Each retry queries PD again for `branch_ts` for the near-current branch, and a successful response reports the timestamp actually used. Online tasks do not support requests that require the original fixed timestamp.
 
 ## Failure Handling
 
 ### Source Failures
 
 - **NotLeader**: refresh the leader and retry the same Region/version.
-- **EpochNotMatch**: rescan the complete source keyspace. If the new topology is a split-only refinement of the protected source cover, discard all partial capture results and recapture every source Region in the same attempt with the same `branch_ts`. A merge or another non-split topology change fails the attempt; a whole-task retry then starts with a new `branch_ts`.
+- **EpochNotMatch**: rescan the complete source keyspace. If the new topology is a split-only refinement of the protected source cover, discard all partial capture results and recapture every source Region in the same attempt with the same `branch_ts`. A merge or another non-split topology change fails the attempt; a whole-task retry then reselects `branch_ts`.
 - **Backup-ts barrier failure**: reject the capture if `update_max_ts` fails, waiting for an old marker times out, or an old marker is discarded by TTL.
 - **Source `RestoreShard` fence failure**: fail the attempt if the fence cannot be installed, renewed, or validated, or if an operation observed during draining cannot be attributed to the period before the fence.
 - **Incomplete lock-state capture**: reject a legacy response that does not contain the complete `LOCK_CF` state required by branch mode.
 - **Unavailable source Store**: wait for a Raft election and retry from the new leader. Do not capture from a stale follower.
-- **Branch deadline exceeded**: fail the attempt. A retry starts by selecting a new `branch_ts` and cannot reuse captured metadata.
+- **Branch deadline exceeded**: fail the attempt. A retry starts by reselecting `branch_ts` and cannot reuse captured metadata.
 
 ### Materialization Failures
 
@@ -972,7 +975,7 @@ Metrics must not use keyspace ID, Region ID, branch job ID, or Store ID as label
 - skip retain for a TxnChunk still referenced by the source through `TXN_FILE_REF` and retain a removed chunk;
 - on leader transfer, Region version change, timeout, missing capability, or malformed property during the second dump, reject partial `S_source` and verify retry or full retain;
 - after partial `RestoreShard` success, recapture and restore every range in the next attempt;
-- after deadline expiry or worker restart during capture/materialization, retry the whole task from a new `branch_ts`;
+- after deadline expiry or worker restart during capture/materialization, reselect `branch_ts` and retry the whole task;
 - delete a DFS file early and verify that the lifecycle invariant violation is detected and reported;
 - keep the target inaccessible until every range completes.
 
