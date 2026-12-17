@@ -38,5 +38,5 @@
 mod codec;
 mod pool;
 
-pub use codec::{CodecHandle, CodecMethod, CodecTaskMetering};
+pub use codec::{CodecHandle, CodecMethod, CodecTaskMetering, codec_check_reschedule};
 pub use pool::{RpcTaskType, RpcWorkerError, RpcWorkerPool, RpcWorkerPoolHandle};

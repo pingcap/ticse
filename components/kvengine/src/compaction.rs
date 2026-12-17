@@ -43,8 +43,8 @@ use tidb_query_common::util::convert_to_prefix_next;
 use tidb_query_datatype::{
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
     codec::table::{
-        ID_LEN, TABLE_PREFIX_LEN, decode_common_handle, decode_int_handle, decode_table_id,
-        encode_row_key, encode_row_key_prefix,
+        ID_LEN, TABLE_PREFIX_LEN, decode_common_handle, decode_table_id, encode_row_key,
+        encode_row_key_prefix,
     },
 };
 use tikv_util::{
@@ -84,7 +84,7 @@ use crate::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
             ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader,
-            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, decode_exclusive_end_int_handle,
+            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, decode_int_handle_range,
             is_virtual_generated_column,
         },
         file::{File, InMemFile, LocalFile},
@@ -7716,16 +7716,13 @@ fn shard_table_handle_range(
         };
         Some(TableHandleRange::Common { start, end })
     } else {
-        let start = if bound_start > row_key_prefix.as_slice() {
-            decode_int_handle(bound_start).unwrap()
-        } else {
-            i64::MIN
-        };
-        let end = if bound_end < row_key_prefix_next.as_slice() {
-            decode_exclusive_end_int_handle(bound_end)
-        } else {
-            None
-        };
+        let (start, end) = decode_int_handle_range(
+            bound_start.max(row_key_prefix.as_slice()),
+            bound_end.min(row_key_prefix_next.as_slice()),
+        );
+        if end.is_some_and(|end| start >= end) {
+            return None;
+        }
         Some(TableHandleRange::Int { start, end })
     }
 }
@@ -9852,6 +9849,31 @@ mod tests {
             Some(TableHandleRange::Int {
                 start: i64::MIN,
                 end: Some(1_890_042),
+            })
+        );
+    }
+
+    #[test]
+    fn test_columnar_split_after_int_handle_owns_row_on_left_only() {
+        let table_id = 33;
+        let mut split = ApiV2::get_txn_keyspace_prefix(1);
+        split.extend_from_slice(&encode_row_key(table_id, 10));
+        split.push(0);
+
+        let prefix = ApiV2::get_txn_keyspace_prefix(1);
+        let next_prefix = ApiV2::get_txn_keyspace_prefix(2);
+        assert_eq!(
+            shard_table_handle_range(table_id, &prefix, &split, false),
+            Some(TableHandleRange::Int {
+                start: i64::MIN,
+                end: Some(11),
+            })
+        );
+        assert_eq!(
+            shard_table_handle_range(table_id, &split, &next_prefix, false),
+            Some(TableHandleRange::Int {
+                start: 11,
+                end: None,
             })
         );
     }

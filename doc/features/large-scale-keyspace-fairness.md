@@ -31,8 +31,8 @@ into stable shared lanes. Tail keyspaces keep no dedicated scheduling group or
 persistent classifier entry; existing admission state still tracks in-flight
 tasks. Routing reads an `ArcSwap` snapshot sorted by keyspace ID.
 
-Each lane is an ordinary fair-queue group. Its inner queue retains multilevel
-ordering for reads and writes, and FIFO for the HTTP coprocessor worker.
+Each lane is an ordinary fair-queue group. The unified read pool uses multilevel
+ordering. The write scheduler and HTTP coprocessor worker use FIFO.
 Keyspaces sharing a lane have no individual fairness guarantee.
 
 With S backlogged lanes and b backlogged dedicated groups, the lanes receive

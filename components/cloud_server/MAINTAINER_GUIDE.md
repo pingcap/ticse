@@ -586,10 +586,16 @@ Where it matters.
 
 ### Coprocessor concurrency compatibility
 `server.end-point-max-concurrency` retains the pre-fairness concurrency bound
-for the regular YATP read pool. Unary coprocessor work may run for up to 5ms
-without a permit; work that remains active after that must hold one of the
-configured permits. Streaming work acquires a permit before execution. The
-default permit count is the larger of the available CPU count and four.
+for streaming coprocessor work on the regular YATP read pool. Streaming work
+acquires a permit before execution. The default permit count is the larger of
+the available CPU count and four.
+
+Unary coprocessor work never waits for this semaphore. It used to acquire a
+permit only after 5ms of execution, but by then it may hold shared resources,
+such as an IA segment loading lock. If a permit holder then waits for that
+resource, neither side can progress, and the request deadline does not break
+the cycle (issue #7372). Streaming work does not have this problem because it
+acquires its permit before holding any other resource.
 
 When keyspace fairness is enabled, the endpoint does not install this
 process-global semaphore. The fair YATP path instead uses
@@ -1000,7 +1006,8 @@ Key behaviors.
   replaced on online updates.
   Stream placement is selected at creation, so changes apply to new streams.
   `handle_batch_commands` accepts request and response `CodecMethod` strategies
-  and routes both directions through `CodecHandle::codec_stream`. The dispatcher
+  and routes both directions through `CodecHandle::codec_stream` only when
+  heavy codec is enabled at RPC entry. The dispatcher
   uses the `RpcWorkerPool` submission/metrics interface, with `ReadPoolHandle` as
   its default backend. Codec handles retain submission state weakly and upgrade
   only around submission; single
@@ -1009,17 +1016,18 @@ Key behaviors.
   The raw handler decodes `MessageReader` and encodes `GrpcSlice`; the generated
   protobuf handler uses inline passthrough strategies because its marshallers
   perform serialization. Both preserve gRPC errors and response write flags.
-  With a keyspace and `heavy-codec` enabled, each raw message's estimated size
-  is compared with the current `heavy-codec-threshold`. Other messages run inline.
+  A stream created with `heavy-codec` disabled runs every message inline.
+  A stream created with it enabled checks the current task setting and size
+  threshold per message. Offload also requires a keyspace ID.
   Requests use raw body length; responses reuse the batch's payload estimate.
   The codec returns actual processed bytes for scheduling: raw input length for
   decoding and serialized output length for encoding. Only inline work counts
   toward the accumulated 256 KiB checkpoint in each direction.
 
-  All streams and both codec directions for a keyspace share a semaphore
+  Heavy codec offloads for a keyspace share a semaphore across streams and directions
   controlled by `heavy-codec-backlog-limit-per-keyspace` (default 16).
-  The registry holds only weak references to keyspace contexts. A stream with a
-  keyspace ID holds a strong reference from creation until input EOF or stream
+  The registry holds only weak references to keyspace contexts. A heavy-codec
+  stream with a keyspace ID holds a strong reference until input EOF or stream
   drop, even if it processes every message inline. Successive single-call heavy
   codec offloads for that keyspace can then reuse the context and its limiters,
   avoiding repeated allocation between calls. Pending offloads also hold a
