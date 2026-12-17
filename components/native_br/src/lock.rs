@@ -15,13 +15,8 @@ use tikv::storage::{
     mvcc::{CloudReader, Key, MvccTxn, WriteType},
 };
 use tikv_util::{Either, box_err, debug, info, warn};
-<<<<<<< HEAD
-use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
-use txn_types::{Lock, LockType, ReqType, TimeStamp};
-=======
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
-use txn_types::{Lock, ReqType, SharedLocks, TimeStamp};
->>>>>>> 81b56618f5 (native_br: fix restore lock resolution and use the minimum TSO for online snapshots (#7385))
+use txn_types::{Lock, ReqType, TimeStamp};
 
 use crate::{
     Result,

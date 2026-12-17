@@ -59,14 +59,6 @@ pub const CQ_COUNT: usize = 1;
 pub const CLIENT_PREFIX: &str = "pd";
 const RETRY_INTERVAL: Duration = Duration::from_secs(1); // to consistent with pd_client
 
-<<<<<<< HEAD
-fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
-    match err {
-        grpcio::Error::RpcFailure(status)
-            if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED =>
-        {
-            Error::Incompatible
-=======
 fn decode_min_tso(resp: &pdpb::GetMinTsResponse) -> Result<TimeStamp> {
     check_resp_header(resp.get_header())?;
     let ts = resp.get_timestamp();
@@ -81,37 +73,12 @@ fn decode_min_tso(resp: &pdpb::GetMinTsResponse) -> Result<TimeStamp> {
     Ok(ts)
 }
 
-fn ttl_to_seconds_ceil(ttl: Duration) -> i64 {
-    let secs = ttl
-        .as_secs()
-        .saturating_add(u64::from(ttl.subsec_nanos() != 0));
-    i64::try_from(secs).unwrap_or(i64::MAX)
-}
-
-fn map_unimplemented_grpc_error(err: grpcio::Error) -> Error {
-    let err = Error::Grpc(err);
-    if grpc_error_is_unimplemented(&err) {
-        Error::Incompatible
-    } else {
-        err
-    }
-}
-
-fn decode_set_global_gc_barrier_response(
-    resp: &pdpb::SetGlobalGcBarrierResponse,
-    expected_barrier_id: &str,
-    requested: TimeStamp,
-) -> Result<TimeStamp> {
-    let header = resp.get_header();
-    let err = header.get_error();
-    if header.has_error() && err.get_type() == ErrorType::Unknown {
-        let message = err.get_message();
-        if message.contains("[PD:gc:ErrGlobalGCBarrierTSUnsafe]") {
-            return Err(Error::UnsafeGlobalGcBarrier {
-                requested,
-                message: message.to_owned(),
-            });
->>>>>>> 81b56618f5 (native_br: fix restore lock resolution and use the minimum TSO for online snapshots (#7385))
+fn map_get_all_keyspaces_gc_states_error(err: grpcio::Error) -> Error {
+    match err {
+        grpcio::Error::RpcFailure(status)
+            if status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED =>
+        {
+            Error::Incompatible
         }
         err => Error::Grpc(err),
     }
@@ -1936,18 +1903,6 @@ mod tests {
     use super::*;
 
     #[test]
-<<<<<<< HEAD
-    fn test_get_all_keyspaces_gc_states_unimplemented_is_incompatible() {
-        let err = GrpcError::RpcFailure(RpcStatus::with_message(
-            RpcStatusCode::UNIMPLEMENTED,
-            "unknown method GetAllKeyspacesGCStates".to_owned(),
-        ));
-
-        assert!(matches!(
-            map_get_all_keyspaces_gc_states_error(err),
-            Error::Incompatible
-        ));
-=======
     fn test_get_min_tso_rejects_a_zero_timestamp() {
         let mut resp = pdpb::GetMinTsResponse::default();
         resp.mut_header().set_cluster_id(1);
@@ -1960,17 +1915,16 @@ mod tests {
     }
 
     #[test]
-    fn test_global_gc_barrier_ttl_rounds_up_and_saturates() {
-        for (ttl, expected) in [
-            (Duration::ZERO, 0),
-            (Duration::from_millis(1), 1),
-            (Duration::new(1, 1), 2),
-            (Duration::from_secs(12 * 60 * 60), 43200),
-            (Duration::MAX, i64::MAX),
-        ] {
-            assert_eq!(ttl_to_seconds_ceil(ttl), expected);
-        }
->>>>>>> 81b56618f5 (native_br: fix restore lock resolution and use the minimum TSO for online snapshots (#7385))
+    fn test_get_all_keyspaces_gc_states_unimplemented_is_incompatible() {
+        let err = GrpcError::RpcFailure(RpcStatus::with_message(
+            RpcStatusCode::UNIMPLEMENTED,
+            "unknown method GetAllKeyspacesGCStates".to_owned(),
+        ));
+
+        assert!(matches!(
+            map_get_all_keyspaces_gc_states_error(err),
+            Error::Incompatible
+        ));
     }
 
     #[test]

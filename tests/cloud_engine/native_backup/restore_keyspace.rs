@@ -3650,41 +3650,13 @@ fn pack_and_read_lock_test_rows(
     security: SecurityConfig,
     end: usize,
 ) -> (u64, Vec<(Vec<u8>, Vec<u8>)>) {
-    use bytes::Buf;
-    use cloud_encryption::MasterKey;
-    use futures::TryStreamExt;
-    use native_br::packed_reader::{PackedBackupReader, PackedReaderConfig};
-
     let backup = pack_test_keyspace(source, runtime, dfs, security);
     let content_dfs = new_dfs_from_config(dfs.cfg.clone());
     let (_, name) = backup.copyable_path.split_once("/packed_backup/").unwrap();
     let manifest =
         native_br::archive::get_packed_backup_meta(content_dfs.as_ref(), name.to_owned()).unwrap();
     let backup_ts = manifest.backup_ts;
-    let reader = PackedBackupReader::new(
-        &manifest,
-        content_dfs,
-        MasterKey::new(&[]),
-        None,
-        PackedReaderConfig::default(),
-    )
-    .unwrap();
-    let rows = runtime.block_on(async {
-        let mut scan = reader.scan_range(&i_to_key(0), &i_to_key(end)).unwrap();
-        let mut rows = Vec::new();
-        while let Some(batch) = scan.try_next().await.unwrap() {
-            let mut data = batch.into_bytes();
-            while !data.is_empty() {
-                let key_len = data.get_u32_le() as usize;
-                let value_len = data.get_u32_le() as usize;
-                rows.push((
-                    data.split_to(key_len).to_vec(),
-                    data.split_to(value_len).to_vec(),
-                ));
-            }
-        }
-        rows
-    });
+    let rows = read_online_pack_rows(runtime, &manifest, content_dfs, source, end);
     (backup_ts, rows)
 }
 

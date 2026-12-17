@@ -154,14 +154,11 @@ pub struct PackConfig {
     pub backup_name: String,
 
     pub keyspace_name: String,
-<<<<<<< HEAD
     pub offline: bool,
-=======
 
     /// Set by the caller that starts the online pack.
     #[serde(skip)]
     pub online_pack_trigger: OnlinePackTrigger,
->>>>>>> 81b56618f5 (native_br: fix restore lock resolution and use the minimum TSO for online snapshots (#7385))
 }
 
 pub struct PackedBackupMeta {

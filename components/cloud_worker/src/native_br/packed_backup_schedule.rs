@@ -14,7 +14,7 @@
 
 use std::{collections::BTreeMap, ops::Bound, sync::Arc, time::Duration};
 
-use chrono::{DateTime, FixedOffset, TimeZone, Timelike, Utc};
+use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use hyper::{Body, Method, Request, Response, StatusCode, body::HttpBody};
 use kvengine::dfs::{self, Dfs};
 use serde::{Deserialize, Serialize};
@@ -210,22 +210,8 @@ impl ScheduleState {
                     info!("scheduled online pack keyspace succeeded";
                         "keyspace" => name, "path" => &backup.path, "backup_ts" => backup.backup_ts);
                     if let Some(job) = self.keyspaces.get_mut(name) {
-<<<<<<< HEAD
-                        if job.config == *config {
-                            // The TSO's physical component is milliseconds since the epoch.
-                            let backup_time = Utc
-                                .timestamp_millis_opt(
-                                    TimeStamp::new(backup.backup_ts).physical() as i64
-                                )
-                                .single()
-                                .expect("PD physical timestamp fits a UTC datetime");
-                            if job.claim(backup_time)?.is_some() {
-                                self.changed = true;
-                            }
-=======
                         if job.config == *config && job.claim(started_at)?.is_some() {
                             self.changed = true;
->>>>>>> 81b56618f5 (native_br: fix restore lock resolution and use the minimum TSO for online snapshots (#7385))
                         }
                     }
                 }
