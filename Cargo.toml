@@ -476,7 +476,7 @@ aws-sdk-kms = { version = "=1.40.0", default-features = false }
 aws-sdk-ec2 = { version = "=1.96.0", default-features = false, features = [
     "rt-tokio",
 ] }
-aws-sdk-s3 = { version = "=1.40.0", features = [
+aws-sdk-s3 = { version = "=1.112.0", features = [
     "rt-tokio",
 ], default-features = false }
 aws-smithy-runtime = { version = "1.4.0", features = [
