@@ -854,7 +854,7 @@ impl Dfs for AzureFs {
         };
         let mut stream = client
             .list_blobs(Some(options))
-            .map_err(|e| Error::Other(format!("azure list: {e}")))?
+            .map_err(list_error)?
             .into_pages();
         let response = match self
             .timeout_or_io_err(self.opts.dispatch_timeout.0, async {
@@ -862,14 +862,12 @@ impl Dfs for AzureFs {
             })
             .await
         {
-            Ok(Some(resp)) => resp
-                .into_model()
-                .map_err(|e| Error::Other(format!("azure list decode: {e}")))?,
+            Ok(Some(resp)) => resp.into_model().map_err(list_error)?,
             Ok(None) => return Ok((vec![], false, None)),
             Err(err) if is_status_code(&err, StatusCode::NOT_FOUND) => {
                 return Ok((vec![], false, None));
             }
-            Err(err) => return Err(Error::Other(format!("azure list error: {}", err))),
+            Err(err) => return Err(list_error(err)),
         };
 
         let contents = response
@@ -1019,7 +1017,7 @@ impl Dfs for AzureFs {
         let mut stream = self
             .container_client
             .list_blobs(Some(options))
-            .map_err(|e| Error::Other(format!("azure list folders: {e}")))?
+            .map_err(list_error)?
             .into_pages();
         let mut err = None;
         loop {
@@ -1057,9 +1055,8 @@ impl Dfs for AzureFs {
                 #[serde(rename = "Blobs", default)]
                 blobs: Prefixes,
             }
-            // The SDK's decode error includes the full response body.
-            let hierarchy: Hierarchy = azure_core::xml::from_xml(response.body())
-                .map_err(|_| Error::Other("invalid Azure folder listing XML".into()))?;
+            let hierarchy: Hierarchy =
+                azure_core::xml::from_xml(response.body()).map_err(list_error)?;
             folders.extend(
                 hierarchy
                     .blobs
@@ -1075,7 +1072,7 @@ impl Dfs for AzureFs {
             if is_status_code(&err, StatusCode::NOT_FOUND) {
                 return Ok(vec![]);
             }
-            return Err(Error::Other(format!("azure list error: {}", err)));
+            return Err(list_error(err));
         }
         Ok(folders)
     }
@@ -1129,6 +1126,14 @@ impl Dfs for AzureFs {
         _target_storage_class: Option<&str>,
     ) -> crate::dfs::Result<()> {
         self.raw_copy_object_inner(source_key, target_key).await
+    }
+}
+
+// The SDK includes the full XML on both marker and model decode failures.
+fn list_error(err: AzureError) -> Error {
+    match err.kind() {
+        ErrorKind::DataConversion => Error::Other("invalid Azure listing XML".into()),
+        _ => Error::Other(format!("azure list error: {err}")),
     }
 }
 
@@ -1219,13 +1224,14 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    use azure_core::http::{AsyncRawResponse, HttpClient, Request, headers::Headers};
     use bytes::Bytes;
     use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCache, ObjectCacheWithHook};
     use rand::Rng;
     use tokio::runtime::Runtime;
 
     use super::{
-        build_list_request_max_keys, build_list_start_from, build_next_start_after,
+        AzureFs, Dfs, build_list_request_max_keys, build_list_start_from, build_next_start_after,
         build_source_url, finalize_list_result,
     };
     use crate::dfs::{
@@ -1236,13 +1242,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_folders_accepts_interleaved_entries_across_pages() {
-        use azure::connection_string::container_client_from_connection_string;
-        use azure_core::http::{
-            AsyncRawResponse, HttpClient, Request, Transport, headers::Headers,
-        };
-
-        use super::{AzureFs, Dfs};
-
         #[derive(Debug, Default)]
         struct ListingTransport(AtomicUsize);
 
@@ -1288,15 +1287,27 @@ mod tests {
         }
 
         let transport = Arc::new(ListingTransport::default());
-        let mut options = AzureFsCore::client_options(&Default::default()).unwrap();
-        options.transport = Some(Transport::new(transport.clone()));
+        let dfs = mock_azure_fs(transport.clone());
+        assert_eq!(
+            dfs.list_folders("", None).await.unwrap(),
+            ["root/a/", "root/c/", "root/e/", "root/f/"],
+        );
+        assert_eq!(transport.0.load(Ordering::SeqCst), 3);
+    }
+
+    fn mock_azure_fs(transport: Arc<dyn HttpClient>) -> AzureFs {
+        use azure::connection_string::container_client_from_connection_string;
+        use azure_core::http::{RetryOptions, Transport};
+
+        let mut options = AzureFsCore::client_options(&RetryOptions::none()).unwrap();
+        options.transport = Some(Transport::new(transport));
         let container_client = container_client_from_connection_string(
             "AccountName=account;SharedAccessSignature=sv=1&sig=test",
             "container",
             options,
         )
         .unwrap();
-        let dfs = AzureFs {
+        AzureFs {
             core: Arc::new(AzureFsCore {
                 container_client: Arc::new(container_client),
                 prefix: "root".to_owned(),
@@ -1305,12 +1316,65 @@ mod tests {
                 opts: Default::default(),
                 copy_source: None,
             }),
-        };
-        assert_eq!(
-            dfs.list_folders("", None).await.unwrap(),
-            ["root/a/", "root/c/", "root/e/", "root/f/"],
-        );
-        assert_eq!(transport.0.load(Ordering::SeqCst), 3);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FixedResponse(u16, Headers, &'static str);
+
+    #[async_trait::async_trait]
+    impl HttpClient for FixedResponse {
+        async fn execute_request(&self, _: &Request) -> azure_core::Result<AsyncRawResponse> {
+            Ok(AsyncRawResponse::from_bytes(
+                self.0.into(),
+                self.1.clone(),
+                self.2,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_download_rejects_short_ranges_and_accepts_eof() {
+        for (range, body, valid) in [
+            ("bytes 0-1/4", "ab", false),
+            ("bytes 1-3/4", "bcd", false),
+            ("bytes 0-3/4", "ab", false),
+            ("bytes 0-3/4", "abcde", false),
+            ("bytes 0-3/4", "abcd", true),
+        ] {
+            let mut headers = Headers::new();
+            headers.insert("content-range", range);
+            let dfs = mock_azure_fs(Arc::new(FixedResponse(206, headers, body)));
+            let result = dfs
+                .get_object("root/key".into(), String::new(), Default::default())
+                .await;
+            if valid {
+                assert_eq!(result.unwrap(), body);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("incomplete Azure blob range")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_errors_omit_xml_from_pager_and_model() {
+        let malformed = "<EnumerationResults><NextMarker>private</EnumerationResults>";
+        for body in [
+            malformed,
+            "<EnumerationResults><Blobs><Blob><Name>private</Name><Properties><Content-Length>bad</Content-Length></Properties></Blob></Blobs></EnumerationResults>",
+        ] {
+            let dfs = mock_azure_fs(Arc::new(FixedResponse(200, Headers::new(), body)));
+            let err = dfs.list("", None, None).await.unwrap_err();
+            assert!(matches!(err, super::Error::Other(msg) if msg == "invalid Azure listing XML"));
+        }
+        let dfs = mock_azure_fs(Arc::new(FixedResponse(200, Headers::new(), malformed)));
+        let err = dfs.list_folders("", None).await.unwrap_err();
+        assert!(matches!(err, super::Error::Other(msg) if msg == "invalid Azure listing XML"));
     }
 
     #[tokio::test]
