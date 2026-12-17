@@ -29,7 +29,9 @@ use crate::table::sstable::split_columns_encoding::{
     encode_key_ends_byte_planes, encode_states, hybrid_mode_parameter, put_var_u32,
 };
 
-const PREFIX: &[u8] = b"prefix";
+// A valid inner key can itself start with bytes that look like an API V2
+// keyspace.
+const PREFIX: &[u8] = b"xabc";
 const VERSION_BASE: u64 = 1 << 40;
 
 fn header(mode: BlockMode, flags: u16, rows: usize) -> Vec<u8> {
@@ -134,7 +136,7 @@ fn raw_block() -> Vec<u8> {
 #[test]
 fn raw_navigation_preserves_sparse_metadata_and_payload_ordinals_across_checkpoints() {
     let view = SplitColumnsBlockView::open(raw_block().into()).unwrap();
-    assert_eq!(&*view.common_prefix(), PREFIX);
+    assert_eq!(view.common_prefix(), PREFIX);
     assert_eq!(view.row_count(), RAW_ROWS);
     assert_eq!(view.column_directory_memory_usage(), 0);
     // Rows 64–66 add one raw value, one BlobRef and one old-version link.
@@ -379,6 +381,22 @@ fn column_block(mixed: bool) -> Vec<u8> {
     put_var_u32(&mut directory, payload.len() as u32);
     area.extend(payload);
     hybrid_block(&expected, &records, 6, &directory, &area)
+}
+
+#[test]
+fn inner_key_prefix_resembling_a_keyspace_survives_reconstruction_and_seek() {
+    let view = SplitColumnsBlockView::open(column_block(false).into()).unwrap();
+    let prefix = view.common_prefix();
+    // This block uses each row index as its one-byte key suffix.
+    for (suffix, key) in [(b'0', b"xabc0"), (b'1', b"xabc1")] {
+        let row = usize::from(suffix);
+        let entry = view.row_entry(row).unwrap();
+        let stored_suffix = view.key_suffix_for_entry(entry).unwrap();
+        assert_eq!([prefix, stored_suffix].concat(), key.as_slice());
+
+        let found = view.lower_bound_row(&key[prefix.len()..]).unwrap().unwrap();
+        assert_eq!(found.row, row);
+    }
 }
 
 #[test]

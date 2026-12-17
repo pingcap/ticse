@@ -47,8 +47,7 @@ use super::split_columns_encoding::{
     read_packed_at,
 };
 use crate::table::{
-    BIT_BLOB_REF, BIT_DELETE, BIT_HAS_OLD_VERSION, Error, InnerKey, Result, VALUE_VERSION_LEN,
-    Value,
+    BIT_BLOB_REF, BIT_DELETE, BIT_HAS_OLD_VERSION, Error, Result, VALUE_VERSION_LEN, Value,
 };
 
 const ROW_V2_HEADER_LEN: usize = 6;
@@ -1028,8 +1027,10 @@ impl SplitColumnsBlockView {
         self.mode
     }
 
-    pub(super) fn common_prefix(&self) -> InnerKey<'_> {
-        InnerKey::from_inner_buf(self.common_prefix.get(self.body()))
+    /// The builder receives inner keys. Even a prefix that looks like an API V2
+    /// keyspace prefix is part of the user key here.
+    pub(super) fn common_prefix(&self) -> &[u8] {
+        self.common_prefix.get(self.body())
     }
 
     fn key_range_unchecked(&self, row: usize) -> Result<(usize, usize)> {
