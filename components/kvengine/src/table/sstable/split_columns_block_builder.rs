@@ -292,6 +292,8 @@ fn next_periodic_suffix_len(
 
 #[derive(Default)]
 struct ColumnSizeStats {
+    // Sum of single-cell removal costs across accepted inline records.
+    inline_saved_bytes: usize,
     payload_sizes: ColumnSerializedSizes,
     value_count: usize,
     null_count: usize,
@@ -1275,6 +1277,20 @@ impl BlockSizeModel {
                 }
                 Ok(cell.id)
             };
+            // Record the marginal cost only once the row is admitted. Projection
+            // may retry a row after rotation and must not mutate column totals.
+            let count = cells.len() as u32;
+            let count_saving = var_u32_len(count) - var_u32_len(count.saturating_sub(1));
+            let update = |column: &mut ColumnSizeStats,
+                          index: usize,
+                          cell: &CellSpan,
+                          projected: &ProjectedCellStats|
+             -> Result<()> {
+                column.apply_projected(cell, entry.value, projected.stats)?;
+                column.payload_sizes = projected.payload_sizes;
+                column.inline_saved_bytes += count_saving + inline_cell_saving(cells, index);
+                Ok(())
+            };
             // Rows that contain exactly the same sorted IDs as the existing
             // columns can update them in order instead of searching the tree
             // once per cell. Rows with missing or new IDs keep the entry path.
@@ -1285,21 +1301,20 @@ impl BlockSizeModel {
                     .copied()
                     .eq(cells.iter().map(|cell| cell.id));
             if aligned {
-                for (column, (cell, projected)) in self
+                for (index, (column, (cell, projected))) in self
                     .columns
                     .values_mut()
                     .zip(cells.iter().zip(projected_cells))
+                    .enumerate()
                 {
                     checked_id(cell, projected)?;
-                    column.apply_projected(cell, entry.value, projected.stats)?;
-                    column.payload_sizes = projected.payload_sizes;
+                    update(column, index, cell, projected)?;
                 }
             } else {
-                for (cell, projected) in cells.iter().zip(projected_cells) {
+                for (index, (cell, projected)) in cells.iter().zip(projected_cells).enumerate() {
                     let id = checked_id(cell, projected)?;
                     let column = self.columns.entry(id).or_default();
-                    column.apply_projected(cell, entry.value, projected.stats)?;
-                    column.payload_sizes = projected.payload_sizes;
+                    update(column, index, cell, projected)?;
                 }
             }
             self.column_payload_sizes = projection.payload;
@@ -1330,6 +1345,24 @@ fn put_var_u64(output: &mut Vec<u8>, mut value: u64) {
         value >>= 7;
     }
     output.push(value as u8);
+}
+
+/// Removing one cell also changes the next ID delta. The low NULL bit
+/// never changes the varint width of a positive delta shifted left by one.
+/// Hybrid bounds on total input bytes and cell count keep the sums in usize.
+fn inline_cell_saving(cells: &[CellSpan], index: usize) -> usize {
+    let tag_len = |delta: u32| var_u64_len(u64::from(delta) << 1);
+    let cell = &cells[index];
+    let previous_id = if index == 0 { 0 } else { cells[index - 1].id };
+    let mut saved = tag_len(cell.id - previous_id);
+    if cell.state == CellState::Value {
+        saved += var_u32_len(cell.value_len) + cell.value_len as usize;
+    }
+    if let Some(next) = cells.get(index + 1) {
+        saved += tag_len(next.id - cell.id);
+        saved -= tag_len(next.id - previous_id);
+    }
+    saved
 }
 
 fn sparse_record_len(cells: &[CellSpan]) -> Result<usize> {
@@ -2383,47 +2416,6 @@ impl SplitColumnsBlockBuilder {
     fn implicit_column_choices(&self, compression_tp: u8) -> Result<(Vec<u32>, Vec<(u32, usize)>)> {
         let model = self.size_model.as_ref().ok_or(Error::InvalidFileSize)?;
         let eligible_rows = self.row_v2.iter().filter(|&&row| row).count();
-        let mut row_savings = HashMap::<u32, usize>::default();
-        let mut cells = Vec::new();
-        for row in 0..self.row_count() {
-            if !self.row_v2[row] {
-                continue;
-            }
-            if !prepare_row_v2(self.values.get_entry(row), &mut cells) {
-                return Err(Error::InvalidFileSize);
-            }
-            if cells.is_empty() {
-                continue;
-            }
-            let count = u32::try_from(cells.len()).map_err(|_| Error::InvalidFileSize)?;
-            let count_saving = var_u32_len(count) - var_u32_len(count - 1);
-            for (index, cell) in cells.iter().enumerate() {
-                let previous_id = if index == 0 { 0 } else { cells[index - 1].id };
-                let delta = cell.id - previous_id;
-                let tag = (u64::from(delta) << 1) | u64::from(cell.state == CellState::Null);
-                let mut saved = var_u64_len(tag)
-                    .checked_add(count_saving)
-                    .ok_or(Error::InvalidFileSize)?;
-                if cell.state == CellState::Value {
-                    saved = checked_sum(&[
-                        saved,
-                        var_u32_len(cell.value_len),
-                        cell.value_len as usize,
-                    ])?;
-                }
-                if let Some(next) = cells.get(index + 1) {
-                    let next_null = u64::from(next.state == CellState::Null);
-                    let old_tag = (u64::from(next.id - cell.id) << 1) | next_null;
-                    let new_tag = (u64::from(next.id - previous_id) << 1) | next_null;
-                    saved = saved
-                        .checked_add(var_u64_len(old_tag))
-                        .ok_or(Error::InvalidFileSize)?
-                        .saturating_sub(var_u64_len(new_tag));
-                }
-                let total = row_savings.entry(cell.id).or_default();
-                add_size(total, saved)?;
-            }
-        }
 
         let mut choices = Vec::new();
         let mut grouping_choices = Vec::new();
@@ -2438,7 +2430,7 @@ impl SplitColumnsBlockBuilder {
                 layout.state_len,
                 layout.ranks_len,
             ])?;
-            let saved = row_savings.get(&id).copied().unwrap_or(0);
+            let saved = stats.inline_saved_bytes;
             let (candidates, priority) = if saved > column_bytes {
                 (&mut choices, saved - column_bytes)
             } else if compression_tp != NO_COMPRESSION {

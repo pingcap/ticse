@@ -224,6 +224,32 @@ fn assert_prepared_hybrid_body_matches_layout(
 }
 
 #[test]
+fn inline_savings_exclude_rejected_rows_and_account_for_varint_widths() {
+    let mut columns: Vec<_> = (63..190)
+        .map(|id| Column::new(id, ScalarValue::Bytes(None)))
+        .collect();
+    columns.push(Column::new(190, ScalarValue::Bytes(Some(vec![42; 8]))));
+    let mut row = Vec::new();
+    row.write_row(&mut EvalContext::default(), columns).unwrap();
+
+    let mut builder = hybrid_selector_builder(std::slice::from_ref(&row));
+    let key = encode_row_key(1, 2);
+    let value = Value::new_with_version(&row, 1);
+    assert!(matches!(
+        builder.try_add_entry(&key, value, None, 1, true).unwrap(),
+        BlockAdmission::Rotate
+    ));
+    builder.add_entry(&key, value, None);
+    assert!(builder.error.is_none());
+
+    // Only two rows were accepted. Removing a field shrinks the count from
+    // 128 to 127. Removing ID 63 also widens the next delta from 1 to 64.
+    let stats = &builder.size_model.as_ref().unwrap().columns;
+    assert_eq!(stats[&63].inline_saved_bytes, 2);
+    assert_eq!(stats[&190].inline_saved_bytes, 2 * (1 + 1 + 1 + 8));
+}
+
+#[test]
 fn test_hybrid_selector_preserves_empty_rows_among_column_values() {
     let row = vec![ROW_V2_VERSION, 0, 1, 0, 0, 0, 1, 1, 0, b'x'];
     let empty = vec![ROW_V2_VERSION, 0, 0, 0, 0, 0];
